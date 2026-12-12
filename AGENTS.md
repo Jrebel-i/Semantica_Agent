@@ -10,9 +10,19 @@
 - 本项目规则：[docs/code-standards.md](docs/code-standards.md)，与通用规则冲突时以它为准。
 - 教训：[LESSONS.md](LESSONS.md)，记录最近合并的工作里犯过的错，以及能提前拦住它们的规则。
 
-## Issue tracker
+## Agent skills
 
-Issue 和 spec 记在 GitHub Issues（`Jrebel-i/Semantica_Agent`），用 `gh` 操作。
+### Issue tracker
+
+Issue 和 spec 记在 GitHub Issues（`Jrebel-i/Semantica_Agent`），用 `gh` 操作。见 `docs/agents/issue-tracker.md`。
+
+### Triage labels
+
+使用五个默认标签：needs-triage、needs-info、ready-for-agent、ready-for-human、wontfix。见 `docs/agents/triage-labels.md`。
+
+### Domain docs
+
+单一上下文：根目录的 `GLOSSARY.md` 和 `docs/adr/`。见 `docs/agents/domain.md`。
 
 ## 子系统
 
