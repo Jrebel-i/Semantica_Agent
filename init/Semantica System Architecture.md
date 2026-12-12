@@ -39,7 +39,7 @@ flowchart TB
     subgraph L5["5. A/B/C 三区知识治理与四路蒸馏引擎层"]
         ZONE_A["A 区：只读业务规范文档 (双模型生成+校验结构化切片)"]
         ZONE_B["B 区：DTB 物理表三件套 (B1 *.ossie.yaml / B2 lineage.json / B3 etl_task.sql)"]
-        ZONE_C["C 区：Git 版本化本体与语义层 (SDAConcept / MetricDefinition / overrides)"]
+        ZONE_C["C 区：Git 版本化本体、物理映射与指标 (ontology / mappings / semantic / overrides)"]
         DISTILL["四路知识蒸馏与双模编辑审校台 (对话演化 / 历史 SQL / 就地纠错 / 缺口上报)"]
         BUILDER["互斥双轨构建流水线 (源目录哈希增量构建 / 全量重灌 / 快照回滚)"]
     end
@@ -71,6 +71,7 @@ flowchart TB
     MCP_RET -->|"四路召回 + Rerank"| NEO4J
     MCP_RET -->|"向量检索"| MILVUS
     MCP_LIN -->|"多跳字段血缘"| NEO4J
+    MCP_SQL -->|"同一发布的映射、过滤与关联粒度"| ZONE_C
     MCP_SQL -->|"sqlglot + B1 元数据校验"| ZONE_B
     MCP_SQL -->|"个人 DTB Dev Key 只读取数"| DTB
     MCP_SQL -->|"全量结果直写落盘"| FS
@@ -123,7 +124,7 @@ sequenceDiagram
     end
 
     Pod->>MCP: validate_sql(sql, dialect="Doris")
-    MCP-->>Pod: 三重护栏通过 (1.sqlglot 只读语法 2.三段表列存在 3.分区过滤已裁剪)
+    MCP-->>Pod: 三重护栏通过 (1.sqlglot 只读语法 2.表列、映射与粒度 3.分区过滤已裁剪)
     Pod-->>User: SSE sql.validated 展示三重绿标 SQL 与两步取数确认卡片
 
     opt 用户在线微调 SQL
@@ -167,7 +168,7 @@ flowchart LR
     subgraph Storage["版本化三区落盘层 (C > A > B 权威优先级)"]
         A_STORE["a_zone/ 只读原文档 + 行号锚点切块"]
         B_STORE["b_zone/ 三件套 (B1 ossie.yaml / B2 lineage.json / B3 etl_task.sql)"]
-        C_STORE["c_zone/ Git 仓库 (ontology/ + semantic/ + overrides/)"]
+        C_STORE["c_zone/ Git 仓库 (ontology/ + mappings/ + semantic/ + overrides/)"]
     end
 
     subgraph Index["互斥双轨索引构建与在线服务"]
@@ -185,6 +186,7 @@ flowchart LR
     B_STORE -.->|"提供物理表字段参考"| PLAT_SK
     C_STORE -.->|"提供变更前 Before 基线"| PLAT_SK
 
+    DUAL_LLM -.->|"结构化候选需人工批准"| EDITOR
     PLAT_SK --> EDITOR
     EDITOR -->|"驳回"| FINGERPRINT
     EDITOR -->|"按编辑内容批准入库 (生成 Git Commit)"| C_STORE

@@ -1,6 +1,6 @@
 # Issue tracker: GitHub
 
-Issues and specs for this repo live as GitHub issues (`Jrebel-i/Semantica_Agent`). Use the `gh` CLI for all operations.
+Module specs live in [docs/specs](../specs/README.md). Track implementation tasks, progress and acceptance in GitHub Issues (`Jrebel-i/Semantica_Agent`). Reference the module and acceptance IDs. Use the `gh` CLI for issue operations. Keep credentials and private deployment details out of public issues.
 
 ## Conventions
 

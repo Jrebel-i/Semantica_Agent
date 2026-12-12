@@ -14,7 +14,9 @@
 
 ### Issue tracker
 
-Issue 和 spec 记在 GitHub Issues（`Jrebel-i/Semantica_Agent`），用 `gh` 操作。见 `docs/agents/issue-tracker.md`。
+模块 spec 保存在仓库 `docs/specs/`，开发任务、进度和验收记在 GitHub Issues（`Jrebel-i/Semantica_Agent`），用 `gh` 操作。见 `docs/agents/issue-tracker.md`。
+
+已确认的方案见 [ADR 0001](docs/adr/0001-modular-monolith.md)。设计任务见[模块 spec 总览](docs/specs/README.md)。开发前按[接口归属表](docs/specs/contracts.md)找到负责模块，核对对应任务与[业务链路验收](docs/specs/acceptance.md)。文档中的建议项不代表已经批准或完成验收。
 
 ### Triage labels
 
@@ -28,6 +30,20 @@ Issue 和 spec 记在 GitHub Issues（`Jrebel-i/Semantica_Agent`），用 `gh` �
 
 改动有文档的子系统前，先读[子系统参考](docs/subsystems/README.md)，并核对其中链接的源码。
 
+## 前端设计
+
+前端开发和评审先看[松绿版工作台](init/semantica_dataagent.html)与[前端设计指引](docs/frontend-design.md)。个人设置从左下角头像进入。以当前原型为布局、视觉和交互参考，权限、数据归属、接口及验收按架构、契约和模块 spec 核对。不要移植原型的模拟数据或单文件实现。
+
+C 区结构化设计以[三层规范与样例](init/c_zone/README.md)和 [S06](docs/specs/06-semantics.md) 为参考。讨论稿中的自动批准、取样快照与工具扩展未采纳。
+
+## 重构时参考旧项目
+
+先核对本仓库最新架构、接口契约和已拍板的决定，再按需查同级 `../Semantica_DataAgent/`。旧实现只用于核实私有协议、业务细节和测试场景。遇到冲突以新版为准。新版资料彼此不一致时，标出分歧，未经确认不拿旧行为补定契约。保持新项目可独立构建、测试和运行。
+
+- [旧系统接入手册](docs/legacy-integrations.md) 标明各模块可参考的内容和不能沿用的做法，含 DTB、AI Gov、钉钉和 K8s。
+- [工作台评审与源码索引](docs/ui-implementation-review.md) 按界面查找旧前后端实现和回归场景。
+- [重构建议与实施顺序](docs/refactor-plan.md) 记录设计取舍。评审和计划中的建议不替代已批准的架构与契约。
+
 ## 领域语言与决策
 
 术语以 [GLOSSARY.md](GLOSSARY.md) 为准。已拍板的决定记录在 [docs/adr/](docs/adr/)；如果改动与其中某条冲突，停下来交给维护者处理。
@@ -39,7 +55,7 @@ Issue 和 spec 记在 GitHub Issues（`Jrebel-i/Semantica_Agent`），用 `gh` �
 - **API 网关与 IAM 层**：FastAPI REST & SSE 网关，钉钉 SSO + 管理员密码双轨认证，RBAC 9 项权限码，AES-GCM 双轨凭据保险箱
 - **K8s 会话隔离运行时层**：Session Sandbox Manager，Pod 生命周期管理，沙箱结果文件区 `/workspace/results/`
 - **项目级 MCP 服务层**：Streamable HTTP（JSON-RPC 2.0），路径 `/mcp/{project_id}` 强绑定项目，10 个标准 MCP 工具
-- **知识构建与蒸馏层**：Celery/Temporal 异步工作流，GitPython，A/B/C 三区互斥双轨构建流水线
+- **知识构建与蒸馏层**：Celery + Redis 异步任务，GitPython，A/B/C 三区互斥双轨构建流水线
 - **底层存储与可观测底座**：Neo4j 5（Multi-DB）、Milvus 2.4、LiteLLM 统一模型网关、Langfuse v3
 
 **双轨凭据安全边界（开发时必须遵守）**：

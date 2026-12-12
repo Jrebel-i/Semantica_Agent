@@ -1,0 +1,60 @@
+layer: mapping
+template_version: 1
+ref: mapping:air__warehouse
+approval_policy: manual_required
+datasets:
+  - name: sales
+    table_ref: hive.air_dw.dws_air_ticket_sales_1d
+    grain: [day_num, plating_carrier, main_carrier, os_type]
+    fields:
+      day_num: {column: day_num, extended_metadata: {default_time_granularity: day}}
+      plating_carrier: {column: plating_carrier}
+      main_carrier: {column: main_carrier}
+      os_type: {column: os_type}
+      net_amount: {column: net_sales_amt}
+      issued: {column: issue_ticket_cnt}
+      refunded: {column: refund_ticket_cnt}
+  - name: tickets
+    table_ref: hive.air_dw.dwd_air_order_issue_di
+    grain: [order_id, ticket_no]
+    fields:
+      order_id: {column: order_id, extended_metadata: {default_aggregation: none}}
+      ticket_no: {column: ticket_no}
+      terminal_id: {column: terminal_id, extended_metadata: {default_aggregation: none}}
+      day_num: {column: day_num}
+  - name: terminals
+    table_ref: hive.air_dw.dim_client_terminal
+    grain: [day_num, terminal_id]
+    fields:
+      day_num: {column: day_num}
+      terminal_id: {column: terminal_id}
+      os: {column: os_platform_code}
+concept_mappings:
+  - ref: binding:air__sales_android
+    concept_ref: concept:channel__android_native_client
+    dataset: sales
+    field: os_type
+    filter_predicate: "os_type = 'android'"
+  - ref: binding:air__sales_plating
+    concept_ref: concept:air__plating_carrier
+    dataset: sales
+    field: plating_carrier
+    composite_keys: [plating_carrier]
+  - ref: binding:air__sales_main
+    concept_ref: concept:air__main_carrier
+    dataset: sales
+    field: main_carrier
+    composite_keys: [main_carrier]
+  - ref: binding:air__terminal_android
+    concept_ref: concept:channel__android_native_client
+    dataset: terminals
+    field: os
+    filter_predicate: "os = 'android'"
+joins:
+  - ref: join:air__ticket_terminal
+    from: tickets
+    to: terminals
+    join_keys: [{from: terminal_id, to: terminal_id}]
+    partition_alignment: {from: day_num, to: day_num}
+    cardinality: ManyToOne
+    is_default_join: true

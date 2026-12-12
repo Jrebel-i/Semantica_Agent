@@ -1,0 +1,63 @@
+layer: semantic
+template_version: 2
+metrics:
+  - ref: metric:air__net_sales_amt
+    display_name: 机票净销售额
+    description: 按票面销售扣减退票金额，剔除机场建设费与燃油附加费，单位为元。
+    origin: migration
+    evidence_refs: ['example:air/settlement#net']
+    approval_policy: manual_required
+    scope: dataset
+    dataset: sales
+    expression:
+      sql: ROUND(SUM(net_amount), 2)
+      nonportable_dialects:
+        - {dialect: Presto, expression: 'ROUND(SUM(net_amount), 2)'}
+    required_filters: ['day_num BETWEEN :start_day AND :end_day']
+    supported_dimensions: ['concept:air__plating_carrier', 'concept:air__main_carrier', 'concept:channel__android_native_client']
+    ai_context: {synonyms: [净票款], instructions: 说明金额不含机建和燃油费。}
+    extended_metadata: {desired_direction: higher_is_better, group_labels: [财务]}
+  - ref: metric:air__raw_issue_ticket_cnt
+    display_name: 原始出票张数
+    description: 按签发日期汇总当期出票张数，不扣除当期退票。
+    origin: manual
+    approval_policy: manual_required
+    scope: dataset
+    dataset: sales
+    expression: {sql: SUM(issued)}
+    required_filters: ['day_num BETWEEN :start_day AND :end_day']
+    supported_dimensions: ['concept:air__plating_carrier', 'concept:air__main_carrier']
+  - ref: metric:air__refund_ticket_cnt
+    display_name: 当期退票张数
+    description: 按退票发生日期汇总当期退票张数，包含往期签发客票。
+    origin: manual
+    approval_policy: manual_required
+    scope: dataset
+    dataset: sales
+    expression: {sql: SUM(refunded)}
+    required_filters: ['day_num BETWEEN :start_day AND :end_day']
+    supported_dimensions: ['concept:air__plating_carrier', 'concept:air__main_carrier']
+  - ref: metric:air__refund_ticket_ratio
+    display_name: 当期退票张数率
+    description: 当期退票张数除以当期出票张数，按百分数展示，分母为零时留空。
+    origin: manual
+    approval_policy: manual_required
+    scope: derived
+    depends_on_metrics: ['metric:air__refund_ticket_cnt', 'metric:air__raw_issue_ticket_cnt']
+    expression:
+      sql: ROUND(100.0 * AGG(sales.refund_ticket_cnt) / NULLIF(AGG(sales.raw_issue_ticket_cnt), 0), 2)
+    supported_dimensions: ['concept:air__plating_carrier', 'concept:air__main_carrier']
+    extended_metadata: {desired_direction: lower_is_better}
+  - ref: metric:air__net_ticket_cnt
+    display_name: 净出票量
+    description: 汇总统计期内的签发张数并扣减退票张数，单位为张。
+    origin: manual
+    approval_policy: manual_required
+    scope: dataset
+    dataset: sales
+    expression: {sql: SUM(issued - refunded)}
+    metric_variants:
+      - {name: 扣除退票, sql: SUM(issued - refunded)}
+      - {name: 原始出票, sql: SUM(issued)}
+    required_filters: ['day_num BETWEEN :start_day AND :end_day']
+    supported_dimensions: ['concept:air__plating_carrier', 'concept:air__main_carrier', 'concept:channel__android_native_client']

@@ -74,7 +74,8 @@ metadata:
    - **Doris 方言日期计算**：使用 `DATE_FORMAT(DATE_SUB(CURDATE(), INTERVAL 1 MONTH), '%Y%m01')` 或明确解析后的静态日期字面量区间。
    - **Presto 方言日期计算**：使用 ` format_datetime(date_add('month', -1, current_date), 'yyyyMMdd')` 或 `date_trunc('month', ...)`，注意字符串与 ` VARCHAR` 类型显式对齐。
 3. **C 区必选业务过滤继承**：若 C 区 `MetricDefinition` 中声明了 `required_filters`（如 `is_test_order = 0`、`ticket_valid_flag = 1`），必须在 `WHERE` 子句或指标条件聚合 `SUM(CASE WHEN ... THEN ... ELSE 0 END)` 中完整继承，不得遗漏。
-4. **防多表关联扇出膨胀（Fan-out Trap）**：
+4. **防多表关联扇出膨胀（Fan-out Trap）**
+   - 在当前发布的 Mapping 中解析逻辑字段、概念谓词和已核验的定向关联。缺失必要绑定或唯一性证明时停止拼接，澄清或上报缺口。派生指标先分别聚合其依赖，严禁将 `AGG` 宏直接发送给引擎。
    - 事实表关联维表（`DIM`）前，确认维表关联键唯一（若维表为每日快照分区表，必须同时关联维表的对应日期分区或最新快照分区 `day_num = ...`）。
    - 两个不同粒度的事实表（如“订单粒度表”与“航段退改明细表”）严禁直接 `JOIN` 后再 `SUM`，必须分别在 CTE（`WITH cte_a AS (...), cte_b AS (...)`）中聚合到相同主键粒度后再关联。
 5. **数值精度与除零保护**：

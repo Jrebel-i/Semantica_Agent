@@ -1,0 +1,41 @@
+layer: ontology
+template_version: 3
+concepts:
+  - ref: concept:air__carrier_code
+    concept_type: ValueType
+    display_name: 航司二字码
+    description: 业务中用于识别航空公司的两位大写字母或数字编码。
+    extends: String
+    requires: {pattern: '^[A-Z0-9]{2}$'}
+    origin: manual
+  - ref: concept:air__plating_carrier
+    concept_type: EntityType
+    display_name: 出票承运人
+    description: 按票证签发方归集销售与结算，代码共享时仍按签发航司统计。
+    identify_by: [carrier_code]
+    relations:
+      - {name: carrier_code, type: identified-by, target: 'concept:air__carrier_code', verbalizes: 出票承运人由航司二字码标识。}
+      - {name: alternative, type: mutually-exclusive, target: 'concept:air__main_carrier', verbalizes: 同一次归属统计只能选择一种承运人口径。}
+    ai_context:
+      instructions: 未指定承运人口径时询问用户。
+      synonyms: [票证航司, 结算航司]
+      examples: [上月按出票承运人统计净销售额]
+    boundary_notes: [不用于衡量实际执飞运力]
+    origin: migration
+    evidence_refs: ['example:air/carrier#issuance']
+  - ref: concept:air__main_carrier
+    concept_type: EntityType
+    display_name: 主飞承运人
+    description: 按实际执飞航司统计运营表现，不用于票证结算归属。
+    identify_by: [carrier_code]
+    relations:
+      - {name: carrier_code, type: identified-by, target: 'concept:air__carrier_code', verbalizes: 主飞承运人由航司二字码标识。}
+    origin: migration
+    evidence_refs: ['example:air/carrier#operation']
+  - ref: concept:channel__android_native_client
+    concept_type: ValueType
+    display_name: 安卓原生客户端
+    description: 只统计安卓原生客户端产生的交易，排除浏览器和其他操作系统。
+    extends: String
+    origin: manual
+    ai_context: {synonyms: [安卓端, 安卓客户端]}

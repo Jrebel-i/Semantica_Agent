@@ -23,7 +23,7 @@
 ### 红线二：严格遵循 `C 区 > A 区 > B 区` 权威口径优先级
 当不同知识分区对同一概念或指标的描述存在新旧差异时，严格按以下优先级裁决：
 1. **C 区覆写与演进层 (`c_zone/overrides/*.yaml`)**：经四路知识蒸馏人工审校定稿的最新权威补丁，优先级最高。
-2. **C 区本体与语义基线 (`c_zone/semantic/*.yaml`、`c_zone/ontology/*.yaml`)**：标准化结构化指标公式（`MetricDefinition`）与业务概念映射（`SDAConcept`）。
+2. **C 区本体与语义基线 (`c_zone/semantic/*.yaml`、`c_zone/ontology/*.yaml`)**：业务本体描述概念与边界，指标使用逻辑字段和已定义的原子指标。数仓项目只用同一发布 `c_zone/mappings/*.mapping.yaml` 的有效绑定。未核验的 JOIN 和 ETL 血缘均不能用于拼接 SQL。
 3. **A 区已同步业务规范文档 (`a_zone/**`)**：业务部门发布的制度条款与口径说明原文。
 4. **B 区物理表字段注释 (`b_zone/**/*.ossie.yaml`)**：数仓建表时的底层物理注释，仅作物理结构与类型参考，不得覆盖 C/A 区的业务排除条件。
 
@@ -40,7 +40,7 @@
 ### 红线五：一切 SQL 输出与执行前必须通过 `validate_sql` 三重护栏
 在 `warehouse` 项目中编写好候选 SQL 后，**必须调用 `validate_sql(sql, dialect)`**：
 - 确认 ① `sqlglot` 方言语法与纯只读 `SELECT` AST 校验通过；
-- 确认 ② 所有三段式表名（`catalog.database.table`）与字段名均在 B1 元数据中真实存在；
+- 确认 ② 所有三段式表名（`catalog.database.table`）与字段名均在 B1 元数据中真实存在，关联键、粒度和必选过滤满足已审映射。
 - 确认 ③ 所有分区事实表均带有显式且可裁剪的分区过滤条件（如 `day_num BETWEEN ...`）。
 若 `validate_sql` 返回任何错误，必须依据返回的错误明细修正 SQL 并重新调用 `validate_sql` 直至全部通过，严禁将未通过校验的 SQL 交付给用户。
 

@@ -183,10 +183,10 @@ data: {"message_id":"msg_09","token_usage":{"input":3420,"output":618}}
 | `GET` | `/api/v1/knowledge/{project_id}/zone-b/catalog-tree` | `knowledge:assets` | 获取 B 区 `catalog.database.table` 三段式物理表目录树及分层标签（DWS/DWD/DIM/ADS） |
 | `GET` | `/api/v1/knowledge/{project_id}/zone-b/tables/{table_fqn}` | `knowledge:assets` | 获取单表 B1（`*.ossie.yaml` 表结构与低基数枚举内联）、B2（`lineage.json` 上下游表与字段级血缘）、B3（`etl_task.sql` 调度加工逻辑）三件套详情 |
 | `GET` | `/api/v1/knowledge/{project_id}/zone-b/tables/{table_fqn}/lineage-graph` | `knowledge:assets` | 查询指定表或具体字段的上游/下游多跳字段级血缘拓扑节点与边集 |
-| `GET` | `/api/v1/knowledge/{project_id}/zone-c/files` | `knowledge:assets` | 获取 C 区 Git 多目录 YAML 文件树（`ontology/`, `semantic/`, `overrides/`, 规范模板 `templates/`） |
-| `GET` | `/api/v1/knowledge/{project_id}/zone-c/entities` | `knowledge:assets` | 分页检索 C 区本体概念（`SDAConcept`）与语义指标（`MetricDefinition`）台账及 `MAPS_TO` B 区物理字段绑定关系 |
-| `PUT` | `/api/v1/knowledge/{project_id}/zone-c/files` | `knowledge:assets` | 在线保存或新建 C 区 YAML 文件（执行 Schema 强校验并提交 Git commit）。入参：`{ file_path, yaml_content, commit_message }` |
-| `GET` | `/api/v1/knowledge/{project_id}/export/ossie` | `knowledge:assets` | 导出当前项目知识代为标准 Apache Ossie `0.3.0` YAML 归档包 |
+| `GET` | `/api/v1/knowledge/{project_id}/zone-c/files` | `knowledge:assets` | 获取 C 区 Git 多目录 YAML 文件树（`ontology/`, `semantic/`, `mappings/`, `overrides/`, 规范模板 `templates/`） |
+| `GET` | `/api/v1/knowledge/{project_id}/zone-c/entities` | `knowledge:assets` | 分页检索[本体、映射与指标](c_zone/README.md)台账，按稳定引用定位绑定、数据集与关联，纯知识项目无物理映射 |
+| `PUT` | `/api/v1/knowledge/{project_id}/zone-c/files` | `knowledge:assets` | 在线保存或新建 C 区 YAML 文件（执行 Schema 与跨文件校验，仅按服务端已批准的内容提交 Git）。入参：`{ file_path, yaml_content, commit_message }` |
+| `GET` | `/api/v1/knowledge/{project_id}/export/ossie` | `knowledge:assets` | 按固定的 Apache Ossie 目标版本校验并导出当前发布，报告无法表示的内容 |
 
 ### 2.6 双轨知识构建与 DTB 定时拉取 (`/api/v1/builds`)
 
@@ -535,7 +535,7 @@ Semantica DataAgent 不定制魔改通用 Agent 内核，而是将全部数仓�
 - **用途**：在向用户展示 SQL 或发起 `execute_query` 前**强制调用**。任何未经 `validate_sql` 返回 `valid: true` 的 SQL 严禁输出为定稿或执行。
 - **三重校验机制**：
   1. `syntax_readonly`：基于 `sqlglot` 按目标方言（`Doris` / `Presto`）解析 AST，拦截一切 `INSERT/UPDATE/DELETE/DROP/ALTER` 等非只读语句及方言不兼容函数。
-  2. `catalog_schema`：逐一核对 AST 中引用的三段式表名（`catalog.db.table`）与所有字段名在当前项目 B1 元数据中真实存在。
+  2. `catalog_schema`：逐一核对 AST 中引用的三段式表名（`catalog.db.table`）与所有字段名在当前项目 B1 元数据中真实存在。按同一发布的 Mapping 核对必要条件、完整关联键、分区对齐、基数证明和聚合粒度。粒度失败在既有 `errors` 说明 `fanout_grain_check`，该项不通过。
   3. `partition_filter`：核对分区大表（如含 `day_num` / `month_num` / `dt` 的事实表）是否在 `WHERE` 子句中包含有效的分区裁剪谓词，防止全表扫描事故。
 - **`inputSchema`**：
 

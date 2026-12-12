@@ -19,8 +19,8 @@
 
 - **后端**：Python 3.12+，包管理用 `uv`，依赖声明在 `backend/pyproject.toml`
 - **前端**：Node 20+，包管理用 `pnpm`，构建工具 Vite，框架 React + TypeScript + Tailwind CSS
-- **数据库**：Neo4j 5（Multi-DB）、Milvus 2.4、关系型数据库（迁移用 Alembic）
-- **队列与异步**：Celery / Temporal 异步工作流
+- **数据库**：Neo4j 5（Multi-DB）、Milvus 2.4、PostgreSQL（迁移用 Alembic）
+- **队列与异步**：Celery 调度与执行，Redis 作为消息代理，PostgreSQL 持久化任务状态
 - **模型网关**：LiteLLM；可观测：Langfuse v3
 - **容器**：Docker + Kubernetes（生产），本地开发直接启动进程
 
@@ -44,6 +44,8 @@
 - **凭据**：测试所需的密钥从环境变量或 `.env.test` 读取，不硬编码。上传任何文档进知识库前，先正则扫描凭据并脱敏（参照 DataAgent LESSONS.md 相关条目）。
 
 ## 已拍板的决定
+
+见 [ADR 0001 模块化单体与隔离测试环境](adr/0001-modular-monolith.md)。
 
 - **MCP 工具集**：10 个标准 MCP 工具的接口契约见 `init/Semantica Api And Mcp Contracts.md`，接口变更须由维护者批准。
 - **双轨凭据隔离**：个人问数凭据（LiteLLM SK、DTB Dev Key）与平台管理员凭据（Platform SK）严格分离，任何代码改动不得混用这两轨凭据。
