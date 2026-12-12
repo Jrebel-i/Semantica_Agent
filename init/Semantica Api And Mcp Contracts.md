@@ -1,0 +1,649 @@
+# Semantica DataAgent 前后端 API 与 MCP 工具完整契约清单
+
+本文档基于 Semantica DataAgent（智能问数与知识演化工作台）前端架构与工程闭环规范整理，覆盖全局鉴权与 RBAC 权限矩阵、统一响应与错误码规范、10 大业务域前后端 REST / SSE 接口契约，以及面向主流通用 Agent（`pi` / `claude code` / `codex`）的 Streamable HTTP MCP 工具集完整 Schema。
+
+## 1. 全局通信、双轨凭据与 RBAC 权限契约
+
+### 1.1 基础协议与请求头规范
+
+| 配置项 | 契约约定 | 说明 |
+| :--- | :--- | :--- |
+| REST API Base URL | `https://dataagent.internal.corp/api/v1` | 统一 UTF-8 JSON 编码，时间字段采用 ISO-8601 UTC（`YYYY-MM-DDTHH:mm:ssZ`） |
+| 流式对话协议 | `POST /api/v1/chat/sessions/{session_id}/messages` | `Accept: text/event-stream`，服务端推送标准 SSE 事件帧 |
+| MCP Server 端点 | `https://dataagent.internal.corp/mcp/{project_id}` | 遵循 MCP Streamable HTTP（JSON-RPC 2.0），按项目物理隔离知识域 |
+| Web 会话鉴权头 | `Authorization: Bearer <jwt_access_token>` | 支持管理员本地密码登录签发与钉钉 SSO OAuth2 换签 |
+| MCP 服务账号鉴权头 | `Authorization: Bearer sda_sa_<client_secret>` | 用户在个人空间自助签发项目级 Service Account（SA），绑定个人权限 |
+| 项目上下文头 | `X-Semantica-Project: <project_id>` | 非路径绑定型接口（如审计检索）用于声明当前激活项目空间 |
+| 链路追踪头 | `X-Request-Id` / `X-Langfuse-Trace-Id` | 自动贯通前端、API 网关、K8s Agent Pod 与 Langfuse v3 Trace |
+
+### 1.2 双轨凭据安全边界（个人凭据 vs 平台凭据）
+
+| 场景分类 | LLM 模型调用凭据 | 数仓物理查询与元数据凭据 | 计费与权限归属 |
+| :--- | :--- | :--- | :--- |
+| 在线问数对话与流式推理 | 用户个人 `LiteLLM SK` | 用户个人 `DTB Dev Key`（仅只读查询/取样） | 归属提问用户个人额度与个人 DTB 表/列级 IAM 权限 |
+| 本地 CLI 接入项目 MCP | 本地终端自有 LLM Key | SA 绑定的用户个人 `DTB Dev Key` | MCP 服务端解密关联用户的 `DTB Dev Key` 透传只读查询 |
+| DTB 元数据与血缘定时拉取 | 不涉及 LLM | 项目级 `DTB Service Pull Key` | 仅拉取 B1 表结构、B2 血缘与 B3 任务 SQL，不开放业务取数 |
+| A 区双模型结构化迁移 | 平台管理员 `Platform SK` | 不涉及物理数仓查询 | 后台异步使用生成模型 + 校验模型提取章节锚点与口径规则 |
+| 四路知识蒸馏推理与重生成 | 平台管理员 `Platform SK` | 只读挂载 B/C 区构建快照 | 对话演化、历史 SQL 冷启动、纠错提案、知识缺口统一由平台 SK 推理 |
+
+### 1.3 RBAC 权限码与后端路由映射矩阵
+
+| 权限码 (`permission_code`) | 对应前端模块 | 绑定 API 路由前缀 | 默认内置角色授权 |
+| :--- | :--- | :--- | :--- |
+| `ask:chat` | 在线问数与取数对话、会话生命周期管理 | `/api/v1/chat/*` | `admin`, `maintainer`, `user`, `eval_auditor` |
+| `personal:workspace` | 个人 SK、模型勾选、环境变量、个人 Skill、自助 SA | `/api/v1/me/*` | `admin`, `maintainer`, `user`, `eval_auditor` |
+| `knowledge:assets` | A/B/C 三区知识资产浏览、上传迁移、C 区 YAML 编辑 | `/api/v1/knowledge/*` | `admin`, `maintainer` |
+| `builds:manage` | 双轨知识构建流水线、快照回滚、DTB 定时拉取 | `/api/v1/builds/*` | `admin`, `maintainer` |
+| `retrieval:debug` | Neo4j 全文/图谱 + Milvus 向量四路检索调试台 | `/api/v1/retrieval/*` | `admin`, `maintainer` |
+| `distill:manage` | 四路知识蒸馏审校、在线表单/YAML 编辑、批量批准入库 | `/api/v1/distillation/*` | `admin`, `maintainer` |
+| `eval:manage` | 人工问答评测题集、准确率验收、点赞成功工单库 | `/api/v1/eval/*`, `/api/v1/tickets/*` | `admin`, `maintainer`, `eval_auditor` |
+| `iam:grant_users` | 钉钉用户准入审批、角色分配与项目空间授权 | `/api/v1/iam/*` | `admin`, `maintainer` |
+| `admin:platform` | 全局自定义角色、NPM Agent 注册、底层基础设施地址、改密 | `/api/v1/admin/*` | `admin` |
+
+### 1.4 统一响应信封与标准错误码
+
+所有非文件流与非 SSE 的 REST 接口统一返回如下 JSON 信封：
+
+```json
+{
+  "code": "OK",
+  "message": "success",
+  "request_id": "req_01jfk9x2m8q4",
+  "trace_id": "lf_tr_8829104a",
+  "data": {}
+}
+```
+
+分页列表统一在 `data` 内采用如下结构：
+
+```json
+{
+  "items": [],
+  "page": 1,
+  "page_size": 10,
+  "total": 128,
+  "total_pages": 13
+}
+```
+
+核心业务错误码定义如下：
+
+| HTTP 状态码 | 业务 `code` | 触发场景与前端处理行为 |
+| :--- | :--- | :--- |
+| `401` | `AUTH_TOKEN_EXPIRED` | 登录态失效，前端跳转登录弹窗（钉钉 SSO 或管理员密码登录） |
+| `403` | `IAM_PERMISSION_DENIED` | 当前角色缺少目标模块权限码或未被授予目标 `project_id` 访问权 |
+| `403` | `IAM_USER_PENDING_GRANT` | 钉钉首次扫码用户处于待授权态，展示申请说明与管理员/维护者联系指引 |
+| `409` | `BUILD_QUEUE_LOCKED` | 同一项目已有正在运行的构建或快照回滚任务（互斥队列保护） |
+| `409` | `SKILL_NAME_CONFLICT` | 上传个人 `SKILL.md` 或 `.zip` 技能包同名冲突，前端弹出覆盖或改名确认框 |
+| `412` | `CREDENTIAL_LLM_SK_MISSING` | 用户尚未在个人空间绑定 `LiteLLM SK`，拦截发送并引导打开个人 SK 配置弹窗 |
+| `412` | `CREDENTIAL_DTB_KEY_MISSING` | 数仓项目执行在线取数时未绑定个人 `DTB Dev Key`（仅允许生成校验 SQL，禁用执行取数） |
+| `422` | `SQL_VALIDATION_FAILED` | `validate_sql` 三重校验未通过（非只读 `SELECT`、三段表/字段不存在或缺失必选分区过滤） |
+| `422` | `PROJECT_NO_WAREHOUSE_ZONE` | 在 `knowledge_only`（仅 A+C）项目上调用物理表取样或 DTB SQL 执行接口 |
+
+## 2. 前后端 REST / SSE API 完整契约清单
+
+### 2.1 认证、角色与钉钉准入模块 (`/api/v1/auth` & `/api/v1/iam`)
+
+| 方法 | 路径 | 权限码 | 功能描述与核心入参/出参 |
+| :--- | :--- | :--- | :--- |
+| `POST` | `/api/v1/auth/admin/login` | 公开 | 管理员账号密码登录。入参：`{ username, password }`；出参：`{ access_token, expires_in, user }` |
+| `POST` | `/api/v1/auth/dingtalk/callback` | 公开 | 钉钉 SSO 授权码换签。入参：`{ auth_code, state }`；若未授权返回 `status: "pending"` |
+| `POST` | `/api/v1/auth/logout` | 已登录 | 注销当前 JWT 会话并清理服务端在线凭证缓存 |
+| `GET` | `/api/v1/auth/session` | 已登录 | 拉取当前登录用户资料、角色权限集合、已授权项目列表与凭据绑定状态（脱敏前缀） |
+| `GET` | `/api/v1/iam/users` | `iam:grant_users` | 分页检索平台用户与待准入钉钉账号。查询参数：`status`, `role`, `project_id`, `search`, `page`, `page_size` |
+| `POST` | `/api/v1/iam/dingtalk-grants` | `iam:grant_users` | 批准钉钉待准入用户或调整成员项目范围。入参：`{ user_id, role_id, authorized_projects[], status }` |
+| `GET` | `/api/v1/iam/roles` | `iam:grant_users` | 获取内置角色与自定义角色列表及 `permissionCatalog` 权限目录 |
+| `POST` | `/api/v1/iam/roles` | `admin:platform` | 创建自定义角色。入参：`{ id, name, description, permissions[] }` |
+| `PUT` | `/api/v1/iam/roles/{role_id}` | `admin:platform` | 更新自定义角色名称、启停状态或权限码勾选（内置 `admin` 角色禁止移除 `admin:platform`） |
+
+### 2.2 多项目空间与生命周期管理 (`/api/v1/projects`)
+
+| 方法 | 路径 | 权限码 | 功能描述与核心入参/出参 |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/v1/projects` | 已登录 | 返回当前用户有权访问的项目空间列表（含 `type: "warehouse" \| "knowledge_only"`, `neo4j_db`, `milvus_collection`, `git_head`, `b_table_count`） |
+| `POST` | `/api/v1/projects` | `admin:platform` | 新建物理隔离项目空间。入参：`{ id, name, type, default_dialect, git_repo_url, dtb_pull_secret?, initial_members[] }`；自动初始化专属 `sda_<id>` 图库与向量集合 |
+| `PATCH` | `/api/v1/projects/{project_id}` | `admin:platform` | 修改项目名称、描述、默认方言（`Doris` / `Presto`）、归档/恢复状态或项目级 DTB 拉取密钥 |
+| `PUT` | `/api/v1/projects/{project_id}/members` | `iam:grant_users` | 批量更新项目空间授权成员名单 |
+
+### 2.3 个人工作空间、模型池、个人 Skill 与自助 SA (`/api/v1/me`)
+
+| 方法 | 路径 | 权限码 | 功能描述与核心入参/出参 |
+| :--- | :--- | :--- | :--- |
+| `PUT` | `/api/v1/me/credentials/litellm-sk` | `personal:workspace` | 加密绑定或更新个人 `LiteLLM SK` 与网关地址。入参：`{ base_url, api_key }`（落库 AES-GCM 加密，仅返回 `masked_key`） |
+| `DELETE` | `/api/v1/me/credentials/litellm-sk` | `personal:workspace` | 解绑个人 `LiteLLM SK` |
+| `PUT` | `/api/v1/me/credentials/dtb-dev-key` | `personal:workspace` | 加密绑定个人只读 `DTB Dev Key`。入参：`{ dev_key }` |
+| `DELETE` | `/api/v1/me/credentials/dtb-dev-key` | `personal:workspace` | 解绑个人 `DTB Dev Key`（问数工作台自动降级为“仅生成校验 SQL”模式） |
+| `POST` | `/api/v1/me/litellm/sync-models` | `personal:workspace` | 使用个人 `LiteLLM SK` 从网关拉取最新可用模型列表与协议兼容标签（`#claude` / `#codex` / 通用 OpenAI 协议） |
+| `PUT` | `/api/v1/me/agent-model-bindings` | `personal:workspace` | 按单个 Agent 独立保存用户在问数框中勾选的模型池。入参：`{ agent_id, model_ids[] \| null }`（传 `null` 恢复继承管理员默认勾选） |
+| `PUT` | `/api/v1/me/env-vars` | `personal:workspace` | 更新注入个人会话沙箱的环境变量列表。入参：`{ env_vars: [{ key, value, secret }] }` |
+| `GET` | `/api/v1/me/skills` | `personal:workspace` | 获取个人 Skill 列表（含启停状态、文件树清单、`SKILL.md` 正文） |
+| `POST` | `/api/v1/me/skills` | `personal:workspace` | 在线新建或表单创建个人 Skill。入参：`{ name, description, content, enabled }` |
+| `POST` | `/api/v1/me/skills/upload` | `personal:workspace` | `multipart/form-data` 上传单文件 `SKILL.md`、多文件目录或 `.zip` 技能包。入参：`files[]`, `conflict_strategy: "error" \| "overwrite" \| "rename"`, `custom_name?` |
+| `PATCH` | `/api/v1/me/skills/{skill_id}` | `personal:workspace` | 编辑个人 Skill 的 `SKILL.md` 内容、描述或切换 `enabled` 挂载开关 |
+| `DELETE` | `/api/v1/me/skills/{skill_id}` | `personal:workspace` | 删除指定个人 Skill |
+| `GET` | `/api/v1/me/service-accounts` | `personal:workspace` | 分页查看本人签发的项目级 MCP Service Account 列表 |
+| `POST` | `/api/v1/me/service-accounts` | `personal:workspace` | 自助签发绑定项目的 MCP SA。入参：`{ project_id, name_suffix, scope, expires_days }`；**仅创建响应一次性返回明文 `client_secret`** |
+| `DELETE` | `/api/v1/me/service-accounts/{sa_id}` | `personal:workspace` | 吊销指定 MCP SA 凭据 |
+
+### 2.4 智能问数对话、澄清挂起、SQL 微调与全量文件导出 (`/api/v1/chat`)
+
+| 方法 | 路径 | 权限码 | 功能描述与核心入参/出参 |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/v1/chat/sessions` | `ask:chat` | 分页查询当前项目下的问数会话列表。查询参数：`project_id`, `lifecycle: "active" \| "archived"`, `search`, `page`, `page_size` |
+| `POST` | `/api/v1/chat/sessions` | `ask:chat` | 创建问数会话并按需预热 K8s 隔离 Agent Pod（自动挂载系统 `AGENTS.md`、项目检索 `SKILL.md` 与已启用的个人 Skill）。入参：`{ project_id, title?, agent_runner, model_id, dialect }` |
+| `GET` | `/api/v1/chat/sessions/{session_id}` | `ask:chat` | 获取会话完整消息流、工具调用轨迹胶囊、挂起的澄清卡片、校验 SQL 与已执行查询结果元数据 |
+| `PATCH` | `/api/v1/chat/sessions/{session_id}` | `ask:chat` | 会话重命名、归档（释放热 Pod 并持久化历史）、恢复激活或生成只读分享链接 |
+| `DELETE` | `/api/v1/chat/sessions/{session_id}` | `ask:chat` | 永久删除会话及其沙箱临时结果文件 |
+| `POST` | `/api/v1/chat/sessions/{session_id}/messages` | `ask:chat` | **SSE 流式对话主入口**。入参：`{ content, agent_runner, model_id, thinking_level: "off"\|"low"\|"medium"\|"high", dialect: "Doris"\|"Presto", attachments[], active_personal_skill_ids[] }` |
+| `POST` | `/api/v1/chat/sessions/{session_id}/stop` | `ask:chat` | 中断当前正在流式生成的 Agent 推理轮次（保留已完成的检索轨迹并记录取消状态） |
+| `POST` | `/api/v1/chat/sessions/{session_id}/clarifications/{clarification_id}/resolve` | `ask:chat` | 用户点选多口径澄清卡片后恢复 Agent 执行（SSE 流式返回校验 SQL 与取数确认卡片）。入参：`{ selected_option_key, custom_note? }` |
+| `POST` | `/api/v1/chat/sessions/{session_id}/messages/{message_id}/revalidate-sql` | `ask:chat` | 用户在前端内联微调 SQL 后触发三重校验并更新待执行查询计划。入参：`{ sql, dialect }`；出参：`{ valid, checks: { syntax, catalog_schema, partition_filter }, normalized_sql, plan_summary }` |
+| `POST` | `/api/v1/chat/sessions/{session_id}/messages/{message_id}/execute-query` | `ask:chat` | 用户点击“确认执行只读取数”后触发两步取数：使用个人 `DTB Dev Key` 执行查询并将全量结果落盘至工作区，由沙箱脚本生成统计摘要与前 N 行预览。出参：`{ query_exec_id, row_count, elapsed_ms, ai_summary, columns[], preview_rows[], export_formats: ["xlsx","csv","json"] }` |
+| `GET` | `/api/v1/chat/queries/{query_exec_id}/export` | `ask:chat` | 下载工作区落盘的全量查询结果文件。查询参数：`format=xlsx\|csv\|json`；自动写入取数合规审计台账 |
+| `POST` | `/api/v1/chat/sessions/{session_id}/corrections` | `ask:chat` | 会话内就地提交口径纠错提案（进入蒸馏通道 ③ 待审队列，并触发平台 SK 生成 C 区 YAML 补丁初稿）。入参：`{ message_id, target_entity_ref?, reason, expected_definition }` |
+| `POST` | `/api/v1/chat/sessions/{session_id}/messages/{message_id}/upvote-ticket` | `ask:chat` | 一键点赞收录本轮“问题 + 审定口径 + 校验 SQL”至历史成功工单库 |
+
+#### SSE 事件流帧结构约定 (`/api/v1/chat/sessions/{session_id}/messages`)
+
+```text
+event: session.ready
+data: {"session_id":"sess_01jf8m2k9x7q","pod_status":"ready","langfuse_trace_id":"lf_tr_991a"}
+
+event: tool.call
+data: {"call_id":"tc_01","tool":"search_knowledge","args":{"query":"安卓端 承运人 净出票量 净销售额"}}
+
+event: tool.result
+data: {"call_id":"tc_01","tool":"search_knowledge","elapsed_ms":164,"summary":"C/A/B 联合命中 4 条高置信证据","citations":[{"id":"cite-c-sales","zone":"C","ref":"metric:air__net_sales_amt"}]}
+
+event: hitl.clarification
+data: {"clarification_id":"clar_01","question":"物理表中存在两个“承运人”字段，请点选本次统计口径","scope":"current_turn_only","options":[{"key":"plating_carrier","title":"出票承运人 plating_carrier","badge":"财务/销售审定默认","description":"按机票票证签发航司归属统计","evidence_ref":"quick_base/air/航空出票与销售额口径规范.md#L15"},{"key":"main_carrier","title":"主飞承运人 main_carrier","badge":"航线运力口径","description":"按实际执飞航司归属统计","evidence_ref":"quick_base/air/航空出票与销售额口径规范.md#L16"}]}
+
+event: sql.validated
+data: {"message_id":"msg_09","dialect":"Doris","sql":"SELECT ...","checks":{"syntax":true,"catalog_schema":true,"partition_filter":true},"ready_to_execute":true}
+
+event: gap.reported
+data: {"gap_id":"GAP-24","missing_terms":["代码共享航段联运分摊毛利"],"message":"A/B/C 区缺少对应计算公式，已自动登记缺口，拒绝猜测编造 SQL"}
+
+event: message.delta
+data: {"delta":"根据 A 区《航空出票与销售额口径规范》与 C 区审定指标..."}
+
+event: run.completed
+data: {"message_id":"msg_09","token_usage":{"input":3420,"output":618}}
+```
+
+### 2.5 A/B/C 三区知识资产与血缘中心 (`/api/v1/knowledge`)
+
+| 方法 | 路径 | 权限码 | 功能描述与核心入参/出参 |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/v1/knowledge/{project_id}/zone-a/tree` | `knowledge:assets` | 获取 A 区多级业务文档目录树与五态统计（`synced`, `migrating`, `verify_warning`, `pending`, `failed`） |
+| `POST` | `/api/v1/knowledge/{project_id}/zone-a/documents` | `knowledge:assets` | 上传或更新 A 区 Markdown/PDF/Word 业务规范文档，自动入队双模型（生成+校验）结构化切片任务 |
+| `GET` | `/api/v1/knowledge/{project_id}/zone-a/documents/{doc_id}` | `knowledge:assets` | 读取 A 区文档原文（带行号与章节锚点）与右侧双模型提取的结构化规则对照视图 |
+| `GET` | `/api/v1/knowledge/{project_id}/zone-a/migration-tasks` | `knowledge:assets` | 分页查看 A 区双模型结构化迁移任务流水与校验差异详情 |
+| `POST` | `/api/v1/knowledge/{project_id}/zone-a/migration-tasks/{task_id}/retry` | `knowledge:assets` | 重新触发指定文档的双模型生成与交叉校验 |
+| `GET` | `/api/v1/knowledge/{project_id}/zone-b/catalog-tree` | `knowledge:assets` | 获取 B 区 `catalog.database.table` 三段式物理表目录树及分层标签（DWS/DWD/DIM/ADS） |
+| `GET` | `/api/v1/knowledge/{project_id}/zone-b/tables/{table_fqn}` | `knowledge:assets` | 获取单表 B1（`*.ossie.yaml` 表结构与低基数枚举内联）、B2（`lineage.json` 上下游表与字段级血缘）、B3（`etl_task.sql` 调度加工逻辑）三件套详情 |
+| `GET` | `/api/v1/knowledge/{project_id}/zone-b/tables/{table_fqn}/lineage-graph` | `knowledge:assets` | 查询指定表或具体字段的上游/下游多跳字段级血缘拓扑节点与边集 |
+| `GET` | `/api/v1/knowledge/{project_id}/zone-c/files` | `knowledge:assets` | 获取 C 区 Git 多目录 YAML 文件树（`ontology/`, `semantic/`, `overrides/`, 规范模板 `templates/`） |
+| `GET` | `/api/v1/knowledge/{project_id}/zone-c/entities` | `knowledge:assets` | 分页检索 C 区本体概念（`SDAConcept`）与语义指标（`MetricDefinition`）台账及 `MAPS_TO` B 区物理字段绑定关系 |
+| `PUT` | `/api/v1/knowledge/{project_id}/zone-c/files` | `knowledge:assets` | 在线保存或新建 C 区 YAML 文件（执行 Schema 强校验并提交 Git commit）。入参：`{ file_path, yaml_content, commit_message }` |
+| `GET` | `/api/v1/knowledge/{project_id}/export/ossie` | `knowledge:assets` | 导出当前项目知识代为标准 Apache Ossie `0.3.0` YAML 归档包 |
+
+### 2.6 双轨知识构建与 DTB 定时拉取 (`/api/v1/builds`)
+
+| 方法 | 路径 | 权限码 | 功能描述与核心入参/出参 |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/v1/builds/{project_id}/jobs` | `builds:manage` | 分页获取构建任务历史、当前互斥锁状态以及生效中的快照版本号 |
+| `POST` | `/api/v1/builds/{project_id}/jobs` | `builds:manage` | 触发知识构建流水线（源目录文件哈希增量构建或全量重灌 `Neo4j` + `Milvus`）。入参：`{ mode: "incremental" \| "full", trigger_reason }` |
+| `POST` | `/api/v1/builds/{project_id}/snapshots/{snapshot_id}/rollback` | `builds:manage` | 一键将当前项目的 Neo4j 图库与 Milvus 向量集合原子切换回滚至指定历史构建快照 |
+| `GET` | `/api/v1/builds/{project_id}/dtb-pull` | `builds:manage` | 获取 B 区 DTB 元数据/血缘定时拉取 Cron 配置与历史拉取批次记录 |
+| `PUT` | `/api/v1/builds/{project_id}/dtb-pull/config` | `builds:manage` | 更新 DTB 定时同步配置。入参：`{ enabled, cron_expr, catalog_whitelist[], include_lineage, sync_dim_index }` |
+| `POST` | `/api/v1/builds/{project_id}/dtb-pull/trigger` | `builds:manage` | 立即手动触发一次 DTB 元数据快照拉取（拉取变更后按配置自动串接增量构建） |
+
+### 2.7 Neo4j / Milvus 联合检索调试台 (`/api/v1/retrieval`)
+
+| 方法 | 路径 | 权限码 | 功能描述与核心入参/出参 |
+| :--- | :--- | :--- | :--- |
+| `POST` | `/api/v1/retrieval/{project_id}/debug-search` | `retrieval:debug` | 在线调试四路融合检索并输出分路召回得分与 Rerank 重排明细。入参：`{ query, channels: ["c_graph","neo4j_bm25","milvus_vector","dim_values"], top_k, rerank_enabled }`；出参包含每条命中项的原始路得分、Rerank 分、图谱一跳关联路径及原文片段 |
+
+### 2.8 四路知识蒸馏审校与在线编辑模块 (`/api/v1/distillation`)
+
+四路蒸馏通道统一共享一套编辑与审批数据结构，通过路径参数 `{channel}` 区分：
+- `conversation`：通道 ① 对话自主演化沉淀
+- `coldstart`：通道 ② 历史 SQL 冷启动发现
+- `correction`：通道 ③ 用户就地纠错提案
+- `gaps`：通道 ④ 在线问数 MCP 自动上报知识缺口
+
+| 方法 | 路径 | 权限码 | 功能描述与核心入参/出参 |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/v1/distillation/{project_id}/{channel}/items` | `distill:manage` | 分页查询指定通道的提案/缺口列表。查询参数：`status: "all"\|"pending"\|"open"\|"approved"\|"rejected"`, `layer: "concept"\|"metric"`, `search`, `page`, `page_size` |
+| `POST` | `/api/v1/distillation/{project_id}/coldstart/scan` | `distill:manage` | 上传或抽取历史高频查询 SQL 批次，使用平台 SK 聚类挖掘高频隐式概念与派生指标草案 |
+| `POST` | `/api/v1/distillation/{project_id}/conversation/extract` | `distill:manage` | 对近期完成澄清或追问修正的对话 Trace 执行平台 SK 增量蒸馏扫描 |
+| `PATCH` | `/api/v1/distillation/{project_id}/{channel}/items/{item_id}/draft` | `distill:manage` | **四路通用审核内容草稿编辑保存**（支持结构化表单与 YAML 源码双向同步）。入参见下方 `CZoneDistillPatchDraft` 结构；标记 `draft_edited: true`，跨翻页与批量审批持久化保留 |
+| `POST` | `/api/v1/distillation/{project_id}/{channel}/items/{item_id}/re-reason` | `distill:manage` | **四路通用审校提示 AI 重生成**。入参：`{ expert_hint }`；后台调用平台管理员 SK 结合 B/C 区上下文重写结构化字段与完整 YAML 初稿 |
+| `POST` | `/api/v1/distillation/{project_id}/{channel}/items/{item_id}/reset-draft` | `distill:manage` | 将人工修改过的审核草稿重置回平台 SK 初始推理快照 |
+| `POST` | `/api/v1/distillation/{project_id}/{channel}/items/{item_id}/decision` | `distill:manage` | 单条批准或驳回。入参：`{ decision: "approved" \| "rejected", patch_override?, reject_reason? }`；批准后自动写入 `c_zone/` Git 仓库（绝不篡改 A 区只读原文档）并入队增量构建，驳回后写入防重提语义指纹库 |
+| `POST` | `/api/v1/distillation/{project_id}/{channel}/batch-decision` | `distill:manage` | 批量批准或驳回勾选条目（自动消费各条目已保存的 `draft_edited` 人工编辑稿）。入参：`{ item_ids[], decision: "approved" \| "rejected" }` |
+| `POST` | `/api/v1/distillation/{project_id}/{channel}/items/{item_id}/reopen` | `distill:manage` | 将已批准或已驳回条目重新解锁恢复为待审可编辑状态，供二次修订后重新提交构建 |
+
+#### 四路蒸馏统一编辑载荷 Schema (`CZoneDistillPatchDraft`)
+
+```json
+{
+  "layer": "metric",
+  "op": "modify",
+  "yaml_file": "semantic/air_sales_metrics.yaml",
+  "entity_ref": "metric:air__net_sales_amt",
+  "name": "net_sales_amt",
+  "display_name": "航空净销售额（剔除税费与退票）",
+  "description": "统计期内已出票且扣除全额退票、机场建设费与燃油附加费后的净票面销售金额。",
+  "synonyms": ["净票款收入", "税前净销售额"],
+  "boundary_notes": [
+    "day_num 必带分区过滤",
+    "order_status IN ('ISSUED', 'PARTIAL_REFUND')"
+  ],
+  "expr_sql": "ROUND(SUM(ticket_price_amt - refund_amt), 2)",
+  "b_table": "hive.air_dw.dws_air_ticket_sales_1d",
+  "b_column": "net_sales_amt",
+  "yaml_after": "layer: semantic\nentity_kind: MetricDefinition\n..."
+}
+```
+
+### 2.9 效果评估题集与点赞历史成功工单库 (`/api/v1/eval` & `/api/v1/tickets`)
+
+| 方法 | 路径 | 权限码 | 功能描述与核心入参/出参 |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/v1/eval/{project_id}/cases` | `eval:manage` | 分页查询人工问答评测基准题集（含标准问题、期望命中 A/B/C 证据、金标 SQL 及预期结果特征） |
+| `POST` | `/api/v1/eval/{project_id}/cases` | `eval:manage` | 新增或批量导入评测用例 |
+| `PUT` | `/api/v1/eval/{project_id}/cases/{case_id}` | `eval:manage` | 编辑评测用例金标口径或启停状态 |
+| `POST` | `/api/v1/eval/{project_id}/runs` | `eval:manage` | 发起批量回归评测任务。入参：`{ agent_runner, model_id, case_ids[]? }`；输出证据召回率（Recall@K）、口径澄清准确率与 SQL 结果一致率 |
+| `GET` | `/api/v1/eval/{project_id}/runs/{run_id}` | `eval:manage` | 查看单次评测报告明细与失败用例逐题对比 Diff |
+| `GET` | `/api/v1/tickets/{project_id}` | `eval:manage` | 分页检索用户点赞收录的历史成功工单库（支持作为 Few-Shot 相似案例被 `search_knowledge` 召回） |
+| `POST` | `/api/v1/tickets/{project_id}/{ticket_id}/promote-to-eval` | `eval:manage` | 将高质量点赞工单一键转化为正式评测基准题 |
+| `DELETE` | `/api/v1/tickets/{project_id}/{ticket_id}` | `eval:manage` | 从成功工单库移除过期口径工单 |
+
+### 2.10 平台全局管理、基础设施与合规审计台账 (`/api/v1/admin`)
+
+| 方法 | 路径 | 权限码 | 功能描述与核心入参/出参 |
+| :--- | :--- | :--- | :--- |
+| `PUT` | `/api/v1/admin/password` | `admin:platform` | 修改系统管理员本地登录密码。入参：`{ old_password, new_password }` |
+| `PUT` | `/api/v1/admin/platform-sk` | `admin:platform` | 配置后台蒸馏与 A 区双模型迁移专用的平台管理员 `Platform SK`、网关地址与默认蒸馏/校验模型 |
+| `GET` | `/api/v1/admin/agent-runners` | `admin:platform` | 获取平台注册的通用 Agent 运行器列表（内置 `pi`, `claude code`, `codex` 及动态注册的自定义 NPM Agent 包） |
+| `POST` | `/api/v1/admin/agent-runners` | `admin:platform` | 动态注册新的 NPM Agent CLI 包并指定协议兼容族与默认勾选模型池 |
+| `PATCH` | `/api/v1/admin/agent-runners/{agent_id}` | `admin:platform` | 升级 Agent NPM 版本号、启停状态或修改管理员默认推荐模型勾选集 |
+| `POST` | `/api/v1/admin/litellm/models/{model_id}/probe` | `admin:platform` | 向网关发送轻量实测探测请求，自动校准模型视觉输入（Vision）与思考强度档位支持能力 |
+| `GET` | `/api/v1/admin/infra/services` | `admin:platform` | 获取底层基础设施列表（`Embedding`, `Rerank`, `Milvus`, `Neo4j`, `Langfuse`）地址、参数摘要、脱敏凭据与健康延迟状态（对应设置页 Tab ⑤） |
+| `PUT` | `/api/v1/admin/infra/services/{service_id}` | `admin:platform` | 修改指定基础设施的连接 Endpoint、索引参数与访问密钥 |
+| `POST` | `/api/v1/admin/infra/services/{service_id}/healthcheck` | `admin:platform` | 触发单个底层服务连通性与读写延迟实测探测 |
+| `GET` | `/api/v1/admin/audit-logs` | `admin:platform` | 分页检索全平台「在线取数执行/下载」与「IAM 权限变更」双类合规审计台账（对应设置页 Tab ⑥）。查询参数：`category: "all"\|"query"\|"iam"`, `project_id`, `actor`, `search`, `page`, `page_size` |
+| `GET` | `/api/v1/admin/audit-logs/export` | `admin:platform` | 导出合规审计台账 CSV 报表 |
+
+## 3. MCP Server 工具集完整契约清单 (`/mcp/{project_id}`)
+
+Semantica DataAgent 不定制魔改通用 Agent 内核，而是将全部数仓知识检索、血缘追踪、口径澄清、SQL 语法/元数据/分区三重校验、安全只读取数与缺口上报能力封装为标准 **MCP (Model Context Protocol) Streamable HTTP 服务**。在线 K8s 会话沙箱与本地终端（如 `claude mcp add --transport http`）连接完全相同的 MCP 契约。
+
+### 3.1 MCP 工具全景与项目类型可用性矩阵
+
+| 序号 | MCP 工具名 (`name`) | 职责分类 | `warehouse` (A+B+C 数仓项目) | `knowledge_only` (仅 A+C 知识项目) | 幂等/副作用属性 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 1 | `search_knowledge` | 四路融合知识检索 | 支持（C + A + B + 成功工单） | 支持（仅 C + A + 成功工单） | 只读幂等 |
+| 2 | `read_knowledge_doc` | 读取 A 区章节原文或 C 区完整 YAML | 支持 | 支持 | 只读幂等 |
+| 3 | `describe_tables` | 读取 B1 物理表 Schema、分区键与 C 区映射 | 支持 | 禁用（返回 `PROJECT_NO_WAREHOUSE_ZONE`） | 只读幂等 |
+| 4 | `lookup_dim_values` | 检索维度枚举值及业务词转物理码值 | 支持（B1 内联 + Neo4j 维表索引） | 仅检索 C 区概念同义词表 | 只读幂等 |
+| 5 | `trace_lineage` | 查询 B2/B3 表级与字段级上下游加工血缘 | 支持 | 禁用 | 只读幂等 |
+| 6 | `sample_table_data` | 最新分区小样本数据探查（`LIMIT <= 20`） | 支持（透传个人 `DTB Dev Key`） | 禁用 | 只读（记入审计） |
+| 7 | `request_clarification` | 多口径歧义挂起并发起用户点选澄清卡片 | 支持 | 支持 | 会话挂起交互 |
+| 8 | `validate_sql` | `sqlglot` 语法 + 三段表字段 + 分区过滤三重校验 | 支持（`Doris` / `Presto`） | 禁用 | 只读幂等 |
+| 9 | `execute_query` | 执行已校验只读 SQL 并将全量结果落盘至工作区文件 | 支持（需用户确认 + 个人 `DTB Dev Key`） | 禁用 | 只读取数（记入合规台账） |
+| 10 | `report_knowledge_gap` | 证据不足时拒绝盲猜并自动上报知识缺口 | 支持（入通道 ④ 待审队列） | 支持（入通道 ④ 待审队列） | 写入待审缺口记录 |
+
+### 3.2 各 MCP 工具 JSON Schema 详细契约
+
+#### 工具 1：`search_knowledge`（四路混合知识与案例检索）
+
+- **用途**：收到任何业务指标、口径、表结构或取数提问时的**首调必选工具**。并行检索隔离图库 `sda_<project_id>` 中的 C 区本体概念/语义指标、A 区业务规范切块（BM25 + Milvus 向量双路）以及 B 区物理表摘要与历史点赞金标工单，经 Cross-Encoder Rerank 后按 `C > A > B` 权威优先级返回。
+- **`inputSchema`**：
+
+```json
+{
+  "type": "object",
+  "required": ["query"],
+  "properties": {
+    "query": {
+      "type": "string",
+      "description": "提炼后的核心检索词，建议同时包含业务指标名、筛选维度与统计主体，例如：'安卓端 承运人 净出票量 净销售额'"
+    },
+    "zones": {
+      "type": "array",
+      "items": { "type": "string", "enum": ["C", "A", "B", "TICKETS"] },
+      "default": ["C", "A", "B", "TICKETS"],
+      "description": "限定检索的知识分区；仅 A+C 项目会自动忽略 B 区"
+    },
+    "top_k": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 20,
+      "default": 8
+    }
+  }
+}
+```
+
+- **`outputSchema` 核心结构**：
+
+```json
+{
+  "project_id": "default",
+  "project_type": "warehouse",
+  "c_zone_hits": [
+    {
+      "entity_ref": "metric:air__net_sales_amt",
+      "entity_kind": "MetricDefinition",
+      "display_name": "净销售额",
+      "description": "出票票面金额扣除退票金额，不含机场建设费与燃油附加费",
+      "yaml_file": "c_zone/semantic/air_sales_metrics.yaml",
+      "dialect_expressions": { "doris": "ROUND(SUM(net_sales_amt), 2)" },
+      "required_filters": ["day_num 分区必选"],
+      "base_table_refs": ["hive.air_dw.dws_air_ticket_sales_1d"],
+      "rerank_score": 0.97
+    }
+  ],
+  "ambiguity_candidates": [
+    {
+      "term": "承运人",
+      "candidates": [
+        { "entity_ref": "concept:air__plating_carrier", "column": "plating_carrier", "display_name": "出票承运人", "is_default_for": "财务/销售结算口径" },
+        { "entity_ref": "concept:air__main_carrier", "column": "main_carrier", "display_name": "主飞承运人", "is_default_for": "航线实际执飞运力口径" }
+      ]
+    }
+  ],
+  "a_zone_chunks": [
+    {
+      "doc_id": "adoc-1",
+      "file_path": "quick_base/air/航空出票与销售额口径规范.md",
+      "anchor": "s1",
+      "line_range": "L12-L24",
+      "snippet": "第十五条：财务及销售看板统计承运人默认采用出票承运人(plating_carrier)；航线运力分析采用主飞承运人(main_carrier)。",
+      "rerank_score": 0.94
+    }
+  ],
+  "b_zone_tables": [
+    {
+      "table_fqn": "hive.air_dw.dws_air_ticket_sales_1d",
+      "layer": "DWS",
+      "grain": "每日·承运人·终端类型·舱位汇总",
+      "partition_columns": ["day_num"],
+      "score": 0.91
+    }
+  ],
+  "similar_tickets": [
+    {
+      "ticket_id": "TKT-108",
+      "question": "上月 iOS 端前十大出票航司净销售额",
+      "verified_dialect": "Doris",
+      "verified_sql": "SELECT plating_carrier, ROUND(SUM(net_sales_amt), 2) ..."
+    }
+  ]
+}
+```
+
+#### 工具 2：`read_knowledge_doc`（精读 A 区文档章节与 C 区完整 YAML）
+
+- **用途**：当 `search_knowledge` 返回的摘要切块存在上下文截断或复杂边界条款时，按文档路径与锚点/行号范围读取完整上下文。
+- **`inputSchema`**：
+
+```json
+{
+  "type": "object",
+  "required": ["zone", "path"],
+  "properties": {
+    "zone": { "type": "string", "enum": ["A", "C"] },
+    "path": { "type": "string", "description": "例如 'quick_base/air/航空出票与销售额口径规范.md' 或 'c_zone/semantic/air_sales_metrics.yaml'" },
+    "anchor": { "type": "string", "description": "可选章节锚点 ID，如 's1'" },
+    "start_line": { "type": "integer", "minimum": 1 },
+    "end_line": { "type": "integer", "minimum": 1 }
+  }
+}
+```
+
+#### 工具 3：`describe_tables`（读取 B1 物理表精确定义与 C 区语义绑定）
+
+- **用途**：编写任何 SQL 前，核实三段式表名（`catalog.database.table`）的完整字段列表、数据类型、分区列约束、表粒度（防关联膨胀）及低基数内联枚举值。
+- **`inputSchema`**：
+
+```json
+{
+  "type": "object",
+  "required": ["table_fqns"],
+  "properties": {
+    "table_fqns": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 10,
+      "items": { "type": "string" },
+      "description": "三段式物理表全限定名数组，如 ['hive.air_dw.dws_air_ticket_sales_1d']"
+    }
+  }
+}
+```
+
+- **`outputSchema` 核心字段**：每张表返回 `table_fqn`、`comment`、`grain`、`partition_columns[]`（含格式说明如 `YYYYMMDD` 与必选标记）、`columns[{ name, data_type, comment, inline_enum_values?, mapped_c_refs[] }]` 以及 `recommended_join_keys[]`。
+
+#### 工具 4：`lookup_dim_values`（维度枚举值归一化映射）
+
+- **用途**：严禁凭猜测在 SQL `WHERE` 子句硬编码中文或大小写不明的字符串（如把“安卓”猜成 `'Android'` 或 `'安卓'`）。调用本工具检索 B1 内联低基数枚举或 Neo4j 高基数维表全文索引，获取精确物理码值。
+- **`inputSchema`**：
+
+```json
+{
+  "type": "object",
+  "required": ["keyword"],
+  "properties": {
+    "keyword": { "type": "string", "description": "用户提问中的自然语言维度词，如 '安卓'、'国航'、'国际航线'" },
+    "table_fqn": { "type": "string", "description": "可选限定物理事实表或维表名" },
+    "column_name": { "type": "string", "description": "可选限定字段名，如 'os_type' 或 'plating_carrier'" },
+    "top_k": { "type": "integer", "default": 10 }
+  }
+}
+```
+
+- **`outputSchema` 示例**：
+
+```json
+{
+  "matches": [
+    {
+      "table_fqn": "hive.air_dw.dws_air_ticket_sales_1d",
+      "column_name": "os_type",
+      "physical_value": "android",
+      "display_label": "安卓客户端 (Android App)",
+      "source": "b1_inline_enum",
+      "confidence": 1.0
+    }
+  ]
+}
+```
+
+#### 工具 5：`trace_lineage`（B2/B3 表级与字段级加工血缘追踪）
+
+- **用途**：回答“某指标/字段是怎么加工出来的”“上游依赖哪张 DWD/ODS 表”“每天几点产出”或排查数据异常时调用。
+- **`inputSchema`**：
+
+```json
+{
+  "type": "object",
+  "required": ["table_fqn"],
+  "properties": {
+    "table_fqn": { "type": "string" },
+    "column_name": { "type": "string", "description": "可选：指定具体字段名以精确追踪字段级转换表达式" },
+    "direction": { "type": "string", "enum": ["upstream", "downstream", "both"], "default": "upstream" },
+    "depth": { "type": "integer", "minimum": 1, "maximum": 5, "default": 2 },
+    "include_etl_sql": { "type": "boolean", "default": true, "description": "是否附带 B3 etl_task.sql 中的核心加工 SQL 片段与调度 Cron" }
+  }
+}
+```
+
+#### 工具 6：`sample_table_data`（最新分区安全只读探查取样）
+
+- **用途**：当字段格式（如日期字符串格式、复合 JSON 字段结构）在元数据中不够直观时，自动附加最新分区过滤执行 `LIMIT <= 20` 的只读探查。
+- **`inputSchema`**：
+
+```json
+{
+  "type": "object",
+  "required": ["table_fqn"],
+  "properties": {
+    "table_fqn": { "type": "string" },
+    "columns": { "type": "array", "items": { "type": "string" }, "maxItems": 15 },
+    "limit": { "type": "integer", "minimum": 1, "maximum": 20, "default": 5 }
+  }
+}
+```
+
+#### 工具 7：`request_clarification`（多口径歧义挂起与结构化澄清卡片）
+
+- **用途**：当检索发现同一业务词映射多个互斥物理字段/指标（例如“承运人”同时对应 `plating_carrier` 与 `main_carrier`，“销售额”同时对应含税 GMV 与剔税净销售额）且用户未明确指定时，**必须调用此工具挂起当前轮次**，向前端渲染可点选的证据澄清卡片。
+- **`inputSchema`**：
+
+```json
+{
+  "type": "object",
+  "required": ["question", "options"],
+  "properties": {
+    "question": { "type": "string", "description": "简明扼要的口径澄清问题标题" },
+    "options": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 5,
+      "items": {
+        "type": "object",
+        "required": ["key", "title", "description", "evidence_ref"],
+        "properties": {
+          "key": { "type": "string", "description": "选项唯一标识，如字段名或实体 ref" },
+          "title": { "type": "string", "description": "展示标题，如 '出票承运人 plating_carrier'" },
+          "badge": { "type": "string", "description": "可选业务场景标签，如 '财务/销售审定默认'" },
+          "description": { "type": "string", "description": "该口径的计算边界说明" },
+          "evidence_ref": { "type": "string", "description": "A 区或 C 区出处引用，如 '航空出票与销售额口径规范.md#L15'" }
+        }
+      }
+    }
+  }
+}
+```
+
+#### 工具 8：`validate_sql`（三重静态与元数据护栏校验）
+
+- **用途**：在向用户展示 SQL 或发起 `execute_query` 前**强制调用**。任何未经 `validate_sql` 返回 `valid: true` 的 SQL 严禁输出为定稿或执行。
+- **三重校验机制**：
+  1. `syntax_readonly`：基于 `sqlglot` 按目标方言（`Doris` / `Presto`）解析 AST，拦截一切 `INSERT/UPDATE/DELETE/DROP/ALTER` 等非只读语句及方言不兼容函数。
+  2. `catalog_schema`：逐一核对 AST 中引用的三段式表名（`catalog.db.table`）与所有字段名在当前项目 B1 元数据中真实存在。
+  3. `partition_filter`：核对分区大表（如含 `day_num` / `month_num` / `dt` 的事实表）是否在 `WHERE` 子句中包含有效的分区裁剪谓词，防止全表扫描事故。
+- **`inputSchema`**：
+
+```json
+{
+  "type": "object",
+  "required": ["sql", "dialect"],
+  "properties": {
+    "sql": { "type": "string" },
+    "dialect": { "type": "string", "enum": ["Doris", "Presto"] }
+  }
+}
+```
+
+- **`outputSchema`**：
+
+```json
+{
+  "valid": true,
+  "dialect": "Doris",
+  "normalized_sql": "SELECT ...",
+  "checks": {
+    "syntax_readonly": { "passed": true, "detail": "sqlglot Doris AST 解析通过，纯只读 SELECT" },
+    "catalog_schema": { "passed": true, "tables_verified": ["hive.air_dw.dws_air_ticket_sales_1d"], "missing_objects": [] },
+    "partition_filter": { "passed": true, "partitions_pruned": ["day_num BETWEEN '20261101' AND '20261130'"] }
+  },
+  "errors": []
+}
+```
+
+#### 工具 9：`execute_query`（两步确认只读取数与全量结果文件落盘）
+
+- **用途**：仅在 `validate_sql` 通过且获得用户确认（或处于已授权取数流）后调用。使用调用者绑定的个人 `DTB Dev Key` 执行只读查询。
+- **核心架构约束（防上下文爆炸）**：完整查询结果集由 MCP 执行网关**直接流式落盘至会话沙箱工作区文件**（`/workspace/results/<query_exec_id>.csv` 与 `.parquet`，同时支持前端一键下载完整 `.xlsx` / `.csv` / `.json`）。工具返回值仅包含落盘文件路径、总行数、列类型与前 20 行极简样本，Agent 如需对数千/数万行全量结果做统计分组、集中度（如 CR3）或异常检测，必须在沙箱中运行 Python 分析脚本读取该本地结果文件，严禁把全量原始行塞入 LLM 上下文。
+- **`inputSchema`**：
+
+```json
+{
+  "type": "object",
+  "required": ["sql", "dialect"],
+  "properties": {
+    "sql": { "type": "string", "description": "必须已通过 validate_sql 校验的只读 SQL" },
+    "dialect": { "type": "string", "enum": ["Doris", "Presto"] },
+    "export_filename_stem": { "type": "string", "description": "用于生成用户下载文件名的语义前缀，如 'android_top5_carriers_nov'" }
+  }
+}
+```
+
+- **`outputSchema`**：
+
+```json
+{
+  "query_exec_id": "qexec_20261212_8841a",
+  "status": "succeeded",
+  "elapsed_ms": 412,
+  "total_rows": 5,
+  "workspace_result_csv": "/workspace/results/qexec_20261212_8841a.csv",
+  "workspace_result_parquet": "/workspace/results/qexec_20261212_8841a.parquet",
+  "columns": [
+    { "name": "carrier_code", "type": "VARCHAR" },
+    { "name": "net_ticket_cnt", "type": "BIGINT" },
+    { "name": "net_sales_amt", "type": "DECIMAL(18,2)" }
+  ],
+  "preview_rows": [
+    { "carrier_code": "CA (中国国航)", "net_ticket_cnt": 1352700, "net_sales_amt": 1148620400.00 }
+  ],
+  "audit_log_id": "aud_q_90214"
+}
+```
+
+#### 工具 10：`report_knowledge_gap`（证据缺失自动上报与防幻觉兜底）
+
+- **用途**：当遍历 `search_knowledge`、`read_knowledge_doc` 与 `describe_tables` 后，确认当前项目的 A/B/C 区缺少用户所问指标的计算公式、业务口径边界或物理支撑字段时，**绝对禁止凭大模型通用常识猜测编造 SQL**。必须调用此工具登记知识缺口，后台将自动使用平台管理员 SK 生成待审 C 区 YAML 补丁初稿并推入「蒸馏通道 ④ · 知识缺口补全」审批队列。
+- **`inputSchema`**：
+
+```json
+{
+  "type": "object",
+  "required": ["user_question", "missing_concepts", "searched_scope"],
+  "properties": {
+    "user_question": { "type": "string", "description": "触发缺口的原始用户问题" },
+    "missing_concepts": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "type": "string" },
+      "description": "缺失口径定义或物理映射的具体术语/指标列表"
+    },
+    "searched_scope": {
+      "type": "string",
+      "description": "已检索过的表名、文档与关键词摘要，便于数据工程师复核"
+    },
+    "candidate_b_tables": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "可选：已检索到可能相关但无法确认口径的候选 B 区物理表"
+    }
+  }
+}
+```
+
+- **`outputSchema`**：
+
+```json
+{
+  "gap_id": "GAP-25",
+  "channel": "gaps",
+  "status": "open",
+  "auto_draft_triggered": true,
+  "user_facing_notice": "已登记至知识缺口队列 GAP-25，待知识维护者审校补全 C 区 YAML 后即可生效。"
+}
+```
