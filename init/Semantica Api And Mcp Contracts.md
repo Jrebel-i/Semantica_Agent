@@ -199,6 +199,8 @@ data: {"message_id":"msg_09","token_usage":{"input":3420,"output":618}}
 | `PUT` | `/api/v1/builds/{project_id}/dtb-pull/config` | `builds:manage` | 更新 DTB 定时同步配置。入参：`{ enabled, cron_expr, catalog_whitelist[], include_lineage, sync_dim_index }` |
 | `POST` | `/api/v1/builds/{project_id}/dtb-pull/trigger` | `builds:manage` | 立即手动触发一次 DTB 元数据快照拉取（拉取变更后按配置自动串接增量构建） |
 
+**差异读视图设计**　`dtb-pull` 区分采集结果、完整性和候选批次。`jobs` 可按作业定位 [BZoneDiffReport](../docs/snapshot-alignment.md)，建议通过可选的 `job_id / risk / cursor` 读取报告摘要与分页条目。只有完整、可比的批次才有删除差异。隔离与执行准入按当前权限、绑定证明及即时禁用集复核，回滚也适用。S11 在修订证据中记录对齐来源，不改工具签名。
+
 ### 2.7 Neo4j / Milvus 联合检索调试台 (`/api/v1/retrieval`)
 
 | 方法 | 路径 | 权限码 | 功能描述与核心入参/出参 |

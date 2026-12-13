@@ -4,6 +4,8 @@
 
 **前端设计以当前[松绿版工作台](../../init/semantica_dataagent.html)为准。** 开发与评审共用[前端设计指引](../frontend-design.md)，[个人设置](../../init/semantica_dataagent.html#settings)的交互细节见 [S03](03-workspace.md)。
 
+跨模块设计见[快照差异与 B-C 双向对齐](../snapshot-alignment.md)，覆盖 S04–S11 和 S14。
+
 架构与接口从 `92c5f8b` 演进，C 区按[三层设计](../../init/c_zone/README.md)细化。开发时核对当前的[总体架构](../../init/Semantica%20System%20Architecture.md)、[契约](../../init/Semantica%20Api%20And%20Mcp%20Contracts.md)、[运行时规则](../../init/Agents.md)和[检索技能](../../init/Skill.md)。执行时核对本仓库[最新工程约束](../code-standards.md)与后续决策。已确认事项见 [ADR 0001](../adr/0001-modular-monolith.md)。其余新增接口与未决事项为建议，10 个 MCP 工具保持不变。旧项目只作[接入参考](../legacy-integrations.md)和[交互回归参考](../ui-implementation-review.md)。
 
 开发任务按[主 Issue 与子任务依赖表](tickets.md)推进。模块编号用于查找设计，表中的前置任务决定开工顺序。

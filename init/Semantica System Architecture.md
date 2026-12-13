@@ -145,6 +145,8 @@ sequenceDiagram
 
 ## 3. A/B/C 三区知识资产与四路知识蒸馏演进闭环图
 
+[快照差异与双向对齐](../docs/snapshot-alignment.md)通过现有模块传递清单、证据与修订。B 全量采集后按影响范围增量构建，A/C 与 B 互找候选，复用 S11 审校。全局条件通过后一次发布完整读视图和隔离清单，执行前仍复核真实仓库。
+
 以下数据流图展示平台如何在**绝不污染或篡改 A 区原始业务规范文档**与 **B 区底层物理数仓快照**的前提下，将日常对话、历史 SQL、用户纠错与知识缺口全部收敛为 **C 区 Git 版本化 YAML 资产**，实现知识的持续自我进化：
 
 ```mermaid
@@ -177,13 +179,14 @@ flowchart LR
     end
 
     A_DOC --> DUAL_LLM --> A_STORE
-    B_DTB --> B_STORE
+    B_DTB -->|"完整授权清单"| B_STORE
+    A_STORE -.->|"术语及证据变更"| PLAT_SK
+    B_STORE -.->|"字段差异与脱敏投影"| PLAT_SK
 
     CH1 --> PLAT_SK
     CH2 --> PLAT_SK
     CH3 --> PLAT_SK
     CH4 --> PLAT_SK
-    B_STORE -.->|"提供物理表字段参考"| PLAT_SK
     C_STORE -.->|"提供变更前 Before 基线"| PLAT_SK
 
     DUAL_LLM -.->|"结构化候选需人工批准"| EDITOR
@@ -192,7 +195,7 @@ flowchart LR
     EDITOR -->|"按编辑内容批准入库 (生成 Git Commit)"| C_STORE
 
     A_STORE --> QUEUE
-    B_STORE --> QUEUE
+    B_STORE -->|"对比生效 B，重验依赖与隔离范围"| QUEUE
     C_STORE --> QUEUE
     QUEUE --> GRAPH_VEC
 ```
