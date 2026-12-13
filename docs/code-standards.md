@@ -22,7 +22,7 @@
 - **数据库**：Neo4j 5（Multi-DB）、Milvus 2.4、PostgreSQL（迁移用 Alembic）
 - **队列与异步**：Celery 调度与执行，Redis 作为消息代理，PostgreSQL 持久化任务状态
 - **模型网关**：LiteLLM；可观测：Langfuse v3
-- **容器**：Docker + Kubernetes（生产），本地开发直接启动进程
+- **容器**：本地开发直接启动进程，无需安装 Docker。所有 Docker 操作通过 SSH 在获授权的远程构建节点执行。Kubernetes 部署流程见 [S14](specs/14-release.md)。
 
 ## 守护测试
 
