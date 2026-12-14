@@ -12,15 +12,20 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { RequestGenerationGuard } from '../lib/apiClient';
 import {
   changeAdminPassword,
+  fetchAgentRunners,
   fetchInfraServices,
+  fetchModelCapabilities,
   fetchPlatformSkConfig,
   runInfraServiceHealthcheck,
   updateInfraService,
   updatePlatformSkConfig,
+  type AgentRunnerItem,
   type InfraServiceItem,
+  type ModelCapabilityItem,
   type PlatformSkConfigData,
 } from '../lib/operationsApi';
 import { AccessibleModal } from './AccessibleModal';
+import { AgentRunnersModelsSection } from './AgentRunnersModelsSection';
 import { RequestStateView } from './RequestStateView';
 
 type SecretAction = 'keep' | 'replace' | 'clear';
@@ -59,6 +64,8 @@ export function PlatformAdminPanel({
 }: PlatformAdminPanelProps) {
   const [platformConfig, setPlatformConfig] = useState<PlatformSkConfigData | null>(null);
   const [infraServices, setInfraServices] = useState<InfraServiceItem[]>([]);
+  const [agentRunners, setAgentRunners] = useState<AgentRunnerItem[]>([]);
+  const [modelCapabilities, setModelCapabilities] = useState<ModelCapabilityItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<{
     code: string;
@@ -106,30 +113,32 @@ export function PlatformAdminPanel({
     const { generation, signal } = guardRef.current.next();
     setLoading(true);
     setLoadError(null);
-    const [platRes, infraRes] = await Promise.all([
+    const [platRes, infraRes, runnersRes, capsRes] = await Promise.all([
       fetchPlatformSkConfig(signal),
       fetchInfraServices(signal),
+      fetchAgentRunners(signal),
+      fetchModelCapabilities(signal),
     ]);
-    if (!guardRef.current.isCurrent(generation) || platRes.aborted || infraRes.aborted) {
+    if (
+      !guardRef.current.isCurrent(generation) ||
+      platRes.aborted ||
+      infraRes.aborted ||
+      runnersRes.aborted ||
+      capsRes.aborted
+    ) {
       return;
     }
     setLoading(false);
 
-    if (platRes.kind === 'unauthorized') {
-      onUnauthorized?.({
-        code: platRes.code,
-        message: platRes.message,
-        requestId: platRes.requestId,
-      });
-      return;
-    }
-    if (infraRes.kind === 'unauthorized') {
-      onUnauthorized?.({
-        code: infraRes.code,
-        message: infraRes.message,
-        requestId: infraRes.requestId,
-      });
-      return;
+    for (const r of [platRes, infraRes, runnersRes, capsRes]) {
+      if (r.kind === 'unauthorized') {
+        onUnauthorized?.({
+          code: r.code,
+          message: r.message,
+          requestId: r.requestId,
+        });
+        return;
+      }
     }
     if (!platRes.ok || !platRes.data) {
       setLoadError({
@@ -149,14 +158,38 @@ export function PlatformAdminPanel({
       });
       return;
     }
+    if (!runnersRes.ok || !runnersRes.data) {
+      setLoadError({
+        code: runnersRes.code,
+        message: runnersRes.message,
+        requestId: runnersRes.requestId,
+        isForbidden: runnersRes.kind === 'forbidden',
+      });
+      return;
+    }
+    if (!capsRes.ok || !capsRes.data) {
+      setLoadError({
+        code: capsRes.code,
+        message: capsRes.message,
+        requestId: capsRes.requestId,
+        isForbidden: capsRes.kind === 'forbidden',
+      });
+      return;
+    }
 
     setPlatformConfig(platRes.data);
     syncPlatformForm(platRes.data);
     setInfraServices(infraRes.data.items ?? []);
+    setAgentRunners(runnersRes.data.items ?? []);
+    setModelCapabilities(capsRes.data.items ?? []);
   }, [onUnauthorized, syncPlatformForm]);
 
   useEffect(() => {
     void loadAll();
+    const guard = guardRef.current;
+    return () => {
+      guard.abort();
+    };
   }, [loadAll]);
 
   const handleChangePassword = async (event: FormEvent) => {
@@ -237,6 +270,10 @@ export function PlatformAdminPanel({
     }
     setPlatformConfig(res.data);
     syncPlatformForm(res.data);
+    const refreshedCaps = await fetchModelCapabilities();
+    if (refreshedCaps.ok && refreshedCaps.data) {
+      setModelCapabilities(refreshedCaps.data.items ?? []);
+    }
     setBanner({
       kind: 'ok',
       text: `Platform SK 与后台模型配置已保存（v${res.data.version}，密钥状态：${res.data.bound ? res.data.masked_key : '未绑定'}）。`,
@@ -505,7 +542,41 @@ export function PlatformAdminPanel({
         </div>
       </form>
 
-      {/* 2. Independent Infra Services & Isolated Health Probes */}
+      {/* 2. Agent Runners Registry & LiteLLM Model Capability Probes (S13.2) */}
+      <AgentRunnersModelsSection
+        runners={agentRunners}
+        capabilities={modelCapabilities}
+        platformConfigVersion={platformConfig?.version ?? 1}
+        onRunnerSaved={(updated) => {
+          setAgentRunners((prev) => {
+            const exists = prev.some((r) => r.agent_id === updated.agent_id);
+            return exists
+              ? prev.map((r) => (r.agent_id === updated.agent_id ? updated : r))
+              : [...prev, updated];
+          });
+        }}
+        onCapabilityUpdated={(snapshot) => {
+          setModelCapabilities((prev) => {
+            const exists = prev.some(
+              (c) =>
+                c.model_id === snapshot.model_id &&
+                c.gateway_base_url === snapshot.gateway_base_url,
+            );
+            return exists
+              ? prev.map((c) =>
+                  c.model_id === snapshot.model_id &&
+                  c.gateway_base_url === snapshot.gateway_base_url
+                    ? snapshot
+                    : c,
+                )
+              : [...prev, snapshot];
+          });
+        }}
+        onBanner={setBanner}
+        onUnauthorized={onUnauthorized}
+      />
+
+      {/* 3. Independent Infra Services & Isolated Health Probes */}
       <section data-testid="infra-services-section" className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">

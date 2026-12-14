@@ -28,6 +28,10 @@ from semantica_agent.modules.iam.router import router as iam_router
 from semantica_agent.modules.iam.usecases import ensure_builtin_roles
 from semantica_agent.modules.jobs.router import router as jobs_router
 from semantica_agent.modules.operations.healthcheck import HttpInfraHealthChecker
+from semantica_agent.modules.operations.probing import (
+    HttpAgentRunnerVerifier,
+    HttpLiteLlmModelProber,
+)
 from semantica_agent.modules.operations.router import router as operations_router
 from semantica_agent.modules.projects.provisioner import DatabaseBackedStorageProvisioner
 from semantica_agent.modules.projects.router import router as projects_router
@@ -165,6 +169,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.dingtalk_client = HttpDingTalkClient(resolved_settings)
     app.state.dtb_gateway_client = HttpDtbGatewayClient(resolved_settings)
     app.state.infra_health_checker = HttpInfraHealthChecker()
+    app.state.agent_runner_verifier = HttpAgentRunnerVerifier(
+        verify_url=resolved_settings.runner_verifier_url
+    )
+    app.state.model_capability_prober = HttpLiteLlmModelProber()
     app.state.zone_a_migration_client = HttpPlatformDualModelClient()
 
     register_request_context_middleware(app, resolved_settings.resolved_build_id)

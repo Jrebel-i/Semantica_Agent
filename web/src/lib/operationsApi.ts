@@ -7,6 +7,17 @@ export type UpdatePlatformSkConfigInput = components['schemas']['UpdatePlatformS
 export type InfraServiceItem = components['schemas']['InfraServiceItem'];
 export type InfraServicesListData = components['schemas']['InfraServicesListData'];
 export type UpdateInfraServiceInput = components['schemas']['UpdateInfraServiceInput'];
+export type AgentRunnerItem = components['schemas']['AgentRunnerItem'];
+export type AgentRunnersListData = components['schemas']['AgentRunnersListData'];
+export type CreateAgentRunnerInput = components['schemas']['CreateAgentRunnerInput'];
+export type UpdateAgentRunnerInput = components['schemas']['UpdateAgentRunnerInput'];
+export type VerifyAgentRunnerInput = components['schemas']['VerifyAgentRunnerInput'];
+export type AgentRunnerVerifyData = components['schemas']['AgentRunnerVerifyData'];
+export type ModelCapabilityItem = components['schemas']['ModelCapabilityItem'];
+export type ModelCapabilitiesListData = components['schemas']['ModelCapabilitiesListData'];
+export type ProbeModelCapabilityInput = components['schemas']['ProbeModelCapabilityInput'];
+export type ModelCapabilityProbeResultData =
+  components['schemas']['ModelCapabilityProbeResultData'];
 
 export async function changeAdminPassword(payload: {
   old_password: string;
@@ -65,6 +76,72 @@ export async function runInfraServiceHealthcheck(
     `/api/v1/admin/infra/services/${encodeURIComponent(serviceId)}/healthcheck`,
     {
       method: 'POST',
+    },
+  );
+}
+
+export async function fetchAgentRunners(
+  signal?: AbortSignal,
+): Promise<ApiResult<AgentRunnersListData>> {
+  return apiRequest<AgentRunnersListData>('/api/v1/admin/agent-runners', {
+    method: 'GET',
+    signal,
+  });
+}
+
+export async function createAgentRunner(
+  payload: CreateAgentRunnerInput,
+): Promise<ApiResult<AgentRunnerItem>> {
+  return apiRequest<AgentRunnerItem>('/api/v1/admin/agent-runners', {
+    method: 'POST',
+    body: payload,
+  });
+}
+
+export async function updateAgentRunner(
+  agentId: string,
+  payload: UpdateAgentRunnerInput,
+): Promise<ApiResult<AgentRunnerItem>> {
+  return apiRequest<AgentRunnerItem>(
+    `/api/v1/admin/agent-runners/${encodeURIComponent(agentId)}`,
+    {
+      method: 'PATCH',
+      body: payload,
+    },
+  );
+}
+
+export async function verifyAgentRunner(
+  agentId: string,
+  payload: VerifyAgentRunnerInput,
+): Promise<ApiResult<AgentRunnerVerifyData>> {
+  return apiRequest<AgentRunnerVerifyData>(
+    `/api/v1/admin/agent-runners/${encodeURIComponent(agentId)}/verify`,
+    {
+      method: 'POST',
+      body: payload,
+    },
+  );
+}
+
+export async function fetchModelCapabilities(
+  signal?: AbortSignal,
+): Promise<ApiResult<ModelCapabilitiesListData>> {
+  return apiRequest<ModelCapabilitiesListData>('/api/v1/admin/litellm/models/capabilities', {
+    method: 'GET',
+    signal,
+  });
+}
+
+export async function probeModelCapability(
+  modelId: string,
+  payload: ProbeModelCapabilityInput,
+): Promise<ApiResult<ModelCapabilityProbeResultData>> {
+  return apiRequest<ModelCapabilityProbeResultData>(
+    `/api/v1/admin/litellm/models/${encodeURIComponent(modelId)}/probe`,
+    {
+      method: 'POST',
+      body: payload,
     },
   );
 }

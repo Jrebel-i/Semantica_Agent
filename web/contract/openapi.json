@@ -62,6 +62,285 @@
         "title": "AdminLoginInput",
         "type": "object"
       },
+      "AgentRunnerItem": {
+        "description": "Serialized runner registry entry separating registration, candidate, and active readiness.",
+        "properties": {
+          "active_image_digest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Active Image Digest"
+          },
+          "active_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Active Version"
+          },
+          "agent_id": {
+            "title": "Agent Id",
+            "type": "string"
+          },
+          "builtin": {
+            "title": "Builtin",
+            "type": "boolean"
+          },
+          "candidate_image_digest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidate Image Digest"
+          },
+          "candidate_status": {
+            "enum": [
+              "unverified",
+              "pending_verification",
+              "ready",
+              "failed",
+              "unknown"
+            ],
+            "title": "Candidate Status",
+            "type": "string"
+          },
+          "candidate_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidate Version"
+          },
+          "default_models": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Default Models",
+            "type": "array"
+          },
+          "display_name": {
+            "title": "Display Name",
+            "type": "string"
+          },
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "handshake_verified": {
+            "title": "Handshake Verified",
+            "type": "boolean"
+          },
+          "last_diagnostic": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Diagnostic"
+          },
+          "last_latency_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Latency Ms"
+          },
+          "last_verified_at_utc": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Verified At Utc"
+          },
+          "npm_package": {
+            "title": "Npm Package",
+            "type": "string"
+          },
+          "pinned_version": {
+            "title": "Pinned Version",
+            "type": "string"
+          },
+          "protocol_capabilities": {
+            "additionalProperties": true,
+            "title": "Protocol Capabilities",
+            "type": "object"
+          },
+          "protocol_family": {
+            "enum": [
+              "pi_rpc",
+              "anthropic_claude",
+              "openai_codex"
+            ],
+            "title": "Protocol Family",
+            "type": "string"
+          },
+          "readiness_status": {
+            "enum": [
+              "unverified",
+              "ready",
+              "failed",
+              "unknown"
+            ],
+            "title": "Readiness Status",
+            "type": "string"
+          },
+          "rollback_image_digest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rollback Image Digest"
+          },
+          "rollback_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rollback Version"
+          },
+          "selectable": {
+            "title": "Selectable",
+            "type": "boolean"
+          },
+          "updated_at_utc": {
+            "title": "Updated At Utc",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "agent_id",
+          "display_name",
+          "npm_package",
+          "protocol_family",
+          "builtin",
+          "enabled",
+          "pinned_version",
+          "handshake_verified",
+          "candidate_status",
+          "readiness_status",
+          "selectable",
+          "version",
+          "updated_at_utc"
+        ],
+        "title": "AgentRunnerItem",
+        "type": "object"
+      },
+      "AgentRunnerVerifyData": {
+        "description": "Response payload for POST /api/v1/admin/agent-runners/{agent_id}/verify.",
+        "properties": {
+          "diagnostic": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Diagnostic"
+          },
+          "handshake_ok": {
+            "title": "Handshake Ok",
+            "type": "boolean"
+          },
+          "runner": {
+            "$ref": "#/components/schemas/AgentRunnerItem"
+          },
+          "stale_ignored": {
+            "default": false,
+            "title": "Stale Ignored",
+            "type": "boolean"
+          },
+          "startup_ok": {
+            "title": "Startup Ok",
+            "type": "boolean"
+          },
+          "verification_status": {
+            "enum": [
+              "unverified",
+              "ready",
+              "failed",
+              "unknown"
+            ],
+            "title": "Verification Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "runner",
+          "verification_status",
+          "startup_ok",
+          "handshake_ok"
+        ],
+        "title": "AgentRunnerVerifyData",
+        "type": "object"
+      },
+      "AgentRunnersListData": {
+        "description": "Response payload for GET /api/v1/admin/agent-runners.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/AgentRunnerItem"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "platform_config_version": {
+            "title": "Platform Config Version",
+            "type": "integer"
+          },
+          "selectable_count": {
+            "title": "Selectable Count",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "selectable_count",
+          "platform_config_version"
+        ],
+        "title": "AgentRunnersListData",
+        "type": "object"
+      },
       "AmbiguousCandidateInput": {
         "description": "Alignment ambiguity item requiring explicit operator clarification before approval.",
         "properties": {
@@ -147,6 +426,138 @@
           "request_id"
         ],
         "title": "ApiEnvelope[AdminLoginData]",
+        "type": "object"
+      },
+      "ApiEnvelope_AgentRunnerItem_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AgentRunnerItem"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[AgentRunnerItem]",
+        "type": "object"
+      },
+      "ApiEnvelope_AgentRunnerVerifyData_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AgentRunnerVerifyData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[AgentRunnerVerifyData]",
+        "type": "object"
+      },
+      "ApiEnvelope_AgentRunnersListData_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AgentRunnersListData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[AgentRunnersListData]",
         "type": "object"
       },
       "ApiEnvelope_ChangeAdminPasswordData_": {
@@ -983,6 +1394,94 @@
           "request_id"
         ],
         "title": "ApiEnvelope[LogoutData]",
+        "type": "object"
+      },
+      "ApiEnvelope_ModelCapabilitiesListData_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ModelCapabilitiesListData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[ModelCapabilitiesListData]",
+        "type": "object"
+      },
+      "ApiEnvelope_ModelCapabilityProbeResultData_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ModelCapabilityProbeResultData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[ModelCapabilityProbeResultData]",
         "type": "object"
       },
       "ApiEnvelope_PaginatedData_IamUserItem__": {
@@ -2891,6 +3390,78 @@
           "new_password"
         ],
         "title": "ChangeAdminPasswordInput",
+        "type": "object"
+      },
+      "CreateAgentRunnerInput": {
+        "additionalProperties": false,
+        "description": "Payload for POST /api/v1/admin/agent-runners (free commands forbidden).",
+        "properties": {
+          "agent_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Agent Id",
+            "type": "string"
+          },
+          "candidate_image_digest": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidate Image Digest"
+          },
+          "default_models": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Default Models",
+            "type": "array"
+          },
+          "display_name": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Display Name",
+            "type": "string"
+          },
+          "enabled": {
+            "default": true,
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "npm_package": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Npm Package",
+            "type": "string"
+          },
+          "pinned_version": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Pinned Version",
+            "type": "string"
+          },
+          "protocol_family": {
+            "enum": [
+              "pi_rpc",
+              "anthropic_claude",
+              "openai_codex"
+            ],
+            "title": "Protocol Family",
+            "type": "string"
+          }
+        },
+        "required": [
+          "agent_id",
+          "display_name",
+          "npm_package",
+          "pinned_version",
+          "protocol_family"
+        ],
+        "title": "CreateAgentRunnerInput",
         "type": "object"
       },
       "CreateFolderInput": {
@@ -5777,6 +6348,253 @@
         "title": "LogoutData",
         "type": "object"
       },
+      "ModelCapabilitiesListData": {
+        "description": "Response payload for GET /api/v1/admin/litellm/models/capabilities.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ModelCapabilityItem"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "platform_config_version": {
+            "title": "Platform Config Version",
+            "type": "integer"
+          },
+          "platform_gateway_base_url": {
+            "title": "Platform Gateway Base Url",
+            "type": "string"
+          },
+          "stale_threshold_seconds": {
+            "title": "Stale Threshold Seconds",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "platform_config_version",
+          "platform_gateway_base_url",
+          "stale_threshold_seconds"
+        ],
+        "title": "ModelCapabilitiesListData",
+        "type": "object"
+      },
+      "ModelCapabilityItem": {
+        "description": "Measured vision & thinking capability snapshot for a LiteLLM model.",
+        "properties": {
+          "diagnostic": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Diagnostic"
+          },
+          "gateway_base_url": {
+            "title": "Gateway Base Url",
+            "type": "string"
+          },
+          "gateway_config_version": {
+            "title": "Gateway Config Version",
+            "type": "integer"
+          },
+          "latency_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Latency Ms"
+          },
+          "model_id": {
+            "title": "Model Id",
+            "type": "string"
+          },
+          "probe_status": {
+            "enum": [
+              "ok",
+              "partial",
+              "timeout",
+              "error"
+            ],
+            "title": "Probe Status",
+            "type": "string"
+          },
+          "probed_at_utc": {
+            "title": "Probed At Utc",
+            "type": "string"
+          },
+          "snapshot_id": {
+            "title": "Snapshot Id",
+            "type": "string"
+          },
+          "snapshot_stale": {
+            "title": "Snapshot Stale",
+            "type": "boolean"
+          },
+          "stale_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stale Reason"
+          },
+          "thinking_levels": {
+            "items": {
+              "enum": [
+                "off",
+                "low",
+                "medium",
+                "high"
+              ],
+              "type": "string"
+            },
+            "title": "Thinking Levels",
+            "type": "array"
+          },
+          "thinking_status": {
+            "enum": [
+              "supported",
+              "unsupported",
+              "unknown"
+            ],
+            "title": "Thinking Status",
+            "type": "string"
+          },
+          "vision_status": {
+            "enum": [
+              "supported",
+              "unsupported",
+              "unknown"
+            ],
+            "title": "Vision Status",
+            "type": "string"
+          },
+          "vision_supported": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vision Supported"
+          }
+        },
+        "required": [
+          "snapshot_id",
+          "model_id",
+          "gateway_base_url",
+          "gateway_config_version",
+          "vision_status",
+          "thinking_status",
+          "probe_status",
+          "snapshot_stale",
+          "probed_at_utc"
+        ],
+        "title": "ModelCapabilityItem",
+        "type": "object"
+      },
+      "ModelCapabilityProbeResultData": {
+        "description": "Response payload for POST /api/v1/admin/litellm/models/{model_id}/probe.",
+        "properties": {
+          "diagnostic": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Diagnostic"
+          },
+          "measured_at_utc": {
+            "title": "Measured At Utc",
+            "type": "string"
+          },
+          "persisted": {
+            "title": "Persisted",
+            "type": "boolean"
+          },
+          "probe_status": {
+            "enum": [
+              "ok",
+              "partial",
+              "timeout",
+              "error"
+            ],
+            "title": "Probe Status",
+            "type": "string"
+          },
+          "snapshot": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ModelCapabilityItem"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "stale_ignored": {
+            "default": false,
+            "title": "Stale Ignored",
+            "type": "boolean"
+          },
+          "thinking_levels": {
+            "items": {
+              "enum": [
+                "off",
+                "low",
+                "medium",
+                "high"
+              ],
+              "type": "string"
+            },
+            "title": "Thinking Levels",
+            "type": "array"
+          },
+          "thinking_status": {
+            "enum": [
+              "supported",
+              "unsupported",
+              "unknown"
+            ],
+            "title": "Thinking Status",
+            "type": "string"
+          },
+          "vision_status": {
+            "enum": [
+              "supported",
+              "unsupported",
+              "unknown"
+            ],
+            "title": "Vision Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "measured_at_utc",
+          "probe_status",
+          "vision_status",
+          "thinking_status",
+          "persisted"
+        ],
+        "title": "ModelCapabilityProbeResultData",
+        "type": "object"
+      },
       "PaginatedData_IamUserItem_": {
         "properties": {
           "items": {
@@ -6561,6 +7379,43 @@
           "updated_at_utc"
         ],
         "title": "PlatformSkConfigData",
+        "type": "object"
+      },
+      "ProbeModelCapabilityInput": {
+        "additionalProperties": false,
+        "description": "Payload for POST /api/v1/admin/litellm/models/{model_id}/probe.",
+        "properties": {
+          "expected_config_version": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Config Version"
+          },
+          "explicit_authorized": {
+            "default": true,
+            "title": "Explicit Authorized",
+            "type": "boolean"
+          },
+          "gateway_base_url": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Gateway Base Url"
+          }
+        },
+        "title": "ProbeModelCapabilityInput",
         "type": "object"
       },
       "ProjectItem": {
@@ -7984,6 +8839,84 @@
         "title": "TriggerDtbPullInput",
         "type": "object"
       },
+      "UpdateAgentRunnerInput": {
+        "additionalProperties": false,
+        "description": "Payload for PATCH /api/v1/admin/agent-runners/{agent_id} (free commands forbidden).",
+        "properties": {
+          "candidate_image_digest": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidate Image Digest"
+          },
+          "default_models": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Models"
+          },
+          "display_name": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Display Name"
+          },
+          "enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Enabled"
+          },
+          "expected_version": {
+            "minimum": 1.0,
+            "title": "Expected Version",
+            "type": "integer"
+          },
+          "pinned_version": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pinned Version"
+          }
+        },
+        "required": [
+          "expected_version"
+        ],
+        "title": "UpdateAgentRunnerInput",
+        "type": "object"
+      },
       "UpdateDocumentFlagsInput": {
         "description": "Payload for PATCH /api/v1/knowledge/{project_id}/zone-a/documents/{doc_id}/flags.",
         "properties": {
@@ -8667,6 +9600,50 @@
           "last_used_at_utc"
         ],
         "title": "VerifiedMcpServiceAccount",
+        "type": "object"
+      },
+      "VerifyAgentRunnerInput": {
+        "additionalProperties": false,
+        "description": "Payload for POST /api/v1/admin/agent-runners/{agent_id}/verify.",
+        "properties": {
+          "candidate_image_digest": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidate Image Digest"
+          },
+          "candidate_version": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidate Version"
+          },
+          "expected_version": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Version"
+          }
+        },
+        "title": "VerifyAgentRunnerInput",
         "type": "object"
       },
       "VerifyServiceAccountInput": {
@@ -11061,6 +12038,174 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/api/v1/admin/agent-runners": {
+      "get": {
+        "description": "List built-in and custom agent runners with readiness and active digest status.",
+        "operationId": "get_admin_agent_runners_api_v1_admin_agent_runners_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_AgentRunnersListData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Admin Agent Runners",
+        "tags": [
+          "platform-operations"
+        ]
+      },
+      "post": {
+        "description": "Register a custom NPM agent runner without allowing free-form shell commands.",
+        "operationId": "post_admin_agent_runner_api_v1_admin_agent_runners_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateAgentRunnerInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_AgentRunnerItem_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Admin Agent Runner",
+        "tags": [
+          "platform-operations"
+        ]
+      }
+    },
+    "/api/v1/admin/agent-runners/{agent_id}": {
+      "patch": {
+        "description": "Update runner metadata/defaults or stage a candidate version upgrade.",
+        "operationId": "patch_admin_agent_runner_api_v1_admin_agent_runners__agent_id__patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "title": "Agent Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateAgentRunnerInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_AgentRunnerItem_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Patch Admin Agent Runner",
+        "tags": [
+          "platform-operations"
+        ]
+      }
+    },
+    "/api/v1/admin/agent-runners/{agent_id}/verify": {
+      "post": {
+        "description": "Verify runner startup and protocol handshake before marking it selectable.",
+        "operationId": "post_admin_verify_agent_runner_api_v1_admin_agent_runners__agent_id__verify_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "title": "Agent Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VerifyAgentRunnerInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_AgentRunnerVerifyData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Admin Verify Agent Runner",
+        "tags": [
+          "platform-operations"
+        ]
+      }
+    },
     "/api/v1/admin/credentials/platform-sk": {
       "delete": {
         "description": "Unbind Platform LLM SK (`admin:platform`).",
@@ -11341,6 +12486,81 @@
           }
         },
         "summary": "Post Admin Infra Healthcheck",
+        "tags": [
+          "platform-operations"
+        ]
+      }
+    },
+    "/api/v1/admin/litellm/models/capabilities": {
+      "get": {
+        "description": "List measured LiteLLM model capability snapshots with staleness flags.",
+        "operationId": "get_admin_model_capabilities_api_v1_admin_litellm_models_capabilities_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_ModelCapabilitiesListData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Admin Model Capabilities",
+        "tags": [
+          "platform-operations"
+        ]
+      }
+    },
+    "/api/v1/admin/litellm/models/{model_id}/probe": {
+      "post": {
+        "description": "Probe model vision and thinking support using caller's personal LiteLLM SK only.",
+        "operationId": "post_admin_probe_model_capability_api_v1_admin_litellm_models__model_id__probe_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "model_id",
+            "required": true,
+            "schema": {
+              "title": "Model Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProbeModelCapabilityInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_ModelCapabilityProbeResultData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Admin Probe Model Capability",
         "tags": [
           "platform-operations"
         ]

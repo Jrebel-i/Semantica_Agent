@@ -4,6 +4,70 @@
  */
 
 export interface paths {
+    "/api/v1/admin/agent-runners": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Admin Agent Runners
+         * @description List built-in and custom agent runners with readiness and active digest status.
+         */
+        get: operations["get_admin_agent_runners_api_v1_admin_agent_runners_get"];
+        put?: never;
+        /**
+         * Post Admin Agent Runner
+         * @description Register a custom NPM agent runner without allowing free-form shell commands.
+         */
+        post: operations["post_admin_agent_runner_api_v1_admin_agent_runners_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/agent-runners/{agent_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Patch Admin Agent Runner
+         * @description Update runner metadata/defaults or stage a candidate version upgrade.
+         */
+        patch: operations["patch_admin_agent_runner_api_v1_admin_agent_runners__agent_id__patch"];
+        trace?: never;
+    };
+    "/api/v1/admin/agent-runners/{agent_id}/verify": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Admin Verify Agent Runner
+         * @description Verify runner startup and protocol handshake before marking it selectable.
+         */
+        post: operations["post_admin_verify_agent_runner_api_v1_admin_agent_runners__agent_id__verify_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/credentials/platform-sk": {
         parameters: {
             query?: never;
@@ -126,6 +190,46 @@ export interface paths {
          * @description Run an isolated connectivity & health check against an infra service.
          */
         post: operations["post_admin_infra_healthcheck_api_v1_admin_infra_services__service_id__healthcheck_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/litellm/models/capabilities": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Admin Model Capabilities
+         * @description List measured LiteLLM model capability snapshots with staleness flags.
+         */
+        get: operations["get_admin_model_capabilities_api_v1_admin_litellm_models_capabilities_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/litellm/models/{model_id}/probe": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Admin Probe Model Capability
+         * @description Probe model vision and thinking support using caller's personal LiteLLM SK only.
+         */
+        post: operations["post_admin_probe_model_capability_api_v1_admin_litellm_models__model_id__probe_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1467,6 +1571,106 @@ export interface components {
             username: string;
         };
         /**
+         * AgentRunnerItem
+         * @description Serialized runner registry entry separating registration, candidate, and active readiness.
+         */
+        AgentRunnerItem: {
+            /** Active Image Digest */
+            active_image_digest?: string | null;
+            /** Active Version */
+            active_version?: string | null;
+            /** Agent Id */
+            agent_id: string;
+            /** Builtin */
+            builtin: boolean;
+            /** Candidate Image Digest */
+            candidate_image_digest?: string | null;
+            /**
+             * Candidate Status
+             * @enum {string}
+             */
+            candidate_status: "unverified" | "pending_verification" | "ready" | "failed" | "unknown";
+            /** Candidate Version */
+            candidate_version?: string | null;
+            /** Default Models */
+            default_models?: string[];
+            /** Display Name */
+            display_name: string;
+            /** Enabled */
+            enabled: boolean;
+            /** Handshake Verified */
+            handshake_verified: boolean;
+            /** Last Diagnostic */
+            last_diagnostic?: string | null;
+            /** Last Latency Ms */
+            last_latency_ms?: number | null;
+            /** Last Verified At Utc */
+            last_verified_at_utc?: string | null;
+            /** Npm Package */
+            npm_package: string;
+            /** Pinned Version */
+            pinned_version: string;
+            /** Protocol Capabilities */
+            protocol_capabilities?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Protocol Family
+             * @enum {string}
+             */
+            protocol_family: "pi_rpc" | "anthropic_claude" | "openai_codex";
+            /**
+             * Readiness Status
+             * @enum {string}
+             */
+            readiness_status: "unverified" | "ready" | "failed" | "unknown";
+            /** Rollback Image Digest */
+            rollback_image_digest?: string | null;
+            /** Rollback Version */
+            rollback_version?: string | null;
+            /** Selectable */
+            selectable: boolean;
+            /** Updated At Utc */
+            updated_at_utc: string;
+            /** Version */
+            version: number;
+        };
+        /**
+         * AgentRunnerVerifyData
+         * @description Response payload for POST /api/v1/admin/agent-runners/{agent_id}/verify.
+         */
+        AgentRunnerVerifyData: {
+            /** Diagnostic */
+            diagnostic?: string | null;
+            /** Handshake Ok */
+            handshake_ok: boolean;
+            runner: components["schemas"]["AgentRunnerItem"];
+            /**
+             * Stale Ignored
+             * @default false
+             */
+            stale_ignored: boolean;
+            /** Startup Ok */
+            startup_ok: boolean;
+            /**
+             * Verification Status
+             * @enum {string}
+             */
+            verification_status: "unverified" | "ready" | "failed" | "unknown";
+        };
+        /**
+         * AgentRunnersListData
+         * @description Response payload for GET /api/v1/admin/agent-runners.
+         */
+        AgentRunnersListData: {
+            /** Items */
+            items?: components["schemas"]["AgentRunnerItem"][];
+            /** Platform Config Version */
+            platform_config_version: number;
+            /** Selectable Count */
+            selectable_count: number;
+        };
+        /**
          * AmbiguousCandidateInput
          * @description Alignment ambiguity item requiring explicit operator clarification before approval.
          */
@@ -1485,6 +1689,42 @@ export interface components {
             /** Code */
             code: string;
             data?: components["schemas"]["AdminLoginData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[AgentRunnerItem] */
+        ApiEnvelope_AgentRunnerItem_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["AgentRunnerItem"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[AgentRunnerVerifyData] */
+        ApiEnvelope_AgentRunnerVerifyData_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["AgentRunnerVerifyData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[AgentRunnersListData] */
+        ApiEnvelope_AgentRunnersListData_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["AgentRunnersListData"] | null;
             /** Message */
             message: string;
             /** Request Id */
@@ -1713,6 +1953,30 @@ export interface components {
             /** Code */
             code: string;
             data?: components["schemas"]["LogoutData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[ModelCapabilitiesListData] */
+        ApiEnvelope_ModelCapabilitiesListData_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["ModelCapabilitiesListData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[ModelCapabilityProbeResultData] */
+        ApiEnvelope_ModelCapabilityProbeResultData_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["ModelCapabilityProbeResultData"] | null;
             /** Message */
             message: string;
             /** Request Id */
@@ -2280,6 +2544,34 @@ export interface components {
             new_password: string;
             /** Old Password */
             old_password: string;
+        };
+        /**
+         * CreateAgentRunnerInput
+         * @description Payload for POST /api/v1/admin/agent-runners (free commands forbidden).
+         */
+        CreateAgentRunnerInput: {
+            /** Agent Id */
+            agent_id: string;
+            /** Candidate Image Digest */
+            candidate_image_digest?: string | null;
+            /** Default Models */
+            default_models?: string[];
+            /** Display Name */
+            display_name: string;
+            /**
+             * Enabled
+             * @default true
+             */
+            enabled: boolean;
+            /** Npm Package */
+            npm_package: string;
+            /** Pinned Version */
+            pinned_version: string;
+            /**
+             * Protocol Family
+             * @enum {string}
+             */
+            protocol_family: "pi_rpc" | "anthropic_claude" | "openai_codex";
         };
         /**
          * CreateFolderInput
@@ -3379,6 +3671,98 @@ export interface components {
             /** Session Id */
             session_id: string;
         };
+        /**
+         * ModelCapabilitiesListData
+         * @description Response payload for GET /api/v1/admin/litellm/models/capabilities.
+         */
+        ModelCapabilitiesListData: {
+            /** Items */
+            items?: components["schemas"]["ModelCapabilityItem"][];
+            /** Platform Config Version */
+            platform_config_version: number;
+            /** Platform Gateway Base Url */
+            platform_gateway_base_url: string;
+            /** Stale Threshold Seconds */
+            stale_threshold_seconds: number;
+        };
+        /**
+         * ModelCapabilityItem
+         * @description Measured vision & thinking capability snapshot for a LiteLLM model.
+         */
+        ModelCapabilityItem: {
+            /** Diagnostic */
+            diagnostic?: string | null;
+            /** Gateway Base Url */
+            gateway_base_url: string;
+            /** Gateway Config Version */
+            gateway_config_version: number;
+            /** Latency Ms */
+            latency_ms?: number | null;
+            /** Model Id */
+            model_id: string;
+            /**
+             * Probe Status
+             * @enum {string}
+             */
+            probe_status: "ok" | "partial" | "timeout" | "error";
+            /** Probed At Utc */
+            probed_at_utc: string;
+            /** Snapshot Id */
+            snapshot_id: string;
+            /** Snapshot Stale */
+            snapshot_stale: boolean;
+            /** Stale Reason */
+            stale_reason?: string | null;
+            /** Thinking Levels */
+            thinking_levels?: ("off" | "low" | "medium" | "high")[];
+            /**
+             * Thinking Status
+             * @enum {string}
+             */
+            thinking_status: "supported" | "unsupported" | "unknown";
+            /**
+             * Vision Status
+             * @enum {string}
+             */
+            vision_status: "supported" | "unsupported" | "unknown";
+            /** Vision Supported */
+            vision_supported?: boolean | null;
+        };
+        /**
+         * ModelCapabilityProbeResultData
+         * @description Response payload for POST /api/v1/admin/litellm/models/{model_id}/probe.
+         */
+        ModelCapabilityProbeResultData: {
+            /** Diagnostic */
+            diagnostic?: string | null;
+            /** Measured At Utc */
+            measured_at_utc: string;
+            /** Persisted */
+            persisted: boolean;
+            /**
+             * Probe Status
+             * @enum {string}
+             */
+            probe_status: "ok" | "partial" | "timeout" | "error";
+            snapshot?: components["schemas"]["ModelCapabilityItem"] | null;
+            /**
+             * Stale Ignored
+             * @default false
+             */
+            stale_ignored: boolean;
+            /** Thinking Levels */
+            thinking_levels?: ("off" | "low" | "medium" | "high")[];
+            /**
+             * Thinking Status
+             * @enum {string}
+             */
+            thinking_status: "supported" | "unsupported" | "unknown";
+            /**
+             * Vision Status
+             * @enum {string}
+             */
+            vision_status: "supported" | "unsupported" | "unknown";
+        };
         /** PaginatedData[IamUserItem] */
         PaginatedData_IamUserItem_: {
             /** Items */
@@ -3667,6 +4051,21 @@ export interface components {
             updated_at_utc: string;
             /** Version */
             version: number;
+        };
+        /**
+         * ProbeModelCapabilityInput
+         * @description Payload for POST /api/v1/admin/litellm/models/{model_id}/probe.
+         */
+        ProbeModelCapabilityInput: {
+            /** Expected Config Version */
+            expected_config_version?: number | null;
+            /**
+             * Explicit Authorized
+             * @default true
+             */
+            explicit_authorized: boolean;
+            /** Gateway Base Url */
+            gateway_base_url?: string | null;
         };
         /**
          * ProjectItem
@@ -4296,6 +4695,24 @@ export interface components {
             reason: string;
         };
         /**
+         * UpdateAgentRunnerInput
+         * @description Payload for PATCH /api/v1/admin/agent-runners/{agent_id} (free commands forbidden).
+         */
+        UpdateAgentRunnerInput: {
+            /** Candidate Image Digest */
+            candidate_image_digest?: string | null;
+            /** Default Models */
+            default_models?: string[] | null;
+            /** Display Name */
+            display_name?: string | null;
+            /** Enabled */
+            enabled?: boolean | null;
+            /** Expected Version */
+            expected_version: number;
+            /** Pinned Version */
+            pinned_version?: string | null;
+        };
+        /**
          * UpdateDocumentFlagsInput
          * @description Payload for PATCH /api/v1/knowledge/{project_id}/zone-a/documents/{doc_id}/flags.
          */
@@ -4546,6 +4963,18 @@ export interface components {
             sa_id: string;
             /** Scope */
             scope: string;
+        };
+        /**
+         * VerifyAgentRunnerInput
+         * @description Payload for POST /api/v1/admin/agent-runners/{agent_id}/verify.
+         */
+        VerifyAgentRunnerInput: {
+            /** Candidate Image Digest */
+            candidate_image_digest?: string | null;
+            /** Candidate Version */
+            candidate_version?: string | null;
+            /** Expected Version */
+            expected_version?: number | null;
         };
         /**
          * VerifyServiceAccountInput
@@ -5542,6 +5971,129 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    get_admin_agent_runners_api_v1_admin_agent_runners_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_AgentRunnersListData_"];
+                };
+            };
+        };
+    };
+    post_admin_agent_runner_api_v1_admin_agent_runners_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateAgentRunnerInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_AgentRunnerItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    patch_admin_agent_runner_api_v1_admin_agent_runners__agent_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateAgentRunnerInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_AgentRunnerItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_admin_verify_agent_runner_api_v1_admin_agent_runners__agent_id__verify_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VerifyAgentRunnerInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_AgentRunnerVerifyData_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_admin_platform_sk_api_v1_admin_credentials_platform_sk_get: {
         parameters: {
             query?: never;
@@ -5752,6 +6304,61 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_InfraServiceItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_admin_model_capabilities_api_v1_admin_litellm_models_capabilities_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ModelCapabilitiesListData_"];
+                };
+            };
+        };
+    };
+    post_admin_probe_model_capability_api_v1_admin_litellm_models__model_id__probe_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                model_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProbeModelCapabilityInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ModelCapabilityProbeResultData_"];
                 };
             };
             /** @description Validation Error */

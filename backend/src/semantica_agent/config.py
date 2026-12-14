@@ -81,6 +81,8 @@ class Settings(BaseSettings):
     dtb_approved_dim_index_sources: str = ""
     infra_allowed_host_patterns: str = ""
     infra_health_stale_seconds: int = Field(default=600, ge=10, le=86400)
+    model_capability_stale_seconds: int = Field(default=3600, ge=10, le=604800)
+    runner_verifier_url: str | None = Field(default=None, max_length=512)
 
     @field_validator(
         "credential_master_keys",
@@ -117,6 +119,7 @@ class Settings(BaseSettings):
         "dingtalk_client_id",
         "dingtalk_client_secret",
         "dingtalk_redirect_uri",
+        "runner_verifier_url",
         mode="before",
     )
     @classmethod

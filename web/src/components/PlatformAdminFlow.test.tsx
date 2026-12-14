@@ -165,6 +165,27 @@ describe('PlatformAdminFlow integration', () => {
             data: { items: [embeddingState], stale_threshold_seconds: 600 },
           });
         }
+        if (path === '/api/v1/admin/agent-runners' && method === 'GET') {
+          return jsonResponse({
+            code: 'OK',
+            message: 'success',
+            request_id: 'r',
+            data: { items: [], selectable_count: 0, platform_config_version: platformState.version },
+          });
+        }
+        if (path === '/api/v1/admin/litellm/models/capabilities' && method === 'GET') {
+          return jsonResponse({
+            code: 'OK',
+            message: 'success',
+            request_id: 'r',
+            data: {
+              items: [],
+              platform_config_version: platformState.version,
+              platform_gateway_base_url: platformState.base_url,
+              stale_threshold_seconds: 3600,
+            },
+          });
+        }
         if (path === '/api/v1/admin/infra/services/embedding' && method === 'PUT') {
           const body = JSON.parse(String(init?.body || '{}')) as { endpoint: string };
           if (body.endpoint.includes('bad-tei')) {
