@@ -1,0 +1,212 @@
+export type ApiOutcomeKind = 'ok' | 'unauthorized' | 'forbidden' | 'validation_error' | 'error';
+
+export interface ValidationFieldError {
+  loc: string[];
+  msg: string;
+  type: string;
+}
+
+export interface ApiResult<T> {
+  kind: ApiOutcomeKind;
+  ok: boolean;
+  httpStatus: number;
+  code: string;
+  message: string;
+  requestId: string | null;
+  data: T | null;
+  fieldErrors: ValidationFieldError[];
+  aborted?: boolean;
+}
+
+export interface ApiEnvelopeLike<T> {
+  code: string;
+  message: string;
+  request_id: string;
+  trace_id?: string | null;
+  data?: T | null;
+}
+
+export class RequestGenerationGuard {
+  private generation = 0;
+  private activeController: AbortController | null = null;
+
+  next(): { generation: number; signal: AbortSignal } {
+    if (this.activeController) {
+      this.activeController.abort();
+    }
+    this.generation += 1;
+    const controller = new AbortController();
+    this.activeController = controller;
+    return { generation: this.generation, signal: controller.signal };
+  }
+
+  isCurrent(generation: number): boolean {
+    return generation === this.generation;
+  }
+
+  abort(): void {
+    this.generation += 1;
+    if (this.activeController) {
+      this.activeController.abort();
+      this.activeController = null;
+    }
+  }
+}
+
+export interface ApiRequestOptions {
+  method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+  body?: unknown;
+  headers?: Record<string, string>;
+  signal?: AbortSignal;
+  onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
+}
+
+function extractFieldErrors(data: unknown): ValidationFieldError[] {
+  if (!data || typeof data !== 'object') {
+    return [];
+  }
+  const maybeErrors = (data as { errors?: unknown }).errors;
+  if (!Array.isArray(maybeErrors)) {
+    return [];
+  }
+  return maybeErrors
+    .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === 'object'))
+    .map((entry) => ({
+      loc: Array.isArray(entry.loc) ? entry.loc.map(String) : [],
+      msg: typeof entry.msg === 'string' ? entry.msg : '输入不合法',
+      type: typeof entry.type === 'string' ? entry.type : 'value_error',
+    }));
+}
+
+export async function apiRequest<T>(
+  path: string,
+  options: ApiRequestOptions = {},
+): Promise<ApiResult<T>> {
+  const { method = 'GET', body, headers = {}, signal, onUnauthorized } = options;
+  const reqHeaders: Record<string, string> = {
+    Accept: 'application/json',
+    ...headers,
+  };
+  let serializedBody: string | undefined;
+  if (body !== undefined) {
+    reqHeaders['Content-Type'] = 'application/json';
+    serializedBody = JSON.stringify(body);
+  }
+
+  try {
+    const response = await fetch(path, {
+      method,
+      headers: reqHeaders,
+      body: serializedBody,
+      signal,
+    });
+    const headerRequestId = response.headers.get('X-Request-Id');
+    let parsed: ApiEnvelopeLike<T> | null = null;
+    try {
+      parsed = (await response.json()) as ApiEnvelopeLike<T>;
+    } catch {
+      parsed = null;
+    }
+
+    if (!parsed || typeof parsed.code !== 'string') {
+      const outcome: ApiResult<T> = {
+        kind: response.status === 401 ? 'unauthorized' : response.status === 403 ? 'forbidden' : 'error',
+        ok: false,
+        httpStatus: response.status,
+        code: 'INVALID_RESPONSE',
+        message: `服务端返回了非标准响应 (HTTP ${response.status})`,
+        requestId: headerRequestId,
+        data: null,
+        fieldErrors: [],
+      };
+      if (outcome.kind === 'unauthorized') {
+        onUnauthorized?.({
+          code: outcome.code,
+          message: outcome.message,
+          requestId: outcome.requestId,
+        });
+      }
+      return outcome;
+    }
+
+    const requestId = parsed.request_id || headerRequestId;
+    const data = (parsed.data ?? null) as T | null;
+
+    if (response.status === 401) {
+      onUnauthorized?.({ code: parsed.code, message: parsed.message, requestId });
+      return {
+        kind: 'unauthorized',
+        ok: false,
+        httpStatus: 401,
+        code: parsed.code,
+        message: parsed.message,
+        requestId,
+        data,
+        fieldErrors: [],
+      };
+    }
+
+    if (response.status === 403) {
+      return {
+        kind: 'forbidden',
+        ok: false,
+        httpStatus: 403,
+        code: parsed.code,
+        message: parsed.message,
+        requestId,
+        data,
+        fieldErrors: [],
+      };
+    }
+
+    if (response.status === 422) {
+      return {
+        kind: 'validation_error',
+        ok: false,
+        httpStatus: 422,
+        code: parsed.code,
+        message: parsed.message,
+        requestId,
+        data,
+        fieldErrors: extractFieldErrors(data),
+      };
+    }
+
+    if (response.ok && parsed.code === 'OK') {
+      return {
+        kind: 'ok',
+        ok: true,
+        httpStatus: response.status,
+        code: parsed.code,
+        message: parsed.message,
+        requestId,
+        data,
+        fieldErrors: [],
+      };
+    }
+
+    return {
+      kind: 'error',
+      ok: false,
+      httpStatus: response.status,
+      code: parsed.code,
+      message: parsed.message,
+      requestId,
+      data,
+      fieldErrors: [],
+    };
+  } catch (error) {
+    const aborted = error instanceof DOMException && error.name === 'AbortError';
+    return {
+      kind: 'error',
+      ok: false,
+      httpStatus: 0,
+      code: aborted ? 'ABORTED' : 'NETWORK_ERROR',
+      message: aborted ? '请求已取消' : '无法连接到后端服务',
+      requestId: null,
+      data: null,
+      fieldErrors: [],
+      aborted,
+    };
+  }
+}

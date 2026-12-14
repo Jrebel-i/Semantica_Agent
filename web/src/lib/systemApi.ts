@@ -1,53 +1,16 @@
-export interface WebBuildMeta {
-  app_version: string;
-  git_sha: string;
-  build_id: string;
-  bundle_hash: string;
-  built_at: string;
-  entry_files?: string[];
-}
+import type { components } from '../api/schema.generated';
+import { apiRequest, type ApiResult } from './apiClient';
 
-export interface ApiEnvelope<T> {
-  code: string;
-  message: string;
-  request_id: string;
-  trace_id?: string | null;
-  data: T | null;
-}
+export type WebBuildMeta = components['schemas']['WebBuildMeta'];
+export type VersionData = components['schemas']['VersionData'];
+export type ReadinessData = components['schemas']['ReadinessData'];
+export type SystemEventItem = components['schemas']['SystemEventItem'];
+export type PaginatedSystemEvents = components['schemas']['PaginatedData_SystemEventItem_'];
+export type CreateSystemEventInput = components['schemas']['CreateSystemEventInput'];
+export type EventCategory = SystemEventItem['category'];
+export type EventSeverity = SystemEventItem['severity'];
 
-export interface VersionData {
-  app_version: string;
-  git_sha: string;
-  build_id: string;
-  migration_head: string;
-  web_build: WebBuildMeta | null;
-  build_aligned: boolean;
-  alignment_status: 'aligned' | 'mismatch' | 'web_manifest_missing';
-  alignment_reason: string;
-  server_time_utc: string;
-}
-
-export interface ReadinessData {
-  status: 'ready' | 'not_ready';
-  ready: boolean;
-  checks: {
-    database: 'ok' | 'unreachable' | 'error';
-    migrations: 'ok' | 'out_of_sync' | 'missing' | 'unknown';
-  };
-  migration_head: string | null;
-  expected_migration_head: string;
-  detail: string;
-  checked_at_utc: string;
-}
-
-export interface SystemResult<T> {
-  ok: boolean;
-  httpStatus: number;
-  code: string;
-  message: string;
-  requestId: string | null;
-  data: T | null;
-}
+export type SystemResult<T> = ApiResult<T>;
 
 export interface BuildComparisonResult {
   status: 'aligned' | 'mismatch' | 'unknown';
@@ -86,6 +49,7 @@ export function readClientBuildMeta(): WebBuildMeta | null {
     build_id: buildId,
     bundle_hash: bundleHash,
     built_at: '',
+    entry_files: [],
   };
 }
 
@@ -129,57 +93,89 @@ export function compareBuildIdentity(
   };
 }
 
-async function fetchEnvelope<T>(path: string, signal?: AbortSignal): Promise<SystemResult<T>> {
-  try {
-    const response = await fetch(path, {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-      signal,
-    });
-    const headerRequestId = response.headers.get('X-Request-Id');
-    let parsed: ApiEnvelope<T> | null = null;
-    try {
-      parsed = (await response.json()) as ApiEnvelope<T>;
-    } catch {
-      parsed = null;
-    }
+export function fetchSystemVersion(signal?: AbortSignal): Promise<ApiResult<VersionData>> {
+  return apiRequest<VersionData>('/api/v1/system/version', { signal });
+}
 
-    if (!parsed || typeof parsed.code !== 'string') {
-      return {
-        ok: false,
-        httpStatus: response.status,
-        code: 'INVALID_RESPONSE',
-        message: `服务端返回了非标准响应 (HTTP ${response.status})`,
-        requestId: headerRequestId,
-        data: null,
-      };
-    }
+export function fetchSystemReadiness(signal?: AbortSignal): Promise<ApiResult<ReadinessData>> {
+  return apiRequest<ReadinessData>('/api/v1/system/readiness', { signal });
+}
 
-    return {
-      ok: response.ok && parsed.code === 'OK',
-      httpStatus: response.status,
-      code: parsed.code,
-      message: parsed.message,
-      requestId: parsed.request_id || headerRequestId,
-      data: parsed.data,
-    };
-  } catch (error) {
-    const isAbort = error instanceof DOMException && error.name === 'AbortError';
-    return {
-      ok: false,
-      httpStatus: 0,
-      code: isAbort ? 'ABORTED' : 'NETWORK_ERROR',
-      message: isAbort ? '请求已取消' : '无法连接到后端服务',
-      requestId: null,
-      data: null,
-    };
+export interface ListSystemEventsParams {
+  projectId?: string | null;
+  category?: EventCategory | '';
+  search?: string;
+  page?: number;
+  pageSize?: number;
+  signal?: AbortSignal;
+  onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
+}
+
+export function fetchSystemEvents(
+  params: ListSystemEventsParams = {},
+): Promise<ApiResult<PaginatedSystemEvents>> {
+  const qs = new URLSearchParams();
+  if (params.projectId) {
+    qs.set('project_id', params.projectId);
   }
+  if (params.category) {
+    qs.set('category', params.category);
+  }
+  if (params.search?.trim()) {
+    qs.set('search', params.search.trim());
+  }
+  qs.set('page', String(params.page ?? 1));
+  qs.set('page_size', String(params.pageSize ?? 10));
+
+  const headers: Record<string, string> = {};
+  if (params.projectId) {
+    headers['X-Semantica-Project'] = params.projectId;
+  }
+
+  return apiRequest<PaginatedSystemEvents>(`/api/v1/system/events?${qs.toString()}`, {
+    headers,
+    signal: params.signal,
+    onUnauthorized: params.onUnauthorized,
+  });
 }
 
-export function fetchSystemVersion(signal?: AbortSignal): Promise<SystemResult<VersionData>> {
-  return fetchEnvelope<VersionData>('/api/v1/system/version', signal);
+export function fetchSystemEventDetail(
+  eventId: string,
+  options: {
+    projectId?: string | null;
+    signal?: AbortSignal;
+    onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
+  } = {},
+): Promise<ApiResult<SystemEventItem>> {
+  const qs = new URLSearchParams();
+  const headers: Record<string, string> = {};
+  if (options.projectId) {
+    qs.set('project_id', options.projectId);
+    headers['X-Semantica-Project'] = options.projectId;
+  }
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return apiRequest<SystemEventItem>(
+    `/api/v1/system/events/${encodeURIComponent(eventId)}${suffix}`,
+    {
+      headers,
+      signal: options.signal,
+      onUnauthorized: options.onUnauthorized,
+    },
+  );
 }
 
-export function fetchSystemReadiness(signal?: AbortSignal): Promise<SystemResult<ReadinessData>> {
-  return fetchEnvelope<ReadinessData>('/api/v1/system/readiness', signal);
+export function createSystemEvent(
+  payload: CreateSystemEventInput,
+  options: {
+    signal?: AbortSignal;
+    onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
+  } = {},
+): Promise<ApiResult<SystemEventItem>> {
+  return apiRequest<SystemEventItem>('/api/v1/system/events', {
+    method: 'POST',
+    body: payload,
+    headers: { 'X-Semantica-Project': payload.project_id },
+    signal: options.signal,
+    onUnauthorized: options.onUnauthorized,
+  });
 }

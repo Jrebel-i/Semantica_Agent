@@ -54,9 +54,13 @@ def test_empty_db_migrates_to_single_head_and_restarts_idempotently(tmp_path: Pa
     with sqlite3.connect(db_path) as conn:
         alembic_rows = conn.execute("SELECT version_num FROM alembic_version").fetchall()
         system_rows = conn.execute("SELECT key, app_version, git_sha FROM system_state").fetchall()
+        bootstrap_events = conn.execute(
+            "SELECT id, project_id, category FROM system_events WHERE id = 'evt_bootstrap_0001'"
+        ).fetchall()
 
     assert alembic_rows == [(head_first,)]
     assert system_rows == [("bootstrap", "0.1.0", "sha002")]
+    assert bootstrap_events == [("evt_bootstrap_0001", "platform", "bootstrap")]
 
 
 def test_multiple_migration_heads_rejected(tmp_path: Path) -> None:

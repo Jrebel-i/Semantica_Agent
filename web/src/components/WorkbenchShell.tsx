@@ -24,7 +24,7 @@ import {
   X,
 } from 'lucide-react';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import {
   WORKBENCH_VIEWS,
   buildWorkbenchPath,
@@ -39,7 +39,15 @@ import {
   type VersionData,
   type WebBuildMeta,
 } from '../lib/systemApi';
+import { AccessibleModal } from './AccessibleModal';
 import { useTheme } from './ThemeProvider';
+
+const PROJECT_SWITCH_OPTIONS: ReadonlyArray<{ id: string | null; label: string }> = [
+  { id: null, label: '全部项目（无项目过滤）' },
+  { id: 'platform', label: 'platform · 平台基础空间' },
+  { id: 'air-dw', label: 'air-dw · 数仓示例空间' },
+  { id: 'knowledge-only', label: 'knowledge-only · 纯知识空间' },
+];
 
 interface WorkbenchShellProps {
   route: ParsedWorkbenchRoute;
@@ -48,6 +56,8 @@ interface WorkbenchShellProps {
   readinessState: SystemResult<ReadinessData> | null;
   isRefreshingStatus: boolean;
   onRefreshStatus: () => void;
+  authNotice?: { code: string; message: string; requestId: string | null } | null;
+  onDismissAuthNotice?: () => void;
   children: ReactNode;
 }
 
@@ -82,20 +92,21 @@ export function WorkbenchShell({
   readinessState,
   isRefreshingStatus,
   onRefreshStatus,
+  authNotice,
+  onDismissAuthNotice,
   children,
 }: WorkbenchShellProps) {
+  const navigate = useNavigate();
   const { theme, setTheme } = useTheme();
   const [desktopSidebarOpen, setDesktopSidebarOpen] = useState(true);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [engineeringExpanded, setEngineeringExpanded] = useState(true);
   const [statusDialogOpen, setStatusDialogOpen] = useState(false);
+  const [projectMenuOpen, setProjectMenuOpen] = useState(false);
 
   const mobileTriggerRef = useRef<HTMLButtonElement | null>(null);
   const mobileCloseRef = useRef<HTMLButtonElement | null>(null);
-  const statusTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const statusCloseRef = useRef<HTMLButtonElement | null>(null);
   const prevMobileOpen = useRef(false);
-  const prevStatusOpen = useRef(false);
 
   useEffect(() => {
     if (mobileDrawerOpen) {
@@ -107,23 +118,14 @@ export function WorkbenchShell({
   }, [mobileDrawerOpen]);
 
   useEffect(() => {
-    if (statusDialogOpen) {
-      statusCloseRef.current?.focus();
-    } else if (prevStatusOpen.current) {
-      statusTriggerRef.current?.focus();
-    }
-    prevStatusOpen.current = statusDialogOpen;
-  }, [statusDialogOpen]);
-
-  useEffect(() => {
-    if (!mobileDrawerOpen && !statusDialogOpen) {
+    if (!mobileDrawerOpen && !projectMenuOpen) {
       return;
     }
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
-        if (statusDialogOpen) {
-          setStatusDialogOpen(false);
+        if (projectMenuOpen) {
+          setProjectMenuOpen(false);
           return;
         }
         if (mobileDrawerOpen) {
@@ -133,7 +135,7 @@ export function WorkbenchShell({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [mobileDrawerOpen, statusDialogOpen]);
+  }, [mobileDrawerOpen, projectMenuOpen]);
 
   const activeViewDef = getViewDefinition(route.view);
   const activeSubViewLabel =
@@ -408,17 +410,60 @@ export function WorkbenchShell({
               </button>
             )}
 
-            <div
-              data-testid="header-project-context"
-              className="flex min-w-0 max-w-[46vw] items-center gap-1.5 rounded-lg border border-[var(--line)] bg-[var(--sheet)] px-2.5 py-1 text-[13px] sm:max-w-[260px]"
-              title={projectDisplay}
-            >
-              <span
-                className={`h-2 w-2 shrink-0 rounded-full ${
-                  route.projectId ? 'bg-[var(--accent)]' : 'bg-[var(--muted)]'
-                }`}
-              />
-              <span className="truncate font-medium text-[var(--ink)]">{projectDisplay}</span>
+            <div className="relative">
+              <button
+                type="button"
+                data-testid="header-project-context"
+                onClick={() => setProjectMenuOpen((prev) => !prev)}
+                aria-expanded={projectMenuOpen}
+                aria-haspopup="menu"
+                className="flex min-w-0 max-w-[46vw] items-center gap-1.5 rounded-lg border border-[var(--line)] bg-[var(--sheet)] px-2.5 py-1 text-[13px] hover:bg-[var(--hover)] sm:max-w-[260px]"
+                title={projectDisplay}
+              >
+                <span
+                  className={`h-2 w-2 shrink-0 rounded-full ${
+                    route.projectId ? 'bg-[var(--accent)]' : 'bg-[var(--muted)]'
+                  }`}
+                />
+                <span className="truncate font-medium text-[var(--ink)]">{projectDisplay}</span>
+                <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--muted)]" />
+              </button>
+
+              {projectMenuOpen && (
+                <div
+                  role="menu"
+                  data-testid="project-switcher-menu"
+                  className="absolute left-0 top-full z-40 mt-1.5 w-64 max-w-[85vw] rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-1.5 shadow-lg"
+                >
+                  {PROJECT_SWITCH_OPTIONS.map((option) => {
+                    const selected = route.projectId === option.id;
+                    return (
+                      <button
+                        key={option.id ?? 'all'}
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setProjectMenuOpen(false);
+                          navigate(
+                            buildWorkbenchPath({
+                              projectId: option.id,
+                              view: route.view,
+                              subView: route.subView,
+                            }),
+                          );
+                        }}
+                        className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[13px] transition-colors ${
+                          selected
+                            ? 'bg-[var(--tint)] font-semibold text-[var(--accent)]'
+                            : 'text-[var(--ink)] hover:bg-[var(--hover)]'
+                        }`}
+                      >
+                        <span className="truncate">{option.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
             <div className="hidden min-w-0 items-center gap-2 text-[13px] text-[var(--muted)] md:flex">
@@ -442,7 +487,6 @@ export function WorkbenchShell({
 
           <div className="flex shrink-0 items-center gap-1.5 sm:gap-2.5">
             <button
-              ref={statusTriggerRef}
               type="button"
               data-testid="btn-version-status"
               onClick={() => setStatusDialogOpen(true)}
@@ -534,113 +578,113 @@ export function WorkbenchShell({
           </div>
         )}
 
+        {authNotice && (
+          <div
+            role="alert"
+            data-testid="auth-expired-banner"
+            className="flex flex-wrap items-center justify-between gap-2 border-b border-red-600/30 bg-red-500/10 px-4 py-2 text-[13px] text-[var(--ink)] sm:px-6"
+          >
+            <div className="min-w-0">
+              <strong>登录态已清理（{authNotice.code}）：</strong>
+              <span>{authNotice.message}</span>
+              {authNotice.requestId && (
+                <span className="ml-2 font-mono text-[12px] text-[var(--muted)]">
+                  request_id={authNotice.requestId}
+                </span>
+              )}
+            </div>
+            {onDismissAuthNotice && (
+              <button
+                type="button"
+                onClick={onDismissAuthNotice}
+                className="rounded-lg border border-[var(--line)] bg-[var(--sheet)] px-2.5 py-1 text-[12px] hover:bg-[var(--hover)]"
+              >
+                已知悉
+              </button>
+            )}
+          </div>
+        )}
+
         <main className="min-h-0 min-w-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6 sm:py-6">
           {children}
         </main>
       </div>
 
       {/* Accessible Version & Readiness Dialog */}
-      {statusDialogOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-          <div
-            className="fixed inset-0 bg-black/45"
-            aria-hidden="true"
-            onClick={() => setStatusDialogOpen(false)}
-          />
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label="版本与运行状态"
-            data-testid="version-status-dialog"
-            className="relative z-10 max-h-[85dvh] w-full max-w-lg overflow-y-auto rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-5 text-[var(--ink)] shadow-xl"
-          >
-            <div className="flex items-start justify-between gap-3 border-b border-[var(--line)] pb-3">
-              <div>
-                <h2 className="text-[18px] font-semibold">工作台版本与就绪核验</h2>
-                <p className="mt-0.5 text-[13px] text-[var(--muted)]">
-                  核对浏览器静态资源、后端 API 与关系库迁移版本是否一致
-                </p>
-              </div>
-              <button
-                ref={statusCloseRef}
-                type="button"
-                onClick={() => setStatusDialogOpen(false)}
-                className="rounded-lg p-1.5 text-[var(--muted)] hover:bg-[var(--hover)]"
-                aria-label="关闭版本状态弹窗"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <dl className="mt-4 space-y-2.5 text-[13px]">
-              <div className="flex items-center justify-between gap-3">
-                <dt className="text-[var(--muted)]">后端构建标识</dt>
-                <dd className="font-mono">{apiVersion?.build_id ?? '未知'}</dd>
-              </div>
-              <div className="flex items-center justify-between gap-3">
-                <dt className="text-[var(--muted)]">浏览器构建标识</dt>
-                <dd className="font-mono">{clientBuild?.build_id ?? '未注入'}</dd>
-              </div>
-              <div className="flex items-center justify-between gap-3">
-                <dt className="text-[var(--muted)]">浏览器静态资源哈希</dt>
-                <dd className="font-mono">{clientBuild?.bundle_hash ?? '未知'}</dd>
-              </div>
-              <div className="flex items-center justify-between gap-3">
-                <dt className="text-[var(--muted)]">Alembic 迁移版本</dt>
-                <dd className="font-mono">
-                  {readinessData?.migration_head ?? apiVersion?.migration_head ?? '未知'}
-                </dd>
-              </div>
-              <div className="flex items-center justify-between gap-3">
-                <dt className="text-[var(--muted)]">前后端一致性</dt>
-                <dd className="flex items-center gap-1 font-medium">
-                  {buildComparison.status === 'aligned' ? (
-                    <>
-                      <CheckCircle2 className="h-4 w-4 text-[var(--accent)]" />
-                      <span className="text-[var(--accent)]">已对齐</span>
-                    </>
-                  ) : (
-                    <span>{buildComparison.reason}</span>
-                  )}
-                </dd>
-              </div>
-              <div className="flex items-center justify-between gap-3">
-                <dt className="text-[var(--muted)]">数据库就绪</dt>
-                <dd className="font-medium">
-                  {isReady ? '就绪 (200 OK)' : readinessData?.detail ?? readinessState?.message ?? '未就绪'}
-                </dd>
-              </div>
-              {(versionState?.requestId || readinessState?.requestId) && (
-                <div className="flex items-center justify-between gap-3">
-                  <dt className="text-[var(--muted)]">Request ID</dt>
-                  <dd className="font-mono text-[12px]">
-                    {readinessState?.requestId ?? versionState?.requestId}
-                  </dd>
-                </div>
-              )}
-            </dl>
-
-            <div className="mt-5 flex items-center justify-end gap-2 border-t border-[var(--line)] pt-3">
-              <button
-                type="button"
-                onClick={onRefreshStatus}
-                disabled={isRefreshingStatus}
-                className="inline-flex items-center gap-1.5 rounded-[9px] border border-[var(--line)] px-3 py-1.5 text-[13px] hover:bg-[var(--hover)]"
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${isRefreshingStatus ? 'animate-spin' : ''}`} />
-                <span>刷新核验</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setStatusDialogOpen(false)}
-                className="rounded-[9px] bg-[var(--primary)] px-3.5 py-1.5 text-[13px] font-medium text-white hover:bg-[var(--primary-hover)]"
-              >
-                完成
-              </button>
-            </div>
+      <AccessibleModal
+        open={statusDialogOpen}
+        title="工作台版本与就绪核验"
+        description="核对浏览器静态资源、后端 API 与关系库迁移版本是否一致"
+        onClose={() => setStatusDialogOpen(false)}
+        testId="version-status-dialog"
+      >
+        <dl className="space-y-2.5 text-[13px]">
+          <div className="flex items-center justify-between gap-3">
+            <dt className="text-[var(--muted)]">后端构建标识</dt>
+            <dd className="font-mono">{apiVersion?.build_id ?? '未知'}</dd>
           </div>
+          <div className="flex items-center justify-between gap-3">
+            <dt className="text-[var(--muted)]">浏览器构建标识</dt>
+            <dd className="font-mono">{clientBuild?.build_id ?? '未注入'}</dd>
+          </div>
+          <div className="flex items-center justify-between gap-3">
+            <dt className="text-[var(--muted)]">浏览器静态资源哈希</dt>
+            <dd className="font-mono">{clientBuild?.bundle_hash ?? '未知'}</dd>
+          </div>
+          <div className="flex items-center justify-between gap-3">
+            <dt className="text-[var(--muted)]">Alembic 迁移版本</dt>
+            <dd className="font-mono">
+              {readinessData?.migration_head ?? apiVersion?.migration_head ?? '未知'}
+            </dd>
+          </div>
+          <div className="flex items-center justify-between gap-3">
+            <dt className="text-[var(--muted)]">前后端一致性</dt>
+            <dd className="flex items-center gap-1 font-medium">
+              {buildComparison.status === 'aligned' ? (
+                <>
+                  <CheckCircle2 className="h-4 w-4 text-[var(--accent)]" />
+                  <span className="text-[var(--accent)]">已对齐</span>
+                </>
+              ) : (
+                <span>{buildComparison.reason}</span>
+              )}
+            </dd>
+          </div>
+          <div className="flex items-center justify-between gap-3">
+            <dt className="text-[var(--muted)]">数据库就绪</dt>
+            <dd className="font-medium">
+              {isReady ? '就绪 (200 OK)' : readinessData?.detail ?? readinessState?.message ?? '未就绪'}
+            </dd>
+          </div>
+          {(versionState?.requestId || readinessState?.requestId) && (
+            <div className="flex items-center justify-between gap-3">
+              <dt className="text-[var(--muted)]">Request ID</dt>
+              <dd className="font-mono text-[12px]">
+                {readinessState?.requestId ?? versionState?.requestId}
+              </dd>
+            </div>
+          )}
+        </dl>
+
+        <div className="mt-5 flex items-center justify-end gap-2 border-t border-[var(--line)] pt-3">
+          <button
+            type="button"
+            onClick={onRefreshStatus}
+            disabled={isRefreshingStatus}
+            className="inline-flex items-center gap-1.5 rounded-[9px] border border-[var(--line)] px-3 py-1.5 text-[13px] hover:bg-[var(--hover)]"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${isRefreshingStatus ? 'animate-spin' : ''}`} />
+            <span>刷新核验</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setStatusDialogOpen(false)}
+            className="rounded-[9px] bg-[var(--primary)] px-3.5 py-1.5 text-[13px] font-medium text-white hover:bg-[var(--primary-hover)]"
+          >
+            完成
+          </button>
         </div>
-      )}
+      </AccessibleModal>
     </div>
   );
 }

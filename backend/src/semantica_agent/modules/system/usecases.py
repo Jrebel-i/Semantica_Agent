@@ -1,17 +1,24 @@
-"""System foundation use cases: bootstrap state, readiness check, and build version."""
+"""System foundation use cases: bootstrap, readiness, version, and paginated events."""
 
 from datetime import UTC, datetime
+from math import ceil
 from typing import Literal
+from uuid import uuid4
 
-from pydantic import BaseModel
-from sqlalchemy import Engine, select, text
+from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import Engine, func, or_, select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from semantica_agent.config import Settings
-from semantica_agent.core.envelope import utc_now_iso
+from semantica_agent.core.envelope import PaginatedData, utc_now_iso
+from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory, get_sqlite_file_path
-from semantica_agent.modules.system.models import SystemState
+from semantica_agent.modules.system.models import SystemEvent, SystemState
 from semantica_agent.version import BuildIdentity, resolve_build_identity
+
+EventCategory = Literal["bootstrap", "migration", "healthcheck", "note"]
+EventSeverity = Literal["info", "warning", "error"]
+BOOTSTRAP_EVENT_ID = "evt_bootstrap_0001"
 
 
 class ReadinessChecks(BaseModel):
@@ -49,8 +56,57 @@ class VersionData(BuildIdentity):
     server_time_utc: str
 
 
+class SystemEventItem(BaseModel):
+    """Serialized operational system event record."""
+
+    id: str
+    project_id: str
+    category: EventCategory
+    severity: EventSeverity
+    title: str
+    detail: str
+    request_id: str
+    created_at_utc: str
+
+
+class CreateSystemEventInput(BaseModel):
+    """Validated input for recording an operational system event."""
+
+    project_id: str = Field(
+        default="platform",
+        pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$",
+    )
+    category: EventCategory = "note"
+    severity: EventSeverity = "info"
+    title: str = Field(min_length=3, max_length=160)
+    detail: str = Field(min_length=1, max_length=2000)
+
+    @field_validator("title", "detail", mode="before")
+    @classmethod
+    def _strip_text(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
+
+def _to_event_item(row: SystemEvent) -> SystemEventItem:
+    created = row.created_at
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=UTC)
+    return SystemEventItem(
+        id=row.id,
+        project_id=row.project_id,
+        category=row.category,  # type: ignore[arg-type]
+        severity=row.severity,  # type: ignore[arg-type]
+        title=row.title,
+        detail=row.detail,
+        request_id=row.request_id,
+        created_at_utc=created.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    )
+
+
 def ensure_bootstrap_state(engine: Engine, settings: Settings) -> SystemState:
-    """Idempotently create or update the singleton bootstrap row in system_state."""
+    """Idempotently create or update the singleton bootstrap row and initial event."""
     session_factory = create_session_factory(engine)
     now = datetime.now(UTC)
     with session_factory() as session:
@@ -64,6 +120,25 @@ def ensure_bootstrap_state(engine: Engine, settings: Settings) -> SystemState:
                 updated_at=now,
             )
             session.add(record)
+            if (
+                session.scalar(select(SystemEvent.id).where(SystemEvent.id == BOOTSTRAP_EVENT_ID))
+                is None
+            ):
+                session.add(
+                    SystemEvent(
+                        id=BOOTSTRAP_EVENT_ID,
+                        project_id="platform",
+                        category="bootstrap",
+                        severity="info",
+                        title="工作台基础库初始化完成",
+                        detail=(
+                            f"已完成 Alembic 迁移至最新结构并登记构建版本 "
+                            f"{settings.resolved_build_id}。"
+                        ),
+                        request_id="req_bootstrap",
+                        created_at=now,
+                    )
+                )
             try:
                 session.commit()
                 return record
@@ -173,3 +248,127 @@ def get_version_info(settings: Settings, expected_head: str) -> VersionData:
         **identity.model_dump(),
         server_time_utc=utc_now_iso(),
     )
+
+
+def list_system_events(
+    engine: Engine,
+    *,
+    project_id: str | None = None,
+    category: EventCategory | None = None,
+    search: str | None = None,
+    page: int = 1,
+    page_size: int = 10,
+) -> PaginatedData[SystemEventItem]:
+    """Query paginated system events using parameterized SQLAlchemy queries."""
+    filters = []
+    if project_id:
+        filters.append(SystemEvent.project_id == project_id)
+    if category:
+        filters.append(SystemEvent.category == category)
+    if search and search.strip():
+        pattern = f"%{search.strip()}%"
+        filters.append(
+            or_(
+                SystemEvent.title.ilike(pattern),
+                SystemEvent.detail.ilike(pattern),
+                SystemEvent.id.ilike(pattern),
+            )
+        )
+
+    session_factory = create_session_factory(engine)
+    try:
+        with session_factory() as session:
+            count_stmt = select(func.count()).select_from(SystemEvent)
+            if filters:
+                count_stmt = count_stmt.where(*filters)
+            total = int(session.scalar(count_stmt) or 0)
+
+            rows_stmt = select(SystemEvent)
+            if filters:
+                rows_stmt = rows_stmt.where(*filters)
+            rows_stmt = (
+                rows_stmt.order_by(SystemEvent.created_at.desc(), SystemEvent.id.desc())
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+            rows = session.scalars(rows_stmt).all()
+    except SQLAlchemyError as exc:
+        raise AppError(
+            status_code=503,
+            code="SERVICE_NOT_READY",
+            message="Database dependency unavailable while querying system events",
+        ) from exc
+
+    total_pages = ceil(total / page_size) if total > 0 else 0
+    return PaginatedData(
+        items=[_to_event_item(row) for row in rows],
+        page=page,
+        page_size=page_size,
+        total=total,
+        total_pages=total_pages,
+    )
+
+
+def get_system_event(
+    engine: Engine,
+    event_id: str,
+    *,
+    project_id: str | None = None,
+) -> SystemEventItem:
+    """Fetch a single system event and enforce optional project boundary."""
+    session_factory = create_session_factory(engine)
+    try:
+        with session_factory() as session:
+            row = session.scalar(select(SystemEvent).where(SystemEvent.id == event_id))
+    except SQLAlchemyError as exc:
+        raise AppError(
+            status_code=503,
+            code="SERVICE_NOT_READY",
+            message="Database dependency unavailable while reading system event",
+        ) from exc
+
+    if row is None:
+        raise AppError(
+            status_code=404,
+            code="NOT_FOUND",
+            message=f"System event '{event_id}' not found",
+        )
+    if project_id and row.project_id != project_id:
+        raise AppError(
+            status_code=403,
+            code="IAM_PERMISSION_DENIED",
+            message="Event does not belong to the requested project scope",
+        )
+    return _to_event_item(row)
+
+
+def create_system_event(
+    engine: Engine,
+    payload: CreateSystemEventInput,
+    *,
+    request_id: str,
+) -> SystemEventItem:
+    """Persist a new operational event in a single transaction."""
+    now = datetime.now(UTC)
+    record = SystemEvent(
+        id=f"evt_{uuid4().hex[:12]}",
+        project_id=payload.project_id,
+        category=payload.category,
+        severity=payload.severity,
+        title=payload.title,
+        detail=payload.detail,
+        request_id=request_id,
+        created_at=now,
+    )
+    session_factory = create_session_factory(engine)
+    try:
+        with session_factory() as session:
+            session.add(record)
+            session.commit()
+    except SQLAlchemyError as exc:
+        raise AppError(
+            status_code=503,
+            code="SERVICE_NOT_READY",
+            message="Database dependency unavailable while recording system event",
+        ) from exc
+    return _to_event_item(record)

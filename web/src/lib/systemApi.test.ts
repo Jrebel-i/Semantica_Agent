@@ -18,6 +18,7 @@ const BASE_API_VERSION: VersionData = {
     build_id: '0.1.0+abc1234',
     bundle_hash: 'aa11bb22cc33',
     built_at: '2026-12-14T00:00:00Z',
+    entry_files: [],
   },
   build_aligned: true,
   alignment_status: 'aligned',
@@ -31,6 +32,7 @@ const BASE_CLIENT_BUILD: WebBuildMeta = {
   build_id: '0.1.0+abc1234',
   bundle_hash: 'aa11bb22cc33',
   built_at: '2026-12-14T00:00:00Z',
+  entry_files: [],
 };
 
 describe('compareBuildIdentity', () => {

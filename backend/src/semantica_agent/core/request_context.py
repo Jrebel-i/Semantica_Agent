@@ -10,8 +10,10 @@ from fastapi import FastAPI, Request
 HEADER_REQUEST_ID = "X-Request-Id"
 HEADER_TRACE_ID = "X-Langfuse-Trace-Id"
 HEADER_BUILD_ID = "X-Semantica-Build-Id"
+HEADER_PROJECT_ID = "X-Semantica-Project"
 
 _SAFE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+_PROJECT_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 logger = logging.getLogger("semantica_agent.http")
 
 
@@ -48,6 +50,51 @@ def get_trace_id(request: Request) -> str | None:
     trace_id = sanitize_header_id(request.headers.get(HEADER_TRACE_ID))
     request.state.trace_id = trace_id
     return trace_id
+
+
+def resolve_project_scope(request: Request, query_project_id: str | None) -> str | None:
+    """Resolve optional project scope and reject conflicting query vs X-Semantica-Project header."""
+    from semantica_agent.core.errors import AppError
+
+    raw_header = request.headers.get(HEADER_PROJECT_ID)
+    header_project = raw_header.strip() if raw_header else None
+    if header_project and not _PROJECT_ID_PATTERN.fullmatch(header_project):
+        raise AppError(
+            status_code=400,
+            code="PROJECT_CONTEXT_INVALID",
+            message="Invalid X-Semantica-Project header format",
+        )
+    cleaned_query = query_project_id.strip() if query_project_id else None
+    if cleaned_query and not _PROJECT_ID_PATTERN.fullmatch(cleaned_query):
+        raise AppError(
+            status_code=400,
+            code="PROJECT_CONTEXT_INVALID",
+            message="Invalid project_id parameter format",
+        )
+    if header_project and cleaned_query and header_project != cleaned_query:
+        raise AppError(
+            status_code=400,
+            code="PROJECT_CONTEXT_CONFLICT",
+            message="Conflicting project_id in query and X-Semantica-Project header",
+        )
+    return cleaned_query or header_project
+
+
+def check_optional_bearer_header(request: Request) -> None:
+    """Reject malformed or explicitly expired Bearer headers with 401 AUTH_TOKEN_EXPIRED."""
+    from semantica_agent.core.errors import AppError
+
+    auth_header = request.headers.get("Authorization")
+    if auth_header is None:
+        return
+    scheme, _, token = auth_header.strip().partition(" ")
+    cleaned_token = token.strip()
+    if scheme.lower() != "bearer" or not cleaned_token or cleaned_token in {"expired", "invalid"}:
+        raise AppError(
+            status_code=401,
+            code="AUTH_TOKEN_EXPIRED",
+            message="Authentication token is invalid or expired",
+        )
 
 
 def log_http_event(

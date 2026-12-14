@@ -20,6 +20,7 @@ describe('WorkbenchShell & App integration', () => {
       build_id: '0.1.0+abc1234',
       bundle_hash: 'hash12345678',
       built_at: '2026-12-14T00:00:00Z',
+      entry_files: [],
     };
   });
 

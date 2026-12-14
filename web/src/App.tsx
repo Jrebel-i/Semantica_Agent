@@ -21,6 +21,11 @@ function WorkbenchRouterContent() {
   const [versionState, setVersionState] = useState<SystemResult<VersionData> | null>(null);
   const [readinessState, setReadinessState] = useState<SystemResult<ReadinessData> | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [authNotice, setAuthNotice] = useState<{
+    code: string;
+    message: string;
+    requestId: string | null;
+  } | null>(null);
 
   const loadStatus = useCallback(async (signal?: AbortSignal) => {
     setIsRefreshing(true);
@@ -54,6 +59,8 @@ function WorkbenchRouterContent() {
       readinessState={readinessState}
       isRefreshingStatus={isRefreshing}
       onRefreshStatus={() => void loadStatus()}
+      authNotice={authNotice}
+      onDismissAuthNotice={() => setAuthNotice(null)}
     >
       <WorkbenchView
         route={route}
@@ -62,6 +69,7 @@ function WorkbenchRouterContent() {
         readinessState={readinessState}
         isRefreshingStatus={isRefreshing}
         onRefreshStatus={() => void loadStatus()}
+        onUnauthorized={(info) => setAuthNotice(info)}
       />
     </WorkbenchShell>
   );

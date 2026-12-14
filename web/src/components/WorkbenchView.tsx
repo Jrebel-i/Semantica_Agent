@@ -12,6 +12,7 @@ import {
   type VersionData,
   type WebBuildMeta,
 } from '../lib/systemApi';
+import { SystemEventsPanel } from './SystemEventsPanel';
 import { useTheme } from './ThemeProvider';
 
 interface WorkbenchViewProps {
@@ -21,6 +22,7 @@ interface WorkbenchViewProps {
   readinessState: SystemResult<ReadinessData> | null;
   isRefreshingStatus: boolean;
   onRefreshStatus: () => void;
+  onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
 }
 
 export function WorkbenchView({
@@ -30,6 +32,7 @@ export function WorkbenchView({
   readinessState,
   isRefreshingStatus,
   onRefreshStatus,
+  onUnauthorized,
 }: WorkbenchViewProps) {
   const { theme, setTheme } = useTheme();
   const viewDef = getViewDefinition(route.view);
@@ -111,7 +114,9 @@ export function WorkbenchView({
         </div>
       )}
 
-      {route.view === 'settings' ? (
+      {route.view === 'governance' ? (
+        <SystemEventsPanel projectId={route.projectId} onUnauthorized={onUnauthorized} />
+      ) : route.view === 'settings' ? (
         <section className="space-y-4">
           <div className="rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-5">
             <h2 className="text-[16px] font-semibold">外观与工作台偏好</h2>
