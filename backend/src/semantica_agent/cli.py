@@ -30,3 +30,12 @@ def serve_main() -> None:
     settings = get_settings()
     app = create_app(settings)
     uvicorn.run(app, host=settings.host, port=settings.port)
+
+
+def worker_main() -> None:
+    """Start the Celery worker process using the shared codebase and Redis broker."""
+    from semantica_agent.modules.jobs.celery_app import create_celery_app
+
+    settings = get_settings()
+    celery_app = create_celery_app(settings)
+    celery_app.worker_main(argv=["worker", "--loglevel=INFO"])

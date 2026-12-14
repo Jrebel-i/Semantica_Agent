@@ -48,6 +48,70 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/system/jobs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Jobs
+         * @description List background jobs with server-side pagination.
+         */
+        get: operations["get_jobs_api_v1_system_jobs_get"];
+        put?: never;
+        /**
+         * Post Job
+         * @description Persist a background job and optionally dispatch it.
+         */
+        post: operations["post_job_api_v1_system_jobs_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/system/jobs/recover": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Recover Jobs
+         * @description Scan pending_dispatch and expired-lease jobs and recover safely.
+         */
+        post: operations["post_recover_jobs_api_v1_system_jobs_recover_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/system/jobs/{job_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Job
+         * @description Read job execution state and persisted outcome by job_id.
+         */
+        get: operations["get_job_api_v1_system_jobs__job_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/system/readiness": {
         parameters: {
             query?: never;
@@ -144,6 +208,30 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[JobDetailItem] */
+        ApiEnvelope_JobDetailItem_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["JobDetailItem"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[PaginatedData[JobItem]] */
+        ApiEnvelope_PaginatedData_JobItem__: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["PaginatedData_JobItem_"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[PaginatedData[SystemEventItem]] */
         ApiEnvelope_PaginatedData_SystemEventItem__: {
             /** Code */
@@ -161,6 +249,18 @@ export interface components {
             /** Code */
             code: string;
             data?: components["schemas"]["ReadinessData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[RecoverySummary] */
+        ApiEnvelope_RecoverySummary_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["RecoverySummary"] | null;
             /** Message */
             message: string;
             /** Request Id */
@@ -243,6 +343,119 @@ export interface components {
              */
             status: "alive";
         };
+        /**
+         * JobDetailItem
+         * @description Full job detail including parsed payload and execution result.
+         */
+        JobDetailItem: {
+            /** Attempt */
+            attempt: number;
+            /**
+             * Business Effect Count
+             * @default 0
+             */
+            business_effect_count: number;
+            /** Created At Utc */
+            created_at_utc: string;
+            /** Dedupe Key */
+            dedupe_key: string;
+            /** Dispatched At Utc */
+            dispatched_at_utc?: string | null;
+            /** Error Code */
+            error_code?: string | null;
+            /** Error Message */
+            error_message?: string | null;
+            /** Idempotent */
+            idempotent: boolean;
+            /** Input Version */
+            input_version: string;
+            /** Job Id */
+            job_id: string;
+            /** Kind */
+            kind: string;
+            /** Lease Until Utc */
+            lease_until_utc?: string | null;
+            /** Max Attempts */
+            max_attempts: number;
+            /** Payload */
+            payload: {
+                [key: string]: unknown;
+            };
+            /** Project Id */
+            project_id: string;
+            /** Result */
+            result?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "pending_dispatch" | "queued" | "running" | "succeeded" | "failed" | "needs_reconcile";
+            /** Updated At Utc */
+            updated_at_utc: string;
+            /** User Id */
+            user_id: string;
+        };
+        /**
+         * JobItem
+         * @description Serialized summary of a background job.
+         */
+        JobItem: {
+            /** Attempt */
+            attempt: number;
+            /**
+             * Business Effect Count
+             * @default 0
+             */
+            business_effect_count: number;
+            /** Created At Utc */
+            created_at_utc: string;
+            /** Dedupe Key */
+            dedupe_key: string;
+            /** Dispatched At Utc */
+            dispatched_at_utc?: string | null;
+            /** Error Code */
+            error_code?: string | null;
+            /** Error Message */
+            error_message?: string | null;
+            /** Idempotent */
+            idempotent: boolean;
+            /** Input Version */
+            input_version: string;
+            /** Job Id */
+            job_id: string;
+            /** Kind */
+            kind: string;
+            /** Lease Until Utc */
+            lease_until_utc?: string | null;
+            /** Max Attempts */
+            max_attempts: number;
+            /** Project Id */
+            project_id: string;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "pending_dispatch" | "queued" | "running" | "succeeded" | "failed" | "needs_reconcile";
+            /** Updated At Utc */
+            updated_at_utc: string;
+            /** User Id */
+            user_id: string;
+        };
+        /** PaginatedData[JobItem] */
+        PaginatedData_JobItem_: {
+            /** Items */
+            items: components["schemas"]["JobItem"][];
+            /** Page */
+            page: number;
+            /** Page Size */
+            page_size: number;
+            /** Total */
+            total: number;
+            /** Total Pages */
+            total_pages: number;
+        };
         /** PaginatedData[SystemEventItem] */
         PaginatedData_SystemEventItem_: {
             /** Items */
@@ -293,6 +506,80 @@ export interface components {
              * @enum {string}
              */
             status: "ready" | "not_ready";
+        };
+        /**
+         * RecoverJobsInput
+         * @description Optional controls for manual recovery invocation.
+         */
+        RecoverJobsInput: {
+            /**
+             * Execute Inline
+             * @default false
+             */
+            execute_inline: boolean;
+        };
+        /**
+         * RecoverySummary
+         * @description Summary returned by scan_and_recover_jobs.
+         */
+        RecoverySummary: {
+            /** Dispatched Pending */
+            dispatched_pending: number;
+            /**
+             * Executed Inline
+             * @default 0
+             */
+            executed_inline: number;
+            /** Marked Failed */
+            marked_failed: number;
+            /** Marked Needs Reconcile */
+            marked_needs_reconcile: number;
+            /** Reconcile Job Ids */
+            reconcile_job_ids: string[];
+            /** Recovered Job Ids */
+            recovered_job_ids: string[];
+            /** Requeued Expired */
+            requeued_expired: number;
+        };
+        /**
+         * SubmitJobInput
+         * @description Input payload for submitting a persistent background job.
+         */
+        SubmitJobInput: {
+            /** Dedupe Key */
+            dedupe_key: string;
+            /**
+             * Dispatch Mode
+             * @default deferred_outbox
+             * @enum {string}
+             */
+            dispatch_mode: "deferred_outbox" | "inline_smoke" | "broker";
+            /**
+             * Idempotent
+             * @default true
+             */
+            idempotent: boolean;
+            /**
+             * Input Version
+             * @default v1
+             */
+            input_version: string;
+            /** Kind */
+            kind: string;
+            /**
+             * Max Attempts
+             * @default 3
+             */
+            max_attempts: number;
+            /** Payload */
+            payload?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Project Id
+             * @default platform
+             */
+            project_id: string;
         };
         /**
          * SystemEventItem
@@ -479,6 +766,140 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_SystemEventItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_jobs_api_v1_system_jobs_get: {
+        parameters: {
+            query?: {
+                project_id?: string | null;
+                state?: ("pending_dispatch" | "queued" | "running" | "succeeded" | "failed" | "needs_reconcile") | null;
+                kind?: string | null;
+                page?: number;
+                page_size?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_PaginatedData_JobItem__"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_job_api_v1_system_jobs_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SubmitJobInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_JobDetailItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_recover_jobs_api_v1_system_jobs_recover_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["RecoverJobsInput"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_RecoverySummary_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_job_api_v1_system_jobs__job_id__get: {
+        parameters: {
+            query?: {
+                project_id?: string | null;
+            };
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_JobDetailItem_"];
                 };
             };
             /** @description Validation Error */

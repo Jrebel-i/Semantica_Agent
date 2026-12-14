@@ -19,6 +19,7 @@ from semantica_agent.core.request_context import (
 )
 from semantica_agent.db.engine import create_db_engine
 from semantica_agent.db.migrate import get_expected_migration_head
+from semantica_agent.modules.jobs.router import router as jobs_router
 from semantica_agent.modules.system.router import router as system_router
 from semantica_agent.modules.system.usecases import check_readiness, ensure_bootstrap_state
 
@@ -148,6 +149,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     register_request_context_middleware(app, resolved_settings.resolved_build_id)
     register_exception_handlers(app)
     app.include_router(system_router)
+    app.include_router(jobs_router)
     _register_api_and_mcp_fallbacks(app)
     _register_static_spa_routes(app, resolved_settings.static_dir)
 

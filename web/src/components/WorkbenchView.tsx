@@ -1,4 +1,5 @@
 import { CheckCircle2, RefreshCw, ShieldAlert } from 'lucide-react';
+import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   buildWorkbenchPath,
@@ -13,6 +14,7 @@ import {
   type WebBuildMeta,
 } from '../lib/systemApi';
 import { SystemEventsPanel } from './SystemEventsPanel';
+import { SystemJobsPanel } from './SystemJobsPanel';
 import { useTheme } from './ThemeProvider';
 
 interface WorkbenchViewProps {
@@ -35,6 +37,7 @@ export function WorkbenchView({
   onUnauthorized,
 }: WorkbenchViewProps) {
   const { theme, setTheme } = useTheme();
+  const [govTab, setGovTab] = useState<'events' | 'jobs'>('events');
   const viewDef = getViewDefinition(route.view);
   const apiVersion = versionState?.data ?? null;
   const readiness = readinessState?.data ?? null;
@@ -115,7 +118,46 @@ export function WorkbenchView({
       )}
 
       {route.view === 'governance' ? (
-        <SystemEventsPanel projectId={route.projectId} onUnauthorized={onUnauthorized} />
+        <div className="space-y-4">
+          <div
+            role="tablist"
+            aria-label="权限与运维子模块"
+            className="flex flex-wrap gap-2 border-b border-[var(--line)] pb-3"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={govTab === 'events'}
+              onClick={() => setGovTab('events')}
+              className={`rounded-lg border px-3 py-1.5 text-[13px] transition-colors ${
+                govTab === 'events'
+                  ? 'border-[var(--accent)] bg-[var(--tint)] font-semibold text-[var(--accent)]'
+                  : 'border-[var(--line)] bg-[var(--sheet)] text-[var(--muted)] hover:bg-[var(--hover)]'
+              }`}
+            >
+              运行事件
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={govTab === 'jobs'}
+              onClick={() => setGovTab('jobs')}
+              className={`rounded-lg border px-3 py-1.5 text-[13px] transition-colors ${
+                govTab === 'jobs'
+                  ? 'border-[var(--accent)] bg-[var(--tint)] font-semibold text-[var(--accent)]'
+                  : 'border-[var(--line)] bg-[var(--sheet)] text-[var(--muted)] hover:bg-[var(--hover)]'
+              }`}
+            >
+              后台任务与恢复
+            </button>
+          </div>
+
+          {govTab === 'events' ? (
+            <SystemEventsPanel projectId={route.projectId} onUnauthorized={onUnauthorized} />
+          ) : (
+            <SystemJobsPanel projectId={route.projectId} onUnauthorized={onUnauthorized} />
+          )}
+        </div>
       ) : route.view === 'settings' ? (
         <section className="space-y-4">
           <div className="rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-5">

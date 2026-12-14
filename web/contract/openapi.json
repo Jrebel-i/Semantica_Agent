@@ -45,6 +45,94 @@
         "title": "ApiEnvelope[HealthData]",
         "type": "object"
       },
+      "ApiEnvelope_JobDetailItem_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/JobDetailItem"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[JobDetailItem]",
+        "type": "object"
+      },
+      "ApiEnvelope_PaginatedData_JobItem__": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PaginatedData_JobItem_"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[PaginatedData[JobItem]]",
+        "type": "object"
+      },
       "ApiEnvelope_PaginatedData_SystemEventItem__": {
         "properties": {
           "code": {
@@ -131,6 +219,50 @@
           "request_id"
         ],
         "title": "ApiEnvelope[ReadinessData]",
+        "type": "object"
+      },
+      "ApiEnvelope_RecoverySummary_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RecoverySummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[RecoverySummary]",
         "type": "object"
       },
       "ApiEnvelope_SystemEventItem_": {
@@ -319,6 +451,312 @@
         "title": "HealthData",
         "type": "object"
       },
+      "JobDetailItem": {
+        "description": "Full job detail including parsed payload and execution result.",
+        "properties": {
+          "attempt": {
+            "title": "Attempt",
+            "type": "integer"
+          },
+          "business_effect_count": {
+            "default": 0,
+            "title": "Business Effect Count",
+            "type": "integer"
+          },
+          "created_at_utc": {
+            "title": "Created At Utc",
+            "type": "string"
+          },
+          "dedupe_key": {
+            "title": "Dedupe Key",
+            "type": "string"
+          },
+          "dispatched_at_utc": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dispatched At Utc"
+          },
+          "error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code"
+          },
+          "error_message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Message"
+          },
+          "idempotent": {
+            "title": "Idempotent",
+            "type": "boolean"
+          },
+          "input_version": {
+            "title": "Input Version",
+            "type": "string"
+          },
+          "job_id": {
+            "title": "Job Id",
+            "type": "string"
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "lease_until_utc": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lease Until Utc"
+          },
+          "max_attempts": {
+            "title": "Max Attempts",
+            "type": "integer"
+          },
+          "payload": {
+            "additionalProperties": true,
+            "title": "Payload",
+            "type": "object"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "result": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Result"
+          },
+          "state": {
+            "enum": [
+              "pending_dispatch",
+              "queued",
+              "running",
+              "succeeded",
+              "failed",
+              "needs_reconcile"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "updated_at_utc": {
+            "title": "Updated At Utc",
+            "type": "string"
+          },
+          "user_id": {
+            "title": "User Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "job_id",
+          "project_id",
+          "kind",
+          "dedupe_key",
+          "state",
+          "attempt",
+          "max_attempts",
+          "idempotent",
+          "user_id",
+          "input_version",
+          "created_at_utc",
+          "updated_at_utc",
+          "payload"
+        ],
+        "title": "JobDetailItem",
+        "type": "object"
+      },
+      "JobItem": {
+        "description": "Serialized summary of a background job.",
+        "properties": {
+          "attempt": {
+            "title": "Attempt",
+            "type": "integer"
+          },
+          "business_effect_count": {
+            "default": 0,
+            "title": "Business Effect Count",
+            "type": "integer"
+          },
+          "created_at_utc": {
+            "title": "Created At Utc",
+            "type": "string"
+          },
+          "dedupe_key": {
+            "title": "Dedupe Key",
+            "type": "string"
+          },
+          "dispatched_at_utc": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dispatched At Utc"
+          },
+          "error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code"
+          },
+          "error_message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Message"
+          },
+          "idempotent": {
+            "title": "Idempotent",
+            "type": "boolean"
+          },
+          "input_version": {
+            "title": "Input Version",
+            "type": "string"
+          },
+          "job_id": {
+            "title": "Job Id",
+            "type": "string"
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "lease_until_utc": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lease Until Utc"
+          },
+          "max_attempts": {
+            "title": "Max Attempts",
+            "type": "integer"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "pending_dispatch",
+              "queued",
+              "running",
+              "succeeded",
+              "failed",
+              "needs_reconcile"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "updated_at_utc": {
+            "title": "Updated At Utc",
+            "type": "string"
+          },
+          "user_id": {
+            "title": "User Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "job_id",
+          "project_id",
+          "kind",
+          "dedupe_key",
+          "state",
+          "attempt",
+          "max_attempts",
+          "idempotent",
+          "user_id",
+          "input_version",
+          "created_at_utc",
+          "updated_at_utc"
+        ],
+        "title": "JobItem",
+        "type": "object"
+      },
+      "PaginatedData_JobItem_": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/JobItem"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "page": {
+            "title": "Page",
+            "type": "integer"
+          },
+          "page_size": {
+            "title": "Page Size",
+            "type": "integer"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          },
+          "total_pages": {
+            "title": "Total Pages",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "page",
+          "page_size",
+          "total",
+          "total_pages"
+        ],
+        "title": "PaginatedData[JobItem]",
+        "type": "object"
+      },
       "PaginatedData_SystemEventItem_": {
         "properties": {
           "items": {
@@ -436,6 +874,132 @@
           "checked_at_utc"
         ],
         "title": "ReadinessData",
+        "type": "object"
+      },
+      "RecoverJobsInput": {
+        "description": "Optional controls for manual recovery invocation.",
+        "properties": {
+          "execute_inline": {
+            "default": false,
+            "title": "Execute Inline",
+            "type": "boolean"
+          }
+        },
+        "title": "RecoverJobsInput",
+        "type": "object"
+      },
+      "RecoverySummary": {
+        "description": "Summary returned by scan_and_recover_jobs.",
+        "properties": {
+          "dispatched_pending": {
+            "title": "Dispatched Pending",
+            "type": "integer"
+          },
+          "executed_inline": {
+            "default": 0,
+            "title": "Executed Inline",
+            "type": "integer"
+          },
+          "marked_failed": {
+            "title": "Marked Failed",
+            "type": "integer"
+          },
+          "marked_needs_reconcile": {
+            "title": "Marked Needs Reconcile",
+            "type": "integer"
+          },
+          "reconcile_job_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Reconcile Job Ids",
+            "type": "array"
+          },
+          "recovered_job_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Recovered Job Ids",
+            "type": "array"
+          },
+          "requeued_expired": {
+            "title": "Requeued Expired",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "dispatched_pending",
+          "requeued_expired",
+          "marked_needs_reconcile",
+          "marked_failed",
+          "recovered_job_ids",
+          "reconcile_job_ids"
+        ],
+        "title": "RecoverySummary",
+        "type": "object"
+      },
+      "SubmitJobInput": {
+        "description": "Input payload for submitting a persistent background job.",
+        "properties": {
+          "dedupe_key": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Dedupe Key",
+            "type": "string"
+          },
+          "dispatch_mode": {
+            "default": "deferred_outbox",
+            "enum": [
+              "deferred_outbox",
+              "inline_smoke",
+              "broker"
+            ],
+            "title": "Dispatch Mode",
+            "type": "string"
+          },
+          "idempotent": {
+            "default": true,
+            "title": "Idempotent",
+            "type": "boolean"
+          },
+          "input_version": {
+            "default": "v1",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Input Version",
+            "type": "string"
+          },
+          "kind": {
+            "maxLength": 64,
+            "minLength": 2,
+            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{1,63}$",
+            "title": "Kind",
+            "type": "string"
+          },
+          "max_attempts": {
+            "default": 3,
+            "maximum": 10.0,
+            "minimum": 1.0,
+            "title": "Max Attempts",
+            "type": "integer"
+          },
+          "payload": {
+            "additionalProperties": true,
+            "title": "Payload",
+            "type": "object"
+          },
+          "project_id": {
+            "default": "platform",
+            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$",
+            "title": "Project Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "dedupe_key"
+        ],
+        "title": "SubmitJobInput",
         "type": "object"
       },
       "SystemEventItem": {
@@ -862,6 +1426,270 @@
         "summary": "Get System Event Detail",
         "tags": [
           "system"
+        ]
+      }
+    },
+    "/api/v1/system/jobs": {
+      "get": {
+        "description": "List background jobs with server-side pagination.",
+        "operationId": "get_jobs_api_v1_system_jobs_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "pending_dispatch",
+                    "queued",
+                    "running",
+                    "succeeded",
+                    "failed",
+                    "needs_reconcile"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "State"
+            }
+          },
+          {
+            "in": "query",
+            "name": "kind",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Kind"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "default": 1,
+              "minimum": 1,
+              "title": "Page",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "default": 10,
+              "maximum": 50,
+              "minimum": 1,
+              "title": "Page Size",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_PaginatedData_JobItem__"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Jobs",
+        "tags": [
+          "jobs"
+        ]
+      },
+      "post": {
+        "description": "Persist a background job and optionally dispatch it.",
+        "operationId": "post_job_api_v1_system_jobs_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubmitJobInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_JobDetailItem_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Job",
+        "tags": [
+          "jobs"
+        ]
+      }
+    },
+    "/api/v1/system/jobs/recover": {
+      "post": {
+        "description": "Scan pending_dispatch and expired-lease jobs and recover safely.",
+        "operationId": "post_recover_jobs_api_v1_system_jobs_recover_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/RecoverJobsInput"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_RecoverySummary_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Recover Jobs",
+        "tags": [
+          "jobs"
+        ]
+      }
+    },
+    "/api/v1/system/jobs/{job_id}": {
+      "get": {
+        "description": "Read job execution state and persisted outcome by job_id.",
+        "operationId": "get_job_api_v1_system_jobs__job_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "title": "Job Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_JobDetailItem_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Job",
+        "tags": [
+          "jobs"
         ]
       }
     },

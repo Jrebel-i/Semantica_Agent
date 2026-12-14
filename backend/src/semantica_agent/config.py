@@ -11,7 +11,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 ALLOWED_DATABASE_SCHEMES = frozenset(
     {"postgresql", "postgresql+psycopg", "sqlite", "sqlite+pysqlite"}
 )
+ALLOWED_REDIS_SCHEMES = frozenset({"redis", "rediss"})
 DEV_DEFAULT_DATABASE_URL = "sqlite:///./semantica_dev.sqlite3"
+DEV_DEFAULT_REDIS_URL = "redis://127.0.0.1:6379/0"
 
 
 class Settings(BaseSettings):
@@ -29,6 +31,9 @@ class Settings(BaseSettings):
     git_sha: str = Field(default="dev", min_length=1, max_length=64)
     build_id: str | None = Field(default=None, max_length=128)
     database_url: str = DEV_DEFAULT_DATABASE_URL
+    redis_url: str = DEV_DEFAULT_REDIS_URL
+    job_lease_seconds: int = Field(default=30, ge=5, le=3600)
+    job_default_max_attempts: int = Field(default=3, ge=1, le=10)
     static_dir: Path | None = None
     migrations_dir: Path | None = None
     require_static_dir: bool = False
@@ -71,6 +76,18 @@ class Settings(BaseSettings):
         if parsed.scheme not in ALLOWED_DATABASE_SCHEMES:
             allowed = ", ".join(sorted(ALLOWED_DATABASE_SCHEMES))
             raise ValueError(f"Unsupported database scheme '{parsed.scheme}'. Allowed: {allowed}")
+        return cleaned
+
+    @field_validator("redis_url")
+    @classmethod
+    def _validate_redis_url(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("redis_url must not be empty")
+        parsed = urlparse(cleaned)
+        if parsed.scheme not in ALLOWED_REDIS_SCHEMES:
+            allowed = ", ".join(sorted(ALLOWED_REDIS_SCHEMES))
+            raise ValueError(f"Unsupported redis scheme '{parsed.scheme}'. Allowed: {allowed}")
         return cleaned
 
     @model_validator(mode="after")
