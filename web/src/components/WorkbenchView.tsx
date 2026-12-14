@@ -37,6 +37,7 @@ import { RbacManagementPanel } from './RbacManagementPanel';
 import { RequestStateView } from './RequestStateView';
 import { SystemEventsPanel } from './SystemEventsPanel';
 import { SystemJobsPanel } from './SystemJobsPanel';
+import { ZoneADocumentsPanel } from './ZoneADocumentsPanel';
 
 interface WorkbenchViewProps {
   route: ParsedWorkbenchRoute;
@@ -383,6 +384,18 @@ export function WorkbenchView({
           onLogout={onLogout}
           onUnauthorized={onUnauthorized}
         />
+      ) : route.view === 'knowledge' && (route.subView === 'documents' || route.subView === null) ? (
+        activeProject ? (
+          <ZoneADocumentsPanel project={activeProject} onUnauthorized={onUnauthorized} />
+        ) : (
+          <RequestStateView
+            state={{
+              kind: 'empty',
+              title: '请先选择所属项目',
+              description: '从顶部项目上下文下拉框选择一个数仓或纯知识项目后，即可浏览或导入 A 区业务文档。',
+            }}
+          />
+        )
       ) : (
         <div className="space-y-4">
           {route.view === 'ask' && (

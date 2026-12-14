@@ -20,6 +20,7 @@ from semantica_agent.core.request_context import (
 from semantica_agent.db.engine import create_db_engine
 from semantica_agent.db.migrate import get_expected_migration_head
 from semantica_agent.modules.credentials.router import router as credentials_router
+from semantica_agent.modules.documents.router import router as documents_router
 from semantica_agent.modules.iam.dingtalk import HttpDingTalkClient
 from semantica_agent.modules.iam.router import router as iam_router
 from semantica_agent.modules.iam.usecases import ensure_builtin_roles
@@ -162,6 +163,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(iam_router)
     app.include_router(projects_router)
     app.include_router(credentials_router)
+    app.include_router(documents_router)
     _register_api_and_mcp_fallbacks(app)
     _register_static_spa_routes(app, resolved_settings.static_dir)
 

@@ -59,6 +59,10 @@ class Settings(BaseSettings):
         default="https://litellm-gateway.internal.corp/v1", min_length=1
     )
     approved_litellm_base_urls: str = "https://litellm-gateway.internal.corp/v1"
+    zone_a_max_upload_bytes: int = Field(default=10 * 1024 * 1024, ge=1024, le=100 * 1024 * 1024)
+    zone_a_max_uncompressed_bytes: int = Field(
+        default=30 * 1024 * 1024, ge=4096, le=200 * 1024 * 1024
+    )
 
     @field_validator(
         "credential_master_keys",

@@ -137,8 +137,10 @@ export async function apiRequest<T>(
       reqHeaders.Authorization = `Bearer ${token}`;
     }
   }
-  let serializedBody: string | undefined;
-  if (body !== undefined) {
+  let serializedBody: BodyInit | undefined;
+  if (body instanceof FormData) {
+    serializedBody = body;
+  } else if (body !== undefined) {
     reqHeaders['Content-Type'] = 'application/json';
     serializedBody = JSON.stringify(body);
   }

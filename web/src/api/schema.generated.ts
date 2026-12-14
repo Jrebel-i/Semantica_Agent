@@ -276,6 +276,126 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/knowledge/{project_id}/zone-a/documents": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Knowledge Zone A Documents
+         * @description Batch upload Markdown, PDF, or Word documents into a Zone A directory.
+         */
+        post: operations["post_knowledge_zone_a_documents_api_v1_knowledge__project_id__zone_a_documents_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/knowledge/{project_id}/zone-a/documents/{doc_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Knowledge Zone A Document
+         * @description Read immutable versioned document original with section anchors and line numbers.
+         */
+        get: operations["get_knowledge_zone_a_document_api_v1_knowledge__project_id__zone_a_documents__doc_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/knowledge/{project_id}/zone-a/folders": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Knowledge Zone A Folder
+         * @description Create nested folder hierarchy under Zone A repository.
+         */
+        post: operations["post_knowledge_zone_a_folder_api_v1_knowledge__project_id__zone_a_folders_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/knowledge/{project_id}/zone-a/migration-tasks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Knowledge Zone A Migration Tasks
+         * @description Paginate Zone A migration tasks for a project.
+         */
+        get: operations["get_knowledge_zone_a_migration_tasks_api_v1_knowledge__project_id__zone_a_migration_tasks_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/knowledge/{project_id}/zone-a/migration-tasks/{task_id}/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Retry Zone A Migration Task
+         * @description Retry a failed Zone A migration task cleanly.
+         */
+        post: operations["post_retry_zone_a_migration_task_api_v1_knowledge__project_id__zone_a_migration_tasks__task_id__retry_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/knowledge/{project_id}/zone-a/tree": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Knowledge Zone A Tree
+         * @description Return nested folder tree, 5-state summary counts, and paginated documents.
+         */
+        get: operations["get_knowledge_zone_a_tree_api_v1_knowledge__project_id__zone_a_tree_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/me/credentials": {
         parameters: {
             query?: never;
@@ -846,6 +966,18 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[PaginatedData[ZoneAMigrationTaskItem]] */
+        ApiEnvelope_PaginatedData_ZoneAMigrationTaskItem__: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["PaginatedData_ZoneAMigrationTaskItem_"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[PermissionCheckData] */
         ApiEnvelope_PermissionCheckData_: {
             /** Code */
@@ -1002,6 +1134,66 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[ZoneABatchUploadData] */
+        ApiEnvelope_ZoneABatchUploadData_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["ZoneABatchUploadData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[ZoneADocumentDetailData] */
+        ApiEnvelope_ZoneADocumentDetailData_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["ZoneADocumentDetailData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[ZoneAFolderNode] */
+        ApiEnvelope_ZoneAFolderNode_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["ZoneAFolderNode"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[ZoneAMigrationTaskItem] */
+        ApiEnvelope_ZoneAMigrationTaskItem_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["ZoneAMigrationTaskItem"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[ZoneATreeData] */
+        ApiEnvelope_ZoneATreeData_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["ZoneATreeData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /**
          * BindDtbDevKeyInput
          * @description Payload for PUT /api/v1/me/credentials/dtb-dev-key.
@@ -1037,6 +1229,24 @@ export interface components {
         BindProjectDtbPullKeyInput: {
             /** Pull Key */
             pull_key: string;
+        };
+        /** Body_post_knowledge_zone_a_documents_api_v1_knowledge__project_id__zone_a_documents_post */
+        Body_post_knowledge_zone_a_documents_api_v1_knowledge__project_id__zone_a_documents_post: {
+            /** Files */
+            files: string[];
+            /**
+             * Folder Path
+             * @default
+             */
+            folder_path: string;
+        };
+        /**
+         * CreateFolderInput
+         * @description Payload for POST /api/v1/knowledge/{project_id}/zone-a/folders.
+         */
+        CreateFolderInput: {
+            /** Folder Path */
+            folder_path: string;
         };
         /**
          * CreateProjectInput
@@ -1246,6 +1456,72 @@ export interface components {
             state: string;
         };
         /**
+         * DocumentLineItem
+         * @description Single numbered line inside a normalized document version.
+         */
+        DocumentLineItem: {
+            /** Line No */
+            line_no: number;
+            /** Page Number */
+            page_number?: number | null;
+            /** Paragraph Index */
+            paragraph_index?: number | null;
+            /** Section Id */
+            section_id: string;
+            /** Text */
+            text: string;
+        };
+        /**
+         * DocumentSectionItem
+         * @description Navigable section/heading anchor inside a document version.
+         */
+        DocumentSectionItem: {
+            /** End Line */
+            end_line: number;
+            /** Level */
+            level: number;
+            /**
+             * Occurrence
+             * @default 1
+             */
+            occurrence: number;
+            /** Page Number */
+            page_number?: number | null;
+            /** Paragraph Index */
+            paragraph_index?: number | null;
+            /** Section Id */
+            section_id: string;
+            /** Start Line */
+            start_line: number;
+            /** Title */
+            title: string;
+        };
+        /**
+         * DocumentVersionSummary
+         * @description Immutable version metadata entry.
+         */
+        DocumentVersionSummary: {
+            /** Content Sha256 */
+            content_sha256: string;
+            /** Created At Utc */
+            created_at_utc: string;
+            /** File Format */
+            file_format: string;
+            /** File Size Bytes */
+            file_size_bytes: number;
+            /**
+             * Migration Status
+             * @enum {string}
+             */
+            migration_status: "synced" | "migrating" | "verify_warning" | "pending" | "failed";
+            /** Parser Version */
+            parser_version: string;
+            /** Version Id */
+            version_id: string;
+            /** Version Number */
+            version_number: number;
+        };
+        /**
          * GrantUserAccessInput
          * @description Payload for POST /api/v1/iam/dingtalk-grants.
          */
@@ -1286,6 +1562,18 @@ export interface components {
              * @constant
              */
             status: "alive";
+        };
+        /**
+         * HighlightedLineRange
+         * @description Active line range when jumping to a section anchor.
+         */
+        HighlightedLineRange: {
+            /** End Line */
+            end_line: number;
+            /** Section Id */
+            section_id: string;
+            /** Start Line */
+            start_line: number;
         };
         /**
          * IamUserItem
@@ -1465,6 +1753,19 @@ export interface components {
         PaginatedData_SystemEventItem_: {
             /** Items */
             items: components["schemas"]["SystemEventItem"][];
+            /** Page */
+            page: number;
+            /** Page Size */
+            page_size: number;
+            /** Total */
+            total: number;
+            /** Total Pages */
+            total_pages: number;
+        };
+        /** PaginatedData[ZoneAMigrationTaskItem] */
+        PaginatedData_ZoneAMigrationTaskItem_: {
+            /** Items */
+            items: components["schemas"]["ZoneAMigrationTaskItem"][];
             /** Page */
             page: number;
             /** Page Size */
@@ -2023,6 +2324,241 @@ export interface components {
             /** Git Sha */
             git_sha: string;
         };
+        /**
+         * ZoneABatchUploadData
+         * @description Response payload for POST /api/v1/knowledge/{project_id}/zone-a/documents.
+         */
+        ZoneABatchUploadData: {
+            /** Accepted Count */
+            accepted_count: number;
+            /** Duplicate Count */
+            duplicate_count: number;
+            /** Failed Count */
+            failed_count: number;
+            /** Folder Path */
+            folder_path: string;
+            /** Items */
+            items: components["schemas"]["ZoneABatchUploadItemResult"][];
+            /** Project Id */
+            project_id: string;
+        };
+        /**
+         * ZoneABatchUploadItemResult
+         * @description Per-file outcome inside batch upload response.
+         */
+        ZoneABatchUploadItemResult: {
+            /** Content Sha256 */
+            content_sha256?: string | null;
+            /** Doc Id */
+            doc_id?: string | null;
+            /** Error Code */
+            error_code?: string | null;
+            /** Filename */
+            filename: string;
+            /** Folder Path */
+            folder_path: string;
+            /** Job Id */
+            job_id?: string | null;
+            /** Message */
+            message: string;
+            /**
+             * Outcome
+             * @enum {string}
+             */
+            outcome: "accepted" | "duplicate" | "failed";
+            /** Task Id */
+            task_id?: string | null;
+            /** Version Id */
+            version_id?: string | null;
+            /** Version Number */
+            version_number?: number | null;
+        };
+        /**
+         * ZoneADocumentDetailData
+         * @description Response payload for GET /api/v1/knowledge/{project_id}/zone-a/documents/{doc_id}.
+         */
+        ZoneADocumentDetailData: {
+            active_version: components["schemas"]["DocumentVersionSummary"];
+            /** Doc Id */
+            doc_id: string;
+            /**
+             * Editable
+             * @default false
+             */
+            editable: boolean;
+            /** File Format */
+            file_format: string;
+            /** Filename */
+            filename: string;
+            /** Folder Path */
+            folder_path: string;
+            highlighted_range?: components["schemas"]["HighlightedLineRange"] | null;
+            /** Is Deprecated */
+            is_deprecated: boolean;
+            /** Is Frozen */
+            is_frozen: boolean;
+            /** Lines */
+            lines: components["schemas"]["DocumentLineItem"][];
+            /** Project Id */
+            project_id: string;
+            /** Sections */
+            sections: components["schemas"]["DocumentSectionItem"][];
+            /** Title */
+            title: string;
+            /** Versions */
+            versions: components["schemas"]["DocumentVersionSummary"][];
+        };
+        /**
+         * ZoneADocumentListItem
+         * @description Paginated Zone A document item inside tree & list views.
+         */
+        ZoneADocumentListItem: {
+            /** Doc Id */
+            doc_id: string;
+            /** File Format */
+            file_format: string;
+            /** Filename */
+            filename: string;
+            /** Folder Path */
+            folder_path: string;
+            /**
+             * Is Deprecated
+             * @default false
+             */
+            is_deprecated: boolean;
+            /**
+             * Is Frozen
+             * @default false
+             */
+            is_frozen: boolean;
+            /** Latest Task Id */
+            latest_task_id?: string | null;
+            /** Latest Version Id */
+            latest_version_id: string;
+            /** Latest Version Number */
+            latest_version_number: number;
+            /**
+             * Migration Status
+             * @enum {string}
+             */
+            migration_status: "synced" | "migrating" | "verify_warning" | "pending" | "failed";
+            /** Project Id */
+            project_id: string;
+            /** Published Version Id */
+            published_version_id?: string | null;
+            /** Title */
+            title: string;
+            /** Updated At Utc */
+            updated_at_utc: string;
+        };
+        /**
+         * ZoneAFolderNode
+         * @description Recursive multi-level folder tree node inside Zone A.
+         */
+        ZoneAFolderNode: {
+            /** Children */
+            children?: components["schemas"]["ZoneAFolderNode"][];
+            /** Doc Count */
+            doc_count: number;
+            /** Matching Count */
+            matching_count: number;
+            /** Name */
+            name: string;
+            /** Path */
+            path: string;
+        };
+        /**
+         * ZoneAMigrationTaskItem
+         * @description Serialized Zone A migration task tracking execution stage & retry count.
+         */
+        ZoneAMigrationTaskItem: {
+            /** Attempt Count */
+            attempt_count: number;
+            /** Created At Utc */
+            created_at_utc: string;
+            /** Doc Id */
+            doc_id: string;
+            /** Error Code */
+            error_code?: string | null;
+            /** Error Detail */
+            error_detail?: string | null;
+            /** Job Id */
+            job_id?: string | null;
+            /** Project Id */
+            project_id: string;
+            /** Stage */
+            stage: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "synced" | "migrating" | "verify_warning" | "pending" | "failed";
+            /** Task Id */
+            task_id: string;
+            /** Updated At Utc */
+            updated_at_utc: string;
+            /** Version Id */
+            version_id: string;
+        };
+        /**
+         * ZoneAStatusCounts
+         * @description Five-state summary counts matching Zone A contract.
+         */
+        ZoneAStatusCounts: {
+            /**
+             * All
+             * @default 0
+             */
+            all: number;
+            /**
+             * Failed
+             * @default 0
+             */
+            failed: number;
+            /**
+             * Migrating
+             * @default 0
+             */
+            migrating: number;
+            /**
+             * Pending
+             * @default 0
+             */
+            pending: number;
+            /**
+             * Synced
+             * @default 0
+             */
+            synced: number;
+            /**
+             * Verify Warning
+             * @default 0
+             */
+            verify_warning: number;
+        };
+        /**
+         * ZoneATreeData
+         * @description Response payload for GET /api/v1/knowledge/{project_id}/zone-a/tree.
+         */
+        ZoneATreeData: {
+            /** Folders */
+            folders: components["schemas"]["ZoneAFolderNode"][];
+            /** Items */
+            items: components["schemas"]["ZoneADocumentListItem"][];
+            /** Page */
+            page: number;
+            /** Page Size */
+            page_size: number;
+            /** Project Id */
+            project_id: string;
+            /** Project Type */
+            project_type: string;
+            status_counts: components["schemas"]["ZoneAStatusCounts"];
+            /** Total */
+            total: number;
+            /** Total Pages */
+            total_pages: number;
+        };
     };
     responses: never;
     parameters: never;
@@ -2483,6 +3019,216 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_PaginatedData_IamUserItem__"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_knowledge_zone_a_documents_api_v1_knowledge__project_id__zone_a_documents_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": components["schemas"]["Body_post_knowledge_zone_a_documents_api_v1_knowledge__project_id__zone_a_documents_post"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ZoneABatchUploadData_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_knowledge_zone_a_document_api_v1_knowledge__project_id__zone_a_documents__doc_id__get: {
+        parameters: {
+            query?: {
+                version_id?: string | null;
+                section_id?: string | null;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+                doc_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ZoneADocumentDetailData_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_knowledge_zone_a_folder_api_v1_knowledge__project_id__zone_a_folders_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateFolderInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ZoneAFolderNode_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_knowledge_zone_a_migration_tasks_api_v1_knowledge__project_id__zone_a_migration_tasks_get: {
+        parameters: {
+            query?: {
+                status?: string | null;
+                doc_id?: string | null;
+                page?: number;
+                page_size?: number;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_PaginatedData_ZoneAMigrationTaskItem__"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_retry_zone_a_migration_task_api_v1_knowledge__project_id__zone_a_migration_tasks__task_id__retry_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ZoneAMigrationTaskItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_knowledge_zone_a_tree_api_v1_knowledge__project_id__zone_a_tree_get: {
+        parameters: {
+            query?: {
+                folder_path?: string | null;
+                status?: string | null;
+                search?: string | null;
+                page?: number;
+                page_size?: number;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ZoneATreeData_"];
                 };
             };
             /** @description Validation Error */
