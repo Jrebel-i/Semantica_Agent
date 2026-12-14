@@ -1,0 +1,19 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: semantica-app-config
+  namespace: __APP_NAMESPACE__
+  labels:
+    app.kubernetes.io/part-of: semantica-agent
+data:
+  SEMANTICA_APP_ENV: "staging"
+  SEMANTICA_APP_VERSION: "__APP_VERSION__"
+  SEMANTICA_GIT_SHA: "__GIT_SHA__"
+  SEMANTICA_BUILD_ID: "__BUILD_ID__"
+  SEMANTICA_STATIC_DIR: "/app/web/dist"
+  SEMANTICA_MIGRATIONS_DIR: "/app/backend/migrations"
+  SEMANTICA_REQUIRE_STATIC_DIR: "true"
+  SEMANTICA_HOST: "0.0.0.0"
+  SEMANTICA_PORT: "8000"
+  SEMANTICA_PUBLIC_BASE_URL: "https://__TEST_DOMAIN__"
+  SEMANTICA_RUNNER_IMAGE_DIGEST: "__RUNNER_IMAGE_DIGEST__"

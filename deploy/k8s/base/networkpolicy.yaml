@@ -1,0 +1,33 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: semantica-app-netpol
+  namespace: __APP_NAMESPACE__
+  labels:
+    app.kubernetes.io/part-of: semantica-agent
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: semantica-api
+      app.kubernetes.io/component: api
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8000
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: semantica-worker-netpol
+  namespace: __APP_NAMESPACE__
+  labels:
+    app.kubernetes.io/part-of: semantica-agent
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: semantica-worker
+      app.kubernetes.io/component: worker
+  policyTypes:
+    - Ingress

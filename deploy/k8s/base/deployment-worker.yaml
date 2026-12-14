@@ -1,0 +1,63 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: semantica-worker
+  namespace: __APP_NAMESPACE__
+  labels:
+    app.kubernetes.io/name: semantica-worker
+    app.kubernetes.io/component: worker
+    app.kubernetes.io/part-of: semantica-agent
+spec:
+  replicas: 1
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: semantica-worker
+      app.kubernetes.io/component: worker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: semantica-worker
+        app.kubernetes.io/component: worker
+        app.kubernetes.io/part-of: semantica-agent
+    spec:
+      serviceAccountName: semantica-app
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: worker
+          image: __APP_IMAGE_DIGEST__
+          imagePullPolicy: IfNotPresent
+          command: ["semantica-worker"]
+          envFrom:
+            - configMapRef:
+                name: semantica-app-config
+            - secretRef:
+                name: semantica-app-secrets
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            requests:
+              cpu: "150m"
+              memory: "256Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1Gi"
+      volumes:
+        - name: tmp
+          emptyDir: {}

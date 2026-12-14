@@ -6,6 +6,7 @@
 
 - `backend/`：单一 Python 3.12+ 后端包（FastAPI + SQLAlchemy 2.0 + Alembic），按业务模块拆分在 `backend/src/semantica_agent/modules/`。
 - `web/`：React + TypeScript + Tailwind CSS + Vite 工作台前端，构建时产出 `dist/build-meta.json` 与 HTML 构建标识。
+- `deploy/`：应用与隔离执行器容器构建文件、K8s 清单模板、仅经 SSH 的远端构建发布脚本及运维手册（[RUNBOOK.md](deploy/RUNBOOK.md)）。
 - `scripts/`、`tests/`：仓库级工程守护脚本与测试（如 `AGENTS.md` 16,000 字节上限检查）。
 - `docs/`：架构决策（ADR）、模块设计 spec、接口归属与业务链路验收清单。
 
