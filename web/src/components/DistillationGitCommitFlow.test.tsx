@@ -1,0 +1,325 @@
+import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { DistillationProposalDetail } from '../lib/distillationApi';
+import type { ProjectItem } from '../lib/projectsApi';
+import { DistillationReviewPanel } from './DistillationReviewPanel';
+
+const WAREHOUSE_PROJECT: ProjectItem = {
+  project_id: 'proj_air',
+  name: '航旅数仓',
+  type: 'warehouse',
+  description: 'Air semantic',
+  status: 'active',
+  b_table_count: 2,
+  default_dialect: 'Doris',
+  dtb_pull_configured: false,
+  git_repo_url: '',
+  members_version: 1,
+  neo4j_db: 'neo4j_proj_air',
+  milvus_collection: 'col_proj_air',
+  provision_state: { graph_db: 'done', vector_collection: 'done' },
+  created_at_utc: '2026-12-14T10:00:00Z',
+  updated_at_utc: '2026-12-14T10:00:00Z',
+};
+
+function makeJsonResponse(body: unknown, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+function makeProposalDetail(opts: {
+  status: string;
+  commitStatus: string | null;
+  committedSha?: string | null;
+  buildJobId?: string | null;
+  commitErrorCode?: string | null;
+  commitErrorMessage?: string | null;
+}): DistillationProposalDetail {
+  return {
+    proposal_id: 'prop_git_1',
+    project_id: 'proj_air',
+    source: 'manual',
+    status: opts.status,
+    current_revision: 1,
+    title: '多文件提交验证提案',
+    summary: '同步概念与映射',
+    linked_draft_id: null,
+    manifest_version: 'v1',
+    manifest_sha256: `man_${'a'.repeat(60)}`,
+    base_c_commit: 'base_sha_1234',
+    base_commits: { 'ontology/air.yaml': 'base_sha_1234' },
+    a_snapshot_ref: 'a_snap_empty',
+    b_snapshot_ref: 'b_snap_empty',
+    config_version: 1,
+    evidence_sha256: `ev_${'b'.repeat(61)}`,
+    file_count: 1,
+    file_paths: ['ontology/air.yaml'],
+    affected_metrics: [],
+    unresolved_ambiguities_count: 0,
+    blocking_count: 0,
+    open_conflicts_count: 0,
+    unresolved_pending_count: 0,
+    legacy_source_manifest_sha256: null,
+    created_by_user_id: 'usr_admin',
+    created_by_username: 'ops-admin',
+    approved_revision: opts.status === 'approved' ? 1 : null,
+    approved_by_username: opts.status === 'approved' ? 'ops-admin' : null,
+    approved_at: opts.status === 'approved' ? '2026-12-15T00:10:00Z' : null,
+    rejected_revision: null,
+    rejected_by_username: null,
+    rejected_reason: null,
+    rejected_at: null,
+    commit_status: opts.commitStatus,
+    committed_sha: opts.committedSha ?? null,
+    committed_revision: opts.committedSha ? 1 : null,
+    committed_at: opts.committedSha ? '2026-12-15T00:11:00Z' : null,
+    commit_job_id: 'job_commit_1',
+    build_job_id: opts.buildJobId ?? null,
+    commit_error_code: opts.commitErrorCode ?? null,
+    commit_error_message: opts.commitErrorMessage ?? null,
+    commit_conflict_details:
+      opts.commitStatus === 'conflict'
+        ? { reason: 'stale base commit', preserved_revision: 1 }
+        : null,
+    created_at: '2026-12-15T00:00:00Z',
+    updated_at: '2026-12-15T00:10:00Z',
+    evidence_refs: ['doc_air#1'],
+    evidence_items: [],
+    pending_items: [],
+    conflicts: [],
+    impact_summary: {},
+    decision_rationale: '',
+    field_pairs: [],
+    ambiguous_candidates: [],
+    clarifications: {},
+    files: [
+      {
+        file_path: 'ontology/air.yaml',
+        operation: 'update',
+        layer: 'ontology',
+        template_version: 3,
+        base_commit: 'base_sha_1234',
+        yaml_content:
+          'layer: ontology\ntemplate_version: 3\nconcepts:\n  - ref: concept:air__carrier_code\n    concept_type: ValueType\n    display_name: 航司二字码\n    description: 二字代码\n    extends: String\n    origin: manual\n',
+        structured_doc: { layer: 'ontology', template_version: 3, concepts: [] },
+        content_sha256: 'sha_file_1',
+        diff_text: '+ 航司二字码',
+      },
+    ],
+    revisions: [
+      {
+        revision_id: 'drev_1',
+        revision: 1,
+        manifest_sha256: `man_${'a'.repeat(60)}`,
+        manifest_version: 'v1',
+        base_c_commit: 'base_sha_1234',
+        base_commits: { 'ontology/air.yaml': 'base_sha_1234' },
+        evidence_sha256: `ev_${'b'.repeat(61)}`,
+        summary_note: 'initial',
+        edited_by_user_id: 'usr_admin',
+        edited_by_username: 'ops-admin',
+        created_at: '2026-12-15T00:00:00Z',
+      },
+    ],
+    decisions: [],
+  };
+}
+
+describe('DistillationGitCommitFlow (#36)', () => {
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it('commits approved revision atomically, displays build job, and preserves local edits on 409 BASE_COMMIT_STALE', async () => {
+    let state: {
+      status: string;
+      commitStatus: string | null;
+      committedSha: string | null;
+      buildJobId: string | null;
+      commitErrorCode: string | null;
+      commitErrorMessage: string | null;
+    } = {
+      status: 'approved',
+      commitStatus: 'queued',
+      committedSha: null,
+      buildJobId: null,
+      commitErrorCode: null,
+      commitErrorMessage: null,
+    };
+    let nextCommitShouldConflict = true;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method ?? 'GET';
+
+      if (url.includes('/api/v1/distillation/proj_air/items?') || url.endsWith('/items')) {
+        const d = makeProposalDetail(state);
+        return makeJsonResponse({
+          ok: true,
+          code: 'OK',
+          data: {
+            items: [
+              {
+                proposal_id: d.proposal_id,
+                project_id: d.project_id,
+                source: d.source,
+                status: d.status,
+                current_revision: d.current_revision,
+                title: d.title,
+                summary: d.summary,
+                manifest_version: d.manifest_version,
+                manifest_sha256: d.manifest_sha256,
+                file_count: d.file_count,
+                file_paths: d.file_paths,
+                affected_metrics: d.affected_metrics,
+                unresolved_ambiguities_count: 0,
+                blocking_count: 0,
+                commit_status: d.commit_status,
+                committed_sha: d.committed_sha,
+                build_job_id: d.build_job_id,
+                created_by_username: d.created_by_username,
+                approved_revision: d.approved_revision,
+                created_at: d.created_at,
+                updated_at: d.updated_at,
+              },
+            ],
+          },
+          request_id: 'req_list',
+        });
+      }
+
+      if (url.endsWith('/items/prop_git_1') && method === 'GET') {
+        return makeJsonResponse({
+          ok: true,
+          code: 'OK',
+          data: makeProposalDetail(state),
+          request_id: 'req_detail',
+        });
+      }
+
+      if (url.endsWith('/zone-c/commits') && method === 'POST') {
+        if (nextCommitShouldConflict) {
+          nextCommitShouldConflict = false;
+          state = {
+            status: 'pending_review',
+            commitStatus: 'conflict',
+            committedSha: null,
+            buildJobId: null,
+            commitErrorCode: 'BASE_COMMIT_STALE',
+            commitErrorMessage: 'Base commit drifted; human edits preserved',
+          };
+          return makeJsonResponse(
+            {
+              ok: false,
+              code: 'BASE_COMMIT_STALE',
+              message: 'Base commit drifted; human edits preserved',
+              request_id: 'req_409',
+            },
+            409,
+          );
+        }
+        state = {
+          status: 'approved',
+          commitStatus: 'committed',
+          committedSha: 'a'.repeat(40),
+          buildJobId: 'job_s07_build_1',
+          commitErrorCode: null,
+          commitErrorMessage: null,
+        };
+        return makeJsonResponse({
+          ok: true,
+          code: 'OK',
+          data: {
+            commit_run_id: 'zcr_1',
+            project_id: 'proj_air',
+            proposal_id: 'prop_git_1',
+            revision: 1,
+            status: 'committed',
+            commit_sha: 'a'.repeat(40),
+            parent_commit_sha: 'base_sha_1234',
+            base_c_commit: 'base_sha_1234',
+            manifest_version: 'v1',
+            manifest_sha256: `man_${'a'.repeat(60)}`,
+            evidence_sha256: `ev_${'b'.repeat(61)}`,
+            file_paths: ['ontology/air.yaml'],
+            commit_message: 'commit msg',
+            commit_job_id: 'job_commit_1',
+            build_job_id: 'job_s07_build_1',
+            recovered_from_git: false,
+            idempotent_replay: false,
+            created_at_utc: '2026-12-15T00:10:00Z',
+            updated_at_utc: '2026-12-15T00:11:00Z',
+            committed_at_utc: '2026-12-15T00:11:00Z',
+          },
+          request_id: 'req_commit_ok',
+        });
+      }
+
+      if (url.endsWith('/decide') && method === 'POST') {
+        state = {
+          status: 'approved',
+          commitStatus: 'queued',
+          committedSha: null,
+          buildJobId: null,
+          commitErrorCode: null,
+          commitErrorMessage: null,
+        };
+        return makeJsonResponse({
+          ok: true,
+          code: 'OK',
+          data: makeProposalDetail(state),
+          request_id: 'req_decide_ok',
+        });
+      }
+
+      return makeJsonResponse({ ok: false, code: 'NOT_FOUND', message: url, request_id: 'req_404' }, 404);
+    });
+
+    vi.stubGlobal('fetch', fetchMock);
+    const user = userEvent.setup();
+    render(<DistillationReviewPanel project={WAREHOUSE_PROJECT} subView="all" />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('commit-status-card')).toBeInTheDocument();
+    });
+    expect(screen.getByTestId('distill-commit-badge-prop_git_1')).toHaveTextContent('queued');
+
+    // Type local unsaved edit in Files tab before triggering a conflicting commit
+    await user.click(screen.getByTestId('tab-review-files'));
+    const yamlArea = screen.getByTestId('textarea-distill-yaml') as HTMLTextAreaElement;
+    await user.type(yamlArea, '\n# manual note preserved');
+
+    // Commit on Overview hits 409 BASE_COMMIT_STALE -> displays conflict banner & preserves draft
+    await user.click(screen.getByTestId('tab-review-overview'));
+    await user.click(screen.getByTestId('btn-commit-approved-revision'));
+    await waitFor(() => {
+      expect(screen.getByTestId('commit-conflict-banner')).toBeInTheDocument();
+    });
+    expect(screen.getByTestId('commit-conflict-banner')).toHaveTextContent('BASE_COMMIT_STALE');
+
+    // Jump via conflict CTA to Files tab and verify manual YAML edit was preserved
+    await user.click(screen.getByTestId('btn-rebase-preserve-draft'));
+    expect((screen.getByTestId('textarea-distill-yaml') as HTMLTextAreaElement).value).toContain(
+      '# manual note preserved',
+    );
+
+    // Re-approve conflicted proposal through S11 UI and commit cleanly
+    await user.click(screen.getByTestId('tab-review-overview'));
+    await waitFor(() => {
+      expect(screen.getByTestId('btn-distill-approve')).toBeInTheDocument();
+    });
+    await user.click(screen.getByTestId('btn-distill-approve'));
+    await waitFor(() => {
+      expect(screen.getByTestId('btn-commit-approved-revision')).toBeInTheDocument();
+    });
+    await user.click(screen.getByTestId('btn-commit-approved-revision'));
+    await waitFor(() => {
+      expect(screen.getByTestId('committed-git-sha')).toHaveTextContent('a'.repeat(40));
+    });
+    expect(screen.getByTestId('commit-build-job-id')).toHaveTextContent('job_s07_build_1');
+  });
+});

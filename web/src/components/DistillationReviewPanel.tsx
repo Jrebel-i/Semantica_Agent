@@ -25,6 +25,7 @@ import {
   type EvidenceConflictInput,
   type PendingVerificationItemInput,
 } from '../lib/distillationApi';
+import { commitApprovedRevision, reconcileZoneCCommit } from '../lib/semanticsApi';
 import { AccessibleModal } from './AccessibleModal';
 import {
   EvidenceConflictsTab,
@@ -417,6 +418,71 @@ export function DistillationReviewPanel({
     await loadQueue(res.data.proposal_id);
   };
 
+  const handleCommitApproved = async () => {
+    if (!detail) return;
+    setSubmitting(true);
+    setActionError(null);
+    setActionNotice(null);
+    const res = await commitApprovedRevision(project.project_id, {
+      proposal_id: detail.proposal_id,
+      revision: detail.current_revision,
+      expected_manifest_sha256: detail.manifest_sha256,
+      commit_message: reviewComment.trim() || detail.title,
+    });
+    setSubmitting(false);
+    if (!res.ok || !res.data) {
+      if (res.httpStatus === 401 && onUnauthorized) {
+        onUnauthorized({ code: res.code, message: res.message, requestId: res.requestId });
+      }
+      setActionError(toErrorState(res));
+      // Refresh proposal conflict/status WITHOUT resetting local editedYamls/formBuffers
+      const latest = await getDistillationItem(project.project_id, detail.proposal_id);
+      if (latest.ok && latest.data) {
+        setDetail(latest.data);
+      }
+      await loadQueue(detail.proposal_id);
+      return;
+    }
+    const latest = await getDistillationItem(project.project_id, detail.proposal_id);
+    if (latest.ok && latest.data) {
+      setDetail(latest.data);
+    }
+    setActionNotice(
+      res.data.idempotent_replay
+        ? `命中幂等提交记录：Git commit ${res.data.commit_sha ?? ''}`
+        : `已原子提交至 Git (${res.data.commit_sha ?? ''})，并登记 S07 构建任务 ${res.data.build_job_id ?? ''}。`,
+    );
+    await loadQueue(detail.proposal_id);
+  };
+
+  const handleReconcileCommit = async () => {
+    if (!detail) return;
+    setSubmitting(true);
+    setActionError(null);
+    setActionNotice(null);
+    const res = await reconcileZoneCCommit(project.project_id, {
+      proposal_id: detail.proposal_id,
+      revision: detail.current_revision,
+    });
+    setSubmitting(false);
+    if (!res.ok || !res.data) {
+      setActionError(toErrorState(res));
+      const latest = await getDistillationItem(project.project_id, detail.proposal_id);
+      if (latest.ok && latest.data) {
+        setDetail(latest.data);
+      }
+      return;
+    }
+    const latest = await getDistillationItem(project.project_id, detail.proposal_id);
+    if (latest.ok && latest.data) {
+      setDetail(latest.data);
+    }
+    setActionNotice(
+      `已完成 Git 核验补记 (${res.data.commit_sha ?? ''})，等待 S07 构建发布。`,
+    );
+    await loadQueue(detail.proposal_id);
+  };
+
   const handleReopen = async () => {
     if (!detail) return;
     setSubmitting(true);
@@ -633,6 +699,21 @@ export function DistillationReviewPanel({
                       </span>
                       <span className="font-mono">rev {item.current_revision}</span>
                       <span>{item.file_count} 文件</span>
+                      {item.commit_status && (
+                        <span
+                          data-testid={`distill-commit-badge-${item.proposal_id}`}
+                          className={`rounded px-1.5 py-0.5 font-mono ${
+                            item.commit_status === 'committed'
+                              ? 'bg-emerald-500/15 text-emerald-800 dark:text-emerald-200'
+                              : item.commit_status === 'conflict' ||
+                                  item.commit_status === 'needs_reconcile'
+                                ? 'bg-red-500/15 text-red-800 dark:text-red-200'
+                                : 'bg-[var(--tint)] text-[var(--accent)]'
+                          }`}
+                        >
+                          {item.commit_status}
+                        </span>
+                      )}
                       {blockers > 0 && (
                         <span
                           data-testid={`distill-blocking-badge-${item.proposal_id}`}
@@ -774,6 +855,10 @@ export function DistillationReviewPanel({
                     activeView={activeView}
                     isKnowledgeOnly={project.type === 'knowledge_only'}
                     onJumpToBlockers={() => setActiveTab('evidence')}
+                    onJumpToFiles={() => setActiveTab('files')}
+                    onCommitApproved={() => void handleCommitApproved()}
+                    onReconcileCommit={() => void handleReconcileCommit()}
+                    submitting={submitting}
                     onInspectRevision={(rev) => void handleInspectRevision(rev)}
                     onReturnToCurrent={() => setInspectedRevision(null)}
                   />

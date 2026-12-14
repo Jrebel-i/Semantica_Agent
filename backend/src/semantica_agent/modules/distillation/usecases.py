@@ -22,6 +22,7 @@ from semantica_agent.modules.distillation.models import (
 from semantica_agent.modules.documents.models import ZoneADocument
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import SessionData, _format_utc, _record_audit, _utc_now
+from semantica_agent.modules.jobs.models import BackgroundJob
 from semantica_agent.modules.operations.models import PlatformModelConfig
 from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.semantics.batch_validator import (
@@ -33,7 +34,12 @@ from semantica_agent.modules.semantics.batch_validator import (
     validate_zone_c_batch_overlay,
 )
 from semantica_agent.modules.semantics.legacy_importer import build_legacy_import_plan
-from semantica_agent.modules.semantics.models import ZoneCCommit, ZoneCDraft, ZoneCFile
+from semantica_agent.modules.semantics.models import (
+    ZoneCCommit,
+    ZoneCCommitRun,
+    ZoneCDraft,
+    ZoneCFile,
+)
 from semantica_agent.modules.warehouse.models import DtbPullBatch
 
 ALLOWED_PROPOSAL_SOURCES = frozenset(
@@ -319,6 +325,15 @@ class DistillationProposalSummary(BaseModel):
     rejected_by_username: str | None
     rejected_reason: str | None
     rejected_at: str | None
+    commit_status: str | None = None
+    committed_sha: str | None = None
+    committed_revision: int | None = None
+    committed_at: str | None = None
+    commit_job_id: str | None = None
+    build_job_id: str | None = None
+    commit_error_code: str | None = None
+    commit_error_message: str | None = None
+    commit_conflict_details: dict[str, Any] | None = None
     created_at: str
     updated_at: str
 
@@ -431,7 +446,9 @@ def _resolve_frozen_project_context(session: Session, project: Project) -> dict[
     file_rows = list(
         session.scalars(select(ZoneCFile).where(ZoneCFile.project_id == project.project_id)).all()
     )
-    if latest_commit is not None:
+    if project.git_head:
+        base_c_commit = project.git_head
+    elif latest_commit is not None:
         base_c_commit = latest_commit.commit_sha
     elif file_rows:
         base_c_commit = hashlib.sha256(
@@ -756,6 +773,19 @@ def _build_proposal_summary(
         rejected_by_username=proposal.rejected_by_username,
         rejected_reason=proposal.rejected_reason,
         rejected_at=_format_utc(proposal.rejected_at) if proposal.rejected_at else None,
+        commit_status=proposal.commit_status,
+        committed_sha=proposal.committed_sha,
+        committed_revision=proposal.committed_revision,
+        committed_at=_format_utc(proposal.committed_at) if proposal.committed_at else None,
+        commit_job_id=proposal.commit_job_id,
+        build_job_id=proposal.build_job_id,
+        commit_error_code=proposal.commit_error_code,
+        commit_error_message=proposal.commit_error_message,
+        commit_conflict_details=(
+            _parse_json_dict(proposal.commit_conflict_json)
+            if proposal.commit_conflict_json
+            else None
+        ),
         created_at=_format_utc(proposal.created_at),
         updated_at=_format_utc(proposal.updated_at),
     )
@@ -1552,6 +1582,11 @@ def patch_distillation_draft(
         proposal.rejected_by_username = None
         proposal.rejected_reason = None
         proposal.rejected_at = None
+        proposal.commit_status = None
+        proposal.commit_job_id = None
+        proposal.commit_error_code = None
+        proposal.commit_error_message = None
+        proposal.commit_conflict_json = None
         if payload.title is not None:
             proposal.title = payload.title.strip()
         if payload.summary is not None:
@@ -1831,6 +1866,112 @@ def decide_distillation_item(
             proposal.approved_by_user_id = actor.user.user_id
             proposal.approved_by_username = actor.user.username
             proposal.approved_at = ts
+
+            commit_dedupe = f"zone_c_commit:{proposal_id}:rev{proposal.current_revision}"
+            existing_job = session.scalar(
+                select(BackgroundJob).where(
+                    BackgroundJob.project_id == project_id,
+                    BackgroundJob.kind == "zone_c_commit",
+                    BackgroundJob.dedupe_key == commit_dedupe,
+                    BackgroundJob.state.in_(
+                        ("pending_dispatch", "queued", "running", "needs_reconcile")
+                    ),
+                )
+            )
+            if existing_job is None:
+                job_id = f"job_{uuid4().hex[:12]}"
+                session.add(
+                    BackgroundJob(
+                        job_id=job_id,
+                        project_id=project_id,
+                        kind="zone_c_commit",
+                        dedupe_key=commit_dedupe,
+                        state="pending_dispatch",
+                        attempt=0,
+                        max_attempts=3,
+                        idempotent=True,
+                        lease_token=None,
+                        lease_until=None,
+                        user_id=actor.user.user_id,
+                        input_version=current_rev.manifest_version or MANIFEST_ALGORITHM_VERSION,
+                        payload_json=json.dumps(
+                            {
+                                "project_id": project_id,
+                                "proposal_id": proposal_id,
+                                "revision": proposal.current_revision,
+                                "manifest_sha256": current_rev.manifest_sha256,
+                                "evidence_sha256": current_rev.evidence_sha256,
+                                "base_c_commit": current_rev.base_c_commit,
+                            },
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        ),
+                        result_json=None,
+                        error_code=None,
+                        error_message=None,
+                        dispatched_at=None,
+                        created_at=ts,
+                        updated_at=ts,
+                    )
+                )
+            else:
+                job_id = existing_job.job_id
+
+            existing_run = session.scalar(
+                select(ZoneCCommitRun).where(
+                    ZoneCCommitRun.project_id == project_id,
+                    ZoneCCommitRun.proposal_id == proposal_id,
+                    ZoneCCommitRun.revision == proposal.current_revision,
+                )
+            )
+            file_paths_json = json.dumps(
+                [str(f.get("file_path", "")) for f in raw_files if isinstance(f, dict)],
+                ensure_ascii=False,
+            )
+            commit_msg = (payload.comment.strip() or proposal.title)[:240]
+            if existing_run is None:
+                session.add(
+                    ZoneCCommitRun(
+                        commit_run_id=f"zcr_{uuid4().hex[:12]}",
+                        project_id=project_id,
+                        proposal_id=proposal_id,
+                        revision=proposal.current_revision,
+                        status="queued",
+                        commit_sha=None,
+                        parent_commit_sha=None,
+                        base_c_commit=current_rev.base_c_commit,
+                        manifest_version=current_rev.manifest_version or MANIFEST_ALGORITHM_VERSION,
+                        manifest_sha256=current_rev.manifest_sha256,
+                        evidence_sha256=current_rev.evidence_sha256,
+                        file_paths_json=file_paths_json,
+                        commit_message=commit_msg,
+                        commit_job_id=job_id,
+                        build_job_id=None,
+                        recovered_from_git=False,
+                        error_code=None,
+                        error_message=None,
+                        conflict_details_json=None,
+                        committed_by_user_id=None,
+                        committed_by_username=None,
+                        created_at=ts,
+                        updated_at=ts,
+                        committed_at=None,
+                    )
+                )
+            elif existing_run.status != "committed":
+                existing_run.status = "queued"
+                existing_run.commit_job_id = job_id
+                existing_run.commit_message = commit_msg
+                existing_run.error_code = None
+                existing_run.error_message = None
+                existing_run.conflict_details_json = None
+                existing_run.updated_at = ts
+
+            proposal.commit_status = "queued"
+            proposal.commit_job_id = job_id
+            proposal.commit_error_code = None
+            proposal.commit_error_message = None
+            proposal.commit_conflict_json = None
             audit_action = "distillation_proposal_approved"
         else:
             proposal.status = "rejected"
@@ -1953,7 +2094,46 @@ def reopen_distillation_item(
         proposal.rejected_by_username = None
         proposal.rejected_reason = None
         proposal.rejected_at = None
+        proposal.commit_status = None
+        proposal.commit_job_id = None
+        proposal.commit_error_code = None
+        proposal.commit_error_message = None
+        proposal.commit_conflict_json = None
         proposal.updated_at = ts
+
+        prior_run = session.scalar(
+            select(ZoneCCommitRun).where(
+                ZoneCCommitRun.project_id == project_id,
+                ZoneCCommitRun.proposal_id == proposal_id,
+                ZoneCCommitRun.revision == prior_rev_num,
+            )
+        )
+        if prior_run is not None and prior_run.status != "committed":
+            prior_run.status = "superseded"
+            prior_run.error_code = "PROPOSAL_REOPENED"
+            prior_run.error_message = "Proposal reopened before commit execution"
+            prior_run.updated_at = ts
+
+        reopen_dedupe = f"zone_c_commit:{proposal_id}:rev{prior_rev_num}"
+        pending_commit_jobs = list(
+            session.scalars(
+                select(BackgroundJob).where(
+                    BackgroundJob.project_id == project_id,
+                    BackgroundJob.kind == "zone_c_commit",
+                    BackgroundJob.dedupe_key == reopen_dedupe,
+                    BackgroundJob.state.in_(
+                        ("pending_dispatch", "queued", "running", "needs_reconcile")
+                    ),
+                )
+            ).all()
+        )
+        for pjob in pending_commit_jobs:
+            pjob.state = "failed"
+            pjob.lease_token = None
+            pjob.lease_until = None
+            pjob.error_code = "PROPOSAL_REOPENED"
+            pjob.error_message = "Proposal reopened before commit execution"
+            pjob.updated_at = ts
 
         new_rev = DistillationRevision(
             revision_id=f"drev_{uuid4().hex[:12]}",

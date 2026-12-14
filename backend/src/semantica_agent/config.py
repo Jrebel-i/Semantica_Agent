@@ -83,6 +83,7 @@ class Settings(BaseSettings):
     infra_health_stale_seconds: int = Field(default=600, ge=10, le=86400)
     model_capability_stale_seconds: int = Field(default=3600, ge=10, le=604800)
     runner_verifier_url: str | None = Field(default=None, max_length=512)
+    zone_c_git_root: Path | None = None
 
     @field_validator(
         "credential_master_keys",
@@ -316,6 +317,18 @@ class Settings(BaseSettings):
             if cleaned and cleaned not in seen:
                 seen.append(cleaned)
         return tuple(seen)
+
+    @property
+    def resolved_zone_c_git_root(self) -> Path:
+        """Return base directory hosting per-project isolated Zone C Git repositories."""
+        if self.zone_c_git_root is not None:
+            return self.zone_c_git_root.expanduser()
+        db_url = self.database_url.strip()
+        if db_url.startswith("sqlite:///") and not db_url.startswith("sqlite:///:memory:"):
+            raw_path = db_url.removeprefix("sqlite:///").split("?", 1)[0]
+            if raw_path and raw_path != ":memory:":
+                return Path(raw_path).resolve().parent / ".zone_c_git"
+        return Path.cwd() / ".zone_c_git"
 
     @property
     def parsed_infra_allowed_host_patterns(self) -> tuple[str, ...]:

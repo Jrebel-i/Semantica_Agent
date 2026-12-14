@@ -15,6 +15,8 @@ export type ZoneCMappingSummary = components['schemas']['ZoneCMappingSummary'];
 export type ValidateZoneCData = components['schemas']['ValidateZoneCData'];
 export type ValidationIssueModel = components['schemas']['ValidationIssueModel'];
 export type ZoneCCommitData = components['schemas']['ZoneCCommitData'];
+export type ZoneCCommitRunDetail = components['schemas']['ZoneCCommitRunDetail'];
+export type ZoneCCommitRunsData = components['schemas']['ZoneCCommitRunsData'];
 export type ImportLegacyData = components['schemas']['ImportLegacyData'];
 
 export async function fetchZoneCFiles(
@@ -149,5 +151,44 @@ export async function importZoneCLegacy(
         legacy_metrics_yaml: payload.legacyMetricsYaml ?? null,
       },
     },
+  );
+}
+
+export async function listZoneCCommits(
+  projectId: string,
+  params?: { proposalId?: string },
+  signal?: AbortSignal,
+): Promise<ApiResult<ZoneCCommitRunsData>> {
+  const qs = new URLSearchParams();
+  if (params?.proposalId) qs.set('proposal_id', params.proposalId);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return apiRequest<ZoneCCommitRunsData>(
+    `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-c/commits${suffix}`,
+    { method: 'GET', signal },
+  );
+}
+
+export async function commitApprovedRevision(
+  projectId: string,
+  payload: {
+    proposal_id: string;
+    revision: number;
+    expected_manifest_sha256?: string | null;
+    commit_message?: string | null;
+  },
+): Promise<ApiResult<ZoneCCommitRunDetail>> {
+  return apiRequest<ZoneCCommitRunDetail>(
+    `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-c/commits`,
+    { method: 'POST', body: payload },
+  );
+}
+
+export async function reconcileZoneCCommit(
+  projectId: string,
+  payload: { proposal_id: string; revision: number },
+): Promise<ApiResult<ZoneCCommitRunDetail>> {
+  return apiRequest<ZoneCCommitRunDetail>(
+    `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-c/commits/reconcile`,
+    { method: 'POST', body: payload },
   );
 }

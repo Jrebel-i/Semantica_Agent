@@ -156,6 +156,10 @@ export function OverviewTab({
   activeView,
   isKnowledgeOnly,
   onJumpToBlockers,
+  onJumpToFiles,
+  onCommitApproved,
+  onReconcileCommit,
+  submitting = false,
   onInspectRevision,
   onReturnToCurrent,
 }: {
@@ -163,6 +167,10 @@ export function OverviewTab({
   activeView: DistillationProposalDetail | DistillationRevisionDetail;
   isKnowledgeOnly: boolean;
   onJumpToBlockers: () => void;
+  onJumpToFiles?: () => void;
+  onCommitApproved?: () => void;
+  onReconcileCommit?: () => void;
+  submitting?: boolean;
   onInspectRevision: (rev: number) => void;
   onReturnToCurrent: () => void;
 }) {
@@ -263,6 +271,108 @@ export function OverviewTab({
           <span className="font-mono">{detail.affected_metrics.join(', ')}</span>
         </div>
       )}
+
+      {!isHistorical &&
+        (detail.status === 'approved' ||
+          Boolean(detail.commit_status) ||
+          Boolean(detail.committed_sha)) && (
+          <div
+            data-testid="commit-status-card"
+            className="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-3"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="font-semibold text-[var(--ink)]">
+                  Git 原子提交与构建状态：
+                  <span data-testid="commit-status-value" className="ml-1 font-mono">
+                    {detail.commit_status ?? 'not_committed'}
+                  </span>
+                </div>
+                <p className="mt-0.5 text-[11px] text-[var(--muted)]">
+                  {detail.commit_status === 'committed'
+                    ? '已原子提交至项目 Git 仓库并登记 S07 构建请求，等待 S07 发布生效。'
+                    : detail.commit_status === 'conflict'
+                      ? '基线已在提交前推进，旧批准已作废并完整保留当前人工草稿。'
+                      : detail.commit_status === 'needs_reconcile'
+                        ? '检测到 Git 与关系库状态不一致，需核验提交历史与摘要后再补记或重审。'
+                        : 'S11 审校已批准并冻结清单，待提交至隔离 Git 仓库。'}
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {detail.status === 'approved' &&
+                  detail.commit_status !== 'committed' &&
+                  detail.commit_status !== 'needs_reconcile' &&
+                  onCommitApproved && (
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      data-testid="btn-commit-approved-revision"
+                      onClick={onCommitApproved}
+                      className="rounded-[9px] bg-[var(--primary)] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-50"
+                    >
+                      原子提交至 Git
+                    </button>
+                  )}
+                {(detail.commit_status === 'needs_reconcile' ||
+                  detail.commit_status === 'failed') &&
+                  onReconcileCommit && (
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      data-testid="btn-reconcile-commit"
+                      onClick={onReconcileCommit}
+                      className="rounded-[9px] border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-[12px] font-medium text-amber-900 hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-200"
+                    >
+                      核验 Git 并恢复补记
+                    </button>
+                  )}
+              </div>
+            </div>
+
+            {(detail.committed_sha || detail.build_job_id) && (
+              <div className="flex flex-wrap gap-4 font-mono text-[11px] text-[var(--muted)]">
+                {detail.committed_sha && (
+                  <span>
+                    commit_sha:{' '}
+                    <strong data-testid="committed-git-sha" className="text-[var(--ink)]">
+                      {detail.committed_sha}
+                    </strong>
+                  </span>
+                )}
+                {detail.build_job_id && (
+                  <span>
+                    build_job_id:{' '}
+                    <strong data-testid="commit-build-job-id" className="text-[var(--ink)]">
+                      {detail.build_job_id}
+                    </strong>
+                  </span>
+                )}
+              </div>
+            )}
+
+            {detail.commit_status === 'conflict' && (
+              <div
+                data-testid="commit-conflict-banner"
+                className="space-y-1.5 rounded-lg border border-red-500/40 bg-red-500/10 p-2.5 text-[11px] text-red-900 dark:text-red-200"
+              >
+                <div className="font-semibold">
+                  冲突状态 ({detail.commit_error_code ?? 'BASE_COMMIT_STALE'}):{' '}
+                  {detail.commit_error_message ?? '基线已变化，请核对差异后重新审校。'}
+                </div>
+                {onJumpToFiles && (
+                  <button
+                    type="button"
+                    data-testid="btn-rebase-preserve-draft"
+                    onClick={onJumpToFiles}
+                    className="rounded-md border border-red-500/40 bg-[var(--sheet)] px-2.5 py-1 text-[11px] font-medium hover:bg-[var(--hover)]"
+                  >
+                    保留人工草稿去文件页重审
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
 
       <div className="space-y-1.5 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-3">
         <div className="flex items-center gap-1.5 font-semibold">

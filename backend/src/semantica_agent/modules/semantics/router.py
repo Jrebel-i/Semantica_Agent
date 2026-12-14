@@ -12,23 +12,30 @@ from semantica_agent.core.request_context import (
 )
 from semantica_agent.modules.iam.usecases import SessionData, resolve_authenticated_session
 from semantica_agent.modules.semantics.usecases import (
+    CommitApprovedRevisionInput,
     CreateZoneCDraftInput,
     ImportLegacyData,
     ImportLegacyInput,
     PutZoneCFileInput,
+    ReconcileZoneCCommitInput,
     ValidateZoneCBatchData,
     ValidateZoneCBatchInput,
     ValidateZoneCData,
     ValidateZoneCInput,
     ZoneCCommitData,
+    ZoneCCommitRunDetail,
+    ZoneCCommitRunsData,
     ZoneCDraftSummary,
     ZoneCEntitiesData,
     ZoneCFilesData,
+    commit_approved_revision,
     create_zone_c_draft,
     get_zone_c_entities,
     get_zone_c_files,
     import_zone_c_legacy,
+    list_zone_c_commits,
     put_zone_c_file,
+    reconcile_zone_c_commit,
     validate_zone_c_batch,
     validate_zone_c_payload,
 )
@@ -214,6 +221,89 @@ def put_knowledge_zone_c_files(
         payload,
         actor=actor,
         request_id=get_request_id(request),
+        zone_c_git_root=request.app.state.settings.resolved_zone_c_git_root,
+    )
+    return make_envelope(
+        code="OK",
+        message="success",
+        request_id=get_request_id(request),
+        trace_id=get_trace_id(request),
+        data=data,
+    )
+
+
+@router.get(
+    "/api/v1/knowledge/{project_id}/zone-c/commits",
+    response_model=ApiEnvelope[ZoneCCommitRunsData],
+)
+def get_knowledge_zone_c_commits(
+    request: Request,
+    project_id: str,
+    proposal_id: Annotated[str | None, Query(max_length=64)] = None,
+) -> ApiEnvelope[ZoneCCommitRunsData]:
+    """List Zone C atomic commit runs and current Git HEAD for a project."""
+    actor = _require_actor(request)
+    data = list_zone_c_commits(
+        request.app.state.engine,
+        project_id,
+        actor=actor,
+        proposal_id=proposal_id,
+    )
+    return make_envelope(
+        code="OK",
+        message="success",
+        request_id=get_request_id(request),
+        trace_id=get_trace_id(request),
+        data=data,
+    )
+
+
+@router.post(
+    "/api/v1/knowledge/{project_id}/zone-c/commits",
+    response_model=ApiEnvelope[ZoneCCommitRunDetail],
+)
+def post_knowledge_zone_c_commits(
+    request: Request,
+    project_id: str,
+    payload: CommitApprovedRevisionInput,
+) -> ApiEnvelope[ZoneCCommitRunDetail]:
+    """Idempotently commit an S11-approved multi-file revision into Git & enqueue S07 build."""
+    actor = _require_actor(request)
+    data = commit_approved_revision(
+        request.app.state.engine,
+        project_id,
+        payload,
+        actor=actor,
+        request_id=get_request_id(request),
+        zone_c_git_root=request.app.state.settings.resolved_zone_c_git_root,
+    )
+    return make_envelope(
+        code="OK",
+        message="success",
+        request_id=get_request_id(request),
+        trace_id=get_trace_id(request),
+        data=data,
+    )
+
+
+@router.post(
+    "/api/v1/knowledge/{project_id}/zone-c/commits/reconcile",
+    response_model=ApiEnvelope[ZoneCCommitRunDetail],
+)
+def post_knowledge_zone_c_commits_reconcile(
+    request: Request,
+    project_id: str,
+    payload: ReconcileZoneCCommitInput,
+) -> ApiEnvelope[ZoneCCommitRunDetail]:
+    """Recover an interrupted post-Git commit by verifying HEAD trailers, parent, and digests."""
+    actor = _require_actor(request)
+    data = reconcile_zone_c_commit(
+        request.app.state.engine,
+        project_id,
+        payload,
+        actor=actor,
+        request_id=get_request_id(request),
+        zone_c_git_root=request.app.state.settings.resolved_zone_c_git_root,
     )
     return make_envelope(
         code="OK",

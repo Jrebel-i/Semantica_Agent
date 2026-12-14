@@ -924,6 +924,50 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/knowledge/{project_id}/zone-c/commits": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Knowledge Zone C Commits
+         * @description List Zone C atomic commit runs and current Git HEAD for a project.
+         */
+        get: operations["get_knowledge_zone_c_commits_api_v1_knowledge__project_id__zone_c_commits_get"];
+        put?: never;
+        /**
+         * Post Knowledge Zone C Commits
+         * @description Idempotently commit an S11-approved multi-file revision into Git & enqueue S07 build.
+         */
+        post: operations["post_knowledge_zone_c_commits_api_v1_knowledge__project_id__zone_c_commits_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/knowledge/{project_id}/zone-c/commits/reconcile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Knowledge Zone C Commits Reconcile
+         * @description Recover an interrupted post-Git commit by verifying HEAD trailers, parent, and digests.
+         */
+        post: operations["post_knowledge_zone_c_commits_reconcile_api_v1_knowledge__project_id__zone_c_commits_reconcile_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/knowledge/{project_id}/zone-c/drafts": {
         parameters: {
             query?: never;
@@ -2488,6 +2532,30 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[ZoneCCommitRunDetail] */
+        ApiEnvelope_ZoneCCommitRunDetail_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["ZoneCCommitRunDetail"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[ZoneCCommitRunsData] */
+        ApiEnvelope_ZoneCCommitRunsData_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["ZoneCCommitRunsData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[ZoneCDraftSummary] */
         ApiEnvelope_ZoneCDraftSummary_: {
             /** Code */
@@ -2667,6 +2735,20 @@ export interface components {
             new_password: string;
             /** Old Password */
             old_password: string;
+        };
+        /**
+         * CommitApprovedRevisionInput
+         * @description Payload for POST /api/v1/knowledge/{project_id}/zone-c/commits.
+         */
+        CommitApprovedRevisionInput: {
+            /** Commit Message */
+            commit_message?: string | null;
+            /** Expected Manifest Sha256 */
+            expected_manifest_sha256?: string | null;
+            /** Proposal Id */
+            proposal_id: string;
+            /** Revision */
+            revision: number;
         };
         /**
          * ConflictSide
@@ -3153,10 +3235,30 @@ export interface components {
              * @default 0
              */
             blocking_count: number;
+            /** Build Job Id */
+            build_job_id?: string | null;
             /** Clarifications */
             clarifications: {
                 [key: string]: string;
             };
+            /** Commit Conflict Details */
+            commit_conflict_details?: {
+                [key: string]: unknown;
+            } | null;
+            /** Commit Error Code */
+            commit_error_code?: string | null;
+            /** Commit Error Message */
+            commit_error_message?: string | null;
+            /** Commit Job Id */
+            commit_job_id?: string | null;
+            /** Commit Status */
+            commit_status?: string | null;
+            /** Committed At */
+            committed_at?: string | null;
+            /** Committed Revision */
+            committed_revision?: number | null;
+            /** Committed Sha */
+            committed_sha?: string | null;
             /** Config Version */
             config_version?: number | null;
             /** Conflicts */
@@ -3283,6 +3385,26 @@ export interface components {
              * @default 0
              */
             blocking_count: number;
+            /** Build Job Id */
+            build_job_id?: string | null;
+            /** Commit Conflict Details */
+            commit_conflict_details?: {
+                [key: string]: unknown;
+            } | null;
+            /** Commit Error Code */
+            commit_error_code?: string | null;
+            /** Commit Error Message */
+            commit_error_message?: string | null;
+            /** Commit Job Id */
+            commit_job_id?: string | null;
+            /** Commit Status */
+            commit_status?: string | null;
+            /** Committed At */
+            committed_at?: string | null;
+            /** Committed Revision */
+            committed_revision?: number | null;
+            /** Committed Sha */
+            committed_sha?: string | null;
             /** Config Version */
             config_version?: number | null;
             /** Created At */
@@ -4840,6 +4962,16 @@ export interface components {
             status: "ready" | "not_ready";
         };
         /**
+         * ReconcileZoneCCommitInput
+         * @description Payload for POST /api/v1/knowledge/{project_id}/zone-c/commits/reconcile.
+         */
+        ReconcileZoneCCommitInput: {
+            /** Proposal Id */
+            proposal_id: string;
+            /** Revision */
+            revision: number;
+        };
+        /**
          * RecoverJobsInput
          * @description Optional controls for manual recovery invocation.
          */
@@ -6227,6 +6359,88 @@ export interface components {
             proposal_id: string;
             /** Revision */
             revision: number;
+        };
+        /**
+         * ZoneCCommitRunDetail
+         * @description Atomic multi-file Git commit run status, recovery metadata, and S07 build handoff.
+         */
+        ZoneCCommitRunDetail: {
+            /** Base C Commit */
+            base_c_commit?: string | null;
+            /** Build Job Id */
+            build_job_id?: string | null;
+            /** Commit Job Id */
+            commit_job_id?: string | null;
+            /** Commit Message */
+            commit_message: string;
+            /** Commit Run Id */
+            commit_run_id: string;
+            /** Commit Sha */
+            commit_sha?: string | null;
+            /** Committed At Utc */
+            committed_at_utc?: string | null;
+            /** Committed By User Id */
+            committed_by_user_id?: string | null;
+            /** Committed By Username */
+            committed_by_username?: string | null;
+            /** Conflict Details */
+            conflict_details?: {
+                [key: string]: unknown;
+            } | null;
+            /** Created At Utc */
+            created_at_utc: string;
+            /** Error Code */
+            error_code?: string | null;
+            /** Error Message */
+            error_message?: string | null;
+            /**
+             * Evidence Sha256
+             * @default
+             */
+            evidence_sha256: string;
+            /** File Paths */
+            file_paths: string[];
+            /**
+             * Idempotent Replay
+             * @default false
+             */
+            idempotent_replay: boolean;
+            /** Manifest Sha256 */
+            manifest_sha256: string;
+            /**
+             * Manifest Version
+             * @default v1
+             */
+            manifest_version: string;
+            /** Parent Commit Sha */
+            parent_commit_sha?: string | null;
+            /** Project Id */
+            project_id: string;
+            /** Proposal Id */
+            proposal_id: string;
+            /**
+             * Recovered From Git
+             * @default false
+             */
+            recovered_from_git: boolean;
+            /** Revision */
+            revision: number;
+            /** Status */
+            status: string;
+            /** Updated At Utc */
+            updated_at_utc: string;
+        };
+        /**
+         * ZoneCCommitRunsData
+         * @description Response payload for GET /api/v1/knowledge/{project_id}/zone-c/commits.
+         */
+        ZoneCCommitRunsData: {
+            /** Current Head */
+            current_head?: string | null;
+            /** Items */
+            items: components["schemas"]["ZoneCCommitRunDetail"][];
+            /** Project Id */
+            project_id: string;
         };
         /**
          * ZoneCDatasetView
@@ -8121,6 +8335,109 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_ZoneBTableDetailData_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_knowledge_zone_c_commits_api_v1_knowledge__project_id__zone_c_commits_get: {
+        parameters: {
+            query?: {
+                proposal_id?: string | null;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ZoneCCommitRunsData_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_knowledge_zone_c_commits_api_v1_knowledge__project_id__zone_c_commits_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CommitApprovedRevisionInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ZoneCCommitRunDetail_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_knowledge_zone_c_commits_reconcile_api_v1_knowledge__project_id__zone_c_commits_reconcile_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReconcileZoneCCommitInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ZoneCCommitRunDetail_"];
                 };
             };
             /** @description Validation Error */
