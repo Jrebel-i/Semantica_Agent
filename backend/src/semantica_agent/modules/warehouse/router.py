@@ -17,9 +17,11 @@ from semantica_agent.modules.warehouse.usecases import (
     TriggerDtbPullInput,
     UpdateDtbPullConfigInput,
     ZoneBCatalogTreeData,
+    ZoneBLineageGraphData,
     ZoneBTableDetailData,
     get_dtb_pull_overview,
     get_zone_b_catalog_tree,
+    get_zone_b_lineage_graph,
     get_zone_b_table_detail,
     resume_dtb_pull_batch,
     trigger_dtb_pull,
@@ -206,6 +208,40 @@ def get_project_zone_b_table_detail(
         project_id,
         table_fqn,
         actor=actor,
+        batch_id=batch_id,
+    )
+    return make_envelope(
+        code="OK",
+        message="success",
+        request_id=get_request_id(request),
+        trace_id=get_trace_id(request),
+        data=data,
+    )
+
+
+@router.get(
+    "/api/v1/knowledge/{project_id}/zone-b/tables/{table_fqn}/lineage-graph",
+    response_model=ApiEnvelope[ZoneBLineageGraphData],
+)
+def get_project_zone_b_lineage_graph(
+    request: Request,
+    project_id: str,
+    table_fqn: str,
+    column_name: str | None = None,
+    direction: str = "both",
+    hops: int = 2,
+    batch_id: str | None = None,
+) -> ApiEnvelope[ZoneBLineageGraphData]:
+    """Traverse 1..5 hop B2 table/column lineage and return redacted B3 ETL SQL fragments."""
+    actor = _require_actor(request)
+    data = get_zone_b_lineage_graph(
+        request.app.state.engine,
+        project_id,
+        table_fqn,
+        actor=actor,
+        column_name=column_name,
+        direction=direction,
+        hops=hops,
         batch_id=batch_id,
     )
     return make_envelope(

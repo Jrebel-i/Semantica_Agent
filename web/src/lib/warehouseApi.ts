@@ -12,6 +12,11 @@ export type ZoneBCatalogDatabaseNode = components['schemas']['ZoneBCatalogDataba
 export type ZoneBCatalogTableEntry = components['schemas']['ZoneBCatalogTableEntry'];
 export type ZoneBTableDetailData = components['schemas']['ZoneBTableDetailData'];
 export type ZoneBColumnDetail = components['schemas']['ZoneBColumnDetail'];
+export type ZoneBLineageGraphData = components['schemas']['ZoneBLineageGraphData'];
+export type ZoneBLineageNode = components['schemas']['ZoneBLineageNode'];
+export type ZoneBLineageEdgeItem = components['schemas']['ZoneBLineageEdgeItem'];
+export type ZoneBTaskProjection = components['schemas']['ZoneBTaskProjection'];
+export type ZoneBB3StatementItem = components['schemas']['ZoneBB3StatementItem'];
 
 export async function fetchDtbPullOverview(
   projectId: string,
@@ -95,6 +100,29 @@ export async function fetchZoneBTableDetail(
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
   return apiRequest<ZoneBTableDetailData>(
     `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-b/tables/${encodeURIComponent(tableFqn)}${suffix}`,
+    { method: 'GET', signal },
+  );
+}
+
+export async function fetchZoneBLineageGraph(
+  projectId: string,
+  tableFqn: string,
+  params?: {
+    columnName?: string;
+    direction?: 'upstream' | 'downstream' | 'both';
+    hops?: number;
+    batchId?: string;
+  },
+  signal?: AbortSignal,
+): Promise<ApiResult<ZoneBLineageGraphData>> {
+  const qs = new URLSearchParams();
+  if (params?.columnName) qs.set('column_name', params.columnName);
+  if (params?.direction) qs.set('direction', params.direction);
+  if (params?.hops !== undefined) qs.set('hops', String(params.hops));
+  if (params?.batchId) qs.set('batch_id', params.batchId);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return apiRequest<ZoneBLineageGraphData>(
+    `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-b/tables/${encodeURIComponent(tableFqn)}/lineage-graph${suffix}`,
     { method: 'GET', signal },
   );
 }

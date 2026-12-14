@@ -924,6 +924,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/knowledge/{project_id}/zone-b/tables/{table_fqn}/lineage-graph": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Project Zone B Lineage Graph
+         * @description Traverse 1..5 hop B2 table/column lineage and return redacted B3 ETL SQL fragments.
+         */
+        get: operations["get_project_zone_b_lineage_graph_api_v1_knowledge__project_id__zone_b_tables__table_fqn__lineage_graph_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/knowledge/{project_id}/zone-c/commits": {
         parameters: {
             query?: never;
@@ -2501,6 +2521,18 @@ export interface components {
             /** Code */
             code: string;
             data?: components["schemas"]["ZoneBCatalogTreeData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[ZoneBLineageGraphData] */
+        ApiEnvelope_ZoneBLineageGraphData_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["ZoneBLineageGraphData"] | null;
             /** Message */
             message: string;
             /** Request Id */
@@ -6086,6 +6118,60 @@ export interface components {
             total_pages: number;
         };
         /**
+         * ZoneBB3StatementItem
+         * @description Redacted B3 ETL SQL fragment with source task, version, dialect & line locator.
+         */
+        ZoneBB3StatementItem: {
+            /** Ast Hash */
+            ast_hash?: string | null;
+            /**
+             * Can Prove Online Join
+             * @default false
+             */
+            can_prove_online_join: boolean;
+            /**
+             * Can Prove Synonym
+             * @default false
+             */
+            can_prove_synonym: boolean;
+            /** Dialect */
+            dialect: string;
+            /** End Line */
+            end_line: number;
+            /** Extractor */
+            extractor: string;
+            /** Filter Predicates */
+            filter_predicates?: string[];
+            /** Join Conditions */
+            join_conditions?: string[];
+            /** Macros */
+            macros?: string[];
+            /** Parse Status */
+            parse_status: string;
+            /** Redacted Sql */
+            redacted_sql: string;
+            /** Source Project Name */
+            source_project_name: string;
+            /** Source Raw Refs */
+            source_raw_refs?: string[];
+            /** Source System */
+            source_system: string;
+            /** Start Line */
+            start_line: number;
+            /** Statement Index */
+            statement_index: number;
+            /** Target Raw Ref */
+            target_raw_ref?: string | null;
+            /** Task Id */
+            task_id: string;
+            /** Task Identity Key */
+            task_identity_key: string;
+            /** Task Name */
+            task_name: string;
+            /** Version Id */
+            version_id: string;
+        };
+        /**
          * ZoneBCatalogDatabaseNode
          * @description Database branch inside a Catalog containing table summaries.
          */
@@ -6216,6 +6302,154 @@ export interface components {
             seq_no?: number | null;
         };
         /**
+         * ZoneBLineageEdgeItem
+         * @description Directed B2 table/column dependency edge with provenance and non-proof invariants.
+         */
+        ZoneBLineageEdgeItem: {
+            /** Edge Id */
+            edge_id: string;
+            /** Edge Level */
+            edge_level: string;
+            /** Evidence Source */
+            evidence_source: string;
+            /** Expression Redacted */
+            expression_redacted?: string | null;
+            /**
+             * Is Cycle Edge
+             * @default false
+             */
+            is_cycle_edge: boolean;
+            /** Parse Status */
+            parse_status: string;
+            /**
+             * Proves Join Key Uniqueness
+             * @default false
+             */
+            proves_join_key_uniqueness: boolean;
+            /**
+             * Proves Online Join
+             * @default false
+             */
+            proves_online_join: boolean;
+            /**
+             * Proves Synonym Field
+             * @default false
+             */
+            proves_synonym_field: boolean;
+            /** Resolution Warning */
+            resolution_warning?: string | null;
+            /** Source Column */
+            source_column?: string | null;
+            /** Source Node Id */
+            source_node_id: string;
+            /** Source Raw Ref */
+            source_raw_ref: string;
+            /** Source Table Fqn */
+            source_table_fqn?: string | null;
+            /** Statement Index */
+            statement_index?: number | null;
+            /** Target Column */
+            target_column?: string | null;
+            /** Target Node Id */
+            target_node_id: string;
+            /** Target Raw Ref */
+            target_raw_ref: string;
+            /** Target Table Fqn */
+            target_table_fqn?: string | null;
+            /** Task Identity Key */
+            task_identity_key?: string | null;
+        };
+        /**
+         * ZoneBLineageGraphData
+         * @description Multi-hop table/column lineage topology paired with redacted B3 SQL statements.
+         */
+        ZoneBLineageGraphData: {
+            /** B2 Lineage Json */
+            b2_lineage_json: string;
+            /** B3 Etl Sql */
+            b3_etl_sql: string;
+            /** B3 Statements */
+            b3_statements?: components["schemas"]["ZoneBB3StatementItem"][];
+            /** Batch Id */
+            batch_id: string;
+            /** Cycles */
+            cycles?: string[][];
+            /** Diagnostics */
+            diagnostics?: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Direction
+             * @enum {string}
+             */
+            direction: "upstream" | "downstream" | "both";
+            /** Edges */
+            edges?: components["schemas"]["ZoneBLineageEdgeItem"][];
+            /** Etl Ast Hash */
+            etl_ast_hash?: string | null;
+            /** Has Cycle */
+            has_cycle: boolean;
+            /** Hops */
+            hops: number;
+            /** Join Proof Disclaimer */
+            join_proof_disclaimer: string;
+            /** Lineage Collected */
+            lineage_collected: boolean;
+            /** Lineage Hash */
+            lineage_hash?: string | null;
+            /** Nodes */
+            nodes?: components["schemas"]["ZoneBLineageNode"][];
+            /**
+             * Personal Key Required
+             * @default false
+             */
+            personal_key_required: boolean;
+            /** Project Id */
+            project_id: string;
+            /** Raw Static Hash */
+            raw_static_hash?: string | null;
+            /** Root Column */
+            root_column?: string | null;
+            /** Root Table Fqn */
+            root_table_fqn: string;
+            /** Tasks */
+            tasks?: components["schemas"]["ZoneBTaskProjection"][];
+        };
+        /**
+         * ZoneBLineageNode
+         * @description Graph node inside B2 lineage topology with strict jump-safety verification.
+         */
+        ZoneBLineageNode: {
+            /** Column Name */
+            column_name?: string | null;
+            /** Display Name */
+            display_name: string;
+            /** Hop Distance */
+            hop_distance: number;
+            /** Jump Allowed */
+            jump_allowed: boolean;
+            /** Jump Status */
+            jump_status: string;
+            /** Jump Warning */
+            jump_warning?: string | null;
+            /** Node Id */
+            node_id: string;
+            /**
+             * Query Policy
+             * @default unknown
+             */
+            query_policy: string;
+            /** Raw Ref */
+            raw_ref: string;
+            /** Table Fqn */
+            table_fqn?: string | null;
+            /**
+             * Table Layer
+             * @default
+             */
+            table_layer: string;
+        };
+        /**
          * ZoneBTableDetailData
          * @description Single-table B1 schema, policy evidence, partitions, diffs, and diagnostics.
          */
@@ -6226,6 +6460,26 @@ export interface components {
             b1_ossie_yaml: string;
             /** B1 Sha256 */
             b1_sha256: string;
+            /**
+             * B2 Edge Count
+             * @default 0
+             */
+            b2_edge_count: number;
+            /**
+             * B2 File Path
+             * @default
+             */
+            b2_file_path: string;
+            /**
+             * B3 File Path
+             * @default
+             */
+            b3_file_path: string;
+            /**
+             * B3 Statement Count
+             * @default 0
+             */
+            b3_statement_count: number;
             /** Batch Id */
             batch_id: string;
             /** Catalog Name */
@@ -6244,12 +6498,30 @@ export interface components {
             diagnostics?: {
                 [key: string]: unknown;
             }[];
+            /** Etl Ast Hash */
+            etl_ast_hash?: string | null;
             /** Field Diffs */
             field_diffs?: {
                 [key: string]: unknown;
             }[];
             /** Grain Candidates */
             grain_candidates?: string[];
+            /**
+             * Lineage Collected
+             * @default false
+             */
+            lineage_collected: boolean;
+            /** Lineage Diagnostics */
+            lineage_diagnostics?: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Lineage Has Cycle
+             * @default false
+             */
+            lineage_has_cycle: boolean;
+            /** Lineage Hash */
+            lineage_hash?: string | null;
             /** Output Task Id */
             output_task_id?: string | null;
             /** Partition Columns */
@@ -6272,6 +6544,8 @@ export interface components {
              * @enum {string}
              */
             query_policy: "queryable" | "lineage_only";
+            /** Raw Static Hash */
+            raw_static_hash?: string | null;
             /**
              * Sampling Requires Personal Key
              * @default true
@@ -6291,6 +6565,63 @@ export interface components {
             table_name: string;
             /** Unknown Seq Columns */
             unknown_seq_columns?: string[];
+        };
+        /**
+         * ZoneBTaskProjection
+         * @description Per-task static metadata keyed by source, project, task_id, and version_id.
+         */
+        ZoneBTaskProjection: {
+            /**
+             * B3 Redacted Sql
+             * @default
+             */
+            b3_redacted_sql: string;
+            /** Diagnostics */
+            diagnostics?: {
+                [key: string]: unknown;
+            }[];
+            /** Dialect */
+            dialect: string;
+            /** Etl Ast Hash */
+            etl_ast_hash?: string | null;
+            /** Modified Time Raw */
+            modified_time_raw?: string | null;
+            /** Output Table Fqn */
+            output_table_fqn?: string | null;
+            /** Output Table Raw */
+            output_table_raw?: string | null;
+            /** Parse Status */
+            parse_status: string;
+            /** Raw Static Hash */
+            raw_static_hash: string;
+            /** Resolved Variables */
+            resolved_variables?: {
+                [key: string]: string;
+            };
+            /** Schedule Cron */
+            schedule_cron?: string | null;
+            /** Source Project Name */
+            source_project_name: string;
+            /** Source System */
+            source_system: string;
+            /** Task Id */
+            task_id: string;
+            /** Task Identity Key */
+            task_identity_key: string;
+            /** Task Name */
+            task_name: string;
+            /** Task Type */
+            task_type: string;
+            /** Temp Views */
+            temp_views?: {
+                [key: string]: string[];
+            };
+            /** Unresolved Variables */
+            unresolved_variables?: string[];
+            /** Upstream Task Ids */
+            upstream_task_ids?: string[];
+            /** Version Id */
+            version_id: string;
         };
         /**
          * ZoneCBatchFileInput
@@ -8335,6 +8666,43 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_ZoneBTableDetailData_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_project_zone_b_lineage_graph_api_v1_knowledge__project_id__zone_b_tables__table_fqn__lineage_graph_get: {
+        parameters: {
+            query?: {
+                column_name?: string | null;
+                direction?: string;
+                hops?: number;
+                batch_id?: string | null;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+                table_fqn: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ZoneBLineageGraphData_"];
                 };
             };
             /** @description Validation Error */

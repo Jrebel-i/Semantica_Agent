@@ -40,10 +40,16 @@ from semantica_agent.modules.warehouse.gateway import (
     build_metadata_tasks_sql,
     normalize_scope_entries,
 )
+from semantica_agent.modules.warehouse.lineage_parser import (
+    build_lineage_graph_view,
+    parse_zone_b_lineage,
+)
 from semantica_agent.modules.warehouse.models import (
     DtbPullBatch,
     DtbPullConfig,
+    ZoneBLineageEdge,
     ZoneBTableSnapshot,
+    ZoneBTaskSnapshot,
 )
 from semantica_agent.modules.warehouse.parser import (
     normalize_table_coordinates,
@@ -1164,7 +1170,86 @@ def _advance_dtb_pull_batch(
             whitelist=whitelist,
             previous_tables_by_fqn=prev_tables_by_fqn,
         )
+        raw_task_rows = _safe_json_loads(batch.raw_tasks_json, [])
+        lineage_result = parse_zone_b_lineage(
+            project_id=batch.project_id,
+            raw_task_rows=raw_task_rows if isinstance(raw_task_rows, list) else [],
+            parsed_tables=parsed_tables,
+            include_lineage=include_lineage,
+        )
+
+        snapshot_task_id_by_key: dict[str, str] = {}
+        for task_item in lineage_result.tasks:
+            st_id = f"zbtsk_{uuid4().hex[:12]}"
+            snapshot_task_id_by_key[task_item.task_identity_key] = st_id
+            session.add(
+                ZoneBTaskSnapshot(
+                    snapshot_task_id=st_id,
+                    project_id=batch.project_id,
+                    batch_id=batch.batch_id,
+                    source_system=task_item.source_system,
+                    source_project_name=task_item.source_project_name,
+                    task_id=task_item.task_id,
+                    version_id=task_item.version_id,
+                    task_identity_key=task_item.task_identity_key,
+                    task_name=task_item.task_name,
+                    task_type=task_item.task_type,
+                    dialect=task_item.dialect,
+                    parse_status=task_item.parse_status,
+                    output_table_raw=task_item.output_table_raw,
+                    output_table_fqn=task_item.output_table_fqn,
+                    upstream_task_ids_json=json.dumps(
+                        task_item.upstream_task_ids, ensure_ascii=False
+                    ),
+                    resolved_variables_json=json.dumps(
+                        task_item.resolved_variables, ensure_ascii=False
+                    ),
+                    unresolved_variables_json=json.dumps(
+                        task_item.unresolved_variables, ensure_ascii=False
+                    ),
+                    temp_views_json=json.dumps(task_item.temp_views, ensure_ascii=False),
+                    b3_statements_json=json.dumps(task_item.b3_statements, ensure_ascii=False),
+                    b3_redacted_sql=task_item.b3_redacted_sql,
+                    diagnostics_json=json.dumps(task_item.diagnostics, ensure_ascii=False),
+                    raw_static_hash=task_item.raw_static_hash,
+                    etl_ast_hash=task_item.etl_ast_hash,
+                    modified_time_raw=task_item.modified_time_raw,
+                    schedule_cron=task_item.schedule_cron,
+                    created_at=end_ts,
+                )
+            )
+        session.flush()
+
+        for edge_item in lineage_result.edges:
+            session.add(
+                ZoneBLineageEdge(
+                    edge_id=f"zbedg_{uuid4().hex[:12]}",
+                    project_id=batch.project_id,
+                    batch_id=batch.batch_id,
+                    snapshot_task_id=snapshot_task_id_by_key.get(edge_item.task_identity_key or ""),
+                    edge_level=edge_item.edge_level,
+                    evidence_source=edge_item.evidence_source,
+                    source_raw_ref=edge_item.source_raw_ref,
+                    source_table_fqn=edge_item.source_table_fqn,
+                    source_column=edge_item.source_column,
+                    target_raw_ref=edge_item.target_raw_ref,
+                    target_table_fqn=edge_item.target_table_fqn,
+                    target_column=edge_item.target_column,
+                    expression_redacted=edge_item.expression_redacted,
+                    parse_status=edge_item.parse_status,
+                    source_resolution_status=edge_item.source_resolution_status,
+                    target_resolution_status=edge_item.target_resolution_status,
+                    resolution_warning=edge_item.resolution_warning,
+                    statement_index=edge_item.statement_index,
+                    proves_join_key_uniqueness=False,
+                    proves_synonym_field=False,
+                    proves_online_join=False,
+                    created_at=end_ts,
+                )
+            )
+
         for tbl_item in parsed_tables:
+            bundle = lineage_result.table_bundles.get(tbl_item.table_fqn)
             session.add(
                 ZoneBTableSnapshot(
                     snapshot_table_id=f"zbt_{uuid4().hex[:12]}",
@@ -1197,6 +1282,15 @@ def _advance_dtb_pull_batch(
                     schema_meta_hash=tbl_item.schema_meta_hash,
                     cross_table_candidates_json=json.dumps(
                         tbl_item.cross_table_candidates, ensure_ascii=False
+                    ),
+                    lineage_collected=bundle.lineage_collected if bundle else include_lineage,
+                    lineage_hash=bundle.lineage_hash if bundle else None,
+                    etl_ast_hash=bundle.etl_ast_hash if bundle else None,
+                    raw_static_hash=bundle.raw_static_hash if bundle else None,
+                    b2_lineage_json=bundle.b2_lineage_json if bundle else "{}",
+                    b3_etl_sql=bundle.b3_etl_sql if bundle else "",
+                    lineage_diagnostics_json=json.dumps(
+                        bundle.diagnostics if bundle else [], ensure_ascii=False
                     ),
                     created_at=end_ts,
                 )
@@ -1534,9 +1628,138 @@ class ZoneBTableDetailData(BaseModel):
     b1_sha256: str
     schema_core_hash: str
     schema_meta_hash: str
+    lineage_collected: bool = False
+    lineage_hash: str | None = None
+    etl_ast_hash: str | None = None
+    raw_static_hash: str | None = None
+    b2_edge_count: int = 0
+    b3_statement_count: int = 0
+    lineage_has_cycle: bool = False
+    lineage_diagnostics: list[dict[str, Any]] = Field(default_factory=list)
+    b2_file_path: str = ""
+    b3_file_path: str = ""
     personal_key_required: bool = False
     sampling_requires_personal_key: bool = True
     created_at_utc: str
+
+
+class ZoneBLineageNode(BaseModel):
+    """Graph node inside B2 lineage topology with strict jump-safety verification."""
+
+    node_id: str
+    display_name: str
+    table_fqn: str | None = None
+    raw_ref: str
+    column_name: str | None = None
+    table_layer: str = ""
+    query_policy: str = "unknown"
+    hop_distance: int
+    jump_status: str
+    jump_allowed: bool
+    jump_warning: str | None = None
+
+
+class ZoneBLineageEdgeItem(BaseModel):
+    """Directed B2 table/column dependency edge with provenance and non-proof invariants."""
+
+    edge_id: str
+    source_node_id: str
+    target_node_id: str
+    edge_level: str
+    evidence_source: str
+    source_raw_ref: str
+    source_table_fqn: str | None = None
+    source_column: str | None = None
+    target_raw_ref: str
+    target_table_fqn: str | None = None
+    target_column: str | None = None
+    expression_redacted: str | None = None
+    parse_status: str
+    resolution_warning: str | None = None
+    task_identity_key: str | None = None
+    statement_index: int | None = None
+    is_cycle_edge: bool = False
+    proves_join_key_uniqueness: bool = False
+    proves_synonym_field: bool = False
+    proves_online_join: bool = False
+
+
+class ZoneBTaskProjection(BaseModel):
+    """Per-task static metadata keyed by source, project, task_id, and version_id."""
+
+    task_identity_key: str
+    source_system: str
+    source_project_name: str
+    task_id: str
+    version_id: str
+    task_name: str
+    task_type: str
+    dialect: str
+    parse_status: str
+    output_table_raw: str | None = None
+    output_table_fqn: str | None = None
+    upstream_task_ids: list[str] = Field(default_factory=list)
+    resolved_variables: dict[str, str] = Field(default_factory=dict)
+    unresolved_variables: list[str] = Field(default_factory=list)
+    temp_views: dict[str, list[str]] = Field(default_factory=dict)
+    raw_static_hash: str
+    etl_ast_hash: str | None = None
+    modified_time_raw: str | None = None
+    schedule_cron: str | None = None
+    b3_redacted_sql: str = ""
+    diagnostics: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class ZoneBB3StatementItem(BaseModel):
+    """Redacted B3 ETL SQL fragment with source task, version, dialect & line locator."""
+
+    task_identity_key: str
+    task_id: str
+    version_id: str
+    task_name: str
+    source_system: str
+    source_project_name: str
+    statement_index: int
+    start_line: int
+    end_line: int
+    dialect: str
+    extractor: str
+    parse_status: str
+    target_raw_ref: str | None = None
+    source_raw_refs: list[str] = Field(default_factory=list)
+    macros: list[str] = Field(default_factory=list)
+    filter_predicates: list[str] = Field(default_factory=list)
+    join_conditions: list[str] = Field(default_factory=list)
+    ast_hash: str | None = None
+    can_prove_synonym: bool = False
+    can_prove_online_join: bool = False
+    redacted_sql: str
+
+
+class ZoneBLineageGraphData(BaseModel):
+    """Multi-hop table/column lineage topology paired with redacted B3 SQL statements."""
+
+    project_id: str
+    batch_id: str
+    root_table_fqn: str
+    root_column: str | None = None
+    direction: Literal["upstream", "downstream", "both"]
+    hops: int
+    lineage_collected: bool
+    has_cycle: bool
+    cycles: list[list[str]] = Field(default_factory=list)
+    lineage_hash: str | None = None
+    etl_ast_hash: str | None = None
+    raw_static_hash: str | None = None
+    nodes: list[ZoneBLineageNode] = Field(default_factory=list)
+    edges: list[ZoneBLineageEdgeItem] = Field(default_factory=list)
+    tasks: list[ZoneBTaskProjection] = Field(default_factory=list)
+    b3_statements: list[ZoneBB3StatementItem] = Field(default_factory=list)
+    diagnostics: list[dict[str, Any]] = Field(default_factory=list)
+    b2_lineage_json: str
+    b3_etl_sql: str
+    join_proof_disclaimer: str
+    personal_key_required: bool = False
 
 
 def _resolve_target_succeeded_batch(
@@ -1743,6 +1966,20 @@ def get_zone_b_table_detail(
             )
 
     raw_cols = _safe_json_loads(row.columns_json, [])
+    b2_doc = _safe_json_loads(row.b2_lineage_json, {})
+    b2_edges = b2_doc.get("edges", []) if isinstance(b2_doc, dict) else []
+    b2_tasks = b2_doc.get("tasks", []) if isinstance(b2_doc, dict) else []
+    lineage_diags = [
+        x for x in _safe_json_loads(row.lineage_diagnostics_json, []) if isinstance(x, dict)
+    ]
+    has_self_cycle = any(
+        isinstance(ed, dict)
+        and ed.get("source_table_fqn") == ed.get("target_table_fqn") == row.table_fqn
+        for ed in b2_edges
+    )
+    stmt_count = 0
+    if b2_tasks:
+        stmt_count = len([s for s in (row.b3_etl_sql or "").split("\n\n-- [") if s.strip()])
     return ZoneBTableDetailData(
         project_id=row.project_id,
         batch_id=row.batch_id,
@@ -1771,7 +2008,259 @@ def get_zone_b_table_detail(
         b1_sha256=row.b1_sha256,
         schema_core_hash=row.schema_core_hash,
         schema_meta_hash=row.schema_meta_hash,
+        lineage_collected=row.lineage_collected,
+        lineage_hash=row.lineage_hash,
+        etl_ast_hash=row.etl_ast_hash,
+        raw_static_hash=row.raw_static_hash,
+        b2_edge_count=len(b2_edges) if isinstance(b2_edges, list) else 0,
+        b3_statement_count=stmt_count,
+        lineage_has_cycle=has_self_cycle,
+        lineage_diagnostics=lineage_diags,
+        b2_file_path=f"b_zone/{row.catalog_name}/{row.database_name}/{row.table_name}.lineage.json",
+        b3_file_path=f"b_zone/{row.catalog_name}/{row.database_name}/{row.table_name}.etl_task.sql",
         personal_key_required=False,
         sampling_requires_personal_key=True,
         created_at_utc=_format_utc(row.created_at),
+    )
+
+
+def get_zone_b_lineage_graph(
+    engine: Engine,
+    project_id: str,
+    table_fqn: str,
+    *,
+    actor: SessionData,
+    column_name: str | None = None,
+    direction: str = "both",
+    hops: int = 2,
+    batch_id: str | None = None,
+) -> ZoneBLineageGraphData:
+    """Query 1-5 hop B2 lineage graph and redacted B3 ETL SQL for a table or specific column."""
+    require_permission(actor, "knowledge:assets", project_id=project_id)
+    cleaned_fqn = table_fqn.strip()
+    fqn_parts = [p for p in cleaned_fqn.split(".") if p]
+    if len(fqn_parts) != 3 or "/" in cleaned_fqn or "\\" in cleaned_fqn:
+        raise AppError(
+            status_code=422,
+            code="ZONE_B_INVALID_FQN",
+            message="table_fqn must be a valid 3-part 'catalog.database.table' identifier",
+        )
+    norm_dir = direction.strip().lower()
+    if norm_dir not in {"upstream", "downstream", "both"}:
+        raise AppError(
+            status_code=422,
+            code="VALIDATION_ERROR",
+            message="direction must be one of 'upstream', 'downstream', or 'both'",
+        )
+    if hops < 1 or hops > 5:
+        raise AppError(
+            status_code=422,
+            code="VALIDATION_ERROR",
+            message="hops must be between 1 and 5 inclusive",
+        )
+    norm_col = column_name.strip() if column_name and column_name.strip() else None
+
+    session_factory = create_session_factory(engine)
+    with session_factory() as session:
+        _require_warehouse_project(session, project_id)
+        target_batch = _resolve_target_succeeded_batch(session, project_id, batch_id)
+        if target_batch is None:
+            raise AppError(
+                status_code=404,
+                code="ZONE_B_TABLE_NOT_FOUND",
+                message=f"No succeeded Zone B snapshot exists for project '{project_id}'",
+            )
+        all_tables = list(
+            session.scalars(
+                select(ZoneBTableSnapshot).where(
+                    ZoneBTableSnapshot.project_id == project_id,
+                    ZoneBTableSnapshot.batch_id == target_batch.batch_id,
+                )
+            ).all()
+        )
+        tables_by_fqn = {t.table_fqn: t for t in all_tables}
+        root_row = tables_by_fqn.get(cleaned_fqn)
+        if root_row is None:
+            raise AppError(
+                status_code=404,
+                code="ZONE_B_TABLE_NOT_FOUND",
+                message=(
+                    f"Table '{cleaned_fqn}' was not found in snapshot '{target_batch.batch_id}'"
+                ),
+            )
+        if norm_col is not None:
+            raw_cols = _safe_json_loads(root_row.columns_json, [])
+            col_names = {
+                str(c.get("column_name"))
+                for c in raw_cols
+                if isinstance(c, dict) and c.get("column_name")
+            }
+            if norm_col not in col_names:
+                raise AppError(
+                    status_code=404,
+                    code="ZONE_B_COLUMN_NOT_FOUND",
+                    message=(
+                        f"Column '{norm_col}' was not found on table '{cleaned_fqn}' "
+                        f"in snapshot '{target_batch.batch_id}'"
+                    ),
+                )
+
+        task_rows = list(
+            session.scalars(
+                select(ZoneBTaskSnapshot).where(
+                    ZoneBTaskSnapshot.project_id == project_id,
+                    ZoneBTaskSnapshot.batch_id == target_batch.batch_id,
+                )
+            ).all()
+        )
+        edge_rows = list(
+            session.scalars(
+                select(ZoneBLineageEdge).where(
+                    ZoneBLineageEdge.project_id == project_id,
+                    ZoneBLineageEdge.batch_id == target_batch.batch_id,
+                )
+            ).all()
+        )
+
+    task_key_by_snapshot_id: dict[str, str] = {}
+    tasks_by_key: dict[str, dict[str, Any]] = {}
+    for tr in task_rows:
+        task_key_by_snapshot_id[tr.snapshot_task_id] = tr.task_identity_key
+        tasks_by_key[tr.task_identity_key] = {
+            "task_identity_key": tr.task_identity_key,
+            "source_system": tr.source_system,
+            "source_project_name": tr.source_project_name,
+            "task_id": tr.task_id,
+            "version_id": tr.version_id,
+            "task_name": tr.task_name,
+            "task_type": tr.task_type,
+            "dialect": tr.dialect,
+            "parse_status": tr.parse_status,
+            "output_table_raw": tr.output_table_raw,
+            "output_table_fqn": tr.output_table_fqn,
+            "upstream_task_ids": [str(x) for x in _safe_json_loads(tr.upstream_task_ids_json, [])],
+            "resolved_variables": {
+                str(k): str(v) for k, v in _safe_json_loads(tr.resolved_variables_json, {}).items()
+            },
+            "unresolved_variables": [
+                str(x) for x in _safe_json_loads(tr.unresolved_variables_json, [])
+            ],
+            "temp_views": {
+                str(k): [str(v) for v in vs]
+                for k, vs in _safe_json_loads(tr.temp_views_json, {}).items()
+                if isinstance(vs, list)
+            },
+            "raw_static_hash": tr.raw_static_hash,
+            "etl_ast_hash": tr.etl_ast_hash,
+            "modified_time_raw": tr.modified_time_raw,
+            "schedule_cron": tr.schedule_cron,
+            "b3_redacted_sql": tr.b3_redacted_sql,
+            "b3_statements": [
+                x for x in _safe_json_loads(tr.b3_statements_json, []) if isinstance(x, dict)
+            ],
+            "diagnostics": [
+                x for x in _safe_json_loads(tr.diagnostics_json, []) if isinstance(x, dict)
+            ],
+        }
+
+    edge_dicts = [
+        {
+            "edge_id": er.edge_id,
+            "task_identity_key": task_key_by_snapshot_id.get(er.snapshot_task_id or ""),
+            "edge_level": er.edge_level,
+            "evidence_source": er.evidence_source,
+            "source_raw_ref": er.source_raw_ref,
+            "source_table_fqn": er.source_table_fqn,
+            "source_column": er.source_column,
+            "target_raw_ref": er.target_raw_ref,
+            "target_table_fqn": er.target_table_fqn,
+            "target_column": er.target_column,
+            "expression_redacted": er.expression_redacted,
+            "parse_status": er.parse_status,
+            "source_resolution_status": er.source_resolution_status,
+            "target_resolution_status": er.target_resolution_status,
+            "resolution_warning": er.resolution_warning,
+            "statement_index": er.statement_index,
+        }
+        for er in edge_rows
+    ]
+    tables_meta = {
+        fqn: {"table_layer": row.table_layer, "query_policy": row.query_policy}
+        for fqn, row in tables_by_fqn.items()
+    }
+    graph = build_lineage_graph_view(
+        root_table_fqn=cleaned_fqn,
+        root_column=norm_col,
+        direction=norm_dir,
+        hops=hops,
+        edges=edge_dicts,
+        tasks_by_key=tasks_by_key,
+        tables_by_fqn=tables_meta,
+        root_output_task_id=root_row.output_task_id,
+    )
+
+    root_diags = [
+        x for x in _safe_json_loads(root_row.lineage_diagnostics_json, []) if isinstance(x, dict)
+    ]
+    merged_diags: list[dict[str, Any]] = []
+    seen_dk: set[str] = set()
+    for d in root_diags + graph["diagnostics"]:
+        dk = json.dumps(d, sort_keys=True, ensure_ascii=False)
+        if dk not in seen_dk:
+            seen_dk.add(dk)
+            merged_diags.append(d)
+
+    task_items = [
+        ZoneBTaskProjection(
+            task_identity_key=t["task_identity_key"],
+            source_system=t["source_system"],
+            source_project_name=t["source_project_name"],
+            task_id=t["task_id"],
+            version_id=t["version_id"],
+            task_name=t["task_name"],
+            task_type=t["task_type"],
+            dialect=t["dialect"],
+            parse_status=t["parse_status"],
+            output_table_raw=t["output_table_raw"],
+            output_table_fqn=t["output_table_fqn"],
+            upstream_task_ids=t["upstream_task_ids"],
+            resolved_variables=t["resolved_variables"],
+            unresolved_variables=t["unresolved_variables"],
+            temp_views=t["temp_views"],
+            raw_static_hash=t["raw_static_hash"],
+            etl_ast_hash=t["etl_ast_hash"],
+            modified_time_raw=t["modified_time_raw"],
+            schedule_cron=t["schedule_cron"],
+            b3_redacted_sql=t["b3_redacted_sql"],
+            diagnostics=t["diagnostics"],
+        )
+        for t in graph["tasks"]
+    ]
+    stmt_items = [ZoneBB3StatementItem(**s) for s in graph["b3_statements"]]
+
+    return ZoneBLineageGraphData(
+        project_id=project_id,
+        batch_id=target_batch.batch_id,
+        root_table_fqn=cleaned_fqn,
+        root_column=norm_col,
+        direction=norm_dir,  # type: ignore[arg-type]
+        hops=hops,
+        lineage_collected=root_row.lineage_collected,
+        has_cycle=graph["has_cycle"],
+        cycles=graph["cycles"],
+        lineage_hash=root_row.lineage_hash,
+        etl_ast_hash=root_row.etl_ast_hash,
+        raw_static_hash=root_row.raw_static_hash,
+        nodes=[ZoneBLineageNode(**n) for n in graph["nodes"]],
+        edges=[ZoneBLineageEdgeItem(**e) for e in graph["edges"]],
+        tasks=task_items,
+        b3_statements=stmt_items,
+        diagnostics=merged_diags,
+        b2_lineage_json=root_row.b2_lineage_json,
+        b3_etl_sql=root_row.b3_etl_sql,
+        join_proof_disclaimer=(
+            "B2/B3 加工血缘与脱敏 SQL 仅表示离线调度或 ETL 依赖，解析失败字段标为 unknown；"
+            "两者均不能充当同义字段判定、主键唯一性或在线 JOIN 证明。"
+        ),
+        personal_key_required=False,
     )

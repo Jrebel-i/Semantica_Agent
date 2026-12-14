@@ -24,6 +24,7 @@ import {
   type ZoneBTableDetailData,
 } from '../lib/warehouseApi';
 import { RequestStateView, type RequestViewState } from './RequestStateView';
+import { ZoneBLineagePanel } from './ZoneBLineagePanel';
 
 type ErrorBannerState = Extract<RequestViewState, { kind: 'error' | 'forbidden' }>;
 
@@ -85,6 +86,7 @@ export function ZoneBWarehousePanel({ project, onUnauthorized }: ZoneBWarehouseP
   const [detailLoading, setDetailLoading] = useState<boolean>(false);
   const [detailError, setDetailError] = useState<ErrorBannerState | null>(null);
   const [activeTab, setActiveTab] = useState<'schema' | 'lineage' | 'sample'>('schema');
+  const [selectedColumn, setSelectedColumn] = useState<string | null>(null);
   const [copiedFqn, setCopiedFqn] = useState<boolean>(false);
 
   const loadTree = useCallback(
@@ -166,6 +168,7 @@ export function ZoneBWarehousePanel({ project, onUnauthorized }: ZoneBWarehouseP
     setSelectedFqn(null);
     setDetailData(null);
     setDetailError(null);
+    setSelectedColumn(null);
     setActiveTab('schema');
     setCopiedFqn(false);
 
@@ -390,6 +393,7 @@ export function ZoneBWarehousePanel({ project, onUnauthorized }: ZoneBWarehouseP
                                           data-testid={`zone-b-table-${tbl.table_fqn}`}
                                           onClick={() => {
                                             setCopiedFqn(false);
+                                            setSelectedColumn(null);
                                             setSelectedFqn(tbl.table_fqn);
                                           }}
                                           className={`w-full rounded-lg border px-2.5 py-1.5 text-left transition-colors ${
@@ -593,6 +597,7 @@ export function ZoneBWarehousePanel({ project, onUnauthorized }: ZoneBWarehouseP
                             <th className="px-2.5 py-2">类型</th>
                             <th className="px-2.5 py-2">分区判定</th>
                             <th className="px-2.5 py-2">注释 (优先 column_comment)</th>
+                            <th className="px-2.5 py-2">上游追溯</th>
                           </tr>
                         </thead>
                         <tbody>
@@ -618,6 +623,20 @@ export function ZoneBWarehousePanel({ project, onUnauthorized }: ZoneBWarehouseP
                                 </td>
                                 <td className="px-2.5 py-1.5 text-[var(--muted)]">
                                   {col.comment || '—'}
+                                </td>
+                                <td className="px-2.5 py-1.5">
+                                  <button
+                                    type="button"
+                                    data-testid={`btn-trace-col-${col.column_name}`}
+                                    onClick={() => {
+                                      setSelectedColumn(col.column_name);
+                                      setActiveTab('lineage');
+                                    }}
+                                    className="inline-flex items-center gap-1 rounded-md border border-[var(--line)] bg-[var(--paper)] px-2 py-0.5 font-mono text-[11px] hover:border-[var(--accent)] hover:bg-[var(--tint)]"
+                                  >
+                                    <GitBranch className="h-3 w-3" />
+                                    <span>查上游</span>
+                                  </button>
                                 </td>
                               </tr>
                             );
@@ -694,13 +713,21 @@ export function ZoneBWarehousePanel({ project, onUnauthorized }: ZoneBWarehouseP
                     </div>
                   </div>
                 ) : activeTab === 'lineage' ? (
-                  <div
-                    data-testid="zone-b-lineage-tab"
-                    className="rounded-xl border border-dashed border-[var(--line)] bg-[var(--sheet)] p-4 text-[12px] text-[var(--muted)]"
-                  >
-                    B2 任务血缘（<span className="font-mono">output_task_id={detailData.output_task_id ?? '—'}</span>）与 B3 脱敏 ETL SQL
-                    明细将在 S05.3 (#37) 接入。
-                  </div>
+                  <ZoneBLineagePanel
+                    key={`${project.project_id}::${detailData.table_fqn}::${detailData.batch_id}`}
+                    projectId={project.project_id}
+                    tableFqn={detailData.table_fqn}
+                    batchId={detailData.batch_id}
+                    columns={detailData.columns ?? []}
+                    selectedColumn={selectedColumn}
+                    onSelectColumn={setSelectedColumn}
+                    onJumpToTable={(fqn) => {
+                      setCopiedFqn(false);
+                      setSelectedColumn(null);
+                      setSelectedFqn(fqn);
+                    }}
+                    onUnauthorized={onUnauthorized}
+                  />
                 ) : (
                   <div
                     data-testid="zone-b-sample-tab"

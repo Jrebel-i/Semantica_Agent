@@ -3024,6 +3024,50 @@
         "title": "ApiEnvelope[ZoneBCatalogTreeData]",
         "type": "object"
       },
+      "ApiEnvelope_ZoneBLineageGraphData_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ZoneBLineageGraphData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[ZoneBLineageGraphData]",
+        "type": "object"
+      },
       "ApiEnvelope_ZoneBTableDetailData_": {
         "properties": {
           "code": {
@@ -12255,6 +12299,140 @@
         "title": "ZoneATreeData",
         "type": "object"
       },
+      "ZoneBB3StatementItem": {
+        "description": "Redacted B3 ETL SQL fragment with source task, version, dialect & line locator.",
+        "properties": {
+          "ast_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ast Hash"
+          },
+          "can_prove_online_join": {
+            "default": false,
+            "title": "Can Prove Online Join",
+            "type": "boolean"
+          },
+          "can_prove_synonym": {
+            "default": false,
+            "title": "Can Prove Synonym",
+            "type": "boolean"
+          },
+          "dialect": {
+            "title": "Dialect",
+            "type": "string"
+          },
+          "end_line": {
+            "title": "End Line",
+            "type": "integer"
+          },
+          "extractor": {
+            "title": "Extractor",
+            "type": "string"
+          },
+          "filter_predicates": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Filter Predicates",
+            "type": "array"
+          },
+          "join_conditions": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Join Conditions",
+            "type": "array"
+          },
+          "macros": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Macros",
+            "type": "array"
+          },
+          "parse_status": {
+            "title": "Parse Status",
+            "type": "string"
+          },
+          "redacted_sql": {
+            "title": "Redacted Sql",
+            "type": "string"
+          },
+          "source_project_name": {
+            "title": "Source Project Name",
+            "type": "string"
+          },
+          "source_raw_refs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Source Raw Refs",
+            "type": "array"
+          },
+          "source_system": {
+            "title": "Source System",
+            "type": "string"
+          },
+          "start_line": {
+            "title": "Start Line",
+            "type": "integer"
+          },
+          "statement_index": {
+            "title": "Statement Index",
+            "type": "integer"
+          },
+          "target_raw_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Raw Ref"
+          },
+          "task_id": {
+            "title": "Task Id",
+            "type": "string"
+          },
+          "task_identity_key": {
+            "title": "Task Identity Key",
+            "type": "string"
+          },
+          "task_name": {
+            "title": "Task Name",
+            "type": "string"
+          },
+          "version_id": {
+            "title": "Version Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "task_identity_key",
+          "task_id",
+          "version_id",
+          "task_name",
+          "source_system",
+          "source_project_name",
+          "statement_index",
+          "start_line",
+          "end_line",
+          "dialect",
+          "extractor",
+          "parse_status",
+          "redacted_sql"
+        ],
+        "title": "ZoneBB3StatementItem",
+        "type": "object"
+      },
       "ZoneBCatalogDatabaseNode": {
         "description": "Database branch inside a Catalog containing table summaries.",
         "properties": {
@@ -12519,6 +12697,404 @@
         "title": "ZoneBColumnDetail",
         "type": "object"
       },
+      "ZoneBLineageEdgeItem": {
+        "description": "Directed B2 table/column dependency edge with provenance and non-proof invariants.",
+        "properties": {
+          "edge_id": {
+            "title": "Edge Id",
+            "type": "string"
+          },
+          "edge_level": {
+            "title": "Edge Level",
+            "type": "string"
+          },
+          "evidence_source": {
+            "title": "Evidence Source",
+            "type": "string"
+          },
+          "expression_redacted": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expression Redacted"
+          },
+          "is_cycle_edge": {
+            "default": false,
+            "title": "Is Cycle Edge",
+            "type": "boolean"
+          },
+          "parse_status": {
+            "title": "Parse Status",
+            "type": "string"
+          },
+          "proves_join_key_uniqueness": {
+            "default": false,
+            "title": "Proves Join Key Uniqueness",
+            "type": "boolean"
+          },
+          "proves_online_join": {
+            "default": false,
+            "title": "Proves Online Join",
+            "type": "boolean"
+          },
+          "proves_synonym_field": {
+            "default": false,
+            "title": "Proves Synonym Field",
+            "type": "boolean"
+          },
+          "resolution_warning": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolution Warning"
+          },
+          "source_column": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Column"
+          },
+          "source_node_id": {
+            "title": "Source Node Id",
+            "type": "string"
+          },
+          "source_raw_ref": {
+            "title": "Source Raw Ref",
+            "type": "string"
+          },
+          "source_table_fqn": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Table Fqn"
+          },
+          "statement_index": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Statement Index"
+          },
+          "target_column": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Column"
+          },
+          "target_node_id": {
+            "title": "Target Node Id",
+            "type": "string"
+          },
+          "target_raw_ref": {
+            "title": "Target Raw Ref",
+            "type": "string"
+          },
+          "target_table_fqn": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Table Fqn"
+          },
+          "task_identity_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task Identity Key"
+          }
+        },
+        "required": [
+          "edge_id",
+          "source_node_id",
+          "target_node_id",
+          "edge_level",
+          "evidence_source",
+          "source_raw_ref",
+          "target_raw_ref",
+          "parse_status"
+        ],
+        "title": "ZoneBLineageEdgeItem",
+        "type": "object"
+      },
+      "ZoneBLineageGraphData": {
+        "description": "Multi-hop table/column lineage topology paired with redacted B3 SQL statements.",
+        "properties": {
+          "b2_lineage_json": {
+            "title": "B2 Lineage Json",
+            "type": "string"
+          },
+          "b3_etl_sql": {
+            "title": "B3 Etl Sql",
+            "type": "string"
+          },
+          "b3_statements": {
+            "items": {
+              "$ref": "#/components/schemas/ZoneBB3StatementItem"
+            },
+            "title": "B3 Statements",
+            "type": "array"
+          },
+          "batch_id": {
+            "title": "Batch Id",
+            "type": "string"
+          },
+          "cycles": {
+            "items": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "title": "Cycles",
+            "type": "array"
+          },
+          "diagnostics": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Diagnostics",
+            "type": "array"
+          },
+          "direction": {
+            "enum": [
+              "upstream",
+              "downstream",
+              "both"
+            ],
+            "title": "Direction",
+            "type": "string"
+          },
+          "edges": {
+            "items": {
+              "$ref": "#/components/schemas/ZoneBLineageEdgeItem"
+            },
+            "title": "Edges",
+            "type": "array"
+          },
+          "etl_ast_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Etl Ast Hash"
+          },
+          "has_cycle": {
+            "title": "Has Cycle",
+            "type": "boolean"
+          },
+          "hops": {
+            "title": "Hops",
+            "type": "integer"
+          },
+          "join_proof_disclaimer": {
+            "title": "Join Proof Disclaimer",
+            "type": "string"
+          },
+          "lineage_collected": {
+            "title": "Lineage Collected",
+            "type": "boolean"
+          },
+          "lineage_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lineage Hash"
+          },
+          "nodes": {
+            "items": {
+              "$ref": "#/components/schemas/ZoneBLineageNode"
+            },
+            "title": "Nodes",
+            "type": "array"
+          },
+          "personal_key_required": {
+            "default": false,
+            "title": "Personal Key Required",
+            "type": "boolean"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "raw_static_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Raw Static Hash"
+          },
+          "root_column": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Root Column"
+          },
+          "root_table_fqn": {
+            "title": "Root Table Fqn",
+            "type": "string"
+          },
+          "tasks": {
+            "items": {
+              "$ref": "#/components/schemas/ZoneBTaskProjection"
+            },
+            "title": "Tasks",
+            "type": "array"
+          }
+        },
+        "required": [
+          "project_id",
+          "batch_id",
+          "root_table_fqn",
+          "direction",
+          "hops",
+          "lineage_collected",
+          "has_cycle",
+          "b2_lineage_json",
+          "b3_etl_sql",
+          "join_proof_disclaimer"
+        ],
+        "title": "ZoneBLineageGraphData",
+        "type": "object"
+      },
+      "ZoneBLineageNode": {
+        "description": "Graph node inside B2 lineage topology with strict jump-safety verification.",
+        "properties": {
+          "column_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Column Name"
+          },
+          "display_name": {
+            "title": "Display Name",
+            "type": "string"
+          },
+          "hop_distance": {
+            "title": "Hop Distance",
+            "type": "integer"
+          },
+          "jump_allowed": {
+            "title": "Jump Allowed",
+            "type": "boolean"
+          },
+          "jump_status": {
+            "title": "Jump Status",
+            "type": "string"
+          },
+          "jump_warning": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Jump Warning"
+          },
+          "node_id": {
+            "title": "Node Id",
+            "type": "string"
+          },
+          "query_policy": {
+            "default": "unknown",
+            "title": "Query Policy",
+            "type": "string"
+          },
+          "raw_ref": {
+            "title": "Raw Ref",
+            "type": "string"
+          },
+          "table_fqn": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Table Fqn"
+          },
+          "table_layer": {
+            "default": "",
+            "title": "Table Layer",
+            "type": "string"
+          }
+        },
+        "required": [
+          "node_id",
+          "display_name",
+          "raw_ref",
+          "hop_distance",
+          "jump_status",
+          "jump_allowed"
+        ],
+        "title": "ZoneBLineageNode",
+        "type": "object"
+      },
       "ZoneBTableDetailData": {
         "description": "Single-table B1 schema, policy evidence, partitions, diffs, and diagnostics.",
         "properties": {
@@ -12533,6 +13109,26 @@
           "b1_sha256": {
             "title": "B1 Sha256",
             "type": "string"
+          },
+          "b2_edge_count": {
+            "default": 0,
+            "title": "B2 Edge Count",
+            "type": "integer"
+          },
+          "b2_file_path": {
+            "default": "",
+            "title": "B2 File Path",
+            "type": "string"
+          },
+          "b3_file_path": {
+            "default": "",
+            "title": "B3 File Path",
+            "type": "string"
+          },
+          "b3_statement_count": {
+            "default": 0,
+            "title": "B3 Statement Count",
+            "type": "integer"
           },
           "batch_id": {
             "title": "Batch Id",
@@ -12573,6 +13169,17 @@
             "title": "Diagnostics",
             "type": "array"
           },
+          "etl_ast_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Etl Ast Hash"
+          },
           "field_diffs": {
             "items": {
               "additionalProperties": true,
@@ -12587,6 +13194,35 @@
             },
             "title": "Grain Candidates",
             "type": "array"
+          },
+          "lineage_collected": {
+            "default": false,
+            "title": "Lineage Collected",
+            "type": "boolean"
+          },
+          "lineage_diagnostics": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Lineage Diagnostics",
+            "type": "array"
+          },
+          "lineage_has_cycle": {
+            "default": false,
+            "title": "Lineage Has Cycle",
+            "type": "boolean"
+          },
+          "lineage_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lineage Hash"
           },
           "output_task_id": {
             "anyOf": [
@@ -12645,6 +13281,17 @@
             "title": "Query Policy",
             "type": "string"
           },
+          "raw_static_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Raw Static Hash"
+          },
           "sampling_requires_personal_key": {
             "default": true,
             "title": "Sampling Requires Personal Key",
@@ -12701,6 +13348,164 @@
           "created_at_utc"
         ],
         "title": "ZoneBTableDetailData",
+        "type": "object"
+      },
+      "ZoneBTaskProjection": {
+        "description": "Per-task static metadata keyed by source, project, task_id, and version_id.",
+        "properties": {
+          "b3_redacted_sql": {
+            "default": "",
+            "title": "B3 Redacted Sql",
+            "type": "string"
+          },
+          "diagnostics": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Diagnostics",
+            "type": "array"
+          },
+          "dialect": {
+            "title": "Dialect",
+            "type": "string"
+          },
+          "etl_ast_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Etl Ast Hash"
+          },
+          "modified_time_raw": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Modified Time Raw"
+          },
+          "output_table_fqn": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Output Table Fqn"
+          },
+          "output_table_raw": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Output Table Raw"
+          },
+          "parse_status": {
+            "title": "Parse Status",
+            "type": "string"
+          },
+          "raw_static_hash": {
+            "title": "Raw Static Hash",
+            "type": "string"
+          },
+          "resolved_variables": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Resolved Variables",
+            "type": "object"
+          },
+          "schedule_cron": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Schedule Cron"
+          },
+          "source_project_name": {
+            "title": "Source Project Name",
+            "type": "string"
+          },
+          "source_system": {
+            "title": "Source System",
+            "type": "string"
+          },
+          "task_id": {
+            "title": "Task Id",
+            "type": "string"
+          },
+          "task_identity_key": {
+            "title": "Task Identity Key",
+            "type": "string"
+          },
+          "task_name": {
+            "title": "Task Name",
+            "type": "string"
+          },
+          "task_type": {
+            "title": "Task Type",
+            "type": "string"
+          },
+          "temp_views": {
+            "additionalProperties": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "title": "Temp Views",
+            "type": "object"
+          },
+          "unresolved_variables": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Unresolved Variables",
+            "type": "array"
+          },
+          "upstream_task_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Upstream Task Ids",
+            "type": "array"
+          },
+          "version_id": {
+            "title": "Version Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "task_identity_key",
+          "source_system",
+          "source_project_name",
+          "task_id",
+          "version_id",
+          "task_name",
+          "task_type",
+          "dialect",
+          "parse_status",
+          "raw_static_hash"
+        ],
+        "title": "ZoneBTaskProjection",
         "type": "object"
       },
       "ZoneCBatchFileInput": {
@@ -16551,6 +17356,110 @@
           }
         },
         "summary": "Get Project Zone B Table Detail",
+        "tags": [
+          "zone-b-dtb-pull"
+        ]
+      }
+    },
+    "/api/v1/knowledge/{project_id}/zone-b/tables/{table_fqn}/lineage-graph": {
+      "get": {
+        "description": "Traverse 1..5 hop B2 table/column lineage and return redacted B3 ETL SQL fragments.",
+        "operationId": "get_project_zone_b_lineage_graph_api_v1_knowledge__project_id__zone_b_tables__table_fqn__lineage_graph_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "table_fqn",
+            "required": true,
+            "schema": {
+              "title": "Table Fqn",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "column_name",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Column Name"
+            }
+          },
+          {
+            "in": "query",
+            "name": "direction",
+            "required": false,
+            "schema": {
+              "default": "both",
+              "title": "Direction",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "hops",
+            "required": false,
+            "schema": {
+              "default": 2,
+              "title": "Hops",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "batch_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Batch Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_ZoneBLineageGraphData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Project Zone B Lineage Graph",
         "tags": [
           "zone-b-dtb-pull"
         ]

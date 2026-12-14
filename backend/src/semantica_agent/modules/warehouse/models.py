@@ -128,4 +128,120 @@ class ZoneBTableSnapshot(Base):
     schema_core_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     schema_meta_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     cross_table_candidates_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    lineage_collected: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    lineage_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    etl_ast_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    raw_static_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    b2_lineage_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    b3_etl_sql: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    lineage_diagnostics_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class ZoneBTaskSnapshot(Base):
+    """Immutable per-batch parsed ETL task snapshot keyed by source/project/task_id/version."""
+
+    __tablename__ = "zone_b_task_snapshots"
+    __table_args__ = (
+        UniqueConstraint(
+            "batch_id",
+            "task_identity_key",
+            name="uq_zone_b_batch_task_identity",
+        ),
+        Index("ix_zone_b_task_snapshots_project_batch", "project_id", "batch_id"),
+    )
+
+    snapshot_task_id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    project_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("projects.project_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    batch_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("dtb_pull_batches.batch_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    source_system: Mapped[str] = mapped_column(String(64), nullable=False, default="dtb")
+    source_project_name: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    task_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    version_id: Mapped[str] = mapped_column(String(64), nullable=False, default="1")
+    task_identity_key: Mapped[str] = mapped_column(String(384), nullable=False)
+    task_name: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    task_type: Mapped[str] = mapped_column(String(32), nullable=False, default="unknown")
+    dialect: Mapped[str] = mapped_column(String(32), nullable=False, default="unknown")
+    parse_status: Mapped[str] = mapped_column(String(24), nullable=False, default="unknown")
+    output_table_raw: Mapped[str | None] = mapped_column(String(384), nullable=True)
+    output_table_fqn: Mapped[str | None] = mapped_column(String(384), nullable=True)
+    upstream_task_ids_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    resolved_variables_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    unresolved_variables_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    temp_views_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    b3_statements_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    b3_redacted_sql: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    diagnostics_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    raw_static_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    etl_ast_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    modified_time_raw: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    schedule_cron: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class ZoneBLineageEdge(Base):
+    """Immutable per-batch directed B2 table/column edge with provenance & non-proof flags."""
+
+    __tablename__ = "zone_b_lineage_edges"
+    __table_args__ = (
+        Index("ix_zone_b_lineage_edges_project_batch", "project_id", "batch_id"),
+        Index(
+            "ix_zone_b_lineage_edges_target",
+            "project_id",
+            "batch_id",
+            "target_table_fqn",
+        ),
+        Index(
+            "ix_zone_b_lineage_edges_source",
+            "project_id",
+            "batch_id",
+            "source_table_fqn",
+        ),
+    )
+
+    edge_id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    project_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("projects.project_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    batch_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("dtb_pull_batches.batch_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    snapshot_task_id: Mapped[str | None] = mapped_column(
+        String(40),
+        ForeignKey("zone_b_task_snapshots.snapshot_task_id", ondelete="CASCADE"),
+        nullable=True,
+    )
+    edge_level: Mapped[str] = mapped_column(String(16), nullable=False)
+    evidence_source: Mapped[str] = mapped_column(String(32), nullable=False)
+    source_raw_ref: Mapped[str] = mapped_column(String(384), nullable=False)
+    source_table_fqn: Mapped[str | None] = mapped_column(String(384), nullable=True)
+    source_column: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    target_raw_ref: Mapped[str] = mapped_column(String(384), nullable=False)
+    target_table_fqn: Mapped[str | None] = mapped_column(String(384), nullable=True)
+    target_column: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    expression_redacted: Mapped[str | None] = mapped_column(Text, nullable=True)
+    parse_status: Mapped[str] = mapped_column(String(24), nullable=False, default="parsed")
+    source_resolution_status: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="unresolved"
+    )
+    target_resolution_status: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="unresolved"
+    )
+    resolution_warning: Mapped[str | None] = mapped_column(Text, nullable=True)
+    statement_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    proves_join_key_uniqueness: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    proves_synonym_field: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    proves_online_join: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
