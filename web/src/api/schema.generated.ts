@@ -44,6 +44,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/auth/permissions/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Auth Permission Check
+         * @description Evaluate a canonical permission check globally or scoped to a project.
+         */
+        get: operations["get_auth_permission_check_api_v1_auth_permissions_check_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/auth/session": {
         parameters: {
             query?: never;
@@ -56,6 +76,90 @@ export interface paths {
          * @description Return current authenticated user profile, role permissions, and session metadata.
          */
         get: operations["get_auth_session_api_v1_auth_session_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/iam/dingtalk-grants": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Iam Dingtalk Grant
+         * @description Approve user admission or update platform role and project memberships.
+         */
+        post: operations["post_iam_dingtalk_grant_api_v1_iam_dingtalk_grants_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/iam/roles": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Iam Roles
+         * @description Return built-in & custom roles plus the canonical 9-permission catalog.
+         */
+        get: operations["get_iam_roles_api_v1_iam_roles_get"];
+        put?: never;
+        /**
+         * Post Iam Role
+         * @description Create a custom RBAC role (`admin:platform`).
+         */
+        post: operations["post_iam_role_api_v1_iam_roles_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/iam/roles/{role_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Put Iam Role
+         * @description Update a custom/built-in role while protecting `admin:platform` invariants.
+         */
+        put: operations["put_iam_role_api_v1_iam_roles__role_id__put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/iam/users": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Iam Users
+         * @description List paginated users scoped to the caller's grantable projects.
+         */
+        get: operations["get_iam_users_api_v1_iam_users_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -110,6 +214,30 @@ export interface paths {
          * @description Update metadata, archive, or restore an existing project.
          */
         patch: operations["patch_project_api_v1_projects__project_id__patch"];
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/members": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Project Members
+         * @description List authorized project members and optimistic version (`iam:grant_users`).
+         */
+        get: operations["get_project_members_api_v1_projects__project_id__members_get"];
+        /**
+         * Put Project Members
+         * @description Batch replace project memberships with optimistic concurrency conflict protection.
+         */
+        put: operations["put_project_members_api_v1_projects__project_id__members_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/projects/{project_id}/provision/retry": {
@@ -398,6 +526,18 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[IamUserItem] */
+        ApiEnvelope_IamUserItem_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["IamUserItem"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[JobDetailItem] */
         ApiEnvelope_JobDetailItem_: {
             /** Code */
@@ -415,6 +555,18 @@ export interface components {
             /** Code */
             code: string;
             data?: components["schemas"]["LogoutData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[PaginatedData[IamUserItem]] */
+        ApiEnvelope_PaginatedData_IamUserItem__: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["PaginatedData_IamUserItem_"] | null;
             /** Message */
             message: string;
             /** Request Id */
@@ -446,6 +598,18 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[PermissionCheckData] */
+        ApiEnvelope_PermissionCheckData_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["PermissionCheckData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[ProjectItem] */
         ApiEnvelope_ProjectItem_: {
             /** Code */
@@ -470,6 +634,18 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[ProjectMembersData] */
+        ApiEnvelope_ProjectMembersData_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["ProjectMembersData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[ReadinessData] */
         ApiEnvelope_ReadinessData_: {
             /** Code */
@@ -487,6 +663,30 @@ export interface components {
             /** Code */
             code: string;
             data?: components["schemas"]["RecoverySummary"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[RoleItem] */
+        ApiEnvelope_RoleItem_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["RoleItem"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[RoleListData] */
+        ApiEnvelope_RoleListData_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["RoleListData"] | null;
             /** Message */
             message: string;
             /** Request Id */
@@ -579,6 +779,23 @@ export interface components {
             type: "warehouse" | "knowledge_only";
         };
         /**
+         * CreateRoleInput
+         * @description Payload for POST /api/v1/iam/roles.
+         */
+        CreateRoleInput: {
+            /**
+             * Description
+             * @default
+             */
+            description: string;
+            /** Id */
+            id: string;
+            /** Name */
+            name: string;
+            /** Permissions */
+            permissions: string[];
+        };
+        /**
          * CreateSystemEventInput
          * @description Validated input for recording an operational system event.
          */
@@ -625,6 +842,24 @@ export interface components {
             /** Litellm Sk Masked */
             litellm_sk_masked?: string | null;
         };
+        /**
+         * GrantUserAccessInput
+         * @description Payload for POST /api/v1/iam/dingtalk-grants.
+         */
+        GrantUserAccessInput: {
+            /** Authorized Projects */
+            authorized_projects?: string[];
+            /** Role Id */
+            role_id: string;
+            /**
+             * Status
+             * @default active
+             * @enum {string}
+             */
+            status: "active" | "disabled" | "pending";
+            /** User Id */
+            user_id: string;
+        };
         /** HTTPValidationError */
         HTTPValidationError: {
             /** Detail */
@@ -648,6 +883,32 @@ export interface components {
              * @constant
              */
             status: "alive";
+        };
+        /**
+         * IamUserItem
+         * @description Serialized IAM user summary for directory and approval workflows.
+         */
+        IamUserItem: {
+            /** Auth Method */
+            auth_method: string;
+            /** Authorized Projects */
+            authorized_projects: string[];
+            /** Created At Utc */
+            created_at_utc: string;
+            /** Display Name */
+            display_name: string;
+            /** Role Id */
+            role_id: string;
+            /** Role Name */
+            role_name: string;
+            /** Status */
+            status: string;
+            /** Updated At Utc */
+            updated_at_utc: string;
+            /** User Id */
+            user_id: string;
+            /** Username */
+            username: string;
         };
         /**
          * InitialMemberInput
@@ -769,6 +1030,19 @@ export interface components {
             /** Session Id */
             session_id: string;
         };
+        /** PaginatedData[IamUserItem] */
+        PaginatedData_IamUserItem_: {
+            /** Items */
+            items: components["schemas"]["IamUserItem"][];
+            /** Page */
+            page: number;
+            /** Page Size */
+            page_size: number;
+            /** Total */
+            total: number;
+            /** Total Pages */
+            total_pages: number;
+        };
         /** PaginatedData[JobItem] */
         PaginatedData_JobItem_: {
             /** Items */
@@ -796,6 +1070,36 @@ export interface components {
             total_pages: number;
         };
         /**
+         * PermissionCatalogItem
+         * @description Human-readable metadata for each canonical permission code from Contracts §1.3.
+         */
+        PermissionCatalogItem: {
+            /** Code */
+            code: string;
+            /** Description */
+            description: string;
+            /** Label */
+            label: string;
+            /** Module */
+            module: string;
+        };
+        /**
+         * PermissionCheckData
+         * @description Canonical authorization verdict returned by GET /api/v1/auth/permissions/check.
+         */
+        PermissionCheckData: {
+            /** Allowed */
+            allowed: boolean;
+            /** Effective Permissions */
+            effective_permissions: string[];
+            /** Permission */
+            permission: string;
+            /** Project Id */
+            project_id?: string | null;
+            /** Reason */
+            reason: string;
+        };
+        /**
          * ProjectItem
          * @description Serialized project summary & isolation metadata.
          */
@@ -821,6 +1125,11 @@ export interface components {
             git_repo_url: string;
             /** Last Error */
             last_error?: string | null;
+            /**
+             * Members Version
+             * @default 1
+             */
+            members_version: number;
             /** Milvus Collection */
             milvus_collection: string;
             /** Name */
@@ -852,6 +1161,48 @@ export interface components {
             items: components["schemas"]["ProjectItem"][];
             /** Total */
             total: number;
+        };
+        /**
+         * ProjectMemberEntryInput
+         * @description Input entry inside PUT /api/v1/projects/{project_id}/members.
+         */
+        ProjectMemberEntryInput: {
+            /** Role Id */
+            role_id: string;
+            /** User Id */
+            user_id: string;
+        };
+        /**
+         * ProjectMemberItem
+         * @description Serialized project member entry for RBAC management.
+         */
+        ProjectMemberItem: {
+            /** Display Name */
+            display_name: string;
+            /** Role Id */
+            role_id: string;
+            /** Role Name */
+            role_name: string;
+            /** Updated At Utc */
+            updated_at_utc: string;
+            /** User Id */
+            user_id: string;
+            /** User Status */
+            user_status: string;
+            /** Username */
+            username: string;
+        };
+        /**
+         * ProjectMembersData
+         * @description Response payload for GET and PUT /api/v1/projects/{project_id}/members.
+         */
+        ProjectMembersData: {
+            /** Items */
+            items: components["schemas"]["ProjectMemberItem"][];
+            /** Members Version */
+            members_version: number;
+            /** Project Id */
+            project_id: string;
         };
         /**
          * ProvisionStepState
@@ -942,6 +1293,38 @@ export interface components {
             recovered_job_ids: string[];
             /** Requeued Expired */
             requeued_expired: number;
+        };
+        /**
+         * RoleItem
+         * @description Serialized built-in or custom RBAC role.
+         */
+        RoleItem: {
+            /** Description */
+            description: string;
+            /** Enabled */
+            enabled: boolean;
+            /** Is Builtin */
+            is_builtin: boolean;
+            /** Name */
+            name: string;
+            /** Permissions */
+            permissions: string[];
+            /** Role Id */
+            role_id: string;
+            /** Updated At Utc */
+            updated_at_utc: string;
+            /** Version */
+            version: number;
+        };
+        /**
+         * RoleListData
+         * @description Response payload for GET /api/v1/iam/roles.
+         */
+        RoleListData: {
+            /** Items */
+            items: components["schemas"]["RoleItem"][];
+            /** Permission Catalog */
+            permission_catalog: components["schemas"]["PermissionCatalogItem"][];
         };
         /**
          * SessionData
@@ -1066,6 +1449,32 @@ export interface components {
             name?: string | null;
             /** Status */
             status?: ("active" | "archived") | null;
+        };
+        /**
+         * UpdateProjectMembersInput
+         * @description Optimistic-concurrency batch member replacement payload.
+         */
+        UpdateProjectMembersInput: {
+            /** Expected Version */
+            expected_version: number;
+            /** Members */
+            members?: components["schemas"]["ProjectMemberEntryInput"][];
+        };
+        /**
+         * UpdateRoleInput
+         * @description Payload for PUT /api/v1/iam/roles/{role_id}.
+         */
+        UpdateRoleInput: {
+            /** Description */
+            description?: string | null;
+            /** Enabled */
+            enabled?: boolean | null;
+            /** Expected Version */
+            expected_version?: number | null;
+            /** Name */
+            name?: string | null;
+            /** Permissions */
+            permissions?: string[] | null;
         };
         /** ValidationError */
         ValidationError: {
@@ -1218,6 +1627,38 @@ export interface operations {
             };
         };
     };
+    get_auth_permission_check_api_v1_auth_permissions_check_get: {
+        parameters: {
+            query: {
+                permission: string;
+                project_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_PermissionCheckData_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_auth_session_api_v1_auth_session_get: {
         parameters: {
             query?: never;
@@ -1234,6 +1675,163 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_SessionData_"];
+                };
+            };
+        };
+    };
+    post_iam_dingtalk_grant_api_v1_iam_dingtalk_grants_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GrantUserAccessInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_IamUserItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_iam_roles_api_v1_iam_roles_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_RoleListData_"];
+                };
+            };
+        };
+    };
+    post_iam_role_api_v1_iam_roles_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateRoleInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_RoleItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_iam_role_api_v1_iam_roles__role_id__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                role_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateRoleInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_RoleItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_iam_users_api_v1_iam_users_get: {
+        parameters: {
+            query?: {
+                status?: string | null;
+                role_id?: string | null;
+                project_id?: string | null;
+                search?: string | null;
+                page?: number;
+                page_size?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_PaginatedData_IamUserItem__"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -1344,6 +1942,72 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_ProjectItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_project_members_api_v1_projects__project_id__members_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ProjectMembersData_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_project_members_api_v1_projects__project_id__members_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateProjectMembersInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ProjectMembersData_"];
                 };
             };
             /** @description Validation Error */

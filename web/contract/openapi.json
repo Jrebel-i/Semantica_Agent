@@ -150,6 +150,50 @@
         "title": "ApiEnvelope[HealthData]",
         "type": "object"
       },
+      "ApiEnvelope_IamUserItem_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/IamUserItem"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[IamUserItem]",
+        "type": "object"
+      },
       "ApiEnvelope_JobDetailItem_": {
         "properties": {
           "code": {
@@ -236,6 +280,50 @@
           "request_id"
         ],
         "title": "ApiEnvelope[LogoutData]",
+        "type": "object"
+      },
+      "ApiEnvelope_PaginatedData_IamUserItem__": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PaginatedData_IamUserItem_"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[PaginatedData[IamUserItem]]",
         "type": "object"
       },
       "ApiEnvelope_PaginatedData_JobItem__": {
@@ -326,6 +414,50 @@
         "title": "ApiEnvelope[PaginatedData[SystemEventItem]]",
         "type": "object"
       },
+      "ApiEnvelope_PermissionCheckData_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PermissionCheckData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[PermissionCheckData]",
+        "type": "object"
+      },
       "ApiEnvelope_ProjectItem_": {
         "properties": {
           "code": {
@@ -414,6 +546,50 @@
         "title": "ApiEnvelope[ProjectListData]",
         "type": "object"
       },
+      "ApiEnvelope_ProjectMembersData_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProjectMembersData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[ProjectMembersData]",
+        "type": "object"
+      },
       "ApiEnvelope_ReadinessData_": {
         "properties": {
           "code": {
@@ -500,6 +676,94 @@
           "request_id"
         ],
         "title": "ApiEnvelope[RecoverySummary]",
+        "type": "object"
+      },
+      "ApiEnvelope_RoleItem_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RoleItem"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[RoleItem]",
+        "type": "object"
+      },
+      "ApiEnvelope_RoleListData_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RoleListData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[RoleListData]",
         "type": "object"
       },
       "ApiEnvelope_SessionData_": {
@@ -761,6 +1025,44 @@
         "title": "CreateProjectInput",
         "type": "object"
       },
+      "CreateRoleInput": {
+        "description": "Payload for POST /api/v1/iam/roles.",
+        "properties": {
+          "description": {
+            "default": "",
+            "maxLength": 300,
+            "title": "Description",
+            "type": "string"
+          },
+          "id": {
+            "maxLength": 48,
+            "minLength": 2,
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "permissions": {
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "title": "Permissions",
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "permissions"
+        ],
+        "title": "CreateRoleInput",
+        "type": "object"
+      },
       "CreateSystemEventInput": {
         "description": "Validated input for recording an operational system event.",
         "properties": {
@@ -850,6 +1152,46 @@
         "title": "CredentialBindingStatus",
         "type": "object"
       },
+      "GrantUserAccessInput": {
+        "description": "Payload for POST /api/v1/iam/dingtalk-grants.",
+        "properties": {
+          "authorized_projects": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Authorized Projects",
+            "type": "array"
+          },
+          "role_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Role Id",
+            "type": "string"
+          },
+          "status": {
+            "default": "active",
+            "enum": [
+              "active",
+              "disabled",
+              "pending"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "user_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "User Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "user_id",
+          "role_id"
+        ],
+        "title": "GrantUserAccessInput",
+        "type": "object"
+      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -896,6 +1238,68 @@
           "server_time_utc"
         ],
         "title": "HealthData",
+        "type": "object"
+      },
+      "IamUserItem": {
+        "description": "Serialized IAM user summary for directory and approval workflows.",
+        "properties": {
+          "auth_method": {
+            "title": "Auth Method",
+            "type": "string"
+          },
+          "authorized_projects": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Authorized Projects",
+            "type": "array"
+          },
+          "created_at_utc": {
+            "title": "Created At Utc",
+            "type": "string"
+          },
+          "display_name": {
+            "title": "Display Name",
+            "type": "string"
+          },
+          "role_id": {
+            "title": "Role Id",
+            "type": "string"
+          },
+          "role_name": {
+            "title": "Role Name",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "updated_at_utc": {
+            "title": "Updated At Utc",
+            "type": "string"
+          },
+          "user_id": {
+            "title": "User Id",
+            "type": "string"
+          },
+          "username": {
+            "title": "Username",
+            "type": "string"
+          }
+        },
+        "required": [
+          "user_id",
+          "username",
+          "display_name",
+          "auth_method",
+          "status",
+          "role_id",
+          "role_name",
+          "authorized_projects",
+          "created_at_utc",
+          "updated_at_utc"
+        ],
+        "title": "IamUserItem",
         "type": "object"
       },
       "InitialMemberInput": {
@@ -1210,6 +1614,42 @@
         "title": "LogoutData",
         "type": "object"
       },
+      "PaginatedData_IamUserItem_": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/IamUserItem"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "page": {
+            "title": "Page",
+            "type": "integer"
+          },
+          "page_size": {
+            "title": "Page Size",
+            "type": "integer"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          },
+          "total_pages": {
+            "title": "Total Pages",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "page",
+          "page_size",
+          "total",
+          "total_pages"
+        ],
+        "title": "PaginatedData[IamUserItem]",
+        "type": "object"
+      },
       "PaginatedData_JobItem_": {
         "properties": {
           "items": {
@@ -1280,6 +1720,78 @@
           "total_pages"
         ],
         "title": "PaginatedData[SystemEventItem]",
+        "type": "object"
+      },
+      "PermissionCatalogItem": {
+        "description": "Human-readable metadata for each canonical permission code from Contracts \u00a71.3.",
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "module": {
+            "title": "Module",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "label",
+          "module",
+          "description"
+        ],
+        "title": "PermissionCatalogItem",
+        "type": "object"
+      },
+      "PermissionCheckData": {
+        "description": "Canonical authorization verdict returned by GET /api/v1/auth/permissions/check.",
+        "properties": {
+          "allowed": {
+            "title": "Allowed",
+            "type": "boolean"
+          },
+          "effective_permissions": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Effective Permissions",
+            "type": "array"
+          },
+          "permission": {
+            "title": "Permission",
+            "type": "string"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Id"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "allowed",
+          "permission",
+          "effective_permissions",
+          "reason"
+        ],
+        "title": "PermissionCheckData",
         "type": "object"
       },
       "ProjectItem": {
@@ -1353,6 +1865,11 @@
               }
             ],
             "title": "Last Error"
+          },
+          "members_version": {
+            "default": 1,
+            "title": "Members Version",
+            "type": "integer"
           },
           "milvus_collection": {
             "title": "Milvus Collection",
@@ -1433,6 +1950,100 @@
           "total"
         ],
         "title": "ProjectListData",
+        "type": "object"
+      },
+      "ProjectMemberEntryInput": {
+        "description": "Input entry inside PUT /api/v1/projects/{project_id}/members.",
+        "properties": {
+          "role_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Role Id",
+            "type": "string"
+          },
+          "user_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "User Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "user_id",
+          "role_id"
+        ],
+        "title": "ProjectMemberEntryInput",
+        "type": "object"
+      },
+      "ProjectMemberItem": {
+        "description": "Serialized project member entry for RBAC management.",
+        "properties": {
+          "display_name": {
+            "title": "Display Name",
+            "type": "string"
+          },
+          "role_id": {
+            "title": "Role Id",
+            "type": "string"
+          },
+          "role_name": {
+            "title": "Role Name",
+            "type": "string"
+          },
+          "updated_at_utc": {
+            "title": "Updated At Utc",
+            "type": "string"
+          },
+          "user_id": {
+            "title": "User Id",
+            "type": "string"
+          },
+          "user_status": {
+            "title": "User Status",
+            "type": "string"
+          },
+          "username": {
+            "title": "Username",
+            "type": "string"
+          }
+        },
+        "required": [
+          "user_id",
+          "username",
+          "display_name",
+          "role_id",
+          "role_name",
+          "user_status",
+          "updated_at_utc"
+        ],
+        "title": "ProjectMemberItem",
+        "type": "object"
+      },
+      "ProjectMembersData": {
+        "description": "Response payload for GET and PUT /api/v1/projects/{project_id}/members.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectMemberItem"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "members_version": {
+            "title": "Members Version",
+            "type": "integer"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "members_version",
+          "items"
+        ],
+        "title": "ProjectMembersData",
         "type": "object"
       },
       "ProvisionStepState": {
@@ -1605,6 +2216,83 @@
           "reconcile_job_ids"
         ],
         "title": "RecoverySummary",
+        "type": "object"
+      },
+      "RoleItem": {
+        "description": "Serialized built-in or custom RBAC role.",
+        "properties": {
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "is_builtin": {
+            "title": "Is Builtin",
+            "type": "boolean"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "permissions": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Permissions",
+            "type": "array"
+          },
+          "role_id": {
+            "title": "Role Id",
+            "type": "string"
+          },
+          "updated_at_utc": {
+            "title": "Updated At Utc",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "role_id",
+          "name",
+          "description",
+          "permissions",
+          "is_builtin",
+          "enabled",
+          "version",
+          "updated_at_utc"
+        ],
+        "title": "RoleItem",
+        "type": "object"
+      },
+      "RoleListData": {
+        "description": "Response payload for GET /api/v1/iam/roles.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/RoleItem"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "permission_catalog": {
+            "items": {
+              "$ref": "#/components/schemas/PermissionCatalogItem"
+            },
+            "title": "Permission Catalog",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items",
+          "permission_catalog"
+        ],
+        "title": "RoleListData",
         "type": "object"
       },
       "SessionData": {
@@ -1903,6 +2591,97 @@
         "title": "UpdateProjectInput",
         "type": "object"
       },
+      "UpdateProjectMembersInput": {
+        "description": "Optimistic-concurrency batch member replacement payload.",
+        "properties": {
+          "expected_version": {
+            "minimum": 1.0,
+            "title": "Expected Version",
+            "type": "integer"
+          },
+          "members": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectMemberEntryInput"
+            },
+            "title": "Members",
+            "type": "array"
+          }
+        },
+        "required": [
+          "expected_version"
+        ],
+        "title": "UpdateProjectMembersInput",
+        "type": "object"
+      },
+      "UpdateRoleInput": {
+        "description": "Payload for PUT /api/v1/iam/roles/{role_id}.",
+        "properties": {
+          "description": {
+            "anyOf": [
+              {
+                "maxLength": 300,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Enabled"
+          },
+          "expected_version": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Version"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "permissions": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Permissions"
+          }
+        },
+        "title": "UpdateRoleInput",
+        "type": "object"
+      },
       "ValidationError": {
         "properties": {
           "ctx": {
@@ -2181,6 +2960,68 @@
         ]
       }
     },
+    "/api/v1/auth/permissions/check": {
+      "get": {
+        "description": "Evaluate a canonical permission check globally or scoped to a project.",
+        "operationId": "get_auth_permission_check_api_v1_auth_permissions_check_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "permission",
+            "required": true,
+            "schema": {
+              "maxLength": 64,
+              "minLength": 1,
+              "title": "Permission",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 48,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_PermissionCheckData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Auth Permission Check",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
     "/api/v1/auth/session": {
       "get": {
         "description": "Return current authenticated user profile, role permissions, and session metadata.",
@@ -2198,6 +3039,288 @@
           }
         },
         "summary": "Get Auth Session",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/v1/iam/dingtalk-grants": {
+      "post": {
+        "description": "Approve user admission or update platform role and project memberships.",
+        "operationId": "post_iam_dingtalk_grant_api_v1_iam_dingtalk_grants_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GrantUserAccessInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_IamUserItem_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Iam Dingtalk Grant",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/v1/iam/roles": {
+      "get": {
+        "description": "Return built-in & custom roles plus the canonical 9-permission catalog.",
+        "operationId": "get_iam_roles_api_v1_iam_roles_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_RoleListData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Iam Roles",
+        "tags": [
+          "auth"
+        ]
+      },
+      "post": {
+        "description": "Create a custom RBAC role (`admin:platform`).",
+        "operationId": "post_iam_role_api_v1_iam_roles_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateRoleInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_RoleItem_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Iam Role",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/v1/iam/roles/{role_id}": {
+      "put": {
+        "description": "Update a custom/built-in role while protecting `admin:platform` invariants.",
+        "operationId": "put_iam_role_api_v1_iam_roles__role_id__put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "role_id",
+            "required": true,
+            "schema": {
+              "title": "Role Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateRoleInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_RoleItem_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put Iam Role",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/v1/iam/users": {
+      "get": {
+        "description": "List paginated users scoped to the caller's grantable projects.",
+        "operationId": "get_iam_users_api_v1_iam_users_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 32,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          },
+          {
+            "in": "query",
+            "name": "role_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Role Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 48,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "search",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 100,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Search"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "default": 1,
+              "minimum": 1,
+              "title": "Page",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "default": 10,
+              "maximum": 50,
+              "minimum": 1,
+              "title": "Page Size",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_PaginatedData_IamUserItem__"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Iam Users",
         "tags": [
           "auth"
         ]
@@ -2354,6 +3477,100 @@
           }
         },
         "summary": "Patch Project",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/members": {
+      "get": {
+        "description": "List authorized project members and optimistic version (`iam:grant_users`).",
+        "operationId": "get_project_members_api_v1_projects__project_id__members_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_ProjectMembersData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Project Members",
+        "tags": [
+          "projects"
+        ]
+      },
+      "put": {
+        "description": "Batch replace project memberships with optimistic concurrency conflict protection.",
+        "operationId": "put_project_members_api_v1_projects__project_id__members_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateProjectMembersInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_ProjectMembersData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put Project Members",
         "tags": [
           "projects"
         ]

@@ -15,8 +15,9 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory
+from semantica_agent.modules.iam.authz import check_grant_bounds, require_permission
 from semantica_agent.modules.iam.models import AuthAuditLog, IamRole, IamUser
-from semantica_agent.modules.iam.usecases import SessionData
+from semantica_agent.modules.iam.usecases import SessionData, _parse_permissions
 from semantica_agent.modules.projects.models import Project, ProjectMember
 from semantica_agent.modules.projects.provisioner import (
     DatabaseBackedStorageProvisioner,
@@ -89,9 +90,44 @@ class ProjectItem(BaseModel):
     last_error: str | None = None
     git_head: str | None = None
     b_table_count: int = 0
+    members_version: int = 1
     created_at_utc: str
     updated_at_utc: str
     archived_at_utc: str | None = None
+
+
+class ProjectMemberItem(BaseModel):
+    """Serialized project member entry for RBAC management."""
+
+    user_id: str
+    username: str
+    display_name: str
+    role_id: str
+    role_name: str
+    user_status: str
+    updated_at_utc: str
+
+
+class ProjectMemberEntryInput(BaseModel):
+    """Input entry inside PUT /api/v1/projects/{project_id}/members."""
+
+    user_id: str = Field(min_length=1, max_length=64)
+    role_id: str = Field(min_length=1, max_length=64)
+
+
+class UpdateProjectMembersInput(BaseModel):
+    """Optimistic-concurrency batch member replacement payload."""
+
+    expected_version: int = Field(ge=1)
+    members: list[ProjectMemberEntryInput] = Field(default_factory=list)
+
+
+class ProjectMembersData(BaseModel):
+    """Response payload for GET and PUT /api/v1/projects/{project_id}/members."""
+
+    project_id: str
+    members_version: int
+    items: list[ProjectMemberItem]
 
 
 class ProjectListData(BaseModel):
@@ -175,6 +211,7 @@ def _serialize_project(row: Project) -> ProjectItem:
         last_error=row.last_error,
         git_head=row.git_head,
         b_table_count=int(row.b_table_count),
+        members_version=int(row.members_version),
         created_at_utc=_format_utc(row.created_at) or "",
         updated_at_utc=_format_utc(row.updated_at) or "",
         archived_at_utc=_format_utc(row.archived_at),
@@ -217,7 +254,7 @@ def require_platform_admin(actor: SessionData) -> None:
 
 
 def _require_project_visibility(session, actor: SessionData, project_id: str) -> None:
-    if "admin:platform" in actor.user.permissions or "iam:grant_users" in actor.user.permissions:
+    if "admin:platform" in actor.user.permissions:
         return
     member = session.get(ProjectMember, (project_id, actor.user.user_id))
     if member is None:
@@ -225,6 +262,13 @@ def _require_project_visibility(session, actor: SessionData, project_id: str) ->
             status_code=403,
             code="IAM_PERMISSION_DENIED",
             message=f"User lacks access to project '{project_id}'",
+        )
+    role = session.get(IamRole, member.role_id)
+    if role is None or not role.enabled:
+        raise AppError(
+            status_code=403,
+            code="IAM_PERMISSION_DENIED",
+            message=f"Project membership role for '{project_id}' is disabled",
         )
 
 
@@ -578,17 +622,17 @@ def list_projects(engine: Engine, *, actor: SessionData) -> ProjectListData:
     try:
         with session_factory() as session:
             stmt = select(Project).order_by(Project.created_at.desc(), Project.project_id.asc())
-            if (
-                "admin:platform" not in actor.user.permissions
-                and "iam:grant_users" not in actor.user.permissions
-            ):
-                member_ids = list(
+            if "admin:platform" not in actor.user.permissions:
+                memberships = list(
                     session.scalars(
-                        select(ProjectMember.project_id).where(
-                            ProjectMember.user_id == actor.user.user_id
-                        )
+                        select(ProjectMember).where(ProjectMember.user_id == actor.user.user_id)
                     ).all()
                 )
+                enabled_role_ids = {
+                    r.role_id
+                    for r in session.scalars(select(IamRole).where(IamRole.enabled.is_(True))).all()
+                }
+                member_ids = [m.project_id for m in memberships if m.role_id in enabled_role_ids]
                 if not member_ids:
                     return ProjectListData(items=[], total=0)
                 stmt = stmt.where(Project.project_id.in_(member_ids))
@@ -783,3 +827,194 @@ def get_warehouse_overview(
         b_table_count=verified.b_table_count,
         git_head=verified.git_head,
     )
+
+
+def _serialize_project_members(session, project: Project) -> ProjectMembersData:
+    rows = list(
+        session.scalars(
+            select(ProjectMember)
+            .where(ProjectMember.project_id == project.project_id)
+            .order_by(ProjectMember.user_id.asc())
+        ).all()
+    )
+    users = {u.user_id: u for u in session.scalars(select(IamUser)).all()}
+    roles = {r.role_id: r for r in session.scalars(select(IamRole)).all()}
+    items: list[ProjectMemberItem] = []
+    for row in rows:
+        u = users.get(row.user_id)
+        r = roles.get(row.role_id)
+        items.append(
+            ProjectMemberItem(
+                user_id=row.user_id,
+                username=u.username if u else row.user_id,
+                display_name=u.display_name if u else row.user_id,
+                role_id=row.role_id,
+                role_name=r.name if r else row.role_id,
+                user_status=u.status if u else "unknown",
+                updated_at_utc=_format_utc(row.updated_at) or "",
+            )
+        )
+    return ProjectMembersData(
+        project_id=project.project_id,
+        members_version=int(project.members_version),
+        items=items,
+    )
+
+
+def list_project_members(
+    engine: Engine,
+    project_id: str,
+    *,
+    actor: SessionData,
+) -> ProjectMembersData:
+    """List current project members & optimistic lock version (`iam:grant_users`)."""
+    require_permission(actor, "iam:grant_users", project_id=project_id)
+    session_factory = create_session_factory(engine)
+    with session_factory() as session:
+        project = session.get(Project, project_id)
+        if project is None:
+            raise AppError(
+                status_code=404,
+                code="NOT_FOUND",
+                message=f"Project '{project_id}' not found",
+            )
+        return _serialize_project_members(session, project)
+
+
+def update_project_members(
+    engine: Engine,
+    project_id: str,
+    payload: UpdateProjectMembersInput,
+    *,
+    actor: SessionData,
+    request_id: str,
+    now: datetime | None = None,
+) -> ProjectMembersData:
+    """Replace project memberships atomically with optimistic version & grant-bound checks."""
+    require_permission(actor, "iam:grant_users", project_id=project_id)
+    require_project_access(
+        engine,
+        project_id,
+        require_active_for_write=True,
+        allow_unregistered=False,
+    )
+    ts = _utc_now(now)
+    is_platform_admin = "admin:platform" in actor.user.permissions
+    session_factory = create_session_factory(engine)
+
+    with session_factory() as session:
+        project = session.get(Project, project_id)
+        if project is None:
+            raise AppError(
+                status_code=404,
+                code="NOT_FOUND",
+                message=f"Project '{project_id}' not found",
+            )
+
+        if payload.expected_version != int(project.members_version):
+            snapshot = _serialize_project_members(session, project)
+            raise AppError(
+                status_code=409,
+                code="CONFLICT",
+                message=(
+                    f"Project members version conflict: expected {payload.expected_version}, "
+                    f"current is {project.members_version}"
+                ),
+                data={
+                    "current_version": int(project.members_version),
+                    "current_members": [item.model_dump() for item in snapshot.items],
+                },
+            )
+
+        existing_rows = list(
+            session.scalars(
+                select(ProjectMember).where(ProjectMember.project_id == project_id)
+            ).all()
+        )
+        existing_role_by_user = {row.user_id: row.role_id for row in existing_rows}
+
+        seen_users: set[str] = set()
+        resolved_entries: list[tuple[str, str]] = []
+        for entry in payload.members:
+            if entry.user_id in seen_users:
+                raise AppError(
+                    status_code=422,
+                    code="VALIDATION_ERROR",
+                    message=f"Duplicate member '{entry.user_id}' in request",
+                )
+            seen_users.add(entry.user_id)
+            user = session.get(IamUser, entry.user_id)
+            if user is None or user.status == "disabled":
+                raise AppError(
+                    status_code=422,
+                    code="VALIDATION_ERROR",
+                    message=f"User '{entry.user_id}' does not exist or is disabled",
+                )
+            role = session.get(IamRole, entry.role_id)
+            if role is None or not role.enabled:
+                raise AppError(
+                    status_code=422,
+                    code="VALIDATION_ERROR",
+                    message=f"Role '{entry.role_id}' does not exist or is disabled",
+                )
+            role_perms = _parse_permissions(role.permissions_json)
+            if not is_platform_admin:
+                # Preserve existing unchanged member entries while checking any new/changed role.
+                unchanged_entry = existing_role_by_user.get(entry.user_id) == entry.role_id
+                if not unchanged_entry:
+                    check_grant_bounds(
+                        actor,
+                        target_user_id=entry.user_id,
+                        target_role_permissions=role_perms,
+                        target_project_ids=[project_id],
+                    )
+            resolved_entries.append((entry.user_id, entry.role_id))
+
+        if not is_platform_admin:
+            actor_perms = set(actor.user.permissions)
+            for existing in existing_rows:
+                if existing.user_id not in seen_users:
+                    existing_role = session.get(IamRole, existing.role_id)
+                    existing_perms = (
+                        _parse_permissions(existing_role.permissions_json)
+                        if existing_role is not None
+                        else []
+                    )
+                    if "admin:platform" in existing_perms or not set(existing_perms).issubset(
+                        actor_perms
+                    ):
+                        raise AppError(
+                            status_code=403,
+                            code="IAM_PRIVILEGE_ESCALATION_DENIED",
+                            message=(
+                                "Non-admin project managers cannot remove members with higher "
+                                "role permissions"
+                            ),
+                        )
+
+        for existing in existing_rows:
+            session.delete(existing)
+        session.flush()
+        for uid, rid in resolved_entries:
+            session.add(
+                ProjectMember(
+                    project_id=project_id,
+                    user_id=uid,
+                    role_id=rid,
+                    created_at=ts,
+                    updated_at=ts,
+                )
+            )
+        project.members_version = int(project.members_version) + 1
+        project.updated_at = ts
+        _record_project_audit(
+            session,
+            action="project_members_updated",
+            outcome="success",
+            request_id=request_id,
+            now=ts,
+            actor=actor,
+            reason_code=f"{project_id}:v{project.members_version}",
+        )
+        session.commit()
+        return _serialize_project_members(session, project)

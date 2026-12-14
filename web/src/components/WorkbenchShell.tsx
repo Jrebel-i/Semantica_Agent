@@ -42,6 +42,7 @@ import {
 } from '../lib/systemApi';
 import type { SessionData } from '../lib/authApi';
 import { isWarehouseOnlySubView, type ProjectItem } from '../lib/projectsApi';
+import { canAccessView } from '../lib/rbac';
 import { AccessibleModal } from './AccessibleModal';
 import { useTheme } from './ThemeProvider';
 
@@ -193,15 +194,21 @@ export function WorkbenchShell({
     })),
   ];
 
-  const engineeringViews = WORKBENCH_VIEWS.filter((v) => v.group === 'engineering');
-  const adminViews = WORKBENCH_VIEWS.filter((v) => v.group === 'admin');
+  const engineeringViews = WORKBENCH_VIEWS.filter(
+    (v) => v.group === 'engineering' && canAccessView(session, v.id, route.projectId),
+  );
+  const adminViews = WORKBENCH_VIEWS.filter(
+    (v) => v.group === 'admin' && canAccessView(session, v.id, null),
+  );
+  const canAsk = canAccessView(session, 'ask', null);
+  const safeAskProjectId = canAccessView(session, 'ask', route.projectId) ? route.projectId : null;
 
   const renderNavContent = (isMobile: boolean) => (
     <div className="flex h-full flex-col justify-between bg-[var(--rail)] text-[var(--ink)]">
       <div>
         <div className="flex h-16 items-center justify-between border-b border-[var(--line)] px-4">
           <Link
-            to={buildWorkbenchPath({ projectId: route.projectId, view: 'ask' })}
+            to={buildWorkbenchPath({ projectId: safeAskProjectId, view: 'ask' })}
             onClick={() => isMobile && setMobileDrawerOpen(false)}
             className="flex min-w-0 items-center gap-2.5 text-[18px] font-semibold tracking-tight text-[var(--ink)]"
           >
@@ -234,35 +241,40 @@ export function WorkbenchShell({
           )}
         </div>
 
-        <div className="px-3.5 pt-3.5">
-          <Link
-            to={buildWorkbenchPath({ projectId: route.projectId, view: 'ask' })}
-            onClick={() => isMobile && setMobileDrawerOpen(false)}
-            className="flex w-full items-center justify-center gap-2 rounded-[9px] bg-[var(--primary)] px-3.5 py-2.5 text-[14px] font-medium text-white transition-colors hover:bg-[var(--primary-hover)]"
-          >
-            <Plus className="h-4 w-4 shrink-0" />
-            <span>新建问数</span>
-          </Link>
-        </div>
+        {canAsk && (
+          <div className="px-3.5 pt-3.5">
+            <Link
+              to={buildWorkbenchPath({ projectId: safeAskProjectId, view: 'ask' })}
+              onClick={() => isMobile && setMobileDrawerOpen(false)}
+              className="flex w-full items-center justify-center gap-2 rounded-[9px] bg-[var(--primary)] px-3.5 py-2.5 text-[14px] font-medium text-white transition-colors hover:bg-[var(--primary-hover)]"
+            >
+              <Plus className="h-4 w-4 shrink-0" />
+              <span>新建问数</span>
+            </Link>
+          </div>
+        )}
       </div>
 
       <nav className="flex-1 overflow-y-auto px-3 py-4" aria-label="主导航">
-        <div className="space-y-1">
-          <Link
-            to={buildWorkbenchPath({ projectId: route.projectId, view: 'ask' })}
-            onClick={() => isMobile && setMobileDrawerOpen(false)}
-            aria-current={route.view === 'ask' ? 'page' : undefined}
-            className={`flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-[14px] transition-colors ${
-              route.view === 'ask'
-                ? 'bg-[var(--tint)] font-semibold text-[var(--accent)]'
-                : 'text-[var(--ink)] hover:bg-[var(--hover)]'
-            }`}
-          >
-            {viewIcon('ask')}
-            <span className="truncate">问数对话</span>
-          </Link>
-        </div>
+        {canAsk && (
+          <div className="space-y-1">
+            <Link
+              to={buildWorkbenchPath({ projectId: safeAskProjectId, view: 'ask' })}
+              onClick={() => isMobile && setMobileDrawerOpen(false)}
+              aria-current={route.view === 'ask' ? 'page' : undefined}
+              className={`flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-[14px] transition-colors ${
+                route.view === 'ask'
+                  ? 'bg-[var(--tint)] font-semibold text-[var(--accent)]'
+                  : 'text-[var(--ink)] hover:bg-[var(--hover)]'
+              }`}
+            >
+              {viewIcon('ask')}
+              <span className="truncate">问数对话</span>
+            </Link>
+          </div>
+        )}
 
+        {(engineeringViews.length > 0 || adminViews.length > 0) && (
         <div className="mt-5 border-t border-[var(--line)] pt-4">
           <button
             type="button"
@@ -352,7 +364,7 @@ export function WorkbenchShell({
                 return (
                   <Link
                     key={viewDef.id}
-                    to={buildWorkbenchPath({ projectId: route.projectId, view: viewDef.id })}
+                    to={buildWorkbenchPath({ projectId: null, view: viewDef.id })}
                     onClick={() => isMobile && setMobileDrawerOpen(false)}
                     aria-current={isActive ? 'page' : undefined}
                     className={`flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-[14px] transition-colors ${
@@ -369,6 +381,7 @@ export function WorkbenchShell({
             </div>
           )}
         </div>
+        )}
 
         <div className="mt-5 border-t border-[var(--line)] pt-4" data-testid="sidebar-session-context">
           <div className="px-2.5 text-[12px] font-medium text-[var(--muted)]">当前会话</div>

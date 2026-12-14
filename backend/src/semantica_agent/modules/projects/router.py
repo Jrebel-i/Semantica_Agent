@@ -1,4 +1,4 @@
-"""FastAPI routes for isolated project creation, provisioning retry, lifecycle, and gating."""
+"""FastAPI routes for isolated project creation, provisioning retry, lifecycle, and members."""
 
 from fastapi import APIRouter, Request
 
@@ -13,14 +13,18 @@ from semantica_agent.modules.projects.usecases import (
     CreateProjectInput,
     ProjectItem,
     ProjectListData,
+    ProjectMembersData,
     UpdateProjectInput,
+    UpdateProjectMembersInput,
     WarehouseOverviewData,
     create_project,
     get_project_detail,
     get_warehouse_overview,
+    list_project_members,
     list_projects,
     resume_project_provisioning,
     update_project,
+    update_project_members,
 )
 
 router = APIRouter(tags=["projects"])
@@ -158,6 +162,51 @@ def get_project_warehouse_overview(
         code="OK",
         message="success",
         request_id=get_request_id(request),
+        trace_id=get_trace_id(request),
+        data=data,
+    )
+
+
+@router.get(
+    "/api/v1/projects/{project_id}/members",
+    response_model=ApiEnvelope[ProjectMembersData],
+)
+def get_project_members(request: Request, project_id: str) -> ApiEnvelope[ProjectMembersData]:
+    """List authorized project members and optimistic version (`iam:grant_users`)."""
+    actor = _require_actor(request)
+    data = list_project_members(request.app.state.engine, project_id, actor=actor)
+    return make_envelope(
+        code="OK",
+        message="success",
+        request_id=get_request_id(request),
+        trace_id=get_trace_id(request),
+        data=data,
+    )
+
+
+@router.put(
+    "/api/v1/projects/{project_id}/members",
+    response_model=ApiEnvelope[ProjectMembersData],
+)
+def put_project_members(
+    request: Request,
+    project_id: str,
+    payload: UpdateProjectMembersInput,
+) -> ApiEnvelope[ProjectMembersData]:
+    """Batch replace project memberships with optimistic concurrency conflict protection."""
+    actor = _require_actor(request)
+    request_id = get_request_id(request)
+    data = update_project_members(
+        request.app.state.engine,
+        project_id,
+        payload,
+        actor=actor,
+        request_id=request_id,
+    )
+    return make_envelope(
+        code="OK",
+        message="updated",
+        request_id=request_id,
         trace_id=get_trace_id(request),
         data=data,
     )

@@ -8,6 +8,7 @@ import {
   type ProjectItem,
   type WarehouseOverviewData,
 } from '../lib/projectsApi';
+import { canAccessView, isPlatformAdmin } from '../lib/rbac';
 import {
   buildWorkbenchPath,
   getViewDefinition,
@@ -22,6 +23,8 @@ import {
 } from '../lib/systemApi';
 import type { SessionData } from '../lib/authApi';
 import { ProjectsPanel } from './ProjectsPanel';
+import { RbacManagementPanel } from './RbacManagementPanel';
+import { RequestStateView } from './RequestStateView';
 import { SystemEventsPanel } from './SystemEventsPanel';
 import { SystemJobsPanel } from './SystemJobsPanel';
 import { useTheme } from './ThemeProvider';
@@ -65,7 +68,10 @@ export function WorkbenchView({
   onUnauthorized,
 }: WorkbenchViewProps) {
   const { theme, setTheme } = useTheme();
-  const [govTab, setGovTab] = useState<'projects' | 'events' | 'jobs'>('projects');
+  const canManageProjects = isPlatformAdmin(session);
+  const [govTab, setGovTab] = useState<'projects' | 'rbac' | 'events' | 'jobs'>(() =>
+    isPlatformAdmin(session) ? 'projects' : 'rbac',
+  );
   const [warehouseOverview, setWarehouseOverview] = useState<WarehouseOverviewData | null>(null);
   const [warehouseLoading, setWarehouseLoading] = useState(false);
   const [warehouseError, setWarehouseError] = useState<{
@@ -78,13 +84,25 @@ export function WorkbenchView({
   const activeProjectId = activeProject?.project_id ?? null;
   const activeProjectType = activeProject?.type ?? null;
   const activeProjectStatus = activeProject?.status ?? null;
+  const hasViewAccess = !session || canAccessView(session, route.view, route.projectId);
+
+  useEffect(() => {
+    if (!canManageProjects && govTab !== 'rbac') {
+      setGovTab('rbac');
+    }
+  }, [canManageProjects, govTab]);
 
   useEffect(() => {
     // Always clear previous project's warehouse binding detail immediately upon switching.
     setWarehouseOverview(null);
     setWarehouseError(null);
 
-    if (!activeProjectId || activeProjectType !== 'warehouse' || activeProjectStatus !== 'active') {
+    if (
+      !hasViewAccess ||
+      !activeProjectId ||
+      activeProjectType !== 'warehouse' ||
+      activeProjectStatus !== 'active'
+    ) {
       setWarehouseLoading(false);
       return;
     }
@@ -110,12 +128,11 @@ export function WorkbenchView({
         });
       }
     });
-  }, [activeProjectId, activeProjectStatus, activeProjectType, onUnauthorized]);
+  }, [activeProjectId, activeProjectStatus, activeProjectType, hasViewAccess, onUnauthorized]);
 
   const isKnowledgeOnly = activeProjectType === 'knowledge_only';
   const isDirectWarehouseSubViewBlocked =
     isKnowledgeOnly && isWarehouseOnlySubView(route.view, route.subView);
-  const canManageProjects = Boolean(session?.user?.permissions?.includes('admin:platform'));
   const viewDef = getViewDefinition(route.view);
   const apiVersion = versionState?.data ?? null;
   const readiness = readinessState?.data ?? null;
@@ -180,7 +197,7 @@ export function WorkbenchView({
         </div>
       )}
 
-      {viewDef.subViews && (
+      {hasViewAccess && viewDef.subViews && (
         <div className="flex flex-wrap gap-2" role="navigation" aria-label={`${viewDef.label}子视图`}>
           {viewDef.subViews.map((sub) => {
             const subRestricted = isKnowledgeOnly && isWarehouseOnlySubView(viewDef.id, sub.id);
@@ -219,7 +236,15 @@ export function WorkbenchView({
         </div>
       )}
 
-      {isDirectWarehouseSubViewBlocked ? (
+      {!hasViewAccess ? (
+        <RequestStateView
+          state={{
+            kind: 'forbidden',
+            code: 'IAM_PERMISSION_DENIED',
+            message: `当前身份或项目成员角色无权访问「${viewDef.label}」${route.projectId ? `（项目：${route.projectId}）` : ''}。`,
+          }}
+        />
+      ) : isDirectWarehouseSubViewBlocked ? (
         <section
           data-testid="knowledge-only-restricted"
           role="alert"
@@ -253,51 +278,71 @@ export function WorkbenchView({
             aria-label="权限与运维子模块"
             className="flex flex-wrap gap-2 border-b border-[var(--line)] pb-3"
           >
+            {canManageProjects && (
+              <button
+                type="button"
+                role="tab"
+                data-testid="tab-gov-projects"
+                aria-selected={govTab === 'projects'}
+                onClick={() => setGovTab('projects')}
+                className={`rounded-lg border px-3 py-1.5 text-[13px] transition-colors ${
+                  govTab === 'projects'
+                    ? 'border-[var(--accent)] bg-[var(--tint)] font-semibold text-[var(--accent)]'
+                    : 'border-[var(--line)] bg-[var(--sheet)] text-[var(--muted)] hover:bg-[var(--hover)]'
+                }`}
+              >
+                项目空间
+              </button>
+            )}
             <button
               type="button"
               role="tab"
-              data-testid="tab-gov-projects"
-              aria-selected={govTab === 'projects'}
-              onClick={() => setGovTab('projects')}
+              data-testid="tab-gov-rbac"
+              aria-selected={govTab === 'rbac'}
+              onClick={() => setGovTab('rbac')}
               className={`rounded-lg border px-3 py-1.5 text-[13px] transition-colors ${
-                govTab === 'projects'
+                govTab === 'rbac'
                   ? 'border-[var(--accent)] bg-[var(--tint)] font-semibold text-[var(--accent)]'
                   : 'border-[var(--line)] bg-[var(--sheet)] text-[var(--muted)] hover:bg-[var(--hover)]'
               }`}
             >
-              项目空间
+              角色与成员授权
             </button>
-            <button
-              type="button"
-              role="tab"
-              data-testid="tab-gov-events"
-              aria-selected={govTab === 'events'}
-              onClick={() => setGovTab('events')}
-              className={`rounded-lg border px-3 py-1.5 text-[13px] transition-colors ${
-                govTab === 'events'
-                  ? 'border-[var(--accent)] bg-[var(--tint)] font-semibold text-[var(--accent)]'
-                  : 'border-[var(--line)] bg-[var(--sheet)] text-[var(--muted)] hover:bg-[var(--hover)]'
-              }`}
-            >
-              运行事件
-            </button>
-            <button
-              type="button"
-              role="tab"
-              data-testid="tab-gov-jobs"
-              aria-selected={govTab === 'jobs'}
-              onClick={() => setGovTab('jobs')}
-              className={`rounded-lg border px-3 py-1.5 text-[13px] transition-colors ${
-                govTab === 'jobs'
-                  ? 'border-[var(--accent)] bg-[var(--tint)] font-semibold text-[var(--accent)]'
-                  : 'border-[var(--line)] bg-[var(--sheet)] text-[var(--muted)] hover:bg-[var(--hover)]'
-              }`}
-            >
-              后台任务与恢复
-            </button>
+            {canManageProjects && (
+              <>
+                <button
+                  type="button"
+                  role="tab"
+                  data-testid="tab-gov-events"
+                  aria-selected={govTab === 'events'}
+                  onClick={() => setGovTab('events')}
+                  className={`rounded-lg border px-3 py-1.5 text-[13px] transition-colors ${
+                    govTab === 'events'
+                      ? 'border-[var(--accent)] bg-[var(--tint)] font-semibold text-[var(--accent)]'
+                      : 'border-[var(--line)] bg-[var(--sheet)] text-[var(--muted)] hover:bg-[var(--hover)]'
+                  }`}
+                >
+                  运行事件
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  data-testid="tab-gov-jobs"
+                  aria-selected={govTab === 'jobs'}
+                  onClick={() => setGovTab('jobs')}
+                  className={`rounded-lg border px-3 py-1.5 text-[13px] transition-colors ${
+                    govTab === 'jobs'
+                      ? 'border-[var(--accent)] bg-[var(--tint)] font-semibold text-[var(--accent)]'
+                      : 'border-[var(--line)] bg-[var(--sheet)] text-[var(--muted)] hover:bg-[var(--hover)]'
+                  }`}
+                >
+                  后台任务与恢复
+                </button>
+              </>
+            )}
           </div>
 
-          {govTab === 'projects' ? (
+          {govTab === 'projects' && canManageProjects ? (
             <ProjectsPanel
               projects={projects}
               isLoading={projectsLoading}
@@ -306,7 +351,14 @@ export function WorkbenchView({
               onRefresh={onRefreshProjects}
               onUnauthorized={onUnauthorized}
             />
-          ) : govTab === 'events' ? (
+          ) : govTab === 'rbac' ? (
+            <RbacManagementPanel
+              session={session}
+              projects={projects}
+              initialProjectId={route.projectId}
+              onUnauthorized={onUnauthorized}
+            />
+          ) : govTab === 'events' && canManageProjects ? (
             <SystemEventsPanel projectId={route.projectId} onUnauthorized={onUnauthorized} />
           ) : (
             <SystemJobsPanel projectId={route.projectId} onUnauthorized={onUnauthorized} />

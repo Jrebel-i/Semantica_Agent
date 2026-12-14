@@ -490,47 +490,69 @@ def resolve_authenticated_session(
                     message="Assigned role is disabled or missing",
                 )
 
+            from semantica_agent.modules.iam.authz import compute_effective_project_permissions
             from semantica_agent.modules.projects.models import Project, ProjectMember
 
             session_user = _build_session_user(user, role)
-            if (
-                "admin:platform" in session_user.permissions
-                or "iam:grant_users" in session_user.permissions
-            ):
+            authorized_projects: list[dict[str, object]] = []
+            if "admin:platform" in session_user.permissions:
                 proj_rows = list(
                     session.scalars(select(Project).order_by(Project.project_id.asc())).all()
                 )
+                for proj in proj_rows:
+                    authorized_projects.append(
+                        {
+                            "project_id": proj.project_id,
+                            "name": proj.name,
+                            "type": proj.project_type,
+                            "status": proj.status,
+                            "default_dialect": proj.default_dialect,
+                            "neo4j_db": proj.neo4j_db,
+                            "milvus_collection": proj.milvus_collection,
+                            "project_role_id": user.role_id,
+                            "effective_permissions": list(session_user.permissions),
+                        }
+                    )
             else:
-                proj_ids = list(
+                memberships = list(
                     session.scalars(
-                        select(ProjectMember.project_id).where(
-                            ProjectMember.user_id == user.user_id
-                        )
+                        select(ProjectMember).where(ProjectMember.user_id == user.user_id)
                     ).all()
                 )
-                proj_rows = (
-                    list(
-                        session.scalars(
+                if memberships:
+                    role_map = {r.role_id: r for r in session.scalars(select(IamRole)).all()}
+                    proj_map = {
+                        p.project_id: p
+                        for p in session.scalars(
                             select(Project)
-                            .where(Project.project_id.in_(proj_ids))
+                            .where(Project.project_id.in_([m.project_id for m in memberships]))
                             .order_by(Project.project_id.asc())
                         ).all()
-                    )
-                    if proj_ids
-                    else []
-                )
-            authorized_projects: list[dict[str, object]] = [
-                {
-                    "project_id": proj.project_id,
-                    "name": proj.name,
-                    "type": proj.project_type,
-                    "status": proj.status,
-                    "default_dialect": proj.default_dialect,
-                    "neo4j_db": proj.neo4j_db,
-                    "milvus_collection": proj.milvus_collection,
-                }
-                for proj in proj_rows
-            ]
+                    }
+                    for m in sorted(memberships, key=lambda item: item.project_id):
+                        proj = proj_map.get(m.project_id)
+                        proj_role = role_map.get(m.role_id)
+                        if proj is None or proj_role is None or not proj_role.enabled:
+                            continue
+                        effective_perms = compute_effective_project_permissions(
+                            session_user.permissions,
+                            _parse_permissions(proj_role.permissions_json),
+                        )
+                        if not effective_perms:
+                            continue
+                        authorized_projects.append(
+                            {
+                                "project_id": proj.project_id,
+                                "name": proj.name,
+                                "type": proj.project_type,
+                                "status": proj.status,
+                                "default_dialect": proj.default_dialect,
+                                "neo4j_db": proj.neo4j_db,
+                                "milvus_collection": proj.milvus_collection,
+                                "project_role_id": proj_role.role_id,
+                                "effective_permissions": effective_perms,
+                            }
+                        )
 
             return SessionData(
                 session_id=auth_sess.session_id,
