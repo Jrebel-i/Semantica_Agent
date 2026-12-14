@@ -13,27 +13,32 @@ import {
   type VersionData,
   type WebBuildMeta,
 } from '../lib/systemApi';
+import type { SessionData } from '../lib/authApi';
 import { SystemEventsPanel } from './SystemEventsPanel';
 import { SystemJobsPanel } from './SystemJobsPanel';
 import { useTheme } from './ThemeProvider';
 
 interface WorkbenchViewProps {
   route: ParsedWorkbenchRoute;
+  session: SessionData | null;
   clientBuild: WebBuildMeta | null;
   versionState: SystemResult<VersionData> | null;
   readinessState: SystemResult<ReadinessData> | null;
   isRefreshingStatus: boolean;
   onRefreshStatus: () => void;
+  onLogout?: () => void;
   onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
 }
 
 export function WorkbenchView({
   route,
+  session,
   clientBuild,
   versionState,
   readinessState,
   isRefreshingStatus,
   onRefreshStatus,
+  onLogout,
   onUnauthorized,
 }: WorkbenchViewProps) {
   const { theme, setTheme } = useTheme();
@@ -160,6 +165,42 @@ export function WorkbenchView({
         </div>
       ) : route.view === 'settings' ? (
         <section className="space-y-4">
+          {session && (
+            <div
+              data-testid="settings-identity-card"
+              className="rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-5"
+            >
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-[16px] font-semibold">当前登录身份</h2>
+                  <p className="mt-1 text-[13px] text-[var(--muted)]">
+                    {session.user.display_name}（@{session.user.username}）· 角色{' '}
+                    <span className="font-mono">{session.user.role_id}</span>
+                  </p>
+                </div>
+                {onLogout && (
+                  <button
+                    type="button"
+                    onClick={onLogout}
+                    className="rounded-[9px] border border-[var(--line)] px-3 py-1.5 text-[13px] font-medium hover:bg-[var(--hover)]"
+                  >
+                    退出登录
+                  </button>
+                )}
+              </div>
+              <dl className="mt-4 grid gap-2 border-t border-[var(--line)] pt-3 text-[12px] sm:grid-cols-2">
+                <div>
+                  <dt className="text-[var(--muted)]">会话编号</dt>
+                  <dd className="mt-0.5 font-mono">{session.session_id}</dd>
+                </div>
+                <div>
+                  <dt className="text-[var(--muted)]">有效期至 (UTC)</dt>
+                  <dd className="mt-0.5 font-mono">{session.expires_at_utc}</dd>
+                </div>
+              </dl>
+            </div>
+          )}
+
           <div className="rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-5">
             <h2 className="text-[16px] font-semibold">外观与工作台偏好</h2>
             <p className="mt-1 text-[13px] text-[var(--muted)]">

@@ -80,21 +80,41 @@ def resolve_project_scope(request: Request, query_project_id: str | None) -> str
     return cleaned_query or header_project
 
 
-def check_optional_bearer_header(request: Request) -> None:
-    """Reject malformed or explicitly expired Bearer headers with 401 AUTH_TOKEN_EXPIRED."""
+def extract_bearer_token(request: Request) -> str:
+    """Extract required Bearer token from Authorization header or raise 401."""
     from semantica_agent.core.errors import AppError
 
     auth_header = request.headers.get("Authorization")
-    if auth_header is None:
-        return
+    if not auth_header:
+        raise AppError(
+            status_code=401,
+            code="AUTH_TOKEN_EXPIRED",
+            message="Authentication token is required",
+        )
     scheme, _, token = auth_header.strip().partition(" ")
     cleaned_token = token.strip()
-    if scheme.lower() != "bearer" or not cleaned_token or cleaned_token in {"expired", "invalid"}:
+    if scheme.lower() != "bearer" or not cleaned_token:
         raise AppError(
             status_code=401,
             code="AUTH_TOKEN_EXPIRED",
             message="Authentication token is invalid or expired",
         )
+    return cleaned_token
+
+
+def check_optional_bearer_header(request: Request) -> None:
+    """Validate Bearer JWT & active session whenever an Authorization header is sent."""
+    auth_header = request.headers.get("Authorization")
+    if auth_header is None:
+        return
+    from semantica_agent.modules.iam.usecases import resolve_authenticated_session
+
+    token = extract_bearer_token(request)
+    resolve_authenticated_session(
+        request.app.state.engine,
+        request.app.state.settings,
+        token,
+    )
 
 
 def log_http_event(

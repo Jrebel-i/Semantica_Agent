@@ -8,6 +8,7 @@ import {
   DatabaseZap,
   History,
   Layers3,
+  LogOut,
   MessageSquare,
   Moon,
   Network,
@@ -39,6 +40,7 @@ import {
   type VersionData,
   type WebBuildMeta,
 } from '../lib/systemApi';
+import type { SessionData } from '../lib/authApi';
 import { AccessibleModal } from './AccessibleModal';
 import { useTheme } from './ThemeProvider';
 
@@ -51,11 +53,13 @@ const PROJECT_SWITCH_OPTIONS: ReadonlyArray<{ id: string | null; label: string }
 
 interface WorkbenchShellProps {
   route: ParsedWorkbenchRoute;
+  session: SessionData | null;
   clientBuild: WebBuildMeta | null;
   versionState: SystemResult<VersionData> | null;
   readinessState: SystemResult<ReadinessData> | null;
   isRefreshingStatus: boolean;
   onRefreshStatus: () => void;
+  onLogout?: () => void;
   authNotice?: { code: string; message: string; requestId: string | null } | null;
   onDismissAuthNotice?: () => void;
   children: ReactNode;
@@ -87,11 +91,13 @@ function viewIcon(viewId: WorkbenchViewId) {
 
 export function WorkbenchShell({
   route,
+  session,
   clientBuild,
   versionState,
   readinessState,
   isRefreshingStatus,
   onRefreshStatus,
+  onLogout,
   authNotice,
   onDismissAuthNotice,
   children,
@@ -326,7 +332,23 @@ export function WorkbenchShell({
         </div>
       </nav>
 
-      <div className="border-t border-[var(--line)] p-3">
+      <div className="space-y-1.5 border-t border-[var(--line)] p-3">
+        {session?.user && (
+          <div className="flex items-center justify-between px-1 text-[11px] text-[var(--muted)]">
+            <span>{session.user.auth_method === 'password' ? '账号密码登录' : '钉钉登录'}</span>
+            {onLogout && (
+              <button
+                type="button"
+                data-testid="btn-logout"
+                onClick={onLogout}
+                className="inline-flex items-center gap-1 font-medium text-[var(--ink)] hover:underline"
+              >
+                <LogOut className="h-3 w-3" />
+                <span>退出登录</span>
+              </button>
+            )}
+          </div>
+        )}
         <Link
           to={buildWorkbenchPath({ projectId: route.projectId, view: 'settings' })}
           onClick={() => isMobile && setMobileDrawerOpen(false)}
@@ -338,11 +360,22 @@ export function WorkbenchShell({
         >
           <div className="flex min-w-0 items-center gap-2.5">
             <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[var(--tint)] text-xs font-semibold text-[var(--accent)]">
-              S
+              {(session?.user.display_name || session?.user.username || 'S')[0].toUpperCase()}
             </span>
             <div className="min-w-0">
-              <div className="truncate text-[13px] font-semibold text-[var(--ink)]">未登录工作台</div>
-              <div className="truncate text-[12px] text-[var(--muted)]">个人设置与环境信息</div>
+              <div className="flex items-center gap-1.5 text-[13px] font-semibold text-[var(--ink)]">
+                <span className="truncate">
+                  {session?.user.display_name || session?.user.username || '未登录工作台'}
+                </span>
+                {session && (
+                  <span className="shrink-0 rounded bg-[var(--tint)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--accent)]">
+                    {session.user.role_id}
+                  </span>
+                )}
+              </div>
+              <div className="truncate text-[12px] text-[var(--muted)]">
+                {session ? `@${session.user.username}` : '个人设置与环境信息'}
+              </div>
             </div>
           </div>
           <Settings2 className="h-4 w-4 shrink-0 text-[var(--muted)]" />

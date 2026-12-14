@@ -1,5 +1,41 @@
 export type ApiOutcomeKind = 'ok' | 'unauthorized' | 'forbidden' | 'validation_error' | 'error';
 
+export const AUTH_TOKEN_STORAGE_KEY = 'semantica_access_token';
+
+export function getStoredAccessToken(): string | null {
+  if (typeof window === 'undefined') {
+    return null;
+  }
+  try {
+    const token = window.localStorage.getItem(AUTH_TOKEN_STORAGE_KEY)?.trim();
+    return token || null;
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredAccessToken(token: string): void {
+  if (typeof window === 'undefined') {
+    return;
+  }
+  try {
+    window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token);
+  } catch {
+    // Ignore storage failures in restricted contexts.
+  }
+}
+
+export function clearStoredAccessToken(): void {
+  if (typeof window === 'undefined') {
+    return;
+  }
+  try {
+    window.localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+  } catch {
+    // Ignore storage failures in restricted contexts.
+  }
+}
+
 export interface ValidationFieldError {
   loc: string[];
   msg: string;
@@ -58,6 +94,7 @@ export interface ApiRequestOptions {
   body?: unknown;
   headers?: Record<string, string>;
   signal?: AbortSignal;
+  includeAuth?: boolean;
   onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
 }
 
@@ -82,11 +119,24 @@ export async function apiRequest<T>(
   path: string,
   options: ApiRequestOptions = {},
 ): Promise<ApiResult<T>> {
-  const { method = 'GET', body, headers = {}, signal, onUnauthorized } = options;
+  const {
+    method = 'GET',
+    body,
+    headers = {},
+    signal,
+    includeAuth = true,
+    onUnauthorized,
+  } = options;
   const reqHeaders: Record<string, string> = {
     Accept: 'application/json',
     ...headers,
   };
+  if (includeAuth && !reqHeaders.Authorization) {
+    const token = getStoredAccessToken();
+    if (token) {
+      reqHeaders.Authorization = `Bearer ${token}`;
+    }
+  }
   let serializedBody: string | undefined;
   if (body !== undefined) {
     reqHeaders['Content-Type'] = 'application/json';
@@ -120,6 +170,7 @@ export async function apiRequest<T>(
         fieldErrors: [],
       };
       if (outcome.kind === 'unauthorized') {
+        clearStoredAccessToken();
         onUnauthorized?.({
           code: outcome.code,
           message: outcome.message,
@@ -133,6 +184,9 @@ export async function apiRequest<T>(
     const data = (parsed.data ?? null) as T | null;
 
     if (response.status === 401) {
+      if (includeAuth) {
+        clearStoredAccessToken();
+      }
       onUnauthorized?.({ code: parsed.code, message: parsed.message, requestId });
       return {
         kind: 'unauthorized',

@@ -2,6 +2,7 @@ import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
+import { AUTH_TOKEN_STORAGE_KEY } from '../lib/apiClient';
 
 function jsonResponse(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), {
@@ -10,9 +11,39 @@ function jsonResponse(payload: unknown, status = 200): Response {
   });
 }
 
+function defaultSessionResponse() {
+  return jsonResponse({
+    code: 'OK',
+    message: 'success',
+    request_id: 'req_sess_test',
+    data: {
+      session_id: 'sess_test_1',
+      expires_at_utc: '2026-12-14T20:00:00Z',
+      user: {
+        user_id: 'usr_test_1',
+        username: 'ops-admin',
+        display_name: '平台管理员',
+        auth_method: 'password',
+        status: 'active',
+        role_id: 'admin',
+        role_name: '平台管理员',
+        permissions: ['ask:chat', 'admin:platform'],
+      },
+      authorized_projects: [],
+      credential_status: {
+        litellm_sk_bound: false,
+        litellm_sk_masked: null,
+        dtb_dev_key_bound: false,
+        dtb_dev_key_masked: null,
+      },
+    },
+  });
+}
+
 describe('WorkbenchShell & App integration', () => {
   beforeEach(() => {
     window.localStorage.clear();
+    window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, 'test.jwt.token');
     document.documentElement.classList.remove('dark');
     window.__SEMANTICA_BUILD__ = {
       app_version: '0.1.0',
@@ -37,6 +68,9 @@ describe('WorkbenchShell & App integration', () => {
       'fetch',
       vi.fn().mockImplementation((input: RequestInfo | URL) => {
         const url = String(input);
+        if (url.includes('/api/v1/auth/session')) {
+          return Promise.resolve(defaultSessionResponse());
+        }
         if (url.includes('/api/v1/system/version')) {
           return Promise.resolve(
             jsonResponse({
@@ -47,13 +81,14 @@ describe('WorkbenchShell & App integration', () => {
                 app_version: '0.1.0',
                 git_sha: 'abc1234',
                 build_id: '0.1.0+abc1234',
-                migration_head: '0001_foundation_bootstrap',
+                migration_head: '0004_identity_and_sessions',
                 web_build: {
                   app_version: '0.1.0',
                   git_sha: 'abc1234',
                   build_id: '0.1.0+abc1234',
                   bundle_hash: 'hash12345678',
                   built_at: '2026-12-14T00:00:00Z',
+                  entry_files: [],
                 },
                 build_aligned: true,
                 alignment_status: 'aligned',
@@ -72,8 +107,8 @@ describe('WorkbenchShell & App integration', () => {
               status: 'ready',
               ready: true,
               checks: { database: 'ok', migrations: 'ok' },
-              migration_head: '0001_foundation_bootstrap',
-              expected_migration_head: '0001_foundation_bootstrap',
+              migration_head: '0004_identity_and_sessions',
+              expected_migration_head: '0004_identity_and_sessions',
               detail: 'All required dependencies are ready',
               checked_at_utc: '2026-12-14T00:00:00Z',
             },
@@ -84,7 +119,9 @@ describe('WorkbenchShell & App integration', () => {
 
     render(<App />);
 
-    expect(screen.getByTestId('header-project-context')).toHaveTextContent('air-dw');
+    await waitFor(() => {
+      expect(screen.getByTestId('header-project-context')).toHaveTextContent('air-dw');
+    });
     expect(screen.getByTestId('sidebar-session-context')).toHaveTextContent('当前会话');
     expect(screen.getByRole('heading', { name: '知识资产' })).toBeInTheDocument();
 
@@ -105,41 +142,48 @@ describe('WorkbenchShell & App integration', () => {
 
     vi.stubGlobal(
       'fetch',
-      vi.fn().mockResolvedValue(
-        jsonResponse({
-          code: 'OK',
-          message: 'ok',
-          request_id: 'req_ok',
-          data: {
-            app_version: '0.1.0',
-            git_sha: 'abc1234',
-            build_id: '0.1.0+abc1234',
-            migration_head: '0001_foundation_bootstrap',
-            web_build: {
+      vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/v1/auth/session')) {
+          return Promise.resolve(defaultSessionResponse());
+        }
+        return Promise.resolve(
+          jsonResponse({
+            code: 'OK',
+            message: 'ok',
+            request_id: 'req_ok',
+            data: {
               app_version: '0.1.0',
               git_sha: 'abc1234',
               build_id: '0.1.0+abc1234',
-              bundle_hash: 'hash12345678',
-              built_at: '2026-12-14T00:00:00Z',
+              migration_head: '0004_identity_and_sessions',
+              web_build: {
+                app_version: '0.1.0',
+                git_sha: 'abc1234',
+                build_id: '0.1.0+abc1234',
+                bundle_hash: 'hash12345678',
+                built_at: '2026-12-14T00:00:00Z',
+                entry_files: [],
+              },
+              build_aligned: true,
+              alignment_status: 'aligned',
+              alignment_reason: 'ok',
+              server_time_utc: '2026-12-14T00:00:00Z',
+              status: 'ready',
+              ready: true,
+              checks: { database: 'ok', migrations: 'ok' },
+              expected_migration_head: '0004_identity_and_sessions',
+              detail: 'ready',
+              checked_at_utc: '2026-12-14T00:00:00Z',
             },
-            build_aligned: true,
-            alignment_status: 'aligned',
-            alignment_reason: 'ok',
-            server_time_utc: '2026-12-14T00:00:00Z',
-            status: 'ready',
-            ready: true,
-            checks: { database: 'ok', migrations: 'ok' },
-            expected_migration_head: '0001_foundation_bootstrap',
-            detail: 'ready',
-            checked_at_utc: '2026-12-14T00:00:00Z',
-          },
-        }),
-      ),
+          }),
+        );
+      }),
     );
 
     render(<App />);
 
-    const trigger = screen.getByRole('button', { name: '打开导航抽屉' });
+    const trigger = await screen.findByRole('button', { name: '打开导航抽屉' });
     await user.click(trigger);
 
     const drawer = screen.getByTestId('mobile-nav-drawer');
@@ -159,6 +203,9 @@ describe('WorkbenchShell & App integration', () => {
       'fetch',
       vi.fn().mockImplementation((input: RequestInfo | URL) => {
         const url = String(input);
+        if (url.includes('/api/v1/auth/session')) {
+          return Promise.resolve(defaultSessionResponse());
+        }
         if (url.includes('/api/v1/system/version')) {
           return Promise.resolve(
             jsonResponse({
@@ -169,13 +216,14 @@ describe('WorkbenchShell & App integration', () => {
                 app_version: '0.1.0',
                 git_sha: 'abc1234',
                 build_id: '0.1.0+abc1234',
-                migration_head: '0001_foundation_bootstrap',
+                migration_head: '0004_identity_and_sessions',
                 web_build: {
                   app_version: '0.1.0',
                   git_sha: 'abc1234',
                   build_id: '0.1.0+abc1234',
                   bundle_hash: 'hash12345678',
                   built_at: '2026-12-14T00:00:00Z',
+                  entry_files: [],
                 },
                 build_aligned: true,
                 alignment_status: 'aligned',
@@ -198,7 +246,7 @@ describe('WorkbenchShell & App integration', () => {
                   ready: false,
                   checks: { database: 'unreachable', migrations: 'unknown' },
                   migration_head: null,
-                  expected_migration_head: '0001_foundation_bootstrap',
+                  expected_migration_head: '0004_identity_and_sessions',
                   detail: 'Database dependency check failed',
                   checked_at_utc: '2026-12-14T00:00:00Z',
                 },
@@ -216,8 +264,8 @@ describe('WorkbenchShell & App integration', () => {
               status: 'ready',
               ready: true,
               checks: { database: 'ok', migrations: 'ok' },
-              migration_head: '0001_foundation_bootstrap',
-              expected_migration_head: '0001_foundation_bootstrap',
+              migration_head: '0004_identity_and_sessions',
+              expected_migration_head: '0004_identity_and_sessions',
               detail: 'All required dependencies are ready',
               checked_at_utc: '2026-12-14T00:00:00Z',
             },

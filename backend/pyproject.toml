@@ -30,6 +30,7 @@ dev = [
 semantica-migrate = "semantica_agent.cli:migrate_main"
 semantica-serve = "semantica_agent.cli:serve_main"
 semantica-worker = "semantica_agent.cli:worker_main"
+semantica-init-admin = "semantica_agent.cli:init_admin_main"
 semantica-openapi = "semantica_agent.openapi_export:main"
 
 [tool.hatch.build.targets.wheel]

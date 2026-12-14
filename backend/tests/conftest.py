@@ -9,6 +9,7 @@ import pytest
 from semantica_agent.config import Settings
 from semantica_agent.db.engine import create_db_engine
 from semantica_agent.db.migrate import run_migrations
+from semantica_agent.modules.iam.usecases import ensure_builtin_roles
 from semantica_agent.modules.system.usecases import ensure_bootstrap_state
 
 
@@ -39,6 +40,7 @@ def migrated_settings_factory(tmp_path: Path) -> Callable[..., tuple[Settings, P
         engine = create_db_engine(settings.database_url)
         try:
             ensure_bootstrap_state(engine, settings)
+            ensure_builtin_roles(engine)
         finally:
             engine.dispose()
         return settings, db_path

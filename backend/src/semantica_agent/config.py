@@ -14,6 +14,7 @@ ALLOWED_DATABASE_SCHEMES = frozenset(
 ALLOWED_REDIS_SCHEMES = frozenset({"redis", "rediss"})
 DEV_DEFAULT_DATABASE_URL = "sqlite:///./semantica_dev.sqlite3"
 DEV_DEFAULT_REDIS_URL = "redis://127.0.0.1:6379/0"
+DEV_DEFAULT_AUTH_SECRET = "dev-only-change-before-staging-or-prod-32bytes"
 
 
 class Settings(BaseSettings):
@@ -34,6 +35,8 @@ class Settings(BaseSettings):
     redis_url: str = DEV_DEFAULT_REDIS_URL
     job_lease_seconds: int = Field(default=30, ge=5, le=3600)
     job_default_max_attempts: int = Field(default=3, ge=1, le=10)
+    auth_secret_key: str = Field(default=DEV_DEFAULT_AUTH_SECRET, min_length=32)
+    session_ttl_seconds: int = Field(default=28800, ge=60, le=604800)
     static_dir: Path | None = None
     migrations_dir: Path | None = None
     require_static_dir: bool = False
@@ -100,6 +103,13 @@ class Settings(BaseSettings):
         ):
             raise ValueError(
                 "SEMANTICA_DATABASE_URL must be explicitly set outside development/test"
+            )
+        if (
+            self.app_env in {"staging", "production"}
+            and self.auth_secret_key == DEV_DEFAULT_AUTH_SECRET
+        ):
+            raise ValueError(
+                "SEMANTICA_AUTH_SECRET_KEY must be explicitly set outside development/test"
             )
         if self.require_static_dir and (self.static_dir is None or not self.static_dir.is_dir()):
             raise ValueError("static_dir must point to an existing directory when required")

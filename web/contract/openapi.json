@@ -1,6 +1,111 @@
 {
   "components": {
     "schemas": {
+      "AdminLoginData": {
+        "description": "Response payload for POST /api/v1/auth/admin/login.",
+        "properties": {
+          "access_token": {
+            "title": "Access Token",
+            "type": "string"
+          },
+          "expires_at_utc": {
+            "title": "Expires At Utc",
+            "type": "string"
+          },
+          "expires_in": {
+            "title": "Expires In",
+            "type": "integer"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "token_type": {
+            "default": "Bearer",
+            "title": "Token Type",
+            "type": "string"
+          },
+          "user": {
+            "$ref": "#/components/schemas/SessionUser"
+          }
+        },
+        "required": [
+          "access_token",
+          "expires_in",
+          "expires_at_utc",
+          "session_id",
+          "user"
+        ],
+        "title": "AdminLoginData",
+        "type": "object"
+      },
+      "AdminLoginInput": {
+        "description": "Payload for POST /api/v1/auth/admin/login.",
+        "properties": {
+          "password": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Password",
+            "type": "string"
+          },
+          "username": {
+            "maxLength": 64,
+            "minLength": 3,
+            "title": "Username",
+            "type": "string"
+          }
+        },
+        "required": [
+          "username",
+          "password"
+        ],
+        "title": "AdminLoginInput",
+        "type": "object"
+      },
+      "ApiEnvelope_AdminLoginData_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AdminLoginData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[AdminLoginData]",
+        "type": "object"
+      },
       "ApiEnvelope_HealthData_": {
         "properties": {
           "code": {
@@ -87,6 +192,50 @@
           "request_id"
         ],
         "title": "ApiEnvelope[JobDetailItem]",
+        "type": "object"
+      },
+      "ApiEnvelope_LogoutData_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LogoutData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[LogoutData]",
         "type": "object"
       },
       "ApiEnvelope_PaginatedData_JobItem__": {
@@ -265,6 +414,50 @@
         "title": "ApiEnvelope[RecoverySummary]",
         "type": "object"
       },
+      "ApiEnvelope_SessionData_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SessionData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[SessionData]",
+        "type": "object"
+      },
       "ApiEnvelope_SystemEventItem_": {
         "properties": {
           "code": {
@@ -401,6 +594,45 @@
           "detail"
         ],
         "title": "CreateSystemEventInput",
+        "type": "object"
+      },
+      "CredentialBindingStatus": {
+        "description": "Sanitized personal credential readiness summary inside /auth/session.",
+        "properties": {
+          "dtb_dev_key_bound": {
+            "default": false,
+            "title": "Dtb Dev Key Bound",
+            "type": "boolean"
+          },
+          "dtb_dev_key_masked": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dtb Dev Key Masked"
+          },
+          "litellm_sk_bound": {
+            "default": false,
+            "title": "Litellm Sk Bound",
+            "type": "boolean"
+          },
+          "litellm_sk_masked": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Litellm Sk Masked"
+          }
+        },
+        "title": "CredentialBindingStatus",
         "type": "object"
       },
       "HTTPValidationError": {
@@ -721,6 +953,25 @@
         "title": "JobItem",
         "type": "object"
       },
+      "LogoutData": {
+        "description": "Response payload for POST /api/v1/auth/logout.",
+        "properties": {
+          "revoked": {
+            "title": "Revoked",
+            "type": "boolean"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "revoked",
+          "session_id"
+        ],
+        "title": "LogoutData",
+        "type": "object"
+      },
       "PaginatedData_JobItem_": {
         "properties": {
           "items": {
@@ -936,6 +1187,92 @@
           "reconcile_job_ids"
         ],
         "title": "RecoverySummary",
+        "type": "object"
+      },
+      "SessionData": {
+        "description": "Response payload for GET /api/v1/auth/session.",
+        "properties": {
+          "authorized_projects": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Authorized Projects",
+            "type": "array"
+          },
+          "credential_status": {
+            "$ref": "#/components/schemas/CredentialBindingStatus"
+          },
+          "expires_at_utc": {
+            "title": "Expires At Utc",
+            "type": "string"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "user": {
+            "$ref": "#/components/schemas/SessionUser"
+          }
+        },
+        "required": [
+          "session_id",
+          "expires_at_utc",
+          "user"
+        ],
+        "title": "SessionData",
+        "type": "object"
+      },
+      "SessionUser": {
+        "description": "Authenticated user identity and effective RBAC permissions.",
+        "properties": {
+          "auth_method": {
+            "title": "Auth Method",
+            "type": "string"
+          },
+          "display_name": {
+            "title": "Display Name",
+            "type": "string"
+          },
+          "permissions": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Permissions",
+            "type": "array"
+          },
+          "role_id": {
+            "title": "Role Id",
+            "type": "string"
+          },
+          "role_name": {
+            "title": "Role Name",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "user_id": {
+            "title": "User Id",
+            "type": "string"
+          },
+          "username": {
+            "title": "Username",
+            "type": "string"
+          }
+        },
+        "required": [
+          "user_id",
+          "username",
+          "display_name",
+          "auth_method",
+          "status",
+          "role_id",
+          "role_name",
+          "permissions"
+        ],
+        "title": "SessionUser",
         "type": "object"
       },
       "SubmitJobInput": {
@@ -1216,6 +1553,92 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/api/v1/auth/admin/login": {
+      "post": {
+        "description": "Authenticate platform administrator with local password and issue revocable JWT.",
+        "operationId": "post_admin_login_api_v1_auth_admin_login_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AdminLoginInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_AdminLoginData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Admin Login",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/v1/auth/logout": {
+      "post": {
+        "description": "Revoke the active web session so subsequent requests with the same JWT are rejected.",
+        "operationId": "post_auth_logout_api_v1_auth_logout_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_LogoutData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Post Auth Logout",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/v1/auth/session": {
+      "get": {
+        "description": "Return current authenticated user profile, role permissions, and session metadata.",
+        "operationId": "get_auth_session_api_v1_auth_session_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_SessionData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Auth Session",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
     "/api/v1/system/events": {
       "get": {
         "description": "List paginated system events with optional project scope, category, and search.",

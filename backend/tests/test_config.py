@@ -29,6 +29,10 @@ def test_valid_settings_computes_build_id() -> None:
         {"app_env": "test", "database_url": "sqlite:///./a.db", "port": 0},
         {"app_env": "test", "database_url": "sqlite:///./a.db", "port": 70000},
         {"app_env": "production"},
+        {
+            "app_env": "production",
+            "database_url": "postgresql+psycopg://u:p@localhost:5432/db",
+        },
         {"app_env": "test", "database_url": "sqlite:///./a.db", "app_version": "   "},
     ],
 )

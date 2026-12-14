@@ -19,6 +19,8 @@ from semantica_agent.core.request_context import (
 )
 from semantica_agent.db.engine import create_db_engine
 from semantica_agent.db.migrate import get_expected_migration_head
+from semantica_agent.modules.iam.router import router as iam_router
+from semantica_agent.modules.iam.usecases import ensure_builtin_roles
 from semantica_agent.modules.jobs.router import router as jobs_router
 from semantica_agent.modules.system.router import router as system_router
 from semantica_agent.modules.system.usecases import check_readiness, ensure_bootstrap_state
@@ -133,6 +135,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
             if readiness.checks.migrations == "ok" or readiness.checks.migrations == "missing":
                 ensure_bootstrap_state(engine, resolved_settings)
+                ensure_builtin_roles(engine)
         except SQLAlchemyError:
             logger.warning("Database unavailable during startup; readiness probe will report 503")
         yield
@@ -150,6 +153,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     register_exception_handlers(app)
     app.include_router(system_router)
     app.include_router(jobs_router)
+    app.include_router(iam_router)
     _register_api_and_mcp_fallbacks(app)
     _register_static_spa_routes(app, resolved_settings.static_dir)
 

@@ -1,6 +1,9 @@
-"""CLI entry points for database migration and API server startup."""
+"""CLI entry points for database migration, admin initialization, worker, and API server."""
 
+import argparse
 import logging
+import os
+import sys
 
 import uvicorn
 
@@ -8,21 +11,68 @@ from semantica_agent.app import create_app
 from semantica_agent.config import get_settings
 from semantica_agent.db.engine import create_db_engine
 from semantica_agent.db.migrate import run_migrations
+from semantica_agent.modules.iam.usecases import bootstrap_admin_user, ensure_builtin_roles
 from semantica_agent.modules.system.usecases import ensure_bootstrap_state
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
 
 def migrate_main() -> None:
-    """Run Alembic migrations to the unique head and ensure singleton bootstrap state."""
+    """Run Alembic migrations to the unique head and seed built-in roles without default users."""
     settings = get_settings()
     head = run_migrations(settings.database_url, migrations_dir=settings.migrations_dir)
     engine = create_db_engine(settings.database_url)
     try:
         ensure_bootstrap_state(engine, settings)
+        ensure_builtin_roles(engine)
     finally:
         engine.dispose()
     print(f"Migrated database ({settings.database_scheme}) to head {head}")
+
+
+def init_admin_main() -> None:
+    """Initialize the platform administrator account with an operator-supplied passphrase."""
+    parser = argparse.ArgumentParser(description="Initialize Semantica administrator account")
+    parser.add_argument("--username", required=True, help="Administrator login username")
+    parser.add_argument("--display-name", default="Platform Admin", help="Display name")
+    parser.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="Read password from stdin instead of SEMANTICA_BOOTSTRAP_ADMIN_PASSWORD",
+    )
+    parser.add_argument(
+        "--reset-password",
+        action="store_true",
+        help="Rotate password for existing admin and revoke active sessions",
+    )
+    args = parser.parse_args()
+
+    if args.password_stdin:
+        password = sys.stdin.readline().rstrip("\r\n")
+    else:
+        password = os.environ.get("SEMANTICA_BOOTSTRAP_ADMIN_PASSWORD", "")
+
+    if not password:
+        print(
+            "Error: supply administrator password via --password-stdin or "
+            "SEMANTICA_BOOTSTRAP_ADMIN_PASSWORD (no default password exists).",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+    settings = get_settings()
+    engine = create_db_engine(settings.database_url)
+    try:
+        result = bootstrap_admin_user(
+            engine,
+            username=args.username,
+            password=password,
+            display_name=args.display_name,
+            reset_password=args.reset_password,
+        )
+    finally:
+        engine.dispose()
+    print(f"Administrator {result.username} ({result.user_id}) {result.action}")
 
 
 def serve_main() -> None:
