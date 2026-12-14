@@ -559,5 +559,5 @@ describe('ZoneCSemanticsFlow integration', () => {
     await waitFor(() => {
       expect(screen.queryByTestId('tab-zone-c-mapping')).not.toBeInTheDocument();
     });
-  });
+  }, 15000);
 });

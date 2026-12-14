@@ -24,6 +24,8 @@ import {
 import type { ProjectItem } from '../lib/projectsApi';
 import { buildWorkbenchPath } from '../lib/routes';
 import { AccessibleModal } from './AccessibleModal';
+import { PersonalEnvVarsPanel } from './PersonalEnvVarsPanel';
+import { PersonalSkillsPanel } from './PersonalSkillsPanel';
 import { RequestStateView } from './RequestStateView';
 import { useTheme } from './ThemeProvider';
 
@@ -311,7 +313,11 @@ export function PersonalSettingsPanel({
         </div>
       )}
 
-      {section !== 'account' ? (
+      {section === 'skills' ? (
+        <PersonalSkillsPanel onUnauthorized={onUnauthorized} />
+      ) : section === 'env_vars' ? (
+        <PersonalEnvVarsPanel onUnauthorized={onUnauthorized} />
+      ) : section !== 'account' ? (
         <div
           data-testid={`settings-upcoming-${section}`}
           className="rounded-2xl border border-dashed border-[var(--line)] bg-[var(--sheet)] p-6 text-[13px] leading-relaxed text-[var(--muted)]"
@@ -319,7 +325,7 @@ export function PersonalSettingsPanel({
           <h2 className="text-[16px] font-semibold text-[var(--ink)]">
             {SETTINGS_NAV_ITEMS.find((i) => i.id === section)?.label}
           </h2>
-          <p className="mt-1">该能力将在后续 S03 子票（模型偏好、个人技能、环境变量、本地 MCP SA）接入。</p>
+          <p className="mt-1">该能力将在后续 S03 子票（模型偏好、本地 MCP SA）接入。</p>
         </div>
       ) : (
         <div className="space-y-6">

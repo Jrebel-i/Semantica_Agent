@@ -194,6 +194,50 @@
         "title": "ApiEnvelope[CredentialRotationRunData]",
         "type": "object"
       },
+      "ApiEnvelope_DeletePersonalSkillData_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeletePersonalSkillData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[DeletePersonalSkillData]",
+        "type": "object"
+      },
       "ApiEnvelope_DingTalkCallbackData_": {
         "properties": {
           "code": {
@@ -766,6 +810,138 @@
         "title": "ApiEnvelope[PersonalCredentialsData]",
         "type": "object"
       },
+      "ApiEnvelope_PersonalEnvVarsData_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PersonalEnvVarsData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[PersonalEnvVarsData]",
+        "type": "object"
+      },
+      "ApiEnvelope_PersonalSkillItem_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PersonalSkillItem"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[PersonalSkillItem]",
+        "type": "object"
+      },
+      "ApiEnvelope_PersonalSkillsListData_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PersonalSkillsListData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[PersonalSkillsListData]",
+        "type": "object"
+      },
       "ApiEnvelope_ProjectItem_": {
         "properties": {
           "code": {
@@ -1160,6 +1336,50 @@
           "request_id"
         ],
         "title": "ApiEnvelope[SystemEventItem]",
+        "type": "object"
+      },
+      "ApiEnvelope_UploadPersonalSkillData_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UploadPersonalSkillData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[UploadPersonalSkillData]",
         "type": "object"
       },
       "ApiEnvelope_ValidateZoneCData_": {
@@ -1801,6 +2021,69 @@
         "title": "Body_post_knowledge_zone_a_documents_api_v1_knowledge__project_id__zone_a_documents_post",
         "type": "object"
       },
+      "Body_post_me_skills_upload_api_v1_me_skills_upload_post": {
+        "properties": {
+          "conflict_strategy": {
+            "default": "error",
+            "enum": [
+              "error",
+              "overwrite",
+              "rename"
+            ],
+            "title": "Conflict Strategy",
+            "type": "string"
+          },
+          "custom_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Custom Name"
+          },
+          "enabled": {
+            "default": true,
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "files": {
+            "items": {
+              "contentMediaType": "application/octet-stream",
+              "format": "binary",
+              "type": "string"
+            },
+            "title": "Files",
+            "type": "array"
+          },
+          "preview_only": {
+            "default": false,
+            "title": "Preview Only",
+            "type": "boolean"
+          },
+          "relative_paths": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Relative Paths"
+          }
+        },
+        "required": [
+          "files"
+        ],
+        "title": "Body_post_me_skills_upload_api_v1_me_skills_upload_post",
+        "type": "object"
+      },
       "CreateFolderInput": {
         "description": "Payload for POST /api/v1/knowledge/{project_id}/zone-a/folders.",
         "properties": {
@@ -1815,6 +2098,39 @@
           "folder_path"
         ],
         "title": "CreateFolderInput",
+        "type": "object"
+      },
+      "CreatePersonalSkillInput": {
+        "description": "Payload for POST /api/v1/me/skills.",
+        "properties": {
+          "content": {
+            "minLength": 1,
+            "title": "Content",
+            "type": "string"
+          },
+          "description": {
+            "default": "",
+            "maxLength": 500,
+            "title": "Description",
+            "type": "string"
+          },
+          "enabled": {
+            "default": true,
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "name": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "content"
+        ],
+        "title": "CreatePersonalSkillInput",
         "type": "object"
       },
       "CreateProjectInput": {
@@ -2264,6 +2580,25 @@
           "updated_at_utc"
         ],
         "title": "CredentialRotationRunData",
+        "type": "object"
+      },
+      "DeletePersonalSkillData": {
+        "description": "Response payload for DELETE /api/v1/me/skills/{skill_id}.",
+        "properties": {
+          "deleted": {
+            "title": "Deleted",
+            "type": "boolean"
+          },
+          "skill_id": {
+            "title": "Skill Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "deleted",
+          "skill_id"
+        ],
+        "title": "DeletePersonalSkillData",
         "type": "object"
       },
       "DingTalkCallbackData": {
@@ -3589,6 +3924,231 @@
         "title": "PersonalCredentialsData",
         "type": "object"
       },
+      "PersonalEnvVarInputItem": {
+        "description": "Single personal environment variable entry submitted to PUT /api/v1/me/env-vars.",
+        "properties": {
+          "key": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Key",
+            "type": "string"
+          },
+          "secret": {
+            "default": false,
+            "title": "Secret",
+            "type": "boolean"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Value"
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "title": "PersonalEnvVarInputItem",
+        "type": "object"
+      },
+      "PersonalEnvVarItem": {
+        "description": "Persisted environment variable item (secrets NEVER return plaintext).",
+        "properties": {
+          "env_var_id": {
+            "title": "Env Var Id",
+            "type": "string"
+          },
+          "has_value": {
+            "title": "Has Value",
+            "type": "boolean"
+          },
+          "key": {
+            "title": "Key",
+            "type": "string"
+          },
+          "masked_value": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Masked Value"
+          },
+          "secret": {
+            "title": "Secret",
+            "type": "boolean"
+          },
+          "updated_at_utc": {
+            "title": "Updated At Utc",
+            "type": "string"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Value"
+          }
+        },
+        "required": [
+          "env_var_id",
+          "key",
+          "secret",
+          "has_value",
+          "updated_at_utc"
+        ],
+        "title": "PersonalEnvVarItem",
+        "type": "object"
+      },
+      "PersonalEnvVarsData": {
+        "description": "Response payload for GET/PUT /api/v1/me/env-vars.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/PersonalEnvVarItem"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "reserved_names": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Reserved Names",
+            "type": "array"
+          },
+          "reserved_prefixes": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Reserved Prefixes",
+            "type": "array"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total",
+          "reserved_names",
+          "reserved_prefixes"
+        ],
+        "title": "PersonalEnvVarsData",
+        "type": "object"
+      },
+      "PersonalSkillItem": {
+        "description": "Persisted user-owned Skill returned to Personal Settings.",
+        "properties": {
+          "content_sha256": {
+            "title": "Content Sha256",
+            "type": "string"
+          },
+          "created_at_utc": {
+            "title": "Created At Utc",
+            "type": "string"
+          },
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "file_count": {
+            "title": "File Count",
+            "type": "integer"
+          },
+          "files": {
+            "items": {
+              "$ref": "#/components/schemas/SkillFileEntryModel"
+            },
+            "title": "Files",
+            "type": "array"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "skill_id": {
+            "title": "Skill Id",
+            "type": "string"
+          },
+          "skill_md_content": {
+            "title": "Skill Md Content",
+            "type": "string"
+          },
+          "source_type": {
+            "title": "Source Type",
+            "type": "string"
+          },
+          "total_size_bytes": {
+            "title": "Total Size Bytes",
+            "type": "integer"
+          },
+          "updated_at_utc": {
+            "title": "Updated At Utc",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "skill_id",
+          "name",
+          "description",
+          "skill_md_content",
+          "files",
+          "file_count",
+          "total_size_bytes",
+          "source_type",
+          "enabled",
+          "version",
+          "content_sha256",
+          "created_at_utc",
+          "updated_at_utc"
+        ],
+        "title": "PersonalSkillItem",
+        "type": "object"
+      },
+      "PersonalSkillsListData": {
+        "description": "Response payload for GET /api/v1/me/skills.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/PersonalSkillItem"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total"
+        ],
+        "title": "PersonalSkillsListData",
+        "type": "object"
+      },
       "ProjectItem": {
         "description": "Serialized project summary & isolation metadata.",
         "properties": {
@@ -3866,6 +4426,23 @@
           }
         },
         "title": "ProvisionStepState",
+        "type": "object"
+      },
+      "PutPersonalEnvVarsInput": {
+        "description": "Payload for PUT /api/v1/me/env-vars.",
+        "properties": {
+          "env_vars": {
+            "items": {
+              "$ref": "#/components/schemas/PersonalEnvVarInputItem"
+            },
+            "title": "Env Vars",
+            "type": "array"
+          }
+        },
+        "required": [
+          "env_vars"
+        ],
+        "title": "PutPersonalEnvVarsInput",
         "type": "object"
       },
       "PutZoneCFileInput": {
@@ -4273,6 +4850,125 @@
         "title": "SessionUser",
         "type": "object"
       },
+      "SkillFileEntryModel": {
+        "description": "Metadata and safe text preview of a single file inside a Skill package.",
+        "properties": {
+          "is_text": {
+            "title": "Is Text",
+            "type": "boolean"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "preview_text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Preview Text"
+          },
+          "sha256": {
+            "title": "Sha256",
+            "type": "string"
+          },
+          "size_bytes": {
+            "title": "Size Bytes",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "size_bytes",
+          "sha256",
+          "is_text"
+        ],
+        "title": "SkillFileEntryModel",
+        "type": "object"
+      },
+      "SkillUploadPreviewData": {
+        "description": "Preview & conflict inspection metadata for an uploaded Skill package.",
+        "properties": {
+          "conflict": {
+            "title": "Conflict",
+            "type": "boolean"
+          },
+          "content_sha256": {
+            "title": "Content Sha256",
+            "type": "string"
+          },
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "existing_skill_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Existing Skill Id"
+          },
+          "existing_version": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Existing Version"
+          },
+          "files": {
+            "items": {
+              "$ref": "#/components/schemas/SkillFileEntryModel"
+            },
+            "title": "Files",
+            "type": "array"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "skill_md_content": {
+            "title": "Skill Md Content",
+            "type": "string"
+          },
+          "source_type": {
+            "title": "Source Type",
+            "type": "string"
+          },
+          "suggested_rename": {
+            "title": "Suggested Rename",
+            "type": "string"
+          },
+          "total_size_bytes": {
+            "title": "Total Size Bytes",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "description",
+          "skill_md_content",
+          "files",
+          "total_size_bytes",
+          "source_type",
+          "content_sha256",
+          "conflict",
+          "suggested_rename"
+        ],
+        "title": "SkillUploadPreviewData",
+        "type": "object"
+      },
       "SubmitJobInput": {
         "description": "Input payload for submitting a persistent background job.",
         "properties": {
@@ -4395,6 +5091,48 @@
           "created_at_utc"
         ],
         "title": "SystemEventItem",
+        "type": "object"
+      },
+      "UpdatePersonalSkillInput": {
+        "description": "Payload for PATCH /api/v1/me/skills/{skill_id}.",
+        "properties": {
+          "content": {
+            "anyOf": [
+              {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Content"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Enabled"
+          }
+        },
+        "title": "UpdatePersonalSkillInput",
         "type": "object"
       },
       "UpdateProjectInput": {
@@ -4572,6 +5310,38 @@
           }
         },
         "title": "UpdateRoleInput",
+        "type": "object"
+      },
+      "UploadPersonalSkillData": {
+        "description": "Response payload for POST /api/v1/me/skills/upload.",
+        "properties": {
+          "mode": {
+            "enum": [
+              "preview",
+              "saved"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "preview": {
+            "$ref": "#/components/schemas/SkillUploadPreviewData"
+          },
+          "skill": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PersonalSkillItem"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "mode",
+          "preview"
+        ],
+        "title": "UploadPersonalSkillData",
         "type": "object"
       },
       "ValidateZoneCData": {
@@ -8172,6 +8942,266 @@
         "summary": "Put Me Litellm Sk",
         "tags": [
           "credentials"
+        ]
+      }
+    },
+    "/api/v1/me/env-vars": {
+      "get": {
+        "description": "Read caller's personal env vars (secret values stay encrypted and masked).",
+        "operationId": "get_me_env_vars_api_v1_me_env_vars_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_PersonalEnvVarsData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Me Env Vars",
+        "tags": [
+          "personal-workspace"
+        ]
+      },
+      "put": {
+        "description": "Replace caller's personal env vars with strict reserved-name & secret-encryption gates.",
+        "operationId": "put_me_env_vars_api_v1_me_env_vars_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PutPersonalEnvVarsInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_PersonalEnvVarsData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put Me Env Vars",
+        "tags": [
+          "personal-workspace"
+        ]
+      }
+    },
+    "/api/v1/me/skills": {
+      "get": {
+        "description": "List personal Skills belonging strictly to the authenticated caller.",
+        "operationId": "get_me_skills_api_v1_me_skills_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_PersonalSkillsListData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Me Skills",
+        "tags": [
+          "personal-workspace"
+        ]
+      },
+      "post": {
+        "description": "Create a personal Skill online from `SKILL.md` text.",
+        "operationId": "post_me_skills_api_v1_me_skills_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreatePersonalSkillInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_PersonalSkillItem_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Me Skills",
+        "tags": [
+          "personal-workspace"
+        ]
+      }
+    },
+    "/api/v1/me/skills/upload": {
+      "post": {
+        "description": "Preview or upload a single `SKILL.md`, directory upload, or `.zip` Skill package.",
+        "operationId": "post_me_skills_upload_api_v1_me_skills_upload_post",
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_post_me_skills_upload_api_v1_me_skills_upload_post"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_UploadPersonalSkillData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Me Skills Upload",
+        "tags": [
+          "personal-workspace"
+        ]
+      }
+    },
+    "/api/v1/me/skills/{skill_id}": {
+      "delete": {
+        "description": "Delete caller-owned personal Skill.",
+        "operationId": "delete_me_skill_api_v1_me_skills__skill_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "skill_id",
+            "required": true,
+            "schema": {
+              "title": "Skill Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_DeletePersonalSkillData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Me Skill",
+        "tags": [
+          "personal-workspace"
+        ]
+      },
+      "patch": {
+        "description": "Update personal Skill content, description, or enabled state.",
+        "operationId": "patch_me_skill_api_v1_me_skills__skill_id__patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "skill_id",
+            "required": true,
+            "schema": {
+              "title": "Skill Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdatePersonalSkillInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_PersonalSkillItem_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Patch Me Skill",
+        "tags": [
+          "personal-workspace"
         ]
       }
     },

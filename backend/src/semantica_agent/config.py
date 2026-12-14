@@ -63,6 +63,12 @@ class Settings(BaseSettings):
     zone_a_max_uncompressed_bytes: int = Field(
         default=30 * 1024 * 1024, ge=4096, le=200 * 1024 * 1024
     )
+    skill_max_upload_bytes: int = Field(default=5 * 1024 * 1024, ge=4096, le=50 * 1024 * 1024)
+    skill_max_uncompressed_bytes: int = Field(
+        default=15 * 1024 * 1024, ge=8192, le=100 * 1024 * 1024
+    )
+    skill_max_files: int = Field(default=100, ge=1, le=500)
+    skill_max_file_bytes: int = Field(default=1 * 1024 * 1024, ge=1024, le=20 * 1024 * 1024)
 
     @field_validator(
         "credential_master_keys",

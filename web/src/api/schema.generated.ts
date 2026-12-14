@@ -568,6 +568,98 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/me/env-vars": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Me Env Vars
+         * @description Read caller's personal env vars (secret values stay encrypted and masked).
+         */
+        get: operations["get_me_env_vars_api_v1_me_env_vars_get"];
+        /**
+         * Put Me Env Vars
+         * @description Replace caller's personal env vars with strict reserved-name & secret-encryption gates.
+         */
+        put: operations["put_me_env_vars_api_v1_me_env_vars_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/skills": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Me Skills
+         * @description List personal Skills belonging strictly to the authenticated caller.
+         */
+        get: operations["get_me_skills_api_v1_me_skills_get"];
+        put?: never;
+        /**
+         * Post Me Skills
+         * @description Create a personal Skill online from `SKILL.md` text.
+         */
+        post: operations["post_me_skills_api_v1_me_skills_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/skills/upload": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Me Skills Upload
+         * @description Preview or upload a single `SKILL.md`, directory upload, or `.zip` Skill package.
+         */
+        post: operations["post_me_skills_upload_api_v1_me_skills_upload_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/skills/{skill_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Delete Me Skill
+         * @description Delete caller-owned personal Skill.
+         */
+        delete: operations["delete_me_skill_api_v1_me_skills__skill_id__delete"];
+        options?: never;
+        head?: never;
+        /**
+         * Patch Me Skill
+         * @description Update personal Skill content, description, or enabled state.
+         */
+        patch: operations["patch_me_skill_api_v1_me_skills__skill_id__patch"];
+        trace?: never;
+    };
     "/api/v1/projects": {
         parameters: {
             query?: never;
@@ -962,6 +1054,18 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[DeletePersonalSkillData] */
+        ApiEnvelope_DeletePersonalSkillData_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["DeletePersonalSkillData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[DingTalkCallbackData] */
         ApiEnvelope_DingTalkCallbackData_: {
             /** Code */
@@ -1118,6 +1222,42 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[PersonalEnvVarsData] */
+        ApiEnvelope_PersonalEnvVarsData_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["PersonalEnvVarsData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[PersonalSkillItem] */
+        ApiEnvelope_PersonalSkillItem_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["PersonalSkillItem"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[PersonalSkillsListData] */
+        ApiEnvelope_PersonalSkillsListData_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["PersonalSkillsListData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[ProjectItem] */
         ApiEnvelope_ProjectItem_: {
             /** Code */
@@ -1219,6 +1359,18 @@ export interface components {
             /** Code */
             code: string;
             data?: components["schemas"]["SystemEventItem"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[UploadPersonalSkillData] */
+        ApiEnvelope_UploadPersonalSkillData_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["UploadPersonalSkillData"] | null;
             /** Message */
             message: string;
             /** Request Id */
@@ -1416,6 +1568,31 @@ export interface components {
              */
             folder_path: string;
         };
+        /** Body_post_me_skills_upload_api_v1_me_skills_upload_post */
+        Body_post_me_skills_upload_api_v1_me_skills_upload_post: {
+            /**
+             * Conflict Strategy
+             * @default error
+             * @enum {string}
+             */
+            conflict_strategy: "error" | "overwrite" | "rename";
+            /** Custom Name */
+            custom_name?: string | null;
+            /**
+             * Enabled
+             * @default true
+             */
+            enabled: boolean;
+            /** Files */
+            files: string[];
+            /**
+             * Preview Only
+             * @default false
+             */
+            preview_only: boolean;
+            /** Relative Paths */
+            relative_paths?: string[] | null;
+        };
         /**
          * CreateFolderInput
          * @description Payload for POST /api/v1/knowledge/{project_id}/zone-a/folders.
@@ -1423,6 +1600,26 @@ export interface components {
         CreateFolderInput: {
             /** Folder Path */
             folder_path: string;
+        };
+        /**
+         * CreatePersonalSkillInput
+         * @description Payload for POST /api/v1/me/skills.
+         */
+        CreatePersonalSkillInput: {
+            /** Content */
+            content: string;
+            /**
+             * Description
+             * @default
+             */
+            description: string;
+            /**
+             * Enabled
+             * @default true
+             */
+            enabled: boolean;
+            /** Name */
+            name: string;
         };
         /**
          * CreateProjectInput
@@ -1602,6 +1799,16 @@ export interface components {
             updated_at_utc: string;
             /** Verified Count */
             verified_count: number;
+        };
+        /**
+         * DeletePersonalSkillData
+         * @description Response payload for DELETE /api/v1/me/skills/{skill_id}.
+         */
+        DeletePersonalSkillData: {
+            /** Deleted */
+            deleted: boolean;
+            /** Skill Id */
+            skill_id: string;
         };
         /**
          * DingTalkCallbackData
@@ -2110,6 +2317,97 @@ export interface components {
             sql_generation_available: boolean;
         };
         /**
+         * PersonalEnvVarInputItem
+         * @description Single personal environment variable entry submitted to PUT /api/v1/me/env-vars.
+         */
+        PersonalEnvVarInputItem: {
+            /** Key */
+            key: string;
+            /**
+             * Secret
+             * @default false
+             */
+            secret: boolean;
+            /** Value */
+            value?: string | null;
+        };
+        /**
+         * PersonalEnvVarItem
+         * @description Persisted environment variable item (secrets NEVER return plaintext).
+         */
+        PersonalEnvVarItem: {
+            /** Env Var Id */
+            env_var_id: string;
+            /** Has Value */
+            has_value: boolean;
+            /** Key */
+            key: string;
+            /** Masked Value */
+            masked_value?: string | null;
+            /** Secret */
+            secret: boolean;
+            /** Updated At Utc */
+            updated_at_utc: string;
+            /** Value */
+            value?: string | null;
+        };
+        /**
+         * PersonalEnvVarsData
+         * @description Response payload for GET/PUT /api/v1/me/env-vars.
+         */
+        PersonalEnvVarsData: {
+            /** Items */
+            items: components["schemas"]["PersonalEnvVarItem"][];
+            /** Reserved Names */
+            reserved_names: string[];
+            /** Reserved Prefixes */
+            reserved_prefixes: string[];
+            /** Total */
+            total: number;
+        };
+        /**
+         * PersonalSkillItem
+         * @description Persisted user-owned Skill returned to Personal Settings.
+         */
+        PersonalSkillItem: {
+            /** Content Sha256 */
+            content_sha256: string;
+            /** Created At Utc */
+            created_at_utc: string;
+            /** Description */
+            description: string;
+            /** Enabled */
+            enabled: boolean;
+            /** File Count */
+            file_count: number;
+            /** Files */
+            files: components["schemas"]["SkillFileEntryModel"][];
+            /** Name */
+            name: string;
+            /** Skill Id */
+            skill_id: string;
+            /** Skill Md Content */
+            skill_md_content: string;
+            /** Source Type */
+            source_type: string;
+            /** Total Size Bytes */
+            total_size_bytes: number;
+            /** Updated At Utc */
+            updated_at_utc: string;
+            /** Version */
+            version: number;
+        };
+        /**
+         * PersonalSkillsListData
+         * @description Response payload for GET /api/v1/me/skills.
+         */
+        PersonalSkillsListData: {
+            /** Items */
+            items: components["schemas"]["PersonalSkillItem"][];
+            /** Total */
+            total: number;
+        };
+        /**
          * ProjectItem
          * @description Serialized project summary & isolation metadata.
          */
@@ -2231,6 +2529,14 @@ export interface components {
              * @enum {string}
              */
             vector_collection: "pending" | "done" | "failed";
+        };
+        /**
+         * PutPersonalEnvVarsInput
+         * @description Payload for PUT /api/v1/me/env-vars.
+         */
+        PutPersonalEnvVarsInput: {
+            /** Env Vars */
+            env_vars: components["schemas"]["PersonalEnvVarInputItem"][];
         };
         /**
          * PutZoneCFileInput
@@ -2403,6 +2709,50 @@ export interface components {
             username: string;
         };
         /**
+         * SkillFileEntryModel
+         * @description Metadata and safe text preview of a single file inside a Skill package.
+         */
+        SkillFileEntryModel: {
+            /** Is Text */
+            is_text: boolean;
+            /** Path */
+            path: string;
+            /** Preview Text */
+            preview_text?: string | null;
+            /** Sha256 */
+            sha256: string;
+            /** Size Bytes */
+            size_bytes: number;
+        };
+        /**
+         * SkillUploadPreviewData
+         * @description Preview & conflict inspection metadata for an uploaded Skill package.
+         */
+        SkillUploadPreviewData: {
+            /** Conflict */
+            conflict: boolean;
+            /** Content Sha256 */
+            content_sha256: string;
+            /** Description */
+            description: string;
+            /** Existing Skill Id */
+            existing_skill_id?: string | null;
+            /** Existing Version */
+            existing_version?: number | null;
+            /** Files */
+            files: components["schemas"]["SkillFileEntryModel"][];
+            /** Name */
+            name: string;
+            /** Skill Md Content */
+            skill_md_content: string;
+            /** Source Type */
+            source_type: string;
+            /** Suggested Rename */
+            suggested_rename: string;
+            /** Total Size Bytes */
+            total_size_bytes: number;
+        };
+        /**
          * SubmitJobInput
          * @description Input payload for submitting a persistent background job.
          */
@@ -2471,6 +2821,18 @@ export interface components {
             title: string;
         };
         /**
+         * UpdatePersonalSkillInput
+         * @description Payload for PATCH /api/v1/me/skills/{skill_id}.
+         */
+        UpdatePersonalSkillInput: {
+            /** Content */
+            content?: string | null;
+            /** Description */
+            description?: string | null;
+            /** Enabled */
+            enabled?: boolean | null;
+        };
+        /**
          * UpdateProjectInput
          * @description Payload for PATCH /api/v1/projects/{project_id}.
          */
@@ -2513,6 +2875,19 @@ export interface components {
             name?: string | null;
             /** Permissions */
             permissions?: string[] | null;
+        };
+        /**
+         * UploadPersonalSkillData
+         * @description Response payload for POST /api/v1/me/skills/upload.
+         */
+        UploadPersonalSkillData: {
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "preview" | "saved";
+            preview: components["schemas"]["SkillUploadPreviewData"];
+            skill?: components["schemas"]["PersonalSkillItem"] | null;
         };
         /**
          * ValidateZoneCData
@@ -4260,6 +4635,211 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_CredentialBindResult_"];
+                };
+            };
+        };
+    };
+    get_me_env_vars_api_v1_me_env_vars_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_PersonalEnvVarsData_"];
+                };
+            };
+        };
+    };
+    put_me_env_vars_api_v1_me_env_vars_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PutPersonalEnvVarsInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_PersonalEnvVarsData_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_me_skills_api_v1_me_skills_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_PersonalSkillsListData_"];
+                };
+            };
+        };
+    };
+    post_me_skills_api_v1_me_skills_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreatePersonalSkillInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_PersonalSkillItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_me_skills_upload_api_v1_me_skills_upload_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": components["schemas"]["Body_post_me_skills_upload_api_v1_me_skills_upload_post"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_UploadPersonalSkillData_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_me_skill_api_v1_me_skills__skill_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                skill_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_DeletePersonalSkillData_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    patch_me_skill_api_v1_me_skills__skill_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                skill_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdatePersonalSkillInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_PersonalSkillItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
