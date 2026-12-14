@@ -31,6 +31,7 @@ import {
   type WebBuildMeta,
 } from '../lib/systemApi';
 import type { SessionData } from '../lib/authApi';
+import { DistillationReviewPanel } from './DistillationReviewPanel';
 import { DtbPullPanel } from './DtbPullPanel';
 import { PersonalSettingsPanel } from './PersonalSettingsPanel';
 import { PlatformAdminPanel } from './PlatformAdminPanel';
@@ -428,6 +429,13 @@ export function WorkbenchView({
             )}
           {route.view === 'builds' && route.subView === 'dtb-pull' && activeProject && (
             <DtbPullPanel project={activeProject} onUnauthorized={onUnauthorized} />
+          )}
+          {route.view === 'distillation' && activeProject && (
+            <DistillationReviewPanel
+              project={activeProject}
+              subView={route.subView}
+              onUnauthorized={onUnauthorized}
+            />
           )}
           {route.view === 'ask' && (
             <section

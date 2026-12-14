@@ -1,0 +1,258 @@
+import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { components } from '../api/schema.generated';
+import { DistillationReviewPanel } from './DistillationReviewPanel';
+
+type ProjectItem = components['schemas']['ProjectItem'];
+
+function jsonResponse(payload: unknown, status = 200): Response {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+const WAREHOUSE_PROJECT: ProjectItem = {
+  project_id: 'proj_dw',
+  name: '数仓项目甲',
+  description: '',
+  type: 'warehouse',
+  status: 'active',
+  b_table_count: 0,
+  default_dialect: 'Doris',
+  dtb_pull_configured: false,
+  git_repo_url: '',
+  members_version: 1,
+  neo4j_db: 'neo4j_proj_dw',
+  milvus_collection: 'col_proj_dw',
+  provision_state: { graph_db: 'done', vector_collection: 'done' },
+  created_at_utc: '2026-12-14T10:00:00Z',
+  updated_at_utc: '2026-12-14T10:00:00Z',
+};
+
+describe('DistillationReviewFlow', () => {
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it(
+    'supports Form/YAML editing, ambiguity gating, clarification save, approve, reject, and reopen',
+    async () => {
+      let currentStatus = 'pending_review';
+      let currentRevision = 1;
+      let clarifiedCandidate: string | null = null;
+      let currentDisplayName = '销售净额指标';
+      let decisions: Array<Record<string, unknown>> = [];
+
+      const makeDetail = () => ({
+        proposal_id: 'prop_align_1',
+        project_id: 'proj_dw',
+        source: 'b_zone_alignment',
+        status: currentStatus,
+        current_revision: currentRevision,
+        title: 'B区字段对齐审查',
+        summary: 'orders.amt 变更对齐',
+        linked_draft_id: null,
+        manifest_sha256: `manifest_rev_${currentRevision}_${'a'.repeat(48)}`,
+        base_commits: { 'ontology/align.yaml': 'commit_1' },
+        file_count: 1,
+        file_paths: ['ontology/align.yaml'],
+        affected_metrics: ['metric:shop__net_gmv'],
+        unresolved_ambiguities_count: clarifiedCandidate ? 0 : 1,
+        created_by_user_id: 'usr_admin',
+        created_by_username: 'ops-admin',
+        approved_revision: currentStatus === 'approved' ? currentRevision : null,
+        approved_by_username: currentStatus === 'approved' ? 'ops-admin' : null,
+        approved_at: currentStatus === 'approved' ? '2026-12-14T10:05:00Z' : null,
+        rejected_revision: currentStatus === 'rejected' ? currentRevision : null,
+        rejected_by_username: currentStatus === 'rejected' ? 'ops-admin' : null,
+        rejected_reason: currentStatus === 'rejected' ? '需要补充注释' : null,
+        rejected_at: currentStatus === 'rejected' ? '2026-12-14T10:06:00Z' : null,
+        created_at_utc: '2026-12-14T10:00:00Z',
+        updated_at_utc: '2026-12-14T10:00:00Z',
+        created_at: '2026-12-14T10:00:00Z',
+        updated_at: '2026-12-14T10:00:00Z',
+        evidence_refs: ['b_zone:snapshot#1'],
+        field_pairs: [
+          {
+            old_field: 'orders.amt',
+            new_field: clarifiedCandidate ?? 'orders.net_amt',
+            target_asset: 'mappings/shop.mapping.yaml',
+            status: clarifiedCandidate ? 'matched' : 'ambiguous',
+          },
+        ],
+        ambiguous_candidates: [
+          {
+            item_id: 'amb_amt',
+            old_field: 'orders.amt',
+            candidates: ['orders.net_amt', 'orders.gross_amt'],
+            selected_candidate: clarifiedCandidate,
+          },
+        ],
+        clarifications: clarifiedCandidate ? { amb_amt: clarifiedCandidate } : {},
+        files: [
+          {
+            file_path: 'ontology/align.yaml',
+            operation: 'update',
+            layer: 'ontology',
+            template_version: 3,
+            base_commit: 'commit_1',
+            yaml_content: `layer: ontology\ntemplate_version: 3\nconcepts:\n  - ref: concept:shop__amt\n    concept_type: ValueType\n    display_name: ${currentDisplayName}\n    description: 对齐字段\n    extends: String\n    origin: manual\n`,
+            structured_doc: {
+              layer: 'ontology',
+              template_version: 3,
+              concepts: [
+                {
+                  ref: 'concept:shop__amt',
+                  concept_type: 'ValueType',
+                  display_name: currentDisplayName,
+                  description: '对齐字段',
+                  extends: 'String',
+                  origin: 'manual',
+                },
+              ],
+            },
+            content_sha256: `sha_rev_${currentRevision}`,
+            diff_text: `- old\n+ display_name: ${currentDisplayName}`,
+          },
+        ],
+        revisions: [
+          {
+            revision_id: `drev_${currentRevision}`,
+            revision: currentRevision,
+            manifest_sha256: `manifest_rev_${currentRevision}`,
+            base_commits: { 'ontology/align.yaml': 'commit_1' },
+            summary_note: 'rev update',
+            edited_by_user_id: 'usr_admin',
+            edited_by_username: 'ops-admin',
+            created_at: '2026-12-14T10:00:00Z',
+          },
+        ],
+        decisions,
+      });
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        const method = init?.method ?? 'GET';
+
+        if (url.includes('/api/v1/distillation/proj_dw/items?') || url.endsWith('/items')) {
+          const detail = makeDetail();
+          return jsonResponse({ code: 'OK', message: 'success', request_id: 'r1', data: { items: [detail] } });
+        }
+        if (url.endsWith('/items/prop_align_1') && method === 'GET') {
+          return jsonResponse({ code: 'OK', message: 'success', request_id: 'r2', data: makeDetail() });
+        }
+        if (url.endsWith('/items/prop_align_1/draft') && method === 'PATCH') {
+          const body = JSON.parse(String(init?.body ?? '{}'));
+          currentRevision += 1;
+          currentStatus = 'pending_review';
+          if (body.clarifications?.amb_amt) {
+            clarifiedCandidate = body.clarifications.amb_amt;
+          }
+          const formDoc = body.files?.[0]?.structured_doc;
+          if (formDoc?.concepts?.[0]?.display_name) {
+            currentDisplayName = formDoc.concepts[0].display_name;
+          }
+          return jsonResponse({ code: 'OK', message: 'draft_updated', request_id: 'r3', data: makeDetail() });
+        }
+        if (url.endsWith('/items/prop_align_1/decide') && method === 'POST') {
+          const body = JSON.parse(String(init?.body ?? '{}'));
+          if (body.action === 'approve' && !clarifiedCandidate) {
+            return jsonResponse(
+              {
+                code: 'CLARIFICATION_REQUIRED',
+                message: 'Ambiguous alignment candidates must be clarified before approving',
+                request_id: 'r_err',
+              },
+              409,
+            );
+          }
+          currentStatus = body.action === 'approve' ? 'approved' : 'rejected';
+          decisions = [
+            ...decisions,
+            {
+              decision_id: `ddec_${decisions.length + 1}`,
+              revision: currentRevision,
+              action: body.action,
+              reviewer_user_id: 'usr_admin',
+              reviewer_username: 'ops-admin',
+              comment: body.comment ?? '',
+              manifest_sha256: `manifest_rev_${currentRevision}`,
+              base_commits: { 'ontology/align.yaml': 'commit_1' },
+              created_at: '2026-12-14T10:05:00Z',
+            },
+          ];
+          return jsonResponse({ code: 'OK', message: 'decision_recorded', request_id: 'r4', data: makeDetail() });
+        }
+        if (url.endsWith('/items/prop_align_1/reopen') && method === 'POST') {
+          currentRevision += 1;
+          currentStatus = 'pending_review';
+          decisions = [
+            ...decisions,
+            {
+              decision_id: `ddec_${decisions.length + 1}`,
+              revision: currentRevision - 1,
+              action: 'reopen',
+              reviewer_user_id: 'usr_admin',
+              reviewer_username: 'ops-admin',
+              comment: '重新开放审校',
+              manifest_sha256: `manifest_rev_${currentRevision - 1}`,
+              base_commits: { 'ontology/align.yaml': 'commit_1' },
+              created_at: '2026-12-14T10:07:00Z',
+            },
+          ];
+          return jsonResponse({ code: 'OK', message: 'proposal_reopened', request_id: 'r5', data: makeDetail() });
+        }
+        return jsonResponse({ code: 'NOT_FOUND', message: url }, 404);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const user = userEvent.setup();
+      render(<DistillationReviewPanel project={WAREHOUSE_PROJECT} subView="alignment" />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId('distill-field-pairs')).toBeInTheDocument();
+      });
+
+      // Attempt approve before clarification -> 409 CLARIFICATION_REQUIRED banner
+      await user.click(screen.getByTestId('btn-distill-approve'));
+      await waitFor(() => {
+        expect(screen.getByTestId('distill-action-error')).toHaveTextContent('CLARIFICATION_REQUIRED');
+      });
+
+      // Switch to Form mode, update display_name, clarify ambiguous field, save rev 2
+      await user.click(screen.getByTestId('btn-mode-form'));
+      const displayInput = screen.getByTestId('input-distill-form-display-name');
+      await user.clear(displayInput);
+      await user.type(displayInput, '净额对齐指标');
+      await user.selectOptions(screen.getByTestId('clarify-select-amb_amt'), 'orders.net_amt');
+      await user.click(screen.getByTestId('btn-distill-save-draft'));
+
+      await waitFor(() => {
+        expect(screen.getByTestId('detail-current-revision')).toHaveTextContent('rev 2');
+      });
+
+      // Approve now succeeds without Git writes
+      await user.click(screen.getByTestId('btn-distill-approve'));
+      await waitFor(() => {
+        expect(screen.getByTestId('detail-status')).toHaveTextContent('approved');
+      });
+
+      // Reopen to rev 3, then reject
+      await user.click(screen.getByTestId('btn-distill-reopen'));
+      await waitFor(() => {
+        expect(screen.getByTestId('detail-current-revision')).toHaveTextContent('rev 3');
+        expect(screen.getByTestId('detail-status')).toHaveTextContent('pending_review');
+      });
+
+      await user.type(screen.getByTestId('distill-review-comment'), '需要补充注释');
+      await user.click(screen.getByTestId('btn-distill-reject'));
+      await waitFor(() => {
+        expect(screen.getByTestId('detail-status')).toHaveTextContent('rejected');
+      });
+    },
+    15000,
+  );
+});

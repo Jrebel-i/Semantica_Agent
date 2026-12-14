@@ -1121,8 +1121,10 @@ def create_zone_c_draft(
         )
 
         proposal_id = f"prop_{uuid4().hex[:12]}"
+        draft_id = f"drf_{uuid4().hex[:14]}"
+        base_commit = existing_file.commit_sha if existing_file else payload.base_commit
         draft = ZoneCDraft(
-            draft_id=f"drf_{uuid4().hex[:14]}",
+            draft_id=draft_id,
             proposal_id=proposal_id,
             revision=1,
             project_id=project_id,
@@ -1130,7 +1132,7 @@ def create_zone_c_draft(
             operation=payload.operation,
             layer=val.layer,
             template_version=val.template_version,
-            base_commit=existing_file.commit_sha if existing_file else payload.base_commit,
+            base_commit=base_commit,
             yaml_content=canonical_yaml,
             content_sha256=content_sha,
             diff_text=diff_text,
@@ -1145,6 +1147,30 @@ def create_zone_c_draft(
             updated_at=ts,
         )
         session.add(draft)
+        session.flush()
+        from semantica_agent.modules.distillation.usecases import (
+            register_manual_zone_c_draft_proposal,
+        )
+
+        register_manual_zone_c_draft_proposal(
+            session,
+            project=project,
+            actor=actor,
+            request_id=request_id,
+            now=ts,
+            proposal_id=proposal_id,
+            draft_id=draft_id,
+            file_path=norm_path,
+            operation=payload.operation,
+            layer=val.layer,
+            template_version=val.template_version,
+            base_commit=base_commit,
+            canonical_yaml=canonical_yaml,
+            structured_doc=val.structured_doc or {},
+            content_sha256=content_sha,
+            diff_text=diff_text,
+            commit_message=payload.commit_message,
+        )
         _record_audit(
             session,
             action="zone_c_draft_created",

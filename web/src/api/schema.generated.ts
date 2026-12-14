@@ -376,6 +376,126 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/distillation/{project_id}/items": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Distillation Queue Items
+         * @description List review queue items for a project with optional source/status filters.
+         */
+        get: operations["get_distillation_queue_items_api_v1_distillation__project_id__items_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/distillation/{project_id}/items/{proposal_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Distillation Queue Item Detail
+         * @description Inspect full multi-file diffs, manifest hash, base commits, and review history.
+         */
+        get: operations["get_distillation_queue_item_detail_api_v1_distillation__project_id__items__proposal_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/distillation/{project_id}/items/{proposal_id}/decide": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Distillation Queue Item Decide
+         * @description Approve or reject the current revision without performing Zone C Git writes.
+         */
+        post: operations["post_distillation_queue_item_decide_api_v1_distillation__project_id__items__proposal_id__decide_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/distillation/{project_id}/items/{proposal_id}/draft": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Patch Distillation Queue Item Draft
+         * @description Edit draft files/clarifications, validate atomically, and bump revision.
+         */
+        patch: operations["patch_distillation_queue_item_draft_api_v1_distillation__project_id__items__proposal_id__draft_patch"];
+        trace?: never;
+    };
+    "/api/v1/distillation/{project_id}/items/{proposal_id}/reopen": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Distillation Queue Item Reopen
+         * @description Reopen a decided proposal into revision + 1 as pending_review.
+         */
+        post: operations["post_distillation_queue_item_reopen_api_v1_distillation__project_id__items__proposal_id__reopen_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/distillation/{project_id}/proposals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Distillation Proposal
+         * @description Create a manual or b_zone_alignment review proposal.
+         */
+        post: operations["post_distillation_proposal_api_v1_distillation__project_id__proposals_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/iam/dingtalk-grants": {
         parameters: {
             query?: never;
@@ -1266,6 +1386,20 @@ export interface components {
             /** Username */
             username: string;
         };
+        /**
+         * AmbiguousCandidateInput
+         * @description Alignment ambiguity item requiring explicit operator clarification before approval.
+         */
+        AmbiguousCandidateInput: {
+            /** Candidates */
+            candidates: string[];
+            /** Item Id */
+            item_id: string;
+            /** Old Field */
+            old_field: string;
+            /** Selected Candidate */
+            selected_candidate?: string | null;
+        };
         /** ApiEnvelope[AdminLoginData] */
         ApiEnvelope_AdminLoginData_: {
             /** Code */
@@ -1355,6 +1489,30 @@ export interface components {
             /** Code */
             code: string;
             data?: components["schemas"]["DingTalkStartData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[DistillationItemsListData] */
+        ApiEnvelope_DistillationItemsListData_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["DistillationItemsListData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[DistillationProposalDetail] */
+        ApiEnvelope_DistillationProposalDetail_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["DistillationProposalDetail"] | null;
             /** Message */
             message: string;
             /** Request Id */
@@ -2072,6 +2230,37 @@ export interface components {
             type: "warehouse" | "knowledge_only";
         };
         /**
+         * CreateProposalRequest
+         * @description Payload to register a manual or b_zone_alignment review proposal.
+         */
+        CreateProposalRequest: {
+            /** Ambiguous Candidates */
+            ambiguous_candidates?: components["schemas"]["AmbiguousCandidateInput"][];
+            /** Clarifications */
+            clarifications?: {
+                [key: string]: string;
+            };
+            /** Evidence Refs */
+            evidence_refs?: string[];
+            /** Field Pairs */
+            field_pairs?: components["schemas"]["FieldPairInput"][];
+            /** Files */
+            files: components["schemas"]["FileChangeInput"][];
+            /**
+             * Source
+             * @default manual
+             * @enum {string}
+             */
+            source: "conversation" | "coldstart" | "correction" | "gaps" | "manual" | "b_zone_alignment";
+            /**
+             * Summary
+             * @default
+             */
+            summary: string;
+            /** Title */
+            title: string;
+        };
+        /**
          * CreateRoleInput
          * @description Payload for POST /api/v1/iam/roles.
          */
@@ -2247,6 +2436,26 @@ export interface components {
             verified_count: number;
         };
         /**
+         * DecideProposalRequest
+         * @description Approve or reject the current revision without performing any Zone C Git writes.
+         */
+        DecideProposalRequest: {
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "approve" | "reject";
+            /**
+             * Comment
+             * @default
+             */
+            comment: string;
+            /** Expected Manifest Sha256 */
+            expected_manifest_sha256?: string | null;
+            /** Expected Revision */
+            expected_revision: number;
+        };
+        /**
          * DeletePersonalSkillData
          * @description Response payload for DELETE /api/v1/me/skills/{skill_id}.
          */
@@ -2307,6 +2516,150 @@ export interface components {
             redirect_uri: string;
             /** State */
             state: string;
+        };
+        /**
+         * DistillationItemsListData
+         * @description Envelope payload for listing review queue items in a project.
+         */
+        DistillationItemsListData: {
+            /** Items */
+            items: components["schemas"]["DistillationProposalSummary"][];
+        };
+        /**
+         * DistillationProposalDetail
+         * @description Full inspection view for S11 human review workbench.
+         */
+        DistillationProposalDetail: {
+            /** Affected Metrics */
+            affected_metrics: string[];
+            /** Ambiguous Candidates */
+            ambiguous_candidates: {
+                [key: string]: unknown;
+            }[];
+            /** Approved At */
+            approved_at: string | null;
+            /** Approved By Username */
+            approved_by_username: string | null;
+            /** Approved Revision */
+            approved_revision: number | null;
+            /** Base Commits */
+            base_commits: {
+                [key: string]: string | null;
+            };
+            /** Clarifications */
+            clarifications: {
+                [key: string]: string;
+            };
+            /** Created At */
+            created_at: string;
+            /** Created By User Id */
+            created_by_user_id: string;
+            /** Created By Username */
+            created_by_username: string;
+            /** Current Revision */
+            current_revision: number;
+            /** Decisions */
+            decisions: components["schemas"]["ProposalDecisionRecord"][];
+            /** Evidence Refs */
+            evidence_refs: string[];
+            /** Field Pairs */
+            field_pairs: {
+                [key: string]: unknown;
+            }[];
+            /** File Count */
+            file_count: number;
+            /** File Paths */
+            file_paths: string[];
+            /** Files */
+            files: components["schemas"]["ProposalFileSnapshot"][];
+            /** Linked Draft Id */
+            linked_draft_id: string | null;
+            /** Manifest Sha256 */
+            manifest_sha256: string;
+            /** Project Id */
+            project_id: string;
+            /** Proposal Id */
+            proposal_id: string;
+            /** Rejected At */
+            rejected_at: string | null;
+            /** Rejected By Username */
+            rejected_by_username: string | null;
+            /** Rejected Reason */
+            rejected_reason: string | null;
+            /** Rejected Revision */
+            rejected_revision: number | null;
+            /** Revisions */
+            revisions: components["schemas"]["ProposalRevisionSummary"][];
+            /** Source */
+            source: string;
+            /** Status */
+            status: string;
+            /** Summary */
+            summary: string;
+            /** Title */
+            title: string;
+            /** Unresolved Ambiguities Count */
+            unresolved_ambiguities_count: number;
+            /** Updated At */
+            updated_at: string;
+        };
+        /**
+         * DistillationProposalSummary
+         * @description Queue card representation of a distillation review proposal.
+         */
+        DistillationProposalSummary: {
+            /** Affected Metrics */
+            affected_metrics: string[];
+            /** Approved At */
+            approved_at: string | null;
+            /** Approved By Username */
+            approved_by_username: string | null;
+            /** Approved Revision */
+            approved_revision: number | null;
+            /** Base Commits */
+            base_commits: {
+                [key: string]: string | null;
+            };
+            /** Created At */
+            created_at: string;
+            /** Created By User Id */
+            created_by_user_id: string;
+            /** Created By Username */
+            created_by_username: string;
+            /** Current Revision */
+            current_revision: number;
+            /** File Count */
+            file_count: number;
+            /** File Paths */
+            file_paths: string[];
+            /** Linked Draft Id */
+            linked_draft_id: string | null;
+            /** Manifest Sha256 */
+            manifest_sha256: string;
+            /** Project Id */
+            project_id: string;
+            /** Proposal Id */
+            proposal_id: string;
+            /** Rejected At */
+            rejected_at: string | null;
+            /** Rejected By Username */
+            rejected_by_username: string | null;
+            /** Rejected Reason */
+            rejected_reason: string | null;
+            /** Rejected Revision */
+            rejected_revision: number | null;
+            /** Source */
+            source: string;
+            /** Status */
+            status: string;
+            /** Summary */
+            summary: string;
+            /** Title */
+            title: string;
+            /** Unresolved Ambiguities Count */
+            unresolved_ambiguities_count: number;
+            /** Updated At */
+            updated_at: string;
         };
         /**
          * DocumentLineItem
@@ -2555,6 +2908,46 @@ export interface components {
             project_type: string;
             /** Total */
             total: number;
+        };
+        /**
+         * FieldPairInput
+         * @description Old/new physical or semantic field pair for alignment inspection.
+         */
+        FieldPairInput: {
+            /** New Field */
+            new_field: string;
+            /** Old Field */
+            old_field: string;
+            /**
+             * Status
+             * @default matched
+             */
+            status: string;
+            /**
+             * Target Asset
+             * @default
+             */
+            target_asset: string;
+        };
+        /**
+         * FileChangeInput
+         * @description Single file change submitted via Form (`structured_doc`) or YAML (`yaml_content`).
+         */
+        FileChangeInput: {
+            /** File Path */
+            file_path: string;
+            /**
+             * Operation
+             * @default update
+             * @enum {string}
+             */
+            operation: "create" | "update";
+            /** Structured Doc */
+            structured_doc?: {
+                [key: string]: unknown;
+            } | null;
+            /** Yaml Content */
+            yaml_content?: string | null;
         };
         /**
          * GrantUserAccessInput
@@ -2949,6 +3342,31 @@ export interface components {
             total_pages: number;
         };
         /**
+         * PatchDraftRequest
+         * @description Save an edited draft revision via Form or YAML with optimistic revision concurrency.
+         */
+        PatchDraftRequest: {
+            /** Clarifications */
+            clarifications?: {
+                [key: string]: string;
+            } | null;
+            /** Expected Revision */
+            expected_revision: number;
+            /** Field Pairs */
+            field_pairs?: components["schemas"]["FieldPairInput"][] | null;
+            /** Files */
+            files?: components["schemas"]["FileChangeInput"][] | null;
+            /** Summary */
+            summary?: string | null;
+            /**
+             * Summary Note
+             * @default
+             */
+            summary_note: string;
+            /** Title */
+            title?: string | null;
+        };
+        /**
          * PermissionCatalogItem
          * @description Human-readable metadata for each canonical permission code from Contracts §1.3.
          */
@@ -3240,6 +3658,82 @@ export interface components {
             project_id: string;
         };
         /**
+         * ProposalDecisionRecord
+         * @description Immutable review decision log entry.
+         */
+        ProposalDecisionRecord: {
+            /** Action */
+            action: string;
+            /** Base Commits */
+            base_commits: {
+                [key: string]: string | null;
+            };
+            /** Comment */
+            comment: string;
+            /** Created At */
+            created_at: string;
+            /** Decision Id */
+            decision_id: string;
+            /** Manifest Sha256 */
+            manifest_sha256: string;
+            /** Reviewer User Id */
+            reviewer_user_id: string;
+            /** Reviewer Username */
+            reviewer_username: string;
+            /** Revision */
+            revision: number;
+        };
+        /**
+         * ProposalFileSnapshot
+         * @description Validated file entry inside a revision snapshot.
+         */
+        ProposalFileSnapshot: {
+            /** Base Commit */
+            base_commit: string | null;
+            /** Content Sha256 */
+            content_sha256: string;
+            /** Diff Text */
+            diff_text: string;
+            /** File Path */
+            file_path: string;
+            /** Layer */
+            layer: string;
+            /** Operation */
+            operation: string;
+            /** Structured Doc */
+            structured_doc: {
+                [key: string]: unknown;
+            };
+            /** Template Version */
+            template_version: number;
+            /** Yaml Content */
+            yaml_content: string;
+        };
+        /**
+         * ProposalRevisionSummary
+         * @description Summary of one historical revision.
+         */
+        ProposalRevisionSummary: {
+            /** Base Commits */
+            base_commits: {
+                [key: string]: string | null;
+            };
+            /** Created At */
+            created_at: string;
+            /** Edited By User Id */
+            edited_by_user_id: string;
+            /** Edited By Username */
+            edited_by_username: string;
+            /** Manifest Sha256 */
+            manifest_sha256: string;
+            /** Revision */
+            revision: number;
+            /** Revision Id */
+            revision_id: string;
+            /** Summary Note */
+            summary_note: string;
+        };
+        /**
          * ProvisionStepState
          * @description Per-step provisioning status for resumable project creation.
          */
@@ -3352,6 +3846,19 @@ export interface components {
             recovered_job_ids: string[];
             /** Requeued Expired */
             requeued_expired: number;
+        };
+        /**
+         * ReopenProposalRequest
+         * @description Reopen an approved or rejected proposal into revision + 1 as pending_review.
+         */
+        ReopenProposalRequest: {
+            /**
+             * Comment
+             * @default
+             */
+            comment: string;
+            /** Expected Revision */
+            expected_revision?: number | null;
         };
         /**
          * ResumeDtbPullBatchInput
@@ -5207,6 +5714,215 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_DtbPullBatchItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_distillation_queue_items_api_v1_distillation__project_id__items_get: {
+        parameters: {
+            query?: {
+                source?: string | null;
+                status?: string | null;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_DistillationItemsListData_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_distillation_queue_item_detail_api_v1_distillation__project_id__items__proposal_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                proposal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_DistillationProposalDetail_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_distillation_queue_item_decide_api_v1_distillation__project_id__items__proposal_id__decide_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                proposal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DecideProposalRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_DistillationProposalDetail_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    patch_distillation_queue_item_draft_api_v1_distillation__project_id__items__proposal_id__draft_patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                proposal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PatchDraftRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_DistillationProposalDetail_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_distillation_queue_item_reopen_api_v1_distillation__project_id__items__proposal_id__reopen_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                proposal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReopenProposalRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_DistillationProposalDetail_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_distillation_proposal_api_v1_distillation__project_id__proposals_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateProposalRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_DistillationProposalDetail_"];
                 };
             };
             /** @description Validation Error */

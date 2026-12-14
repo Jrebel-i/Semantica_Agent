@@ -62,6 +62,49 @@
         "title": "AdminLoginInput",
         "type": "object"
       },
+      "AmbiguousCandidateInput": {
+        "description": "Alignment ambiguity item requiring explicit operator clarification before approval.",
+        "properties": {
+          "candidates": {
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "title": "Candidates",
+            "type": "array"
+          },
+          "item_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Item Id",
+            "type": "string"
+          },
+          "old_field": {
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Old Field",
+            "type": "string"
+          },
+          "selected_candidate": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Selected Candidate"
+          }
+        },
+        "required": [
+          "item_id",
+          "old_field",
+          "candidates"
+        ],
+        "title": "AmbiguousCandidateInput",
+        "type": "object"
+      },
       "ApiEnvelope_AdminLoginData_": {
         "properties": {
           "code": {
@@ -412,6 +455,94 @@
           "request_id"
         ],
         "title": "ApiEnvelope[DingTalkStartData]",
+        "type": "object"
+      },
+      "ApiEnvelope_DistillationItemsListData_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DistillationItemsListData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[DistillationItemsListData]",
+        "type": "object"
+      },
+      "ApiEnvelope_DistillationProposalDetail_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DistillationProposalDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[DistillationProposalDetail]",
         "type": "object"
       },
       "ApiEnvelope_DtbPullBatchItem_": {
@@ -2762,6 +2893,77 @@
         "title": "CreateProjectInput",
         "type": "object"
       },
+      "CreateProposalRequest": {
+        "description": "Payload to register a manual or b_zone_alignment review proposal.",
+        "properties": {
+          "ambiguous_candidates": {
+            "items": {
+              "$ref": "#/components/schemas/AmbiguousCandidateInput"
+            },
+            "title": "Ambiguous Candidates",
+            "type": "array"
+          },
+          "clarifications": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Clarifications",
+            "type": "object"
+          },
+          "evidence_refs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Evidence Refs",
+            "type": "array"
+          },
+          "field_pairs": {
+            "items": {
+              "$ref": "#/components/schemas/FieldPairInput"
+            },
+            "title": "Field Pairs",
+            "type": "array"
+          },
+          "files": {
+            "items": {
+              "$ref": "#/components/schemas/FileChangeInput"
+            },
+            "minItems": 1,
+            "title": "Files",
+            "type": "array"
+          },
+          "source": {
+            "default": "manual",
+            "enum": [
+              "conversation",
+              "coldstart",
+              "correction",
+              "gaps",
+              "manual",
+              "b_zone_alignment"
+            ],
+            "title": "Source",
+            "type": "string"
+          },
+          "summary": {
+            "default": "",
+            "title": "Summary",
+            "type": "string"
+          },
+          "title": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "files"
+        ],
+        "title": "CreateProposalRequest",
+        "type": "object"
+      },
       "CreateRoleInput": {
         "description": "Payload for POST /api/v1/iam/roles.",
         "properties": {
@@ -3198,6 +3400,46 @@
         "title": "CredentialRotationRunData",
         "type": "object"
       },
+      "DecideProposalRequest": {
+        "description": "Approve or reject the current revision without performing any Zone C Git writes.",
+        "properties": {
+          "action": {
+            "enum": [
+              "approve",
+              "reject"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "comment": {
+            "default": "",
+            "title": "Comment",
+            "type": "string"
+          },
+          "expected_manifest_sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Manifest Sha256"
+          },
+          "expected_revision": {
+            "minimum": 1.0,
+            "title": "Expected Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "action",
+          "expected_revision"
+        ],
+        "title": "DecideProposalRequest",
+        "type": "object"
+      },
       "DeletePersonalSkillData": {
         "description": "Response payload for DELETE /api/v1/me/skills/{skill_id}.",
         "properties": {
@@ -3371,6 +3613,493 @@
           "expires_at_utc"
         ],
         "title": "DingTalkStartData",
+        "type": "object"
+      },
+      "DistillationItemsListData": {
+        "description": "Envelope payload for listing review queue items in a project.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/DistillationProposalSummary"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "DistillationItemsListData",
+        "type": "object"
+      },
+      "DistillationProposalDetail": {
+        "description": "Full inspection view for S11 human review workbench.",
+        "properties": {
+          "affected_metrics": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Affected Metrics",
+            "type": "array"
+          },
+          "ambiguous_candidates": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Ambiguous Candidates",
+            "type": "array"
+          },
+          "approved_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Approved At"
+          },
+          "approved_by_username": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Approved By Username"
+          },
+          "approved_revision": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Approved Revision"
+          },
+          "base_commits": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "title": "Base Commits",
+            "type": "object"
+          },
+          "clarifications": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Clarifications",
+            "type": "object"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "created_by_user_id": {
+            "title": "Created By User Id",
+            "type": "string"
+          },
+          "created_by_username": {
+            "title": "Created By Username",
+            "type": "string"
+          },
+          "current_revision": {
+            "title": "Current Revision",
+            "type": "integer"
+          },
+          "decisions": {
+            "items": {
+              "$ref": "#/components/schemas/ProposalDecisionRecord"
+            },
+            "title": "Decisions",
+            "type": "array"
+          },
+          "evidence_refs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Evidence Refs",
+            "type": "array"
+          },
+          "field_pairs": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Field Pairs",
+            "type": "array"
+          },
+          "file_count": {
+            "title": "File Count",
+            "type": "integer"
+          },
+          "file_paths": {
+            "items": {
+              "type": "string"
+            },
+            "title": "File Paths",
+            "type": "array"
+          },
+          "files": {
+            "items": {
+              "$ref": "#/components/schemas/ProposalFileSnapshot"
+            },
+            "title": "Files",
+            "type": "array"
+          },
+          "linked_draft_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Linked Draft Id"
+          },
+          "manifest_sha256": {
+            "title": "Manifest Sha256",
+            "type": "string"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "proposal_id": {
+            "title": "Proposal Id",
+            "type": "string"
+          },
+          "rejected_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rejected At"
+          },
+          "rejected_by_username": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rejected By Username"
+          },
+          "rejected_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rejected Reason"
+          },
+          "rejected_revision": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rejected Revision"
+          },
+          "revisions": {
+            "items": {
+              "$ref": "#/components/schemas/ProposalRevisionSummary"
+            },
+            "title": "Revisions",
+            "type": "array"
+          },
+          "source": {
+            "title": "Source",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "summary": {
+            "title": "Summary",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "unresolved_ambiguities_count": {
+            "title": "Unresolved Ambiguities Count",
+            "type": "integer"
+          },
+          "updated_at": {
+            "title": "Updated At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "proposal_id",
+          "project_id",
+          "source",
+          "status",
+          "current_revision",
+          "title",
+          "summary",
+          "linked_draft_id",
+          "manifest_sha256",
+          "base_commits",
+          "file_count",
+          "file_paths",
+          "affected_metrics",
+          "unresolved_ambiguities_count",
+          "created_by_user_id",
+          "created_by_username",
+          "approved_revision",
+          "approved_by_username",
+          "approved_at",
+          "rejected_revision",
+          "rejected_by_username",
+          "rejected_reason",
+          "rejected_at",
+          "created_at",
+          "updated_at",
+          "evidence_refs",
+          "field_pairs",
+          "ambiguous_candidates",
+          "clarifications",
+          "files",
+          "revisions",
+          "decisions"
+        ],
+        "title": "DistillationProposalDetail",
+        "type": "object"
+      },
+      "DistillationProposalSummary": {
+        "description": "Queue card representation of a distillation review proposal.",
+        "properties": {
+          "affected_metrics": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Affected Metrics",
+            "type": "array"
+          },
+          "approved_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Approved At"
+          },
+          "approved_by_username": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Approved By Username"
+          },
+          "approved_revision": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Approved Revision"
+          },
+          "base_commits": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "title": "Base Commits",
+            "type": "object"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "created_by_user_id": {
+            "title": "Created By User Id",
+            "type": "string"
+          },
+          "created_by_username": {
+            "title": "Created By Username",
+            "type": "string"
+          },
+          "current_revision": {
+            "title": "Current Revision",
+            "type": "integer"
+          },
+          "file_count": {
+            "title": "File Count",
+            "type": "integer"
+          },
+          "file_paths": {
+            "items": {
+              "type": "string"
+            },
+            "title": "File Paths",
+            "type": "array"
+          },
+          "linked_draft_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Linked Draft Id"
+          },
+          "manifest_sha256": {
+            "title": "Manifest Sha256",
+            "type": "string"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "proposal_id": {
+            "title": "Proposal Id",
+            "type": "string"
+          },
+          "rejected_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rejected At"
+          },
+          "rejected_by_username": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rejected By Username"
+          },
+          "rejected_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rejected Reason"
+          },
+          "rejected_revision": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rejected Revision"
+          },
+          "source": {
+            "title": "Source",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "summary": {
+            "title": "Summary",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "unresolved_ambiguities_count": {
+            "title": "Unresolved Ambiguities Count",
+            "type": "integer"
+          },
+          "updated_at": {
+            "title": "Updated At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "proposal_id",
+          "project_id",
+          "source",
+          "status",
+          "current_revision",
+          "title",
+          "summary",
+          "linked_draft_id",
+          "manifest_sha256",
+          "base_commits",
+          "file_count",
+          "file_paths",
+          "affected_metrics",
+          "unresolved_ambiguities_count",
+          "created_by_user_id",
+          "created_by_username",
+          "approved_revision",
+          "approved_by_username",
+          "approved_at",
+          "rejected_revision",
+          "rejected_by_username",
+          "rejected_reason",
+          "rejected_at",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "DistillationProposalSummary",
         "type": "object"
       },
       "DocumentLineItem": {
@@ -4032,6 +4761,87 @@
           "page_size"
         ],
         "title": "DtbPullOverviewData",
+        "type": "object"
+      },
+      "FieldPairInput": {
+        "description": "Old/new physical or semantic field pair for alignment inspection.",
+        "properties": {
+          "new_field": {
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "New Field",
+            "type": "string"
+          },
+          "old_field": {
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Old Field",
+            "type": "string"
+          },
+          "status": {
+            "default": "matched",
+            "title": "Status",
+            "type": "string"
+          },
+          "target_asset": {
+            "default": "",
+            "title": "Target Asset",
+            "type": "string"
+          }
+        },
+        "required": [
+          "old_field",
+          "new_field"
+        ],
+        "title": "FieldPairInput",
+        "type": "object"
+      },
+      "FileChangeInput": {
+        "description": "Single file change submitted via Form (`structured_doc`) or YAML (`yaml_content`).",
+        "properties": {
+          "file_path": {
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "File Path",
+            "type": "string"
+          },
+          "operation": {
+            "default": "update",
+            "enum": [
+              "create",
+              "update"
+            ],
+            "title": "Operation",
+            "type": "string"
+          },
+          "structured_doc": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Structured Doc"
+          },
+          "yaml_content": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Yaml Content"
+          }
+        },
+        "required": [
+          "file_path"
+        ],
+        "title": "FileChangeInput",
         "type": "object"
       },
       "GrantUserAccessInput": {
@@ -5051,6 +5861,92 @@
         "title": "PaginatedData[ZoneCFileSummary]",
         "type": "object"
       },
+      "PatchDraftRequest": {
+        "description": "Save an edited draft revision via Form or YAML with optimistic revision concurrency.",
+        "properties": {
+          "clarifications": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Clarifications"
+          },
+          "expected_revision": {
+            "minimum": 1.0,
+            "title": "Expected Revision",
+            "type": "integer"
+          },
+          "field_pairs": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/FieldPairInput"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Field Pairs"
+          },
+          "files": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/FileChangeInput"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Files"
+          },
+          "summary": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Summary"
+          },
+          "summary_note": {
+            "default": "",
+            "title": "Summary Note",
+            "type": "string"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          }
+        },
+        "required": [
+          "expected_revision"
+        ],
+        "title": "PatchDraftRequest",
+        "type": "object"
+      },
       "PermissionCatalogItem": {
         "description": "Human-readable metadata for each canonical permission code from Contracts \u00a71.3.",
         "properties": {
@@ -5787,6 +6683,191 @@
         "title": "ProjectMembersData",
         "type": "object"
       },
+      "ProposalDecisionRecord": {
+        "description": "Immutable review decision log entry.",
+        "properties": {
+          "action": {
+            "title": "Action",
+            "type": "string"
+          },
+          "base_commits": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "title": "Base Commits",
+            "type": "object"
+          },
+          "comment": {
+            "title": "Comment",
+            "type": "string"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "decision_id": {
+            "title": "Decision Id",
+            "type": "string"
+          },
+          "manifest_sha256": {
+            "title": "Manifest Sha256",
+            "type": "string"
+          },
+          "reviewer_user_id": {
+            "title": "Reviewer User Id",
+            "type": "string"
+          },
+          "reviewer_username": {
+            "title": "Reviewer Username",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "decision_id",
+          "revision",
+          "action",
+          "reviewer_user_id",
+          "reviewer_username",
+          "comment",
+          "manifest_sha256",
+          "base_commits",
+          "created_at"
+        ],
+        "title": "ProposalDecisionRecord",
+        "type": "object"
+      },
+      "ProposalFileSnapshot": {
+        "description": "Validated file entry inside a revision snapshot.",
+        "properties": {
+          "base_commit": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base Commit"
+          },
+          "content_sha256": {
+            "title": "Content Sha256",
+            "type": "string"
+          },
+          "diff_text": {
+            "title": "Diff Text",
+            "type": "string"
+          },
+          "file_path": {
+            "title": "File Path",
+            "type": "string"
+          },
+          "layer": {
+            "title": "Layer",
+            "type": "string"
+          },
+          "operation": {
+            "title": "Operation",
+            "type": "string"
+          },
+          "structured_doc": {
+            "additionalProperties": true,
+            "title": "Structured Doc",
+            "type": "object"
+          },
+          "template_version": {
+            "title": "Template Version",
+            "type": "integer"
+          },
+          "yaml_content": {
+            "title": "Yaml Content",
+            "type": "string"
+          }
+        },
+        "required": [
+          "file_path",
+          "operation",
+          "layer",
+          "template_version",
+          "base_commit",
+          "yaml_content",
+          "structured_doc",
+          "content_sha256",
+          "diff_text"
+        ],
+        "title": "ProposalFileSnapshot",
+        "type": "object"
+      },
+      "ProposalRevisionSummary": {
+        "description": "Summary of one historical revision.",
+        "properties": {
+          "base_commits": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "title": "Base Commits",
+            "type": "object"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "edited_by_user_id": {
+            "title": "Edited By User Id",
+            "type": "string"
+          },
+          "edited_by_username": {
+            "title": "Edited By Username",
+            "type": "string"
+          },
+          "manifest_sha256": {
+            "title": "Manifest Sha256",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "revision_id": {
+            "title": "Revision Id",
+            "type": "string"
+          },
+          "summary_note": {
+            "title": "Summary Note",
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision_id",
+          "revision",
+          "manifest_sha256",
+          "base_commits",
+          "summary_note",
+          "edited_by_user_id",
+          "edited_by_username",
+          "created_at"
+        ],
+        "title": "ProposalRevisionSummary",
+        "type": "object"
+      },
       "ProvisionStepState": {
         "description": "Per-step provisioning status for resumable project creation.",
         "properties": {
@@ -6027,6 +7108,30 @@
           "reconcile_job_ids"
         ],
         "title": "RecoverySummary",
+        "type": "object"
+      },
+      "ReopenProposalRequest": {
+        "description": "Reopen an approved or rejected proposal into revision + 1 as pending_review.",
+        "properties": {
+          "comment": {
+            "default": "",
+            "title": "Comment",
+            "type": "string"
+          },
+          "expected_revision": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Revision"
+          }
+        },
+        "title": "ReopenProposalRequest",
         "type": "object"
       },
       "ResumeDtbPullBatchInput": {
@@ -9971,6 +11076,372 @@
         "summary": "Post Project Dtb Pull Trigger",
         "tags": [
           "zone-b-dtb-pull"
+        ]
+      }
+    },
+    "/api/v1/distillation/{project_id}/items": {
+      "get": {
+        "description": "List review queue items for a project with optional source/status filters.",
+        "operationId": "get_distillation_queue_items_api_v1_distillation__project_id__items_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "source",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Source"
+            }
+          },
+          {
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_DistillationItemsListData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Distillation Queue Items",
+        "tags": [
+          "distillation"
+        ]
+      }
+    },
+    "/api/v1/distillation/{project_id}/items/{proposal_id}": {
+      "get": {
+        "description": "Inspect full multi-file diffs, manifest hash, base commits, and review history.",
+        "operationId": "get_distillation_queue_item_detail_api_v1_distillation__project_id__items__proposal_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "proposal_id",
+            "required": true,
+            "schema": {
+              "title": "Proposal Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_DistillationProposalDetail_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Distillation Queue Item Detail",
+        "tags": [
+          "distillation"
+        ]
+      }
+    },
+    "/api/v1/distillation/{project_id}/items/{proposal_id}/decide": {
+      "post": {
+        "description": "Approve or reject the current revision without performing Zone C Git writes.",
+        "operationId": "post_distillation_queue_item_decide_api_v1_distillation__project_id__items__proposal_id__decide_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "proposal_id",
+            "required": true,
+            "schema": {
+              "title": "Proposal Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DecideProposalRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_DistillationProposalDetail_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Distillation Queue Item Decide",
+        "tags": [
+          "distillation"
+        ]
+      }
+    },
+    "/api/v1/distillation/{project_id}/items/{proposal_id}/draft": {
+      "patch": {
+        "description": "Edit draft files/clarifications, validate atomically, and bump revision.",
+        "operationId": "patch_distillation_queue_item_draft_api_v1_distillation__project_id__items__proposal_id__draft_patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "proposal_id",
+            "required": true,
+            "schema": {
+              "title": "Proposal Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PatchDraftRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_DistillationProposalDetail_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Patch Distillation Queue Item Draft",
+        "tags": [
+          "distillation"
+        ]
+      }
+    },
+    "/api/v1/distillation/{project_id}/items/{proposal_id}/reopen": {
+      "post": {
+        "description": "Reopen a decided proposal into revision + 1 as pending_review.",
+        "operationId": "post_distillation_queue_item_reopen_api_v1_distillation__project_id__items__proposal_id__reopen_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "proposal_id",
+            "required": true,
+            "schema": {
+              "title": "Proposal Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReopenProposalRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_DistillationProposalDetail_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Distillation Queue Item Reopen",
+        "tags": [
+          "distillation"
+        ]
+      }
+    },
+    "/api/v1/distillation/{project_id}/proposals": {
+      "post": {
+        "description": "Create a manual or b_zone_alignment review proposal.",
+        "operationId": "post_distillation_proposal_api_v1_distillation__project_id__proposals_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateProposalRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_DistillationProposalDetail_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Distillation Proposal",
+        "tags": [
+          "distillation"
         ]
       }
     },
