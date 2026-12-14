@@ -22,6 +22,8 @@ from semantica_agent.db.migrate import get_expected_migration_head
 from semantica_agent.modules.iam.router import router as iam_router
 from semantica_agent.modules.iam.usecases import ensure_builtin_roles
 from semantica_agent.modules.jobs.router import router as jobs_router
+from semantica_agent.modules.projects.provisioner import DatabaseBackedStorageProvisioner
+from semantica_agent.modules.projects.router import router as projects_router
 from semantica_agent.modules.system.router import router as system_router
 from semantica_agent.modules.system.usecases import check_readiness, ensure_bootstrap_state
 
@@ -127,6 +129,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
         engine = create_db_engine(resolved_settings.database_url)
         app_instance.state.engine = engine
+        app_instance.state.project_provisioner = DatabaseBackedStorageProvisioner(engine)
         try:
             readiness = check_readiness(
                 engine,
@@ -154,6 +157,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(system_router)
     app.include_router(jobs_router)
     app.include_router(iam_router)
+    app.include_router(projects_router)
     _register_api_and_mcp_fallbacks(app)
     _register_static_spa_routes(app, resolved_settings.static_dir)
 

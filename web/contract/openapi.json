@@ -326,6 +326,94 @@
         "title": "ApiEnvelope[PaginatedData[SystemEventItem]]",
         "type": "object"
       },
+      "ApiEnvelope_ProjectItem_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProjectItem"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[ProjectItem]",
+        "type": "object"
+      },
+      "ApiEnvelope_ProjectListData_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProjectListData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[ProjectListData]",
+        "type": "object"
+      },
       "ApiEnvelope_ReadinessData_": {
         "properties": {
           "code": {
@@ -546,6 +634,133 @@
         "title": "ApiEnvelope[VersionData]",
         "type": "object"
       },
+      "ApiEnvelope_WarehouseOverviewData_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WarehouseOverviewData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[WarehouseOverviewData]",
+        "type": "object"
+      },
+      "CreateProjectInput": {
+        "description": "Payload for POST /api/v1/projects.",
+        "properties": {
+          "default_dialect": {
+            "anyOf": [
+              {
+                "enum": [
+                  "Doris",
+                  "Presto"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Dialect"
+          },
+          "description": {
+            "default": "",
+            "maxLength": 500,
+            "title": "Description",
+            "type": "string"
+          },
+          "dtb_pull_configured": {
+            "default": false,
+            "title": "Dtb Pull Configured",
+            "type": "boolean"
+          },
+          "dtb_pull_secret": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dtb Pull Secret"
+          },
+          "git_repo_url": {
+            "default": "",
+            "maxLength": 512,
+            "title": "Git Repo Url",
+            "type": "string"
+          },
+          "id": {
+            "maxLength": 48,
+            "minLength": 1,
+            "title": "Id",
+            "type": "string"
+          },
+          "initial_members": {
+            "items": {
+              "$ref": "#/components/schemas/InitialMemberInput"
+            },
+            "title": "Initial Members",
+            "type": "array"
+          },
+          "name": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "type": {
+            "enum": [
+              "warehouse",
+              "knowledge_only"
+            ],
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "type"
+        ],
+        "title": "CreateProjectInput",
+        "type": "object"
+      },
       "CreateSystemEventInput": {
         "description": "Validated input for recording an operational system event.",
         "properties": {
@@ -681,6 +896,29 @@
           "server_time_utc"
         ],
         "title": "HealthData",
+        "type": "object"
+      },
+      "InitialMemberInput": {
+        "description": "Initial project membership assignment supplied when creating a project.",
+        "properties": {
+          "role_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Role Id",
+            "type": "string"
+          },
+          "user_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "User Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "user_id",
+          "role_id"
+        ],
+        "title": "InitialMemberInput",
         "type": "object"
       },
       "JobDetailItem": {
@@ -1044,6 +1282,186 @@
         "title": "PaginatedData[SystemEventItem]",
         "type": "object"
       },
+      "ProjectItem": {
+        "description": "Serialized project summary & isolation metadata.",
+        "properties": {
+          "archived_at_utc": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Archived At Utc"
+          },
+          "b_table_count": {
+            "default": 0,
+            "title": "B Table Count",
+            "type": "integer"
+          },
+          "created_at_utc": {
+            "title": "Created At Utc",
+            "type": "string"
+          },
+          "default_dialect": {
+            "anyOf": [
+              {
+                "enum": [
+                  "Doris",
+                  "Presto"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Dialect"
+          },
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "dtb_pull_configured": {
+            "title": "Dtb Pull Configured",
+            "type": "boolean"
+          },
+          "git_head": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Git Head"
+          },
+          "git_repo_url": {
+            "title": "Git Repo Url",
+            "type": "string"
+          },
+          "last_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Error"
+          },
+          "milvus_collection": {
+            "title": "Milvus Collection",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "neo4j_db": {
+            "title": "Neo4J Db",
+            "type": "string"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "provision_state": {
+            "$ref": "#/components/schemas/ProvisionStepState"
+          },
+          "status": {
+            "enum": [
+              "provisioning",
+              "active",
+              "init_failed",
+              "archived"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "type": {
+            "enum": [
+              "warehouse",
+              "knowledge_only"
+            ],
+            "title": "Type",
+            "type": "string"
+          },
+          "updated_at_utc": {
+            "title": "Updated At Utc",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "name",
+          "description",
+          "type",
+          "git_repo_url",
+          "dtb_pull_configured",
+          "neo4j_db",
+          "milvus_collection",
+          "status",
+          "provision_state",
+          "created_at_utc",
+          "updated_at_utc"
+        ],
+        "title": "ProjectItem",
+        "type": "object"
+      },
+      "ProjectListData": {
+        "description": "Response payload for GET /api/v1/projects.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectItem"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total"
+        ],
+        "title": "ProjectListData",
+        "type": "object"
+      },
+      "ProvisionStepState": {
+        "description": "Per-step provisioning status for resumable project creation.",
+        "properties": {
+          "graph_db": {
+            "default": "pending",
+            "enum": [
+              "pending",
+              "done",
+              "failed"
+            ],
+            "title": "Graph Db",
+            "type": "string"
+          },
+          "vector_collection": {
+            "default": "pending",
+            "enum": [
+              "pending",
+              "done",
+              "failed"
+            ],
+            "title": "Vector Collection",
+            "type": "string"
+          }
+        },
+        "title": "ProvisionStepState",
+        "type": "object"
+      },
       "ReadinessChecks": {
         "description": "Per-dependency readiness states.",
         "properties": {
@@ -1399,6 +1817,92 @@
         "title": "SystemEventItem",
         "type": "object"
       },
+      "UpdateProjectInput": {
+        "description": "Payload for PATCH /api/v1/projects/{project_id}.",
+        "properties": {
+          "default_dialect": {
+            "anyOf": [
+              {
+                "enum": [
+                  "Doris",
+                  "Presto"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Dialect"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "dtb_pull_secret": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dtb Pull Secret"
+          },
+          "git_repo_url": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Git Repo Url"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "enum": [
+                  "active",
+                  "archived"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status"
+          }
+        },
+        "title": "UpdateProjectInput",
+        "type": "object"
+      },
       "ValidationError": {
         "properties": {
           "ctx": {
@@ -1501,6 +2005,66 @@
           "server_time_utc"
         ],
         "title": "VersionData",
+        "type": "object"
+      },
+      "WarehouseOverviewData": {
+        "description": "Warehouse-only physical binding summary for active warehouse projects.",
+        "properties": {
+          "b_table_count": {
+            "title": "B Table Count",
+            "type": "integer"
+          },
+          "default_dialect": {
+            "enum": [
+              "Doris",
+              "Presto"
+            ],
+            "title": "Default Dialect",
+            "type": "string"
+          },
+          "dtb_pull_configured": {
+            "title": "Dtb Pull Configured",
+            "type": "boolean"
+          },
+          "git_head": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Git Head"
+          },
+          "milvus_collection": {
+            "title": "Milvus Collection",
+            "type": "string"
+          },
+          "neo4j_db": {
+            "title": "Neo4J Db",
+            "type": "string"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "project_type": {
+            "const": "warehouse",
+            "default": "warehouse",
+            "title": "Project Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "default_dialect",
+          "neo4j_db",
+          "milvus_collection",
+          "dtb_pull_configured",
+          "b_table_count"
+        ],
+        "title": "WarehouseOverviewData",
         "type": "object"
       },
       "WebBuildMeta": {
@@ -1636,6 +2200,248 @@
         "summary": "Get Auth Session",
         "tags": [
           "auth"
+        ]
+      }
+    },
+    "/api/v1/projects": {
+      "get": {
+        "description": "List projects authorized for the authenticated user.",
+        "operationId": "get_projects_api_v1_projects_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_ProjectListData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Projects",
+        "tags": [
+          "projects"
+        ]
+      },
+      "post": {
+        "description": "Create a physically isolated warehouse or pure-knowledge project.",
+        "operationId": "post_project_api_v1_projects_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateProjectInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_ProjectItem_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Project",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}": {
+      "get": {
+        "description": "Fetch a single project's metadata and provisioning state.",
+        "operationId": "get_project_api_v1_projects__project_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_ProjectItem_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Project",
+        "tags": [
+          "projects"
+        ]
+      },
+      "patch": {
+        "description": "Update metadata, archive, or restore an existing project.",
+        "operationId": "patch_project_api_v1_projects__project_id__patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateProjectInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_ProjectItem_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Patch Project",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/provision/retry": {
+      "post": {
+        "description": "Resume incomplete isolated storage provisioning for an `init_failed` project.",
+        "operationId": "post_retry_project_provisioning_api_v1_projects__project_id__provision_retry_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_ProjectItem_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Retry Project Provisioning",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/warehouse-overview": {
+      "get": {
+        "description": "Return physical warehouse bindings for active warehouse projects only.",
+        "operationId": "get_project_warehouse_overview_api_v1_projects__project_id__warehouse_overview_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_WarehouseOverviewData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Project Warehouse Overview",
+        "tags": [
+          "projects"
         ]
       }
     },

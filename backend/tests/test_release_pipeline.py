@@ -239,7 +239,7 @@ def _live_uvicorn_server(
     )
     base_url = f"http://127.0.0.1:{port}"
     try:
-        deadline = time.monotonic() + 15.0
+        deadline = time.monotonic() + 30.0
         while time.monotonic() < deadline:
             if proc.poll() is not None:
                 out = proc.stdout.read() if proc.stdout else ""

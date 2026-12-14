@@ -127,6 +127,16 @@ describe('AuthFlow integration', () => {
             }),
           );
         }
+        if (url.includes('/api/v1/projects')) {
+          return Promise.resolve(
+            jsonResponse({
+              code: 'OK',
+              message: 'success',
+              request_id: 'req_proj_auth_1',
+              data: { items: [], total: 0 },
+            }),
+          );
+        }
         if (url.includes('/api/v1/auth/logout')) {
           return Promise.resolve(
             jsonResponse({

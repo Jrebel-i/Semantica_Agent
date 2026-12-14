@@ -64,6 +64,94 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/projects": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Projects
+         * @description List projects authorized for the authenticated user.
+         */
+        get: operations["get_projects_api_v1_projects_get"];
+        put?: never;
+        /**
+         * Post Project
+         * @description Create a physically isolated warehouse or pure-knowledge project.
+         */
+        post: operations["post_project_api_v1_projects_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Project
+         * @description Fetch a single project's metadata and provisioning state.
+         */
+        get: operations["get_project_api_v1_projects__project_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Patch Project
+         * @description Update metadata, archive, or restore an existing project.
+         */
+        patch: operations["patch_project_api_v1_projects__project_id__patch"];
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/provision/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Retry Project Provisioning
+         * @description Resume incomplete isolated storage provisioning for an `init_failed` project.
+         */
+        post: operations["post_retry_project_provisioning_api_v1_projects__project_id__provision_retry_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/warehouse-overview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Project Warehouse Overview
+         * @description Return physical warehouse bindings for active warehouse projects only.
+         */
+        get: operations["get_project_warehouse_overview_api_v1_projects__project_id__warehouse_overview_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/system/events": {
         parameters: {
             query?: never;
@@ -358,6 +446,30 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[ProjectItem] */
+        ApiEnvelope_ProjectItem_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["ProjectItem"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[ProjectListData] */
+        ApiEnvelope_ProjectListData_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["ProjectListData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[ReadinessData] */
         ApiEnvelope_ReadinessData_: {
             /** Code */
@@ -417,6 +529,54 @@ export interface components {
             request_id: string;
             /** Trace Id */
             trace_id?: string | null;
+        };
+        /** ApiEnvelope[WarehouseOverviewData] */
+        ApiEnvelope_WarehouseOverviewData_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["WarehouseOverviewData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /**
+         * CreateProjectInput
+         * @description Payload for POST /api/v1/projects.
+         */
+        CreateProjectInput: {
+            /** Default Dialect */
+            default_dialect?: ("Doris" | "Presto") | null;
+            /**
+             * Description
+             * @default
+             */
+            description: string;
+            /**
+             * Dtb Pull Configured
+             * @default false
+             */
+            dtb_pull_configured: boolean;
+            /** Dtb Pull Secret */
+            dtb_pull_secret?: string | null;
+            /**
+             * Git Repo Url
+             * @default
+             */
+            git_repo_url: string;
+            /** Id */
+            id: string;
+            /** Initial Members */
+            initial_members?: components["schemas"]["InitialMemberInput"][];
+            /** Name */
+            name: string;
+            /**
+             * Type
+             * @enum {string}
+             */
+            type: "warehouse" | "knowledge_only";
         };
         /**
          * CreateSystemEventInput
@@ -488,6 +648,16 @@ export interface components {
              * @constant
              */
             status: "alive";
+        };
+        /**
+         * InitialMemberInput
+         * @description Initial project membership assignment supplied when creating a project.
+         */
+        InitialMemberInput: {
+            /** Role Id */
+            role_id: string;
+            /** User Id */
+            user_id: string;
         };
         /**
          * JobDetailItem
@@ -624,6 +794,82 @@ export interface components {
             total: number;
             /** Total Pages */
             total_pages: number;
+        };
+        /**
+         * ProjectItem
+         * @description Serialized project summary & isolation metadata.
+         */
+        ProjectItem: {
+            /** Archived At Utc */
+            archived_at_utc?: string | null;
+            /**
+             * B Table Count
+             * @default 0
+             */
+            b_table_count: number;
+            /** Created At Utc */
+            created_at_utc: string;
+            /** Default Dialect */
+            default_dialect?: ("Doris" | "Presto") | null;
+            /** Description */
+            description: string;
+            /** Dtb Pull Configured */
+            dtb_pull_configured: boolean;
+            /** Git Head */
+            git_head?: string | null;
+            /** Git Repo Url */
+            git_repo_url: string;
+            /** Last Error */
+            last_error?: string | null;
+            /** Milvus Collection */
+            milvus_collection: string;
+            /** Name */
+            name: string;
+            /** Neo4J Db */
+            neo4j_db: string;
+            /** Project Id */
+            project_id: string;
+            provision_state: components["schemas"]["ProvisionStepState"];
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "provisioning" | "active" | "init_failed" | "archived";
+            /**
+             * Type
+             * @enum {string}
+             */
+            type: "warehouse" | "knowledge_only";
+            /** Updated At Utc */
+            updated_at_utc: string;
+        };
+        /**
+         * ProjectListData
+         * @description Response payload for GET /api/v1/projects.
+         */
+        ProjectListData: {
+            /** Items */
+            items: components["schemas"]["ProjectItem"][];
+            /** Total */
+            total: number;
+        };
+        /**
+         * ProvisionStepState
+         * @description Per-step provisioning status for resumable project creation.
+         */
+        ProvisionStepState: {
+            /**
+             * Graph Db
+             * @default pending
+             * @enum {string}
+             */
+            graph_db: "pending" | "done" | "failed";
+            /**
+             * Vector Collection
+             * @default pending
+             * @enum {string}
+             */
+            vector_collection: "pending" | "done" | "failed";
         };
         /**
          * ReadinessChecks
@@ -803,6 +1049,24 @@ export interface components {
             /** Title */
             title: string;
         };
+        /**
+         * UpdateProjectInput
+         * @description Payload for PATCH /api/v1/projects/{project_id}.
+         */
+        UpdateProjectInput: {
+            /** Default Dialect */
+            default_dialect?: ("Doris" | "Presto") | null;
+            /** Description */
+            description?: string | null;
+            /** Dtb Pull Secret */
+            dtb_pull_secret?: string | null;
+            /** Git Repo Url */
+            git_repo_url?: string | null;
+            /** Name */
+            name?: string | null;
+            /** Status */
+            status?: ("active" | "archived") | null;
+        };
         /** ValidationError */
         ValidationError: {
             /** Context */
@@ -841,6 +1105,35 @@ export interface components {
             /** Server Time Utc */
             server_time_utc: string;
             web_build?: components["schemas"]["WebBuildMeta"] | null;
+        };
+        /**
+         * WarehouseOverviewData
+         * @description Warehouse-only physical binding summary for active warehouse projects.
+         */
+        WarehouseOverviewData: {
+            /** B Table Count */
+            b_table_count: number;
+            /**
+             * Default Dialect
+             * @enum {string}
+             */
+            default_dialect: "Doris" | "Presto";
+            /** Dtb Pull Configured */
+            dtb_pull_configured: boolean;
+            /** Git Head */
+            git_head?: string | null;
+            /** Milvus Collection */
+            milvus_collection: string;
+            /** Neo4J Db */
+            neo4j_db: string;
+            /** Project Id */
+            project_id: string;
+            /**
+             * Project Type
+             * @default warehouse
+             * @constant
+             */
+            project_type: "warehouse";
         };
         /**
          * WebBuildMeta
@@ -941,6 +1234,187 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_SessionData_"];
+                };
+            };
+        };
+    };
+    get_projects_api_v1_projects_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ProjectListData_"];
+                };
+            };
+        };
+    };
+    post_project_api_v1_projects_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateProjectInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ProjectItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_project_api_v1_projects__project_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ProjectItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    patch_project_api_v1_projects__project_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateProjectInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ProjectItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_retry_project_provisioning_api_v1_projects__project_id__provision_retry_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ProjectItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_project_warehouse_overview_api_v1_projects__project_id__warehouse_overview_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_WarehouseOverviewData_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

@@ -4,12 +4,13 @@ import { LoginPage } from './components/LoginPage';
 import { ThemeProvider } from './components/ThemeProvider';
 import { WorkbenchShell } from './components/WorkbenchShell';
 import { WorkbenchView } from './components/WorkbenchView';
-import { clearStoredAccessToken, getStoredAccessToken } from './lib/apiClient';
+import { clearStoredAccessToken, getStoredAccessToken, RequestGenerationGuard } from './lib/apiClient';
 import {
   fetchCurrentSession,
   logoutCurrentSession,
   type SessionData,
 } from './lib/authApi';
+import { listProjects, type ProjectItem } from './lib/projectsApi';
 import { parseWorkbenchPath } from './lib/routes';
 import {
   fetchSystemReadiness,
@@ -31,6 +32,15 @@ function WorkbenchRouterContent() {
   const [isRefreshing, setIsRefreshing] = useState(false);
 
   const [session, setSession] = useState<SessionData | null>(null);
+  const [projects, setProjects] = useState<ProjectItem[]>([]);
+  const [projectsLoading, setProjectsLoading] = useState(false);
+  const [projectsError, setProjectsError] = useState<{
+    code: string;
+    message: string;
+    requestId: string | null;
+    isForbidden: boolean;
+  } | null>(null);
+  const projectsGuardRef = useRef(new RequestGenerationGuard());
   const [checkingSession, setCheckingSession] = useState<boolean>(() =>
     Boolean(getStoredAccessToken()),
   );
@@ -62,6 +72,48 @@ function WorkbenchRouterContent() {
       }
     },
     [navigate],
+  );
+
+  const loadProjects = useCallback(async () => {
+    const { generation, signal } = projectsGuardRef.current.next();
+    setProjectsLoading(true);
+    setProjectsError(null);
+    const res = await listProjects(signal);
+    if (!projectsGuardRef.current.isCurrent(generation) || res.aborted) {
+      return;
+    }
+    setProjectsLoading(false);
+    if (res.kind === 'unauthorized') {
+      handleUnauthorized({ code: res.code, message: res.message, requestId: res.requestId });
+      return;
+    }
+    if (res.ok && res.data) {
+      setProjects(res.data.items);
+      return;
+    }
+    setProjectsError({
+      code: res.code,
+      message: res.message,
+      requestId: res.requestId,
+      isForbidden: res.kind === 'forbidden',
+    });
+  }, [handleUnauthorized]);
+
+  const activeUserId = session?.user?.user_id ?? null;
+
+  useEffect(() => {
+    if (!activeUserId) {
+      setProjects([]);
+      setProjectsError(null);
+      setProjectsLoading(false);
+      return;
+    }
+    void loadProjects();
+  }, [activeUserId, loadProjects]);
+
+  const activeProject = useMemo(
+    () => (route.projectId ? projects.find((p) => p.project_id === route.projectId) ?? null : null),
+    [projects, route.projectId],
   );
 
   const loadStatus = useCallback(async (signal?: AbortSignal) => {
@@ -134,6 +186,7 @@ function WorkbenchRouterContent() {
   const handleLogout = async () => {
     await logoutCurrentSession();
     setSession(null);
+    setProjects([]);
     setExpiredNotice(null);
     navigate('/login', { replace: true });
   };
@@ -170,6 +223,8 @@ function WorkbenchRouterContent() {
     <WorkbenchShell
       route={route}
       session={session}
+      projects={projects}
+      activeProject={activeProject}
       clientBuild={clientBuild}
       versionState={versionState}
       readinessState={readinessState}
@@ -182,6 +237,11 @@ function WorkbenchRouterContent() {
       <WorkbenchView
         route={route}
         session={session}
+        projects={projects}
+        activeProject={activeProject}
+        projectsLoading={projectsLoading}
+        projectsError={projectsError}
+        onRefreshProjects={() => void loadProjects()}
         clientBuild={clientBuild}
         versionState={versionState}
         readinessState={readinessState}

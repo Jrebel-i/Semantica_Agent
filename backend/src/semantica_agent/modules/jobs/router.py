@@ -26,6 +26,7 @@ from semantica_agent.modules.jobs.usecases import (
     scan_and_recover_jobs,
     submit_job,
 )
+from semantica_agent.modules.projects.usecases import require_project_access
 
 router = APIRouter(tags=["jobs"])
 
@@ -101,6 +102,12 @@ def post_job(
     """Persist a background job and optionally dispatch it."""
     resolve_project_scope(request, payload.project_id)
     engine = request.app.state.engine
+    require_project_access(
+        engine,
+        payload.project_id,
+        require_active_for_write=True,
+        allow_unregistered=True,
+    )
     settings = request.app.state.settings
     created = submit_job(engine, payload)
 

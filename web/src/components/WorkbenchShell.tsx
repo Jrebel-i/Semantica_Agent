@@ -41,19 +41,15 @@ import {
   type WebBuildMeta,
 } from '../lib/systemApi';
 import type { SessionData } from '../lib/authApi';
+import { isWarehouseOnlySubView, type ProjectItem } from '../lib/projectsApi';
 import { AccessibleModal } from './AccessibleModal';
 import { useTheme } from './ThemeProvider';
-
-const PROJECT_SWITCH_OPTIONS: ReadonlyArray<{ id: string | null; label: string }> = [
-  { id: null, label: '全部项目（无项目过滤）' },
-  { id: 'platform', label: 'platform · 平台基础空间' },
-  { id: 'air-dw', label: 'air-dw · 数仓示例空间' },
-  { id: 'knowledge-only', label: 'knowledge-only · 纯知识空间' },
-];
 
 interface WorkbenchShellProps {
   route: ParsedWorkbenchRoute;
   session: SessionData | null;
+  projects?: ProjectItem[];
+  activeProject?: ProjectItem | null;
   clientBuild: WebBuildMeta | null;
   versionState: SystemResult<VersionData> | null;
   readinessState: SystemResult<ReadinessData> | null;
@@ -92,6 +88,8 @@ function viewIcon(viewId: WorkbenchViewId) {
 export function WorkbenchShell({
   route,
   session,
+  projects = [],
+  activeProject = null,
   clientBuild,
   versionState,
   readinessState,
@@ -158,6 +156,42 @@ export function WorkbenchShell({
   const isReady = Boolean(readinessState?.ok && readinessData?.ready);
   const hasReadinessFailure = readinessState !== null && !isReady;
   const hasBuildMismatch = buildComparison.status === 'mismatch';
+
+  const isKnowledgeOnly = activeProject?.type === 'knowledge_only';
+
+  const visibleSubViewsFor = (viewDef: (typeof WORKBENCH_VIEWS)[number]) => {
+    if (!viewDef.subViews) {
+      return undefined;
+    }
+    if (!isKnowledgeOnly) {
+      return viewDef.subViews;
+    }
+    return viewDef.subViews.filter((sub) => !isWarehouseOnlySubView(viewDef.id, sub.id));
+  };
+
+  const defaultSafeSubView = (viewDef: (typeof WORKBENCH_VIEWS)[number]): string | null => {
+    if (!viewDef.subViews || viewDef.subViews.length === 0) {
+      return null;
+    }
+    const visible = visibleSubViewsFor(viewDef);
+    if (visible && visible.length > 0) {
+      return visible[0].id;
+    }
+    return viewDef.subViews[0].id;
+  };
+
+  const projectSwitchOptions: Array<{
+    id: string | null;
+    label: string;
+    project?: ProjectItem;
+  }> = [
+    { id: null, label: '全部项目（无项目过滤）' },
+    ...projects.map((p) => ({
+      id: p.project_id,
+      label: `${p.project_id} · ${p.name}`,
+      project: p,
+    })),
+  ];
 
   const engineeringViews = WORKBENCH_VIEWS.filter((v) => v.group === 'engineering');
   const adminViews = WORKBENCH_VIEWS.filter((v) => v.group === 'admin');
@@ -254,7 +288,7 @@ export function WorkbenchShell({
                       to={buildWorkbenchPath({
                         projectId: route.projectId,
                         view: viewDef.id,
-                        subView: viewDef.subViews?.[0]?.id ?? null,
+                        subView: defaultSafeSubView(viewDef),
                       })}
                       onClick={() => isMobile && setMobileDrawerOpen(false)}
                       aria-current={isActive && !route.subView ? 'page' : undefined}
@@ -271,7 +305,22 @@ export function WorkbenchShell({
                     {viewDef.subViews && isActive && (
                       <div className="ml-4 mt-1 space-y-0.5 border-l border-[var(--line)] pl-2.5">
                         {viewDef.subViews.map((sub) => {
+                          const subRestricted =
+                            isKnowledgeOnly && isWarehouseOnlySubView(viewDef.id, sub.id);
                           const subActive = route.subView === sub.id;
+                          if (subRestricted) {
+                            return (
+                              <span
+                                key={sub.id}
+                                aria-disabled="true"
+                                data-testid={`sidebar-disabled-subview-${sub.id}`}
+                                title="纯知识项目已禁用数仓能力"
+                                className="block cursor-not-allowed rounded-md px-2 py-1 text-[13px] text-[var(--muted)]/50 line-through"
+                              >
+                                {sub.label}
+                              </span>
+                            );
+                          }
                           return (
                             <Link
                               key={sub.id}
@@ -468,30 +517,41 @@ export function WorkbenchShell({
                   data-testid="project-switcher-menu"
                   className="absolute left-0 top-full z-40 mt-1.5 w-64 max-w-[85vw] rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-1.5 shadow-lg"
                 >
-                  {PROJECT_SWITCH_OPTIONS.map((option) => {
+                  {projectSwitchOptions.map((option) => {
                     const selected = route.projectId === option.id;
+                    const targetIsKnowledgeOnly = option.project?.type === 'knowledge_only';
+                    const targetSubView =
+                      targetIsKnowledgeOnly && isWarehouseOnlySubView(route.view, route.subView)
+                        ? defaultSafeSubView(activeViewDef)
+                        : route.subView;
                     return (
                       <button
                         key={option.id ?? 'all'}
                         type="button"
                         role="menuitem"
+                        data-testid={`project-option-${option.id ?? 'all'}`}
                         onClick={() => {
                           setProjectMenuOpen(false);
                           navigate(
                             buildWorkbenchPath({
                               projectId: option.id,
                               view: route.view,
-                              subView: route.subView,
+                              subView: targetSubView,
                             }),
                           );
                         }}
-                        className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[13px] transition-colors ${
+                        className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] transition-colors ${
                           selected
                             ? 'bg-[var(--tint)] font-semibold text-[var(--accent)]'
                             : 'text-[var(--ink)] hover:bg-[var(--hover)]'
                         }`}
                       >
                         <span className="truncate">{option.label}</span>
+                        {option.project && (
+                          <span className="shrink-0 rounded bg-[var(--rail)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]">
+                            {option.project.type === 'warehouse' ? '数仓' : '纯知识'}
+                          </span>
+                        )}
                       </button>
                     );
                   })}

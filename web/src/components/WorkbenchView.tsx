@@ -1,6 +1,13 @@
-import { CheckCircle2, RefreshCw, ShieldAlert } from 'lucide-react';
-import { useState } from 'react';
+import { CheckCircle2, Database, FileDown, Play, RefreshCw, ShieldAlert } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { RequestGenerationGuard } from '../lib/apiClient';
+import {
+  fetchWarehouseOverview,
+  isWarehouseOnlySubView,
+  type ProjectItem,
+  type WarehouseOverviewData,
+} from '../lib/projectsApi';
 import {
   buildWorkbenchPath,
   getViewDefinition,
@@ -14,6 +21,7 @@ import {
   type WebBuildMeta,
 } from '../lib/systemApi';
 import type { SessionData } from '../lib/authApi';
+import { ProjectsPanel } from './ProjectsPanel';
 import { SystemEventsPanel } from './SystemEventsPanel';
 import { SystemJobsPanel } from './SystemJobsPanel';
 import { useTheme } from './ThemeProvider';
@@ -21,6 +29,16 @@ import { useTheme } from './ThemeProvider';
 interface WorkbenchViewProps {
   route: ParsedWorkbenchRoute;
   session: SessionData | null;
+  projects?: ProjectItem[];
+  activeProject?: ProjectItem | null;
+  projectsLoading?: boolean;
+  projectsError?: {
+    code: string;
+    message: string;
+    requestId: string | null;
+    isForbidden: boolean;
+  } | null;
+  onRefreshProjects?: () => Promise<void> | void;
   clientBuild: WebBuildMeta | null;
   versionState: SystemResult<VersionData> | null;
   readinessState: SystemResult<ReadinessData> | null;
@@ -33,6 +51,11 @@ interface WorkbenchViewProps {
 export function WorkbenchView({
   route,
   session,
+  projects = [],
+  activeProject = null,
+  projectsLoading = false,
+  projectsError = null,
+  onRefreshProjects = () => {},
   clientBuild,
   versionState,
   readinessState,
@@ -42,7 +65,57 @@ export function WorkbenchView({
   onUnauthorized,
 }: WorkbenchViewProps) {
   const { theme, setTheme } = useTheme();
-  const [govTab, setGovTab] = useState<'events' | 'jobs'>('events');
+  const [govTab, setGovTab] = useState<'projects' | 'events' | 'jobs'>('projects');
+  const [warehouseOverview, setWarehouseOverview] = useState<WarehouseOverviewData | null>(null);
+  const [warehouseLoading, setWarehouseLoading] = useState(false);
+  const [warehouseError, setWarehouseError] = useState<{
+    code: string;
+    message: string;
+    requestId: string | null;
+  } | null>(null);
+  const warehouseGuardRef = useRef(new RequestGenerationGuard());
+
+  const activeProjectId = activeProject?.project_id ?? null;
+  const activeProjectType = activeProject?.type ?? null;
+  const activeProjectStatus = activeProject?.status ?? null;
+
+  useEffect(() => {
+    // Always clear previous project's warehouse binding detail immediately upon switching.
+    setWarehouseOverview(null);
+    setWarehouseError(null);
+
+    if (!activeProjectId || activeProjectType !== 'warehouse' || activeProjectStatus !== 'active') {
+      setWarehouseLoading(false);
+      return;
+    }
+
+    const { generation, signal } = warehouseGuardRef.current.next();
+    setWarehouseLoading(true);
+    void fetchWarehouseOverview(activeProjectId, signal).then((res) => {
+      if (!warehouseGuardRef.current.isCurrent(generation) || res.aborted) {
+        return;
+      }
+      setWarehouseLoading(false);
+      if (res.kind === 'unauthorized') {
+        onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
+        return;
+      }
+      if (res.ok && res.data) {
+        setWarehouseOverview(res.data);
+      } else {
+        setWarehouseError({
+          code: res.code,
+          message: res.message,
+          requestId: res.requestId,
+        });
+      }
+    });
+  }, [activeProjectId, activeProjectStatus, activeProjectType, onUnauthorized]);
+
+  const isKnowledgeOnly = activeProjectType === 'knowledge_only';
+  const isDirectWarehouseSubViewBlocked =
+    isKnowledgeOnly && isWarehouseOnlySubView(route.view, route.subView);
+  const canManageProjects = Boolean(session?.user?.permissions?.includes('admin:platform'));
   const viewDef = getViewDefinition(route.view);
   const apiVersion = versionState?.data ?? null;
   const readiness = readinessState?.data ?? null;
@@ -96,10 +169,34 @@ export function WorkbenchView({
         </button>
       </div>
 
+      {activeProjectStatus === 'archived' && (
+        <div
+          data-testid="project-archived-banner"
+          role="status"
+          className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-[13px] text-amber-900 dark:text-amber-200"
+        >
+          项目 <span className="font-mono font-semibold">{activeProject?.project_id}</span>{' '}
+          已归档，处于只读状态（新会话、取数与写入已暂停，恢复前需管理员重查授权）。
+        </div>
+      )}
+
       {viewDef.subViews && (
         <div className="flex flex-wrap gap-2" role="navigation" aria-label={`${viewDef.label}子视图`}>
           {viewDef.subViews.map((sub) => {
+            const subRestricted = isKnowledgeOnly && isWarehouseOnlySubView(viewDef.id, sub.id);
             const active = route.subView === sub.id;
+            if (subRestricted) {
+              return (
+                <span
+                  key={sub.id}
+                  aria-disabled="true"
+                  data-testid={`subview-disabled-${sub.id}`}
+                  className="cursor-not-allowed rounded-lg border border-dashed border-[var(--line)] bg-[var(--rail)] px-3 py-1.5 text-[13px] text-[var(--muted)]/60 line-through"
+                >
+                  {sub.label}（纯知识项目不可用）
+                </span>
+              );
+            }
             return (
               <Link
                 key={sub.id}
@@ -122,7 +219,34 @@ export function WorkbenchView({
         </div>
       )}
 
-      {route.view === 'governance' ? (
+      {isDirectWarehouseSubViewBlocked ? (
+        <section
+          data-testid="knowledge-only-restricted"
+          role="alert"
+          className="rounded-2xl border border-amber-500/40 bg-amber-500/10 p-6"
+        >
+          <div className="flex items-start gap-3">
+            <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" />
+            <div className="space-y-2">
+              <h2 className="text-[16px] font-semibold">纯知识项目已禁用数仓子视图</h2>
+              <p className="text-[13px] leading-relaxed text-[var(--muted)]">
+                项目 <span className="font-mono font-semibold">{activeProject?.project_id}</span>{' '}
+                类型为「纯知识项目（knowledge_only）」，未绑定 DTB、物理表与数仓方言；映射、表关联、物理导出与取数入口均不可用。
+              </p>
+              <Link
+                to={buildWorkbenchPath({
+                  projectId: route.projectId,
+                  view: 'knowledge',
+                  subView: 'semantics',
+                })}
+                className="inline-flex items-center rounded-[9px] bg-[var(--primary)] px-3.5 py-2 text-[13px] font-medium text-white hover:bg-[var(--primary-hover)]"
+              >
+                返回语义资产视图
+              </Link>
+            </div>
+          </div>
+        </section>
+      ) : route.view === 'governance' ? (
         <div className="space-y-4">
           <div
             role="tablist"
@@ -132,6 +256,21 @@ export function WorkbenchView({
             <button
               type="button"
               role="tab"
+              data-testid="tab-gov-projects"
+              aria-selected={govTab === 'projects'}
+              onClick={() => setGovTab('projects')}
+              className={`rounded-lg border px-3 py-1.5 text-[13px] transition-colors ${
+                govTab === 'projects'
+                  ? 'border-[var(--accent)] bg-[var(--tint)] font-semibold text-[var(--accent)]'
+                  : 'border-[var(--line)] bg-[var(--sheet)] text-[var(--muted)] hover:bg-[var(--hover)]'
+              }`}
+            >
+              项目空间
+            </button>
+            <button
+              type="button"
+              role="tab"
+              data-testid="tab-gov-events"
               aria-selected={govTab === 'events'}
               onClick={() => setGovTab('events')}
               className={`rounded-lg border px-3 py-1.5 text-[13px] transition-colors ${
@@ -145,6 +284,7 @@ export function WorkbenchView({
             <button
               type="button"
               role="tab"
+              data-testid="tab-gov-jobs"
               aria-selected={govTab === 'jobs'}
               onClick={() => setGovTab('jobs')}
               className={`rounded-lg border px-3 py-1.5 text-[13px] transition-colors ${
@@ -157,7 +297,16 @@ export function WorkbenchView({
             </button>
           </div>
 
-          {govTab === 'events' ? (
+          {govTab === 'projects' ? (
+            <ProjectsPanel
+              projects={projects}
+              isLoading={projectsLoading}
+              errorState={projectsError}
+              canManageProjects={canManageProjects}
+              onRefresh={onRefreshProjects}
+              onUnauthorized={onUnauthorized}
+            />
+          ) : govTab === 'events' ? (
             <SystemEventsPanel projectId={route.projectId} onUnauthorized={onUnauthorized} />
           ) : (
             <SystemJobsPanel projectId={route.projectId} onUnauthorized={onUnauthorized} />
@@ -241,8 +390,117 @@ export function WorkbenchView({
           </div>
         </section>
       ) : (
-        <section
-          data-testid="environment-verification-card"
+        <div className="space-y-4">
+          {activeProject && activeProjectType === 'warehouse' && activeProjectStatus === 'active' && (
+            <section
+              data-testid="warehouse-binding-detail"
+              className="rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Database className="h-4 w-4 text-[var(--accent)]" />
+                  <h2 className="text-[15px] font-semibold">
+                    数仓绑定详情 · {activeProject.project_id}
+                  </h2>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    data-testid="btn-physical-export"
+                    className="inline-flex items-center gap-1 rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-[12px] font-medium hover:bg-[var(--hover)]"
+                  >
+                    <FileDown className="h-3.5 w-3.5" />
+                    <span>物理模型导出</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="btn-sql-query-entry"
+                    className="inline-flex items-center gap-1 rounded-[9px] bg-[var(--primary)] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)]"
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    <span>SQL 取数执行</span>
+                  </button>
+                </div>
+              </div>
+
+              {warehouseLoading ? (
+                <p className="mt-3 text-[13px] text-[var(--muted)]">正在加载数仓隔离绑定…</p>
+              ) : warehouseError ? (
+                <p className="mt-3 text-[13px] text-red-700 dark:text-red-300">
+                  {warehouseError.code}: {warehouseError.message}
+                  {warehouseError.requestId ? ` (request_id: ${warehouseError.requestId})` : ''}
+                </p>
+              ) : warehouseOverview ? (
+                <dl className="mt-3 grid gap-2 border-t border-[var(--line)] pt-3 text-[12px] sm:grid-cols-4">
+                  <div>
+                    <dt className="text-[var(--muted)]">默认方言</dt>
+                    <dd className="mt-0.5 font-mono font-semibold">
+                      {warehouseOverview.default_dialect}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-[var(--muted)]">隔离图库</dt>
+                    <dd className="mt-0.5 font-mono">{warehouseOverview.neo4j_db}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-[var(--muted)]">隔离向量集合</dt>
+                    <dd className="mt-0.5 font-mono">{warehouseOverview.milvus_collection}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-[var(--muted)]">DTB 拉取</dt>
+                    <dd className="mt-0.5 font-medium">
+                      {warehouseOverview.dtb_pull_configured ? '已配置' : '未配置'}
+                    </dd>
+                  </div>
+                </dl>
+              ) : null}
+            </section>
+          )}
+
+          {activeProject && isKnowledgeOnly && (
+            <section
+              data-testid="knowledge-only-gating-card"
+              className="rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-[15px] font-semibold">
+                    纯知识空间 · {activeProject.project_id}
+                  </h2>
+                  <p className="mt-1 text-[13px] text-[var(--muted)]">
+                    隔离存储：<span className="font-mono">{activeProject.neo4j_db}</span> /{' '}
+                    <span className="font-mono">{activeProject.milvus_collection}</span> · 无 DTB
+                    配置与数仓绑定。
+                  </p>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    data-testid="btn-physical-export"
+                    disabled
+                    aria-disabled="true"
+                    className="inline-flex cursor-not-allowed items-center gap-1 rounded-[9px] border border-[var(--line)] bg-[var(--rail)] px-3 py-1.5 text-[12px] text-[var(--muted)] opacity-60"
+                  >
+                    <FileDown className="h-3.5 w-3.5" />
+                    <span>物理导出不可用</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="btn-sql-query-entry"
+                    disabled
+                    aria-disabled="true"
+                    className="inline-flex cursor-not-allowed items-center gap-1 rounded-[9px] border border-[var(--line)] bg-[var(--rail)] px-3 py-1.5 text-[12px] text-[var(--muted)] opacity-60"
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    <span>取数执行不可用</span>
+                  </button>
+                </div>
+              </div>
+            </section>
+          )}
+
+          <section
+            data-testid="environment-verification-card"
           className="rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-5"
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -305,6 +563,7 @@ export function WorkbenchView({
               : `「${viewDef.label}${route.subView ? ` / ${route.subView}` : ''}」页面路由已就绪，业务数据与操作入口随所属模块接入。`}
           </div>
         </section>
+        </div>
       )}
     </div>
   );

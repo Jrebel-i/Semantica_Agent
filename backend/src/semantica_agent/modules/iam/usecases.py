@@ -490,11 +490,53 @@ def resolve_authenticated_session(
                     message="Assigned role is disabled or missing",
                 )
 
+            from semantica_agent.modules.projects.models import Project, ProjectMember
+
+            session_user = _build_session_user(user, role)
+            if (
+                "admin:platform" in session_user.permissions
+                or "iam:grant_users" in session_user.permissions
+            ):
+                proj_rows = list(
+                    session.scalars(select(Project).order_by(Project.project_id.asc())).all()
+                )
+            else:
+                proj_ids = list(
+                    session.scalars(
+                        select(ProjectMember.project_id).where(
+                            ProjectMember.user_id == user.user_id
+                        )
+                    ).all()
+                )
+                proj_rows = (
+                    list(
+                        session.scalars(
+                            select(Project)
+                            .where(Project.project_id.in_(proj_ids))
+                            .order_by(Project.project_id.asc())
+                        ).all()
+                    )
+                    if proj_ids
+                    else []
+                )
+            authorized_projects: list[dict[str, object]] = [
+                {
+                    "project_id": proj.project_id,
+                    "name": proj.name,
+                    "type": proj.project_type,
+                    "status": proj.status,
+                    "default_dialect": proj.default_dialect,
+                    "neo4j_db": proj.neo4j_db,
+                    "milvus_collection": proj.milvus_collection,
+                }
+                for proj in proj_rows
+            ]
+
             return SessionData(
                 session_id=auth_sess.session_id,
                 expires_at_utc=_format_utc(auth_sess.expires_at),
-                user=_build_session_user(user, role),
-                authorized_projects=[],
+                user=session_user,
+                authorized_projects=authorized_projects,
                 credential_status=CredentialBindingStatus(),
             )
     except SQLAlchemyError as exc:

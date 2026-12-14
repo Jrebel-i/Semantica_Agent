@@ -71,6 +71,16 @@ describe('WorkbenchShell & App integration', () => {
         if (url.includes('/api/v1/auth/session')) {
           return Promise.resolve(defaultSessionResponse());
         }
+        if (url.includes('/api/v1/projects')) {
+          return Promise.resolve(
+            jsonResponse({
+              code: 'OK',
+              message: 'success',
+              request_id: 'req_proj_list',
+              data: { items: [], total: 0 },
+            }),
+          );
+        }
         if (url.includes('/api/v1/system/version')) {
           return Promise.resolve(
             jsonResponse({
@@ -147,6 +157,16 @@ describe('WorkbenchShell & App integration', () => {
         if (url.includes('/api/v1/auth/session')) {
           return Promise.resolve(defaultSessionResponse());
         }
+        if (url.includes('/api/v1/projects')) {
+          return Promise.resolve(
+            jsonResponse({
+              code: 'OK',
+              message: 'success',
+              request_id: 'req_proj_list',
+              data: { items: [], total: 0 },
+            }),
+          );
+        }
         return Promise.resolve(
           jsonResponse({
             code: 'OK',
@@ -205,6 +225,16 @@ describe('WorkbenchShell & App integration', () => {
         const url = String(input);
         if (url.includes('/api/v1/auth/session')) {
           return Promise.resolve(defaultSessionResponse());
+        }
+        if (url.includes('/api/v1/projects')) {
+          return Promise.resolve(
+            jsonResponse({
+              code: 'OK',
+              message: 'success',
+              request_id: 'req_proj_list',
+              data: { items: [], total: 0 },
+            }),
+          );
         }
         if (url.includes('/api/v1/system/version')) {
           return Promise.resolve(

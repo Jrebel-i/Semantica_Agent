@@ -9,6 +9,7 @@ from semantica_agent.db.base import Base
 from semantica_agent.db.engine import create_db_engine, normalize_database_url
 from semantica_agent.modules.iam import models as _iam_models  # noqa: F401
 from semantica_agent.modules.jobs import models as _jobs_models  # noqa: F401
+from semantica_agent.modules.projects import models as _projects_models  # noqa: F401
 from semantica_agent.modules.system import models as _system_models  # noqa: F401
 
 config = context.config

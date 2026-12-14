@@ -12,6 +12,7 @@ from semantica_agent.core.request_context import (
     get_trace_id,
     resolve_project_scope,
 )
+from semantica_agent.modules.projects.usecases import require_project_access
 from semantica_agent.modules.system.usecases import (
     CreateSystemEventInput,
     EventCategory,
@@ -161,6 +162,12 @@ def post_system_event(
 ) -> ApiEnvelope[SystemEventItem]:
     """Create a validated operational event and return the persisted record."""
     resolve_project_scope(request, payload.project_id)
+    require_project_access(
+        request.app.state.engine,
+        payload.project_id,
+        require_active_for_write=True,
+        allow_unregistered=True,
+    )
     request_id = get_request_id(request)
     data = create_system_event(
         request.app.state.engine,
