@@ -106,6 +106,50 @@
         "title": "ApiEnvelope[AdminLoginData]",
         "type": "object"
       },
+      "ApiEnvelope_ChangeAdminPasswordData_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChangeAdminPasswordData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[ChangeAdminPasswordData]",
+        "type": "object"
+      },
       "ApiEnvelope_CreateServiceAccountData_": {
         "properties": {
           "code": {
@@ -634,6 +678,94 @@
         "title": "ApiEnvelope[ImportLegacyData]",
         "type": "object"
       },
+      "ApiEnvelope_InfraServiceItem_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InfraServiceItem"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[InfraServiceItem]",
+        "type": "object"
+      },
+      "ApiEnvelope_InfraServicesListData_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InfraServicesListData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[InfraServicesListData]",
+        "type": "object"
+      },
       "ApiEnvelope_JobDetailItem_": {
         "properties": {
           "code": {
@@ -1116,6 +1248,50 @@
           "request_id"
         ],
         "title": "ApiEnvelope[PersonalSkillsListData]",
+        "type": "object"
+      },
+      "ApiEnvelope_PlatformSkConfigData_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PlatformSkConfigData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[PlatformSkConfigData]",
         "type": "object"
       },
       "ApiEnvelope_ProjectItem_": {
@@ -2390,6 +2566,68 @@
           "files"
         ],
         "title": "Body_post_me_skills_upload_api_v1_me_skills_upload_post",
+        "type": "object"
+      },
+      "ChangeAdminPasswordData": {
+        "description": "Response payload confirming admin password change and old session revocation.",
+        "properties": {
+          "changed": {
+            "default": true,
+            "title": "Changed",
+            "type": "boolean"
+          },
+          "requires_relogin": {
+            "default": true,
+            "title": "Requires Relogin",
+            "type": "boolean"
+          },
+          "revoked_sessions_count": {
+            "title": "Revoked Sessions Count",
+            "type": "integer"
+          },
+          "updated_at_utc": {
+            "title": "Updated At Utc",
+            "type": "string"
+          },
+          "user_id": {
+            "title": "User Id",
+            "type": "string"
+          },
+          "username": {
+            "title": "Username",
+            "type": "string"
+          }
+        },
+        "required": [
+          "user_id",
+          "username",
+          "revoked_sessions_count",
+          "updated_at_utc"
+        ],
+        "title": "ChangeAdminPasswordData",
+        "type": "object"
+      },
+      "ChangeAdminPasswordInput": {
+        "description": "Payload for PUT /api/v1/admin/password.",
+        "properties": {
+          "new_password": {
+            "maxLength": 256,
+            "minLength": 12,
+            "title": "New Password",
+            "type": "string"
+          },
+          "old_password": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Old Password",
+            "type": "string"
+          }
+        },
+        "required": [
+          "old_password",
+          "new_password"
+        ],
+        "title": "ChangeAdminPasswordInput",
         "type": "object"
       },
       "CreateFolderInput": {
@@ -4081,6 +4319,169 @@
         "title": "ImportLegacyInput",
         "type": "object"
       },
+      "InfraServiceItem": {
+        "description": "Serialized independent infra service config & real probe state.",
+        "properties": {
+          "component": {
+            "title": "Component",
+            "type": "string"
+          },
+          "display_name": {
+            "title": "Display Name",
+            "type": "string"
+          },
+          "endpoint": {
+            "title": "Endpoint",
+            "type": "string"
+          },
+          "health_status": {
+            "enum": [
+              "unconfigured",
+              "healthy",
+              "degraded",
+              "unhealthy",
+              "unknown"
+            ],
+            "title": "Health Status",
+            "type": "string"
+          },
+          "key_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Key Version"
+          },
+          "last_checked_at_utc": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Checked At Utc"
+          },
+          "last_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Error"
+          },
+          "last_latency_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Latency Ms"
+          },
+          "last_probe_cleaned": {
+            "title": "Last Probe Cleaned",
+            "type": "boolean"
+          },
+          "last_probe_resource": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Probe Resource"
+          },
+          "params": {
+            "additionalProperties": true,
+            "title": "Params",
+            "type": "object"
+          },
+          "requires_rebuild": {
+            "title": "Requires Rebuild",
+            "type": "boolean"
+          },
+          "secret_bound": {
+            "title": "Secret Bound",
+            "type": "boolean"
+          },
+          "secret_masked": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Secret Masked"
+          },
+          "service_id": {
+            "title": "Service Id",
+            "type": "string"
+          },
+          "snapshot_stale": {
+            "title": "Snapshot Stale",
+            "type": "boolean"
+          },
+          "updated_at_utc": {
+            "title": "Updated At Utc",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "service_id",
+          "display_name",
+          "component",
+          "endpoint",
+          "secret_bound",
+          "version",
+          "requires_rebuild",
+          "health_status",
+          "snapshot_stale",
+          "last_probe_cleaned",
+          "updated_at_utc"
+        ],
+        "title": "InfraServiceItem",
+        "type": "object"
+      },
+      "InfraServicesListData": {
+        "description": "Response payload for GET /api/v1/admin/infra/services.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/InfraServiceItem"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "stale_threshold_seconds": {
+            "title": "Stale Threshold Seconds",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "stale_threshold_seconds"
+        ],
+        "title": "InfraServicesListData",
+        "type": "object"
+      },
       "InitialMemberInput": {
         "description": "Initial project membership assignment supplied when creating a project.",
         "properties": {
@@ -5064,6 +5465,74 @@
           "total"
         ],
         "title": "PersonalSkillsListData",
+        "type": "object"
+      },
+      "PlatformSkConfigData": {
+        "description": "Masked Platform SK & model config view (never returns plaintext secret).",
+        "properties": {
+          "approved_base_urls": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Approved Base Urls",
+            "type": "array"
+          },
+          "base_url": {
+            "title": "Base Url",
+            "type": "string"
+          },
+          "bound": {
+            "title": "Bound",
+            "type": "boolean"
+          },
+          "default_distill_model": {
+            "title": "Default Distill Model",
+            "type": "string"
+          },
+          "default_verify_model": {
+            "title": "Default Verify Model",
+            "type": "string"
+          },
+          "key_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Key Version"
+          },
+          "masked_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Masked Key"
+          },
+          "updated_at_utc": {
+            "title": "Updated At Utc",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "bound",
+          "base_url",
+          "default_distill_model",
+          "default_verify_model",
+          "version",
+          "updated_at_utc"
+        ],
+        "title": "PlatformSkConfigData",
         "type": "object"
       },
       "ProjectItem": {
@@ -6338,6 +6807,54 @@
         "title": "UpdateDtbPullConfigInput",
         "type": "object"
       },
+      "UpdateInfraServiceInput": {
+        "description": "Payload for PUT /api/v1/admin/infra/services/{service_id}.",
+        "properties": {
+          "access_secret": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Access Secret"
+          },
+          "endpoint": {
+            "default": "",
+            "maxLength": 512,
+            "title": "Endpoint",
+            "type": "string"
+          },
+          "expected_version": {
+            "minimum": 1.0,
+            "title": "Expected Version",
+            "type": "integer"
+          },
+          "params": {
+            "additionalProperties": true,
+            "title": "Params",
+            "type": "object"
+          },
+          "secret_action": {
+            "default": "keep",
+            "enum": [
+              "keep",
+              "replace",
+              "clear"
+            ],
+            "title": "Secret Action",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_version"
+        ],
+        "title": "UpdateInfraServiceInput",
+        "type": "object"
+      },
       "UpdatePersonalSkillInput": {
         "description": "Payload for PATCH /api/v1/me/skills/{skill_id}.",
         "properties": {
@@ -6378,6 +6895,71 @@
           }
         },
         "title": "UpdatePersonalSkillInput",
+        "type": "object"
+      },
+      "UpdatePlatformSkConfigInput": {
+        "description": "Payload for PUT /api/v1/admin/platform-sk.",
+        "properties": {
+          "api_key": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Api Key"
+          },
+          "base_url": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base Url"
+          },
+          "default_distill_model": {
+            "default": "",
+            "maxLength": 128,
+            "title": "Default Distill Model",
+            "type": "string"
+          },
+          "default_verify_model": {
+            "default": "",
+            "maxLength": 128,
+            "title": "Default Verify Model",
+            "type": "string"
+          },
+          "expected_version": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Version"
+          },
+          "secret_action": {
+            "default": "keep",
+            "enum": [
+              "keep",
+              "replace",
+              "clear"
+            ],
+            "title": "Secret Action",
+            "type": "string"
+          }
+        },
+        "title": "UpdatePlatformSkConfigInput",
         "type": "object"
       },
       "UpdateProjectInput": {
@@ -8664,6 +9246,228 @@
         "summary": "Get Rotate Credentials Status",
         "tags": [
           "credentials"
+        ]
+      }
+    },
+    "/api/v1/admin/infra/services": {
+      "get": {
+        "description": "List independent infra service configs, masked credentials, and probe snapshots.",
+        "operationId": "get_admin_infra_services_api_v1_admin_infra_services_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_InfraServicesListData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Admin Infra Services",
+        "tags": [
+          "platform-operations"
+        ]
+      }
+    },
+    "/api/v1/admin/infra/services/{service_id}": {
+      "put": {
+        "description": "Validate candidate endpoint/credential first, then atomically save infra service config.",
+        "operationId": "put_admin_infra_service_api_v1_admin_infra_services__service_id__put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "service_id",
+            "required": true,
+            "schema": {
+              "title": "Service Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateInfraServiceInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_InfraServiceItem_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put Admin Infra Service",
+        "tags": [
+          "platform-operations"
+        ]
+      }
+    },
+    "/api/v1/admin/infra/services/{service_id}/healthcheck": {
+      "post": {
+        "description": "Run an isolated connectivity & health check against an infra service.",
+        "operationId": "post_admin_infra_healthcheck_api_v1_admin_infra_services__service_id__healthcheck_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "service_id",
+            "required": true,
+            "schema": {
+              "title": "Service Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_InfraServiceItem_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Admin Infra Healthcheck",
+        "tags": [
+          "platform-operations"
+        ]
+      }
+    },
+    "/api/v1/admin/password": {
+      "put": {
+        "description": "Verify current password, update hash, and revoke all existing admin sessions.",
+        "operationId": "put_admin_password_api_v1_admin_password_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChangeAdminPasswordInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_ChangeAdminPasswordData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put Admin Password",
+        "tags": [
+          "platform-operations"
+        ]
+      }
+    },
+    "/api/v1/admin/platform-sk": {
+      "get": {
+        "description": "Read masked Platform SK binding status, approved gateway, and default models.",
+        "operationId": "get_admin_platform_model_config_api_v1_admin_platform_sk_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_PlatformSkConfigData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Admin Platform Model Config",
+        "tags": [
+          "platform-operations"
+        ]
+      },
+      "put": {
+        "description": "Update Platform SK gateway/models while supporting keep, replace, or clear actions.",
+        "operationId": "put_admin_platform_model_config_api_v1_admin_platform_sk_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdatePlatformSkConfigInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_PlatformSkConfigData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put Admin Platform Model Config",
+        "tags": [
+          "platform-operations"
         ]
       }
     },

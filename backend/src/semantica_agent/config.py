@@ -79,11 +79,14 @@ class Settings(BaseSettings):
     dtb_pull_poll_interval_seconds: float = Field(default=0.5, ge=0.0, le=60.0)
     dtb_pull_max_sync_polls: int = Field(default=5, ge=1, le=200)
     dtb_approved_dim_index_sources: str = ""
+    infra_allowed_host_patterns: str = ""
+    infra_health_stale_seconds: int = Field(default=600, ge=10, le=86400)
 
     @field_validator(
         "credential_master_keys",
         "approved_litellm_base_urls",
         "dtb_approved_dim_index_sources",
+        "infra_allowed_host_patterns",
         mode="before",
     )
     @classmethod
@@ -307,6 +310,16 @@ class Settings(BaseSettings):
         seen: list[str] = []
         for raw in self.dtb_approved_dim_index_sources.split(","):
             cleaned = raw.strip()
+            if cleaned and cleaned not in seen:
+                seen.append(cleaned)
+        return tuple(seen)
+
+    @property
+    def parsed_infra_allowed_host_patterns(self) -> tuple[str, ...]:
+        """Return normalized host/suffix allowlist patterns for infra service endpoints."""
+        seen: list[str] = []
+        for raw in self.infra_allowed_host_patterns.split(","):
+            cleaned = raw.strip().lower()
             if cleaned and cleaned not in seen:
                 seen.append(cleaned)
         return tuple(seen)

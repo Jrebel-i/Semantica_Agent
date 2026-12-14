@@ -25,6 +25,8 @@ from semantica_agent.modules.iam.dingtalk import HttpDingTalkClient
 from semantica_agent.modules.iam.router import router as iam_router
 from semantica_agent.modules.iam.usecases import ensure_builtin_roles
 from semantica_agent.modules.jobs.router import router as jobs_router
+from semantica_agent.modules.operations.healthcheck import HttpInfraHealthChecker
+from semantica_agent.modules.operations.router import router as operations_router
 from semantica_agent.modules.projects.provisioner import DatabaseBackedStorageProvisioner
 from semantica_agent.modules.projects.router import router as projects_router
 from semantica_agent.modules.semantics.router import router as semantics_router
@@ -160,6 +162,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.expected_migration_head = expected_head
     app.state.dingtalk_client = HttpDingTalkClient(resolved_settings)
     app.state.dtb_gateway_client = HttpDtbGatewayClient(resolved_settings)
+    app.state.infra_health_checker = HttpInfraHealthChecker()
 
     register_request_context_middleware(app, resolved_settings.resolved_build_id)
     register_exception_handlers(app)
@@ -171,6 +174,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(documents_router)
     app.include_router(semantics_router)
     app.include_router(warehouse_router)
+    app.include_router(operations_router)
     app.include_router(workspace_router)
     _register_api_and_mcp_fallbacks(app)
     _register_static_spa_routes(app, resolved_settings.static_dir)

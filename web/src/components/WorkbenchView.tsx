@@ -33,6 +33,7 @@ import {
 import type { SessionData } from '../lib/authApi';
 import { DtbPullPanel } from './DtbPullPanel';
 import { PersonalSettingsPanel } from './PersonalSettingsPanel';
+import { PlatformAdminPanel } from './PlatformAdminPanel';
 import { ProjectsPanel } from './ProjectsPanel';
 import { RbacManagementPanel } from './RbacManagementPanel';
 import { RequestStateView } from './RequestStateView';
@@ -82,7 +83,7 @@ export function WorkbenchView({
   onUnauthorized,
 }: WorkbenchViewProps) {
   const canManageProjects = isPlatformAdmin(session);
-  const [govTab, setGovTab] = useState<'projects' | 'rbac' | 'events' | 'jobs'>(() =>
+  const [govTab, setGovTab] = useState<'projects' | 'rbac' | 'platform' | 'events' | 'jobs'>(() =>
     isPlatformAdmin(session) ? 'projects' : 'rbac',
   );
   const [warehouseOverview, setWarehouseOverview] = useState<WarehouseOverviewData | null>(null);
@@ -326,6 +327,20 @@ export function WorkbenchView({
                 <button
                   type="button"
                   role="tab"
+                  data-testid="tab-gov-platform"
+                  aria-selected={govTab === 'platform'}
+                  onClick={() => setGovTab('platform')}
+                  className={`rounded-lg border px-3 py-1.5 text-[13px] transition-colors ${
+                    govTab === 'platform'
+                      ? 'border-[var(--accent)] bg-[var(--tint)] font-semibold text-[var(--accent)]'
+                      : 'border-[var(--line)] bg-[var(--sheet)] text-[var(--muted)] hover:bg-[var(--hover)]'
+                  }`}
+                >
+                  平台与基础设施
+                </button>
+                <button
+                  type="button"
+                  role="tab"
                   data-testid="tab-gov-events"
                   aria-selected={govTab === 'events'}
                   onClick={() => setGovTab('events')}
@@ -371,6 +386,8 @@ export function WorkbenchView({
               initialProjectId={route.projectId}
               onUnauthorized={onUnauthorized}
             />
+          ) : govTab === 'platform' && canManageProjects ? (
+            <PlatformAdminPanel onUnauthorized={onUnauthorized} />
           ) : govTab === 'events' && canManageProjects ? (
             <SystemEventsPanel projectId={route.projectId} onUnauthorized={onUnauthorized} />
           ) : (

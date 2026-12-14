@@ -72,6 +72,110 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/infra/services": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Admin Infra Services
+         * @description List independent infra service configs, masked credentials, and probe snapshots.
+         */
+        get: operations["get_admin_infra_services_api_v1_admin_infra_services_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/infra/services/{service_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Put Admin Infra Service
+         * @description Validate candidate endpoint/credential first, then atomically save infra service config.
+         */
+        put: operations["put_admin_infra_service_api_v1_admin_infra_services__service_id__put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/infra/services/{service_id}/healthcheck": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Admin Infra Healthcheck
+         * @description Run an isolated connectivity & health check against an infra service.
+         */
+        post: operations["post_admin_infra_healthcheck_api_v1_admin_infra_services__service_id__healthcheck_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/password": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Put Admin Password
+         * @description Verify current password, update hash, and revoke all existing admin sessions.
+         */
+        put: operations["put_admin_password_api_v1_admin_password_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/platform-sk": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Admin Platform Model Config
+         * @description Read masked Platform SK binding status, approved gateway, and default models.
+         */
+        get: operations["get_admin_platform_model_config_api_v1_admin_platform_sk_get"];
+        /**
+         * Put Admin Platform Model Config
+         * @description Update Platform SK gateway/models while supporting keep, replace, or clear actions.
+         */
+        put: operations["put_admin_platform_model_config_api_v1_admin_platform_sk_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/auth/admin/login": {
         parameters: {
             query?: never;
@@ -1174,6 +1278,18 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[ChangeAdminPasswordData] */
+        ApiEnvelope_ChangeAdminPasswordData_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["ChangeAdminPasswordData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[CreateServiceAccountData] */
         ApiEnvelope_CreateServiceAccountData_: {
             /** Code */
@@ -1318,6 +1434,30 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[InfraServiceItem] */
+        ApiEnvelope_InfraServiceItem_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["InfraServiceItem"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[InfraServicesListData] */
+        ApiEnvelope_InfraServicesListData_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["InfraServicesListData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[JobDetailItem] */
         ApiEnvelope_JobDetailItem_: {
             /** Code */
@@ -1443,6 +1583,18 @@ export interface components {
             /** Code */
             code: string;
             data?: components["schemas"]["PersonalSkillsListData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[PlatformSkConfigData] */
+        ApiEnvelope_PlatformSkConfigData_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["PlatformSkConfigData"] | null;
             /** Message */
             message: string;
             /** Request Id */
@@ -1820,6 +1972,40 @@ export interface components {
             preview_only: boolean;
             /** Relative Paths */
             relative_paths?: string[] | null;
+        };
+        /**
+         * ChangeAdminPasswordData
+         * @description Response payload confirming admin password change and old session revocation.
+         */
+        ChangeAdminPasswordData: {
+            /**
+             * Changed
+             * @default true
+             */
+            changed: boolean;
+            /**
+             * Requires Relogin
+             * @default true
+             */
+            requires_relogin: boolean;
+            /** Revoked Sessions Count */
+            revoked_sessions_count: number;
+            /** Updated At Utc */
+            updated_at_utc: string;
+            /** User Id */
+            user_id: string;
+            /** Username */
+            username: string;
+        };
+        /**
+         * ChangeAdminPasswordInput
+         * @description Payload for PUT /api/v1/admin/password.
+         */
+        ChangeAdminPasswordInput: {
+            /** New Password */
+            new_password: string;
+            /** Old Password */
+            old_password: string;
         };
         /**
          * CreateFolderInput
@@ -2490,6 +2676,63 @@ export interface components {
             legacy_metrics_yaml?: string | null;
         };
         /**
+         * InfraServiceItem
+         * @description Serialized independent infra service config & real probe state.
+         */
+        InfraServiceItem: {
+            /** Component */
+            component: string;
+            /** Display Name */
+            display_name: string;
+            /** Endpoint */
+            endpoint: string;
+            /**
+             * Health Status
+             * @enum {string}
+             */
+            health_status: "unconfigured" | "healthy" | "degraded" | "unhealthy" | "unknown";
+            /** Key Version */
+            key_version?: string | null;
+            /** Last Checked At Utc */
+            last_checked_at_utc?: string | null;
+            /** Last Error */
+            last_error?: string | null;
+            /** Last Latency Ms */
+            last_latency_ms?: number | null;
+            /** Last Probe Cleaned */
+            last_probe_cleaned: boolean;
+            /** Last Probe Resource */
+            last_probe_resource?: string | null;
+            /** Params */
+            params?: {
+                [key: string]: unknown;
+            };
+            /** Requires Rebuild */
+            requires_rebuild: boolean;
+            /** Secret Bound */
+            secret_bound: boolean;
+            /** Secret Masked */
+            secret_masked?: string | null;
+            /** Service Id */
+            service_id: string;
+            /** Snapshot Stale */
+            snapshot_stale: boolean;
+            /** Updated At Utc */
+            updated_at_utc: string;
+            /** Version */
+            version: number;
+        };
+        /**
+         * InfraServicesListData
+         * @description Response payload for GET /api/v1/admin/infra/services.
+         */
+        InfraServicesListData: {
+            /** Items */
+            items?: components["schemas"]["InfraServiceItem"][];
+            /** Stale Threshold Seconds */
+            stale_threshold_seconds: number;
+        };
+        /**
          * InitialMemberInput
          * @description Initial project membership assignment supplied when creating a project.
          */
@@ -2866,6 +3109,30 @@ export interface components {
             items: components["schemas"]["PersonalSkillItem"][];
             /** Total */
             total: number;
+        };
+        /**
+         * PlatformSkConfigData
+         * @description Masked Platform SK & model config view (never returns plaintext secret).
+         */
+        PlatformSkConfigData: {
+            /** Approved Base Urls */
+            approved_base_urls?: string[];
+            /** Base Url */
+            base_url: string;
+            /** Bound */
+            bound: boolean;
+            /** Default Distill Model */
+            default_distill_model: string;
+            /** Default Verify Model */
+            default_verify_model: string;
+            /** Key Version */
+            key_version?: string | null;
+            /** Masked Key */
+            masked_key?: string | null;
+            /** Updated At Utc */
+            updated_at_utc: string;
+            /** Version */
+            version: number;
         };
         /**
          * ProjectItem
@@ -3441,6 +3708,31 @@ export interface components {
             timezone: string;
         };
         /**
+         * UpdateInfraServiceInput
+         * @description Payload for PUT /api/v1/admin/infra/services/{service_id}.
+         */
+        UpdateInfraServiceInput: {
+            /** Access Secret */
+            access_secret?: string | null;
+            /**
+             * Endpoint
+             * @default
+             */
+            endpoint: string;
+            /** Expected Version */
+            expected_version: number;
+            /** Params */
+            params?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Secret Action
+             * @default keep
+             * @enum {string}
+             */
+            secret_action: "keep" | "replace" | "clear";
+        };
+        /**
          * UpdatePersonalSkillInput
          * @description Payload for PATCH /api/v1/me/skills/{skill_id}.
          */
@@ -3451,6 +3743,34 @@ export interface components {
             description?: string | null;
             /** Enabled */
             enabled?: boolean | null;
+        };
+        /**
+         * UpdatePlatformSkConfigInput
+         * @description Payload for PUT /api/v1/admin/platform-sk.
+         */
+        UpdatePlatformSkConfigInput: {
+            /** Api Key */
+            api_key?: string | null;
+            /** Base Url */
+            base_url?: string | null;
+            /**
+             * Default Distill Model
+             * @default
+             */
+            default_distill_model: string;
+            /**
+             * Default Verify Model
+             * @default
+             */
+            default_verify_model: string;
+            /** Expected Version */
+            expected_version?: number | null;
+            /**
+             * Secret Action
+             * @default keep
+             * @enum {string}
+             */
+            secret_action: "keep" | "replace" | "clear";
         };
         /**
          * UpdateProjectInput
@@ -4405,6 +4725,178 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_CredentialRotationRunData_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_admin_infra_services_api_v1_admin_infra_services_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_InfraServicesListData_"];
+                };
+            };
+        };
+    };
+    put_admin_infra_service_api_v1_admin_infra_services__service_id__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                service_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateInfraServiceInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_InfraServiceItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_admin_infra_healthcheck_api_v1_admin_infra_services__service_id__healthcheck_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                service_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_InfraServiceItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_admin_password_api_v1_admin_password_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChangeAdminPasswordInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ChangeAdminPasswordData_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_admin_platform_model_config_api_v1_admin_platform_sk_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_PlatformSkConfigData_"];
+                };
+            };
+        };
+    };
+    put_admin_platform_model_config_api_v1_admin_platform_sk_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdatePlatformSkConfigInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_PlatformSkConfigData_"];
                 };
             };
             /** @description Validation Error */
