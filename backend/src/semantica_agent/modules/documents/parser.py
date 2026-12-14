@@ -7,12 +7,12 @@ import re
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
-from dataclasses import dataclass
-from typing import Literal
+from dataclasses import dataclass, field
+from typing import Any, Literal
 
 from semantica_agent.core.errors import AppError
 
-PARSER_VERSION = "zone_a_parser_v1"
+PARSER_VERSION = "zone_a_parser_v2"
 
 DocumentFormat = Literal["markdown", "pdf", "docx"]
 
@@ -38,6 +38,11 @@ _SENSITIVE_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 _MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+_MD_FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
+_MD_LINK_RE = re.compile(r"(?<!!)\[([^\[\]]+)\]\(([^)\s]+)\)")
+_MD_DOC_CITE_RE = re.compile(r"《([^《》\n]{1,120})》")
+_MD_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{0,}:?\s*$")
+_MD_SOFT_ANCHOR_RE = re.compile(r"^\s*(?:\*\*[^*\n]{2,80}\*\*|\d+\.\s+\S+)")
 _DOCX_HEADING_RE = re.compile(r"^(?:heading\s*|标题\s*)([1-6])$", re.IGNORECASE)
 _PDF_HEADING_RE = re.compile(
     r"^(?:#{1,6}\s+|第[一二三四五六七八九十0-9]+[章节条]\s*|[0-9]+(?:\.[0-9]+)*\s+\S+)"
@@ -78,6 +83,9 @@ class ParsedDocument:
     normalized_text: str
     lines: list[ParsedLine]
     sections: list[ParsedSection]
+    outbound_hints: list[dict[str, Any]] = field(default_factory=list)
+    parser_warnings: list[dict[str, Any]] = field(default_factory=list)
+    table_blocks: list[dict[str, Any]] = field(default_factory=list)
 
 
 def normalize_folder_path(raw: str) -> str:
@@ -218,8 +226,35 @@ def _parse_markdown(filename: str, raw: bytes) -> ParsedDocument:
 
     raw_sections: list[tuple[str, int, int, int | None, int | None]] = []
     temp_lines: list[tuple[int, str, str]] = []
+    outbound_hints: list[dict[str, Any]] = []
+    parser_warnings: list[dict[str, Any]] = []
+    table_blocks: list[dict[str, Any]] = []
     current_sec = "sec_1"
+    last_sec_start = 1
+
+    fence_char: str | None = None
+    fence_len = 0
+    fence_open_line = 0
+
     for idx, line in enumerate(raw_lines, start=1):
+        if fence_char is not None:
+            stripped = line.strip()
+            if len(stripped) >= fence_len and set(stripped) == {fence_char}:
+                fence_char = None
+                fence_len = 0
+                fence_open_line = 0
+            temp_lines.append((idx, line, current_sec))
+            continue
+
+        fence_match = _MD_FENCE_OPEN_RE.match(line)
+        if fence_match:
+            marker = fence_match.group(1)
+            fence_char = marker[0]
+            fence_len = len(marker)
+            fence_open_line = idx
+            temp_lines.append((idx, line, current_sec))
+            continue
+
         match = _MD_HEADING_RE.match(line)
         if match:
             level = len(match.group(1))
@@ -227,7 +262,76 @@ def _parse_markdown(filename: str, raw: bytes) -> ParsedDocument:
             sec_id = f"sec_{len(raw_sections) + 1}"
             raw_sections.append((heading_title, level, idx, None, None))
             current_sec = sec_id
+            last_sec_start = idx
+        elif idx - last_sec_start >= 120 and _MD_SOFT_ANCHOR_RE.match(line):
+            soft_title = line.strip().strip("*").strip()[:80]
+            sec_id = f"sec_{len(raw_sections) + 1}"
+            raw_sections.append((soft_title, 2, idx, None, None))
+            current_sec = sec_id
+            last_sec_start = idx
+
+        # Extract outbound hints only outside code fences
+        for link_m in _MD_LINK_RE.finditer(line):
+            label = link_m.group(1).strip()
+            target = link_m.group(2).strip()
+            if target.startswith(("http://", "https://", "mailto:", "#")):
+                continue
+            path_part, _, frag = target.partition("#")
+            norm_check = path_part.replace("\\", "/")
+            status = "unresolved_unsafe" if ".." in norm_check.split("/") else "candidate"
+            outbound_hints.append(
+                {
+                    "kind": "relative_link",
+                    "label": label,
+                    "raw_target": path_part,
+                    "fragment": frag or None,
+                    "line_no": idx,
+                    "section_id": current_sec,
+                    "status": status,
+                }
+            )
+        for cite_m in _MD_DOC_CITE_RE.finditer(line):
+            ref_title = cite_m.group(1).strip()
+            if ref_title:
+                outbound_hints.append(
+                    {
+                        "kind": "doc_citation",
+                        "label": ref_title,
+                        "raw_target": ref_title,
+                        "fragment": None,
+                        "line_no": idx,
+                        "section_id": current_sec,
+                        "status": "candidate",
+                    }
+                )
+
+        # Preserve Markdown table header names & original header line number
+        if idx >= 2 and "|" in line and _MD_TABLE_SEP_RE.match(line):
+            header_line = raw_lines[idx - 2]
+            if "|" in header_line:
+                headers = [cell.strip() for cell in header_line.strip().strip("|").split("|")]
+                if any(headers):
+                    table_blocks.append(
+                        {
+                            "header_line_no": idx - 1,
+                            "section_id": current_sec,
+                            "headers": headers,
+                        }
+                    )
+
         temp_lines.append((idx, line, current_sec))
+
+    if fence_char is not None:
+        parser_warnings.append(
+            {
+                "code": "UNCLOSED_CODE_FENCE",
+                "severity": "warning",
+                "line_no": fence_open_line,
+                "message": (
+                    f"Code fence opened at line {fence_open_line} was never closed before EOF"
+                ),
+            }
+        )
 
     sections = _finalize_sections(raw_sections, len(temp_lines))
     first_h1 = next((s.title for s in sections if s.level == 1 and raw_sections), None)
@@ -239,6 +343,9 @@ def _parse_markdown(filename: str, raw: bytes) -> ParsedDocument:
         normalized_text="\n".join(raw_lines),
         lines=parsed_lines,
         sections=sections,
+        outbound_hints=outbound_hints,
+        parser_warnings=parser_warnings,
+        table_blocks=table_blocks,
     )
 
 

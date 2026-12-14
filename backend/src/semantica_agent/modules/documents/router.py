@@ -12,16 +12,20 @@ from semantica_agent.core.request_context import (
 )
 from semantica_agent.modules.documents.usecases import (
     CreateFolderInput,
+    UpdateDocumentFlagsInput,
     ZoneABatchUploadData,
     ZoneADocumentDetailData,
+    ZoneADocumentListItem,
     ZoneAFolderNode,
     ZoneAMigrationTaskItem,
     ZoneATreeData,
     create_zone_a_folder,
+    execute_zone_a_migration_task,
     get_zone_a_document_detail,
     get_zone_a_tree,
     list_zone_a_migration_tasks,
     retry_zone_a_migration_task,
+    update_zone_a_document_flags,
     upload_zone_a_documents,
 )
 from semantica_agent.modules.iam.usecases import SessionData, resolve_authenticated_session
@@ -220,6 +224,66 @@ def post_retry_zone_a_migration_task(
     return make_envelope(
         code="OK",
         message="retried",
+        request_id=request_id,
+        trace_id=get_trace_id(request),
+        data=data,
+    )
+
+
+@router.post(
+    "/api/v1/knowledge/{project_id}/zone-a/migration-tasks/{task_id}/run",
+    response_model=ApiEnvelope[ZoneAMigrationTaskItem],
+)
+def post_run_zone_a_migration_task(
+    request: Request,
+    project_id: str,
+    task_id: str,
+) -> ApiEnvelope[ZoneAMigrationTaskItem]:
+    """Execute or checkpoint-resume dual-model migration for a Zone A task."""
+    actor = _require_actor(request)
+    request_id = get_request_id(request)
+    data = execute_zone_a_migration_task(
+        request.app.state.engine,
+        request.app.state.settings,
+        request.app.state.zone_a_migration_client,
+        project_id,
+        task_id,
+        actor=actor,
+        request_id=request_id,
+    )
+    return make_envelope(
+        code="OK",
+        message="executed",
+        request_id=request_id,
+        trace_id=get_trace_id(request),
+        data=data,
+    )
+
+
+@router.patch(
+    "/api/v1/knowledge/{project_id}/zone-a/documents/{doc_id}/flags",
+    response_model=ApiEnvelope[ZoneADocumentListItem],
+)
+def patch_zone_a_document_flags(
+    request: Request,
+    project_id: str,
+    doc_id: str,
+    payload: UpdateDocumentFlagsInput,
+) -> ApiEnvelope[ZoneADocumentListItem]:
+    """Update independent `is_deprecated` / `is_frozen` flags without altering migration status."""
+    actor = _require_actor(request)
+    request_id = get_request_id(request)
+    data = update_zone_a_document_flags(
+        request.app.state.engine,
+        project_id,
+        doc_id,
+        payload,
+        actor=actor,
+        request_id=request_id,
+    )
+    return make_envelope(
+        code="OK",
+        message="updated",
         request_id=request_id,
         trace_id=get_trace_id(request),
         data=data,

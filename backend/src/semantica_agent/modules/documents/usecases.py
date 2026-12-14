@@ -7,18 +7,28 @@ import json
 from dataclasses import asdict
 from datetime import datetime
 from math import ceil
-from typing import Literal
+from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import Engine, select
+from sqlalchemy import Engine, delete, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from semantica_agent.config import Settings
 from semantica_agent.core.envelope import PaginatedData
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory
+from semantica_agent.modules.credentials.usecases import (
+    PURPOSE_PLATFORM_LLM_SK,
+    resolve_credential_secret,
+)
+from semantica_agent.modules.documents.migrator import (
+    DualModelCallError,
+    DualModelMigrationClient,
+    audit_dual_model_outputs,
+)
 from semantica_agent.modules.documents.models import (
+    ZoneAConceptMention,
     ZoneADocument,
     ZoneADocumentVersion,
     ZoneAFolder,
@@ -37,6 +47,7 @@ from semantica_agent.modules.iam.usecases import (
     _utc_now,
 )
 from semantica_agent.modules.jobs.usecases import SubmitJobInput, submit_job
+from semantica_agent.modules.operations.models import PlatformModelConfig
 from semantica_agent.modules.projects.models import Project
 
 MigrationStatus = Literal["synced", "migrating", "verify_warning", "pending", "failed"]
@@ -178,23 +189,33 @@ class HighlightedLineRange(BaseModel):
     section_id: str
 
 
-class ZoneADocumentDetailData(BaseModel):
-    """Response payload for GET /api/v1/knowledge/{project_id}/zone-a/documents/{doc_id}."""
+class ZoneAConceptMentionItem(BaseModel):
+    """Extracted and line-anchored Zone A concept/rule mention."""
 
-    doc_id: str
-    project_id: str
-    folder_path: str
-    filename: str
-    title: str
-    file_format: str
-    is_deprecated: bool
-    is_frozen: bool
-    active_version: DocumentVersionSummary
-    versions: list[DocumentVersionSummary]
-    sections: list[DocumentSectionItem]
-    lines: list[DocumentLineItem]
-    highlighted_range: HighlightedLineRange | None = None
-    editable: bool = False
+    mention_id: str
+    parser_version: str
+    section_id: str
+    start_line: int
+    end_line: int
+    normalized_term: str
+    triage_category: str
+    mention_role: str
+    summary_claim: str
+    unresolved_terms: list[str] = Field(default_factory=list)
+    business_domain: str = ""
+    applicable_scope: str = ""
+    effective_from: str | None = None
+    effective_to: str | None = None
+    statement_type: str = ""
+    source_authority: str | None = None
+    matched_entity_ref: str | None = None
+
+
+class UpdateDocumentFlagsInput(BaseModel):
+    """Payload for PATCH /api/v1/knowledge/{project_id}/zone-a/documents/{doc_id}/flags."""
+
+    is_deprecated: bool | None = None
+    is_frozen: bool | None = None
 
 
 class ZoneAMigrationTaskItem(BaseModel):
@@ -208,10 +229,46 @@ class ZoneAMigrationTaskItem(BaseModel):
     status: MigrationStatus
     stage: str
     attempt_count: int
+    failure_stage: str | None = None
+    completed_stages: list[str] = Field(default_factory=list)
+    generate_model: str | None = None
+    verify_model: str | None = None
+    candidate_manifest_sha256: str | None = None
+    stale_ignored: bool = False
+    requires_human_review: bool = True
     error_code: str | None = None
     error_detail: str | None = None
     created_at_utc: str
     updated_at_utc: str
+
+
+class ZoneADocumentDetailData(BaseModel):
+    """Response payload for GET /api/v1/knowledge/{project_id}/zone-a/documents/{doc_id}."""
+
+    doc_id: str
+    project_id: str
+    folder_path: str
+    filename: str
+    title: str
+    file_format: str
+    is_deprecated: bool
+    is_frozen: bool
+    published_version_id: str | None = None
+    active_version: DocumentVersionSummary
+    versions: list[DocumentVersionSummary]
+    sections: list[DocumentSectionItem]
+    lines: list[DocumentLineItem]
+    highlighted_range: HighlightedLineRange | None = None
+    outbound_hints: list[dict[str, Any]] = Field(default_factory=list)
+    parser_warnings: list[dict[str, Any]] = Field(default_factory=list)
+    latest_task: ZoneAMigrationTaskItem | None = None
+    structured_candidates: list[dict[str, Any]] = Field(default_factory=list)
+    verification_diffs: list[dict[str, Any]] = Field(default_factory=list)
+    pending_verification_items: list[dict[str, Any]] = Field(default_factory=list)
+    mentions: list[ZoneAConceptMentionItem] = Field(default_factory=list)
+    requires_human_review: bool = True
+    candidate_manifest_sha256: str | None = None
+    editable: bool = False
 
 
 def _require_zone_a_project(session, project_id: str, *, require_writable: bool) -> Project:  # type: ignore[no-untyped-def]
@@ -624,6 +681,8 @@ def upload_zone_a_documents(
                 normalized_text=parsed.normalized_text,
                 lines_json=lines_json,
                 sections_json=sections_json,
+                outbound_hints_json=json.dumps(parsed.outbound_hints, ensure_ascii=False),
+                parser_warnings_json=json.dumps(parsed.parser_warnings, ensure_ascii=False),
                 migration_status="pending",
                 created_by=actor.user.user_id,
                 created_at=ts,
@@ -822,6 +881,27 @@ def get_zone_a_document_detail(
         else:
             active = versions[0]
 
+        version_task = session.scalar(
+            select(ZoneAMigrationTask)
+            .where(
+                ZoneAMigrationTask.project_id == project_id,
+                ZoneAMigrationTask.version_id == active.version_id,
+            )
+            .order_by(ZoneAMigrationTask.updated_at.desc())
+        )
+        mention_rows = list(
+            session.scalars(
+                select(ZoneAConceptMention)
+                .where(
+                    ZoneAConceptMention.project_id == project_id,
+                    ZoneAConceptMention.version_id == active.version_id,
+                )
+                .order_by(
+                    ZoneAConceptMention.start_line.asc(), ZoneAConceptMention.mention_id.asc()
+                )
+            ).all()
+        )
+
     raw_sections = json.loads(active.sections_json)
     raw_lines = json.loads(active.lines_json)
     sections = [DocumentSectionItem.model_validate(s) for s in raw_sections]
@@ -837,6 +917,28 @@ def get_zone_a_document_detail(
                 section_id=sec_match.section_id,
             )
 
+    gen_payload = _safe_json_obj(version_task.generated_payload_json if version_task else None, {})
+    ver_payload = _safe_json_obj(
+        version_task.verification_payload_json if version_task else None, {}
+    )
+    candidates_list = (
+        ver_payload.get("candidates")
+        if isinstance(ver_payload.get("candidates"), list)
+        else gen_payload.get("candidates", [])
+    )
+    diffs_list = (
+        ver_payload.get("verification_diffs")
+        if isinstance(ver_payload.get("verification_diffs"), list)
+        else []
+    )
+    pending_list = (
+        ver_payload.get("pending_verification_items")
+        if isinstance(ver_payload.get("pending_verification_items"), list)
+        else gen_payload.get("pending_verification_items", [])
+    )
+    outbound_hints = _safe_json_obj(active.outbound_hints_json, [])
+    parser_warnings = _safe_json_obj(active.parser_warnings_json, [])
+
     return ZoneADocumentDetailData(
         doc_id=doc.doc_id,
         project_id=doc.project_id,
@@ -846,16 +948,61 @@ def get_zone_a_document_detail(
         file_format=doc.file_format,
         is_deprecated=bool(doc.is_deprecated),
         is_frozen=bool(doc.is_frozen),
+        published_version_id=doc.published_version_id,
         active_version=_serialize_version(active),
         versions=[_serialize_version(v) for v in versions],
         sections=sections,
         lines=lines,
         highlighted_range=highlighted,
+        outbound_hints=outbound_hints if isinstance(outbound_hints, list) else [],
+        parser_warnings=parser_warnings if isinstance(parser_warnings, list) else [],
+        latest_task=_serialize_task(version_task) if version_task is not None else None,
+        structured_candidates=candidates_list if isinstance(candidates_list, list) else [],
+        verification_diffs=diffs_list,
+        pending_verification_items=pending_list if isinstance(pending_list, list) else [],
+        mentions=[
+            ZoneAConceptMentionItem(
+                mention_id=m.mention_id,
+                parser_version=m.parser_version,
+                section_id=m.section_id,
+                start_line=int(m.start_line),
+                end_line=int(m.end_line),
+                normalized_term=m.normalized_term,
+                triage_category=m.triage_category,
+                mention_role=m.mention_role,
+                summary_claim=m.summary_claim,
+                unresolved_terms=[str(x) for x in _safe_json_obj(m.unresolved_terms_json, [])],
+                business_domain=m.business_domain,
+                applicable_scope=m.applicable_scope,
+                effective_from=m.effective_from,
+                effective_to=m.effective_to,
+                statement_type=m.statement_type,
+                source_authority=m.source_authority,
+                matched_entity_ref=m.matched_entity_ref,
+            )
+            for m in mention_rows
+        ],
+        requires_human_review=(
+            bool(version_task.requires_human_review) if version_task is not None else True
+        ),
+        candidate_manifest_sha256=(
+            version_task.candidate_manifest_sha256 if version_task is not None else None
+        ),
         editable=False,
     )
 
 
+def _safe_json_obj(raw: str | None, fallback: Any) -> Any:
+    if not raw:
+        return fallback
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return fallback
+
+
 def _serialize_task(row: ZoneAMigrationTask) -> ZoneAMigrationTaskItem:
+    completed = _safe_json_obj(row.completed_stages_json, [])
     return ZoneAMigrationTaskItem(
         task_id=row.task_id,
         project_id=row.project_id,
@@ -865,6 +1012,13 @@ def _serialize_task(row: ZoneAMigrationTask) -> ZoneAMigrationTaskItem:
         status=row.status,  # type: ignore[arg-type]
         stage=row.stage,
         attempt_count=int(row.attempt_count),
+        failure_stage=row.failure_stage,
+        completed_stages=[str(x) for x in completed] if isinstance(completed, list) else [],
+        generate_model=row.generate_model,
+        verify_model=row.verify_model,
+        candidate_manifest_sha256=row.candidate_manifest_sha256,
+        stale_ignored=bool(row.stale_ignored),
+        requires_human_review=bool(row.requires_human_review),
         error_code=row.error_code,
         error_detail=row.error_detail,
         created_at_utc=_format_utc(row.created_at),
@@ -939,14 +1093,21 @@ def retry_zone_a_migration_task(
                 code="TASK_NOT_RETRYABLE",
                 message=f"Migration task status '{task.status}' cannot be retried",
             )
+        completed = _safe_json_obj(task.completed_stages_json, [])
+        has_generated = isinstance(completed, list) and "generated" in completed
         task.attempt_count = int(task.attempt_count) + 1
         task.status = "pending"
-        task.stage = "queued"
+        task.stage = "generated" if has_generated else "queued"
+        task.failure_stage = None
         task.error_code = None
         task.error_detail = None
         task.updated_at = ts
         doc = session.get(ZoneADocument, task.doc_id)
-        if doc is not None:
+        if doc is not None and int(doc.latest_version_number) == (
+            int(version.version_number)
+            if (version := session.get(ZoneADocumentVersion, task.version_id)) is not None
+            else 0
+        ):
             doc.migration_status = "pending"
             doc.updated_at = ts
         retry_dedupe = f"{task.dedupe_key}:r{task.attempt_count}"
@@ -974,3 +1135,398 @@ def retry_zone_a_migration_task(
         refreshed.job_id = job.job_id
         session.commit()
         return _serialize_task(refreshed)
+
+
+def update_zone_a_document_flags(
+    engine: Engine,
+    project_id: str,
+    doc_id: str,
+    payload: UpdateDocumentFlagsInput,
+    *,
+    actor: SessionData,
+    request_id: str,
+    now: datetime | None = None,
+) -> ZoneADocumentListItem:
+    """Toggle `is_deprecated` / `is_frozen` independently without altering migration_status."""
+    require_permission(actor, "knowledge:assets", project_id=project_id)
+    ts = _utc_now(now)
+    with create_session_factory(engine)() as session:
+        _require_zone_a_project(session, project_id, require_writable=True)
+        doc = session.get(ZoneADocument, doc_id)
+        if doc is None or doc.project_id != project_id:
+            raise AppError(
+                status_code=404,
+                code="NOT_FOUND",
+                message=f"Document '{doc_id}' not found in project '{project_id}'",
+            )
+        if payload.is_deprecated is not None:
+            doc.is_deprecated = bool(payload.is_deprecated)
+        if payload.is_frozen is not None:
+            doc.is_frozen = bool(payload.is_frozen)
+        doc.updated_at = ts
+        _record_audit(
+            session,
+            action="zone_a_document_flags_updated",
+            outcome="success",
+            request_id=request_id,
+            now=ts,
+            actor_user_id=actor.user.user_id,
+            actor_username=actor.user.username,
+            session_id=actor.session_id,
+            reason_code=f"{project_id}:{doc_id}:dep={doc.is_deprecated}:frz={doc.is_frozen}",
+        )
+        session.commit()
+        session.refresh(doc)
+        return ZoneADocumentListItem(
+            doc_id=doc.doc_id,
+            project_id=doc.project_id,
+            folder_path=doc.folder_path,
+            filename=doc.filename,
+            title=doc.title,
+            file_format=doc.file_format,
+            latest_version_id=doc.latest_version_id or "",
+            latest_version_number=int(doc.latest_version_number),
+            published_version_id=doc.published_version_id,
+            migration_status=doc.migration_status,  # type: ignore[arg-type]
+            is_deprecated=bool(doc.is_deprecated),
+            is_frozen=bool(doc.is_frozen),
+            latest_task_id=doc.latest_task_id,
+            updated_at_utc=_format_utc(doc.updated_at),
+        )
+
+
+def execute_zone_a_migration_task(
+    engine: Engine,
+    settings: Settings,
+    migration_client: DualModelMigrationClient,
+    project_id: str,
+    task_id: str,
+    *,
+    actor: SessionData,
+    request_id: str,
+    now: datetime | None = None,
+) -> ZoneAMigrationTaskItem:
+    """Execute staged dual-model migration with checkpoint resume and stale-task protection."""
+    require_permission(actor, "knowledge:assets", project_id=project_id)
+    ts = _utc_now(now)
+    session_factory = create_session_factory(engine)
+
+    with session_factory() as session:
+        proj = _require_zone_a_project(session, project_id, require_writable=True)
+        task = session.get(ZoneAMigrationTask, task_id)
+        if task is None or task.project_id != project_id:
+            raise AppError(
+                status_code=404,
+                code="NOT_FOUND",
+                message=f"Migration task '{task_id}' not found in project '{project_id}'",
+            )
+        if task.status == "synced":
+            return _serialize_task(task)
+        version = session.get(ZoneADocumentVersion, task.version_id)
+        doc = session.get(ZoneADocument, task.doc_id)
+        if version is None or doc is None:
+            raise AppError(
+                status_code=404,
+                code="DOC_VERSION_NOT_FOUND",
+                message="Document or version for migration task is missing",
+            )
+
+        project_type = proj.project_type
+        doc_id = doc.doc_id
+        version_id = version.version_id
+        version_number = int(version.version_number)
+        filename = doc.filename
+        title = doc.title
+        content_sha256 = version.content_sha256
+        parser_version = version.parser_version
+        normalized_text = version.normalized_text
+        raw_lines = _safe_json_obj(version.lines_json, [])
+        raw_sections = _safe_json_obj(version.sections_json, [])
+        outbound_hints = _safe_json_obj(version.outbound_hints_json, [])
+        parser_warnings = _safe_json_obj(version.parser_warnings_json, [])
+        completed_stages = _safe_json_obj(task.completed_stages_json, [])
+        if not isinstance(completed_stages, list):
+            completed_stages = []
+        existing_generated = _safe_json_obj(task.generated_payload_json, None)
+
+        model_cfg = session.get(PlatformModelConfig, "default")
+        base_url = (model_cfg.base_url if model_cfg else "").strip()
+        gen_model = ((model_cfg.default_distill_model if model_cfg else "") or "qwen-plus").strip()
+        ver_model = ((model_cfg.default_verify_model if model_cfg else "") or gen_model).strip()
+
+    # Resolve Platform SK exclusively (zero fallback to caller personal LiteLLM SK).
+    try:
+        resolved_sk = resolve_credential_secret(
+            engine,
+            settings,
+            owner_type="platform",
+            owner_id="platform",
+            purpose=PURPOSE_PLATFORM_LLM_SK,
+        )
+        platform_sk = resolved_sk.secret
+    except AppError as exc:
+        with session_factory() as session:
+            t_fail = session.get(ZoneAMigrationTask, task_id)
+            v_fail = session.get(ZoneADocumentVersion, version_id)
+            d_fail = session.get(ZoneADocument, doc_id)
+            if t_fail is not None:
+                t_fail.status = "failed"
+                t_fail.stage = "failed"
+                t_fail.failure_stage = "platform_sk"
+                t_fail.error_code = exc.code
+                t_fail.error_detail = exc.message
+                t_fail.updated_at = ts
+            if v_fail is not None:
+                v_fail.migration_status = "failed"
+            if d_fail is not None and int(d_fail.latest_version_number) == version_number:
+                d_fail.migration_status = "failed"
+                d_fail.updated_at = ts
+            session.commit()
+        raise
+
+    if not base_url:
+        with session_factory() as session:
+            t_fail = session.get(ZoneAMigrationTask, task_id)
+            if t_fail is not None:
+                t_fail.status = "failed"
+                t_fail.stage = "failed"
+                t_fail.failure_stage = "platform_sk"
+                t_fail.error_code = "PLATFORM_MODEL_NOT_CONFIGURED"
+                t_fail.error_detail = "Platform model gateway base_url is not configured"
+                t_fail.updated_at = ts
+            session.commit()
+        raise AppError(
+            status_code=412,
+            code="PLATFORM_MODEL_NOT_CONFIGURED",
+            message="Platform model gateway base_url must be configured by admin before migration",
+        )
+
+    # --- Stage 1: Generate structured candidates (skipped cleanly if checkpointed) ---
+    if "generated" in completed_stages and isinstance(existing_generated, dict):
+        generated_payload = existing_generated
+    else:
+        with session_factory() as session:
+            t_row = session.get(ZoneAMigrationTask, task_id)
+            d_row = session.get(ZoneADocument, doc_id)
+            v_row = session.get(ZoneADocumentVersion, version_id)
+            if t_row is not None:
+                t_row.status = "migrating"
+                t_row.stage = "generating"
+                t_row.failure_stage = None
+                t_row.error_code = None
+                t_row.error_detail = None
+                t_row.updated_at = ts
+            if v_row is not None:
+                v_row.migration_status = "migrating"
+            if d_row is not None and int(d_row.latest_version_number) == version_number:
+                d_row.migration_status = "migrating"
+                d_row.updated_at = ts
+            session.commit()
+
+        try:
+            generated_payload = migration_client.generate_structured_candidates(
+                base_url=base_url,
+                api_key=platform_sk,
+                model=gen_model,
+                project_id=project_id,
+                project_type=project_type,
+                doc_id=doc_id,
+                version_id=version_id,
+                filename=filename,
+                title=title,
+                normalized_text=normalized_text,
+                lines=raw_lines if isinstance(raw_lines, list) else [],
+                sections=raw_sections if isinstance(raw_sections, list) else [],
+                parser_warnings=parser_warnings if isinstance(parser_warnings, list) else [],
+                outbound_hints=outbound_hints if isinstance(outbound_hints, list) else [],
+            )
+        except (DualModelCallError, Exception) as exc:
+            err_code = (
+                exc.code if isinstance(exc, DualModelCallError) else "MIGRATION_GENERATE_ERROR"
+            )
+            err_msg = exc.message if isinstance(exc, DualModelCallError) else str(exc)[:300]
+            with session_factory() as session:
+                t_row = session.get(ZoneAMigrationTask, task_id)
+                v_row = session.get(ZoneADocumentVersion, version_id)
+                d_row = session.get(ZoneADocument, doc_id)
+                if t_row is not None:
+                    t_row.status = "failed"
+                    t_row.stage = "failed"
+                    t_row.failure_stage = "generate"
+                    t_row.error_code = err_code
+                    t_row.error_detail = err_msg
+                    t_row.updated_at = _utc_now(now)
+                if v_row is not None:
+                    v_row.migration_status = "failed"
+                if d_row is not None and int(d_row.latest_version_number) == version_number:
+                    d_row.migration_status = "failed"
+                    d_row.updated_at = _utc_now(now)
+                session.commit()
+                assert t_row is not None
+                return _serialize_task(t_row)
+
+        if "generated" not in completed_stages:
+            completed_stages.append("generated")
+        with session_factory() as session:
+            t_row = session.get(ZoneAMigrationTask, task_id)
+            if t_row is not None:
+                t_row.stage = "generated"
+                t_row.generate_model = gen_model
+                t_row.completed_stages_json = json.dumps(completed_stages)
+                t_row.generated_payload_json = json.dumps(generated_payload, ensure_ascii=False)
+                t_row.updated_at = _utc_now(now)
+                session.commit()
+
+    # --- Stage 2: Independent Verification & Server Audit ---
+    with session_factory() as session:
+        t_row = session.get(ZoneAMigrationTask, task_id)
+        if t_row is not None:
+            t_row.status = "migrating"
+            t_row.stage = "verifying"
+            t_row.updated_at = _utc_now(now)
+            session.commit()
+
+    try:
+        raw_verify = migration_client.verify_structured_candidates(
+            base_url=base_url,
+            api_key=platform_sk,
+            model=ver_model,
+            project_id=project_id,
+            project_type=project_type,
+            doc_id=doc_id,
+            version_id=version_id,
+            filename=filename,
+            normalized_text=normalized_text,
+            lines=raw_lines if isinstance(raw_lines, list) else [],
+            sections=raw_sections if isinstance(raw_sections, list) else [],
+            generated_payload=generated_payload,
+        )
+    except (DualModelCallError, Exception) as exc:
+        err_code = exc.code if isinstance(exc, DualModelCallError) else "MIGRATION_VERIFY_ERROR"
+        err_msg = exc.message if isinstance(exc, DualModelCallError) else str(exc)[:300]
+        with session_factory() as session:
+            t_row = session.get(ZoneAMigrationTask, task_id)
+            v_row = session.get(ZoneADocumentVersion, version_id)
+            d_row = session.get(ZoneADocument, doc_id)
+            if t_row is not None:
+                t_row.status = "failed"
+                t_row.stage = "failed"
+                t_row.failure_stage = "verify"
+                t_row.error_code = err_code
+                t_row.error_detail = err_msg
+                t_row.updated_at = _utc_now(now)
+            if v_row is not None:
+                v_row.migration_status = "failed"
+            if d_row is not None and int(d_row.latest_version_number) == version_number:
+                d_row.migration_status = "failed"
+                d_row.updated_at = _utc_now(now)
+            session.commit()
+            assert t_row is not None
+            return _serialize_task(t_row)
+
+    audited = audit_dual_model_outputs(
+        project_id=project_id,
+        project_type=project_type,
+        doc_id=doc_id,
+        version_id=version_id,
+        content_sha256=content_sha256,
+        parser_version=parser_version,
+        normalized_text=normalized_text,
+        lines=raw_lines if isinstance(raw_lines, list) else [],
+        sections=raw_sections if isinstance(raw_sections, list) else [],
+        parser_warnings=parser_warnings if isinstance(parser_warnings, list) else [],
+        generated_payload=generated_payload,
+        verification_payload=raw_verify,
+    )
+    if "verified" not in completed_stages:
+        completed_stages.append("verified")
+
+    end_ts = _utc_now(now)
+    final_status = str(audited["final_status"])
+
+    with session_factory() as session:
+        t_row = session.get(ZoneAMigrationTask, task_id)
+        v_row = session.get(ZoneADocumentVersion, version_id)
+        d_row = session.get(ZoneADocument, doc_id)
+        assert t_row is not None and v_row is not None and d_row is not None
+
+        # Replace mentions strictly for this version
+        session.execute(
+            delete(ZoneAConceptMention).where(
+                ZoneAConceptMention.project_id == project_id,
+                ZoneAConceptMention.version_id == version_id,
+            )
+        )
+        for m in audited["verified_mentions"]:
+            session.add(
+                ZoneAConceptMention(
+                    mention_id=f"men_{uuid4().hex[:14]}",
+                    project_id=project_id,
+                    doc_id=doc_id,
+                    version_id=version_id,
+                    parser_version=parser_version,
+                    section_id=m["section_id"],
+                    start_line=int(m["start_line"]),
+                    end_line=int(m["end_line"]),
+                    normalized_term=m["normalized_term"],
+                    triage_category=m["triage_category"],
+                    mention_role=m["mention_role"],
+                    summary_claim=m["summary_claim"],
+                    unresolved_terms_json=json.dumps(m["unresolved_terms"], ensure_ascii=False),
+                    business_domain=m["business_domain"],
+                    applicable_scope=m["applicable_scope"],
+                    effective_from=m["effective_from"],
+                    effective_to=m["effective_to"],
+                    statement_type=m["statement_type"],
+                    source_authority=m["source_authority"],
+                    matched_entity_ref=m["matched_entity_ref"],
+                    claim_sha256=m["claim_sha256"],
+                    created_at=end_ts,
+                )
+            )
+
+        t_row.verify_model = ver_model
+        t_row.completed_stages_json = json.dumps(completed_stages)
+        t_row.verification_payload_json = json.dumps(audited, ensure_ascii=False)
+        t_row.candidate_manifest_sha256 = str(audited["candidate_manifest_sha256"])
+        t_row.requires_human_review = True
+        t_row.status = final_status
+        t_row.updated_at = end_ts
+        v_row.migration_status = final_status
+
+        is_stale = version_number < int(d_row.latest_version_number)
+        if is_stale:
+            # Guard against late completion of an obsolete version overwriting newer state.
+            t_row.stale_ignored = True
+            t_row.stage = "stale_ignored"
+            t_row.failure_stage = "verify_warning" if final_status == "verify_warning" else None
+        elif final_status == "verify_warning":
+            t_row.stale_ignored = False
+            t_row.stage = "verify_warning"
+            t_row.failure_stage = "verify"
+            d_row.migration_status = "verify_warning"
+            d_row.updated_at = end_ts
+            # Intentionally preserve `d_row.published_version_id` untouched on warning!
+        else:
+            t_row.stale_ignored = False
+            t_row.stage = "staged_candidate"
+            t_row.failure_stage = None
+            t_row.error_code = None
+            t_row.error_detail = None
+            d_row.migration_status = "synced"
+            d_row.published_version_id = version_id
+            d_row.updated_at = end_ts
+
+        _record_audit(
+            session,
+            action="zone_a_migration_completed",
+            outcome=final_status,
+            request_id=request_id,
+            now=end_ts,
+            actor_user_id=actor.user.user_id,
+            actor_username=actor.user.username,
+            session_id=actor.session_id,
+            reason_code=f"{project_id}:{doc_id}:v{version_number}:stale={is_stale}",
+        )
+        session.commit()
+        return _serialize_task(t_row)

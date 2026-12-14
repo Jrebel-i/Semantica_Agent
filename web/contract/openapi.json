@@ -2217,6 +2217,50 @@
         "title": "ApiEnvelope[ZoneADocumentDetailData]",
         "type": "object"
       },
+      "ApiEnvelope_ZoneADocumentListItem_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ZoneADocumentListItem"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[ZoneADocumentListItem]",
+        "type": "object"
+      },
       "ApiEnvelope_ZoneAFolderNode_": {
         "properties": {
           "code": {
@@ -7940,6 +7984,35 @@
         "title": "TriggerDtbPullInput",
         "type": "object"
       },
+      "UpdateDocumentFlagsInput": {
+        "description": "Payload for PATCH /api/v1/knowledge/{project_id}/zone-a/documents/{doc_id}/flags.",
+        "properties": {
+          "is_deprecated": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Is Deprecated"
+          },
+          "is_frozen": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Is Frozen"
+          }
+        },
+        "title": "UpdateDocumentFlagsInput",
+        "type": "object"
+      },
       "UpdateDtbPullConfigInput": {
         "description": "Payload for PUT /api/v1/builds/{project_id}/dtb-pull/config.",
         "properties": {
@@ -8955,11 +9028,142 @@
         "title": "ZoneABatchUploadItemResult",
         "type": "object"
       },
+      "ZoneAConceptMentionItem": {
+        "description": "Extracted and line-anchored Zone A concept/rule mention.",
+        "properties": {
+          "applicable_scope": {
+            "default": "",
+            "title": "Applicable Scope",
+            "type": "string"
+          },
+          "business_domain": {
+            "default": "",
+            "title": "Business Domain",
+            "type": "string"
+          },
+          "effective_from": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Effective From"
+          },
+          "effective_to": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Effective To"
+          },
+          "end_line": {
+            "title": "End Line",
+            "type": "integer"
+          },
+          "matched_entity_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Matched Entity Ref"
+          },
+          "mention_id": {
+            "title": "Mention Id",
+            "type": "string"
+          },
+          "mention_role": {
+            "title": "Mention Role",
+            "type": "string"
+          },
+          "normalized_term": {
+            "title": "Normalized Term",
+            "type": "string"
+          },
+          "parser_version": {
+            "title": "Parser Version",
+            "type": "string"
+          },
+          "section_id": {
+            "title": "Section Id",
+            "type": "string"
+          },
+          "source_authority": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Authority"
+          },
+          "start_line": {
+            "title": "Start Line",
+            "type": "integer"
+          },
+          "statement_type": {
+            "default": "",
+            "title": "Statement Type",
+            "type": "string"
+          },
+          "summary_claim": {
+            "title": "Summary Claim",
+            "type": "string"
+          },
+          "triage_category": {
+            "title": "Triage Category",
+            "type": "string"
+          },
+          "unresolved_terms": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Unresolved Terms",
+            "type": "array"
+          }
+        },
+        "required": [
+          "mention_id",
+          "parser_version",
+          "section_id",
+          "start_line",
+          "end_line",
+          "normalized_term",
+          "triage_category",
+          "mention_role",
+          "summary_claim"
+        ],
+        "title": "ZoneAConceptMentionItem",
+        "type": "object"
+      },
       "ZoneADocumentDetailData": {
         "description": "Response payload for GET /api/v1/knowledge/{project_id}/zone-a/documents/{doc_id}.",
         "properties": {
           "active_version": {
             "$ref": "#/components/schemas/DocumentVersionSummary"
+          },
+          "candidate_manifest_sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidate Manifest Sha256"
           },
           "doc_id": {
             "title": "Doc Id",
@@ -9000,6 +9204,16 @@
             "title": "Is Frozen",
             "type": "boolean"
           },
+          "latest_task": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ZoneAMigrationTaskItem"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "lines": {
             "items": {
               "$ref": "#/components/schemas/DocumentLineItem"
@@ -9007,9 +9221,56 @@
             "title": "Lines",
             "type": "array"
           },
+          "mentions": {
+            "items": {
+              "$ref": "#/components/schemas/ZoneAConceptMentionItem"
+            },
+            "title": "Mentions",
+            "type": "array"
+          },
+          "outbound_hints": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Outbound Hints",
+            "type": "array"
+          },
+          "parser_warnings": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Parser Warnings",
+            "type": "array"
+          },
+          "pending_verification_items": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Pending Verification Items",
+            "type": "array"
+          },
           "project_id": {
             "title": "Project Id",
             "type": "string"
+          },
+          "published_version_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Published Version Id"
+          },
+          "requires_human_review": {
+            "default": true,
+            "title": "Requires Human Review",
+            "type": "boolean"
           },
           "sections": {
             "items": {
@@ -9018,9 +9279,25 @@
             "title": "Sections",
             "type": "array"
           },
+          "structured_candidates": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Structured Candidates",
+            "type": "array"
+          },
           "title": {
             "title": "Title",
             "type": "string"
+          },
+          "verification_diffs": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Verification Diffs",
+            "type": "array"
           },
           "versions": {
             "items": {
@@ -9188,6 +9465,24 @@
             "title": "Attempt Count",
             "type": "integer"
           },
+          "candidate_manifest_sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidate Manifest Sha256"
+          },
+          "completed_stages": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Completed Stages",
+            "type": "array"
+          },
           "created_at_utc": {
             "title": "Created At Utc",
             "type": "string"
@@ -9218,6 +9513,28 @@
             ],
             "title": "Error Detail"
           },
+          "failure_stage": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failure Stage"
+          },
+          "generate_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Generate Model"
+          },
           "job_id": {
             "anyOf": [
               {
@@ -9233,9 +9550,19 @@
             "title": "Project Id",
             "type": "string"
           },
+          "requires_human_review": {
+            "default": true,
+            "title": "Requires Human Review",
+            "type": "boolean"
+          },
           "stage": {
             "title": "Stage",
             "type": "string"
+          },
+          "stale_ignored": {
+            "default": false,
+            "title": "Stale Ignored",
+            "type": "boolean"
           },
           "status": {
             "enum": [
@@ -9255,6 +9582,17 @@
           "updated_at_utc": {
             "title": "Updated At Utc",
             "type": "string"
+          },
+          "verify_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Verify Model"
           },
           "version_id": {
             "title": "Version Id",
@@ -12402,6 +12740,68 @@
         ]
       }
     },
+    "/api/v1/knowledge/{project_id}/zone-a/documents/{doc_id}/flags": {
+      "patch": {
+        "description": "Update independent `is_deprecated` / `is_frozen` flags without altering migration status.",
+        "operationId": "patch_zone_a_document_flags_api_v1_knowledge__project_id__zone_a_documents__doc_id__flags_patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "doc_id",
+            "required": true,
+            "schema": {
+              "title": "Doc Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateDocumentFlagsInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_ZoneADocumentListItem_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Patch Zone A Document Flags",
+        "tags": [
+          "zone-a-documents"
+        ]
+      }
+    },
     "/api/v1/knowledge/{project_id}/zone-a/folders": {
       "post": {
         "description": "Create nested folder hierarchy under Zone A repository.",
@@ -12602,6 +13002,58 @@
           }
         },
         "summary": "Post Retry Zone A Migration Task",
+        "tags": [
+          "zone-a-documents"
+        ]
+      }
+    },
+    "/api/v1/knowledge/{project_id}/zone-a/migration-tasks/{task_id}/run": {
+      "post": {
+        "description": "Execute or checkpoint-resume dual-model migration for a Zone A task.",
+        "operationId": "post_run_zone_a_migration_task_api_v1_knowledge__project_id__zone_a_migration_tasks__task_id__run_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "title": "Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_ZoneAMigrationTaskItem_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Run Zone A Migration Task",
         "tags": [
           "zone-a-documents"
         ]

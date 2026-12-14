@@ -7,6 +7,7 @@ export type ZoneADocumentListItem = components['schemas']['ZoneADocumentListItem
 export type ZoneABatchUploadData = components['schemas']['ZoneABatchUploadData'];
 export type ZoneABatchUploadItemResult = components['schemas']['ZoneABatchUploadItemResult'];
 export type ZoneADocumentDetailData = components['schemas']['ZoneADocumentDetailData'];
+export type ZoneAConceptMentionItem = components['schemas']['ZoneAConceptMentionItem'];
 export type ZoneAMigrationTaskItem = components['schemas']['ZoneAMigrationTaskItem'];
 export type PaginatedZoneATasks = components['schemas']['PaginatedData_ZoneAMigrationTaskItem_'];
 
@@ -108,5 +109,36 @@ export async function fetchZoneAMigrationTasks(
   return apiRequest<PaginatedZoneATasks>(
     `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-a/migration-tasks?${qs.toString()}`,
     { method: 'GET', signal },
+  );
+}
+
+export async function runZoneAMigrationTask(
+  projectId: string,
+  taskId: string,
+): Promise<ApiResult<ZoneAMigrationTaskItem>> {
+  return apiRequest<ZoneAMigrationTaskItem>(
+    `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-a/migration-tasks/${encodeURIComponent(taskId)}/run`,
+    { method: 'POST' },
+  );
+}
+
+export async function retryZoneAMigrationTask(
+  projectId: string,
+  taskId: string,
+): Promise<ApiResult<ZoneAMigrationTaskItem>> {
+  return apiRequest<ZoneAMigrationTaskItem>(
+    `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-a/migration-tasks/${encodeURIComponent(taskId)}/retry`,
+    { method: 'POST' },
+  );
+}
+
+export async function updateZoneADocumentFlags(
+  projectId: string,
+  docId: string,
+  payload: { is_deprecated?: boolean; is_frozen?: boolean },
+): Promise<ApiResult<ZoneADocumentListItem>> {
+  return apiRequest<ZoneADocumentListItem>(
+    `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-a/documents/${encodeURIComponent(docId)}/flags`,
+    { method: 'PATCH', body: payload },
   );
 }

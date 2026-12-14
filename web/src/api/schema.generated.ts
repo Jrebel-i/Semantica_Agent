@@ -620,6 +620,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/knowledge/{project_id}/zone-a/documents/{doc_id}/flags": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Patch Zone A Document Flags
+         * @description Update independent `is_deprecated` / `is_frozen` flags without altering migration status.
+         */
+        patch: operations["patch_zone_a_document_flags_api_v1_knowledge__project_id__zone_a_documents__doc_id__flags_patch"];
+        trace?: never;
+    };
     "/api/v1/knowledge/{project_id}/zone-a/folders": {
         parameters: {
             query?: never;
@@ -674,6 +694,26 @@ export interface paths {
          * @description Retry a failed Zone A migration task cleanly.
          */
         post: operations["post_retry_zone_a_migration_task_api_v1_knowledge__project_id__zone_a_migration_tasks__task_id__retry_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/knowledge/{project_id}/zone-a/migration-tasks/{task_id}/run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Run Zone A Migration Task
+         * @description Execute or checkpoint-resume dual-model migration for a Zone A task.
+         */
+        post: operations["post_run_zone_a_migration_task_api_v1_knowledge__project_id__zone_a_migration_tasks__task_id__run_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2009,6 +2049,18 @@ export interface components {
             /** Code */
             code: string;
             data?: components["schemas"]["ZoneADocumentDetailData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[ZoneADocumentListItem] */
+        ApiEnvelope_ZoneADocumentListItem_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["ZoneADocumentListItem"] | null;
             /** Message */
             message: string;
             /** Request Id */
@@ -4244,6 +4296,16 @@ export interface components {
             reason: string;
         };
         /**
+         * UpdateDocumentFlagsInput
+         * @description Payload for PATCH /api/v1/knowledge/{project_id}/zone-a/documents/{doc_id}/flags.
+         */
+        UpdateDocumentFlagsInput: {
+            /** Is Deprecated */
+            is_deprecated?: boolean | null;
+            /** Is Frozen */
+            is_frozen?: boolean | null;
+        };
+        /**
          * UpdateDtbPullConfigInput
          * @description Payload for PUT /api/v1/builds/{project_id}/dtb-pull/config.
          */
@@ -4623,11 +4685,62 @@ export interface components {
             version_number?: number | null;
         };
         /**
+         * ZoneAConceptMentionItem
+         * @description Extracted and line-anchored Zone A concept/rule mention.
+         */
+        ZoneAConceptMentionItem: {
+            /**
+             * Applicable Scope
+             * @default
+             */
+            applicable_scope: string;
+            /**
+             * Business Domain
+             * @default
+             */
+            business_domain: string;
+            /** Effective From */
+            effective_from?: string | null;
+            /** Effective To */
+            effective_to?: string | null;
+            /** End Line */
+            end_line: number;
+            /** Matched Entity Ref */
+            matched_entity_ref?: string | null;
+            /** Mention Id */
+            mention_id: string;
+            /** Mention Role */
+            mention_role: string;
+            /** Normalized Term */
+            normalized_term: string;
+            /** Parser Version */
+            parser_version: string;
+            /** Section Id */
+            section_id: string;
+            /** Source Authority */
+            source_authority?: string | null;
+            /** Start Line */
+            start_line: number;
+            /**
+             * Statement Type
+             * @default
+             */
+            statement_type: string;
+            /** Summary Claim */
+            summary_claim: string;
+            /** Triage Category */
+            triage_category: string;
+            /** Unresolved Terms */
+            unresolved_terms?: string[];
+        };
+        /**
          * ZoneADocumentDetailData
          * @description Response payload for GET /api/v1/knowledge/{project_id}/zone-a/documents/{doc_id}.
          */
         ZoneADocumentDetailData: {
             active_version: components["schemas"]["DocumentVersionSummary"];
+            /** Candidate Manifest Sha256 */
+            candidate_manifest_sha256?: string | null;
             /** Doc Id */
             doc_id: string;
             /**
@@ -4646,14 +4759,44 @@ export interface components {
             is_deprecated: boolean;
             /** Is Frozen */
             is_frozen: boolean;
+            latest_task?: components["schemas"]["ZoneAMigrationTaskItem"] | null;
             /** Lines */
             lines: components["schemas"]["DocumentLineItem"][];
+            /** Mentions */
+            mentions?: components["schemas"]["ZoneAConceptMentionItem"][];
+            /** Outbound Hints */
+            outbound_hints?: {
+                [key: string]: unknown;
+            }[];
+            /** Parser Warnings */
+            parser_warnings?: {
+                [key: string]: unknown;
+            }[];
+            /** Pending Verification Items */
+            pending_verification_items?: {
+                [key: string]: unknown;
+            }[];
             /** Project Id */
             project_id: string;
+            /** Published Version Id */
+            published_version_id?: string | null;
+            /**
+             * Requires Human Review
+             * @default true
+             */
+            requires_human_review: boolean;
             /** Sections */
             sections: components["schemas"]["DocumentSectionItem"][];
+            /** Structured Candidates */
+            structured_candidates?: {
+                [key: string]: unknown;
+            }[];
             /** Title */
             title: string;
+            /** Verification Diffs */
+            verification_diffs?: {
+                [key: string]: unknown;
+            }[];
             /** Versions */
             versions: components["schemas"]["DocumentVersionSummary"][];
         };
@@ -4723,6 +4866,10 @@ export interface components {
         ZoneAMigrationTaskItem: {
             /** Attempt Count */
             attempt_count: number;
+            /** Candidate Manifest Sha256 */
+            candidate_manifest_sha256?: string | null;
+            /** Completed Stages */
+            completed_stages?: string[];
             /** Created At Utc */
             created_at_utc: string;
             /** Doc Id */
@@ -4731,12 +4878,26 @@ export interface components {
             error_code?: string | null;
             /** Error Detail */
             error_detail?: string | null;
+            /** Failure Stage */
+            failure_stage?: string | null;
+            /** Generate Model */
+            generate_model?: string | null;
             /** Job Id */
             job_id?: string | null;
             /** Project Id */
             project_id: string;
+            /**
+             * Requires Human Review
+             * @default true
+             */
+            requires_human_review: boolean;
             /** Stage */
             stage: string;
+            /**
+             * Stale Ignored
+             * @default false
+             */
+            stale_ignored: boolean;
             /**
              * Status
              * @enum {string}
@@ -4746,6 +4907,8 @@ export interface components {
             task_id: string;
             /** Updated At Utc */
             updated_at_utc: string;
+            /** Verify Model */
+            verify_model?: string | null;
             /** Version Id */
             version_id: string;
         };
@@ -6434,6 +6597,42 @@ export interface operations {
             };
         };
     };
+    patch_zone_a_document_flags_api_v1_knowledge__project_id__zone_a_documents__doc_id__flags_patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                doc_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateDocumentFlagsInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ZoneADocumentListItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     post_knowledge_zone_a_folder_api_v1_knowledge__project_id__zone_a_folders_post: {
         parameters: {
             query?: never;
@@ -6506,6 +6705,38 @@ export interface operations {
         };
     };
     post_retry_zone_a_migration_task_api_v1_knowledge__project_id__zone_a_migration_tasks__task_id__retry_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ZoneAMigrationTaskItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_run_zone_a_migration_task_api_v1_knowledge__project_id__zone_a_migration_tasks__task_id__run_post: {
         parameters: {
             query?: never;
             header?: never;

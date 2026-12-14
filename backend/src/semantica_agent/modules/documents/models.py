@@ -2,7 +2,16 @@
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from semantica_agent.db.base import Base
@@ -99,6 +108,8 @@ class ZoneADocumentVersion(Base):
     normalized_text: Mapped[str] = mapped_column(Text, nullable=False)
     lines_json: Mapped[str] = mapped_column(Text, nullable=False)
     sections_json: Mapped[str] = mapped_column(Text, nullable=False)
+    outbound_hints_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    parser_warnings_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     migration_status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending")
     created_by: Mapped[str] = mapped_column(String(64), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
@@ -133,8 +144,62 @@ class ZoneAMigrationTask(Base):
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending")
     stage: Mapped[str] = mapped_column(String(32), nullable=False, default="queued")
     attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    failure_stage: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    completed_stages_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    generate_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    verify_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    generated_payload_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    verification_payload_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    candidate_manifest_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    stale_ignored: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    requires_human_review: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     error_detail: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_by: Mapped[str] = mapped_column(String(64), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class ZoneAConceptMention(Base):
+    """Extracted and verified concept/rule mention anchored to an immutable A-zone version."""
+
+    __tablename__ = "zone_a_concept_mentions"
+    __table_args__ = (
+        Index("ix_zone_a_concept_mentions_project_term", "project_id", "normalized_term"),
+        Index("ix_zone_a_concept_mentions_project_version", "project_id", "version_id"),
+    )
+
+    mention_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    project_id: Mapped[str] = mapped_column(
+        String(48),
+        ForeignKey("projects.project_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    doc_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("zone_a_documents.doc_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    version_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("zone_a_document_versions.version_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    parser_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    section_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    start_line: Mapped[int] = mapped_column(Integer, nullable=False)
+    end_line: Mapped[int] = mapped_column(Integer, nullable=False)
+    normalized_term: Mapped[str] = mapped_column(String(256), nullable=False)
+    triage_category: Mapped[str] = mapped_column(String(32), nullable=False)
+    mention_role: Mapped[str] = mapped_column(String(48), nullable=False)
+    summary_claim: Mapped[str] = mapped_column(Text, nullable=False)
+    unresolved_terms_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    business_domain: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    applicable_scope: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    effective_from: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    effective_to: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    statement_type: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    source_authority: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    matched_entity_ref: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    claim_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

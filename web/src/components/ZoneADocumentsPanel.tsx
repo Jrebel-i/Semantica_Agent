@@ -16,6 +16,9 @@ import {
   createZoneAFolder,
   fetchZoneADocumentDetail,
   fetchZoneATree,
+  retryZoneAMigrationTask,
+  runZoneAMigrationTask,
+  updateZoneADocumentFlags,
   uploadZoneADocuments,
   type ZoneABatchUploadData,
   type ZoneADocumentDetailData,
@@ -94,6 +97,10 @@ export function ZoneADocumentsPanel({ project, onUnauthorized }: ZoneADocumentsP
     message: string;
     requestId: string | null;
   } | null>(null);
+  const [readerTab, setReaderTab] = useState<'original' | 'candidates' | 'diffs'>('original');
+  const [jumpRange, setJumpRange] = useState<{ start_line: number; end_line: number } | null>(null);
+  const [taskActionPending, setTaskActionPending] = useState(false);
+  const [taskActionError, setTaskActionError] = useState<string | null>(null);
 
   // Narrow-screen reading mode & scroll restoration
   const [mobileReading, setMobileReading] = useState(false);
@@ -127,6 +134,9 @@ export function ZoneADocumentsPanel({ project, onUnauthorized }: ZoneADocumentsP
     setSelectedSectionId(null);
     setDocDetail(null);
     setDocError(null);
+    setReaderTab('original');
+    setJumpRange(null);
+    setTaskActionError(null);
     setSelectedFolder('');
     setStatusFilter('ALL');
     setSearchInput('');
@@ -252,7 +262,87 @@ export function ZoneADocumentsPanel({ project, onUnauthorized }: ZoneADocumentsP
     setActiveDocId(docId);
     setSelectedVersionId(null);
     setSelectedSectionId(null);
+    setJumpRange(null);
+    setReaderTab('original');
+    setTaskActionError(null);
     setMobileReading(true);
+  };
+
+  const handleJumpToLines = (startLine: number, endLine: number) => {
+    setJumpRange({ start_line: startLine, end_line: endLine });
+    setReaderTab('original');
+  };
+
+  const handleToggleFlag = async (field: 'is_deprecated' | 'is_frozen') => {
+    if (!docDetail || isArchived) return;
+    setTaskActionPending(true);
+    setTaskActionError(null);
+    const nextVal = field === 'is_deprecated' ? !docDetail.is_deprecated : !docDetail.is_frozen;
+    const res = await updateZoneADocumentFlags(projectId, docDetail.doc_id, {
+      [field]: nextVal,
+    });
+    setTaskActionPending(false);
+    if (res.kind === 'unauthorized') {
+      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
+      return;
+    }
+    if (!res.ok) {
+      setTaskActionError(`${res.code}: ${res.message}`);
+      return;
+    }
+    await Promise.all([
+      loadTree(),
+      loadDocDetail(docDetail.doc_id, selectedVersionId, selectedSectionId),
+    ]);
+  };
+
+  const handleRunMigration = async () => {
+    if (!docDetail?.latest_task || isArchived) return;
+    setTaskActionPending(true);
+    setTaskActionError(null);
+    const res = await runZoneAMigrationTask(projectId, docDetail.latest_task.task_id);
+    setTaskActionPending(false);
+    if (res.kind === 'unauthorized') {
+      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
+      return;
+    }
+    if (!res.ok) {
+      setTaskActionError(`${res.code}: ${res.message}`);
+    }
+    await Promise.all([
+      loadTree(),
+      loadDocDetail(docDetail.doc_id, selectedVersionId, selectedSectionId),
+    ]);
+  };
+
+  const handleRetryMigration = async () => {
+    if (!docDetail?.latest_task || isArchived) return;
+    setTaskActionPending(true);
+    setTaskActionError(null);
+    const retryRes = await retryZoneAMigrationTask(projectId, docDetail.latest_task.task_id);
+    if (retryRes.kind === 'unauthorized') {
+      setTaskActionPending(false);
+      onUnauthorized?.({
+        code: retryRes.code,
+        message: retryRes.message,
+        requestId: retryRes.requestId,
+      });
+      return;
+    }
+    if (!retryRes.ok) {
+      setTaskActionPending(false);
+      setTaskActionError(`${retryRes.code}: ${retryRes.message}`);
+      return;
+    }
+    const runRes = await runZoneAMigrationTask(projectId, docDetail.latest_task.task_id);
+    setTaskActionPending(false);
+    if (!runRes.ok) {
+      setTaskActionError(`${runRes.code}: ${runRes.message}`);
+    }
+    await Promise.all([
+      loadTree(),
+      loadDocDetail(docDetail.doc_id, selectedVersionId, selectedSectionId),
+    ]);
   };
 
   const handleMobileBackToList = () => {
@@ -610,9 +700,22 @@ export function ZoneADocumentsPanel({ project, onUnauthorized }: ZoneADocumentsP
                           <span className="truncate text-[13px] font-semibold text-[var(--ink)]">
                             {item.filename}
                           </span>
-                          <span className="shrink-0 rounded bg-[var(--rail)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--muted)]">
-                            v{item.latest_version_number} · {statusLabel(item.migration_status)}
-                          </span>
+                          <div className="flex shrink-0 items-center gap-1">
+                            {item.is_deprecated && (
+                              <span
+                                data-testid={`badge-deprecated-${item.doc_id}`}
+                                className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-200"
+                              >
+                                已废弃
+                              </span>
+                            )}
+                            <span
+                              data-testid={`badge-status-${item.doc_id}`}
+                              className="rounded bg-[var(--rail)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--muted)]"
+                            >
+                              v{item.latest_version_number} · {statusLabel(item.migration_status)}
+                            </span>
+                          </div>
                         </div>
                         <div className="mt-0.5 truncate font-mono text-[11px] text-[var(--muted)]">
                           目录：{item.folder_path || '根目录'} · {item.file_format}
@@ -709,7 +812,33 @@ export function ZoneADocumentsPanel({ project, onUnauthorized }: ZoneADocumentsP
                     </p>
                   </div>
 
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={isArchived || taskActionPending}
+                      data-testid="btn-toggle-deprecated"
+                      onClick={() => void handleToggleFlag('is_deprecated')}
+                      className={`rounded-[9px] border px-2.5 py-1 text-[11px] font-medium ${
+                        docDetail.is_deprecated
+                          ? 'border-amber-500/40 bg-amber-500/15 text-amber-900 dark:text-amber-200'
+                          : 'border-[var(--line)] bg-[var(--paper)] text-[var(--muted)]'
+                      }`}
+                    >
+                      {docDetail.is_deprecated ? '已废弃（取消）' : '标记废弃'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isArchived || taskActionPending}
+                      data-testid="btn-toggle-frozen"
+                      onClick={() => void handleToggleFlag('is_frozen')}
+                      className={`rounded-[9px] border px-2.5 py-1 text-[11px] font-medium ${
+                        docDetail.is_frozen
+                          ? 'border-sky-500/40 bg-sky-500/15 text-sky-900 dark:text-sky-200'
+                          : 'border-[var(--line)] bg-[var(--paper)] text-[var(--muted)]'
+                      }`}
+                    >
+                      {docDetail.is_frozen ? '已冻结（解冻）' : '冻结版本'}
+                    </button>
                     <label htmlFor="select-doc-version" className="text-[12px] text-[var(--muted)]">
                       版本
                     </label>
@@ -720,6 +849,7 @@ export function ZoneADocumentsPanel({ project, onUnauthorized }: ZoneADocumentsP
                       onChange={(e) => {
                         setSelectedVersionId(e.target.value);
                         setSelectedSectionId(null);
+                        setJumpRange(null);
                       }}
                       className="rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1 font-mono text-[12px]"
                     >
@@ -732,8 +862,235 @@ export function ZoneADocumentsPanel({ project, onUnauthorized }: ZoneADocumentsP
                   </div>
                 </div>
 
+                {/* Migration Task Bar & Independent Flags Status */}
+                <div
+                  data-testid="zone-a-migration-tasks"
+                  className="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3 text-[12px]"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                      <span data-testid="doc-detail-migration-status">
+                        状态：{statusLabel(docDetail.active_version.migration_status)}
+                      </span>
+                      {docDetail.is_deprecated && (
+                        <span
+                          data-testid="doc-detail-deprecated-badge"
+                          className="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-900 dark:text-amber-200"
+                        >
+                          已废弃
+                        </span>
+                      )}
+                      <span>
+                        生效基线：{docDetail.published_version_id ?? '尚无生效快照'}
+                      </span>
+                      {docDetail.latest_task && (
+                        <span>
+                          stage={docDetail.latest_task.stage}
+                          {docDetail.latest_task.failure_stage
+                            ? ` · fail=${docDetail.latest_task.failure_stage}`
+                            : ''}
+                          {docDetail.latest_task.stale_ignored ? ' · stale_ignored' : ''}
+                        </span>
+                      )}
+                    </div>
+
+                    {docDetail.latest_task && (
+                      <div className="flex items-center gap-1.5">
+                        {docDetail.latest_task.status === 'pending' && (
+                          <button
+                            type="button"
+                            disabled={isArchived || taskActionPending}
+                            data-testid="btn-run-migration"
+                            onClick={() => void handleRunMigration()}
+                            className="rounded-lg bg-[var(--primary)] px-2.5 py-1 text-[11px] font-medium text-white disabled:opacity-50"
+                          >
+                            执行双模型迁移
+                          </button>
+                        )}
+                        {(docDetail.latest_task.status === 'failed' ||
+                          docDetail.latest_task.status === 'verify_warning') && (
+                          <button
+                            type="button"
+                            disabled={isArchived || taskActionPending}
+                            data-testid="btn-retry-migration"
+                            onClick={() => void handleRetryMigration()}
+                            className="rounded-lg border border-[var(--line)] bg-[var(--sheet)] px-2.5 py-1 text-[11px] font-medium hover:bg-[var(--hover)] disabled:opacity-50"
+                          >
+                            重试迁移 (v{docDetail.active_version.version_number})
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {taskActionError && (
+                    <div
+                      data-testid="zone-a-task-error"
+                      role="alert"
+                      className="rounded-lg border border-red-500/30 bg-red-500/10 px-2.5 py-1.5 text-[11px] text-red-900 dark:text-red-200"
+                    >
+                      {taskActionError}
+                    </div>
+                  )}
+
+                  {docDetail.latest_task?.error_code && (
+                    <div className="text-[11px] text-red-700 dark:text-red-300">
+                      最近失败：{docDetail.latest_task.error_code} —{' '}
+                      {docDetail.latest_task.error_detail}
+                    </div>
+                  )}
+                </div>
+
+                {/* Reader Mode Tabs: Original / Structured Candidates / Diffs & Warnings */}
+                <div className="flex flex-wrap gap-1.5 text-[12px]">
+                  <button
+                    type="button"
+                    data-testid="tab-doc-original"
+                    onClick={() => setReaderTab('original')}
+                    className={`rounded-lg border px-3 py-1 ${
+                      readerTab === 'original'
+                        ? 'border-[var(--accent)] bg-[var(--tint)] font-semibold text-[var(--accent)]'
+                        : 'border-[var(--line)] bg-[var(--paper)] text-[var(--muted)]'
+                    }`}
+                  >
+                    版本化原文 ({docDetail.lines.length} 行)
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="tab-doc-candidates"
+                    onClick={() => setReaderTab('candidates')}
+                    className={`rounded-lg border px-3 py-1 ${
+                      readerTab === 'candidates'
+                        ? 'border-[var(--accent)] bg-[var(--tint)] font-semibold text-[var(--accent)]'
+                        : 'border-[var(--line)] bg-[var(--paper)] text-[var(--muted)]'
+                    }`}
+                  >
+                    结构化候选与提及 ({(docDetail.mentions ?? []).length})
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="tab-doc-diffs"
+                    onClick={() => setReaderTab('diffs')}
+                    className={`rounded-lg border px-3 py-1 ${
+                      readerTab === 'diffs'
+                        ? 'border-[var(--accent)] bg-[var(--tint)] font-semibold text-[var(--accent)]'
+                        : 'border-[var(--line)] bg-[var(--paper)] text-[var(--muted)]'
+                    }`}
+                  >
+                    校验差异与警告 ({(docDetail.verification_diffs ?? []).length})
+                  </button>
+                </div>
+
+                {readerTab === 'candidates' && (
+                  <div
+                    data-testid="zone-a-candidates-panel"
+                    className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3 text-[12px]"
+                  >
+                    <div className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1.5 text-[11px]">
+                      双模型一致仍须人工审校，候选与提及只作证据，不直接写入 C 区。
+                    </div>
+                    {(docDetail.pending_verification_items ?? []).length > 0 && (
+                      <div className="space-y-1 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5">
+                        <div className="font-semibold text-amber-900 dark:text-amber-200">
+                          待核对项（禁止虚构物理映射）
+                        </div>
+                        {(docDetail.pending_verification_items ?? []).map((pend, idx) => (
+                          <div key={idx} className="flex items-center justify-between gap-2">
+                            <span>{String(pend.reason ?? '')}</span>
+                            {typeof pend.start_line === 'number' && (
+                              <button
+                                type="button"
+                                data-testid={`btn-jump-pending-${idx}`}
+                                onClick={() =>
+                                  handleJumpToLines(
+                                    Number(pend.start_line),
+                                    Number(pend.end_line ?? pend.start_line),
+                                  )
+                                }
+                                className="shrink-0 rounded border border-[var(--line)] px-2 py-0.5 text-[11px]"
+                              >
+                                定位原文 L{Number(pend.start_line)}
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {(docDetail.mentions ?? []).length === 0 ? (
+                      <div className="text-[var(--muted)]">尚无双模型提取的概念/规则提及。</div>
+                    ) : (
+                      <div className="space-y-2">
+                        {(docDetail.mentions ?? []).map((m) => (
+                          <div
+                            key={m.mention_id}
+                            className="flex flex-wrap items-start justify-between gap-2 rounded-lg border border-[var(--line)] bg-[var(--sheet)] p-2.5"
+                          >
+                            <div className="space-y-0.5">
+                              <div className="font-semibold">
+                                {m.normalized_term} ·{' '}
+                                <span className="font-mono text-[11px] text-[var(--accent)]">
+                                  {m.triage_category}
+                                </span>
+                              </div>
+                              <div className="text-[var(--muted)]">{m.summary_claim}</div>
+                            </div>
+                            <button
+                              type="button"
+                              data-testid={`btn-jump-mention-${m.mention_id}`}
+                              onClick={() => handleJumpToLines(m.start_line, m.end_line)}
+                              className="shrink-0 rounded border border-[var(--line)] bg-[var(--paper)] px-2 py-1 text-[11px] font-medium hover:bg-[var(--hover)]"
+                            >
+                              跳转原文 L{m.start_line}–{m.end_line}
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {readerTab === 'diffs' && (
+                  <div
+                    data-testid="zone-a-diffs-panel"
+                    className="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3 text-[12px]"
+                  >
+                    {(docDetail.verification_diffs ?? []).length === 0 ? (
+                      <div className="text-[var(--muted)]">当前版本暂无校验差异或警告。</div>
+                    ) : (
+                      (docDetail.verification_diffs ?? []).map((diff, idx) => (
+                        <div
+                          key={idx}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5"
+                        >
+                          <div>
+                            <span className="font-mono font-semibold">
+                              {String(diff.code ?? 'WARNING')}
+                            </span>
+                            : {String(diff.message ?? '')}
+                          </div>
+                          {typeof diff.start_line === 'number' && (
+                            <button
+                              type="button"
+                              data-testid={`btn-jump-diff-${idx}`}
+                              onClick={() =>
+                                handleJumpToLines(
+                                  Number(diff.start_line),
+                                  Number(diff.end_line ?? diff.start_line),
+                                )
+                              }
+                              className="shrink-0 rounded border border-[var(--line)] bg-[var(--sheet)] px-2 py-1 text-[11px] font-medium hover:bg-[var(--hover)]"
+                            >
+                              跳转原文 L{Number(diff.start_line)}
+                            </button>
+                          )}
+                        </div>
+                      ))
+                    )}
+                  </div>
+                )}
+
                 {/* Section Navigation */}
-                {docDetail.sections.length > 0 && (
+                {readerTab === 'original' && docDetail.sections.length > 0 && (
                   <div
                     data-testid="doc-section-toc"
                     className="flex flex-wrap gap-1.5 rounded-xl bg-[var(--rail)] p-2.5"
@@ -745,7 +1102,10 @@ export function ZoneADocumentsPanel({ project, onUnauthorized }: ZoneADocumentsP
                           key={sec.section_id}
                           type="button"
                           data-testid={`btn-section-${sec.section_id}`}
-                          onClick={() => setSelectedSectionId(sec.section_id)}
+                          onClick={() => {
+                            setJumpRange(null);
+                            setSelectedSectionId(sec.section_id);
+                          }}
                           className={`rounded-lg px-2.5 py-1 text-[12px] transition-colors ${
                             activeSec
                               ? 'bg-[var(--primary)] font-medium text-white'
@@ -761,21 +1121,23 @@ export function ZoneADocumentsPanel({ project, onUnauthorized }: ZoneADocumentsP
                 )}
 
                 {/* Normalized Numbered Lines */}
-                <div className="max-h-[380px] divide-y divide-[var(--line)] overflow-y-auto rounded-xl border border-[var(--line)] bg-[var(--paper)]">
-                  {docDetail.lines.map((ln) => {
-                    const hl =
-                      docDetail.highlighted_range &&
-                      ln.line_no >= docDetail.highlighted_range.start_line &&
-                      ln.line_no <= docDetail.highlighted_range.end_line;
-                    return (
-                      <div
-                        key={ln.line_no}
-                        data-testid={`doc-line-${ln.line_no}`}
-                        data-highlighted={hl ? 'true' : 'false'}
-                        className={`flex items-start gap-3 px-3 py-1.5 text-[13px] ${
-                          hl ? 'bg-[var(--tint)]' : ''
-                        }`}
-                      >
+                {readerTab === 'original' && (
+                  <div className="max-h-[380px] divide-y divide-[var(--line)] overflow-y-auto rounded-xl border border-[var(--line)] bg-[var(--paper)]">
+                    {docDetail.lines.map((ln) => {
+                      const activeRange = jumpRange ?? docDetail.highlighted_range;
+                      const hl =
+                        activeRange &&
+                        ln.line_no >= activeRange.start_line &&
+                        ln.line_no <= activeRange.end_line;
+                      return (
+                        <div
+                          key={ln.line_no}
+                          data-testid={`doc-line-${ln.line_no}`}
+                          data-highlighted={hl ? 'true' : 'false'}
+                          className={`flex items-start gap-3 px-3 py-1.5 text-[13px] ${
+                            hl ? 'bg-[var(--tint)]' : ''
+                          }`}
+                        >
                         <span className="w-16 shrink-0 font-mono text-[11px] text-[var(--muted)]">
                           L{ln.line_no}
                           {ln.page_number ? ` · P${ln.page_number}` : ''}
@@ -787,7 +1149,8 @@ export function ZoneADocumentsPanel({ project, onUnauthorized }: ZoneADocumentsP
                       </div>
                     );
                   })}
-                </div>
+                  </div>
+                )}
               </div>
             ) : null}
           </div>

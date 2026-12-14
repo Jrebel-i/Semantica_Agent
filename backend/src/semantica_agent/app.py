@@ -21,6 +21,7 @@ from semantica_agent.db.engine import create_db_engine
 from semantica_agent.db.migrate import get_expected_migration_head
 from semantica_agent.modules.credentials.router import router as credentials_router
 from semantica_agent.modules.distillation.router import router as distillation_router
+from semantica_agent.modules.documents.migrator import HttpPlatformDualModelClient
 from semantica_agent.modules.documents.router import router as documents_router
 from semantica_agent.modules.iam.dingtalk import HttpDingTalkClient
 from semantica_agent.modules.iam.router import router as iam_router
@@ -164,6 +165,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.dingtalk_client = HttpDingTalkClient(resolved_settings)
     app.state.dtb_gateway_client = HttpDtbGatewayClient(resolved_settings)
     app.state.infra_health_checker = HttpInfraHealthChecker()
+    app.state.zone_a_migration_client = HttpPlatformDualModelClient()
 
     register_request_context_middleware(app, resolved_settings.resolved_build_id)
     register_exception_handlers(app)
