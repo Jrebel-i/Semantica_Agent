@@ -1,0 +1,222 @@
+"""FastAPI routes for Zone C semantic catalog, strict 3-layer validation, and drafts."""
+
+from typing import Annotated
+
+from fastapi import APIRouter, Query, Request
+
+from semantica_agent.core.envelope import ApiEnvelope, make_envelope
+from semantica_agent.core.request_context import (
+    extract_bearer_token,
+    get_request_id,
+    get_trace_id,
+)
+from semantica_agent.modules.iam.usecases import SessionData, resolve_authenticated_session
+from semantica_agent.modules.semantics.usecases import (
+    CreateZoneCDraftInput,
+    ImportLegacyData,
+    ImportLegacyInput,
+    PutZoneCFileInput,
+    ValidateZoneCData,
+    ValidateZoneCInput,
+    ZoneCCommitData,
+    ZoneCDraftSummary,
+    ZoneCEntitiesData,
+    ZoneCFilesData,
+    create_zone_c_draft,
+    get_zone_c_entities,
+    get_zone_c_files,
+    import_zone_c_legacy,
+    put_zone_c_file,
+    validate_zone_c_payload,
+)
+
+router = APIRouter(tags=["zone-c-semantics"])
+
+
+def _require_actor(request: Request) -> SessionData:
+    token = extract_bearer_token(request)
+    return resolve_authenticated_session(
+        request.app.state.engine,
+        request.app.state.settings,
+        token,
+    )
+
+
+@router.get(
+    "/api/v1/knowledge/{project_id}/zone-c/files",
+    response_model=ApiEnvelope[ZoneCFilesData],
+)
+def get_knowledge_zone_c_files(
+    request: Request,
+    project_id: str,
+    folder: Annotated[str | None, Query(max_length=240)] = None,
+    path: Annotated[str | None, Query(max_length=240)] = None,
+    commit_sha: Annotated[str | None, Query(max_length=64)] = None,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=50)] = 10,
+) -> ApiEnvelope[ZoneCFilesData]:
+    """Browse Zone C directory tree, paginated files, optional file detail, and drafts."""
+    actor = _require_actor(request)
+    data = get_zone_c_files(
+        request.app.state.engine,
+        project_id,
+        actor=actor,
+        folder=folder,
+        path=path,
+        commit_sha=commit_sha,
+        page=page,
+        page_size=page_size,
+    )
+    return make_envelope(
+        code="OK",
+        message="success",
+        request_id=get_request_id(request),
+        trace_id=get_trace_id(request),
+        data=data,
+    )
+
+
+@router.get(
+    "/api/v1/knowledge/{project_id}/zone-c/entities",
+    response_model=ApiEnvelope[ZoneCEntitiesData],
+)
+def get_knowledge_zone_c_entities(
+    request: Request,
+    project_id: str,
+    entity_kind: Annotated[str | None, Query(max_length=32)] = None,
+    origin: Annotated[str | None, Query(max_length=32)] = None,
+    binding_status: Annotated[str | None, Query(max_length=32)] = None,
+    search: Annotated[str | None, Query(max_length=120)] = None,
+    entity_ref: Annotated[str | None, Query(max_length=192)] = None,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=50)] = 10,
+) -> ApiEnvelope[ZoneCEntitiesData]:
+    """List Zone C concepts/metrics/mappings and inspect entity detail by `entity_ref`."""
+    actor = _require_actor(request)
+    data = get_zone_c_entities(
+        request.app.state.engine,
+        project_id,
+        actor=actor,
+        entity_kind=entity_kind,
+        origin=origin,
+        binding_status=binding_status,
+        search=search,
+        entity_ref=entity_ref,
+        page=page,
+        page_size=page_size,
+    )
+    return make_envelope(
+        code="OK",
+        message="success",
+        request_id=get_request_id(request),
+        trace_id=get_trace_id(request),
+        data=data,
+    )
+
+
+@router.post(
+    "/api/v1/knowledge/{project_id}/zone-c/validate",
+    response_model=ApiEnvelope[ValidateZoneCData],
+)
+def post_knowledge_zone_c_validate(
+    request: Request,
+    project_id: str,
+    payload: ValidateZoneCInput,
+) -> ApiEnvelope[ValidateZoneCData]:
+    """Validate YAML or form payload strictly and return canonical conversions."""
+    actor = _require_actor(request)
+    data = validate_zone_c_payload(
+        request.app.state.engine,
+        project_id,
+        payload,
+        actor=actor,
+    )
+    return make_envelope(
+        code="OK",
+        message="success",
+        request_id=get_request_id(request),
+        trace_id=get_trace_id(request),
+        data=data,
+    )
+
+
+@router.post(
+    "/api/v1/knowledge/{project_id}/zone-c/drafts",
+    status_code=201,
+    response_model=ApiEnvelope[ZoneCDraftSummary],
+)
+def post_knowledge_zone_c_drafts(
+    request: Request,
+    project_id: str,
+    payload: CreateZoneCDraftInput,
+) -> ApiEnvelope[ZoneCDraftSummary]:
+    """Save a validated Zone C manual draft without creating any Git commit."""
+    actor = _require_actor(request)
+    data = create_zone_c_draft(
+        request.app.state.engine,
+        project_id,
+        payload,
+        actor=actor,
+        request_id=get_request_id(request),
+    )
+    return make_envelope(
+        code="OK",
+        message="success",
+        request_id=get_request_id(request),
+        trace_id=get_trace_id(request),
+        data=data,
+    )
+
+
+@router.put(
+    "/api/v1/knowledge/{project_id}/zone-c/files",
+    response_model=ApiEnvelope[ZoneCCommitData],
+)
+def put_knowledge_zone_c_files(
+    request: Request,
+    project_id: str,
+    payload: PutZoneCFileInput,
+) -> ApiEnvelope[ZoneCCommitData]:
+    """Commit a Zone C YAML file only after server-verified proposal approval."""
+    actor = _require_actor(request)
+    data = put_zone_c_file(
+        request.app.state.engine,
+        project_id,
+        payload,
+        actor=actor,
+        request_id=get_request_id(request),
+    )
+    return make_envelope(
+        code="OK",
+        message="success",
+        request_id=get_request_id(request),
+        trace_id=get_trace_id(request),
+        data=data,
+    )
+
+
+@router.post(
+    "/api/v1/knowledge/{project_id}/zone-c/import-legacy",
+    response_model=ApiEnvelope[ImportLegacyData],
+)
+def post_knowledge_zone_c_import_legacy(
+    request: Request,
+    project_id: str,
+    payload: ImportLegacyInput,
+) -> ApiEnvelope[ImportLegacyData]:
+    """Import legacy concepts & metrics YAML into diff-only pending-review drafts."""
+    actor = _require_actor(request)
+    data = import_zone_c_legacy(
+        request.app.state.engine,
+        project_id,
+        payload,
+        actor=actor,
+        request_id=get_request_id(request),
+    )
+    return make_envelope(
+        code="OK",
+        message="success",
+        request_id=get_request_id(request),
+        trace_id=get_trace_id(request),
+        data=data,
+    )

@@ -38,6 +38,7 @@ import { RequestStateView } from './RequestStateView';
 import { SystemEventsPanel } from './SystemEventsPanel';
 import { SystemJobsPanel } from './SystemJobsPanel';
 import { ZoneADocumentsPanel } from './ZoneADocumentsPanel';
+import { ZoneCSemanticsPanel } from './ZoneCSemanticsPanel';
 
 interface WorkbenchViewProps {
   route: ParsedWorkbenchRoute;
@@ -398,6 +399,15 @@ export function WorkbenchView({
         )
       ) : (
         <div className="space-y-4">
+          {route.view === 'knowledge' &&
+            (route.subView === 'semantics' || route.subView === 'mapping') &&
+            activeProject && (
+              <ZoneCSemanticsPanel
+                project={activeProject}
+                initialSubView={route.subView}
+                onUnauthorized={onUnauthorized}
+              />
+            )}
           {route.view === 'ask' && (
             <section
               data-testid="ask-credential-readiness"

@@ -370,6 +370,50 @@
         "title": "ApiEnvelope[IamUserItem]",
         "type": "object"
       },
+      "ApiEnvelope_ImportLegacyData_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ImportLegacyData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[ImportLegacyData]",
+        "type": "object"
+      },
       "ApiEnvelope_JobDetailItem_": {
         "properties": {
           "code": {
@@ -1118,6 +1162,50 @@
         "title": "ApiEnvelope[SystemEventItem]",
         "type": "object"
       },
+      "ApiEnvelope_ValidateZoneCData_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ValidateZoneCData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[ValidateZoneCData]",
+        "type": "object"
+      },
       "ApiEnvelope_VersionData_": {
         "properties": {
           "code": {
@@ -1426,6 +1514,182 @@
         "title": "ApiEnvelope[ZoneATreeData]",
         "type": "object"
       },
+      "ApiEnvelope_ZoneCCommitData_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ZoneCCommitData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[ZoneCCommitData]",
+        "type": "object"
+      },
+      "ApiEnvelope_ZoneCDraftSummary_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ZoneCDraftSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[ZoneCDraftSummary]",
+        "type": "object"
+      },
+      "ApiEnvelope_ZoneCEntitiesData_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ZoneCEntitiesData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[ZoneCEntitiesData]",
+        "type": "object"
+      },
+      "ApiEnvelope_ZoneCFilesData_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ZoneCFilesData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[ZoneCFilesData]",
+        "type": "object"
+      },
       "BindDtbDevKeyInput": {
         "description": "Payload for PUT /api/v1/me/credentials/dtb-dev-key.",
         "properties": {
@@ -1722,6 +1986,79 @@
           "detail"
         ],
         "title": "CreateSystemEventInput",
+        "type": "object"
+      },
+      "CreateZoneCDraftInput": {
+        "description": "Payload for POST /api/v1/knowledge/{project_id}/zone-c/drafts.",
+        "properties": {
+          "base_commit": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base Commit"
+          },
+          "commit_message": {
+            "anyOf": [
+              {
+                "maxLength": 240,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Commit Message"
+          },
+          "file_path": {
+            "maxLength": 240,
+            "minLength": 1,
+            "title": "File Path",
+            "type": "string"
+          },
+          "operation": {
+            "default": "update",
+            "enum": [
+              "create",
+              "update",
+              "delete"
+            ],
+            "title": "Operation",
+            "type": "string"
+          },
+          "structured_doc": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Structured Doc"
+          },
+          "yaml_content": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Yaml Content"
+          }
+        },
+        "required": [
+          "file_path"
+        ],
+        "title": "CreateZoneCDraftInput",
         "type": "object"
       },
       "CredentialBindResult": {
@@ -2433,6 +2770,106 @@
         "title": "IamUserItem",
         "type": "object"
       },
+      "ImportLegacyData": {
+        "description": "Diff-only legacy import result with human-review checklist & stripped states.",
+        "properties": {
+          "batch_manifest_sha256": {
+            "title": "Batch Manifest Sha256",
+            "type": "string"
+          },
+          "created_drafts": {
+            "items": {
+              "$ref": "#/components/schemas/ZoneCDraftSummary"
+            },
+            "title": "Created Drafts",
+            "type": "array"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "project_type": {
+            "title": "Project Type",
+            "type": "string"
+          },
+          "review_items": {
+            "items": {
+              "$ref": "#/components/schemas/ZoneCReviewItemModel"
+            },
+            "title": "Review Items",
+            "type": "array"
+          },
+          "skipped_duplicate_paths": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Skipped Duplicate Paths",
+            "type": "array"
+          },
+          "skipped_unchanged_paths": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Skipped Unchanged Paths",
+            "type": "array"
+          },
+          "stripped_legacy_states": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Stripped Legacy States",
+            "type": "array"
+          }
+        },
+        "required": [
+          "project_id",
+          "project_type",
+          "created_drafts",
+          "skipped_unchanged_paths",
+          "skipped_duplicate_paths",
+          "review_items",
+          "stripped_legacy_states",
+          "batch_manifest_sha256"
+        ],
+        "title": "ImportLegacyData",
+        "type": "object"
+      },
+      "ImportLegacyInput": {
+        "description": "Payload for POST /api/v1/knowledge/{project_id}/zone-c/import-legacy.",
+        "properties": {
+          "domain": {
+            "default": "air",
+            "maxLength": 48,
+            "minLength": 1,
+            "title": "Domain",
+            "type": "string"
+          },
+          "legacy_concepts_yaml": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Legacy Concepts Yaml"
+          },
+          "legacy_metrics_yaml": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Legacy Metrics Yaml"
+          }
+        },
+        "title": "ImportLegacyInput",
+        "type": "object"
+      },
       "InitialMemberInput": {
         "description": "Initial project membership assignment supplied when creating a project.",
         "properties": {
@@ -2887,6 +3324,78 @@
           "total_pages"
         ],
         "title": "PaginatedData[ZoneAMigrationTaskItem]",
+        "type": "object"
+      },
+      "PaginatedData_ZoneCEntitySummary_": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ZoneCEntitySummary"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "page": {
+            "title": "Page",
+            "type": "integer"
+          },
+          "page_size": {
+            "title": "Page Size",
+            "type": "integer"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          },
+          "total_pages": {
+            "title": "Total Pages",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "page",
+          "page_size",
+          "total",
+          "total_pages"
+        ],
+        "title": "PaginatedData[ZoneCEntitySummary]",
+        "type": "object"
+      },
+      "PaginatedData_ZoneCFileSummary_": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ZoneCFileSummary"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "page": {
+            "title": "Page",
+            "type": "integer"
+          },
+          "page_size": {
+            "title": "Page Size",
+            "type": "integer"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          },
+          "total_pages": {
+            "title": "Total Pages",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "page",
+          "page_size",
+          "total",
+          "total_pages"
+        ],
+        "title": "PaginatedData[ZoneCFileSummary]",
         "type": "object"
       },
       "PermissionCatalogItem": {
@@ -3357,6 +3866,59 @@
           }
         },
         "title": "ProvisionStepState",
+        "type": "object"
+      },
+      "PutZoneCFileInput": {
+        "description": "Payload for PUT /api/v1/knowledge/{project_id}/zone-c/files.",
+        "properties": {
+          "commit_message": {
+            "maxLength": 240,
+            "minLength": 1,
+            "title": "Commit Message",
+            "type": "string"
+          },
+          "file_path": {
+            "maxLength": 240,
+            "minLength": 1,
+            "title": "File Path",
+            "type": "string"
+          },
+          "proposal_id": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proposal Id"
+          },
+          "revision": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Revision"
+          },
+          "yaml_content": {
+            "minLength": 1,
+            "title": "Yaml Content",
+            "type": "string"
+          }
+        },
+        "required": [
+          "file_path",
+          "yaml_content",
+          "commit_message"
+        ],
+        "title": "PutZoneCFileInput",
         "type": "object"
       },
       "ReadinessChecks": {
@@ -4012,6 +4574,112 @@
         "title": "UpdateRoleInput",
         "type": "object"
       },
+      "ValidateZoneCData": {
+        "description": "Response payload for strict Zone C validation (and YAML<->Form conversion).",
+        "properties": {
+          "issues": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationIssueModel"
+            },
+            "title": "Issues",
+            "type": "array"
+          },
+          "layer": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Layer"
+          },
+          "normalized_yaml": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Normalized Yaml"
+          },
+          "structured_doc": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Structured Doc"
+          },
+          "template_version": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Template Version"
+          },
+          "valid": {
+            "title": "Valid",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "valid",
+          "issues"
+        ],
+        "title": "ValidateZoneCData",
+        "type": "object"
+      },
+      "ValidateZoneCInput": {
+        "description": "Payload for POST /api/v1/knowledge/{project_id}/zone-c/validate.",
+        "properties": {
+          "file_path": {
+            "maxLength": 240,
+            "minLength": 1,
+            "title": "File Path",
+            "type": "string"
+          },
+          "structured_doc": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Structured Doc"
+          },
+          "yaml_content": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Yaml Content"
+          }
+        },
+        "required": [
+          "file_path"
+        ],
+        "title": "ValidateZoneCInput",
+        "type": "object"
+      },
       "ValidationError": {
         "properties": {
           "ctx": {
@@ -4050,6 +4718,30 @@
           "type"
         ],
         "title": "ValidationError",
+        "type": "object"
+      },
+      "ValidationIssueModel": {
+        "description": "Structured field-level validation diagnostic.",
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "code",
+          "message"
+        ],
+        "title": "ValidationIssueModel",
         "type": "object"
       },
       "VersionData": {
@@ -4785,6 +5477,902 @@
           "total_pages"
         ],
         "title": "ZoneATreeData",
+        "type": "object"
+      },
+      "ZoneCBindingView": {
+        "description": "Concept-to-dataset binding summary visible only on warehouse projects.",
+        "properties": {
+          "binding_ref": {
+            "title": "Binding Ref",
+            "type": "string"
+          },
+          "column": {
+            "title": "Column",
+            "type": "string"
+          },
+          "composite_keys": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Composite Keys",
+            "type": "array"
+          },
+          "concept_ref": {
+            "title": "Concept Ref",
+            "type": "string"
+          },
+          "dataset": {
+            "title": "Dataset",
+            "type": "string"
+          },
+          "field": {
+            "title": "Field",
+            "type": "string"
+          },
+          "file_path": {
+            "title": "File Path",
+            "type": "string"
+          },
+          "filter_predicate": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Filter Predicate"
+          },
+          "table_ref": {
+            "title": "Table Ref",
+            "type": "string"
+          }
+        },
+        "required": [
+          "binding_ref",
+          "concept_ref",
+          "dataset",
+          "table_ref",
+          "field",
+          "column",
+          "file_path"
+        ],
+        "title": "ZoneCBindingView",
+        "type": "object"
+      },
+      "ZoneCCommitData": {
+        "description": "Response payload when an approved Zone C file revision commits to repository.",
+        "properties": {
+          "commit_id": {
+            "title": "Commit Id",
+            "type": "string"
+          },
+          "commit_message": {
+            "title": "Commit Message",
+            "type": "string"
+          },
+          "commit_sha": {
+            "title": "Commit Sha",
+            "type": "string"
+          },
+          "content_sha256": {
+            "title": "Content Sha256",
+            "type": "string"
+          },
+          "created_at_utc": {
+            "title": "Created At Utc",
+            "type": "string"
+          },
+          "file_path": {
+            "title": "File Path",
+            "type": "string"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "proposal_id": {
+            "title": "Proposal Id",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "commit_id",
+          "project_id",
+          "commit_sha",
+          "proposal_id",
+          "revision",
+          "file_path",
+          "content_sha256",
+          "commit_message",
+          "created_at_utc"
+        ],
+        "title": "ZoneCCommitData",
+        "type": "object"
+      },
+      "ZoneCDatasetView": {
+        "description": "Logical dataset declared in Mapping v1.",
+        "properties": {
+          "fields": {
+            "additionalProperties": true,
+            "title": "Fields",
+            "type": "object"
+          },
+          "file_path": {
+            "title": "File Path",
+            "type": "string"
+          },
+          "grain": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Grain",
+            "type": "array"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "table_ref": {
+            "title": "Table Ref",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "table_ref",
+          "grain",
+          "fields",
+          "file_path"
+        ],
+        "title": "ZoneCDatasetView",
+        "type": "object"
+      },
+      "ZoneCDependencyLink": {
+        "description": "Navigable metric/concept dependency or reverse reference.",
+        "properties": {
+          "binding_status": {
+            "title": "Binding Status",
+            "type": "string"
+          },
+          "dataset": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dataset"
+          },
+          "display_name": {
+            "title": "Display Name",
+            "type": "string"
+          },
+          "entity_kind": {
+            "title": "Entity Kind",
+            "type": "string"
+          },
+          "entity_ref": {
+            "title": "Entity Ref",
+            "type": "string"
+          },
+          "file_path": {
+            "title": "File Path",
+            "type": "string"
+          },
+          "scope": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Scope"
+          }
+        },
+        "required": [
+          "entity_ref",
+          "entity_kind",
+          "display_name",
+          "file_path",
+          "binding_status"
+        ],
+        "title": "ZoneCDependencyLink",
+        "type": "object"
+      },
+      "ZoneCDraftSummary": {
+        "description": "Saved manual or legacy-migration draft awaiting human approval.",
+        "properties": {
+          "base_commit": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base Commit"
+          },
+          "batch_manifest_sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Batch Manifest Sha256"
+          },
+          "commit_message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Commit Message"
+          },
+          "content_sha256": {
+            "title": "Content Sha256",
+            "type": "string"
+          },
+          "created_at_utc": {
+            "title": "Created At Utc",
+            "type": "string"
+          },
+          "diff_text": {
+            "title": "Diff Text",
+            "type": "string"
+          },
+          "draft_id": {
+            "title": "Draft Id",
+            "type": "string"
+          },
+          "file_path": {
+            "title": "File Path",
+            "type": "string"
+          },
+          "layer": {
+            "title": "Layer",
+            "type": "string"
+          },
+          "operation": {
+            "title": "Operation",
+            "type": "string"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "proposal_id": {
+            "title": "Proposal Id",
+            "type": "string"
+          },
+          "review_items": {
+            "items": {
+              "$ref": "#/components/schemas/ZoneCReviewItemModel"
+            },
+            "title": "Review Items",
+            "type": "array"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "source": {
+            "title": "Source",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "stripped_legacy_states": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Stripped Legacy States",
+            "type": "array"
+          },
+          "template_version": {
+            "title": "Template Version",
+            "type": "integer"
+          },
+          "updated_at_utc": {
+            "title": "Updated At Utc",
+            "type": "string"
+          },
+          "yaml_content": {
+            "title": "Yaml Content",
+            "type": "string"
+          }
+        },
+        "required": [
+          "draft_id",
+          "proposal_id",
+          "revision",
+          "project_id",
+          "file_path",
+          "operation",
+          "layer",
+          "template_version",
+          "yaml_content",
+          "content_sha256",
+          "diff_text",
+          "status",
+          "source",
+          "created_at_utc",
+          "updated_at_utc"
+        ],
+        "title": "ZoneCDraftSummary",
+        "type": "object"
+      },
+      "ZoneCEntitiesData": {
+        "description": "Response payload for GET /api/v1/knowledge/{project_id}/zone-c/entities.",
+        "properties": {
+          "items": {
+            "$ref": "#/components/schemas/PaginatedData_ZoneCEntitySummary_"
+          },
+          "mapping_summary": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ZoneCMappingSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "project_type": {
+            "title": "Project Type",
+            "type": "string"
+          },
+          "selected_entity": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ZoneCEntityDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "project_id",
+          "project_type",
+          "items"
+        ],
+        "title": "ZoneCEntitiesData",
+        "type": "object"
+      },
+      "ZoneCEntityDetail": {
+        "description": "Full entity detail view with YAML, structured fields, bindings, and dependencies.",
+        "properties": {
+          "binding_status": {
+            "title": "Binding Status",
+            "type": "string"
+          },
+          "bindings": {
+            "items": {
+              "$ref": "#/components/schemas/ZoneCBindingView"
+            },
+            "title": "Bindings",
+            "type": "array"
+          },
+          "commit_sha": {
+            "title": "Commit Sha",
+            "type": "string"
+          },
+          "dependency_links": {
+            "items": {
+              "$ref": "#/components/schemas/ZoneCDependencyLink"
+            },
+            "title": "Dependency Links",
+            "type": "array"
+          },
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "display_name": {
+            "title": "Display Name",
+            "type": "string"
+          },
+          "entity_kind": {
+            "title": "Entity Kind",
+            "type": "string"
+          },
+          "entity_ref": {
+            "title": "Entity Ref",
+            "type": "string"
+          },
+          "file_path": {
+            "title": "File Path",
+            "type": "string"
+          },
+          "layer": {
+            "title": "Layer",
+            "type": "string"
+          },
+          "origin": {
+            "title": "Origin",
+            "type": "string"
+          },
+          "reverse_references": {
+            "items": {
+              "$ref": "#/components/schemas/ZoneCDependencyLink"
+            },
+            "title": "Reverse References",
+            "type": "array"
+          },
+          "source_file_yaml": {
+            "title": "Source File Yaml",
+            "type": "string"
+          },
+          "structured_payload": {
+            "additionalProperties": true,
+            "title": "Structured Payload",
+            "type": "object"
+          },
+          "sub_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sub Type"
+          },
+          "yaml_content": {
+            "title": "Yaml Content",
+            "type": "string"
+          }
+        },
+        "required": [
+          "entity_ref",
+          "entity_kind",
+          "display_name",
+          "description",
+          "file_path",
+          "layer",
+          "origin",
+          "binding_status",
+          "structured_payload",
+          "yaml_content",
+          "source_file_yaml",
+          "commit_sha"
+        ],
+        "title": "ZoneCEntityDetail",
+        "type": "object"
+      },
+      "ZoneCEntitySummary": {
+        "description": "Indexed entity summary inside Zone C semantic catalog.",
+        "properties": {
+          "binding_status": {
+            "title": "Binding Status",
+            "type": "string"
+          },
+          "commit_sha": {
+            "title": "Commit Sha",
+            "type": "string"
+          },
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "display_name": {
+            "title": "Display Name",
+            "type": "string"
+          },
+          "entity_id": {
+            "title": "Entity Id",
+            "type": "string"
+          },
+          "entity_kind": {
+            "title": "Entity Kind",
+            "type": "string"
+          },
+          "entity_ref": {
+            "title": "Entity Ref",
+            "type": "string"
+          },
+          "file_path": {
+            "title": "File Path",
+            "type": "string"
+          },
+          "layer": {
+            "title": "Layer",
+            "type": "string"
+          },
+          "origin": {
+            "title": "Origin",
+            "type": "string"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "sub_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sub Type"
+          },
+          "updated_at_utc": {
+            "title": "Updated At Utc",
+            "type": "string"
+          }
+        },
+        "required": [
+          "entity_id",
+          "project_id",
+          "entity_ref",
+          "entity_kind",
+          "display_name",
+          "description",
+          "file_path",
+          "layer",
+          "origin",
+          "binding_status",
+          "commit_sha",
+          "updated_at_utc"
+        ],
+        "title": "ZoneCEntitySummary",
+        "type": "object"
+      },
+      "ZoneCFileDetail": {
+        "description": "Full Zone C file content plus parsed structured representation and diagnostics.",
+        "properties": {
+          "commit_sha": {
+            "title": "Commit Sha",
+            "type": "string"
+          },
+          "content_sha256": {
+            "title": "Content Sha256",
+            "type": "string"
+          },
+          "file_id": {
+            "title": "File Id",
+            "type": "string"
+          },
+          "file_path": {
+            "title": "File Path",
+            "type": "string"
+          },
+          "layer": {
+            "title": "Layer",
+            "type": "string"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "structured_doc": {
+            "additionalProperties": true,
+            "title": "Structured Doc",
+            "type": "object"
+          },
+          "template_version": {
+            "title": "Template Version",
+            "type": "integer"
+          },
+          "updated_at_utc": {
+            "title": "Updated At Utc",
+            "type": "string"
+          },
+          "validation": {
+            "$ref": "#/components/schemas/ValidateZoneCData"
+          },
+          "yaml_content": {
+            "title": "Yaml Content",
+            "type": "string"
+          }
+        },
+        "required": [
+          "file_id",
+          "project_id",
+          "file_path",
+          "layer",
+          "template_version",
+          "yaml_content",
+          "structured_doc",
+          "content_sha256",
+          "commit_sha",
+          "validation",
+          "updated_at_utc"
+        ],
+        "title": "ZoneCFileDetail",
+        "type": "object"
+      },
+      "ZoneCFileSummary": {
+        "description": "Summary entry for a committed Zone C file.",
+        "properties": {
+          "commit_sha": {
+            "title": "Commit Sha",
+            "type": "string"
+          },
+          "content_sha256": {
+            "title": "Content Sha256",
+            "type": "string"
+          },
+          "file_id": {
+            "title": "File Id",
+            "type": "string"
+          },
+          "file_path": {
+            "title": "File Path",
+            "type": "string"
+          },
+          "layer": {
+            "title": "Layer",
+            "type": "string"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "template_version": {
+            "title": "Template Version",
+            "type": "integer"
+          },
+          "updated_at_utc": {
+            "title": "Updated At Utc",
+            "type": "string"
+          }
+        },
+        "required": [
+          "file_id",
+          "project_id",
+          "file_path",
+          "layer",
+          "template_version",
+          "content_sha256",
+          "commit_sha",
+          "updated_at_utc"
+        ],
+        "title": "ZoneCFileSummary",
+        "type": "object"
+      },
+      "ZoneCFilesData": {
+        "description": "Response payload for GET /api/v1/knowledge/{project_id}/zone-c/files.",
+        "properties": {
+          "current_head": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Head"
+          },
+          "drafts": {
+            "items": {
+              "$ref": "#/components/schemas/ZoneCDraftSummary"
+            },
+            "title": "Drafts",
+            "type": "array"
+          },
+          "folders": {
+            "items": {
+              "$ref": "#/components/schemas/ZoneCFolderNode"
+            },
+            "title": "Folders",
+            "type": "array"
+          },
+          "items": {
+            "$ref": "#/components/schemas/PaginatedData_ZoneCFileSummary_"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "project_type": {
+            "title": "Project Type",
+            "type": "string"
+          },
+          "selected_file": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ZoneCFileDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "project_id",
+          "project_type",
+          "folders",
+          "items",
+          "drafts"
+        ],
+        "title": "ZoneCFilesData",
+        "type": "object"
+      },
+      "ZoneCFolderNode": {
+        "description": "Directory node inside a project's Zone C repository.",
+        "properties": {
+          "children": {
+            "items": {
+              "$ref": "#/components/schemas/ZoneCFolderNode"
+            },
+            "title": "Children",
+            "type": "array"
+          },
+          "file_count": {
+            "title": "File Count",
+            "type": "integer"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "name",
+          "file_count"
+        ],
+        "title": "ZoneCFolderNode",
+        "type": "object"
+      },
+      "ZoneCJoinView": {
+        "description": "Directed join declaration in Mapping v1.",
+        "properties": {
+          "cardinality": {
+            "title": "Cardinality",
+            "type": "string"
+          },
+          "file_path": {
+            "title": "File Path",
+            "type": "string"
+          },
+          "from_dataset": {
+            "title": "From Dataset",
+            "type": "string"
+          },
+          "is_default_join": {
+            "title": "Is Default Join",
+            "type": "boolean"
+          },
+          "join_keys": {
+            "items": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "title": "Join Keys",
+            "type": "array"
+          },
+          "partition_alignment": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Partition Alignment"
+          },
+          "ref": {
+            "title": "Ref",
+            "type": "string"
+          },
+          "to_dataset": {
+            "title": "To Dataset",
+            "type": "string"
+          },
+          "verification_status": {
+            "default": "unverified",
+            "title": "Verification Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ref",
+          "from_dataset",
+          "to_dataset",
+          "join_keys",
+          "cardinality",
+          "is_default_join",
+          "file_path"
+        ],
+        "title": "ZoneCJoinView",
+        "type": "object"
+      },
+      "ZoneCMappingSummary": {
+        "description": "Warehouse-only Mapping v1 overview across datasets, bindings, and joins.",
+        "properties": {
+          "bindings": {
+            "items": {
+              "$ref": "#/components/schemas/ZoneCBindingView"
+            },
+            "title": "Bindings",
+            "type": "array"
+          },
+          "datasets": {
+            "items": {
+              "$ref": "#/components/schemas/ZoneCDatasetView"
+            },
+            "title": "Datasets",
+            "type": "array"
+          },
+          "joins": {
+            "items": {
+              "$ref": "#/components/schemas/ZoneCJoinView"
+            },
+            "title": "Joins",
+            "type": "array"
+          }
+        },
+        "required": [
+          "datasets",
+          "bindings",
+          "joins"
+        ],
+        "title": "ZoneCMappingSummary",
+        "type": "object"
+      },
+      "ZoneCReviewItemModel": {
+        "description": "Item flagged for human review during legacy migration or ambiguity inspection.",
+        "properties": {
+          "category": {
+            "title": "Category",
+            "type": "string"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "target_ref": {
+            "title": "Target Ref",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target_ref",
+          "category",
+          "reason"
+        ],
+        "title": "ZoneCReviewItemModel",
         "type": "object"
       }
     }
@@ -5960,6 +7548,484 @@
         "summary": "Get Knowledge Zone A Tree",
         "tags": [
           "zone-a-documents"
+        ]
+      }
+    },
+    "/api/v1/knowledge/{project_id}/zone-c/drafts": {
+      "post": {
+        "description": "Save a validated Zone C manual draft without creating any Git commit.",
+        "operationId": "post_knowledge_zone_c_drafts_api_v1_knowledge__project_id__zone_c_drafts_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateZoneCDraftInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_ZoneCDraftSummary_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Knowledge Zone C Drafts",
+        "tags": [
+          "zone-c-semantics"
+        ]
+      }
+    },
+    "/api/v1/knowledge/{project_id}/zone-c/entities": {
+      "get": {
+        "description": "List Zone C concepts/metrics/mappings and inspect entity detail by `entity_ref`.",
+        "operationId": "get_knowledge_zone_c_entities_api_v1_knowledge__project_id__zone_c_entities_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "entity_kind",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 32,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Entity Kind"
+            }
+          },
+          {
+            "in": "query",
+            "name": "origin",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 32,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Origin"
+            }
+          },
+          {
+            "in": "query",
+            "name": "binding_status",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 32,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Binding Status"
+            }
+          },
+          {
+            "in": "query",
+            "name": "search",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 120,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Search"
+            }
+          },
+          {
+            "in": "query",
+            "name": "entity_ref",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 192,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Entity Ref"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "default": 1,
+              "minimum": 1,
+              "title": "Page",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "default": 10,
+              "maximum": 50,
+              "minimum": 1,
+              "title": "Page Size",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_ZoneCEntitiesData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Knowledge Zone C Entities",
+        "tags": [
+          "zone-c-semantics"
+        ]
+      }
+    },
+    "/api/v1/knowledge/{project_id}/zone-c/files": {
+      "get": {
+        "description": "Browse Zone C directory tree, paginated files, optional file detail, and drafts.",
+        "operationId": "get_knowledge_zone_c_files_api_v1_knowledge__project_id__zone_c_files_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "folder",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 240,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Folder"
+            }
+          },
+          {
+            "in": "query",
+            "name": "path",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 240,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Path"
+            }
+          },
+          {
+            "in": "query",
+            "name": "commit_sha",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Commit Sha"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "default": 1,
+              "minimum": 1,
+              "title": "Page",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "default": 10,
+              "maximum": 50,
+              "minimum": 1,
+              "title": "Page Size",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_ZoneCFilesData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Knowledge Zone C Files",
+        "tags": [
+          "zone-c-semantics"
+        ]
+      },
+      "put": {
+        "description": "Commit a Zone C YAML file only after server-verified proposal approval.",
+        "operationId": "put_knowledge_zone_c_files_api_v1_knowledge__project_id__zone_c_files_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PutZoneCFileInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_ZoneCCommitData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put Knowledge Zone C Files",
+        "tags": [
+          "zone-c-semantics"
+        ]
+      }
+    },
+    "/api/v1/knowledge/{project_id}/zone-c/import-legacy": {
+      "post": {
+        "description": "Import legacy concepts & metrics YAML into diff-only pending-review drafts.",
+        "operationId": "post_knowledge_zone_c_import_legacy_api_v1_knowledge__project_id__zone_c_import_legacy_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ImportLegacyInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_ImportLegacyData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Knowledge Zone C Import Legacy",
+        "tags": [
+          "zone-c-semantics"
+        ]
+      }
+    },
+    "/api/v1/knowledge/{project_id}/zone-c/validate": {
+      "post": {
+        "description": "Validate YAML or form payload strictly and return canonical conversions.",
+        "operationId": "post_knowledge_zone_c_validate_api_v1_knowledge__project_id__zone_c_validate_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ValidateZoneCInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_ValidateZoneCData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Knowledge Zone C Validate",
+        "tags": [
+          "zone-c-semantics"
         ]
       }
     },

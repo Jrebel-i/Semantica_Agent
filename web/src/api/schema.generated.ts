@@ -396,6 +396,110 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/knowledge/{project_id}/zone-c/drafts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Knowledge Zone C Drafts
+         * @description Save a validated Zone C manual draft without creating any Git commit.
+         */
+        post: operations["post_knowledge_zone_c_drafts_api_v1_knowledge__project_id__zone_c_drafts_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/knowledge/{project_id}/zone-c/entities": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Knowledge Zone C Entities
+         * @description List Zone C concepts/metrics/mappings and inspect entity detail by `entity_ref`.
+         */
+        get: operations["get_knowledge_zone_c_entities_api_v1_knowledge__project_id__zone_c_entities_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/knowledge/{project_id}/zone-c/files": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Knowledge Zone C Files
+         * @description Browse Zone C directory tree, paginated files, optional file detail, and drafts.
+         */
+        get: operations["get_knowledge_zone_c_files_api_v1_knowledge__project_id__zone_c_files_get"];
+        /**
+         * Put Knowledge Zone C Files
+         * @description Commit a Zone C YAML file only after server-verified proposal approval.
+         */
+        put: operations["put_knowledge_zone_c_files_api_v1_knowledge__project_id__zone_c_files_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/knowledge/{project_id}/zone-c/import-legacy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Knowledge Zone C Import Legacy
+         * @description Import legacy concepts & metrics YAML into diff-only pending-review drafts.
+         */
+        post: operations["post_knowledge_zone_c_import_legacy_api_v1_knowledge__project_id__zone_c_import_legacy_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/knowledge/{project_id}/zone-c/validate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Knowledge Zone C Validate
+         * @description Validate YAML or form payload strictly and return canonical conversions.
+         */
+        post: operations["post_knowledge_zone_c_validate_api_v1_knowledge__project_id__zone_c_validate_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/me/credentials": {
         parameters: {
             query?: never;
@@ -906,6 +1010,18 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[ImportLegacyData] */
+        ApiEnvelope_ImportLegacyData_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["ImportLegacyData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[JobDetailItem] */
         ApiEnvelope_JobDetailItem_: {
             /** Code */
@@ -1110,6 +1226,18 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[ValidateZoneCData] */
+        ApiEnvelope_ValidateZoneCData_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["ValidateZoneCData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[VersionData] */
         ApiEnvelope_VersionData_: {
             /** Code */
@@ -1187,6 +1315,54 @@ export interface components {
             /** Code */
             code: string;
             data?: components["schemas"]["ZoneATreeData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[ZoneCCommitData] */
+        ApiEnvelope_ZoneCCommitData_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["ZoneCCommitData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[ZoneCDraftSummary] */
+        ApiEnvelope_ZoneCDraftSummary_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["ZoneCDraftSummary"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[ZoneCEntitiesData] */
+        ApiEnvelope_ZoneCEntitiesData_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["ZoneCEntitiesData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[ZoneCFilesData] */
+        ApiEnvelope_ZoneCFilesData_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["ZoneCFilesData"] | null;
             /** Message */
             message: string;
             /** Request Id */
@@ -1327,6 +1503,30 @@ export interface components {
             severity: "info" | "warning" | "error";
             /** Title */
             title: string;
+        };
+        /**
+         * CreateZoneCDraftInput
+         * @description Payload for POST /api/v1/knowledge/{project_id}/zone-c/drafts.
+         */
+        CreateZoneCDraftInput: {
+            /** Base Commit */
+            base_commit?: string | null;
+            /** Commit Message */
+            commit_message?: string | null;
+            /** File Path */
+            file_path: string;
+            /**
+             * Operation
+             * @default update
+             * @enum {string}
+             */
+            operation: "create" | "update" | "delete";
+            /** Structured Doc */
+            structured_doc?: {
+                [key: string]: unknown;
+            } | null;
+            /** Yaml Content */
+            yaml_content?: string | null;
         };
         /**
          * CredentialBindResult
@@ -1604,6 +1804,43 @@ export interface components {
             username: string;
         };
         /**
+         * ImportLegacyData
+         * @description Diff-only legacy import result with human-review checklist & stripped states.
+         */
+        ImportLegacyData: {
+            /** Batch Manifest Sha256 */
+            batch_manifest_sha256: string;
+            /** Created Drafts */
+            created_drafts: components["schemas"]["ZoneCDraftSummary"][];
+            /** Project Id */
+            project_id: string;
+            /** Project Type */
+            project_type: string;
+            /** Review Items */
+            review_items: components["schemas"]["ZoneCReviewItemModel"][];
+            /** Skipped Duplicate Paths */
+            skipped_duplicate_paths: string[];
+            /** Skipped Unchanged Paths */
+            skipped_unchanged_paths: string[];
+            /** Stripped Legacy States */
+            stripped_legacy_states: string[];
+        };
+        /**
+         * ImportLegacyInput
+         * @description Payload for POST /api/v1/knowledge/{project_id}/zone-c/import-legacy.
+         */
+        ImportLegacyInput: {
+            /**
+             * Domain
+             * @default air
+             */
+            domain: string;
+            /** Legacy Concepts Yaml */
+            legacy_concepts_yaml?: string | null;
+            /** Legacy Metrics Yaml */
+            legacy_metrics_yaml?: string | null;
+        };
+        /**
          * InitialMemberInput
          * @description Initial project membership assignment supplied when creating a project.
          */
@@ -1766,6 +2003,32 @@ export interface components {
         PaginatedData_ZoneAMigrationTaskItem_: {
             /** Items */
             items: components["schemas"]["ZoneAMigrationTaskItem"][];
+            /** Page */
+            page: number;
+            /** Page Size */
+            page_size: number;
+            /** Total */
+            total: number;
+            /** Total Pages */
+            total_pages: number;
+        };
+        /** PaginatedData[ZoneCEntitySummary] */
+        PaginatedData_ZoneCEntitySummary_: {
+            /** Items */
+            items: components["schemas"]["ZoneCEntitySummary"][];
+            /** Page */
+            page: number;
+            /** Page Size */
+            page_size: number;
+            /** Total */
+            total: number;
+            /** Total Pages */
+            total_pages: number;
+        };
+        /** PaginatedData[ZoneCFileSummary] */
+        PaginatedData_ZoneCFileSummary_: {
+            /** Items */
+            items: components["schemas"]["ZoneCFileSummary"][];
             /** Page */
             page: number;
             /** Page Size */
@@ -1968,6 +2231,22 @@ export interface components {
              * @enum {string}
              */
             vector_collection: "pending" | "done" | "failed";
+        };
+        /**
+         * PutZoneCFileInput
+         * @description Payload for PUT /api/v1/knowledge/{project_id}/zone-c/files.
+         */
+        PutZoneCFileInput: {
+            /** Commit Message */
+            commit_message: string;
+            /** File Path */
+            file_path: string;
+            /** Proposal Id */
+            proposal_id?: string | null;
+            /** Revision */
+            revision?: number | null;
+            /** Yaml Content */
+            yaml_content: string;
         };
         /**
          * ReadinessChecks
@@ -2235,6 +2514,40 @@ export interface components {
             /** Permissions */
             permissions?: string[] | null;
         };
+        /**
+         * ValidateZoneCData
+         * @description Response payload for strict Zone C validation (and YAML<->Form conversion).
+         */
+        ValidateZoneCData: {
+            /** Issues */
+            issues: components["schemas"]["ValidationIssueModel"][];
+            /** Layer */
+            layer?: string | null;
+            /** Normalized Yaml */
+            normalized_yaml?: string | null;
+            /** Structured Doc */
+            structured_doc?: {
+                [key: string]: unknown;
+            } | null;
+            /** Template Version */
+            template_version?: number | null;
+            /** Valid */
+            valid: boolean;
+        };
+        /**
+         * ValidateZoneCInput
+         * @description Payload for POST /api/v1/knowledge/{project_id}/zone-c/validate.
+         */
+        ValidateZoneCInput: {
+            /** File Path */
+            file_path: string;
+            /** Structured Doc */
+            structured_doc?: {
+                [key: string]: unknown;
+            } | null;
+            /** Yaml Content */
+            yaml_content?: string | null;
+        };
         /** ValidationError */
         ValidationError: {
             /** Context */
@@ -2247,6 +2560,18 @@ export interface components {
             msg: string;
             /** Error Type */
             type: string;
+        };
+        /**
+         * ValidationIssueModel
+         * @description Structured field-level validation diagnostic.
+         */
+        ValidationIssueModel: {
+            /** Code */
+            code: string;
+            /** Message */
+            message: string;
+            /** Path */
+            path: string;
         };
         /**
          * VersionData
@@ -2558,6 +2883,361 @@ export interface components {
             total: number;
             /** Total Pages */
             total_pages: number;
+        };
+        /**
+         * ZoneCBindingView
+         * @description Concept-to-dataset binding summary visible only on warehouse projects.
+         */
+        ZoneCBindingView: {
+            /** Binding Ref */
+            binding_ref: string;
+            /** Column */
+            column: string;
+            /** Composite Keys */
+            composite_keys?: string[];
+            /** Concept Ref */
+            concept_ref: string;
+            /** Dataset */
+            dataset: string;
+            /** Field */
+            field: string;
+            /** File Path */
+            file_path: string;
+            /** Filter Predicate */
+            filter_predicate?: string | null;
+            /** Table Ref */
+            table_ref: string;
+        };
+        /**
+         * ZoneCCommitData
+         * @description Response payload when an approved Zone C file revision commits to repository.
+         */
+        ZoneCCommitData: {
+            /** Commit Id */
+            commit_id: string;
+            /** Commit Message */
+            commit_message: string;
+            /** Commit Sha */
+            commit_sha: string;
+            /** Content Sha256 */
+            content_sha256: string;
+            /** Created At Utc */
+            created_at_utc: string;
+            /** File Path */
+            file_path: string;
+            /** Project Id */
+            project_id: string;
+            /** Proposal Id */
+            proposal_id: string;
+            /** Revision */
+            revision: number;
+        };
+        /**
+         * ZoneCDatasetView
+         * @description Logical dataset declared in Mapping v1.
+         */
+        ZoneCDatasetView: {
+            /** Fields */
+            fields: {
+                [key: string]: unknown;
+            };
+            /** File Path */
+            file_path: string;
+            /** Grain */
+            grain: string[];
+            /** Name */
+            name: string;
+            /** Table Ref */
+            table_ref: string;
+        };
+        /**
+         * ZoneCDependencyLink
+         * @description Navigable metric/concept dependency or reverse reference.
+         */
+        ZoneCDependencyLink: {
+            /** Binding Status */
+            binding_status: string;
+            /** Dataset */
+            dataset?: string | null;
+            /** Display Name */
+            display_name: string;
+            /** Entity Kind */
+            entity_kind: string;
+            /** Entity Ref */
+            entity_ref: string;
+            /** File Path */
+            file_path: string;
+            /** Scope */
+            scope?: string | null;
+        };
+        /**
+         * ZoneCDraftSummary
+         * @description Saved manual or legacy-migration draft awaiting human approval.
+         */
+        ZoneCDraftSummary: {
+            /** Base Commit */
+            base_commit?: string | null;
+            /** Batch Manifest Sha256 */
+            batch_manifest_sha256?: string | null;
+            /** Commit Message */
+            commit_message?: string | null;
+            /** Content Sha256 */
+            content_sha256: string;
+            /** Created At Utc */
+            created_at_utc: string;
+            /** Diff Text */
+            diff_text: string;
+            /** Draft Id */
+            draft_id: string;
+            /** File Path */
+            file_path: string;
+            /** Layer */
+            layer: string;
+            /** Operation */
+            operation: string;
+            /** Project Id */
+            project_id: string;
+            /** Proposal Id */
+            proposal_id: string;
+            /** Review Items */
+            review_items?: components["schemas"]["ZoneCReviewItemModel"][];
+            /** Revision */
+            revision: number;
+            /** Source */
+            source: string;
+            /** Status */
+            status: string;
+            /** Stripped Legacy States */
+            stripped_legacy_states?: string[];
+            /** Template Version */
+            template_version: number;
+            /** Updated At Utc */
+            updated_at_utc: string;
+            /** Yaml Content */
+            yaml_content: string;
+        };
+        /**
+         * ZoneCEntitiesData
+         * @description Response payload for GET /api/v1/knowledge/{project_id}/zone-c/entities.
+         */
+        ZoneCEntitiesData: {
+            items: components["schemas"]["PaginatedData_ZoneCEntitySummary_"];
+            mapping_summary?: components["schemas"]["ZoneCMappingSummary"] | null;
+            /** Project Id */
+            project_id: string;
+            /** Project Type */
+            project_type: string;
+            selected_entity?: components["schemas"]["ZoneCEntityDetail"] | null;
+        };
+        /**
+         * ZoneCEntityDetail
+         * @description Full entity detail view with YAML, structured fields, bindings, and dependencies.
+         */
+        ZoneCEntityDetail: {
+            /** Binding Status */
+            binding_status: string;
+            /** Bindings */
+            bindings?: components["schemas"]["ZoneCBindingView"][];
+            /** Commit Sha */
+            commit_sha: string;
+            /** Dependency Links */
+            dependency_links?: components["schemas"]["ZoneCDependencyLink"][];
+            /** Description */
+            description: string;
+            /** Display Name */
+            display_name: string;
+            /** Entity Kind */
+            entity_kind: string;
+            /** Entity Ref */
+            entity_ref: string;
+            /** File Path */
+            file_path: string;
+            /** Layer */
+            layer: string;
+            /** Origin */
+            origin: string;
+            /** Reverse References */
+            reverse_references?: components["schemas"]["ZoneCDependencyLink"][];
+            /** Source File Yaml */
+            source_file_yaml: string;
+            /** Structured Payload */
+            structured_payload: {
+                [key: string]: unknown;
+            };
+            /** Sub Type */
+            sub_type?: string | null;
+            /** Yaml Content */
+            yaml_content: string;
+        };
+        /**
+         * ZoneCEntitySummary
+         * @description Indexed entity summary inside Zone C semantic catalog.
+         */
+        ZoneCEntitySummary: {
+            /** Binding Status */
+            binding_status: string;
+            /** Commit Sha */
+            commit_sha: string;
+            /** Description */
+            description: string;
+            /** Display Name */
+            display_name: string;
+            /** Entity Id */
+            entity_id: string;
+            /** Entity Kind */
+            entity_kind: string;
+            /** Entity Ref */
+            entity_ref: string;
+            /** File Path */
+            file_path: string;
+            /** Layer */
+            layer: string;
+            /** Origin */
+            origin: string;
+            /** Project Id */
+            project_id: string;
+            /** Sub Type */
+            sub_type?: string | null;
+            /** Updated At Utc */
+            updated_at_utc: string;
+        };
+        /**
+         * ZoneCFileDetail
+         * @description Full Zone C file content plus parsed structured representation and diagnostics.
+         */
+        ZoneCFileDetail: {
+            /** Commit Sha */
+            commit_sha: string;
+            /** Content Sha256 */
+            content_sha256: string;
+            /** File Id */
+            file_id: string;
+            /** File Path */
+            file_path: string;
+            /** Layer */
+            layer: string;
+            /** Project Id */
+            project_id: string;
+            /** Structured Doc */
+            structured_doc: {
+                [key: string]: unknown;
+            };
+            /** Template Version */
+            template_version: number;
+            /** Updated At Utc */
+            updated_at_utc: string;
+            validation: components["schemas"]["ValidateZoneCData"];
+            /** Yaml Content */
+            yaml_content: string;
+        };
+        /**
+         * ZoneCFileSummary
+         * @description Summary entry for a committed Zone C file.
+         */
+        ZoneCFileSummary: {
+            /** Commit Sha */
+            commit_sha: string;
+            /** Content Sha256 */
+            content_sha256: string;
+            /** File Id */
+            file_id: string;
+            /** File Path */
+            file_path: string;
+            /** Layer */
+            layer: string;
+            /** Project Id */
+            project_id: string;
+            /** Template Version */
+            template_version: number;
+            /** Updated At Utc */
+            updated_at_utc: string;
+        };
+        /**
+         * ZoneCFilesData
+         * @description Response payload for GET /api/v1/knowledge/{project_id}/zone-c/files.
+         */
+        ZoneCFilesData: {
+            /** Current Head */
+            current_head?: string | null;
+            /** Drafts */
+            drafts: components["schemas"]["ZoneCDraftSummary"][];
+            /** Folders */
+            folders: components["schemas"]["ZoneCFolderNode"][];
+            items: components["schemas"]["PaginatedData_ZoneCFileSummary_"];
+            /** Project Id */
+            project_id: string;
+            /** Project Type */
+            project_type: string;
+            selected_file?: components["schemas"]["ZoneCFileDetail"] | null;
+        };
+        /**
+         * ZoneCFolderNode
+         * @description Directory node inside a project's Zone C repository.
+         */
+        ZoneCFolderNode: {
+            /** Children */
+            children?: components["schemas"]["ZoneCFolderNode"][];
+            /** File Count */
+            file_count: number;
+            /** Name */
+            name: string;
+            /** Path */
+            path: string;
+        };
+        /**
+         * ZoneCJoinView
+         * @description Directed join declaration in Mapping v1.
+         */
+        ZoneCJoinView: {
+            /** Cardinality */
+            cardinality: string;
+            /** File Path */
+            file_path: string;
+            /** From Dataset */
+            from_dataset: string;
+            /** Is Default Join */
+            is_default_join: boolean;
+            /** Join Keys */
+            join_keys: {
+                [key: string]: string;
+            }[];
+            /** Partition Alignment */
+            partition_alignment?: {
+                [key: string]: string;
+            } | null;
+            /** Ref */
+            ref: string;
+            /** To Dataset */
+            to_dataset: string;
+            /**
+             * Verification Status
+             * @default unverified
+             */
+            verification_status: string;
+        };
+        /**
+         * ZoneCMappingSummary
+         * @description Warehouse-only Mapping v1 overview across datasets, bindings, and joins.
+         */
+        ZoneCMappingSummary: {
+            /** Bindings */
+            bindings: components["schemas"]["ZoneCBindingView"][];
+            /** Datasets */
+            datasets: components["schemas"]["ZoneCDatasetView"][];
+            /** Joins */
+            joins: components["schemas"]["ZoneCJoinView"][];
+        };
+        /**
+         * ZoneCReviewItemModel
+         * @description Item flagged for human review during legacy migration or ambiguity inspection.
+         */
+        ZoneCReviewItemModel: {
+            /** Category */
+            category: string;
+            /** Reason */
+            reason: string;
+            /** Target Ref */
+            target_ref: string;
         };
     };
     responses: never;
@@ -3229,6 +3909,222 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_ZoneATreeData_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_knowledge_zone_c_drafts_api_v1_knowledge__project_id__zone_c_drafts_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateZoneCDraftInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ZoneCDraftSummary_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_knowledge_zone_c_entities_api_v1_knowledge__project_id__zone_c_entities_get: {
+        parameters: {
+            query?: {
+                entity_kind?: string | null;
+                origin?: string | null;
+                binding_status?: string | null;
+                search?: string | null;
+                entity_ref?: string | null;
+                page?: number;
+                page_size?: number;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ZoneCEntitiesData_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_knowledge_zone_c_files_api_v1_knowledge__project_id__zone_c_files_get: {
+        parameters: {
+            query?: {
+                folder?: string | null;
+                path?: string | null;
+                commit_sha?: string | null;
+                page?: number;
+                page_size?: number;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ZoneCFilesData_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_knowledge_zone_c_files_api_v1_knowledge__project_id__zone_c_files_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PutZoneCFileInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ZoneCCommitData_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_knowledge_zone_c_import_legacy_api_v1_knowledge__project_id__zone_c_import_legacy_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ImportLegacyInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ImportLegacyData_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_knowledge_zone_c_validate_api_v1_knowledge__project_id__zone_c_validate_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ValidateZoneCInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ValidateZoneCData_"];
                 };
             };
             /** @description Validation Error */

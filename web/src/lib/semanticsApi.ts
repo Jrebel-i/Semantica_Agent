@@ -1,0 +1,153 @@
+import type { components } from '../api/schema.generated';
+import { apiRequest, type ApiResult } from './apiClient';
+
+export type ZoneCFilesData = components['schemas']['ZoneCFilesData'];
+export type ZoneCFolderNode = components['schemas']['ZoneCFolderNode'];
+export type ZoneCFileSummary = components['schemas']['ZoneCFileSummary'];
+export type ZoneCFileDetail = components['schemas']['ZoneCFileDetail'];
+export type ZoneCDraftSummary = components['schemas']['ZoneCDraftSummary'];
+export type ZoneCEntitiesData = components['schemas']['ZoneCEntitiesData'];
+export type ZoneCEntitySummary = components['schemas']['ZoneCEntitySummary'];
+export type ZoneCEntityDetail = components['schemas']['ZoneCEntityDetail'];
+export type ZoneCBindingView = components['schemas']['ZoneCBindingView'];
+export type ZoneCDependencyLink = components['schemas']['ZoneCDependencyLink'];
+export type ZoneCMappingSummary = components['schemas']['ZoneCMappingSummary'];
+export type ValidateZoneCData = components['schemas']['ValidateZoneCData'];
+export type ValidationIssueModel = components['schemas']['ValidationIssueModel'];
+export type ZoneCCommitData = components['schemas']['ZoneCCommitData'];
+export type ImportLegacyData = components['schemas']['ImportLegacyData'];
+
+export async function fetchZoneCFiles(
+  projectId: string,
+  params: {
+    folder?: string;
+    path?: string;
+    commitSha?: string;
+    page?: number;
+    pageSize?: number;
+  } = {},
+  signal?: AbortSignal,
+): Promise<ApiResult<ZoneCFilesData>> {
+  const qs = new URLSearchParams();
+  if (params.folder) {
+    qs.set('folder', params.folder);
+  }
+  if (params.path) {
+    qs.set('path', params.path);
+  }
+  if (params.commitSha) {
+    qs.set('commit_sha', params.commitSha);
+  }
+  qs.set('page', String(params.page ?? 1));
+  qs.set('page_size', String(params.pageSize ?? 8));
+  return apiRequest<ZoneCFilesData>(
+    `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-c/files?${qs.toString()}`,
+    { method: 'GET', signal },
+  );
+}
+
+export async function fetchZoneCEntities(
+  projectId: string,
+  params: {
+    entityKind?: string;
+    origin?: string;
+    bindingStatus?: string;
+    search?: string;
+    entityRef?: string;
+    page?: number;
+    pageSize?: number;
+  } = {},
+  signal?: AbortSignal,
+): Promise<ApiResult<ZoneCEntitiesData>> {
+  const qs = new URLSearchParams();
+  if (params.entityKind) {
+    qs.set('entity_kind', params.entityKind);
+  }
+  if (params.origin) {
+    qs.set('origin', params.origin);
+  }
+  if (params.bindingStatus) {
+    qs.set('binding_status', params.bindingStatus);
+  }
+  if (params.search && params.search.trim()) {
+    qs.set('search', params.search.trim());
+  }
+  if (params.entityRef) {
+    qs.set('entity_ref', params.entityRef);
+  }
+  qs.set('page', String(params.page ?? 1));
+  qs.set('page_size', String(params.pageSize ?? 6));
+  return apiRequest<ZoneCEntitiesData>(
+    `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-c/entities?${qs.toString()}`,
+    { method: 'GET', signal },
+  );
+}
+
+export async function validateZoneCDraft(
+  projectId: string,
+  payload: {
+    filePath: string;
+    yamlContent?: string | null;
+    structuredDoc?: Record<string, unknown> | null;
+  },
+): Promise<ApiResult<ValidateZoneCData>> {
+  return apiRequest<ValidateZoneCData>(
+    `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-c/validate`,
+    {
+      method: 'POST',
+      body: {
+        file_path: payload.filePath,
+        yaml_content: payload.yamlContent ?? null,
+        structured_doc: payload.structuredDoc ?? null,
+      },
+    },
+  );
+}
+
+export async function createZoneCDraft(
+  projectId: string,
+  payload: {
+    filePath: string;
+    operation?: 'create' | 'update' | 'delete';
+    baseCommit?: string | null;
+    yamlContent?: string | null;
+    structuredDoc?: Record<string, unknown> | null;
+    commitMessage?: string | null;
+  },
+): Promise<ApiResult<ZoneCDraftSummary>> {
+  return apiRequest<ZoneCDraftSummary>(
+    `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-c/drafts`,
+    {
+      method: 'POST',
+      body: {
+        file_path: payload.filePath,
+        operation: payload.operation ?? 'update',
+        base_commit: payload.baseCommit ?? null,
+        yaml_content: payload.yamlContent ?? null,
+        structured_doc: payload.structuredDoc ?? null,
+        commit_message: payload.commitMessage ?? null,
+      },
+    },
+  );
+}
+
+export async function importZoneCLegacy(
+  projectId: string,
+  payload: {
+    domain: string;
+    legacyConceptsYaml?: string | null;
+    legacyMetricsYaml?: string | null;
+  },
+): Promise<ApiResult<ImportLegacyData>> {
+  return apiRequest<ImportLegacyData>(
+    `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-c/import-legacy`,
+    {
+      method: 'POST',
+      body: {
+        domain: payload.domain,
+        legacy_concepts_yaml: payload.legacyConceptsYaml ?? null,
+        legacy_metrics_yaml: payload.legacyMetricsYaml ?? null,
+      },
+    },
+  );
+}

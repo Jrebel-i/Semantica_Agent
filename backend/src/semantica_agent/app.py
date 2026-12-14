@@ -27,6 +27,7 @@ from semantica_agent.modules.iam.usecases import ensure_builtin_roles
 from semantica_agent.modules.jobs.router import router as jobs_router
 from semantica_agent.modules.projects.provisioner import DatabaseBackedStorageProvisioner
 from semantica_agent.modules.projects.router import router as projects_router
+from semantica_agent.modules.semantics.router import router as semantics_router
 from semantica_agent.modules.system.router import router as system_router
 from semantica_agent.modules.system.usecases import check_readiness, ensure_bootstrap_state
 
@@ -164,6 +165,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(projects_router)
     app.include_router(credentials_router)
     app.include_router(documents_router)
+    app.include_router(semantics_router)
     _register_api_and_mcp_fallbacks(app)
     _register_static_spa_routes(app, resolved_settings.static_dir)
 

@@ -1,0 +1,1546 @@
+"""Use cases and Pydantic contracts for Zone C semantic catalog, validation, and drafts."""
+
+from __future__ import annotations
+
+import difflib
+import hashlib
+import json
+from datetime import datetime
+from math import ceil
+from typing import Any, Literal
+from uuid import uuid4
+
+from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import Engine, select
+
+from semantica_agent.core.envelope import PaginatedData
+from semantica_agent.core.errors import AppError
+from semantica_agent.db.engine import create_session_factory
+from semantica_agent.modules.iam.authz import require_permission
+from semantica_agent.modules.iam.usecases import (
+    SessionData,
+    _format_utc,
+    _record_audit,
+    _utc_now,
+)
+from semantica_agent.modules.projects.models import Project
+from semantica_agent.modules.semantics.legacy_importer import build_legacy_import_plan
+from semantica_agent.modules.semantics.models import (
+    ZoneCCommit,
+    ZoneCDraft,
+    ZoneCEntity,
+    ZoneCFile,
+)
+from semantica_agent.modules.semantics.validator import (
+    render_canonical_yaml,
+    validate_zone_c_document,
+    validate_zone_c_path,
+)
+
+EntityKind = Literal["concept", "metric", "mapping", "dataset", "binding", "join"]
+DraftOperation = Literal["create", "update", "delete"]
+
+
+class ValidationIssueModel(BaseModel):
+    """Structured field-level validation diagnostic."""
+
+    path: str
+    code: str
+    message: str
+
+
+class ValidateZoneCInput(BaseModel):
+    """Payload for POST /api/v1/knowledge/{project_id}/zone-c/validate."""
+
+    file_path: str = Field(min_length=1, max_length=240)
+    yaml_content: str | None = None
+    structured_doc: dict[str, Any] | None = None
+
+    @field_validator("file_path", mode="before")
+    @classmethod
+    def _strip_path(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
+
+
+class ValidateZoneCData(BaseModel):
+    """Response payload for strict Zone C validation (and YAML<->Form conversion)."""
+
+    valid: bool
+    layer: str | None = None
+    template_version: int | None = None
+    issues: list[ValidationIssueModel]
+    normalized_yaml: str | None = None
+    structured_doc: dict[str, Any] | None = None
+
+
+class ZoneCFolderNode(BaseModel):
+    """Directory node inside a project's Zone C repository."""
+
+    path: str
+    name: str
+    file_count: int
+    children: list[ZoneCFolderNode] = Field(default_factory=list)
+
+
+class ZoneCFileSummary(BaseModel):
+    """Summary entry for a committed Zone C file."""
+
+    file_id: str
+    project_id: str
+    file_path: str
+    layer: str
+    template_version: int
+    content_sha256: str
+    commit_sha: str
+    updated_at_utc: str
+
+
+class ZoneCFileDetail(BaseModel):
+    """Full Zone C file content plus parsed structured representation and diagnostics."""
+
+    file_id: str
+    project_id: str
+    file_path: str
+    layer: str
+    template_version: int
+    yaml_content: str
+    structured_doc: dict[str, Any]
+    content_sha256: str
+    commit_sha: str
+    validation: ValidateZoneCData
+    updated_at_utc: str
+
+
+class ZoneCReviewItemModel(BaseModel):
+    """Item flagged for human review during legacy migration or ambiguity inspection."""
+
+    target_ref: str
+    category: str
+    reason: str
+
+
+class ZoneCDraftSummary(BaseModel):
+    """Saved manual or legacy-migration draft awaiting human approval."""
+
+    draft_id: str
+    proposal_id: str
+    revision: int
+    project_id: str
+    file_path: str
+    operation: str
+    layer: str
+    template_version: int
+    base_commit: str | None = None
+    yaml_content: str
+    content_sha256: str
+    diff_text: str
+    status: str
+    source: str
+    batch_manifest_sha256: str | None = None
+    review_items: list[ZoneCReviewItemModel] = Field(default_factory=list)
+    stripped_legacy_states: list[str] = Field(default_factory=list)
+    commit_message: str | None = None
+    created_at_utc: str
+    updated_at_utc: str
+
+
+class ZoneCFilesData(BaseModel):
+    """Response payload for GET /api/v1/knowledge/{project_id}/zone-c/files."""
+
+    project_id: str
+    project_type: str
+    current_head: str | None = None
+    folders: list[ZoneCFolderNode]
+    items: PaginatedData[ZoneCFileSummary]
+    selected_file: ZoneCFileDetail | None = None
+    drafts: list[ZoneCDraftSummary]
+
+
+class ZoneCEntitySummary(BaseModel):
+    """Indexed entity summary inside Zone C semantic catalog."""
+
+    entity_id: str
+    project_id: str
+    entity_ref: str
+    entity_kind: str
+    sub_type: str | None = None
+    display_name: str
+    description: str
+    file_path: str
+    layer: str
+    origin: str
+    binding_status: str
+    commit_sha: str
+    updated_at_utc: str
+
+
+class ZoneCBindingView(BaseModel):
+    """Concept-to-dataset binding summary visible only on warehouse projects."""
+
+    binding_ref: str
+    concept_ref: str
+    dataset: str
+    table_ref: str
+    field: str
+    column: str
+    filter_predicate: str | None = None
+    composite_keys: list[str] = Field(default_factory=list)
+    file_path: str
+
+
+class ZoneCDependencyLink(BaseModel):
+    """Navigable metric/concept dependency or reverse reference."""
+
+    entity_ref: str
+    entity_kind: str
+    display_name: str
+    scope: str | None = None
+    dataset: str | None = None
+    file_path: str
+    binding_status: str
+
+
+class ZoneCDatasetView(BaseModel):
+    """Logical dataset declared in Mapping v1."""
+
+    name: str
+    table_ref: str
+    grain: list[str]
+    fields: dict[str, Any]
+    file_path: str
+
+
+class ZoneCJoinView(BaseModel):
+    """Directed join declaration in Mapping v1."""
+
+    ref: str
+    from_dataset: str
+    to_dataset: str
+    join_keys: list[dict[str, str]]
+    partition_alignment: dict[str, str] | None = None
+    cardinality: str
+    is_default_join: bool
+    verification_status: str = "unverified"
+    file_path: str
+
+
+class ZoneCMappingSummary(BaseModel):
+    """Warehouse-only Mapping v1 overview across datasets, bindings, and joins."""
+
+    datasets: list[ZoneCDatasetView]
+    bindings: list[ZoneCBindingView]
+    joins: list[ZoneCJoinView]
+
+
+class ZoneCEntityDetail(BaseModel):
+    """Full entity detail view with YAML, structured fields, bindings, and dependencies."""
+
+    entity_ref: str
+    entity_kind: str
+    sub_type: str | None = None
+    display_name: str
+    description: str
+    file_path: str
+    layer: str
+    origin: str
+    binding_status: str
+    structured_payload: dict[str, Any]
+    yaml_content: str
+    source_file_yaml: str
+    bindings: list[ZoneCBindingView] = Field(default_factory=list)
+    dependency_links: list[ZoneCDependencyLink] = Field(default_factory=list)
+    reverse_references: list[ZoneCDependencyLink] = Field(default_factory=list)
+    commit_sha: str
+
+
+class ZoneCEntitiesData(BaseModel):
+    """Response payload for GET /api/v1/knowledge/{project_id}/zone-c/entities."""
+
+    project_id: str
+    project_type: str
+    items: PaginatedData[ZoneCEntitySummary]
+    selected_entity: ZoneCEntityDetail | None = None
+    mapping_summary: ZoneCMappingSummary | None = None
+
+
+class CreateZoneCDraftInput(BaseModel):
+    """Payload for POST /api/v1/knowledge/{project_id}/zone-c/drafts."""
+
+    file_path: str = Field(min_length=1, max_length=240)
+    operation: DraftOperation = "update"
+    base_commit: str | None = Field(default=None, max_length=64)
+    yaml_content: str | None = None
+    structured_doc: dict[str, Any] | None = None
+    commit_message: str | None = Field(default=None, max_length=240)
+
+    @field_validator("file_path", mode="before")
+    @classmethod
+    def _strip_path(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
+
+
+class PutZoneCFileInput(BaseModel):
+    """Payload for PUT /api/v1/knowledge/{project_id}/zone-c/files."""
+
+    file_path: str = Field(min_length=1, max_length=240)
+    yaml_content: str = Field(min_length=1)
+    commit_message: str = Field(min_length=1, max_length=240)
+    proposal_id: str | None = Field(default=None, max_length=64)
+    revision: int | None = Field(default=None, ge=1)
+
+    @field_validator("file_path", "commit_message", mode="before")
+    @classmethod
+    def _strip_strings(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
+
+
+class ZoneCCommitData(BaseModel):
+    """Response payload when an approved Zone C file revision commits to repository."""
+
+    commit_id: str
+    project_id: str
+    commit_sha: str
+    proposal_id: str
+    revision: int
+    file_path: str
+    content_sha256: str
+    commit_message: str
+    created_at_utc: str
+
+
+class ImportLegacyInput(BaseModel):
+    """Payload for POST /api/v1/knowledge/{project_id}/zone-c/import-legacy."""
+
+    domain: str = Field(default="air", min_length=1, max_length=48)
+    legacy_concepts_yaml: str | None = None
+    legacy_metrics_yaml: str | None = None
+
+
+class ImportLegacyData(BaseModel):
+    """Diff-only legacy import result with human-review checklist & stripped states."""
+
+    project_id: str
+    project_type: str
+    created_drafts: list[ZoneCDraftSummary]
+    skipped_unchanged_paths: list[str]
+    skipped_duplicate_paths: list[str]
+    review_items: list[ZoneCReviewItemModel]
+    stripped_legacy_states: list[str]
+    batch_manifest_sha256: str
+
+
+def _require_zone_c_project(session, project_id: str, *, require_writable: bool) -> Project:  # type: ignore[no-untyped-def]
+    project = session.get(Project, project_id)
+    if project is None:
+        raise AppError(
+            status_code=404,
+            code="NOT_FOUND",
+            message=f"Project '{project_id}' not found",
+        )
+    if require_writable:
+        if project.status == "archived":
+            raise AppError(
+                status_code=409,
+                code="PROJECT_ARCHIVED_READ_ONLY",
+                message=f"Project '{project_id}' is archived and read-only",
+            )
+        if project.status != "active":
+            raise AppError(
+                status_code=409,
+                code="PROJECT_NOT_ACTIVE",
+                message=f"Project '{project_id}' is not active",
+            )
+    return project
+
+
+def _load_peer_docs(session, project_id: str) -> dict[str, dict[str, Any]]:  # type: ignore[no-untyped-def]
+    rows = session.scalars(select(ZoneCFile).where(ZoneCFile.project_id == project_id)).all()
+    out: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        res = validate_zone_c_document(
+            file_path=row.file_path,
+            yaml_content=row.yaml_content,
+            project_type="warehouse",  # only parsing YAML structure here
+            peer_docs={},
+        )
+        if res.structured_doc is not None:
+            out[row.file_path] = res.structured_doc
+    return out
+
+
+def _build_folder_tree(files: list[ZoneCFile]) -> list[ZoneCFolderNode]:
+    folder_counts: dict[str, int] = {}
+    for row in files:
+        parts = row.file_path.split("/")
+        for depth in range(1, len(parts)):
+            f_path = "/".join(parts[:depth])
+            folder_counts[f_path] = folder_counts.get(f_path, 0) + 1
+
+    nodes: dict[str, ZoneCFolderNode] = {}
+    for path in sorted(folder_counts.keys()):
+        nodes[path] = ZoneCFolderNode(
+            path=path,
+            name=path.rsplit("/", 1)[-1],
+            file_count=folder_counts[path],
+            children=[],
+        )
+
+    roots: list[ZoneCFolderNode] = []
+    for path in sorted(nodes.keys()):
+        if "/" in path:
+            parent_path = path.rsplit("/", 1)[0]
+            if parent_path in nodes:
+                nodes[parent_path].children.append(nodes[path])
+                continue
+        roots.append(nodes[path])
+    return roots
+
+
+def _draft_to_summary(row: ZoneCDraft) -> ZoneCDraftSummary:
+    return ZoneCDraftSummary(
+        draft_id=row.draft_id,
+        proposal_id=row.proposal_id,
+        revision=int(row.revision),
+        project_id=row.project_id,
+        file_path=row.file_path,
+        operation=row.operation,
+        layer=row.layer,
+        template_version=int(row.template_version),
+        base_commit=row.base_commit,
+        yaml_content=row.yaml_content,
+        content_sha256=row.content_sha256,
+        diff_text=row.diff_text,
+        status=row.status,
+        source=row.source,
+        batch_manifest_sha256=row.batch_manifest_sha256,
+        review_items=[
+            ZoneCReviewItemModel(**item) for item in json.loads(row.review_items_json or "[]")
+        ],
+        stripped_legacy_states=list(json.loads(row.stripped_states_json or "[]")),
+        commit_message=row.commit_message,
+        created_at_utc=_format_utc(row.created_at),
+        updated_at_utc=_format_utc(row.updated_at),
+    )
+
+
+def _extract_mapping_artifacts(
+    files: list[ZoneCFile],
+) -> tuple[list[ZoneCDatasetView], list[ZoneCBindingView], list[ZoneCJoinView], set[str]]:
+    datasets: list[ZoneCDatasetView] = []
+    ds_table_map: dict[str, str] = {}
+    ds_fields_map: dict[str, dict[str, Any]] = {}
+    raw_bindings: list[tuple[str, dict[str, Any]]] = []
+    joins: list[ZoneCJoinView] = []
+
+    for row in files:
+        if row.layer != "mapping":
+            continue
+        parsed = validate_zone_c_document(
+            file_path=row.file_path,
+            yaml_content=row.yaml_content,
+            project_type="warehouse",
+            peer_docs={},
+        )
+        doc = parsed.structured_doc
+        if not isinstance(doc, dict):
+            continue
+        for ds in doc.get("datasets") or []:
+            if isinstance(ds, dict) and isinstance(ds.get("name"), str):
+                name = ds["name"]
+                tbl = str(ds.get("table_ref") or "")
+                fields = dict(ds.get("fields") or {})
+                ds_table_map[name] = tbl
+                ds_fields_map[name] = fields
+                datasets.append(
+                    ZoneCDatasetView(
+                        name=name,
+                        table_ref=tbl,
+                        grain=[str(g) for g in (ds.get("grain") or [])],
+                        fields=fields,
+                        file_path=row.file_path,
+                    )
+                )
+        for b in doc.get("concept_mappings") or []:
+            if isinstance(b, dict):
+                raw_bindings.append((row.file_path, b))
+        for j in doc.get("joins") or []:
+            if isinstance(j, dict) and isinstance(j.get("ref"), str):
+                joins.append(
+                    ZoneCJoinView(
+                        ref=j["ref"],
+                        from_dataset=str(j.get("from") or ""),
+                        to_dataset=str(j.get("to") or ""),
+                        join_keys=[
+                            {"from": str(k.get("from")), "to": str(k.get("to"))}
+                            for k in (j.get("join_keys") or [])
+                            if isinstance(k, dict)
+                        ],
+                        partition_alignment=j.get("partition_alignment"),
+                        cardinality=str(j.get("cardinality") or "ManyToOne"),
+                        is_default_join=bool(j.get("is_default_join", False)),
+                        verification_status="unverified",
+                        file_path=row.file_path,
+                    )
+                )
+
+    bindings: list[ZoneCBindingView] = []
+    bound_concept_refs: set[str] = set()
+    for fpath, b in raw_bindings:
+        c_ref = str(b.get("concept_ref") or "")
+        ds_name = str(b.get("dataset") or "")
+        fld_name = str(b.get("field") or "")
+        col_meta = ds_fields_map.get(ds_name, {}).get(fld_name)
+        col_name = str(col_meta.get("column")) if isinstance(col_meta, dict) else fld_name
+        bound_concept_refs.add(c_ref)
+        bindings.append(
+            ZoneCBindingView(
+                binding_ref=str(b.get("ref") or ""),
+                concept_ref=c_ref,
+                dataset=ds_name,
+                table_ref=ds_table_map.get(ds_name, ""),
+                field=fld_name,
+                column=col_name,
+                filter_predicate=b.get("filter_predicate"),
+                composite_keys=[str(k) for k in (b.get("composite_keys") or [])],
+                file_path=fpath,
+            )
+        )
+    return datasets, bindings, joins, bound_concept_refs
+
+
+def _reindex_project_entities(
+    session,  # type: ignore[no-untyped-def]
+    *,
+    project_id: str,
+    project_type: str,
+    ts: datetime,
+) -> None:
+    """Re-index all `zone_c_entities` for a project so cross-file binding status stays exact."""
+    files = session.scalars(
+        select(ZoneCFile)
+        .where(ZoneCFile.project_id == project_id)
+        .order_by(ZoneCFile.file_path.asc())
+    ).all()
+
+    datasets, _bindings, _joins, bound_concept_refs = (
+        _extract_mapping_artifacts(list(files))
+        if project_type == "warehouse"
+        else ([], [], [], set())
+    )
+    dataset_names = {d.name for d in datasets}
+
+    # Build metric dataset map for derived binding resolution
+    metric_dataset_map: dict[str, str] = {}
+    parsed_files: list[tuple[ZoneCFile, dict[str, Any]]] = []
+    for row in files:
+        res = validate_zone_c_document(
+            file_path=row.file_path,
+            yaml_content=row.yaml_content,
+            project_type="warehouse",
+            peer_docs={},
+        )
+        doc = res.structured_doc
+        if isinstance(doc, dict):
+            parsed_files.append((row, doc))
+            if doc.get("layer") == "semantic":
+                for m in doc.get("metrics") or []:
+                    if isinstance(m, dict) and isinstance(m.get("ref"), str):
+                        if m.get("scope") == "dataset" and isinstance(m.get("dataset"), str):
+                            metric_dataset_map[m["ref"]] = m["dataset"]
+
+    # Delete existing entities and insert cleanly
+    old_entities = session.scalars(
+        select(ZoneCEntity).where(ZoneCEntity.project_id == project_id)
+    ).all()
+    for ent in old_entities:
+        session.delete(ent)
+    session.flush()
+
+    for row, doc in parsed_files:
+        layer = row.layer
+        if layer == "ontology":
+            for c in doc.get("concepts") or []:
+                if not isinstance(c, dict) or not isinstance(c.get("ref"), str):
+                    continue
+                c_ref = c["ref"]
+                if project_type == "knowledge_only":
+                    b_status = "not_applicable"
+                elif c_ref in bound_concept_refs:
+                    b_status = "bound"
+                else:
+                    b_status = "unbound"
+                session.add(
+                    ZoneCEntity(
+                        entity_id=f"ent_{uuid4().hex[:14]}",
+                        project_id=project_id,
+                        entity_ref=c_ref,
+                        entity_kind="concept",
+                        sub_type=str(c.get("concept_type") or ""),
+                        display_name=str(c.get("display_name") or c_ref),
+                        description=str(c.get("description") or ""),
+                        file_path=row.file_path,
+                        layer=layer,
+                        origin=str(c.get("origin") or "manual"),
+                        binding_status=b_status,
+                        payload_json=json.dumps(c, ensure_ascii=False),
+                        commit_sha=row.commit_sha,
+                        updated_at=ts,
+                    )
+                )
+        elif layer == "semantic":
+            for m in doc.get("metrics") or []:
+                if not isinstance(m, dict) or not isinstance(m.get("ref"), str):
+                    continue
+                m_ref = m["ref"]
+                scope = str(m.get("scope") or "dataset")
+                if project_type == "knowledge_only":
+                    b_status = "not_applicable"
+                elif scope == "dataset":
+                    b_status = "bound" if m.get("dataset") in dataset_names else "unbound"
+                else:
+                    deps = m.get("depends_on_metrics") or []
+                    all_deps_bound = bool(deps) and all(
+                        metric_dataset_map.get(d) in dataset_names for d in deps
+                    )
+                    b_status = "bound" if all_deps_bound else "unbound"
+                session.add(
+                    ZoneCEntity(
+                        entity_id=f"ent_{uuid4().hex[:14]}",
+                        project_id=project_id,
+                        entity_ref=m_ref,
+                        entity_kind="metric",
+                        sub_type=scope,
+                        display_name=str(m.get("display_name") or m_ref),
+                        description=str(m.get("description") or ""),
+                        file_path=row.file_path,
+                        layer=layer,
+                        origin=str(m.get("origin") or "manual"),
+                        binding_status=b_status,
+                        payload_json=json.dumps(m, ensure_ascii=False),
+                        commit_sha=row.commit_sha,
+                        updated_at=ts,
+                    )
+                )
+        elif layer == "mapping" and project_type == "warehouse":
+            m_ref = str(doc.get("ref") or f"mapping:{row.file_path}")
+            session.add(
+                ZoneCEntity(
+                    entity_id=f"ent_{uuid4().hex[:14]}",
+                    project_id=project_id,
+                    entity_ref=m_ref,
+                    entity_kind="mapping",
+                    sub_type="mapping",
+                    display_name=m_ref,
+                    description=(
+                        "Mapping document for "
+                        + ", ".join(d.get("name", "") for d in doc.get("datasets") or [])
+                    ),
+                    file_path=row.file_path,
+                    layer=layer,
+                    origin="manual",
+                    binding_status="unverified",
+                    payload_json=json.dumps(doc, ensure_ascii=False),
+                    commit_sha=row.commit_sha,
+                    updated_at=ts,
+                )
+            )
+            for ds in doc.get("datasets") or []:
+                if isinstance(ds, dict) and isinstance(ds.get("name"), str):
+                    ds_name = ds["name"]
+                    session.add(
+                        ZoneCEntity(
+                            entity_id=f"ent_{uuid4().hex[:14]}",
+                            project_id=project_id,
+                            entity_ref=f"dataset:{ds_name}",
+                            entity_kind="dataset",
+                            sub_type="dataset",
+                            display_name=ds_name,
+                            description=str(ds.get("table_ref") or ""),
+                            file_path=row.file_path,
+                            layer=layer,
+                            origin="manual",
+                            binding_status="bound",
+                            payload_json=json.dumps(ds, ensure_ascii=False),
+                            commit_sha=row.commit_sha,
+                            updated_at=ts,
+                        )
+                    )
+            for b in doc.get("concept_mappings") or []:
+                if isinstance(b, dict) and isinstance(b.get("ref"), str):
+                    session.add(
+                        ZoneCEntity(
+                            entity_id=f"ent_{uuid4().hex[:14]}",
+                            project_id=project_id,
+                            entity_ref=b["ref"],
+                            entity_kind="binding",
+                            sub_type="binding",
+                            display_name=(
+                                f"{b.get('concept_ref')} -> {b.get('dataset')}.{b.get('field')}"
+                            ),
+                            description=str(b.get("filter_predicate") or ""),
+                            file_path=row.file_path,
+                            layer=layer,
+                            origin="manual",
+                            binding_status="bound",
+                            payload_json=json.dumps(b, ensure_ascii=False),
+                            commit_sha=row.commit_sha,
+                            updated_at=ts,
+                        )
+                    )
+            for j in doc.get("joins") or []:
+                if isinstance(j, dict) and isinstance(j.get("ref"), str):
+                    session.add(
+                        ZoneCEntity(
+                            entity_id=f"ent_{uuid4().hex[:14]}",
+                            project_id=project_id,
+                            entity_ref=j["ref"],
+                            entity_kind="join",
+                            sub_type=str(j.get("cardinality") or ""),
+                            display_name=f"{j.get('from')} -> {j.get('to')}",
+                            description=f"join {j.get('from')} -> {j.get('to')}",
+                            file_path=row.file_path,
+                            layer=layer,
+                            origin="manual",
+                            binding_status="unverified",
+                            payload_json=json.dumps(j, ensure_ascii=False),
+                            commit_sha=row.commit_sha,
+                            updated_at=ts,
+                        )
+                    )
+
+
+def validate_zone_c_payload(
+    engine: Engine,
+    project_id: str,
+    payload: ValidateZoneCInput,
+    *,
+    actor: SessionData,
+) -> ValidateZoneCData:
+    """Validate YAML or form payload strictly without side effects."""
+    require_permission(actor, "knowledge:assets", project_id=project_id)
+    with create_session_factory(engine)() as session:
+        project = _require_zone_c_project(session, project_id, require_writable=False)
+        peer_docs = _load_peer_docs(session, project_id)
+        project_type = project.project_type
+
+    res = validate_zone_c_document(
+        file_path=payload.file_path,
+        yaml_content=payload.yaml_content,
+        structured_doc=payload.structured_doc,
+        project_type=project_type,
+        peer_docs=peer_docs,
+    )
+    return ValidateZoneCData(
+        valid=res.valid,
+        layer=res.layer,
+        template_version=res.template_version,
+        issues=[
+            ValidationIssueModel(path=i.path, code=i.code, message=i.message) for i in res.issues
+        ],
+        normalized_yaml=res.normalized_yaml,
+        structured_doc=res.structured_doc,
+    )
+
+
+def get_zone_c_files(
+    engine: Engine,
+    project_id: str,
+    *,
+    actor: SessionData,
+    folder: str | None = None,
+    path: str | None = None,
+    commit_sha: str | None = None,
+    page: int = 1,
+    page_size: int = 10,
+) -> ZoneCFilesData:
+    """Return nested folder tree, paginated committed Zone C files, selected detail, and drafts."""
+    require_permission(actor, "knowledge:assets", project_id=project_id)
+    if path:
+        validate_zone_c_path(path)
+
+    with create_session_factory(engine)() as session:
+        project = _require_zone_c_project(session, project_id, require_writable=False)
+        all_files = session.scalars(
+            select(ZoneCFile)
+            .where(ZoneCFile.project_id == project_id)
+            .order_by(ZoneCFile.file_path.asc())
+        ).all()
+        latest_commit = session.scalar(
+            select(ZoneCCommit)
+            .where(ZoneCCommit.project_id == project_id)
+            .order_by(ZoneCCommit.created_at.desc())
+        )
+        draft_rows = session.scalars(
+            select(ZoneCDraft)
+            .where(ZoneCDraft.project_id == project_id)
+            .order_by(ZoneCDraft.updated_at.desc())
+        ).all()
+        peer_docs = _load_peer_docs(session, project_id)
+
+        filtered = list(all_files)
+        if folder:
+            prefix = folder.strip().strip("/") + "/"
+            filtered = [f for f in filtered if f.file_path.startswith(prefix)]
+        if commit_sha:
+            filtered = [f for f in filtered if f.commit_sha == commit_sha]
+
+        total = len(filtered)
+        total_pages = max(1, ceil(total / page_size)) if total > 0 else 1
+        start = (page - 1) * page_size
+        page_rows = filtered[start : start + page_size]
+
+        selected_detail: ZoneCFileDetail | None = None
+        if path:
+            target = next((f for f in all_files if f.file_path == path), None)
+            if target is None:
+                raise AppError(
+                    status_code=404,
+                    code="SEMANTIC_FILE_NOT_FOUND",
+                    message=f"Zone C file '{path}' not found",
+                )
+            val = validate_zone_c_document(
+                file_path=target.file_path,
+                yaml_content=target.yaml_content,
+                project_type=project.project_type,
+                peer_docs=peer_docs,
+            )
+            selected_detail = ZoneCFileDetail(
+                file_id=target.file_id,
+                project_id=target.project_id,
+                file_path=target.file_path,
+                layer=target.layer,
+                template_version=int(target.template_version),
+                yaml_content=target.yaml_content,
+                structured_doc=val.structured_doc or {},
+                content_sha256=target.content_sha256,
+                commit_sha=target.commit_sha,
+                validation=ValidateZoneCData(
+                    valid=val.valid,
+                    layer=val.layer,
+                    template_version=val.template_version,
+                    issues=[
+                        ValidationIssueModel(path=i.path, code=i.code, message=i.message)
+                        for i in val.issues
+                    ],
+                    normalized_yaml=val.normalized_yaml,
+                    structured_doc=val.structured_doc,
+                ),
+                updated_at_utc=_format_utc(target.updated_at),
+            )
+
+        return ZoneCFilesData(
+            project_id=project_id,
+            project_type=project.project_type,
+            current_head=latest_commit.commit_sha if latest_commit else None,
+            folders=_build_folder_tree(list(all_files)),
+            items=PaginatedData(
+                items=[
+                    ZoneCFileSummary(
+                        file_id=r.file_id,
+                        project_id=r.project_id,
+                        file_path=r.file_path,
+                        layer=r.layer,
+                        template_version=int(r.template_version),
+                        content_sha256=r.content_sha256,
+                        commit_sha=r.commit_sha,
+                        updated_at_utc=_format_utc(r.updated_at),
+                    )
+                    for r in page_rows
+                ],
+                total=total,
+                page=page,
+                page_size=page_size,
+                total_pages=total_pages,
+            ),
+            selected_file=selected_detail,
+            drafts=[_draft_to_summary(d) for d in draft_rows],
+        )
+
+
+def get_zone_c_entities(
+    engine: Engine,
+    project_id: str,
+    *,
+    actor: SessionData,
+    entity_kind: str | None = None,
+    origin: str | None = None,
+    binding_status: str | None = None,
+    search: str | None = None,
+    entity_ref: str | None = None,
+    page: int = 1,
+    page_size: int = 10,
+) -> ZoneCEntitiesData:
+    """List Zone C entities and optionally inspect a single entity by stable `entity_ref`."""
+    require_permission(actor, "knowledge:assets", project_id=project_id)
+    with create_session_factory(engine)() as session:
+        project = _require_zone_c_project(session, project_id, require_writable=False)
+        all_entities = session.scalars(
+            select(ZoneCEntity)
+            .where(ZoneCEntity.project_id == project_id)
+            .order_by(ZoneCEntity.entity_ref.asc())
+        ).all()
+        all_files = session.scalars(
+            select(ZoneCFile).where(ZoneCFile.project_id == project_id)
+        ).all()
+        file_by_path = {f.file_path: f for f in all_files}
+        ent_by_ref = {e.entity_ref: e for e in all_entities}
+
+        if project.project_type == "warehouse":
+            ds_views, binding_views, join_views, _ = _extract_mapping_artifacts(list(all_files))
+            mapping_summary: ZoneCMappingSummary | None = ZoneCMappingSummary(
+                datasets=ds_views,
+                bindings=binding_views,
+                joins=join_views,
+            )
+        else:
+            binding_views = []
+            mapping_summary = None
+
+        filtered = list(all_entities)
+        if project.project_type == "knowledge_only":
+            filtered = [e for e in filtered if e.layer in {"ontology", "semantic"}]
+        if entity_kind:
+            filtered = [e for e in filtered if e.entity_kind == entity_kind]
+        if origin:
+            filtered = [e for e in filtered if e.origin == origin]
+        if binding_status:
+            filtered = [e for e in filtered if e.binding_status == binding_status]
+        if search:
+            q = search.strip().lower()
+            filtered = [
+                e
+                for e in filtered
+                if q in e.entity_ref.lower()
+                or q in e.display_name.lower()
+                or q in e.description.lower()
+                or q in e.file_path.lower()
+            ]
+
+        total = len(filtered)
+        total_pages = max(1, ceil(total / page_size)) if total > 0 else 1
+        start = (page - 1) * page_size
+        page_rows = filtered[start : start + page_size]
+
+        selected_detail: ZoneCEntityDetail | None = None
+        if entity_ref:
+            ent = ent_by_ref.get(entity_ref)
+            if ent is None or (project.project_type == "knowledge_only" and ent.layer == "mapping"):
+                raise AppError(
+                    status_code=404,
+                    code="SEMANTIC_ENTITY_NOT_FOUND",
+                    message=f"Entity '{entity_ref}' not found in project '{project_id}'",
+                )
+            payload = json.loads(ent.payload_json)
+            src_file = file_by_path.get(ent.file_path)
+            ent_yaml = render_canonical_yaml(payload)
+
+            ent_bindings: list[ZoneCBindingView] = []
+            if project.project_type == "warehouse" and ent.entity_kind == "concept":
+                ent_bindings = [b for b in binding_views if b.concept_ref == ent.entity_ref]
+
+            dep_links: list[ZoneCDependencyLink] = []
+            if ent.entity_kind == "metric":
+                for dep_ref in payload.get("depends_on_metrics") or []:
+                    dep_ent = ent_by_ref.get(dep_ref)
+                    if dep_ent is not None:
+                        dep_payload = json.loads(dep_ent.payload_json)
+                        dep_links.append(
+                            ZoneCDependencyLink(
+                                entity_ref=dep_ent.entity_ref,
+                                entity_kind=dep_ent.entity_kind,
+                                display_name=dep_ent.display_name,
+                                scope=dep_payload.get("scope"),
+                                dataset=dep_payload.get("dataset"),
+                                file_path=dep_ent.file_path,
+                                binding_status=dep_ent.binding_status,
+                            )
+                        )
+
+            reverse_refs: list[ZoneCDependencyLink] = []
+            for other in all_entities:
+                if other.entity_ref == ent.entity_ref:
+                    continue
+                other_payload = json.loads(other.payload_json)
+                is_ref = False
+                if ent.entity_kind == "concept":
+                    if other.entity_kind == "metric" and (
+                        ent.entity_ref in (other_payload.get("supported_dimensions") or [])
+                        or ent.entity_ref in (other_payload.get("unsupported_dimensions") or [])
+                    ):
+                        is_ref = True
+                    elif (
+                        project.project_type == "warehouse"
+                        and other.entity_kind == "binding"
+                        and other_payload.get("concept_ref") == ent.entity_ref
+                    ):
+                        is_ref = True
+                elif ent.entity_kind == "metric":
+                    if other.entity_kind == "metric" and ent.entity_ref in (
+                        other_payload.get("depends_on_metrics") or []
+                    ):
+                        is_ref = True
+                if is_ref:
+                    reverse_refs.append(
+                        ZoneCDependencyLink(
+                            entity_ref=other.entity_ref,
+                            entity_kind=other.entity_kind,
+                            display_name=other.display_name,
+                            scope=other_payload.get("scope"),
+                            dataset=other_payload.get("dataset"),
+                            file_path=other.file_path,
+                            binding_status=other.binding_status,
+                        )
+                    )
+
+            selected_detail = ZoneCEntityDetail(
+                entity_ref=ent.entity_ref,
+                entity_kind=ent.entity_kind,
+                sub_type=ent.sub_type,
+                display_name=ent.display_name,
+                description=ent.description,
+                file_path=ent.file_path,
+                layer=ent.layer,
+                origin=ent.origin,
+                binding_status=ent.binding_status,
+                structured_payload=payload,
+                yaml_content=ent_yaml,
+                source_file_yaml=src_file.yaml_content if src_file else ent_yaml,
+                bindings=ent_bindings,
+                dependency_links=dep_links,
+                reverse_references=reverse_refs,
+                commit_sha=ent.commit_sha,
+            )
+
+        return ZoneCEntitiesData(
+            project_id=project_id,
+            project_type=project.project_type,
+            items=PaginatedData(
+                items=[
+                    ZoneCEntitySummary(
+                        entity_id=e.entity_id,
+                        project_id=e.project_id,
+                        entity_ref=e.entity_ref,
+                        entity_kind=e.entity_kind,
+                        sub_type=e.sub_type,
+                        display_name=e.display_name,
+                        description=e.description,
+                        file_path=e.file_path,
+                        layer=e.layer,
+                        origin=e.origin,
+                        binding_status=e.binding_status,
+                        commit_sha=e.commit_sha,
+                        updated_at_utc=_format_utc(e.updated_at),
+                    )
+                    for e in page_rows
+                ],
+                total=total,
+                page=page,
+                page_size=page_size,
+                total_pages=total_pages,
+            ),
+            selected_entity=selected_detail,
+            mapping_summary=mapping_summary,
+        )
+
+
+def create_zone_c_draft(
+    engine: Engine,
+    project_id: str,
+    payload: CreateZoneCDraftInput,
+    *,
+    actor: SessionData,
+    request_id: str,
+    now: datetime | None = None,
+) -> ZoneCDraftSummary:
+    """Validate and save a reviewable manual draft without modifying files or Git history."""
+    require_permission(actor, "knowledge:assets", project_id=project_id)
+    norm_path = validate_zone_c_path(payload.file_path)
+    ts = _utc_now(now)
+
+    with create_session_factory(engine)() as session:
+        project = _require_zone_c_project(session, project_id, require_writable=True)
+        existing_file = session.scalar(
+            select(ZoneCFile).where(
+                ZoneCFile.project_id == project_id,
+                ZoneCFile.file_path == norm_path,
+            )
+        )
+        if (
+            payload.base_commit
+            and existing_file is not None
+            and existing_file.commit_sha != payload.base_commit
+        ):
+            raise AppError(
+                status_code=409,
+                code="SEMANTIC_BASE_COMMIT_CONFLICT",
+                message=(
+                    f"Base commit '{payload.base_commit}' is stale; "
+                    f"current commit is '{existing_file.commit_sha}'"
+                ),
+                data={
+                    "current_commit": existing_file.commit_sha,
+                    "current_yaml": existing_file.yaml_content,
+                },
+            )
+
+        peer_docs = _load_peer_docs(session, project_id)
+        val = validate_zone_c_document(
+            file_path=norm_path,
+            yaml_content=payload.yaml_content,
+            structured_doc=payload.structured_doc,
+            project_type=project.project_type,
+            peer_docs=peer_docs,
+        )
+        if (
+            not val.valid
+            or val.normalized_yaml is None
+            or val.layer is None
+            or val.template_version is None
+        ):
+            first_issue = val.issues[0] if val.issues else None
+            raise AppError(
+                status_code=422,
+                code=first_issue.code if first_issue else "SEMANTIC_SCHEMA_VIOLATION",
+                message=first_issue.message if first_issue else "Validation failed",
+                data={"issues": [i.to_dict() for i in val.issues]},
+            )
+
+        canonical_yaml = val.normalized_yaml
+        content_sha = hashlib.sha256(canonical_yaml.encode("utf-8")).hexdigest()
+        old_yaml = existing_file.yaml_content if existing_file else ""
+        diff_text = (
+            "".join(
+                difflib.unified_diff(
+                    old_yaml.splitlines(keepends=True),
+                    canonical_yaml.splitlines(keepends=True),
+                    fromfile=f"a/{norm_path}",
+                    tofile=f"b/{norm_path}",
+                )
+            )
+            or f"+ {norm_path} ({len(canonical_yaml)} bytes)\n"
+        )
+
+        proposal_id = f"prop_{uuid4().hex[:12]}"
+        draft = ZoneCDraft(
+            draft_id=f"drf_{uuid4().hex[:14]}",
+            proposal_id=proposal_id,
+            revision=1,
+            project_id=project_id,
+            file_path=norm_path,
+            operation=payload.operation,
+            layer=val.layer,
+            template_version=val.template_version,
+            base_commit=existing_file.commit_sha if existing_file else payload.base_commit,
+            yaml_content=canonical_yaml,
+            content_sha256=content_sha,
+            diff_text=diff_text,
+            status="pending_review",
+            source="manual",
+            batch_manifest_sha256=None,
+            review_items_json="[]",
+            stripped_states_json="[]",
+            commit_message=payload.commit_message,
+            created_by=actor.user.user_id,
+            created_at=ts,
+            updated_at=ts,
+        )
+        session.add(draft)
+        _record_audit(
+            session,
+            action="zone_c_draft_created",
+            outcome="success",
+            request_id=request_id,
+            now=ts,
+            actor_user_id=actor.user.user_id,
+            actor_username=actor.user.username,
+            session_id=actor.session_id,
+            reason_code=f"{project_id}:{proposal_id}:rev1",
+        )
+        session.commit()
+        session.refresh(draft)
+        return _draft_to_summary(draft)
+
+
+def _persist_committed_file(
+    session,  # type: ignore[no-untyped-def]
+    *,
+    project_id: str,
+    project_type: str,
+    file_path: str,
+    layer: str,
+    template_version: int,
+    canonical_yaml: str,
+    content_sha256: str,
+    proposal_id: str,
+    revision: int,
+    commit_message: str,
+    actor_user_id: str,
+    ts: datetime,
+) -> ZoneCCommit:
+    commit_sha = hashlib.sha256(
+        f"{project_id}:{file_path}:{content_sha256}:{proposal_id}:{revision}:{ts.isoformat()}".encode()
+    ).hexdigest()[:16]
+
+    existing = session.scalar(
+        select(ZoneCFile).where(
+            ZoneCFile.project_id == project_id,
+            ZoneCFile.file_path == file_path,
+        )
+    )
+    if existing is None:
+        session.add(
+            ZoneCFile(
+                file_id=f"zcf_{uuid4().hex[:14]}",
+                project_id=project_id,
+                file_path=file_path,
+                layer=layer,
+                template_version=template_version,
+                yaml_content=canonical_yaml,
+                content_sha256=content_sha256,
+                commit_sha=commit_sha,
+                updated_by=actor_user_id,
+                created_at=ts,
+                updated_at=ts,
+            )
+        )
+    else:
+        existing.layer = layer
+        existing.template_version = template_version
+        existing.yaml_content = canonical_yaml
+        existing.content_sha256 = content_sha256
+        existing.commit_sha = commit_sha
+        existing.updated_by = actor_user_id
+        existing.updated_at = ts
+    session.flush()
+
+    commit_row = ZoneCCommit(
+        commit_id=f"zcc_{uuid4().hex[:14]}",
+        project_id=project_id,
+        commit_sha=commit_sha,
+        proposal_id=proposal_id,
+        revision=revision,
+        file_path=file_path,
+        content_sha256=content_sha256,
+        commit_message=commit_message,
+        committed_by=actor_user_id,
+        created_at=ts,
+    )
+    session.add(commit_row)
+    _reindex_project_entities(session, project_id=project_id, project_type=project_type, ts=ts)
+    return commit_row
+
+
+def put_zone_c_file(
+    engine: Engine,
+    project_id: str,
+    payload: PutZoneCFileInput,
+    *,
+    actor: SessionData,
+    request_id: str,
+    now: datetime | None = None,
+) -> ZoneCCommitData:
+    """Commit a Zone C YAML file ONLY when an approved server-side proposal revision matches."""
+    require_permission(actor, "knowledge:assets", project_id=project_id)
+    norm_path = validate_zone_c_path(payload.file_path)
+    ts = _utc_now(now)
+
+    with create_session_factory(engine)() as session:
+        project = _require_zone_c_project(session, project_id, require_writable=True)
+        peer_docs = _load_peer_docs(session, project_id)
+        val = validate_zone_c_document(
+            file_path=norm_path,
+            yaml_content=payload.yaml_content,
+            project_type=project.project_type,
+            peer_docs=peer_docs,
+        )
+        if (
+            not val.valid
+            or val.normalized_yaml is None
+            or val.layer is None
+            or val.template_version is None
+        ):
+            first_issue = val.issues[0] if val.issues else None
+            raise AppError(
+                status_code=422,
+                code=first_issue.code if first_issue else "SEMANTIC_SCHEMA_VIOLATION",
+                message=first_issue.message if first_issue else "Validation failed",
+                data={"issues": [i.to_dict() for i in val.issues]},
+            )
+
+        canonical_yaml = val.normalized_yaml
+        content_sha = hashlib.sha256(canonical_yaml.encode("utf-8")).hexdigest()
+
+        # Server-side S11 approval gate (never trusts client-supplied approval claims)
+        if not payload.proposal_id or payload.revision is None:
+            raise AppError(
+                status_code=409,
+                code="SEMANTIC_APPROVAL_REQUIRED",
+                message=(
+                    "Unapproved edits cannot be committed; "
+                    "save a draft and obtain human review first"
+                ),
+            )
+
+        draft = session.scalar(
+            select(ZoneCDraft).where(
+                ZoneCDraft.project_id == project_id,
+                ZoneCDraft.proposal_id == payload.proposal_id,
+                ZoneCDraft.revision == payload.revision,
+            )
+        )
+        if draft is None or draft.file_path != norm_path:
+            raise AppError(
+                status_code=409,
+                code="SEMANTIC_APPROVAL_REQUIRED",
+                message="Matching review proposal revision not found for this file",
+            )
+        if draft.content_sha256 != content_sha:
+            raise AppError(
+                status_code=409,
+                code="SEMANTIC_APPROVAL_REQUIRED",
+                message="Draft content changed after review; re-approval is required",
+            )
+        if draft.status == "committed":
+            existing_commit = session.scalar(
+                select(ZoneCCommit).where(
+                    ZoneCCommit.project_id == project_id,
+                    ZoneCCommit.proposal_id == draft.proposal_id,
+                    ZoneCCommit.revision == draft.revision,
+                )
+            )
+            if existing_commit is not None:
+                return ZoneCCommitData(
+                    commit_id=existing_commit.commit_id,
+                    project_id=existing_commit.project_id,
+                    commit_sha=existing_commit.commit_sha,
+                    proposal_id=existing_commit.proposal_id,
+                    revision=int(existing_commit.revision),
+                    file_path=existing_commit.file_path,
+                    content_sha256=existing_commit.content_sha256,
+                    commit_message=existing_commit.commit_message,
+                    created_at_utc=_format_utc(existing_commit.created_at),
+                )
+        if draft.status != "approved":
+            raise AppError(
+                status_code=409,
+                code="SEMANTIC_APPROVAL_REQUIRED",
+                message=(
+                    f"Proposal '{draft.proposal_id}' rev {draft.revision} "
+                    f"is '{draft.status}', not 'approved'"
+                ),
+            )
+
+        commit_row = _persist_committed_file(
+            session,
+            project_id=project_id,
+            project_type=project.project_type,
+            file_path=norm_path,
+            layer=val.layer,
+            template_version=val.template_version,
+            canonical_yaml=canonical_yaml,
+            content_sha256=content_sha,
+            proposal_id=draft.proposal_id,
+            revision=int(draft.revision),
+            commit_message=payload.commit_message,
+            actor_user_id=actor.user.user_id,
+            ts=ts,
+        )
+        draft.status = "committed"
+        draft.commit_message = payload.commit_message
+        draft.updated_at = ts
+        _record_audit(
+            session,
+            action="zone_c_file_committed",
+            outcome="success",
+            request_id=request_id,
+            now=ts,
+            actor_user_id=actor.user.user_id,
+            actor_username=actor.user.username,
+            session_id=actor.session_id,
+            reason_code=f"{project_id}:{commit_row.commit_sha}",
+        )
+        session.commit()
+        return ZoneCCommitData(
+            commit_id=commit_row.commit_id,
+            project_id=commit_row.project_id,
+            commit_sha=commit_row.commit_sha,
+            proposal_id=commit_row.proposal_id,
+            revision=int(commit_row.revision),
+            file_path=commit_row.file_path,
+            content_sha256=commit_row.content_sha256,
+            commit_message=commit_row.commit_message,
+            created_at_utc=_format_utc(commit_row.created_at),
+        )
+
+
+def import_zone_c_legacy(
+    engine: Engine,
+    project_id: str,
+    payload: ImportLegacyInput,
+    *,
+    actor: SessionData,
+    request_id: str,
+    now: datetime | None = None,
+) -> ImportLegacyData:
+    """Import legacy dual templates into idempotent diff-only pending-review drafts."""
+    require_permission(actor, "knowledge:assets", project_id=project_id)
+    ts = _utc_now(now)
+    with create_session_factory(engine)() as session:
+        project = _require_zone_c_project(session, project_id, require_writable=True)
+        existing_rows = session.scalars(
+            select(ZoneCFile).where(ZoneCFile.project_id == project_id)
+        ).all()
+        existing_map = {r.file_path: r.yaml_content for r in existing_rows}
+
+        plan = build_legacy_import_plan(
+            domain=payload.domain,
+            project_type=project.project_type,
+            legacy_concepts_yaml=payload.legacy_concepts_yaml,
+            legacy_metrics_yaml=payload.legacy_metrics_yaml,
+            existing_files=existing_map,
+        )
+
+        created: list[ZoneCDraftSummary] = []
+        skipped_dup: list[str] = []
+        review_json = json.dumps(
+            [
+                {"target_ref": r.target_ref, "category": r.category, "reason": r.reason}
+                for r in plan.review_items
+            ],
+            ensure_ascii=False,
+        )
+        stripped_json = json.dumps(plan.stripped_legacy_states, ensure_ascii=False)
+        batch_prop_id = f"prop_mig_{uuid4().hex[:8]}"
+
+        for cand in plan.drafts:
+            existing_draft = session.scalar(
+                select(ZoneCDraft).where(
+                    ZoneCDraft.project_id == project_id,
+                    ZoneCDraft.file_path == cand.file_path,
+                    ZoneCDraft.content_sha256 == cand.content_sha256,
+                    ZoneCDraft.status == "pending_review",
+                )
+            )
+            if existing_draft is not None:
+                skipped_dup.append(cand.file_path)
+                continue
+
+            base_file = next((r for r in existing_rows if r.file_path == cand.file_path), None)
+            draft = ZoneCDraft(
+                draft_id=f"drf_{uuid4().hex[:14]}",
+                proposal_id=f"{batch_prop_id}_{len(created) + 1}",
+                revision=1,
+                project_id=project_id,
+                file_path=cand.file_path,
+                operation=cand.operation,
+                layer=cand.layer,
+                template_version=cand.template_version,
+                base_commit=base_file.commit_sha if base_file else None,
+                yaml_content=cand.yaml_content,
+                content_sha256=cand.content_sha256,
+                diff_text=cand.diff_text,
+                status="pending_review",
+                source="legacy_migration",
+                batch_manifest_sha256=plan.batch_manifest_sha256,
+                review_items_json=review_json,
+                stripped_states_json=stripped_json,
+                commit_message=None,
+                created_by=actor.user.user_id,
+                created_at=ts,
+                updated_at=ts,
+            )
+            session.add(draft)
+            session.flush()
+            created.append(_draft_to_summary(draft))
+
+        _record_audit(
+            session,
+            action="zone_c_legacy_imported",
+            outcome="success",
+            request_id=request_id,
+            now=ts,
+            actor_user_id=actor.user.user_id,
+            actor_username=actor.user.username,
+            session_id=actor.session_id,
+            reason_code=f"{project_id}:{len(created)}_drafts",
+        )
+        session.commit()
+
+        return ImportLegacyData(
+            project_id=project_id,
+            project_type=project.project_type,
+            created_drafts=created,
+            skipped_unchanged_paths=plan.unchanged_paths,
+            skipped_duplicate_paths=skipped_dup,
+            review_items=[
+                ZoneCReviewItemModel(target_ref=r.target_ref, category=r.category, reason=r.reason)
+                for r in plan.review_items
+            ],
+            stripped_legacy_states=plan.stripped_legacy_states,
+            batch_manifest_sha256=plan.batch_manifest_sha256,
+        )
+
+
+def commit_zone_c_file_baseline(
+    engine: Engine,
+    project_id: str,
+    *,
+    file_path: str,
+    yaml_content: str,
+    actor_user_id: str,
+    commit_message: str = "seed validated baseline",
+    now: datetime | None = None,
+) -> ZoneCCommitData:
+    """Internal helper for seeding validated Zone C baselines in tests & E2E verification."""
+    norm_path = validate_zone_c_path(file_path)
+    ts = _utc_now(now)
+    with create_session_factory(engine)() as session:
+        project = _require_zone_c_project(session, project_id, require_writable=True)
+        peer_docs = _load_peer_docs(session, project_id)
+        val = validate_zone_c_document(
+            file_path=norm_path,
+            yaml_content=yaml_content,
+            project_type=project.project_type,
+            peer_docs=peer_docs,
+        )
+        if (
+            not val.valid
+            or val.normalized_yaml is None
+            or val.layer is None
+            or val.template_version is None
+        ):
+            first_issue = val.issues[0] if val.issues else None
+            raise AppError(
+                status_code=422,
+                code=first_issue.code if first_issue else "SEMANTIC_SCHEMA_VIOLATION",
+                message=first_issue.message if first_issue else "Baseline validation failed",
+                data={"issues": [i.to_dict() for i in val.issues]},
+            )
+        content_sha = hashlib.sha256(val.normalized_yaml.encode("utf-8")).hexdigest()
+        commit_row = _persist_committed_file(
+            session,
+            project_id=project_id,
+            project_type=project.project_type,
+            file_path=norm_path,
+            layer=val.layer,
+            template_version=val.template_version,
+            canonical_yaml=val.normalized_yaml,
+            content_sha256=content_sha,
+            proposal_id=f"seed_{uuid4().hex[:10]}",
+            revision=1,
+            commit_message=commit_message,
+            actor_user_id=actor_user_id,
+            ts=ts,
+        )
+        session.commit()
+        return ZoneCCommitData(
+            commit_id=commit_row.commit_id,
+            project_id=commit_row.project_id,
+            commit_sha=commit_row.commit_sha,
+            proposal_id=commit_row.proposal_id,
+            revision=int(commit_row.revision),
+            file_path=commit_row.file_path,
+            content_sha256=commit_row.content_sha256,
+            commit_message=commit_row.commit_message,
+            created_at_utc=_format_utc(commit_row.created_at),
+        )
