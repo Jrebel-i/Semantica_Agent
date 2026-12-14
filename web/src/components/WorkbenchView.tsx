@@ -41,6 +41,7 @@ import { RequestStateView } from './RequestStateView';
 import { SystemEventsPanel } from './SystemEventsPanel';
 import { SystemJobsPanel } from './SystemJobsPanel';
 import { ZoneADocumentsPanel } from './ZoneADocumentsPanel';
+import { ZoneBWarehousePanel } from './ZoneBWarehousePanel';
 import { ZoneCSemanticsPanel } from './ZoneCSemanticsPanel';
 
 interface WorkbenchViewProps {
@@ -418,6 +419,14 @@ export function WorkbenchView({
         )
       ) : (
         <div className="space-y-4">
+          {route.view === 'knowledge' &&
+            route.subView === 'warehouse' &&
+            activeProject && (
+              <ZoneBWarehousePanel
+                project={activeProject}
+                onUnauthorized={onUnauthorized}
+              />
+            )}
           {route.view === 'knowledge' &&
             (route.subView === 'semantics' || route.subView === 'mapping') &&
             activeProject && (

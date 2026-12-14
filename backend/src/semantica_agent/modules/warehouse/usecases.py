@@ -40,7 +40,15 @@ from semantica_agent.modules.warehouse.gateway import (
     build_metadata_tasks_sql,
     normalize_scope_entries,
 )
-from semantica_agent.modules.warehouse.models import DtbPullBatch, DtbPullConfig
+from semantica_agent.modules.warehouse.models import (
+    DtbPullBatch,
+    DtbPullConfig,
+    ZoneBTableSnapshot,
+)
+from semantica_agent.modules.warehouse.parser import (
+    normalize_table_coordinates,
+    parse_zone_b_tables,
+)
 
 PullBatchStatus = Literal[
     "submitted",
@@ -909,9 +917,11 @@ def _advance_dtb_pull_batch(
             fqns: list[str] = []
             seen_fqns: set[str] = set()
             for row in t_rows:
-                cat = str(row.get("catalog_name") or "").strip()
-                db = str(row.get("database_name") or "").strip()
-                tbl = str(row.get("table_name") or "").strip()
+                cat, db, tbl, fqn, _qualified = normalize_table_coordinates(
+                    str(row.get("catalog_name") or ""),
+                    str(row.get("database_name") or ""),
+                    str(row.get("table_fqn") or row.get("table_name") or ""),
+                )
                 if not cat or not db or not tbl or not row_matches_scope(cat, db, whitelist):
                     checks.business_status_ok = True
                     checks.attachment_complete = True
@@ -932,7 +942,6 @@ def _advance_dtb_pull_batch(
                         checks=checks,
                     )
                     return _serialize_batch(batch)
-                fqn = f"{cat}.{db}.{tbl}"
                 if fqn not in seen_fqns:
                     seen_fqns.add(fqn)
                     fqns.append(fqn)
@@ -1135,6 +1144,67 @@ def _advance_dtb_pull_batch(
             snapshot_immutable_staged=True,
         )
         end_ts = _utc_now(now)
+        raw_table_rows = _safe_json_loads(batch.raw_tables_json, [])
+        prev_tables_by_fqn: dict[str, dict[str, Any]] = {}
+        prev_batch_id: str | None = None
+        if prev_succeeded is not None:
+            prev_batch_id = prev_succeeded.batch_id
+            prev_rows = session.scalars(
+                select(ZoneBTableSnapshot).where(
+                    ZoneBTableSnapshot.project_id == batch.project_id,
+                    ZoneBTableSnapshot.batch_id == prev_batch_id,
+                )
+            ).all()
+            prev_tables_by_fqn = {
+                r.table_fqn: {"columns": _safe_json_loads(r.columns_json, [])} for r in prev_rows
+            }
+
+        parsed_tables = parse_zone_b_tables(
+            raw_rows=raw_table_rows if isinstance(raw_table_rows, list) else [],
+            whitelist=whitelist,
+            previous_tables_by_fqn=prev_tables_by_fqn,
+        )
+        for tbl_item in parsed_tables:
+            session.add(
+                ZoneBTableSnapshot(
+                    snapshot_table_id=f"zbt_{uuid4().hex[:12]}",
+                    project_id=batch.project_id,
+                    batch_id=batch.batch_id,
+                    previous_batch_id=prev_batch_id,
+                    catalog_name=tbl_item.catalog_name,
+                    database_name=tbl_item.database_name,
+                    table_name=tbl_item.table_name,
+                    table_fqn=tbl_item.table_fqn,
+                    table_layer=tbl_item.table_layer,
+                    table_comment=tbl_item.table_comment,
+                    output_task_id=tbl_item.output_task_id,
+                    query_policy=tbl_item.query_policy,
+                    policy_reason=tbl_item.policy_reason,
+                    policy_evidence_json=json.dumps(tbl_item.policy_evidence, ensure_ascii=False),
+                    columns_json=json.dumps(tbl_item.columns, ensure_ascii=False),
+                    partition_columns_json=json.dumps(
+                        tbl_item.partition_columns, ensure_ascii=False
+                    ),
+                    unknown_seq_columns_json=json.dumps(
+                        tbl_item.unknown_seq_columns, ensure_ascii=False
+                    ),
+                    grain_candidates_json=json.dumps(tbl_item.grain_candidates, ensure_ascii=False),
+                    field_diffs_json=json.dumps(tbl_item.field_diffs, ensure_ascii=False),
+                    diagnostics_json=json.dumps(tbl_item.diagnostics, ensure_ascii=False),
+                    b1_ossie_yaml=tbl_item.b1_ossie_yaml,
+                    b1_sha256=tbl_item.b1_sha256,
+                    schema_core_hash=tbl_item.schema_core_hash,
+                    schema_meta_hash=tbl_item.schema_meta_hash,
+                    cross_table_candidates_json=json.dumps(
+                        tbl_item.cross_table_candidates, ensure_ascii=False
+                    ),
+                    created_at=end_ts,
+                )
+            )
+        proj_row = session.get(Project, batch.project_id)
+        if proj_row is not None:
+            proj_row.b_table_count = len(parsed_tables)
+
         batch.integrity_checks_json = json.dumps(final_checks.model_dump())
         batch.status = "succeeded"
         batch.current_stage = "completed"
@@ -1370,4 +1440,338 @@ def resume_dtb_pull_batch(
         actor=actor,
         request_id=request_id,
         now=now,
+    )
+
+
+class ZoneBCatalogTableEntry(BaseModel):
+    """Summary table node inside the Catalog -> Database -> Table browser tree."""
+
+    table_fqn: str
+    catalog_name: str
+    database_name: str
+    table_name: str
+    table_layer: str
+    table_comment: str
+    query_policy: str
+    column_count: int
+    partition_count: int
+    unknown_seq_count: int
+    diff_count: int
+    diagnostic_count: int
+    b1_sha256: str
+
+
+class ZoneBCatalogDatabaseNode(BaseModel):
+    """Database branch inside a Catalog containing table summaries."""
+
+    database_name: str
+    table_count: int
+    tables: list[ZoneBCatalogTableEntry] = Field(default_factory=list)
+
+
+class ZoneBCatalogNode(BaseModel):
+    """Top-level Catalog node in Zone B metadata tree."""
+
+    catalog_name: str
+    database_count: int
+    table_count: int
+    databases: list[ZoneBCatalogDatabaseNode] = Field(default_factory=list)
+
+
+class ZoneBCatalogTreeData(BaseModel):
+    """Hierarchical Zone B Catalog -> Database -> Table overview for a warehouse project."""
+
+    project_id: str
+    batch_id: str | None = None
+    snapshot_at_utc: str | None = None
+    total_tables: int
+    queryable_count: int
+    lineage_only_count: int
+    personal_key_required: bool = False
+    catalogs: list[ZoneBCatalogNode] = Field(default_factory=list)
+
+
+class ZoneBColumnDetail(BaseModel):
+    """Parsed column definition with sequence, partition state, and comment provenance."""
+
+    column_name: str
+    data_type: str
+    seq_no: int | None = None
+    is_nullable: bool = True
+    is_partition: bool = False
+    partition_status: Literal["partition", "non_partition", "unknown"]
+    comment: str = ""
+    comment_source: str = "none"
+    column_comment: str = ""
+    column_business_comment: str = ""
+
+
+class ZoneBTableDetailData(BaseModel):
+    """Single-table B1 schema, policy evidence, partitions, diffs, and diagnostics."""
+
+    project_id: str
+    batch_id: str
+    previous_batch_id: str | None = None
+    catalog_name: str
+    database_name: str
+    table_name: str
+    table_fqn: str
+    table_layer: str
+    table_comment: str
+    output_task_id: str | None = None
+    query_policy: Literal["queryable", "lineage_only"]
+    policy_reason: str
+    policy_evidence: list[str] = Field(default_factory=list)
+    columns: list[ZoneBColumnDetail] = Field(default_factory=list)
+    partition_columns: list[str] = Field(default_factory=list)
+    unknown_seq_columns: list[str] = Field(default_factory=list)
+    grain_candidates: list[str] = Field(default_factory=list)
+    field_diffs: list[dict[str, Any]] = Field(default_factory=list)
+    diagnostics: list[dict[str, Any]] = Field(default_factory=list)
+    cross_table_candidates: list[dict[str, Any]] = Field(default_factory=list)
+    b1_file_path: str
+    b1_ossie_yaml: str
+    b1_sha256: str
+    schema_core_hash: str
+    schema_meta_hash: str
+    personal_key_required: bool = False
+    sampling_requires_personal_key: bool = True
+    created_at_utc: str
+
+
+def _resolve_target_succeeded_batch(
+    session,  # type: ignore[no-untyped-def]
+    project_id: str,
+    batch_id: str | None,
+) -> DtbPullBatch | None:
+    if batch_id is not None:
+        batch = session.scalar(
+            select(DtbPullBatch).where(
+                DtbPullBatch.project_id == project_id,
+                DtbPullBatch.batch_id == batch_id,
+                DtbPullBatch.status == "succeeded",
+            )
+        )
+        if batch is None:
+            raise AppError(
+                status_code=404,
+                code="BATCH_NOT_FOUND",
+                message=f"Succeeded DTB batch '{batch_id}' not found in project '{project_id}'",
+            )
+        return batch
+    return session.scalar(
+        select(DtbPullBatch)
+        .where(
+            DtbPullBatch.project_id == project_id,
+            DtbPullBatch.status == "succeeded",
+        )
+        .order_by(DtbPullBatch.created_at.desc(), DtbPullBatch.batch_id.desc())
+    )
+
+
+def get_zone_b_catalog_tree(
+    engine: Engine,
+    project_id: str,
+    *,
+    actor: SessionData,
+    q: str | None = None,
+    batch_id: str | None = None,
+    query_policy: str | None = None,
+) -> ZoneBCatalogTreeData:
+    """Return hierarchical Catalog -> Database -> Table directory without needing personal key."""
+    require_permission(actor, "knowledge:assets", project_id=project_id)
+    norm_policy = query_policy.strip().lower() if query_policy and query_policy.strip() else None
+    if norm_policy is not None and norm_policy not in {"queryable", "lineage_only"}:
+        raise AppError(
+            status_code=422,
+            code="VALIDATION_ERROR",
+            message="query_policy filter must be 'queryable' or 'lineage_only'",
+        )
+    search_needle = q.strip().lower() if q and q.strip() else ""
+
+    session_factory = create_session_factory(engine)
+    with session_factory() as session:
+        _require_warehouse_project(session, project_id)
+        target_batch = _resolve_target_succeeded_batch(session, project_id, batch_id)
+        if target_batch is None:
+            return ZoneBCatalogTreeData(
+                project_id=project_id,
+                batch_id=None,
+                snapshot_at_utc=None,
+                total_tables=0,
+                queryable_count=0,
+                lineage_only_count=0,
+                personal_key_required=False,
+                catalogs=[],
+            )
+
+        rows = list(
+            session.scalars(
+                select(ZoneBTableSnapshot)
+                .where(
+                    ZoneBTableSnapshot.project_id == project_id,
+                    ZoneBTableSnapshot.batch_id == target_batch.batch_id,
+                )
+                .order_by(
+                    ZoneBTableSnapshot.catalog_name.asc(),
+                    ZoneBTableSnapshot.database_name.asc(),
+                    ZoneBTableSnapshot.table_name.asc(),
+                )
+            ).all()
+        )
+
+    queryable_total = sum(1 for r in rows if r.query_policy == "queryable")
+    lineage_total = sum(1 for r in rows if r.query_policy == "lineage_only")
+
+    cat_map: dict[str, dict[str, list[ZoneBCatalogTableEntry]]] = {}
+    for row in rows:
+        if norm_policy is not None and row.query_policy != norm_policy:
+            continue
+        cols = _safe_json_loads(row.columns_json, [])
+        if search_needle:
+            col_hit = any(
+                search_needle in str(c.get("column_name", "")).lower()
+                for c in cols
+                if isinstance(c, dict)
+            )
+            if (
+                search_needle not in row.table_fqn.lower()
+                and search_needle not in row.table_comment.lower()
+                and not col_hit
+            ):
+                continue
+
+        parts = _safe_json_loads(row.partition_columns_json, [])
+        unknowns = _safe_json_loads(row.unknown_seq_columns_json, [])
+        diffs = _safe_json_loads(row.field_diffs_json, [])
+        diags = _safe_json_loads(row.diagnostics_json, [])
+        entry = ZoneBCatalogTableEntry(
+            table_fqn=row.table_fqn,
+            catalog_name=row.catalog_name,
+            database_name=row.database_name,
+            table_name=row.table_name,
+            table_layer=row.table_layer,
+            table_comment=row.table_comment,
+            query_policy=row.query_policy,
+            column_count=len(cols),
+            partition_count=len(parts),
+            unknown_seq_count=len(unknowns),
+            diff_count=len(diffs),
+            diagnostic_count=len(diags),
+            b1_sha256=row.b1_sha256,
+        )
+        cat_map.setdefault(row.catalog_name, {}).setdefault(row.database_name, []).append(entry)
+
+    catalog_nodes: list[ZoneBCatalogNode] = []
+    for cat_name in sorted(cat_map):
+        db_nodes: list[ZoneBCatalogDatabaseNode] = []
+        cat_tbl_count = 0
+        for db_name in sorted(cat_map[cat_name]):
+            tbls = cat_map[cat_name][db_name]
+            cat_tbl_count += len(tbls)
+            db_nodes.append(
+                ZoneBCatalogDatabaseNode(
+                    database_name=db_name,
+                    table_count=len(tbls),
+                    tables=tbls,
+                )
+            )
+        catalog_nodes.append(
+            ZoneBCatalogNode(
+                catalog_name=cat_name,
+                database_count=len(db_nodes),
+                table_count=cat_tbl_count,
+                databases=db_nodes,
+            )
+        )
+
+    return ZoneBCatalogTreeData(
+        project_id=project_id,
+        batch_id=target_batch.batch_id,
+        snapshot_at_utc=_format_utc(target_batch.finished_at or target_batch.created_at),
+        total_tables=len(rows),
+        queryable_count=queryable_total,
+        lineage_only_count=lineage_total,
+        personal_key_required=False,
+        catalogs=catalog_nodes,
+    )
+
+
+def get_zone_b_table_detail(
+    engine: Engine,
+    project_id: str,
+    table_fqn: str,
+    *,
+    actor: SessionData,
+    batch_id: str | None = None,
+) -> ZoneBTableDetailData:
+    """Inspect single-table B1 schema, partition classification, policy, diffs, and diagnostics."""
+    require_permission(actor, "knowledge:assets", project_id=project_id)
+    cleaned_fqn = table_fqn.strip()
+    fqn_parts = [p for p in cleaned_fqn.split(".") if p]
+    if len(fqn_parts) != 3 or "/" in cleaned_fqn or "\\" in cleaned_fqn:
+        raise AppError(
+            status_code=422,
+            code="ZONE_B_INVALID_FQN",
+            message="table_fqn must be a valid 3-part 'catalog.database.table' identifier",
+        )
+
+    session_factory = create_session_factory(engine)
+    with session_factory() as session:
+        _require_warehouse_project(session, project_id)
+        target_batch = _resolve_target_succeeded_batch(session, project_id, batch_id)
+        if target_batch is None:
+            raise AppError(
+                status_code=404,
+                code="ZONE_B_TABLE_NOT_FOUND",
+                message=f"No succeeded Zone B snapshot exists for project '{project_id}'",
+            )
+        row = session.scalar(
+            select(ZoneBTableSnapshot).where(
+                ZoneBTableSnapshot.project_id == project_id,
+                ZoneBTableSnapshot.batch_id == target_batch.batch_id,
+                ZoneBTableSnapshot.table_fqn == cleaned_fqn,
+            )
+        )
+        if row is None:
+            raise AppError(
+                status_code=404,
+                code="ZONE_B_TABLE_NOT_FOUND",
+                message=(
+                    f"Table '{cleaned_fqn}' was not found in snapshot '{target_batch.batch_id}'"
+                ),
+            )
+
+    raw_cols = _safe_json_loads(row.columns_json, [])
+    return ZoneBTableDetailData(
+        project_id=row.project_id,
+        batch_id=row.batch_id,
+        previous_batch_id=row.previous_batch_id,
+        catalog_name=row.catalog_name,
+        database_name=row.database_name,
+        table_name=row.table_name,
+        table_fqn=row.table_fqn,
+        table_layer=row.table_layer,
+        table_comment=row.table_comment,
+        output_task_id=row.output_task_id,
+        query_policy=row.query_policy,  # type: ignore[arg-type]
+        policy_reason=row.policy_reason,
+        policy_evidence=[str(x) for x in _safe_json_loads(row.policy_evidence_json, [])],
+        columns=[ZoneBColumnDetail(**c) for c in raw_cols if isinstance(c, dict)],
+        partition_columns=[str(x) for x in _safe_json_loads(row.partition_columns_json, [])],
+        unknown_seq_columns=[str(x) for x in _safe_json_loads(row.unknown_seq_columns_json, [])],
+        grain_candidates=[str(x) for x in _safe_json_loads(row.grain_candidates_json, [])],
+        field_diffs=[x for x in _safe_json_loads(row.field_diffs_json, []) if isinstance(x, dict)],
+        diagnostics=[x for x in _safe_json_loads(row.diagnostics_json, []) if isinstance(x, dict)],
+        cross_table_candidates=[
+            x for x in _safe_json_loads(row.cross_table_candidates_json, []) if isinstance(x, dict)
+        ],
+        b1_file_path=f"b_zone/{row.catalog_name}/{row.database_name}/{row.table_name}.ossie.yaml",
+        b1_ossie_yaml=row.b1_ossie_yaml,
+        b1_sha256=row.b1_sha256,
+        schema_core_hash=row.schema_core_hash,
+        schema_meta_hash=row.schema_meta_hash,
+        personal_key_required=False,
+        sampling_requires_personal_key=True,
+        created_at_utc=_format_utc(row.created_at),
     )

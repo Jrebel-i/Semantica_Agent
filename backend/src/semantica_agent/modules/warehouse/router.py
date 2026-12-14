@@ -16,7 +16,11 @@ from semantica_agent.modules.warehouse.usecases import (
     ResumeDtbPullBatchInput,
     TriggerDtbPullInput,
     UpdateDtbPullConfigInput,
+    ZoneBCatalogTreeData,
+    ZoneBTableDetailData,
     get_dtb_pull_overview,
+    get_zone_b_catalog_tree,
+    get_zone_b_table_detail,
     resume_dtb_pull_batch,
     trigger_dtb_pull,
     update_dtb_pull_config,
@@ -150,6 +154,64 @@ def post_project_dtb_pull_resume(
         code="OK",
         message="resumed",
         request_id=request_id,
+        trace_id=get_trace_id(request),
+        data=data,
+    )
+
+
+@router.get(
+    "/api/v1/knowledge/{project_id}/zone-b/catalog-tree",
+    response_model=ApiEnvelope[ZoneBCatalogTreeData],
+)
+def get_project_zone_b_catalog_tree(
+    request: Request,
+    project_id: str,
+    q: str | None = None,
+    query_policy: str | None = None,
+    batch_id: str | None = None,
+) -> ApiEnvelope[ZoneBCatalogTreeData]:
+    """Browse Zone B Catalog -> Database -> Table directory without personal DTB Dev Key."""
+    actor = _require_actor(request)
+    data = get_zone_b_catalog_tree(
+        request.app.state.engine,
+        project_id,
+        actor=actor,
+        q=q,
+        batch_id=batch_id,
+        query_policy=query_policy,
+    )
+    return make_envelope(
+        code="OK",
+        message="success",
+        request_id=get_request_id(request),
+        trace_id=get_trace_id(request),
+        data=data,
+    )
+
+
+@router.get(
+    "/api/v1/knowledge/{project_id}/zone-b/tables/{table_fqn}",
+    response_model=ApiEnvelope[ZoneBTableDetailData],
+)
+def get_project_zone_b_table_detail(
+    request: Request,
+    project_id: str,
+    table_fqn: str,
+    batch_id: str | None = None,
+) -> ApiEnvelope[ZoneBTableDetailData]:
+    """Inspect single-table B1 schema, partitions, policy rationale, diffs, and diagnostics."""
+    actor = _require_actor(request)
+    data = get_zone_b_table_detail(
+        request.app.state.engine,
+        project_id,
+        table_fqn,
+        actor=actor,
+        batch_id=batch_id,
+    )
+    return make_envelope(
+        code="OK",
+        message="success",
+        request_id=get_request_id(request),
         trace_id=get_trace_id(request),
         data=data,
     )

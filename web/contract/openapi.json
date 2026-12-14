@@ -2349,6 +2349,94 @@
         "title": "ApiEnvelope[ZoneATreeData]",
         "type": "object"
       },
+      "ApiEnvelope_ZoneBCatalogTreeData_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ZoneBCatalogTreeData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[ZoneBCatalogTreeData]",
+        "type": "object"
+      },
+      "ApiEnvelope_ZoneBTableDetailData_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ZoneBTableDetailData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[ZoneBTableDetailData]",
+        "type": "object"
+      },
       "ApiEnvelope_ZoneCCommitData_": {
         "properties": {
           "code": {
@@ -9283,6 +9371,454 @@
         "title": "ZoneATreeData",
         "type": "object"
       },
+      "ZoneBCatalogDatabaseNode": {
+        "description": "Database branch inside a Catalog containing table summaries.",
+        "properties": {
+          "database_name": {
+            "title": "Database Name",
+            "type": "string"
+          },
+          "table_count": {
+            "title": "Table Count",
+            "type": "integer"
+          },
+          "tables": {
+            "items": {
+              "$ref": "#/components/schemas/ZoneBCatalogTableEntry"
+            },
+            "title": "Tables",
+            "type": "array"
+          }
+        },
+        "required": [
+          "database_name",
+          "table_count"
+        ],
+        "title": "ZoneBCatalogDatabaseNode",
+        "type": "object"
+      },
+      "ZoneBCatalogNode": {
+        "description": "Top-level Catalog node in Zone B metadata tree.",
+        "properties": {
+          "catalog_name": {
+            "title": "Catalog Name",
+            "type": "string"
+          },
+          "database_count": {
+            "title": "Database Count",
+            "type": "integer"
+          },
+          "databases": {
+            "items": {
+              "$ref": "#/components/schemas/ZoneBCatalogDatabaseNode"
+            },
+            "title": "Databases",
+            "type": "array"
+          },
+          "table_count": {
+            "title": "Table Count",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "catalog_name",
+          "database_count",
+          "table_count"
+        ],
+        "title": "ZoneBCatalogNode",
+        "type": "object"
+      },
+      "ZoneBCatalogTableEntry": {
+        "description": "Summary table node inside the Catalog -> Database -> Table browser tree.",
+        "properties": {
+          "b1_sha256": {
+            "title": "B1 Sha256",
+            "type": "string"
+          },
+          "catalog_name": {
+            "title": "Catalog Name",
+            "type": "string"
+          },
+          "column_count": {
+            "title": "Column Count",
+            "type": "integer"
+          },
+          "database_name": {
+            "title": "Database Name",
+            "type": "string"
+          },
+          "diagnostic_count": {
+            "title": "Diagnostic Count",
+            "type": "integer"
+          },
+          "diff_count": {
+            "title": "Diff Count",
+            "type": "integer"
+          },
+          "partition_count": {
+            "title": "Partition Count",
+            "type": "integer"
+          },
+          "query_policy": {
+            "title": "Query Policy",
+            "type": "string"
+          },
+          "table_comment": {
+            "title": "Table Comment",
+            "type": "string"
+          },
+          "table_fqn": {
+            "title": "Table Fqn",
+            "type": "string"
+          },
+          "table_layer": {
+            "title": "Table Layer",
+            "type": "string"
+          },
+          "table_name": {
+            "title": "Table Name",
+            "type": "string"
+          },
+          "unknown_seq_count": {
+            "title": "Unknown Seq Count",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "table_fqn",
+          "catalog_name",
+          "database_name",
+          "table_name",
+          "table_layer",
+          "table_comment",
+          "query_policy",
+          "column_count",
+          "partition_count",
+          "unknown_seq_count",
+          "diff_count",
+          "diagnostic_count",
+          "b1_sha256"
+        ],
+        "title": "ZoneBCatalogTableEntry",
+        "type": "object"
+      },
+      "ZoneBCatalogTreeData": {
+        "description": "Hierarchical Zone B Catalog -> Database -> Table overview for a warehouse project.",
+        "properties": {
+          "batch_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Batch Id"
+          },
+          "catalogs": {
+            "items": {
+              "$ref": "#/components/schemas/ZoneBCatalogNode"
+            },
+            "title": "Catalogs",
+            "type": "array"
+          },
+          "lineage_only_count": {
+            "title": "Lineage Only Count",
+            "type": "integer"
+          },
+          "personal_key_required": {
+            "default": false,
+            "title": "Personal Key Required",
+            "type": "boolean"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "queryable_count": {
+            "title": "Queryable Count",
+            "type": "integer"
+          },
+          "snapshot_at_utc": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Snapshot At Utc"
+          },
+          "total_tables": {
+            "title": "Total Tables",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "project_id",
+          "total_tables",
+          "queryable_count",
+          "lineage_only_count"
+        ],
+        "title": "ZoneBCatalogTreeData",
+        "type": "object"
+      },
+      "ZoneBColumnDetail": {
+        "description": "Parsed column definition with sequence, partition state, and comment provenance.",
+        "properties": {
+          "column_business_comment": {
+            "default": "",
+            "title": "Column Business Comment",
+            "type": "string"
+          },
+          "column_comment": {
+            "default": "",
+            "title": "Column Comment",
+            "type": "string"
+          },
+          "column_name": {
+            "title": "Column Name",
+            "type": "string"
+          },
+          "comment": {
+            "default": "",
+            "title": "Comment",
+            "type": "string"
+          },
+          "comment_source": {
+            "default": "none",
+            "title": "Comment Source",
+            "type": "string"
+          },
+          "data_type": {
+            "title": "Data Type",
+            "type": "string"
+          },
+          "is_nullable": {
+            "default": true,
+            "title": "Is Nullable",
+            "type": "boolean"
+          },
+          "is_partition": {
+            "default": false,
+            "title": "Is Partition",
+            "type": "boolean"
+          },
+          "partition_status": {
+            "enum": [
+              "partition",
+              "non_partition",
+              "unknown"
+            ],
+            "title": "Partition Status",
+            "type": "string"
+          },
+          "seq_no": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Seq No"
+          }
+        },
+        "required": [
+          "column_name",
+          "data_type",
+          "partition_status"
+        ],
+        "title": "ZoneBColumnDetail",
+        "type": "object"
+      },
+      "ZoneBTableDetailData": {
+        "description": "Single-table B1 schema, policy evidence, partitions, diffs, and diagnostics.",
+        "properties": {
+          "b1_file_path": {
+            "title": "B1 File Path",
+            "type": "string"
+          },
+          "b1_ossie_yaml": {
+            "title": "B1 Ossie Yaml",
+            "type": "string"
+          },
+          "b1_sha256": {
+            "title": "B1 Sha256",
+            "type": "string"
+          },
+          "batch_id": {
+            "title": "Batch Id",
+            "type": "string"
+          },
+          "catalog_name": {
+            "title": "Catalog Name",
+            "type": "string"
+          },
+          "columns": {
+            "items": {
+              "$ref": "#/components/schemas/ZoneBColumnDetail"
+            },
+            "title": "Columns",
+            "type": "array"
+          },
+          "created_at_utc": {
+            "title": "Created At Utc",
+            "type": "string"
+          },
+          "cross_table_candidates": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Cross Table Candidates",
+            "type": "array"
+          },
+          "database_name": {
+            "title": "Database Name",
+            "type": "string"
+          },
+          "diagnostics": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Diagnostics",
+            "type": "array"
+          },
+          "field_diffs": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Field Diffs",
+            "type": "array"
+          },
+          "grain_candidates": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Grain Candidates",
+            "type": "array"
+          },
+          "output_task_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Output Task Id"
+          },
+          "partition_columns": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Partition Columns",
+            "type": "array"
+          },
+          "personal_key_required": {
+            "default": false,
+            "title": "Personal Key Required",
+            "type": "boolean"
+          },
+          "policy_evidence": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Policy Evidence",
+            "type": "array"
+          },
+          "policy_reason": {
+            "title": "Policy Reason",
+            "type": "string"
+          },
+          "previous_batch_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Previous Batch Id"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "query_policy": {
+            "enum": [
+              "queryable",
+              "lineage_only"
+            ],
+            "title": "Query Policy",
+            "type": "string"
+          },
+          "sampling_requires_personal_key": {
+            "default": true,
+            "title": "Sampling Requires Personal Key",
+            "type": "boolean"
+          },
+          "schema_core_hash": {
+            "title": "Schema Core Hash",
+            "type": "string"
+          },
+          "schema_meta_hash": {
+            "title": "Schema Meta Hash",
+            "type": "string"
+          },
+          "table_comment": {
+            "title": "Table Comment",
+            "type": "string"
+          },
+          "table_fqn": {
+            "title": "Table Fqn",
+            "type": "string"
+          },
+          "table_layer": {
+            "title": "Table Layer",
+            "type": "string"
+          },
+          "table_name": {
+            "title": "Table Name",
+            "type": "string"
+          },
+          "unknown_seq_columns": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Unknown Seq Columns",
+            "type": "array"
+          }
+        },
+        "required": [
+          "project_id",
+          "batch_id",
+          "catalog_name",
+          "database_name",
+          "table_name",
+          "table_fqn",
+          "table_layer",
+          "table_comment",
+          "query_policy",
+          "policy_reason",
+          "b1_file_path",
+          "b1_ossie_yaml",
+          "b1_sha256",
+          "schema_core_hash",
+          "schema_meta_hash",
+          "created_at_utc"
+        ],
+        "title": "ZoneBTableDetailData",
+        "type": "object"
+      },
       "ZoneCBindingView": {
         "description": "Concept-to-dataset binding summary visible only on warehouse projects.",
         "properties": {
@@ -12185,6 +12721,165 @@
         "summary": "Get Knowledge Zone A Tree",
         "tags": [
           "zone-a-documents"
+        ]
+      }
+    },
+    "/api/v1/knowledge/{project_id}/zone-b/catalog-tree": {
+      "get": {
+        "description": "Browse Zone B Catalog -> Database -> Table directory without personal DTB Dev Key.",
+        "operationId": "get_project_zone_b_catalog_tree_api_v1_knowledge__project_id__zone_b_catalog_tree_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Q"
+            }
+          },
+          {
+            "in": "query",
+            "name": "query_policy",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Query Policy"
+            }
+          },
+          {
+            "in": "query",
+            "name": "batch_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Batch Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_ZoneBCatalogTreeData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Project Zone B Catalog Tree",
+        "tags": [
+          "zone-b-dtb-pull"
+        ]
+      }
+    },
+    "/api/v1/knowledge/{project_id}/zone-b/tables/{table_fqn}": {
+      "get": {
+        "description": "Inspect single-table B1 schema, partitions, policy rationale, diffs, and diagnostics.",
+        "operationId": "get_project_zone_b_table_detail_api_v1_knowledge__project_id__zone_b_tables__table_fqn__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "table_fqn",
+            "required": true,
+            "schema": {
+              "title": "Table Fqn",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "batch_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Batch Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_ZoneBTableDetailData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Project Zone B Table Detail",
+        "tags": [
+          "zone-b-dtb-pull"
         ]
       }
     },

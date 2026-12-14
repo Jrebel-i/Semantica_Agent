@@ -700,6 +700,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/knowledge/{project_id}/zone-b/catalog-tree": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Project Zone B Catalog Tree
+         * @description Browse Zone B Catalog -> Database -> Table directory without personal DTB Dev Key.
+         */
+        get: operations["get_project_zone_b_catalog_tree_api_v1_knowledge__project_id__zone_b_catalog_tree_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/knowledge/{project_id}/zone-b/tables/{table_fqn}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Project Zone B Table Detail
+         * @description Inspect single-table B1 schema, partitions, policy rationale, diffs, and diagnostics.
+         */
+        get: operations["get_project_zone_b_table_detail_api_v1_knowledge__project_id__zone_b_tables__table_fqn__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/knowledge/{project_id}/zone-c/drafts": {
         parameters: {
             query?: never;
@@ -2005,6 +2045,30 @@ export interface components {
             /** Code */
             code: string;
             data?: components["schemas"]["ZoneATreeData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[ZoneBCatalogTreeData] */
+        ApiEnvelope_ZoneBCatalogTreeData_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["ZoneBCatalogTreeData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[ZoneBTableDetailData] */
+        ApiEnvelope_ZoneBTableDetailData_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["ZoneBTableDetailData"] | null;
             /** Message */
             message: string;
             /** Request Id */
@@ -4745,6 +4809,213 @@ export interface components {
             total_pages: number;
         };
         /**
+         * ZoneBCatalogDatabaseNode
+         * @description Database branch inside a Catalog containing table summaries.
+         */
+        ZoneBCatalogDatabaseNode: {
+            /** Database Name */
+            database_name: string;
+            /** Table Count */
+            table_count: number;
+            /** Tables */
+            tables?: components["schemas"]["ZoneBCatalogTableEntry"][];
+        };
+        /**
+         * ZoneBCatalogNode
+         * @description Top-level Catalog node in Zone B metadata tree.
+         */
+        ZoneBCatalogNode: {
+            /** Catalog Name */
+            catalog_name: string;
+            /** Database Count */
+            database_count: number;
+            /** Databases */
+            databases?: components["schemas"]["ZoneBCatalogDatabaseNode"][];
+            /** Table Count */
+            table_count: number;
+        };
+        /**
+         * ZoneBCatalogTableEntry
+         * @description Summary table node inside the Catalog -> Database -> Table browser tree.
+         */
+        ZoneBCatalogTableEntry: {
+            /** B1 Sha256 */
+            b1_sha256: string;
+            /** Catalog Name */
+            catalog_name: string;
+            /** Column Count */
+            column_count: number;
+            /** Database Name */
+            database_name: string;
+            /** Diagnostic Count */
+            diagnostic_count: number;
+            /** Diff Count */
+            diff_count: number;
+            /** Partition Count */
+            partition_count: number;
+            /** Query Policy */
+            query_policy: string;
+            /** Table Comment */
+            table_comment: string;
+            /** Table Fqn */
+            table_fqn: string;
+            /** Table Layer */
+            table_layer: string;
+            /** Table Name */
+            table_name: string;
+            /** Unknown Seq Count */
+            unknown_seq_count: number;
+        };
+        /**
+         * ZoneBCatalogTreeData
+         * @description Hierarchical Zone B Catalog -> Database -> Table overview for a warehouse project.
+         */
+        ZoneBCatalogTreeData: {
+            /** Batch Id */
+            batch_id?: string | null;
+            /** Catalogs */
+            catalogs?: components["schemas"]["ZoneBCatalogNode"][];
+            /** Lineage Only Count */
+            lineage_only_count: number;
+            /**
+             * Personal Key Required
+             * @default false
+             */
+            personal_key_required: boolean;
+            /** Project Id */
+            project_id: string;
+            /** Queryable Count */
+            queryable_count: number;
+            /** Snapshot At Utc */
+            snapshot_at_utc?: string | null;
+            /** Total Tables */
+            total_tables: number;
+        };
+        /**
+         * ZoneBColumnDetail
+         * @description Parsed column definition with sequence, partition state, and comment provenance.
+         */
+        ZoneBColumnDetail: {
+            /**
+             * Column Business Comment
+             * @default
+             */
+            column_business_comment: string;
+            /**
+             * Column Comment
+             * @default
+             */
+            column_comment: string;
+            /** Column Name */
+            column_name: string;
+            /**
+             * Comment
+             * @default
+             */
+            comment: string;
+            /**
+             * Comment Source
+             * @default none
+             */
+            comment_source: string;
+            /** Data Type */
+            data_type: string;
+            /**
+             * Is Nullable
+             * @default true
+             */
+            is_nullable: boolean;
+            /**
+             * Is Partition
+             * @default false
+             */
+            is_partition: boolean;
+            /**
+             * Partition Status
+             * @enum {string}
+             */
+            partition_status: "partition" | "non_partition" | "unknown";
+            /** Seq No */
+            seq_no?: number | null;
+        };
+        /**
+         * ZoneBTableDetailData
+         * @description Single-table B1 schema, policy evidence, partitions, diffs, and diagnostics.
+         */
+        ZoneBTableDetailData: {
+            /** B1 File Path */
+            b1_file_path: string;
+            /** B1 Ossie Yaml */
+            b1_ossie_yaml: string;
+            /** B1 Sha256 */
+            b1_sha256: string;
+            /** Batch Id */
+            batch_id: string;
+            /** Catalog Name */
+            catalog_name: string;
+            /** Columns */
+            columns?: components["schemas"]["ZoneBColumnDetail"][];
+            /** Created At Utc */
+            created_at_utc: string;
+            /** Cross Table Candidates */
+            cross_table_candidates?: {
+                [key: string]: unknown;
+            }[];
+            /** Database Name */
+            database_name: string;
+            /** Diagnostics */
+            diagnostics?: {
+                [key: string]: unknown;
+            }[];
+            /** Field Diffs */
+            field_diffs?: {
+                [key: string]: unknown;
+            }[];
+            /** Grain Candidates */
+            grain_candidates?: string[];
+            /** Output Task Id */
+            output_task_id?: string | null;
+            /** Partition Columns */
+            partition_columns?: string[];
+            /**
+             * Personal Key Required
+             * @default false
+             */
+            personal_key_required: boolean;
+            /** Policy Evidence */
+            policy_evidence?: string[];
+            /** Policy Reason */
+            policy_reason: string;
+            /** Previous Batch Id */
+            previous_batch_id?: string | null;
+            /** Project Id */
+            project_id: string;
+            /**
+             * Query Policy
+             * @enum {string}
+             */
+            query_policy: "queryable" | "lineage_only";
+            /**
+             * Sampling Requires Personal Key
+             * @default true
+             */
+            sampling_requires_personal_key: boolean;
+            /** Schema Core Hash */
+            schema_core_hash: string;
+            /** Schema Meta Hash */
+            schema_meta_hash: string;
+            /** Table Comment */
+            table_comment: string;
+            /** Table Fqn */
+            table_fqn: string;
+            /** Table Layer */
+            table_layer: string;
+            /** Table Name */
+            table_name: string;
+            /** Unknown Seq Columns */
+            unknown_seq_columns?: string[];
+        };
+        /**
          * ZoneCBindingView
          * @description Concept-to-dataset binding summary visible only on warehouse projects.
          */
@@ -6290,6 +6561,75 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_ZoneATreeData_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_project_zone_b_catalog_tree_api_v1_knowledge__project_id__zone_b_catalog_tree_get: {
+        parameters: {
+            query?: {
+                q?: string | null;
+                query_policy?: string | null;
+                batch_id?: string | null;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ZoneBCatalogTreeData_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_project_zone_b_table_detail_api_v1_knowledge__project_id__zone_b_tables__table_fqn__get: {
+        parameters: {
+            query?: {
+                batch_id?: string | null;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+                table_fqn: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ZoneBTableDetailData_"];
                 };
             };
             /** @description Validation Error */

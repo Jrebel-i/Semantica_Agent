@@ -2,7 +2,7 @@
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from semantica_agent.db.base import Base
@@ -84,3 +84,48 @@ class DtbPullBatch(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class ZoneBTableSnapshot(Base):
+    """Immutable per-batch single-table schema, partition, policy, and diagnostic snapshot."""
+
+    __tablename__ = "zone_b_table_snapshots"
+    __table_args__ = (
+        UniqueConstraint("batch_id", "table_fqn", name="uq_zone_b_batch_table_fqn"),
+        Index("ix_zone_b_table_snapshots_project_batch_fqn", "project_id", "batch_id", "table_fqn"),
+    )
+
+    snapshot_table_id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    project_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("projects.project_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    batch_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("dtb_pull_batches.batch_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    previous_batch_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    catalog_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    database_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    table_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    table_fqn: Mapped[str] = mapped_column(String(384), nullable=False)
+    table_layer: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    table_comment: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    output_task_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    query_policy: Mapped[str] = mapped_column(String(24), nullable=False)
+    policy_reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    policy_evidence_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    columns_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    partition_columns_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    unknown_seq_columns_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    grain_candidates_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    field_diffs_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    diagnostics_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    b1_ossie_yaml: Mapped[str] = mapped_column(Text, nullable=False)
+    b1_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    schema_core_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    schema_meta_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    cross_table_candidates_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

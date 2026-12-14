@@ -6,6 +6,12 @@ export type DtbPullConfigItem = components['schemas']['DtbPullConfigItem'];
 export type DtbPullBatchItem = components['schemas']['DtbPullBatchItem'];
 export type DtbPullOverviewData = components['schemas']['DtbPullOverviewData'];
 export type UpdateDtbPullConfigInput = components['schemas']['UpdateDtbPullConfigInput'];
+export type ZoneBCatalogTreeData = components['schemas']['ZoneBCatalogTreeData'];
+export type ZoneBCatalogNode = components['schemas']['ZoneBCatalogNode'];
+export type ZoneBCatalogDatabaseNode = components['schemas']['ZoneBCatalogDatabaseNode'];
+export type ZoneBCatalogTableEntry = components['schemas']['ZoneBCatalogTableEntry'];
+export type ZoneBTableDetailData = components['schemas']['ZoneBTableDetailData'];
+export type ZoneBColumnDetail = components['schemas']['ZoneBColumnDetail'];
 
 export async function fetchDtbPullOverview(
   projectId: string,
@@ -59,5 +65,36 @@ export async function resumeDtbPullBatch(
       method: 'POST',
       body: { reconcile_action: reconcileAction },
     },
+  );
+}
+
+export async function fetchZoneBCatalogTree(
+  projectId: string,
+  params?: { q?: string; queryPolicy?: string; batchId?: string },
+  signal?: AbortSignal,
+): Promise<ApiResult<ZoneBCatalogTreeData>> {
+  const qs = new URLSearchParams();
+  if (params?.q) qs.set('q', params.q);
+  if (params?.queryPolicy) qs.set('query_policy', params.queryPolicy);
+  if (params?.batchId) qs.set('batch_id', params.batchId);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return apiRequest<ZoneBCatalogTreeData>(
+    `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-b/catalog-tree${suffix}`,
+    { method: 'GET', signal },
+  );
+}
+
+export async function fetchZoneBTableDetail(
+  projectId: string,
+  tableFqn: string,
+  params?: { batchId?: string },
+  signal?: AbortSignal,
+): Promise<ApiResult<ZoneBTableDetailData>> {
+  const qs = new URLSearchParams();
+  if (params?.batchId) qs.set('batch_id', params.batchId);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return apiRequest<ZoneBTableDetailData>(
+    `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-b/tables/${encodeURIComponent(tableFqn)}${suffix}`,
+    { method: 'GET', signal },
   );
 }
