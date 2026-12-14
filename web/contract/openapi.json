@@ -106,6 +106,50 @@
         "title": "ApiEnvelope[AdminLoginData]",
         "type": "object"
       },
+      "ApiEnvelope_CreateServiceAccountData_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CreateServiceAccountData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[CreateServiceAccountData]",
+        "type": "object"
+      },
       "ApiEnvelope_CredentialBindResult_": {
         "properties": {
           "code": {
@@ -1162,6 +1206,50 @@
         "title": "ApiEnvelope[RecoverySummary]",
         "type": "object"
       },
+      "ApiEnvelope_RevokeServiceAccountData_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RevokeServiceAccountData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[RevokeServiceAccountData]",
+        "type": "object"
+      },
       "ApiEnvelope_RoleItem_": {
         "properties": {
           "code": {
@@ -1248,6 +1336,50 @@
           "request_id"
         ],
         "title": "ApiEnvelope[RoleListData]",
+        "type": "object"
+      },
+      "ApiEnvelope_ServiceAccountListData_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ServiceAccountListData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[ServiceAccountListData]",
         "type": "object"
       },
       "ApiEnvelope_SessionData_": {
@@ -1424,6 +1556,50 @@
           "request_id"
         ],
         "title": "ApiEnvelope[ValidateZoneCData]",
+        "type": "object"
+      },
+      "ApiEnvelope_VerifiedMcpServiceAccount_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VerifiedMcpServiceAccount"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[VerifiedMcpServiceAccount]",
         "type": "object"
       },
       "ApiEnvelope_VersionData_": {
@@ -2252,6 +2428,76 @@
           "permissions"
         ],
         "title": "CreateRoleInput",
+        "type": "object"
+      },
+      "CreateServiceAccountData": {
+        "description": "Creation response carrying the ONE-TIME plaintext `client_secret`.",
+        "properties": {
+          "cli_command_template": {
+            "title": "Cli Command Template",
+            "type": "string"
+          },
+          "client_secret": {
+            "title": "Client Secret",
+            "type": "string"
+          },
+          "mcp_endpoint_path": {
+            "title": "Mcp Endpoint Path",
+            "type": "string"
+          },
+          "one_time_notice": {
+            "title": "One Time Notice",
+            "type": "string"
+          },
+          "service_account": {
+            "$ref": "#/components/schemas/ServiceAccountItem"
+          }
+        },
+        "required": [
+          "service_account",
+          "client_secret",
+          "mcp_endpoint_path",
+          "cli_command_template",
+          "one_time_notice"
+        ],
+        "title": "CreateServiceAccountData",
+        "type": "object"
+      },
+      "CreateServiceAccountInput": {
+        "description": "Payload for POST /api/v1/me/service-accounts.",
+        "properties": {
+          "expires_days": {
+            "default": 90,
+            "maximum": 365.0,
+            "minimum": 1.0,
+            "title": "Expires Days",
+            "type": "integer"
+          },
+          "name_suffix": {
+            "maxLength": 32,
+            "minLength": 1,
+            "title": "Name Suffix",
+            "type": "string"
+          },
+          "project_id": {
+            "maxLength": 64,
+            "minLength": 2,
+            "title": "Project Id",
+            "type": "string"
+          },
+          "scope": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Scope",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "name_suffix",
+          "scope"
+        ],
+        "title": "CreateServiceAccountInput",
         "type": "object"
       },
       "CreateSystemEventInput": {
@@ -3226,6 +3472,47 @@
           "role_id"
         ],
         "title": "InitialMemberInput",
+        "type": "object"
+      },
+      "IssuableProjectOption": {
+        "description": "Authorized active project option with caller-bounded selectable scopes.",
+        "properties": {
+          "cli_command_template": {
+            "title": "Cli Command Template",
+            "type": "string"
+          },
+          "mcp_endpoint_path": {
+            "title": "Mcp Endpoint Path",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "project_type": {
+            "title": "Project Type",
+            "type": "string"
+          },
+          "scopes": {
+            "items": {
+              "$ref": "#/components/schemas/ServiceAccountScopeOption"
+            },
+            "title": "Scopes",
+            "type": "array"
+          }
+        },
+        "required": [
+          "project_id",
+          "name",
+          "project_type",
+          "mcp_endpoint_path",
+          "cli_command_template"
+        ],
+        "title": "IssuableProjectOption",
         "type": "object"
       },
       "JobDetailItem": {
@@ -4643,6 +4930,46 @@
         "title": "RecoverySummary",
         "type": "object"
       },
+      "RevokeServiceAccountData": {
+        "description": "Response payload for DELETE /api/v1/me/service-accounts/{sa_id}.",
+        "properties": {
+          "already_revoked": {
+            "default": false,
+            "title": "Already Revoked",
+            "type": "boolean"
+          },
+          "client_id": {
+            "title": "Client Id",
+            "type": "string"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "revoked_at_utc": {
+            "title": "Revoked At Utc",
+            "type": "string"
+          },
+          "sa_id": {
+            "title": "Sa Id",
+            "type": "string"
+          },
+          "status": {
+            "const": "revoked",
+            "default": "revoked",
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "sa_id",
+          "client_id",
+          "project_id",
+          "revoked_at_utc"
+        ],
+        "title": "RevokeServiceAccountData",
+        "type": "object"
+      },
       "RoleItem": {
         "description": "Serialized built-in or custom RBAC role.",
         "properties": {
@@ -4762,6 +5089,205 @@
           }
         },
         "title": "RotateCredentialsInput",
+        "type": "object"
+      },
+      "ServiceAccountItem": {
+        "description": "Non-secret persisted view of an issued MCP Service Account.",
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "string"
+          },
+          "created_at_utc": {
+            "title": "Created At Utc",
+            "type": "string"
+          },
+          "expires_at_utc": {
+            "title": "Expires At Utc",
+            "type": "string"
+          },
+          "last_used_at_utc": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Used At Utc"
+          },
+          "mcp_endpoint_path": {
+            "title": "Mcp Endpoint Path",
+            "type": "string"
+          },
+          "name_suffix": {
+            "title": "Name Suffix",
+            "type": "string"
+          },
+          "owner_user_id": {
+            "title": "Owner User Id",
+            "type": "string"
+          },
+          "owner_username": {
+            "title": "Owner Username",
+            "type": "string"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "project_name": {
+            "title": "Project Name",
+            "type": "string"
+          },
+          "project_type": {
+            "title": "Project Type",
+            "type": "string"
+          },
+          "required_permissions": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Required Permissions",
+            "type": "array"
+          },
+          "revoked_at_utc": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Revoked At Utc"
+          },
+          "sa_id": {
+            "title": "Sa Id",
+            "type": "string"
+          },
+          "scope": {
+            "title": "Scope",
+            "type": "string"
+          },
+          "scope_label": {
+            "title": "Scope Label",
+            "type": "string"
+          },
+          "secret_prefix": {
+            "title": "Secret Prefix",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "active",
+              "expired",
+              "revoked"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "sa_id",
+          "owner_user_id",
+          "owner_username",
+          "project_id",
+          "project_name",
+          "project_type",
+          "client_id",
+          "name_suffix",
+          "scope",
+          "scope_label",
+          "secret_prefix",
+          "status",
+          "expires_at_utc",
+          "created_at_utc",
+          "mcp_endpoint_path"
+        ],
+        "title": "ServiceAccountItem",
+        "type": "object"
+      },
+      "ServiceAccountListData": {
+        "description": "Paginated list of caller-owned MCP Service Accounts plus issuable project options.",
+        "properties": {
+          "issuable_projects": {
+            "items": {
+              "$ref": "#/components/schemas/IssuableProjectOption"
+            },
+            "title": "Issuable Projects",
+            "type": "array"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ServiceAccountItem"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "page": {
+            "title": "Page",
+            "type": "integer"
+          },
+          "page_size": {
+            "title": "Page Size",
+            "type": "integer"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total",
+          "page",
+          "page_size"
+        ],
+        "title": "ServiceAccountListData",
+        "type": "object"
+      },
+      "ServiceAccountScopeOption": {
+        "description": "Selectable scope metadata shown before issuing an MCP Service Account.",
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "disabled_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Disabled Reason"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "required_permissions": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Required Permissions",
+            "type": "array"
+          }
+        },
+        "required": [
+          "code",
+          "label",
+          "description",
+          "required_permissions"
+        ],
+        "title": "ServiceAccountScopeOption",
         "type": "object"
       },
       "SessionData": {
@@ -5512,6 +6038,108 @@
           "message"
         ],
         "title": "ValidationIssueModel",
+        "type": "object"
+      },
+      "VerifiedMcpServiceAccount": {
+        "description": "Verified caller identity and effective bounded scope returned to S08 MCP handlers.",
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "string"
+          },
+          "effective_permissions": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Effective Permissions",
+            "type": "array"
+          },
+          "expires_at_utc": {
+            "title": "Expires At Utc",
+            "type": "string"
+          },
+          "last_used_at_utc": {
+            "title": "Last Used At Utc",
+            "type": "string"
+          },
+          "owner_user_id": {
+            "title": "Owner User Id",
+            "type": "string"
+          },
+          "owner_username": {
+            "title": "Owner Username",
+            "type": "string"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "project_type": {
+            "title": "Project Type",
+            "type": "string"
+          },
+          "sa_id": {
+            "title": "Sa Id",
+            "type": "string"
+          },
+          "scope": {
+            "title": "Scope",
+            "type": "string"
+          }
+        },
+        "required": [
+          "sa_id",
+          "client_id",
+          "owner_user_id",
+          "owner_username",
+          "project_id",
+          "project_type",
+          "scope",
+          "effective_permissions",
+          "expires_at_utc",
+          "last_used_at_utc"
+        ],
+        "title": "VerifiedMcpServiceAccount",
+        "type": "object"
+      },
+      "VerifyServiceAccountInput": {
+        "description": "Payload for POST /api/v1/me/service-accounts/verify.",
+        "properties": {
+          "project_id": {
+            "maxLength": 64,
+            "minLength": 2,
+            "title": "Project Id",
+            "type": "string"
+          },
+          "required_permission": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Required Permission"
+          },
+          "required_scope": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Required Scope"
+          }
+        },
+        "required": [
+          "project_id"
+        ],
+        "title": "VerifyServiceAccountInput",
         "type": "object"
       },
       "VersionData": {
@@ -9002,6 +9630,233 @@
           }
         },
         "summary": "Put Me Env Vars",
+        "tags": [
+          "personal-workspace"
+        ]
+      }
+    },
+    "/api/v1/me/service-accounts": {
+      "get": {
+        "description": "List paginated MCP service accounts owned strictly by the authenticated caller.",
+        "operationId": "get_me_service_accounts_api_v1_me_service_accounts_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "search",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Search"
+            }
+          },
+          {
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "default": "all",
+              "enum": [
+                "all",
+                "active",
+                "expired",
+                "revoked"
+              ],
+              "title": "Status",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "default": 1,
+              "title": "Page",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "default": 10,
+              "title": "Page Size",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_ServiceAccountListData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Me Service Accounts",
+        "tags": [
+          "personal-workspace"
+        ]
+      },
+      "post": {
+        "description": "Issue a project-scoped MCP SA and return the plaintext secret strictly ONCE.",
+        "operationId": "post_me_service_accounts_api_v1_me_service_accounts_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateServiceAccountInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_CreateServiceAccountData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Me Service Accounts",
+        "tags": [
+          "personal-workspace"
+        ]
+      }
+    },
+    "/api/v1/me/service-accounts/verify": {
+      "post": {
+        "description": "Verify an MCP SA Bearer token against expiry, revocation, project scope, and live RBAC.",
+        "operationId": "post_me_service_account_verify_api_v1_me_service_accounts_verify_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VerifyServiceAccountInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_VerifiedMcpServiceAccount_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Me Service Account Verify",
+        "tags": [
+          "personal-workspace"
+        ]
+      }
+    },
+    "/api/v1/me/service-accounts/{sa_id}": {
+      "delete": {
+        "description": "Revoke a caller-owned MCP service account immediately.",
+        "operationId": "delete_me_service_account_api_v1_me_service_accounts__sa_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "sa_id",
+            "required": true,
+            "schema": {
+              "title": "Sa Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_RevokeServiceAccountData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Me Service Account",
         "tags": [
           "personal-workspace"
         ]

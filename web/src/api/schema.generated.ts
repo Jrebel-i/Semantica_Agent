@@ -592,6 +592,70 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/me/service-accounts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Me Service Accounts
+         * @description List paginated MCP service accounts owned strictly by the authenticated caller.
+         */
+        get: operations["get_me_service_accounts_api_v1_me_service_accounts_get"];
+        put?: never;
+        /**
+         * Post Me Service Accounts
+         * @description Issue a project-scoped MCP SA and return the plaintext secret strictly ONCE.
+         */
+        post: operations["post_me_service_accounts_api_v1_me_service_accounts_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/service-accounts/verify": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Me Service Account Verify
+         * @description Verify an MCP SA Bearer token against expiry, revocation, project scope, and live RBAC.
+         */
+        post: operations["post_me_service_account_verify_api_v1_me_service_accounts_verify_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/service-accounts/{sa_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Delete Me Service Account
+         * @description Revoke a caller-owned MCP service account immediately.
+         */
+        delete: operations["delete_me_service_account_api_v1_me_service_accounts__sa_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/me/skills": {
         parameters: {
             query?: never;
@@ -1030,6 +1094,18 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[CreateServiceAccountData] */
+        ApiEnvelope_CreateServiceAccountData_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["CreateServiceAccountData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[CredentialBindResult] */
         ApiEnvelope_CredentialBindResult_: {
             /** Code */
@@ -1318,6 +1394,18 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[RevokeServiceAccountData] */
+        ApiEnvelope_RevokeServiceAccountData_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["RevokeServiceAccountData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[RoleItem] */
         ApiEnvelope_RoleItem_: {
             /** Code */
@@ -1335,6 +1423,18 @@ export interface components {
             /** Code */
             code: string;
             data?: components["schemas"]["RoleListData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[ServiceAccountListData] */
+        ApiEnvelope_ServiceAccountListData_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["ServiceAccountListData"] | null;
             /** Message */
             message: string;
             /** Request Id */
@@ -1383,6 +1483,18 @@ export interface components {
             /** Code */
             code: string;
             data?: components["schemas"]["ValidateZoneCData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[VerifiedMcpServiceAccount] */
+        ApiEnvelope_VerifiedMcpServiceAccount_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["VerifiedMcpServiceAccount"] | null;
             /** Message */
             message: string;
             /** Request Id */
@@ -1673,6 +1785,38 @@ export interface components {
             name: string;
             /** Permissions */
             permissions: string[];
+        };
+        /**
+         * CreateServiceAccountData
+         * @description Creation response carrying the ONE-TIME plaintext `client_secret`.
+         */
+        CreateServiceAccountData: {
+            /** Cli Command Template */
+            cli_command_template: string;
+            /** Client Secret */
+            client_secret: string;
+            /** Mcp Endpoint Path */
+            mcp_endpoint_path: string;
+            /** One Time Notice */
+            one_time_notice: string;
+            service_account: components["schemas"]["ServiceAccountItem"];
+        };
+        /**
+         * CreateServiceAccountInput
+         * @description Payload for POST /api/v1/me/service-accounts.
+         */
+        CreateServiceAccountInput: {
+            /**
+             * Expires Days
+             * @default 90
+             */
+            expires_days: number;
+            /** Name Suffix */
+            name_suffix: string;
+            /** Project Id */
+            project_id: string;
+            /** Scope */
+            scope: string;
         };
         /**
          * CreateSystemEventInput
@@ -2056,6 +2200,24 @@ export interface components {
             role_id: string;
             /** User Id */
             user_id: string;
+        };
+        /**
+         * IssuableProjectOption
+         * @description Authorized active project option with caller-bounded selectable scopes.
+         */
+        IssuableProjectOption: {
+            /** Cli Command Template */
+            cli_command_template: string;
+            /** Mcp Endpoint Path */
+            mcp_endpoint_path: string;
+            /** Name */
+            name: string;
+            /** Project Id */
+            project_id: string;
+            /** Project Type */
+            project_type: string;
+            /** Scopes */
+            scopes?: components["schemas"]["ServiceAccountScopeOption"][];
         };
         /**
          * JobDetailItem
@@ -2627,6 +2789,31 @@ export interface components {
             requeued_expired: number;
         };
         /**
+         * RevokeServiceAccountData
+         * @description Response payload for DELETE /api/v1/me/service-accounts/{sa_id}.
+         */
+        RevokeServiceAccountData: {
+            /**
+             * Already Revoked
+             * @default false
+             */
+            already_revoked: boolean;
+            /** Client Id */
+            client_id: string;
+            /** Project Id */
+            project_id: string;
+            /** Revoked At Utc */
+            revoked_at_utc: string;
+            /** Sa Id */
+            sa_id: string;
+            /**
+             * Status
+             * @default revoked
+             * @constant
+             */
+            status: "revoked";
+        };
+        /**
          * RoleItem
          * @description Serialized built-in or custom RBAC role.
          */
@@ -2669,6 +2856,83 @@ export interface components {
             run_id?: string | null;
             /** Target Key Version */
             target_key_version?: string | null;
+        };
+        /**
+         * ServiceAccountItem
+         * @description Non-secret persisted view of an issued MCP Service Account.
+         */
+        ServiceAccountItem: {
+            /** Client Id */
+            client_id: string;
+            /** Created At Utc */
+            created_at_utc: string;
+            /** Expires At Utc */
+            expires_at_utc: string;
+            /** Last Used At Utc */
+            last_used_at_utc?: string | null;
+            /** Mcp Endpoint Path */
+            mcp_endpoint_path: string;
+            /** Name Suffix */
+            name_suffix: string;
+            /** Owner User Id */
+            owner_user_id: string;
+            /** Owner Username */
+            owner_username: string;
+            /** Project Id */
+            project_id: string;
+            /** Project Name */
+            project_name: string;
+            /** Project Type */
+            project_type: string;
+            /** Required Permissions */
+            required_permissions?: string[];
+            /** Revoked At Utc */
+            revoked_at_utc?: string | null;
+            /** Sa Id */
+            sa_id: string;
+            /** Scope */
+            scope: string;
+            /** Scope Label */
+            scope_label: string;
+            /** Secret Prefix */
+            secret_prefix: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "active" | "expired" | "revoked";
+        };
+        /**
+         * ServiceAccountListData
+         * @description Paginated list of caller-owned MCP Service Accounts plus issuable project options.
+         */
+        ServiceAccountListData: {
+            /** Issuable Projects */
+            issuable_projects?: components["schemas"]["IssuableProjectOption"][];
+            /** Items */
+            items?: components["schemas"]["ServiceAccountItem"][];
+            /** Page */
+            page: number;
+            /** Page Size */
+            page_size: number;
+            /** Total */
+            total: number;
+        };
+        /**
+         * ServiceAccountScopeOption
+         * @description Selectable scope metadata shown before issuing an MCP Service Account.
+         */
+        ServiceAccountScopeOption: {
+            /** Code */
+            code: string;
+            /** Description */
+            description: string;
+            /** Disabled Reason */
+            disabled_reason?: string | null;
+            /** Label */
+            label: string;
+            /** Required Permissions */
+            required_permissions: string[];
         };
         /**
          * SessionData
@@ -2947,6 +3211,44 @@ export interface components {
             message: string;
             /** Path */
             path: string;
+        };
+        /**
+         * VerifiedMcpServiceAccount
+         * @description Verified caller identity and effective bounded scope returned to S08 MCP handlers.
+         */
+        VerifiedMcpServiceAccount: {
+            /** Client Id */
+            client_id: string;
+            /** Effective Permissions */
+            effective_permissions: string[];
+            /** Expires At Utc */
+            expires_at_utc: string;
+            /** Last Used At Utc */
+            last_used_at_utc: string;
+            /** Owner User Id */
+            owner_user_id: string;
+            /** Owner Username */
+            owner_username: string;
+            /** Project Id */
+            project_id: string;
+            /** Project Type */
+            project_type: string;
+            /** Sa Id */
+            sa_id: string;
+            /** Scope */
+            scope: string;
+        };
+        /**
+         * VerifyServiceAccountInput
+         * @description Payload for POST /api/v1/me/service-accounts/verify.
+         */
+        VerifyServiceAccountInput: {
+            /** Project Id */
+            project_id: string;
+            /** Required Permission */
+            required_permission?: string | null;
+            /** Required Scope */
+            required_scope?: string | null;
         };
         /**
          * VersionData
@@ -4679,6 +4981,138 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_PersonalEnvVarsData_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_me_service_accounts_api_v1_me_service_accounts_get: {
+        parameters: {
+            query?: {
+                project_id?: string | null;
+                search?: string | null;
+                status?: "all" | "active" | "expired" | "revoked";
+                page?: number;
+                page_size?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ServiceAccountListData_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_me_service_accounts_api_v1_me_service_accounts_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateServiceAccountInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_CreateServiceAccountData_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_me_service_account_verify_api_v1_me_service_accounts_verify_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VerifyServiceAccountInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_VerifiedMcpServiceAccount_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_me_service_account_api_v1_me_service_accounts__sa_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                sa_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_RevokeServiceAccountData_"];
                 };
             };
             /** @description Validation Error */

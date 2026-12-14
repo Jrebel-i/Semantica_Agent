@@ -9,6 +9,13 @@ export type SkillUploadPreviewData = components['schemas']['SkillUploadPreviewDa
 export type DeletePersonalSkillData = components['schemas']['DeletePersonalSkillData'];
 export type PersonalEnvVarsData = components['schemas']['PersonalEnvVarsData'];
 export type PersonalEnvVarItem = components['schemas']['PersonalEnvVarItem'];
+export type ServiceAccountItem = components['schemas']['ServiceAccountItem'];
+export type ServiceAccountListData = components['schemas']['ServiceAccountListData'];
+export type IssuableProjectOption = components['schemas']['IssuableProjectOption'];
+export type ServiceAccountScopeOption = components['schemas']['ServiceAccountScopeOption'];
+export type CreateServiceAccountData = components['schemas']['CreateServiceAccountData'];
+export type RevokeServiceAccountData = components['schemas']['RevokeServiceAccountData'];
+export type VerifiedMcpServiceAccount = components['schemas']['VerifiedMcpServiceAccount'];
 
 export async function fetchPersonalSkills(
   signal?: AbortSignal,
@@ -96,4 +103,50 @@ export async function savePersonalEnvVars(
     method: 'PUT',
     body: { env_vars: envVars },
   });
+}
+
+export async function fetchPersonalServiceAccounts(
+  params?: {
+    projectId?: string;
+    search?: string;
+    status?: 'all' | 'active' | 'expired' | 'revoked';
+    page?: number;
+    pageSize?: number;
+  },
+  signal?: AbortSignal,
+): Promise<ApiResult<ServiceAccountListData>> {
+  const qs = new URLSearchParams();
+  if (params?.projectId) qs.set('project_id', params.projectId);
+  if (params?.search) qs.set('search', params.search);
+  if (params?.status && params.status !== 'all') qs.set('status', params.status);
+  if (params?.page) qs.set('page', String(params.page));
+  if (params?.pageSize) qs.set('page_size', String(params.pageSize));
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return apiRequest<ServiceAccountListData>(`/api/v1/me/service-accounts${suffix}`, {
+    method: 'GET',
+    signal,
+  });
+}
+
+export async function createPersonalServiceAccount(payload: {
+  project_id: string;
+  name_suffix: string;
+  scope: string;
+  expires_days: number;
+}): Promise<ApiResult<CreateServiceAccountData>> {
+  return apiRequest<CreateServiceAccountData>('/api/v1/me/service-accounts', {
+    method: 'POST',
+    body: payload,
+  });
+}
+
+export async function revokePersonalServiceAccount(
+  saId: string,
+): Promise<ApiResult<RevokeServiceAccountData>> {
+  return apiRequest<RevokeServiceAccountData>(
+    `/api/v1/me/service-accounts/${encodeURIComponent(saId)}`,
+    {
+      method: 'DELETE',
+    },
+  );
 }

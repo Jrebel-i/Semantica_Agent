@@ -25,6 +25,7 @@ import type { ProjectItem } from '../lib/projectsApi';
 import { buildWorkbenchPath } from '../lib/routes';
 import { AccessibleModal } from './AccessibleModal';
 import { PersonalEnvVarsPanel } from './PersonalEnvVarsPanel';
+import { PersonalMcpSaPanel } from './PersonalMcpSaPanel';
 import { PersonalSkillsPanel } from './PersonalSkillsPanel';
 import { RequestStateView } from './RequestStateView';
 import { useTheme } from './ThemeProvider';
@@ -317,6 +318,12 @@ export function PersonalSettingsPanel({
         <PersonalSkillsPanel onUnauthorized={onUnauthorized} />
       ) : section === 'env_vars' ? (
         <PersonalEnvVarsPanel onUnauthorized={onUnauthorized} />
+      ) : section === 'mcp_sa' ? (
+        <PersonalMcpSaPanel
+          session={session}
+          projectId={projectId}
+          onUnauthorized={onUnauthorized}
+        />
       ) : section !== 'account' ? (
         <div
           data-testid={`settings-upcoming-${section}`}
@@ -325,7 +332,7 @@ export function PersonalSettingsPanel({
           <h2 className="text-[16px] font-semibold text-[var(--ink)]">
             {SETTINGS_NAV_ITEMS.find((i) => i.id === section)?.label}
           </h2>
-          <p className="mt-1">该能力将在后续 S03 子票（模型偏好、本地 MCP SA）接入。</p>
+          <p className="mt-1">该能力将在后续 S03 模型偏好子票接入。</p>
         </div>
       ) : (
         <div className="space-y-6">

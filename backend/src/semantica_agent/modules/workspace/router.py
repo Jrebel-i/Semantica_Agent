@@ -11,6 +11,19 @@ from semantica_agent.core.request_context import (
     get_trace_id,
 )
 from semantica_agent.modules.iam.usecases import SessionData, resolve_authenticated_session
+from semantica_agent.modules.workspace.service_accounts import (
+    CreateServiceAccountData,
+    CreateServiceAccountInput,
+    RevokeServiceAccountData,
+    ServiceAccountListData,
+    ServiceAccountStatusFilter,
+    VerifiedMcpServiceAccount,
+    VerifyServiceAccountInput,
+    create_service_account,
+    list_service_accounts,
+    revoke_service_account,
+    verify_mcp_service_account_token,
+)
 from semantica_agent.modules.workspace.usecases import (
     ConflictStrategy,
     CreatePersonalSkillInput,
@@ -212,6 +225,117 @@ def put_me_env_vars(
         code="OK",
         message="updated",
         request_id=request_id,
+        trace_id=get_trace_id(request),
+        data=data,
+    )
+
+
+@router.get(
+    "/api/v1/me/service-accounts",
+    response_model=ApiEnvelope[ServiceAccountListData],
+)
+def get_me_service_accounts(
+    request: Request,
+    project_id: str | None = None,
+    search: str | None = None,
+    status: ServiceAccountStatusFilter = "all",
+    page: int = 1,
+    page_size: int = 10,
+) -> ApiEnvelope[ServiceAccountListData]:
+    """List paginated MCP service accounts owned strictly by the authenticated caller."""
+    actor = _require_actor(request)
+    data = list_service_accounts(
+        request.app.state.engine,
+        actor=actor,
+        project_id=project_id,
+        search=search,
+        status=status,
+        page=page,
+        page_size=page_size,
+    )
+    return make_envelope(
+        code="OK",
+        message="success",
+        request_id=get_request_id(request),
+        trace_id=get_trace_id(request),
+        data=data,
+    )
+
+
+@router.post(
+    "/api/v1/me/service-accounts",
+    status_code=201,
+    response_model=ApiEnvelope[CreateServiceAccountData],
+)
+def post_me_service_accounts(
+    request: Request,
+    payload: CreateServiceAccountInput,
+) -> ApiEnvelope[CreateServiceAccountData]:
+    """Issue a project-scoped MCP SA and return the plaintext secret strictly ONCE."""
+    actor = _require_actor(request)
+    request_id = get_request_id(request)
+    data = create_service_account(
+        request.app.state.engine,
+        payload,
+        actor=actor,
+        request_id=request_id,
+    )
+    return make_envelope(
+        code="OK",
+        message="created",
+        request_id=request_id,
+        trace_id=get_trace_id(request),
+        data=data,
+    )
+
+
+@router.delete(
+    "/api/v1/me/service-accounts/{sa_id}",
+    response_model=ApiEnvelope[RevokeServiceAccountData],
+)
+def delete_me_service_account(
+    request: Request,
+    sa_id: str,
+) -> ApiEnvelope[RevokeServiceAccountData]:
+    """Revoke a caller-owned MCP service account immediately."""
+    actor = _require_actor(request)
+    request_id = get_request_id(request)
+    data = revoke_service_account(
+        request.app.state.engine,
+        sa_id,
+        actor=actor,
+        request_id=request_id,
+    )
+    return make_envelope(
+        code="OK",
+        message="revoked",
+        request_id=request_id,
+        trace_id=get_trace_id(request),
+        data=data,
+    )
+
+
+@router.post(
+    "/api/v1/me/service-accounts/verify",
+    response_model=ApiEnvelope[VerifiedMcpServiceAccount],
+)
+def post_me_service_account_verify(
+    request: Request,
+    payload: VerifyServiceAccountInput,
+) -> ApiEnvelope[VerifiedMcpServiceAccount]:
+    """Verify an MCP SA Bearer token against expiry, revocation, project scope, and live RBAC."""
+    bearer_token = extract_bearer_token(request)
+    data = verify_mcp_service_account_token(
+        request.app.state.engine,
+        project_id=payload.project_id,
+        bearer_token=bearer_token,
+        required_scope=payload.required_scope,
+        required_permission=payload.required_permission,
+    )
+    return make_envelope(
+        code="OK",
+        message="verified",
+        request_id=get_request_id(request),
         trace_id=get_trace_id(request),
         data=data,
     )
