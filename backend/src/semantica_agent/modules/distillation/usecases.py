@@ -1,8 +1,7 @@
-"""Use cases for S11 human review queue, cross-file manifests, and alignment gating."""
+"""Use cases for S11 human review queue, frozen revision evidence, and cross-file validation."""
 
 from __future__ import annotations
 
-import difflib
 import hashlib
 import json
 from datetime import datetime
@@ -20,29 +19,41 @@ from semantica_agent.modules.distillation.models import (
     DistillationProposal,
     DistillationRevision,
 )
+from semantica_agent.modules.documents.models import ZoneADocument
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import SessionData, _format_utc, _record_audit, _utc_now
+from semantica_agent.modules.operations.models import PlatformModelConfig
 from semantica_agent.modules.projects.models import Project
-from semantica_agent.modules.semantics.models import ZoneCDraft, ZoneCFile
-from semantica_agent.modules.semantics.usecases import _load_peer_docs
-from semantica_agent.modules.semantics.validator import (
-    StrictYamlError,
-    load_strict_yaml,
-    render_canonical_yaml,
-    validate_zone_c_document,
-    validate_zone_c_path,
+from semantica_agent.modules.semantics.batch_validator import (
+    MANIFEST_ALGORITHM_VERSION,
+    BaselineFileRecord,
+    BatchFileChangeInput,
+    compute_manifest_sha256_v1,
+    parse_doc_safely,
+    validate_zone_c_batch_overlay,
 )
+from semantica_agent.modules.semantics.legacy_importer import build_legacy_import_plan
+from semantica_agent.modules.semantics.models import ZoneCCommit, ZoneCDraft, ZoneCFile
+from semantica_agent.modules.warehouse.models import DtbPullBatch
 
 ALLOWED_PROPOSAL_SOURCES = frozenset(
     {"conversation", "coldstart", "correction", "gaps", "manual", "b_zone_alignment"}
 )
+EVIDENCE_REQUIRED_SOURCES = frozenset({"conversation", "coldstart", "correction", "gaps"})
+PendingVerificationStatus = Literal[
+    "RESOLVED",
+    "CONFLICTED",
+    "UNRESOLVED",
+    "BUDGET_EXHAUSTED",
+    "SOURCE_UNAVAILABLE",
+]
 
 
 class FileChangeInput(BaseModel):
     """Single file change submitted via Form (`structured_doc`) or YAML (`yaml_content`)."""
 
     file_path: str = Field(min_length=1, max_length=255)
-    operation: Literal["create", "update"] = "update"
+    operation: Literal["create", "update", "delete"] = "update"
     yaml_content: str | None = None
     structured_doc: dict[str, Any] | None = None
 
@@ -65,8 +76,63 @@ class AmbiguousCandidateInput(BaseModel):
     selected_candidate: str | None = None
 
 
+class EvidenceAnchorInput(BaseModel):
+    """Versioned evidence anchor frozen into an S11 proposal revision."""
+
+    evidence_id: str = Field(default_factory=lambda: f"ev_{uuid4().hex[:10]}", max_length=64)
+    source_type: Literal["zone_a", "zone_b", "zone_c", "manual", "conversation", "sql_log"] = (
+        "zone_a"
+    )
+    target_ref: str = ""
+    doc_id: str | None = None
+    version_id: str | None = None
+    start_line: int | None = None
+    end_line: int | None = None
+    excerpt: str = ""
+    scope: str = ""
+    effective_from: str | None = None
+    effective_to: str | None = None
+    authority: str | None = None
+
+
+class PendingVerificationItemInput(BaseModel):
+    """Required or advisory verification item carried by a revision."""
+
+    item_id: str = Field(default_factory=lambda: f"pnd_{uuid4().hex[:10]}", max_length=64)
+    target_ref: str = ""
+    description: str = Field(min_length=1, max_length=512)
+    required: bool = True
+    status: PendingVerificationStatus = "UNRESOLVED"
+    resolution_note: str = ""
+
+
+class ConflictSide(BaseModel):
+    """One side of an evidence conflict with document version, line range, and scope."""
+
+    source_ref: str = Field(min_length=1, max_length=256)
+    doc_id: str | None = None
+    version_id: str | None = None
+    lines: str | None = None
+    claim: str = Field(min_length=1, max_length=1000)
+    scope: str = ""
+    effective_window: str = ""
+
+
+class EvidenceConflictInput(BaseModel):
+    """Side-by-side rule conflict blocking approval until human resolution."""
+
+    conflict_id: str = Field(default_factory=lambda: f"cnf_{uuid4().hex[:10]}", max_length=64)
+    target_ref: str = ""
+    scope: str = ""
+    effective_window: str = ""
+    side_a: ConflictSide
+    side_b: ConflictSide
+    status: Literal["open", "resolved"] = "open"
+    resolution_rationale: str = ""
+
+
 class CreateProposalRequest(BaseModel):
-    """Payload to register a manual or b_zone_alignment review proposal."""
+    """Payload to register a review proposal with optional frozen evidence & conflicts."""
 
     source: Literal[
         "conversation",
@@ -80,21 +146,30 @@ class CreateProposalRequest(BaseModel):
     summary: str = ""
     files: list[FileChangeInput] = Field(min_length=1)
     evidence_refs: list[str] = Field(default_factory=list)
+    evidence_items: list[EvidenceAnchorInput] = Field(default_factory=list)
+    pending_items: list[PendingVerificationItemInput] = Field(default_factory=list)
+    conflicts: list[EvidenceConflictInput] = Field(default_factory=list)
     field_pairs: list[FieldPairInput] = Field(default_factory=list)
     ambiguous_candidates: list[AmbiguousCandidateInput] = Field(default_factory=list)
     clarifications: dict[str, str] = Field(default_factory=dict)
+    decision_rationale: str = ""
 
 
 class PatchDraftRequest(BaseModel):
-    """Save an edited draft revision via Form or YAML with optimistic revision concurrency."""
+    """Save an edited draft revision (files and/or evidence/conflicts/rationale)."""
 
     expected_revision: int = Field(ge=1)
     title: str | None = Field(default=None, min_length=1, max_length=256)
     summary: str | None = None
     summary_note: str = ""
     files: list[FileChangeInput] | None = None
+    evidence_refs: list[str] | None = None
+    evidence_items: list[EvidenceAnchorInput] | None = None
+    pending_items: list[PendingVerificationItemInput] | None = None
+    conflicts: list[EvidenceConflictInput] | None = None
     clarifications: dict[str, str] | None = None
     field_pairs: list[FieldPairInput] | None = None
+    decision_rationale: str | None = None
 
 
 class DecideProposalRequest(BaseModel):
@@ -103,6 +178,7 @@ class DecideProposalRequest(BaseModel):
     action: Literal["approve", "reject"]
     expected_revision: int = Field(ge=1)
     expected_manifest_sha256: str | None = None
+    expected_evidence_sha256: str | None = None
     comment: str = ""
 
 
@@ -111,6 +187,18 @@ class ReopenProposalRequest(BaseModel):
 
     expected_revision: int | None = Field(default=None, ge=1)
     comment: str = ""
+
+
+class ConvertLegacyImportRequest(BaseModel):
+    """Convert a legacy dual-template import plan into a verified S11 proposal."""
+
+    domain: str = Field(default="air", min_length=1, max_length=48)
+    title: str = Field(min_length=1, max_length=256)
+    summary: str = ""
+    legacy_concepts_yaml: str | None = None
+    legacy_metrics_yaml: str | None = None
+    evidence_refs: list[str] = Field(default_factory=list)
+    evidence_items: list[EvidenceAnchorInput] = Field(default_factory=list)
 
 
 class ProposalFileSnapshot(BaseModel):
@@ -137,17 +225,58 @@ class ProposalDecisionRecord(BaseModel):
     reviewer_username: str
     comment: str
     manifest_sha256: str
+    manifest_version: str = MANIFEST_ALGORITHM_VERSION
+    evidence_sha256: str = ""
+    base_c_commit: str | None = None
     base_commits: dict[str, str | None]
     created_at: str
 
 
 class ProposalRevisionSummary(BaseModel):
-    """Summary of one historical revision."""
+    """Summary of one historical revision with frozen snapshot & evidence hashes."""
 
     revision_id: str
     revision: int
     manifest_sha256: str
+    manifest_version: str = MANIFEST_ALGORITHM_VERSION
+    base_c_commit: str | None = None
+    a_snapshot_ref: str | None = None
+    b_snapshot_ref: str | None = None
+    config_version: int | None = None
+    evidence_sha256: str = ""
     base_commits: dict[str, str | None]
+    summary_note: str
+    edited_by_user_id: str
+    edited_by_username: str
+    created_at: str
+
+
+class DistillationRevisionDetail(BaseModel):
+    """Full immutable read-only view of a specific historical or current revision."""
+
+    proposal_id: str
+    project_id: str
+    revision_id: str
+    revision: int
+    manifest_version: str = MANIFEST_ALGORITHM_VERSION
+    manifest_sha256: str
+    base_c_commit: str | None = None
+    a_snapshot_ref: str | None = None
+    b_snapshot_ref: str | None = None
+    config_version: int | None = None
+    evidence_sha256: str = ""
+    base_commits: dict[str, str | None]
+    files: list[ProposalFileSnapshot]
+    evidence_refs: list[str]
+    evidence_items: list[dict[str, Any]]
+    pending_items: list[dict[str, Any]]
+    conflicts: list[dict[str, Any]]
+    impact_summary: dict[str, Any]
+    field_pairs: list[dict[str, Any]]
+    ambiguous_candidates: list[dict[str, Any]]
+    clarifications: dict[str, str]
+    decision_rationale: str
+    legacy_source_manifest_sha256: str | None = None
     summary_note: str
     edited_by_user_id: str
     edited_by_username: str
@@ -165,12 +294,22 @@ class DistillationProposalSummary(BaseModel):
     title: str
     summary: str
     linked_draft_id: str | None
+    manifest_version: str = MANIFEST_ALGORITHM_VERSION
     manifest_sha256: str
+    base_c_commit: str | None = None
+    a_snapshot_ref: str | None = None
+    b_snapshot_ref: str | None = None
+    config_version: int | None = None
+    evidence_sha256: str = ""
     base_commits: dict[str, str | None]
     file_count: int
     file_paths: list[str]
     affected_metrics: list[str]
     unresolved_ambiguities_count: int
+    blocking_count: int = 0
+    open_conflicts_count: int = 0
+    unresolved_pending_count: int = 0
+    legacy_source_manifest_sha256: str | None = None
     created_by_user_id: str
     created_by_username: str
     approved_revision: int | None
@@ -188,6 +327,11 @@ class DistillationProposalDetail(DistillationProposalSummary):
     """Full inspection view for S11 human review workbench."""
 
     evidence_refs: list[str]
+    evidence_items: list[dict[str, Any]] = Field(default_factory=list)
+    pending_items: list[dict[str, Any]] = Field(default_factory=list)
+    conflicts: list[dict[str, Any]] = Field(default_factory=list)
+    impact_summary: dict[str, Any] = Field(default_factory=dict)
+    decision_rationale: str = ""
     field_pairs: list[dict[str, Any]]
     ambiguous_candidates: list[dict[str, Any]]
     clarifications: dict[str, str]
@@ -203,7 +347,9 @@ def _require_project(session: Session, project_id: str) -> Project:
     return project
 
 
-def _parse_json_list(raw: str) -> list[Any]:
+def _parse_json_list(raw: str | None) -> list[Any]:
+    if not raw:
+        return []
     try:
         parsed = json.loads(raw)
         return parsed if isinstance(parsed, list) else []
@@ -211,7 +357,9 @@ def _parse_json_list(raw: str) -> list[Any]:
         return []
 
 
-def _parse_json_dict(raw: str) -> dict[str, Any]:
+def _parse_json_dict(raw: str | None) -> dict[str, Any]:
+    if not raw:
+        return {}
     try:
         parsed = json.loads(raw)
         return parsed if isinstance(parsed, dict) else {}
@@ -220,16 +368,37 @@ def _parse_json_dict(raw: str) -> dict[str, Any]:
 
 
 def _compute_manifest_sha256(files: list[dict[str, Any]]) -> str:
-    manifest_entries = [
-        {
-            "file_path": f["file_path"],
-            "operation": f["operation"],
-            "content_sha256": f["content_sha256"],
-            "base_commit": f["base_commit"],
-        }
-        for f in sorted(files, key=lambda item: item["file_path"])
-    ]
-    encoded = json.dumps(manifest_entries, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return compute_manifest_sha256_v1(files)
+
+
+def _compute_evidence_sha256(
+    *,
+    a_snapshot_ref: str | None,
+    b_snapshot_ref: str | None,
+    config_version: int | None,
+    evidence_refs: list[str],
+    evidence_items: list[dict[str, Any]],
+    pending_items: list[dict[str, Any]],
+    conflicts: list[dict[str, Any]],
+    field_pairs: list[dict[str, Any]],
+    ambiguous_candidates: list[dict[str, Any]],
+    clarifications: dict[str, str],
+    decision_rationale: str,
+) -> str:
+    payload = {
+        "a_snapshot_ref": a_snapshot_ref,
+        "b_snapshot_ref": b_snapshot_ref,
+        "config_version": config_version,
+        "evidence_refs": sorted(set(evidence_refs)),
+        "evidence_items": evidence_items,
+        "pending_items": pending_items,
+        "conflicts": conflicts,
+        "field_pairs": field_pairs,
+        "ambiguous_candidates": ambiguous_candidates,
+        "clarifications": clarifications,
+        "decision_rationale": decision_rationale.strip(),
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -239,55 +408,86 @@ def _compute_evidence_fingerprint(
     evidence_refs: list[str],
     field_pairs: list[dict[str, Any]],
     manifest_sha256: str,
+    evidence_sha256: str = "",
 ) -> str:
     payload = {
         "source": source,
         "evidence_refs": sorted(set(evidence_refs)),
         "field_pairs": field_pairs,
         "manifest_sha256": manifest_sha256,
+        "evidence_sha256": evidence_sha256,
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _compute_affected_metrics(
-    *,
-    files: list[dict[str, Any]],
-    combined_peers: dict[str, dict[str, Any]],
-) -> list[str]:
-    direct_metrics: set[str] = set()
-    touched_datasets: set[str] = set()
-    touched_concepts: set[str] = set()
+def _resolve_frozen_project_context(session: Session, project: Project) -> dict[str, Any]:
+    """Capture project's current C HEAD, A snapshot, B snapshot, and platform config version."""
+    latest_commit = session.scalar(
+        select(ZoneCCommit)
+        .where(ZoneCCommit.project_id == project.project_id)
+        .order_by(ZoneCCommit.created_at.desc(), ZoneCCommit.commit_id.desc())
+    )
+    file_rows = list(
+        session.scalars(select(ZoneCFile).where(ZoneCFile.project_id == project.project_id)).all()
+    )
+    if latest_commit is not None:
+        base_c_commit = latest_commit.commit_sha
+    elif file_rows:
+        base_c_commit = hashlib.sha256(
+            json.dumps(
+                sorted((r.file_path, r.commit_sha) for r in file_rows),
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()[:16]
+    else:
+        base_c_commit = "empty_tree"
 
-    for item in files:
-        doc = item.get("structured_doc") or {}
-        layer = item.get("layer")
-        if layer == "semantic":
-            for m in doc.get("metrics") or []:
-                if isinstance(m, dict) and isinstance(m.get("ref"), str):
-                    direct_metrics.add(m["ref"])
-        elif layer == "mapping":
-            for ds in doc.get("datasets") or []:
-                if isinstance(ds, dict) and isinstance(ds.get("name"), str):
-                    touched_datasets.add(ds["name"])
-        elif layer == "ontology":
-            for c in doc.get("concepts") or []:
-                if isinstance(c, dict) and isinstance(c.get("ref"), str):
-                    touched_concepts.add(c["ref"])
+    doc_rows = list(
+        session.scalars(
+            select(ZoneADocument).where(
+                ZoneADocument.project_id == project.project_id,
+                ZoneADocument.is_deprecated.is_(False),
+            )
+        ).all()
+    )
+    if doc_rows:
+        doc_digest = hashlib.sha256(
+            json.dumps(
+                sorted(
+                    (d.doc_id, d.published_version_id or "", d.migration_status) for d in doc_rows
+                ),
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()[:12]
+        a_snapshot_ref = f"a_snap_{doc_digest}"
+    else:
+        a_snapshot_ref = "a_snap_empty"
 
-    for doc in combined_peers.values():
-        if not isinstance(doc, dict) or doc.get("layer") != "semantic":
-            continue
-        for m in doc.get("metrics") or []:
-            if not isinstance(m, dict) or not isinstance(m.get("ref"), str):
-                continue
-            if m.get("dataset") in touched_datasets:
-                direct_metrics.add(m["ref"])
-            dims = m.get("supported_dimensions") or []
-            if isinstance(dims, list) and any(d in touched_concepts for d in dims):
-                direct_metrics.add(m["ref"])
+    if project.project_type == "knowledge_only":
+        b_snapshot_ref: str | None = None
+    else:
+        b_batch = session.scalar(
+            select(DtbPullBatch)
+            .where(
+                DtbPullBatch.project_id == project.project_id,
+                DtbPullBatch.status == "succeeded",
+            )
+            .order_by(DtbPullBatch.created_at.desc())
+        )
+        b_snapshot_ref = b_batch.batch_id if b_batch is not None else "b_snap_empty"
 
-    return sorted(direct_metrics)
+    cfg = session.scalar(
+        select(PlatformModelConfig).where(PlatformModelConfig.config_id == "default")
+    )
+    config_version = int(cfg.version) if cfg is not None else 1
+
+    return {
+        "base_c_commit": base_c_commit,
+        "a_snapshot_ref": a_snapshot_ref,
+        "b_snapshot_ref": b_snapshot_ref,
+        "config_version": config_version,
+    }
 
 
 def _normalize_ambiguities_and_clarifications(
@@ -344,156 +544,148 @@ def _normalize_ambiguities_and_clarifications(
     return normalized_items, clean_clarifications, unresolved
 
 
+def _compute_blocking_counts(
+    *,
+    source: str,
+    evidence_refs: list[str],
+    evidence_items: list[dict[str, Any]],
+    pending_items: list[dict[str, Any]],
+    conflicts: list[dict[str, Any]],
+    ambiguities: list[dict[str, Any]],
+    clarifications: dict[str, str],
+) -> tuple[int, int, int, int, int]:
+    """Return (blocking_total, open_conflicts, unresolved_pending, unresolved_ambs, missing_ev)."""
+    open_conflicts = 0
+    for c in conflicts:
+        if not isinstance(c, dict):
+            continue
+        status = str(c.get("status") or "open")
+        rationale = str(c.get("resolution_rationale") or "").strip()
+        if status != "resolved" or not rationale:
+            open_conflicts += 1
+
+    unresolved_pending = 0
+    for item in pending_items:
+        if not isinstance(item, dict):
+            continue
+        if bool(item.get("required", True)) and str(item.get("status") or "UNRESOLVED") != (
+            "RESOLVED"
+        ):
+            unresolved_pending += 1
+
+    unresolved_ambs = 0
+    for amb in ambiguities:
+        if not isinstance(amb, dict):
+            continue
+        item_id = str(amb.get("item_id", ""))
+        candidates = amb.get("candidates") or []
+        selected = clarifications.get(item_id) or amb.get("selected_candidate")
+        if len(candidates) > 1 and (not isinstance(selected, str) or selected not in candidates):
+            unresolved_ambs += 1
+
+    missing_ev = (
+        1
+        if (source in EVIDENCE_REQUIRED_SOURCES and not evidence_refs and not evidence_items)
+        else 0
+    )
+    total = open_conflicts + unresolved_pending + unresolved_ambs + missing_ev
+    return total, open_conflicts, unresolved_pending, unresolved_ambs, missing_ev
+
+
+def _load_baseline_file_records(
+    session: Session,
+    project_id: str,
+) -> dict[str, BaselineFileRecord]:
+    rows = session.scalars(select(ZoneCFile).where(ZoneCFile.project_id == project_id)).all()
+    return {
+        row.file_path: BaselineFileRecord(
+            file_path=row.file_path,
+            yaml_content=row.yaml_content,
+            commit_sha=row.commit_sha,
+            structured_doc=parse_doc_safely(row.yaml_content),
+        )
+        for row in rows
+    }
+
+
 def _validate_and_prepare_files(
     *,
     session: Session,
     project: Project,
     file_inputs: list[FileChangeInput],
-) -> tuple[list[dict[str, Any]], dict[str, str | None], str, list[str]]:
-    """Atomically validate multi-file Zone C edits across Form and YAML inputs."""
-    existing_files = {
-        row.file_path: row
-        for row in session.scalars(
-            select(ZoneCFile).where(ZoneCFile.project_id == project.project_id)
-        ).all()
-    }
-
-    parsed_entries: list[tuple[str, str, str | None, dict[str, Any] | None, dict[str, Any]]] = []
-    seen_paths: set[str] = set()
-    incoming_docs: dict[str, dict[str, Any]] = {}
-
-    for item in file_inputs:
-        norm_path = validate_zone_c_path(item.file_path)
-        if norm_path in seen_paths:
-            raise AppError(
-                status_code=422,
-                code="DISTILL_DUPLICATE_FILE_PATH",
-                message=f"Duplicate file_path '{norm_path}' in proposal revision",
+) -> tuple[list[dict[str, Any]], dict[str, str | None], str, dict[str, Any]]:
+    """Overlay full change batch onto Zone C baseline and validate changed + unedited files."""
+    baseline = _load_baseline_file_records(session, project.project_id)
+    res = validate_zone_c_batch_overlay(
+        baseline_files=baseline,
+        project_type=project.project_type,
+        changes=[
+            BatchFileChangeInput(
+                file_path=item.file_path,
+                operation=item.operation,
+                yaml_content=item.yaml_content,
+                structured_doc=item.structured_doc,
             )
-        seen_paths.add(norm_path)
-
-        if item.yaml_content is None and item.structured_doc is None:
-            raise AppError(
-                status_code=422,
-                code="SEMANTIC_INVALID_YAML",
-                message=f"File '{norm_path}' must provide yaml_content or structured_doc",
-            )
-
-        yaml_doc: dict[str, Any] | None = None
-        if item.yaml_content is not None:
-            try:
-                yaml_doc = load_strict_yaml(item.yaml_content)
-            except StrictYamlError as exc:
-                raise AppError(
-                    status_code=422,
-                    code=exc.code,
-                    message=exc.message,
-                    data={"file_path": norm_path, "path": exc.path},
-                ) from exc
-
-        if yaml_doc is not None and item.structured_doc is not None:
-            if render_canonical_yaml(yaml_doc) != render_canonical_yaml(item.structured_doc):
-                raise AppError(
-                    status_code=422,
-                    code="DISTILL_CONFLICTING_FILE_FORMATS",
-                    message=f"yaml_content and structured_doc differ for '{norm_path}'",
-                )
-
-        raw_doc = yaml_doc if yaml_doc is not None else (item.structured_doc or {})
-        incoming_docs[norm_path] = raw_doc
-        parsed_entries.append(
-            (norm_path, item.operation, item.yaml_content, item.structured_doc, raw_doc)
-        )
-
-    db_peers = _load_peer_docs(session, project.project_id)
-    combined_peers = {**db_peers, **incoming_docs}
-
-    prepared_files: list[dict[str, Any]] = []
-    all_issues: list[dict[str, Any]] = []
-
-    for norm_path, operation, yaml_content, structured_doc, _raw_doc in parsed_entries:
-        val = validate_zone_c_document(
-            file_path=norm_path,
-            yaml_content=yaml_content,
-            structured_doc=structured_doc,
-            project_type=project.project_type,
-            peer_docs=combined_peers,
-        )
-        if (
-            not val.valid
-            or val.normalized_yaml is None
-            or val.structured_doc is None
-            or val.layer is None
-            or val.template_version is None
-        ):
-            for issue in val.issues:
-                d = issue.to_dict()
-                d["file_path"] = norm_path
-                all_issues.append(d)
-            continue
-
-        existing = existing_files.get(norm_path)
-        old_yaml = existing.yaml_content if existing else ""
-        base_commit = existing.commit_sha if existing else None
-        canonical_yaml = val.normalized_yaml
-        content_sha = hashlib.sha256(canonical_yaml.encode("utf-8")).hexdigest()
-        diff_text = (
-            "".join(
-                difflib.unified_diff(
-                    old_yaml.splitlines(keepends=True),
-                    canonical_yaml.splitlines(keepends=True),
-                    fromfile=f"a/{norm_path}",
-                    tofile=f"b/{norm_path}",
-                )
-            )
-            or f"+ {norm_path} ({len(canonical_yaml)} bytes)\n"
-        )
-        prepared_files.append(
-            {
-                "file_path": norm_path,
-                "operation": operation,
-                "layer": val.layer,
-                "template_version": val.template_version,
-                "base_commit": base_commit,
-                "yaml_content": canonical_yaml,
-                "structured_doc": val.structured_doc,
-                "content_sha256": content_sha,
-                "diff_text": diff_text,
-            }
-        )
-
-    if all_issues:
-        first = all_issues[0]
-        raise AppError(
-            status_code=422,
-            code=str(first.get("code", "SEMANTIC_SCHEMA_VIOLATION")),
-            message=str(first.get("message", "Cross-file validation failed")),
-            data={"issues": all_issues},
-        )
-
-    prepared_files.sort(key=lambda item: item["file_path"])
-    base_commits = {f["file_path"]: f["base_commit"] for f in prepared_files}
-    manifest_sha256 = _compute_manifest_sha256(prepared_files)
-    affected_metrics = _compute_affected_metrics(
-        files=prepared_files,
-        combined_peers=combined_peers,
+            for item in file_inputs
+        ],
     )
-    return prepared_files, base_commits, manifest_sha256, affected_metrics
+    if not res.valid:
+        first = res.issues[0]
+        status_code = 422
+        raise AppError(
+            status_code=status_code,
+            code=first.code,
+            message=first.message,
+            data={"issues": [i.to_dict() for i in res.issues]},
+        )
+
+    prepared = [
+        {
+            "file_path": f.file_path,
+            "operation": f.operation,
+            "layer": f.layer,
+            "template_version": f.template_version,
+            "base_commit": f.base_commit,
+            "yaml_content": f.yaml_content,
+            "structured_doc": f.structured_doc,
+            "content_sha256": f.content_sha256,
+            "diff_text": f.diff_text,
+        }
+        for f in res.prepared_files
+    ]
+    return prepared, res.base_commits, res.manifest_sha256, res.impact_summary
 
 
-def _count_unresolved(proposal: DistillationProposal) -> int:
-    ambs = _parse_json_list(proposal.ambiguous_candidates_json)
-    clarifications = _parse_json_dict(proposal.clarifications_json)
-    unresolved = 0
-    for item in ambs:
-        if not isinstance(item, dict):
-            continue
-        item_id = str(item.get("item_id", ""))
-        candidates = item.get("candidates") or []
-        selected = clarifications.get(item_id) or item.get("selected_candidate")
-        if len(candidates) > 1 and (not isinstance(selected, str) or selected not in candidates):
-            unresolved += 1
-    return unresolved
+def _revision_evidence_refs(rev: DistillationRevision, proposal: DistillationProposal) -> list[str]:
+    if rev.evidence_refs_json and rev.evidence_refs_json != "[]":
+        return [str(x) for x in _parse_json_list(rev.evidence_refs_json)]
+    if rev.evidence_sha256:
+        return [str(x) for x in _parse_json_list(rev.evidence_refs_json)]
+    return [str(x) for x in _parse_json_list(proposal.evidence_refs_json)]
+
+
+def _revision_field_pairs(
+    rev: DistillationRevision, proposal: DistillationProposal
+) -> list[dict[str, Any]]:
+    if rev.evidence_sha256:
+        return [x for x in _parse_json_list(rev.field_pairs_json) if isinstance(x, dict)]
+    return [x for x in _parse_json_list(proposal.field_pairs_json) if isinstance(x, dict)]
+
+
+def _revision_ambiguities(
+    rev: DistillationRevision, proposal: DistillationProposal
+) -> list[dict[str, Any]]:
+    if rev.evidence_sha256:
+        return [x for x in _parse_json_list(rev.ambiguous_candidates_json) if isinstance(x, dict)]
+    return [x for x in _parse_json_list(proposal.ambiguous_candidates_json) if isinstance(x, dict)]
+
+
+def _revision_clarifications(
+    rev: DistillationRevision, proposal: DistillationProposal
+) -> dict[str, str]:
+    if rev.evidence_sha256:
+        return {str(k): str(v) for k, v in _parse_json_dict(rev.clarifications_json).items()}
+    return {str(k): str(v) for k, v in _parse_json_dict(proposal.clarifications_json).items()}
 
 
 def _build_proposal_summary(
@@ -502,7 +694,34 @@ def _build_proposal_summary(
 ) -> DistillationProposalSummary:
     files = _parse_json_list(latest_revision.files_json)
     base_commits = _parse_json_dict(latest_revision.base_commits_json)
-    affected_metrics = [str(m) for m in _parse_json_list(proposal.affected_metrics_json)]
+    impact_summary = _parse_json_dict(latest_revision.impact_summary_json)
+    affected_metrics = [
+        str(m)
+        for m in (
+            impact_summary.get("affected_metrics")
+            if isinstance(impact_summary.get("affected_metrics"), list)
+            else _parse_json_list(proposal.affected_metrics_json)
+        )
+    ]
+    ev_refs = _revision_evidence_refs(latest_revision, proposal)
+    ev_items = [
+        x for x in _parse_json_list(latest_revision.evidence_items_json) if isinstance(x, dict)
+    ]
+    pending_items = [
+        x for x in _parse_json_list(latest_revision.pending_items_json) if isinstance(x, dict)
+    ]
+    conflicts = [x for x in _parse_json_list(latest_revision.conflicts_json) if isinstance(x, dict)]
+    ambiguities = _revision_ambiguities(latest_revision, proposal)
+    clarifications = _revision_clarifications(latest_revision, proposal)
+    blocking, open_conf, unresolved_pend, unresolved_ambs, _ = _compute_blocking_counts(
+        source=proposal.source,
+        evidence_refs=ev_refs,
+        evidence_items=ev_items,
+        pending_items=pending_items,
+        conflicts=conflicts,
+        ambiguities=ambiguities,
+        clarifications=clarifications,
+    )
     return DistillationProposalSummary(
         proposal_id=proposal.proposal_id,
         project_id=proposal.project_id,
@@ -512,12 +731,22 @@ def _build_proposal_summary(
         title=proposal.title,
         summary=proposal.summary,
         linked_draft_id=proposal.linked_draft_id,
+        manifest_version=latest_revision.manifest_version or MANIFEST_ALGORITHM_VERSION,
         manifest_sha256=latest_revision.manifest_sha256,
+        base_c_commit=latest_revision.base_c_commit,
+        a_snapshot_ref=latest_revision.a_snapshot_ref,
+        b_snapshot_ref=latest_revision.b_snapshot_ref,
+        config_version=latest_revision.config_version,
+        evidence_sha256=latest_revision.evidence_sha256,
         base_commits=base_commits,
         file_count=len(files),
         file_paths=[str(f.get("file_path", "")) for f in files if isinstance(f, dict)],
         affected_metrics=affected_metrics,
-        unresolved_ambiguities_count=_count_unresolved(proposal),
+        unresolved_ambiguities_count=unresolved_ambs,
+        blocking_count=blocking,
+        open_conflicts_count=open_conf,
+        unresolved_pending_count=unresolved_pend,
+        legacy_source_manifest_sha256=latest_revision.legacy_source_manifest_sha256,
         created_by_user_id=proposal.created_by_user_id,
         created_by_username=proposal.created_by_username,
         approved_revision=proposal.approved_revision,
@@ -564,20 +793,31 @@ def _build_proposal_detail(
     raw_files = _parse_json_list(latest.files_json)
     return DistillationProposalDetail(
         **summary.model_dump(),
-        evidence_refs=[str(x) for x in _parse_json_list(proposal.evidence_refs_json)],
-        field_pairs=[x for x in _parse_json_list(proposal.field_pairs_json) if isinstance(x, dict)],
-        ambiguous_candidates=[
-            x for x in _parse_json_list(proposal.ambiguous_candidates_json) if isinstance(x, dict)
+        evidence_refs=_revision_evidence_refs(latest, proposal),
+        evidence_items=[
+            x for x in _parse_json_list(latest.evidence_items_json) if isinstance(x, dict)
         ],
-        clarifications={
-            str(k): str(v) for k, v in _parse_json_dict(proposal.clarifications_json).items()
-        },
+        pending_items=[
+            x for x in _parse_json_list(latest.pending_items_json) if isinstance(x, dict)
+        ],
+        conflicts=[x for x in _parse_json_list(latest.conflicts_json) if isinstance(x, dict)],
+        impact_summary=_parse_json_dict(latest.impact_summary_json),
+        decision_rationale=latest.decision_rationale or "",
+        field_pairs=_revision_field_pairs(latest, proposal),
+        ambiguous_candidates=_revision_ambiguities(latest, proposal),
+        clarifications=_revision_clarifications(latest, proposal),
         files=[ProposalFileSnapshot(**f) for f in raw_files if isinstance(f, dict)],
         revisions=[
             ProposalRevisionSummary(
                 revision_id=r.revision_id,
                 revision=r.revision,
                 manifest_sha256=r.manifest_sha256,
+                manifest_version=r.manifest_version or MANIFEST_ALGORITHM_VERSION,
+                base_c_commit=r.base_c_commit,
+                a_snapshot_ref=r.a_snapshot_ref,
+                b_snapshot_ref=r.b_snapshot_ref,
+                config_version=r.config_version,
+                evidence_sha256=r.evidence_sha256,
                 base_commits=_parse_json_dict(r.base_commits_json),
                 summary_note=r.summary_note,
                 edited_by_user_id=r.edited_by_user_id,
@@ -595,6 +835,9 @@ def _build_proposal_detail(
                 reviewer_username=d.reviewer_username,
                 comment=d.comment,
                 manifest_sha256=d.manifest_sha256,
+                manifest_version=d.manifest_version or MANIFEST_ALGORITHM_VERSION,
+                evidence_sha256=d.evidence_sha256,
+                base_c_commit=d.base_c_commit,
                 base_commits=_parse_json_dict(d.base_commits_json),
                 created_at=_format_utc(d.created_at),
             )
@@ -623,7 +866,8 @@ def register_manual_zone_c_draft_proposal(
     diff_text: str,
     commit_message: str | None,
 ) -> None:
-    """Register an S11 manual review proposal inside S06 draft creation transaction."""
+    """Register an S11 manual review proposal with frozen snapshots inside S06 draft tx."""
+    ctx = _resolve_frozen_project_context(session, project)
     file_entry = {
         "file_path": file_path,
         "operation": operation,
@@ -637,16 +881,40 @@ def register_manual_zone_c_draft_proposal(
     }
     base_commits = {file_path: base_commit}
     manifest_sha256 = _compute_manifest_sha256([file_entry])
-    combined_peers = {**_load_peer_docs(session, project.project_id), file_path: structured_doc}
-    affected_metrics = _compute_affected_metrics(
-        files=[file_entry],
-        combined_peers=combined_peers,
+    baseline = _load_baseline_file_records(session, project.project_id)
+    overlay_res = validate_zone_c_batch_overlay(
+        baseline_files=baseline,
+        project_type=project.project_type,
+        changes=[
+            BatchFileChangeInput(
+                file_path=file_path,
+                operation=operation,
+                yaml_content=canonical_yaml,
+                structured_doc=structured_doc,
+            )
+        ],
+    )
+    impact_summary = overlay_res.impact_summary if overlay_res.valid else {}
+    affected_metrics = list(impact_summary.get("affected_metrics") or [])
+    evidence_sha256 = _compute_evidence_sha256(
+        a_snapshot_ref=ctx["a_snapshot_ref"],
+        b_snapshot_ref=ctx["b_snapshot_ref"],
+        config_version=ctx["config_version"],
+        evidence_refs=[],
+        evidence_items=[],
+        pending_items=[],
+        conflicts=[],
+        field_pairs=[],
+        ambiguous_candidates=[],
+        clarifications={},
+        decision_rationale="",
     )
     fingerprint = _compute_evidence_fingerprint(
         source="manual",
         evidence_refs=[],
         field_pairs=[],
         manifest_sha256=manifest_sha256,
+        evidence_sha256=evidence_sha256,
     )
     title = commit_message.strip() if commit_message and commit_message.strip() else file_path
     proposal = DistillationProposal(
@@ -675,8 +943,23 @@ def register_manual_zone_c_draft_proposal(
         project_id=project.project_id,
         revision=1,
         manifest_sha256=manifest_sha256,
+        manifest_version=MANIFEST_ALGORITHM_VERSION,
+        base_c_commit=ctx["base_c_commit"],
+        a_snapshot_ref=ctx["a_snapshot_ref"],
+        b_snapshot_ref=ctx["b_snapshot_ref"],
+        config_version=ctx["config_version"],
         base_commits_json=json.dumps(base_commits, sort_keys=True),
         files_json=json.dumps([file_entry], ensure_ascii=False),
+        evidence_refs_json="[]",
+        evidence_items_json="[]",
+        evidence_sha256=evidence_sha256,
+        pending_items_json="[]",
+        conflicts_json="[]",
+        impact_summary_json=json.dumps(impact_summary, ensure_ascii=False),
+        field_pairs_json="[]",
+        ambiguous_candidates_json="[]",
+        clarifications_json="{}",
+        decision_rationale="",
         summary_note="Initial manual draft from Zone C editor",
         edited_by_user_id=actor.user.user_id,
         edited_by_username=actor.user.username,
@@ -752,7 +1035,7 @@ def get_distillation_item(
     proposal_id: str,
     actor: SessionData,
 ) -> DistillationProposalDetail:
-    """Return full proposal details including diffs, manifest hash, base commits, and history."""
+    """Return full proposal details including diffs, frozen snapshots, and review history."""
     require_permission(actor, "distill:manage", project_id=project_id)
     with create_session_factory(engine)() as session:
         _require_project(session, project_id)
@@ -771,6 +1054,211 @@ def get_distillation_item(
         return _build_proposal_detail(session, proposal)
 
 
+def get_distillation_revision(
+    engine: Engine,
+    *,
+    project_id: str,
+    proposal_id: str,
+    revision: int,
+    actor: SessionData,
+) -> DistillationRevisionDetail:
+    """Read an immutable historical or current revision with its exact frozen evidence."""
+    require_permission(actor, "distill:manage", project_id=project_id)
+    with create_session_factory(engine)() as session:
+        _require_project(session, project_id)
+        proposal = session.scalar(
+            select(DistillationProposal).where(
+                DistillationProposal.proposal_id == proposal_id,
+                DistillationProposal.project_id == project_id,
+            )
+        )
+        if proposal is None:
+            raise AppError(
+                status_code=404,
+                code="DISTILL_PROPOSAL_NOT_FOUND",
+                message="Distillation proposal not found",
+            )
+        rev = session.scalar(
+            select(DistillationRevision).where(
+                DistillationRevision.proposal_id == proposal_id,
+                DistillationRevision.revision == revision,
+            )
+        )
+        if rev is None:
+            raise AppError(
+                status_code=404,
+                code="DISTILL_REVISION_NOT_FOUND",
+                message=f"Revision {revision} not found for proposal '{proposal_id}'",
+            )
+        raw_files = _parse_json_list(rev.files_json)
+        return DistillationRevisionDetail(
+            proposal_id=proposal_id,
+            project_id=project_id,
+            revision_id=rev.revision_id,
+            revision=rev.revision,
+            manifest_version=rev.manifest_version or MANIFEST_ALGORITHM_VERSION,
+            manifest_sha256=rev.manifest_sha256,
+            base_c_commit=rev.base_c_commit,
+            a_snapshot_ref=rev.a_snapshot_ref,
+            b_snapshot_ref=rev.b_snapshot_ref,
+            config_version=rev.config_version,
+            evidence_sha256=rev.evidence_sha256,
+            base_commits=_parse_json_dict(rev.base_commits_json),
+            files=[ProposalFileSnapshot(**f) for f in raw_files if isinstance(f, dict)],
+            evidence_refs=_revision_evidence_refs(rev, proposal),
+            evidence_items=[
+                x for x in _parse_json_list(rev.evidence_items_json) if isinstance(x, dict)
+            ],
+            pending_items=[
+                x for x in _parse_json_list(rev.pending_items_json) if isinstance(x, dict)
+            ],
+            conflicts=[x for x in _parse_json_list(rev.conflicts_json) if isinstance(x, dict)],
+            impact_summary=_parse_json_dict(rev.impact_summary_json),
+            field_pairs=_revision_field_pairs(rev, proposal),
+            ambiguous_candidates=_revision_ambiguities(rev, proposal),
+            clarifications=_revision_clarifications(rev, proposal),
+            decision_rationale=rev.decision_rationale or "",
+            legacy_source_manifest_sha256=rev.legacy_source_manifest_sha256,
+            summary_note=rev.summary_note,
+            edited_by_user_id=rev.edited_by_user_id,
+            edited_by_username=rev.edited_by_username,
+            created_at=_format_utc(rev.created_at),
+        )
+
+
+def _create_frozen_proposal_record(
+    session: Session,
+    *,
+    project: Project,
+    actor: SessionData,
+    request_id: str,
+    ts: datetime,
+    source: str,
+    title: str,
+    summary: str,
+    prepared_files: list[dict[str, Any]],
+    base_commits: dict[str, str | None],
+    manifest_sha256: str,
+    impact_summary: dict[str, Any],
+    evidence_refs: list[str],
+    evidence_items: list[dict[str, Any]],
+    pending_items: list[dict[str, Any]],
+    conflicts: list[dict[str, Any]],
+    field_pairs: list[dict[str, Any]],
+    ambiguities: list[dict[str, Any]],
+    clarifications: dict[str, str],
+    decision_rationale: str,
+    legacy_source_manifest_sha256: str | None = None,
+    summary_note: str = "Initial proposal revision",
+) -> DistillationProposalDetail:
+    ctx = _resolve_frozen_project_context(session, project)
+    evidence_sha256 = _compute_evidence_sha256(
+        a_snapshot_ref=ctx["a_snapshot_ref"],
+        b_snapshot_ref=ctx["b_snapshot_ref"],
+        config_version=ctx["config_version"],
+        evidence_refs=evidence_refs,
+        evidence_items=evidence_items,
+        pending_items=pending_items,
+        conflicts=conflicts,
+        field_pairs=field_pairs,
+        ambiguous_candidates=ambiguities,
+        clarifications=clarifications,
+        decision_rationale=decision_rationale,
+    )
+    fingerprint = _compute_evidence_fingerprint(
+        source=source,
+        evidence_refs=evidence_refs,
+        field_pairs=field_pairs,
+        manifest_sha256=manifest_sha256,
+        evidence_sha256=evidence_sha256,
+    )
+    rejected_dup = session.scalar(
+        select(DistillationProposal).where(
+            DistillationProposal.project_id == project.project_id,
+            DistillationProposal.source == source,
+            DistillationProposal.evidence_fingerprint == fingerprint,
+            DistillationProposal.status == "rejected",
+        )
+    )
+    if rejected_dup is not None:
+        raise AppError(
+            status_code=409,
+            code="DISTILL_DUPLICATE_REJECTED_EVIDENCE",
+            message=(
+                f"Identical evidence was already rejected in proposal "
+                f"'{rejected_dup.proposal_id}'; reopen it instead of creating a duplicate"
+            ),
+        )
+
+    affected_metrics = list(impact_summary.get("affected_metrics") or [])
+    proposal_id = f"prop_{uuid4().hex[:12]}"
+    proposal = DistillationProposal(
+        proposal_id=proposal_id,
+        project_id=project.project_id,
+        source=source,
+        status="pending_review",
+        current_revision=1,
+        title=title.strip(),
+        summary=summary.strip(),
+        linked_draft_id=None,
+        evidence_fingerprint=fingerprint,
+        evidence_refs_json=json.dumps(evidence_refs, ensure_ascii=False),
+        field_pairs_json=json.dumps(field_pairs, ensure_ascii=False),
+        affected_metrics_json=json.dumps(affected_metrics, ensure_ascii=False),
+        ambiguous_candidates_json=json.dumps(ambiguities, ensure_ascii=False),
+        clarifications_json=json.dumps(clarifications, ensure_ascii=False),
+        created_by_user_id=actor.user.user_id,
+        created_by_username=actor.user.username,
+        created_at=ts,
+        updated_at=ts,
+    )
+    revision = DistillationRevision(
+        revision_id=f"drev_{uuid4().hex[:12]}",
+        proposal_id=proposal_id,
+        project_id=project.project_id,
+        revision=1,
+        manifest_sha256=manifest_sha256,
+        manifest_version=MANIFEST_ALGORITHM_VERSION,
+        base_c_commit=ctx["base_c_commit"],
+        a_snapshot_ref=ctx["a_snapshot_ref"],
+        b_snapshot_ref=ctx["b_snapshot_ref"],
+        config_version=ctx["config_version"],
+        base_commits_json=json.dumps(base_commits, sort_keys=True),
+        files_json=json.dumps(prepared_files, ensure_ascii=False),
+        evidence_refs_json=json.dumps(evidence_refs, ensure_ascii=False),
+        evidence_items_json=json.dumps(evidence_items, ensure_ascii=False),
+        evidence_sha256=evidence_sha256,
+        pending_items_json=json.dumps(pending_items, ensure_ascii=False),
+        conflicts_json=json.dumps(conflicts, ensure_ascii=False),
+        impact_summary_json=json.dumps(impact_summary, ensure_ascii=False),
+        field_pairs_json=json.dumps(field_pairs, ensure_ascii=False),
+        ambiguous_candidates_json=json.dumps(ambiguities, ensure_ascii=False),
+        clarifications_json=json.dumps(clarifications, ensure_ascii=False),
+        decision_rationale=decision_rationale.strip(),
+        legacy_source_manifest_sha256=legacy_source_manifest_sha256,
+        summary_note=summary_note,
+        edited_by_user_id=actor.user.user_id,
+        edited_by_username=actor.user.username,
+        created_at=ts,
+    )
+    session.add(proposal)
+    session.flush()
+    session.add(revision)
+    _record_audit(
+        session,
+        action="distillation_proposal_created",
+        outcome="success",
+        request_id=request_id,
+        now=ts,
+        actor_user_id=actor.user.user_id,
+        actor_username=actor.user.username,
+        session_id=actor.session_id,
+        reason_code=f"{project.project_id}:{proposal_id}:{source}",
+    )
+    session.commit()
+    return _build_proposal_detail(session, proposal)
+
+
 def create_distillation_proposal(
     engine: Engine,
     *,
@@ -780,7 +1268,7 @@ def create_distillation_proposal(
     request_id: str,
     now: datetime | None = None,
 ) -> DistillationProposalDetail:
-    """Create a manual or b_zone_alignment review proposal without modifying Zone C files."""
+    """Create a multi-file review proposal with frozen snapshots and evidence."""
     require_permission(actor, "distill:manage", project_id=project_id)
     ts = _utc_now(now)
     with create_session_factory(engine)() as session:
@@ -792,92 +1280,122 @@ def create_distillation_proposal(
                 message="Pure knowledge projects cannot submit b_zone_alignment proposals",
             )
 
-        prepared_files, base_commits, manifest_sha256, affected_metrics = (
-            _validate_and_prepare_files(
-                session=session,
-                project=project,
-                file_inputs=payload.files,
-            )
+        prepared_files, base_commits, manifest_sha256, impact_summary = _validate_and_prepare_files(
+            session=session,
+            project=project,
+            file_inputs=payload.files,
         )
         field_pairs = [fp.model_dump() for fp in payload.field_pairs]
         ambiguities, clarifications, _unresolved = _normalize_ambiguities_and_clarifications(
             raw_ambiguities=list(payload.ambiguous_candidates),
             raw_clarifications=payload.clarifications,
         )
-        fingerprint = _compute_evidence_fingerprint(
+        return _create_frozen_proposal_record(
+            session,
+            project=project,
+            actor=actor,
+            request_id=request_id,
+            ts=ts,
             source=payload.source,
-            evidence_refs=payload.evidence_refs,
-            field_pairs=field_pairs,
+            title=payload.title,
+            summary=payload.summary,
+            prepared_files=prepared_files,
+            base_commits=base_commits,
             manifest_sha256=manifest_sha256,
+            impact_summary=impact_summary,
+            evidence_refs=list(payload.evidence_refs),
+            evidence_items=[ev.model_dump() for ev in payload.evidence_items],
+            pending_items=[pi.model_dump() for pi in payload.pending_items],
+            conflicts=[cf.model_dump() for cf in payload.conflicts],
+            field_pairs=field_pairs,
+            ambiguities=ambiguities,
+            clarifications=clarifications,
+            decision_rationale=payload.decision_rationale,
         )
-        rejected_dup = session.scalar(
-            select(DistillationProposal).where(
-                DistillationProposal.project_id == project_id,
-                DistillationProposal.source == payload.source,
-                DistillationProposal.evidence_fingerprint == fingerprint,
-                DistillationProposal.status == "rejected",
-            )
+
+
+def convert_legacy_import_to_proposal(
+    engine: Engine,
+    *,
+    project_id: str,
+    actor: SessionData,
+    payload: ConvertLegacyImportRequest,
+    request_id: str,
+    now: datetime | None = None,
+) -> DistillationProposalDetail:
+    """Convert legacy dual templates into a fresh S11 multi-file proposal with S11 manifest."""
+    require_permission(actor, "distill:manage", project_id=project_id)
+    ts = _utc_now(now)
+    with create_session_factory(engine)() as session:
+        project = _require_project(session, project_id)
+        existing_rows = list(
+            session.scalars(select(ZoneCFile).where(ZoneCFile.project_id == project_id)).all()
         )
-        if rejected_dup is not None:
+        existing_map = {r.file_path: r.yaml_content for r in existing_rows}
+        plan = build_legacy_import_plan(
+            domain=payload.domain,
+            project_type=project.project_type,
+            legacy_concepts_yaml=payload.legacy_concepts_yaml,
+            legacy_metrics_yaml=payload.legacy_metrics_yaml,
+            existing_files=existing_map,
+        )
+        if not plan.drafts:
             raise AppError(
-                status_code=409,
-                code="DISTILL_DUPLICATE_REJECTED_EVIDENCE",
+                status_code=422,
+                code="DISTILL_EMPTY_FILES",
                 message=(
-                    f"Identical evidence was already rejected in proposal "
-                    f"'{rejected_dup.proposal_id}'; reopen it instead of creating a duplicate"
+                    "Legacy import contains no effective changes after filtering unchanged files"
                 ),
             )
 
-        proposal_id = f"prop_{uuid4().hex[:12]}"
-        proposal = DistillationProposal(
-            proposal_id=proposal_id,
-            project_id=project_id,
-            source=payload.source,
-            status="pending_review",
-            current_revision=1,
-            title=payload.title.strip(),
-            summary=payload.summary.strip(),
-            linked_draft_id=None,
-            evidence_fingerprint=fingerprint,
-            evidence_refs_json=json.dumps(payload.evidence_refs, ensure_ascii=False),
-            field_pairs_json=json.dumps(field_pairs, ensure_ascii=False),
-            affected_metrics_json=json.dumps(affected_metrics, ensure_ascii=False),
-            ambiguous_candidates_json=json.dumps(ambiguities, ensure_ascii=False),
-            clarifications_json=json.dumps(clarifications, ensure_ascii=False),
-            created_by_user_id=actor.user.user_id,
-            created_by_username=actor.user.username,
-            created_at=ts,
-            updated_at=ts,
+        file_inputs = [
+            FileChangeInput(
+                file_path=d.file_path,
+                operation="update" if d.operation == "update" else "create",
+                yaml_content=d.yaml_content,
+            )
+            for d in plan.drafts
+        ]
+        prepared_files, base_commits, manifest_sha256, impact_summary = _validate_and_prepare_files(
+            session=session,
+            project=project,
+            file_inputs=file_inputs,
         )
-        revision = DistillationRevision(
-            revision_id=f"drev_{uuid4().hex[:12]}",
-            proposal_id=proposal_id,
-            project_id=project_id,
-            revision=1,
-            manifest_sha256=manifest_sha256,
-            base_commits_json=json.dumps(base_commits, sort_keys=True),
-            files_json=json.dumps(prepared_files, ensure_ascii=False),
-            summary_note="Initial proposal revision",
-            edited_by_user_id=actor.user.user_id,
-            edited_by_username=actor.user.username,
-            created_at=ts,
-        )
-        session.add(proposal)
-        session.flush()
-        session.add(revision)
-        _record_audit(
+        pending_items = [
+            {
+                "item_id": f"leg_{idx + 1}",
+                "target_ref": item.target_ref,
+                "description": f"[{item.category}] {item.reason}",
+                "required": True,
+                "status": "UNRESOLVED",
+                "resolution_note": "",
+            }
+            for idx, item in enumerate(plan.review_items)
+        ]
+        return _create_frozen_proposal_record(
             session,
-            action="distillation_proposal_created",
-            outcome="success",
+            project=project,
+            actor=actor,
             request_id=request_id,
-            now=ts,
-            actor_user_id=actor.user.user_id,
-            actor_username=actor.user.username,
-            session_id=actor.session_id,
-            reason_code=f"{project_id}:{proposal_id}:{payload.source}",
+            ts=ts,
+            source="manual",
+            title=payload.title,
+            summary=payload.summary or f"Converted from legacy import ({payload.domain})",
+            prepared_files=prepared_files,
+            base_commits=base_commits,
+            manifest_sha256=manifest_sha256,
+            impact_summary=impact_summary,
+            evidence_refs=list(payload.evidence_refs),
+            evidence_items=[ev.model_dump() for ev in payload.evidence_items],
+            pending_items=pending_items,
+            conflicts=[],
+            field_pairs=[],
+            ambiguities=[],
+            clarifications={},
+            decision_rationale="",
+            legacy_source_manifest_sha256=plan.batch_manifest_sha256,
+            summary_note="Converted legacy import plan to verified S11 manifest v1",
         )
-        session.commit()
-        return _build_proposal_detail(session, proposal)
 
 
 def patch_distillation_draft(
@@ -890,7 +1408,7 @@ def patch_distillation_draft(
     request_id: str,
     now: datetime | None = None,
 ) -> DistillationProposalDetail:
-    """Edit files or clarifications in review workbench, bump revision, and clear approval."""
+    """Save edited files or frozen evidence/conflicts, bumping revision & invalidating approval."""
     require_permission(actor, "distill:manage", project_id=project_id)
     ts = _utc_now(now)
     with create_session_factory(engine)() as session:
@@ -937,7 +1455,7 @@ def patch_distillation_draft(
                     code="DISTILL_EMPTY_FILES",
                     message="Revision must include at least one file change",
                 )
-            prepared_files, base_commits, manifest_sha256, affected_metrics = (
+            prepared_files, base_commits, manifest_sha256, impact_summary = (
                 _validate_and_prepare_files(
                     session=session,
                     project=project,
@@ -946,7 +1464,7 @@ def patch_distillation_draft(
             )
         else:
             existing_files_raw = _parse_json_list(current_rev.files_json)
-            prepared_files, base_commits, manifest_sha256, affected_metrics = (
+            prepared_files, base_commits, manifest_sha256, impact_summary = (
                 _validate_and_prepare_files(
                     session=session,
                     project=project,
@@ -962,20 +1480,67 @@ def patch_distillation_draft(
                 )
             )
 
-        merged_clarifications = _parse_json_dict(proposal.clarifications_json)
+        ev_refs = (
+            list(payload.evidence_refs)
+            if payload.evidence_refs is not None
+            else _revision_evidence_refs(current_rev, proposal)
+        )
+        ev_items = (
+            [ev.model_dump() for ev in payload.evidence_items]
+            if payload.evidence_items is not None
+            else [
+                x for x in _parse_json_list(current_rev.evidence_items_json) if isinstance(x, dict)
+            ]
+        )
+        pending_items = (
+            [pi.model_dump() for pi in payload.pending_items]
+            if payload.pending_items is not None
+            else [
+                x for x in _parse_json_list(current_rev.pending_items_json) if isinstance(x, dict)
+            ]
+        )
+        conflicts = (
+            [cf.model_dump() for cf in payload.conflicts]
+            if payload.conflicts is not None
+            else [x for x in _parse_json_list(current_rev.conflicts_json) if isinstance(x, dict)]
+        )
+        rationale = (
+            payload.decision_rationale.strip()
+            if payload.decision_rationale is not None
+            else (current_rev.decision_rationale or "")
+        )
+
+        merged_clarifications = _revision_clarifications(current_rev, proposal)
         if payload.clarifications is not None:
             merged_clarifications = {**merged_clarifications, **payload.clarifications}
         ambiguities, clean_clarifications, _unresolved = _normalize_ambiguities_and_clarifications(
-            raw_ambiguities=_parse_json_list(proposal.ambiguous_candidates_json),
+            raw_ambiguities=_revision_ambiguities(current_rev, proposal),
             raw_clarifications={str(k): str(v) for k, v in merged_clarifications.items()},
         )
         field_pairs = (
             [fp.model_dump() for fp in payload.field_pairs]
             if payload.field_pairs is not None
-            else _parse_json_list(proposal.field_pairs_json)
+            else _revision_field_pairs(current_rev, proposal)
+        )
+
+        ctx = _resolve_frozen_project_context(session, project)
+        evidence_sha256 = _compute_evidence_sha256(
+            a_snapshot_ref=ctx["a_snapshot_ref"],
+            b_snapshot_ref=ctx["b_snapshot_ref"],
+            config_version=ctx["config_version"],
+            evidence_refs=ev_refs,
+            evidence_items=ev_items,
+            pending_items=pending_items,
+            conflicts=conflicts,
+            field_pairs=field_pairs,
+            ambiguous_candidates=ambiguities,
+            clarifications=clean_clarifications,
+            decision_rationale=rationale,
         )
 
         next_revision = proposal.current_revision + 1
+        affected_metrics = list(impact_summary.get("affected_metrics") or [])
+
         proposal.current_revision = next_revision
         proposal.status = "pending_review"
         proposal.approved_revision = None
@@ -991,15 +1556,17 @@ def patch_distillation_draft(
             proposal.title = payload.title.strip()
         if payload.summary is not None:
             proposal.summary = payload.summary.strip()
+        proposal.evidence_refs_json = json.dumps(ev_refs, ensure_ascii=False)
         proposal.affected_metrics_json = json.dumps(affected_metrics, ensure_ascii=False)
         proposal.field_pairs_json = json.dumps(field_pairs, ensure_ascii=False)
         proposal.ambiguous_candidates_json = json.dumps(ambiguities, ensure_ascii=False)
         proposal.clarifications_json = json.dumps(clean_clarifications, ensure_ascii=False)
         proposal.evidence_fingerprint = _compute_evidence_fingerprint(
             source=proposal.source,
-            evidence_refs=[str(x) for x in _parse_json_list(proposal.evidence_refs_json)],
+            evidence_refs=ev_refs,
             field_pairs=[x for x in field_pairs if isinstance(x, dict)],
             manifest_sha256=manifest_sha256,
+            evidence_sha256=evidence_sha256,
         )
         proposal.updated_at = ts
 
@@ -1009,8 +1576,24 @@ def patch_distillation_draft(
             project_id=project_id,
             revision=next_revision,
             manifest_sha256=manifest_sha256,
+            manifest_version=MANIFEST_ALGORITHM_VERSION,
+            base_c_commit=ctx["base_c_commit"],
+            a_snapshot_ref=ctx["a_snapshot_ref"],
+            b_snapshot_ref=ctx["b_snapshot_ref"],
+            config_version=ctx["config_version"],
             base_commits_json=json.dumps(base_commits, sort_keys=True),
             files_json=json.dumps(prepared_files, ensure_ascii=False),
+            evidence_refs_json=json.dumps(ev_refs, ensure_ascii=False),
+            evidence_items_json=json.dumps(ev_items, ensure_ascii=False),
+            evidence_sha256=evidence_sha256,
+            pending_items_json=json.dumps(pending_items, ensure_ascii=False),
+            conflicts_json=json.dumps(conflicts, ensure_ascii=False),
+            impact_summary_json=json.dumps(impact_summary, ensure_ascii=False),
+            field_pairs_json=json.dumps(field_pairs, ensure_ascii=False),
+            ambiguous_candidates_json=json.dumps(ambiguities, ensure_ascii=False),
+            clarifications_json=json.dumps(clean_clarifications, ensure_ascii=False),
+            decision_rationale=rationale,
+            legacy_source_manifest_sha256=current_rev.legacy_source_manifest_sha256,
             summary_note=payload.summary_note.strip() or f"Draft edited at rev {next_revision}",
             edited_by_user_id=actor.user.user_id,
             edited_by_username=actor.user.username,
@@ -1018,15 +1601,19 @@ def patch_distillation_draft(
         )
         session.add(new_rev)
 
-        if proposal.linked_draft_id and len(prepared_files) == 1:
+        if proposal.linked_draft_id:
             linked_draft = session.get(ZoneCDraft, proposal.linked_draft_id)
             if linked_draft is not None:
-                f0 = prepared_files[0]
                 linked_draft.revision = next_revision
-                linked_draft.yaml_content = f0["yaml_content"]
-                linked_draft.content_sha256 = f0["content_sha256"]
-                linked_draft.diff_text = f0["diff_text"]
-                linked_draft.status = "pending_review"
+                if len(prepared_files) == 1:
+                    f0 = prepared_files[0]
+                    linked_draft.yaml_content = f0["yaml_content"]
+                    linked_draft.content_sha256 = f0["content_sha256"]
+                    linked_draft.diff_text = f0["diff_text"]
+                    linked_draft.status = "pending_review"
+                else:
+                    # Single-file draft expanded into multi-file revision cannot use single PUT.
+                    linked_draft.status = "superseded_by_multifile"
                 linked_draft.updated_at = ts
 
         _record_audit(
@@ -1058,7 +1645,7 @@ def decide_distillation_item(
     require_permission(actor, "distill:manage", project_id=project_id)
     ts = _utc_now(now)
     with create_session_factory(engine)() as session:
-        _require_project(session, project_id)
+        project = _require_project(session, project_id)
         proposal = session.scalar(
             select(DistillationProposal).where(
                 DistillationProposal.proposal_id == proposal_id,
@@ -1107,7 +1694,16 @@ def decide_distillation_item(
             raise AppError(
                 status_code=409,
                 code="MANIFEST_HASH_MISMATCH",
-                message="Manifest hash mismatch: draft files changed since review loaded",
+                message="Manifest hash mismatch: draft files or format differ from current rev",
+            )
+        if (
+            payload.expected_evidence_sha256 is not None
+            and payload.expected_evidence_sha256 != current_rev.evidence_sha256
+        ):
+            raise AppError(
+                status_code=409,
+                code="EVIDENCE_HASH_MISMATCH",
+                message="Evidence hash mismatch: frozen evidence changed since review loaded",
             )
 
         if payload.action == "approve":
@@ -1117,6 +1713,27 @@ def decide_distillation_item(
                     code="DISTILL_MANIFEST_REQUIRED",
                     message="Approval requires expected_manifest_sha256",
                 )
+            if not current_rev.base_c_commit or not current_rev.evidence_sha256:
+                raise AppError(
+                    status_code=409,
+                    code="BASELINE_REAPPROVAL_REQUIRED",
+                    message=(
+                        "Historical revision lacks verifiable frozen baseline; "
+                        "save a new revision and re-review"
+                    ),
+                )
+
+            live_ctx = _resolve_frozen_project_context(session, project)
+            if live_ctx["base_c_commit"] != current_rev.base_c_commit:
+                raise AppError(
+                    status_code=409,
+                    code="BASE_COMMIT_STALE",
+                    message=(
+                        f"Project Zone C HEAD drifted from '{current_rev.base_c_commit}' "
+                        f"to '{live_ctx['base_c_commit']}'"
+                    ),
+                )
+
             recorded_base_commits = _parse_json_dict(current_rev.base_commits_json)
             if recorded_base_commits:
                 current_files = {
@@ -1140,7 +1757,45 @@ def decide_distillation_item(
                             ),
                         )
 
-            if proposal.source == "b_zone_alignment" and _count_unresolved(proposal) > 0:
+            ev_refs = _revision_evidence_refs(current_rev, proposal)
+            ev_items = [
+                x for x in _parse_json_list(current_rev.evidence_items_json) if isinstance(x, dict)
+            ]
+            pending_items = [
+                x for x in _parse_json_list(current_rev.pending_items_json) if isinstance(x, dict)
+            ]
+            conflicts = [
+                x for x in _parse_json_list(current_rev.conflicts_json) if isinstance(x, dict)
+            ]
+            ambiguities = _revision_ambiguities(current_rev, proposal)
+            clarifications = _revision_clarifications(current_rev, proposal)
+
+            _, open_conf, unresolved_pend, unresolved_ambs, missing_ev = _compute_blocking_counts(
+                source=proposal.source,
+                evidence_refs=ev_refs,
+                evidence_items=ev_items,
+                pending_items=pending_items,
+                conflicts=conflicts,
+                ambiguities=ambiguities,
+                clarifications=clarifications,
+            )
+            if open_conf > 0:
+                raise AppError(
+                    status_code=409,
+                    code="DISTILL_CONFLICT_UNRESOLVED",
+                    message=(
+                        "Open evidence conflicts must be resolved with rationale before approve"
+                    ),
+                )
+            if unresolved_pend > 0:
+                raise AppError(
+                    status_code=409,
+                    code="DISTILL_BLOCKING_ITEMS_UNRESOLVED",
+                    message=(
+                        "Unresolved required verification items block approval until RESOLVED"
+                    ),
+                )
+            if unresolved_ambs > 0:
                 raise AppError(
                     status_code=409,
                     code="CLARIFICATION_REQUIRED",
@@ -1149,6 +1804,27 @@ def decide_distillation_item(
                         "approving this proposal"
                     ),
                 )
+            if missing_ev > 0:
+                raise AppError(
+                    status_code=409,
+                    code="DISTILL_EVIDENCE_REQUIRED",
+                    message="Generated proposals require traceable evidence before approval",
+                )
+
+            # Re-verify full-tree overlay right before recording approval.
+            raw_files = [f for f in _parse_json_list(current_rev.files_json) if isinstance(f, dict)]
+            _validate_and_prepare_files(
+                session=session,
+                project=project,
+                file_inputs=[
+                    FileChangeInput(
+                        file_path=f["file_path"],
+                        operation=f.get("operation", "update"),
+                        yaml_content=f["yaml_content"],
+                    )
+                    for f in raw_files
+                ],
+            )
 
             proposal.status = "approved"
             proposal.approved_revision = proposal.current_revision
@@ -1176,6 +1852,9 @@ def decide_distillation_item(
             reviewer_username=actor.user.username,
             comment=payload.comment.strip(),
             manifest_sha256=current_rev.manifest_sha256,
+            manifest_version=current_rev.manifest_version or MANIFEST_ALGORITHM_VERSION,
+            evidence_sha256=current_rev.evidence_sha256,
+            base_c_commit=current_rev.base_c_commit,
             base_commits_json=current_rev.base_commits_json,
             created_at=ts,
         )
@@ -1183,7 +1862,7 @@ def decide_distillation_item(
 
         if proposal.linked_draft_id:
             linked_draft = session.get(ZoneCDraft, proposal.linked_draft_id)
-            if linked_draft is not None:
+            if linked_draft is not None and linked_draft.status != "superseded_by_multifile":
                 linked_draft.status = proposal.status
                 linked_draft.updated_at = ts
 
@@ -1282,8 +1961,24 @@ def reopen_distillation_item(
             project_id=project_id,
             revision=next_revision,
             manifest_sha256=current_rev.manifest_sha256,
+            manifest_version=current_rev.manifest_version or MANIFEST_ALGORITHM_VERSION,
+            base_c_commit=current_rev.base_c_commit,
+            a_snapshot_ref=current_rev.a_snapshot_ref,
+            b_snapshot_ref=current_rev.b_snapshot_ref,
+            config_version=current_rev.config_version,
             base_commits_json=current_rev.base_commits_json,
             files_json=current_rev.files_json,
+            evidence_refs_json=current_rev.evidence_refs_json,
+            evidence_items_json=current_rev.evidence_items_json,
+            evidence_sha256=current_rev.evidence_sha256,
+            pending_items_json=current_rev.pending_items_json,
+            conflicts_json=current_rev.conflicts_json,
+            impact_summary_json=current_rev.impact_summary_json,
+            field_pairs_json=current_rev.field_pairs_json,
+            ambiguous_candidates_json=current_rev.ambiguous_candidates_json,
+            clarifications_json=current_rev.clarifications_json,
+            decision_rationale=current_rev.decision_rationale,
+            legacy_source_manifest_sha256=current_rev.legacy_source_manifest_sha256,
             summary_note=payload.comment.strip() or f"Reopened from rev {prior_rev_num}",
             edited_by_user_id=actor.user.user_id,
             edited_by_username=actor.user.username,
@@ -1299,6 +1994,9 @@ def reopen_distillation_item(
             reviewer_username=actor.user.username,
             comment=payload.comment.strip(),
             manifest_sha256=current_rev.manifest_sha256,
+            manifest_version=current_rev.manifest_version or MANIFEST_ALGORITHM_VERSION,
+            evidence_sha256=current_rev.evidence_sha256,
+            base_c_commit=current_rev.base_c_commit,
             base_commits_json=current_rev.base_commits_json,
             created_at=ts,
         )
@@ -1307,7 +2005,7 @@ def reopen_distillation_item(
 
         if proposal.linked_draft_id:
             linked_draft = session.get(ZoneCDraft, proposal.linked_draft_id)
-            if linked_draft is not None:
+            if linked_draft is not None and linked_draft.status != "superseded_by_multifile":
                 linked_draft.revision = next_revision
                 linked_draft.status = "pending_review"
                 linked_draft.updated_at = ts

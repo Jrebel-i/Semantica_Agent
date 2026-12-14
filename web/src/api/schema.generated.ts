@@ -580,6 +580,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/distillation/{project_id}/items/{proposal_id}/revisions/{revision}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Distillation Queue Item Revision
+         * @description Inspect exact immutable files, evidence, and impact frozen at a given revision.
+         */
+        get: operations["get_distillation_queue_item_revision_api_v1_distillation__project_id__items__proposal_id__revisions__revision__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/distillation/{project_id}/proposals": {
         parameters: {
             query?: never;
@@ -594,6 +614,26 @@ export interface paths {
          * @description Create a manual or b_zone_alignment review proposal.
          */
         post: operations["post_distillation_proposal_api_v1_distillation__project_id__proposals_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/distillation/{project_id}/proposals/from-legacy-import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Distillation Convert Legacy Import
+         * @description Convert legacy dual-template YAML into a verified multi-file S11 proposal.
+         */
+        post: operations["post_distillation_convert_legacy_import_api_v1_distillation__project_id__proposals_from_legacy_import_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -982,6 +1022,26 @@ export interface paths {
          * @description Validate YAML or form payload strictly and return canonical conversions.
          */
         post: operations["post_knowledge_zone_c_validate_api_v1_knowledge__project_id__zone_c_validate_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/knowledge/{project_id}/zone-c/validate-batch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Knowledge Zone C Validate Batch
+         * @description Validate a complete Zone C change batch over committed or fixed baseline trees.
+         */
+        post: operations["post_knowledge_zone_c_validate_batch_api_v1_knowledge__project_id__zone_c_validate_batch_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1840,6 +1900,18 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[DistillationRevisionDetail] */
+        ApiEnvelope_DistillationRevisionDetail_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["DistillationRevisionDetail"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[DtbPullBatchItem] */
         ApiEnvelope_DtbPullBatchItem_: {
             /** Code */
@@ -2248,6 +2320,18 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[ValidateZoneCBatchData] */
+        ApiEnvelope_ValidateZoneCBatchData_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["ValidateZoneCBatchData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[ValidateZoneCData] */
         ApiEnvelope_ValidateZoneCData_: {
             /** Code */
@@ -2441,6 +2525,45 @@ export interface components {
             trace_id?: string | null;
         };
         /**
+         * BatchFileSummaryModel
+         * @description Summary of one canonicalized batch entry with per-file baseline.
+         */
+        BatchFileSummaryModel: {
+            /** Base Commit */
+            base_commit: string | null;
+            /** Content Sha256 */
+            content_sha256: string;
+            /** File Path */
+            file_path: string;
+            /** Layer */
+            layer: string;
+            /** Operation */
+            operation: string;
+            /** Template Version */
+            template_version: number;
+        };
+        /**
+         * BatchIssueModel
+         * @description Cross-file validation diagnostic including unedited downstream file location.
+         */
+        BatchIssueModel: {
+            /** Code */
+            code: string;
+            /** File Path */
+            file_path: string;
+            /** Message */
+            message: string;
+            /** Path */
+            path: string;
+            /** Target Ref */
+            target_ref?: string | null;
+            /**
+             * Unedited Downstream
+             * @default false
+             */
+            unedited_downstream: boolean;
+        };
+        /**
          * BindDtbDevKeyInput
          * @description Payload for PUT /api/v1/me/credentials/dtb-dev-key.
          */
@@ -2546,6 +2669,58 @@ export interface components {
             old_password: string;
         };
         /**
+         * ConflictSide
+         * @description One side of an evidence conflict with document version, line range, and scope.
+         */
+        ConflictSide: {
+            /** Claim */
+            claim: string;
+            /** Doc Id */
+            doc_id?: string | null;
+            /**
+             * Effective Window
+             * @default
+             */
+            effective_window: string;
+            /** Lines */
+            lines?: string | null;
+            /**
+             * Scope
+             * @default
+             */
+            scope: string;
+            /** Source Ref */
+            source_ref: string;
+            /** Version Id */
+            version_id?: string | null;
+        };
+        /**
+         * ConvertLegacyImportRequest
+         * @description Convert a legacy dual-template import plan into a verified S11 proposal.
+         */
+        ConvertLegacyImportRequest: {
+            /**
+             * Domain
+             * @default air
+             */
+            domain: string;
+            /** Evidence Items */
+            evidence_items?: components["schemas"]["EvidenceAnchorInput"][];
+            /** Evidence Refs */
+            evidence_refs?: string[];
+            /** Legacy Concepts Yaml */
+            legacy_concepts_yaml?: string | null;
+            /** Legacy Metrics Yaml */
+            legacy_metrics_yaml?: string | null;
+            /**
+             * Summary
+             * @default
+             */
+            summary: string;
+            /** Title */
+            title: string;
+        };
+        /**
          * CreateAgentRunnerInput
          * @description Payload for POST /api/v1/admin/agent-runners (free commands forbidden).
          */
@@ -2639,7 +2814,7 @@ export interface components {
         };
         /**
          * CreateProposalRequest
-         * @description Payload to register a manual or b_zone_alignment review proposal.
+         * @description Payload to register a review proposal with optional frozen evidence & conflicts.
          */
         CreateProposalRequest: {
             /** Ambiguous Candidates */
@@ -2648,12 +2823,23 @@ export interface components {
             clarifications?: {
                 [key: string]: string;
             };
+            /** Conflicts */
+            conflicts?: components["schemas"]["EvidenceConflictInput"][];
+            /**
+             * Decision Rationale
+             * @default
+             */
+            decision_rationale: string;
+            /** Evidence Items */
+            evidence_items?: components["schemas"]["EvidenceAnchorInput"][];
             /** Evidence Refs */
             evidence_refs?: string[];
             /** Field Pairs */
             field_pairs?: components["schemas"]["FieldPairInput"][];
             /** Files */
             files: components["schemas"]["FileChangeInput"][];
+            /** Pending Items */
+            pending_items?: components["schemas"]["PendingVerificationItemInput"][];
             /**
              * Source
              * @default manual
@@ -2858,6 +3044,8 @@ export interface components {
              * @default
              */
             comment: string;
+            /** Expected Evidence Sha256 */
+            expected_evidence_sha256?: string | null;
             /** Expected Manifest Sha256 */
             expected_manifest_sha256?: string | null;
             /** Expected Revision */
@@ -2938,6 +3126,8 @@ export interface components {
          * @description Full inspection view for S11 human review workbench.
          */
         DistillationProposalDetail: {
+            /** A Snapshot Ref */
+            a_snapshot_ref?: string | null;
             /** Affected Metrics */
             affected_metrics: string[];
             /** Ambiguous Candidates */
@@ -2950,14 +3140,29 @@ export interface components {
             approved_by_username: string | null;
             /** Approved Revision */
             approved_revision: number | null;
+            /** B Snapshot Ref */
+            b_snapshot_ref?: string | null;
+            /** Base C Commit */
+            base_c_commit?: string | null;
             /** Base Commits */
             base_commits: {
                 [key: string]: string | null;
             };
+            /**
+             * Blocking Count
+             * @default 0
+             */
+            blocking_count: number;
             /** Clarifications */
             clarifications: {
                 [key: string]: string;
             };
+            /** Config Version */
+            config_version?: number | null;
+            /** Conflicts */
+            conflicts?: {
+                [key: string]: unknown;
+            }[];
             /** Created At */
             created_at: string;
             /** Created By User Id */
@@ -2966,10 +3171,24 @@ export interface components {
             created_by_username: string;
             /** Current Revision */
             current_revision: number;
+            /**
+             * Decision Rationale
+             * @default
+             */
+            decision_rationale: string;
             /** Decisions */
             decisions: components["schemas"]["ProposalDecisionRecord"][];
+            /** Evidence Items */
+            evidence_items?: {
+                [key: string]: unknown;
+            }[];
             /** Evidence Refs */
             evidence_refs: string[];
+            /**
+             * Evidence Sha256
+             * @default
+             */
+            evidence_sha256: string;
             /** Field Pairs */
             field_pairs: {
                 [key: string]: unknown;
@@ -2980,10 +3199,30 @@ export interface components {
             file_paths: string[];
             /** Files */
             files: components["schemas"]["ProposalFileSnapshot"][];
+            /** Impact Summary */
+            impact_summary?: {
+                [key: string]: unknown;
+            };
+            /** Legacy Source Manifest Sha256 */
+            legacy_source_manifest_sha256?: string | null;
             /** Linked Draft Id */
             linked_draft_id: string | null;
             /** Manifest Sha256 */
             manifest_sha256: string;
+            /**
+             * Manifest Version
+             * @default v1
+             */
+            manifest_version: string;
+            /**
+             * Open Conflicts Count
+             * @default 0
+             */
+            open_conflicts_count: number;
+            /** Pending Items */
+            pending_items?: {
+                [key: string]: unknown;
+            }[];
             /** Project Id */
             project_id: string;
             /** Proposal Id */
@@ -3008,6 +3247,11 @@ export interface components {
             title: string;
             /** Unresolved Ambiguities Count */
             unresolved_ambiguities_count: number;
+            /**
+             * Unresolved Pending Count
+             * @default 0
+             */
+            unresolved_pending_count: number;
             /** Updated At */
             updated_at: string;
         };
@@ -3016,6 +3260,8 @@ export interface components {
          * @description Queue card representation of a distillation review proposal.
          */
         DistillationProposalSummary: {
+            /** A Snapshot Ref */
+            a_snapshot_ref?: string | null;
             /** Affected Metrics */
             affected_metrics: string[];
             /** Approved At */
@@ -3024,10 +3270,21 @@ export interface components {
             approved_by_username: string | null;
             /** Approved Revision */
             approved_revision: number | null;
+            /** B Snapshot Ref */
+            b_snapshot_ref?: string | null;
+            /** Base C Commit */
+            base_c_commit?: string | null;
             /** Base Commits */
             base_commits: {
                 [key: string]: string | null;
             };
+            /**
+             * Blocking Count
+             * @default 0
+             */
+            blocking_count: number;
+            /** Config Version */
+            config_version?: number | null;
             /** Created At */
             created_at: string;
             /** Created By User Id */
@@ -3036,14 +3293,31 @@ export interface components {
             created_by_username: string;
             /** Current Revision */
             current_revision: number;
+            /**
+             * Evidence Sha256
+             * @default
+             */
+            evidence_sha256: string;
             /** File Count */
             file_count: number;
             /** File Paths */
             file_paths: string[];
+            /** Legacy Source Manifest Sha256 */
+            legacy_source_manifest_sha256?: string | null;
             /** Linked Draft Id */
             linked_draft_id: string | null;
             /** Manifest Sha256 */
             manifest_sha256: string;
+            /**
+             * Manifest Version
+             * @default v1
+             */
+            manifest_version: string;
+            /**
+             * Open Conflicts Count
+             * @default 0
+             */
+            open_conflicts_count: number;
             /** Project Id */
             project_id: string;
             /** Proposal Id */
@@ -3066,8 +3340,95 @@ export interface components {
             title: string;
             /** Unresolved Ambiguities Count */
             unresolved_ambiguities_count: number;
+            /**
+             * Unresolved Pending Count
+             * @default 0
+             */
+            unresolved_pending_count: number;
             /** Updated At */
             updated_at: string;
+        };
+        /**
+         * DistillationRevisionDetail
+         * @description Full immutable read-only view of a specific historical or current revision.
+         */
+        DistillationRevisionDetail: {
+            /** A Snapshot Ref */
+            a_snapshot_ref?: string | null;
+            /** Ambiguous Candidates */
+            ambiguous_candidates: {
+                [key: string]: unknown;
+            }[];
+            /** B Snapshot Ref */
+            b_snapshot_ref?: string | null;
+            /** Base C Commit */
+            base_c_commit?: string | null;
+            /** Base Commits */
+            base_commits: {
+                [key: string]: string | null;
+            };
+            /** Clarifications */
+            clarifications: {
+                [key: string]: string;
+            };
+            /** Config Version */
+            config_version?: number | null;
+            /** Conflicts */
+            conflicts: {
+                [key: string]: unknown;
+            }[];
+            /** Created At */
+            created_at: string;
+            /** Decision Rationale */
+            decision_rationale: string;
+            /** Edited By User Id */
+            edited_by_user_id: string;
+            /** Edited By Username */
+            edited_by_username: string;
+            /** Evidence Items */
+            evidence_items: {
+                [key: string]: unknown;
+            }[];
+            /** Evidence Refs */
+            evidence_refs: string[];
+            /**
+             * Evidence Sha256
+             * @default
+             */
+            evidence_sha256: string;
+            /** Field Pairs */
+            field_pairs: {
+                [key: string]: unknown;
+            }[];
+            /** Files */
+            files: components["schemas"]["ProposalFileSnapshot"][];
+            /** Impact Summary */
+            impact_summary: {
+                [key: string]: unknown;
+            };
+            /** Legacy Source Manifest Sha256 */
+            legacy_source_manifest_sha256?: string | null;
+            /** Manifest Sha256 */
+            manifest_sha256: string;
+            /**
+             * Manifest Version
+             * @default v1
+             */
+            manifest_version: string;
+            /** Pending Items */
+            pending_items: {
+                [key: string]: unknown;
+            }[];
+            /** Project Id */
+            project_id: string;
+            /** Proposal Id */
+            proposal_id: string;
+            /** Revision */
+            revision: number;
+            /** Revision Id */
+            revision_id: string;
+            /** Summary Note */
+            summary_note: string;
         };
         /**
          * DocumentLineItem
@@ -3318,6 +3679,85 @@ export interface components {
             total: number;
         };
         /**
+         * EvidenceAnchorInput
+         * @description Versioned evidence anchor frozen into an S11 proposal revision.
+         */
+        EvidenceAnchorInput: {
+            /** Authority */
+            authority?: string | null;
+            /** Doc Id */
+            doc_id?: string | null;
+            /** Effective From */
+            effective_from?: string | null;
+            /** Effective To */
+            effective_to?: string | null;
+            /** End Line */
+            end_line?: number | null;
+            /** Evidence Id */
+            evidence_id?: string;
+            /**
+             * Excerpt
+             * @default
+             */
+            excerpt: string;
+            /**
+             * Scope
+             * @default
+             */
+            scope: string;
+            /**
+             * Source Type
+             * @default zone_a
+             * @enum {string}
+             */
+            source_type: "zone_a" | "zone_b" | "zone_c" | "manual" | "conversation" | "sql_log";
+            /** Start Line */
+            start_line?: number | null;
+            /**
+             * Target Ref
+             * @default
+             */
+            target_ref: string;
+            /** Version Id */
+            version_id?: string | null;
+        };
+        /**
+         * EvidenceConflictInput
+         * @description Side-by-side rule conflict blocking approval until human resolution.
+         */
+        EvidenceConflictInput: {
+            /** Conflict Id */
+            conflict_id?: string;
+            /**
+             * Effective Window
+             * @default
+             */
+            effective_window: string;
+            /**
+             * Resolution Rationale
+             * @default
+             */
+            resolution_rationale: string;
+            /**
+             * Scope
+             * @default
+             */
+            scope: string;
+            side_a: components["schemas"]["ConflictSide"];
+            side_b: components["schemas"]["ConflictSide"];
+            /**
+             * Status
+             * @default open
+             * @enum {string}
+             */
+            status: "open" | "resolved";
+            /**
+             * Target Ref
+             * @default
+             */
+            target_ref: string;
+        };
+        /**
          * FieldPairInput
          * @description Old/new physical or semantic field pair for alignment inspection.
          */
@@ -3349,7 +3789,7 @@ export interface components {
              * @default update
              * @enum {string}
              */
-            operation: "create" | "update";
+            operation: "create" | "update" | "delete";
             /** Structured Doc */
             structured_doc?: {
                 [key: string]: unknown;
@@ -3843,19 +4283,29 @@ export interface components {
         };
         /**
          * PatchDraftRequest
-         * @description Save an edited draft revision via Form or YAML with optimistic revision concurrency.
+         * @description Save an edited draft revision (files and/or evidence/conflicts/rationale).
          */
         PatchDraftRequest: {
             /** Clarifications */
             clarifications?: {
                 [key: string]: string;
             } | null;
+            /** Conflicts */
+            conflicts?: components["schemas"]["EvidenceConflictInput"][] | null;
+            /** Decision Rationale */
+            decision_rationale?: string | null;
+            /** Evidence Items */
+            evidence_items?: components["schemas"]["EvidenceAnchorInput"][] | null;
+            /** Evidence Refs */
+            evidence_refs?: string[] | null;
             /** Expected Revision */
             expected_revision: number;
             /** Field Pairs */
             field_pairs?: components["schemas"]["FieldPairInput"][] | null;
             /** Files */
             files?: components["schemas"]["FileChangeInput"][] | null;
+            /** Pending Items */
+            pending_items?: components["schemas"]["PendingVerificationItemInput"][] | null;
             /** Summary */
             summary?: string | null;
             /**
@@ -3865,6 +4315,37 @@ export interface components {
             summary_note: string;
             /** Title */
             title?: string | null;
+        };
+        /**
+         * PendingVerificationItemInput
+         * @description Required or advisory verification item carried by a revision.
+         */
+        PendingVerificationItemInput: {
+            /** Description */
+            description: string;
+            /** Item Id */
+            item_id?: string;
+            /**
+             * Required
+             * @default true
+             */
+            required: boolean;
+            /**
+             * Resolution Note
+             * @default
+             */
+            resolution_note: string;
+            /**
+             * Status
+             * @default UNRESOLVED
+             * @enum {string}
+             */
+            status: "RESOLVED" | "CONFLICTED" | "UNRESOLVED" | "BUDGET_EXHAUSTED" | "SOURCE_UNAVAILABLE";
+            /**
+             * Target Ref
+             * @default
+             */
+            target_ref: string;
         };
         /**
          * PermissionCatalogItem
@@ -4179,6 +4660,8 @@ export interface components {
         ProposalDecisionRecord: {
             /** Action */
             action: string;
+            /** Base C Commit */
+            base_c_commit?: string | null;
             /** Base Commits */
             base_commits: {
                 [key: string]: string | null;
@@ -4189,8 +4672,18 @@ export interface components {
             created_at: string;
             /** Decision Id */
             decision_id: string;
+            /**
+             * Evidence Sha256
+             * @default
+             */
+            evidence_sha256: string;
             /** Manifest Sha256 */
             manifest_sha256: string;
+            /**
+             * Manifest Version
+             * @default v1
+             */
+            manifest_version: string;
             /** Reviewer User Id */
             reviewer_user_id: string;
             /** Reviewer Username */
@@ -4226,21 +4719,39 @@ export interface components {
         };
         /**
          * ProposalRevisionSummary
-         * @description Summary of one historical revision.
+         * @description Summary of one historical revision with frozen snapshot & evidence hashes.
          */
         ProposalRevisionSummary: {
+            /** A Snapshot Ref */
+            a_snapshot_ref?: string | null;
+            /** B Snapshot Ref */
+            b_snapshot_ref?: string | null;
+            /** Base C Commit */
+            base_c_commit?: string | null;
             /** Base Commits */
             base_commits: {
                 [key: string]: string | null;
             };
+            /** Config Version */
+            config_version?: number | null;
             /** Created At */
             created_at: string;
             /** Edited By User Id */
             edited_by_user_id: string;
             /** Edited By Username */
             edited_by_username: string;
+            /**
+             * Evidence Sha256
+             * @default
+             */
+            evidence_sha256: string;
             /** Manifest Sha256 */
             manifest_sha256: string;
+            /**
+             * Manifest Version
+             * @default v1
+             */
+            manifest_version: string;
             /** Revision */
             revision: number;
             /** Revision Id */
@@ -4878,6 +5389,48 @@ export interface components {
             mode: "preview" | "saved";
             preview: components["schemas"]["SkillUploadPreviewData"];
             skill?: components["schemas"]["PersonalSkillItem"] | null;
+        };
+        /**
+         * ValidateZoneCBatchData
+         * @description Full-tree overlay validation response with v1 4-field manifest & impact analysis.
+         */
+        ValidateZoneCBatchData: {
+            /** Base C Commit */
+            base_c_commit?: string | null;
+            /** Base Commits */
+            base_commits?: {
+                [key: string]: string | null;
+            };
+            /** Files Summary */
+            files_summary?: components["schemas"]["BatchFileSummaryModel"][];
+            /** Impact Summary */
+            impact_summary?: {
+                [key: string]: unknown;
+            };
+            /** Issues */
+            issues?: components["schemas"]["BatchIssueModel"][];
+            /**
+             * Manifest Sha256
+             * @default
+             */
+            manifest_sha256: string;
+            /**
+             * Manifest Version
+             * @default v1
+             */
+            manifest_version: string;
+            /** Valid */
+            valid: boolean;
+        };
+        /**
+         * ValidateZoneCBatchInput
+         * @description Payload for POST /api/v1/knowledge/{project_id}/zone-c/validate-batch.
+         */
+        ValidateZoneCBatchInput: {
+            /** Baseline Files */
+            baseline_files?: components["schemas"]["ZoneCFixedBaselineFileInput"][] | null;
+            /** Files */
+            files: components["schemas"]["ZoneCBatchFileInput"][];
         };
         /**
          * ValidateZoneCData
@@ -5608,6 +6161,26 @@ export interface components {
             unknown_seq_columns?: string[];
         };
         /**
+         * ZoneCBatchFileInput
+         * @description Single file candidate inside POST /zone-c/validate-batch.
+         */
+        ZoneCBatchFileInput: {
+            /** File Path */
+            file_path: string;
+            /**
+             * Operation
+             * @default update
+             * @enum {string}
+             */
+            operation: "create" | "update" | "delete";
+            /** Structured Doc */
+            structured_doc?: {
+                [key: string]: unknown;
+            } | null;
+            /** Yaml Content */
+            yaml_content?: string | null;
+        };
+        /**
          * ZoneCBindingView
          * @description Concept-to-dataset binding summary visible only on warehouse projects.
          */
@@ -5892,6 +6465,18 @@ export interface components {
             /** Project Type */
             project_type: string;
             selected_file?: components["schemas"]["ZoneCFileDetail"] | null;
+        };
+        /**
+         * ZoneCFixedBaselineFileInput
+         * @description Optional fixed baseline entry for deterministic full-tree batch verification.
+         */
+        ZoneCFixedBaselineFileInput: {
+            /** Commit Sha */
+            commit_sha?: string | null;
+            /** File Path */
+            file_path: string;
+            /** Yaml Content */
+            yaml_content: string;
         };
         /**
          * ZoneCFolderNode
@@ -6942,6 +7527,39 @@ export interface operations {
             };
         };
     };
+    get_distillation_queue_item_revision_api_v1_distillation__project_id__items__proposal_id__revisions__revision__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                proposal_id: string;
+                revision: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_DistillationRevisionDetail_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     post_distillation_proposal_api_v1_distillation__project_id__proposals_post: {
         parameters: {
             query?: never;
@@ -6954,6 +7572,41 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["CreateProposalRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_DistillationProposalDetail_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_distillation_convert_legacy_import_api_v1_distillation__project_id__proposals_from_legacy_import_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConvertLegacyImportRequest"];
             };
         };
         responses: {
@@ -7684,6 +8337,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_ValidateZoneCData_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_knowledge_zone_c_validate_batch_api_v1_knowledge__project_id__zone_c_validate_batch_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ValidateZoneCBatchInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ValidateZoneCBatchData_"];
                 };
             };
             /** @description Validation Error */

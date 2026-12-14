@@ -16,6 +16,8 @@ from semantica_agent.modules.semantics.usecases import (
     ImportLegacyData,
     ImportLegacyInput,
     PutZoneCFileInput,
+    ValidateZoneCBatchData,
+    ValidateZoneCBatchInput,
     ValidateZoneCData,
     ValidateZoneCInput,
     ZoneCCommitData,
@@ -27,6 +29,7 @@ from semantica_agent.modules.semantics.usecases import (
     get_zone_c_files,
     import_zone_c_legacy,
     put_zone_c_file,
+    validate_zone_c_batch,
     validate_zone_c_payload,
 )
 
@@ -126,6 +129,32 @@ def post_knowledge_zone_c_validate(
     """Validate YAML or form payload strictly and return canonical conversions."""
     actor = _require_actor(request)
     data = validate_zone_c_payload(
+        request.app.state.engine,
+        project_id,
+        payload,
+        actor=actor,
+    )
+    return make_envelope(
+        code="OK",
+        message="success",
+        request_id=get_request_id(request),
+        trace_id=get_trace_id(request),
+        data=data,
+    )
+
+
+@router.post(
+    "/api/v1/knowledge/{project_id}/zone-c/validate-batch",
+    response_model=ApiEnvelope[ValidateZoneCBatchData],
+)
+def post_knowledge_zone_c_validate_batch(
+    request: Request,
+    project_id: str,
+    payload: ValidateZoneCBatchInput,
+) -> ApiEnvelope[ValidateZoneCBatchData]:
+    """Validate a complete Zone C change batch over committed or fixed baseline trees."""
+    actor = _require_actor(request)
+    data = validate_zone_c_batch(
         request.app.state.engine,
         project_id,
         payload,

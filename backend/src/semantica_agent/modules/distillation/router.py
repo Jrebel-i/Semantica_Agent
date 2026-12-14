@@ -10,15 +10,19 @@ from semantica_agent.core.request_context import (
     get_trace_id,
 )
 from semantica_agent.modules.distillation.usecases import (
+    ConvertLegacyImportRequest,
     CreateProposalRequest,
     DecideProposalRequest,
     DistillationProposalDetail,
     DistillationProposalSummary,
+    DistillationRevisionDetail,
     PatchDraftRequest,
     ReopenProposalRequest,
+    convert_legacy_import_to_proposal,
     create_distillation_proposal,
     decide_distillation_item,
     get_distillation_item,
+    get_distillation_revision,
     list_distillation_items,
     patch_distillation_draft,
     reopen_distillation_item,
@@ -208,4 +212,59 @@ def post_distillation_queue_item_reopen(
         request_id=get_request_id(request),
         trace_id=get_trace_id(request),
         data=detail,
+    )
+
+
+@router.get(
+    "/api/v1/distillation/{project_id}/items/{proposal_id}/revisions/{revision}",
+    response_model=ApiEnvelope[DistillationRevisionDetail],
+)
+def get_distillation_queue_item_revision(
+    request: Request,
+    project_id: str,
+    proposal_id: str,
+    revision: int,
+) -> ApiEnvelope[DistillationRevisionDetail]:
+    """Inspect exact immutable files, evidence, and impact frozen at a given revision."""
+    actor = _require_actor(request)
+    data = get_distillation_revision(
+        request.app.state.engine,
+        project_id=project_id,
+        proposal_id=proposal_id,
+        revision=revision,
+        actor=actor,
+    )
+    return make_envelope(
+        code="OK",
+        message="success",
+        request_id=get_request_id(request),
+        trace_id=get_trace_id(request),
+        data=data,
+    )
+
+
+@router.post(
+    "/api/v1/distillation/{project_id}/proposals/from-legacy-import",
+    response_model=ApiEnvelope[DistillationProposalDetail],
+)
+def post_distillation_convert_legacy_import(
+    request: Request,
+    project_id: str,
+    payload: ConvertLegacyImportRequest,
+) -> ApiEnvelope[DistillationProposalDetail]:
+    """Convert legacy dual-template YAML into a verified multi-file S11 proposal."""
+    actor = _require_actor(request)
+    data = convert_legacy_import_to_proposal(
+        request.app.state.engine,
+        project_id=project_id,
+        actor=actor,
+        payload=payload,
+        request_id=get_request_id(request),
+    )
+    return make_envelope(
+        code="OK",
+        message="legacy_converted",
+        request_id=get_request_id(request),
+        trace_id=get_trace_id(request),
+        data=data,
     )

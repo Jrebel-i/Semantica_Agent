@@ -956,6 +956,50 @@
         "title": "ApiEnvelope[DistillationProposalDetail]",
         "type": "object"
       },
+      "ApiEnvelope_DistillationRevisionDetail_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DistillationRevisionDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[DistillationRevisionDetail]",
+        "type": "object"
+      },
       "ApiEnvelope_DtbPullBatchItem_": {
         "properties": {
           "code": {
@@ -2452,6 +2496,50 @@
         "title": "ApiEnvelope[UploadPersonalSkillData]",
         "type": "object"
       },
+      "ApiEnvelope_ValidateZoneCBatchData_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ValidateZoneCBatchData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[ValidateZoneCBatchData]",
+        "type": "object"
+      },
       "ApiEnvelope_ValidateZoneCData_": {
         "properties": {
           "code": {
@@ -3156,6 +3244,97 @@
         "title": "ApiEnvelope[ZoneCFilesData]",
         "type": "object"
       },
+      "BatchFileSummaryModel": {
+        "description": "Summary of one canonicalized batch entry with per-file baseline.",
+        "properties": {
+          "base_commit": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base Commit"
+          },
+          "content_sha256": {
+            "title": "Content Sha256",
+            "type": "string"
+          },
+          "file_path": {
+            "title": "File Path",
+            "type": "string"
+          },
+          "layer": {
+            "title": "Layer",
+            "type": "string"
+          },
+          "operation": {
+            "title": "Operation",
+            "type": "string"
+          },
+          "template_version": {
+            "title": "Template Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "file_path",
+          "operation",
+          "layer",
+          "template_version",
+          "base_commit",
+          "content_sha256"
+        ],
+        "title": "BatchFileSummaryModel",
+        "type": "object"
+      },
+      "BatchIssueModel": {
+        "description": "Cross-file validation diagnostic including unedited downstream file location.",
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "file_path": {
+            "title": "File Path",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "target_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Ref"
+          },
+          "unedited_downstream": {
+            "default": false,
+            "title": "Unedited Downstream",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "file_path",
+          "path",
+          "code",
+          "message"
+        ],
+        "title": "BatchIssueModel",
+        "type": "object"
+      },
       "BindDtbDevKeyInput": {
         "description": "Payload for PUT /api/v1/me/credentials/dtb-dev-key.",
         "properties": {
@@ -3392,6 +3571,136 @@
         "title": "ChangeAdminPasswordInput",
         "type": "object"
       },
+      "ConflictSide": {
+        "description": "One side of an evidence conflict with document version, line range, and scope.",
+        "properties": {
+          "claim": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "title": "Claim",
+            "type": "string"
+          },
+          "doc_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Doc Id"
+          },
+          "effective_window": {
+            "default": "",
+            "title": "Effective Window",
+            "type": "string"
+          },
+          "lines": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lines"
+          },
+          "scope": {
+            "default": "",
+            "title": "Scope",
+            "type": "string"
+          },
+          "source_ref": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Source Ref",
+            "type": "string"
+          },
+          "version_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version Id"
+          }
+        },
+        "required": [
+          "source_ref",
+          "claim"
+        ],
+        "title": "ConflictSide",
+        "type": "object"
+      },
+      "ConvertLegacyImportRequest": {
+        "description": "Convert a legacy dual-template import plan into a verified S11 proposal.",
+        "properties": {
+          "domain": {
+            "default": "air",
+            "maxLength": 48,
+            "minLength": 1,
+            "title": "Domain",
+            "type": "string"
+          },
+          "evidence_items": {
+            "items": {
+              "$ref": "#/components/schemas/EvidenceAnchorInput"
+            },
+            "title": "Evidence Items",
+            "type": "array"
+          },
+          "evidence_refs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Evidence Refs",
+            "type": "array"
+          },
+          "legacy_concepts_yaml": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Legacy Concepts Yaml"
+          },
+          "legacy_metrics_yaml": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Legacy Metrics Yaml"
+          },
+          "summary": {
+            "default": "",
+            "title": "Summary",
+            "type": "string"
+          },
+          "title": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "title"
+        ],
+        "title": "ConvertLegacyImportRequest",
+        "type": "object"
+      },
       "CreateAgentRunnerInput": {
         "additionalProperties": false,
         "description": "Payload for POST /api/v1/admin/agent-runners (free commands forbidden).",
@@ -3597,7 +3906,7 @@
         "type": "object"
       },
       "CreateProposalRequest": {
-        "description": "Payload to register a manual or b_zone_alignment review proposal.",
+        "description": "Payload to register a review proposal with optional frozen evidence & conflicts.",
         "properties": {
           "ambiguous_candidates": {
             "items": {
@@ -3612,6 +3921,25 @@
             },
             "title": "Clarifications",
             "type": "object"
+          },
+          "conflicts": {
+            "items": {
+              "$ref": "#/components/schemas/EvidenceConflictInput"
+            },
+            "title": "Conflicts",
+            "type": "array"
+          },
+          "decision_rationale": {
+            "default": "",
+            "title": "Decision Rationale",
+            "type": "string"
+          },
+          "evidence_items": {
+            "items": {
+              "$ref": "#/components/schemas/EvidenceAnchorInput"
+            },
+            "title": "Evidence Items",
+            "type": "array"
           },
           "evidence_refs": {
             "items": {
@@ -3633,6 +3961,13 @@
             },
             "minItems": 1,
             "title": "Files",
+            "type": "array"
+          },
+          "pending_items": {
+            "items": {
+              "$ref": "#/components/schemas/PendingVerificationItemInput"
+            },
+            "title": "Pending Items",
             "type": "array"
           },
           "source": {
@@ -4119,6 +4454,17 @@
             "title": "Comment",
             "type": "string"
           },
+          "expected_evidence_sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Evidence Sha256"
+          },
           "expected_manifest_sha256": {
             "anyOf": [
               {
@@ -4338,6 +4684,17 @@
       "DistillationProposalDetail": {
         "description": "Full inspection view for S11 human review workbench.",
         "properties": {
+          "a_snapshot_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "A Snapshot Ref"
+          },
           "affected_metrics": {
             "items": {
               "type": "string"
@@ -4386,6 +4743,28 @@
             ],
             "title": "Approved Revision"
           },
+          "b_snapshot_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "B Snapshot Ref"
+          },
+          "base_c_commit": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base C Commit"
+          },
           "base_commits": {
             "additionalProperties": {
               "anyOf": [
@@ -4400,12 +4779,36 @@
             "title": "Base Commits",
             "type": "object"
           },
+          "blocking_count": {
+            "default": 0,
+            "title": "Blocking Count",
+            "type": "integer"
+          },
           "clarifications": {
             "additionalProperties": {
               "type": "string"
             },
             "title": "Clarifications",
             "type": "object"
+          },
+          "config_version": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Config Version"
+          },
+          "conflicts": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Conflicts",
+            "type": "array"
           },
           "created_at": {
             "title": "Created At",
@@ -4423,11 +4826,24 @@
             "title": "Current Revision",
             "type": "integer"
           },
+          "decision_rationale": {
+            "default": "",
+            "title": "Decision Rationale",
+            "type": "string"
+          },
           "decisions": {
             "items": {
               "$ref": "#/components/schemas/ProposalDecisionRecord"
             },
             "title": "Decisions",
+            "type": "array"
+          },
+          "evidence_items": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Evidence Items",
             "type": "array"
           },
           "evidence_refs": {
@@ -4436,6 +4852,11 @@
             },
             "title": "Evidence Refs",
             "type": "array"
+          },
+          "evidence_sha256": {
+            "default": "",
+            "title": "Evidence Sha256",
+            "type": "string"
           },
           "field_pairs": {
             "items": {
@@ -4463,6 +4884,22 @@
             "title": "Files",
             "type": "array"
           },
+          "impact_summary": {
+            "additionalProperties": true,
+            "title": "Impact Summary",
+            "type": "object"
+          },
+          "legacy_source_manifest_sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Legacy Source Manifest Sha256"
+          },
           "linked_draft_id": {
             "anyOf": [
               {
@@ -4477,6 +4914,24 @@
           "manifest_sha256": {
             "title": "Manifest Sha256",
             "type": "string"
+          },
+          "manifest_version": {
+            "default": "v1",
+            "title": "Manifest Version",
+            "type": "string"
+          },
+          "open_conflicts_count": {
+            "default": 0,
+            "title": "Open Conflicts Count",
+            "type": "integer"
+          },
+          "pending_items": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Pending Items",
+            "type": "array"
           },
           "project_id": {
             "title": "Project Id",
@@ -4557,6 +5012,11 @@
             "title": "Unresolved Ambiguities Count",
             "type": "integer"
           },
+          "unresolved_pending_count": {
+            "default": 0,
+            "title": "Unresolved Pending Count",
+            "type": "integer"
+          },
           "updated_at": {
             "title": "Updated At",
             "type": "string"
@@ -4602,6 +5062,17 @@
       "DistillationProposalSummary": {
         "description": "Queue card representation of a distillation review proposal.",
         "properties": {
+          "a_snapshot_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "A Snapshot Ref"
+          },
           "affected_metrics": {
             "items": {
               "type": "string"
@@ -4642,6 +5113,28 @@
             ],
             "title": "Approved Revision"
           },
+          "b_snapshot_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "B Snapshot Ref"
+          },
+          "base_c_commit": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base C Commit"
+          },
           "base_commits": {
             "additionalProperties": {
               "anyOf": [
@@ -4655,6 +5148,22 @@
             },
             "title": "Base Commits",
             "type": "object"
+          },
+          "blocking_count": {
+            "default": 0,
+            "title": "Blocking Count",
+            "type": "integer"
+          },
+          "config_version": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Config Version"
           },
           "created_at": {
             "title": "Created At",
@@ -4672,6 +5181,11 @@
             "title": "Current Revision",
             "type": "integer"
           },
+          "evidence_sha256": {
+            "default": "",
+            "title": "Evidence Sha256",
+            "type": "string"
+          },
           "file_count": {
             "title": "File Count",
             "type": "integer"
@@ -4682,6 +5196,17 @@
             },
             "title": "File Paths",
             "type": "array"
+          },
+          "legacy_source_manifest_sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Legacy Source Manifest Sha256"
           },
           "linked_draft_id": {
             "anyOf": [
@@ -4697,6 +5222,16 @@
           "manifest_sha256": {
             "title": "Manifest Sha256",
             "type": "string"
+          },
+          "manifest_version": {
+            "default": "v1",
+            "title": "Manifest Version",
+            "type": "string"
+          },
+          "open_conflicts_count": {
+            "default": 0,
+            "title": "Open Conflicts Count",
+            "type": "integer"
           },
           "project_id": {
             "title": "Project Id",
@@ -4770,6 +5305,11 @@
             "title": "Unresolved Ambiguities Count",
             "type": "integer"
           },
+          "unresolved_pending_count": {
+            "default": 0,
+            "title": "Unresolved Pending Count",
+            "type": "integer"
+          },
           "updated_at": {
             "title": "Updated At",
             "type": "string"
@@ -4803,6 +5343,220 @@
           "updated_at"
         ],
         "title": "DistillationProposalSummary",
+        "type": "object"
+      },
+      "DistillationRevisionDetail": {
+        "description": "Full immutable read-only view of a specific historical or current revision.",
+        "properties": {
+          "a_snapshot_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "A Snapshot Ref"
+          },
+          "ambiguous_candidates": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Ambiguous Candidates",
+            "type": "array"
+          },
+          "b_snapshot_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "B Snapshot Ref"
+          },
+          "base_c_commit": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base C Commit"
+          },
+          "base_commits": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "title": "Base Commits",
+            "type": "object"
+          },
+          "clarifications": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Clarifications",
+            "type": "object"
+          },
+          "config_version": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Config Version"
+          },
+          "conflicts": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Conflicts",
+            "type": "array"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "decision_rationale": {
+            "title": "Decision Rationale",
+            "type": "string"
+          },
+          "edited_by_user_id": {
+            "title": "Edited By User Id",
+            "type": "string"
+          },
+          "edited_by_username": {
+            "title": "Edited By Username",
+            "type": "string"
+          },
+          "evidence_items": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Evidence Items",
+            "type": "array"
+          },
+          "evidence_refs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Evidence Refs",
+            "type": "array"
+          },
+          "evidence_sha256": {
+            "default": "",
+            "title": "Evidence Sha256",
+            "type": "string"
+          },
+          "field_pairs": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Field Pairs",
+            "type": "array"
+          },
+          "files": {
+            "items": {
+              "$ref": "#/components/schemas/ProposalFileSnapshot"
+            },
+            "title": "Files",
+            "type": "array"
+          },
+          "impact_summary": {
+            "additionalProperties": true,
+            "title": "Impact Summary",
+            "type": "object"
+          },
+          "legacy_source_manifest_sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Legacy Source Manifest Sha256"
+          },
+          "manifest_sha256": {
+            "title": "Manifest Sha256",
+            "type": "string"
+          },
+          "manifest_version": {
+            "default": "v1",
+            "title": "Manifest Version",
+            "type": "string"
+          },
+          "pending_items": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Pending Items",
+            "type": "array"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "proposal_id": {
+            "title": "Proposal Id",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "revision_id": {
+            "title": "Revision Id",
+            "type": "string"
+          },
+          "summary_note": {
+            "title": "Summary Note",
+            "type": "string"
+          }
+        },
+        "required": [
+          "proposal_id",
+          "project_id",
+          "revision_id",
+          "revision",
+          "manifest_sha256",
+          "base_commits",
+          "files",
+          "evidence_refs",
+          "evidence_items",
+          "pending_items",
+          "conflicts",
+          "impact_summary",
+          "field_pairs",
+          "ambiguous_candidates",
+          "clarifications",
+          "decision_rationale",
+          "summary_note",
+          "edited_by_user_id",
+          "edited_by_username",
+          "created_at"
+        ],
+        "title": "DistillationRevisionDetail",
         "type": "object"
       },
       "DocumentLineItem": {
@@ -5466,6 +6220,174 @@
         "title": "DtbPullOverviewData",
         "type": "object"
       },
+      "EvidenceAnchorInput": {
+        "description": "Versioned evidence anchor frozen into an S11 proposal revision.",
+        "properties": {
+          "authority": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Authority"
+          },
+          "doc_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Doc Id"
+          },
+          "effective_from": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Effective From"
+          },
+          "effective_to": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Effective To"
+          },
+          "end_line": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "End Line"
+          },
+          "evidence_id": {
+            "maxLength": 64,
+            "title": "Evidence Id",
+            "type": "string"
+          },
+          "excerpt": {
+            "default": "",
+            "title": "Excerpt",
+            "type": "string"
+          },
+          "scope": {
+            "default": "",
+            "title": "Scope",
+            "type": "string"
+          },
+          "source_type": {
+            "default": "zone_a",
+            "enum": [
+              "zone_a",
+              "zone_b",
+              "zone_c",
+              "manual",
+              "conversation",
+              "sql_log"
+            ],
+            "title": "Source Type",
+            "type": "string"
+          },
+          "start_line": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Start Line"
+          },
+          "target_ref": {
+            "default": "",
+            "title": "Target Ref",
+            "type": "string"
+          },
+          "version_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version Id"
+          }
+        },
+        "title": "EvidenceAnchorInput",
+        "type": "object"
+      },
+      "EvidenceConflictInput": {
+        "description": "Side-by-side rule conflict blocking approval until human resolution.",
+        "properties": {
+          "conflict_id": {
+            "maxLength": 64,
+            "title": "Conflict Id",
+            "type": "string"
+          },
+          "effective_window": {
+            "default": "",
+            "title": "Effective Window",
+            "type": "string"
+          },
+          "resolution_rationale": {
+            "default": "",
+            "title": "Resolution Rationale",
+            "type": "string"
+          },
+          "scope": {
+            "default": "",
+            "title": "Scope",
+            "type": "string"
+          },
+          "side_a": {
+            "$ref": "#/components/schemas/ConflictSide"
+          },
+          "side_b": {
+            "$ref": "#/components/schemas/ConflictSide"
+          },
+          "status": {
+            "default": "open",
+            "enum": [
+              "open",
+              "resolved"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "target_ref": {
+            "default": "",
+            "title": "Target Ref",
+            "type": "string"
+          }
+        },
+        "required": [
+          "side_a",
+          "side_b"
+        ],
+        "title": "EvidenceConflictInput",
+        "type": "object"
+      },
       "FieldPairInput": {
         "description": "Old/new physical or semantic field pair for alignment inspection.",
         "properties": {
@@ -5512,7 +6434,8 @@
             "default": "update",
             "enum": [
               "create",
-              "update"
+              "update",
+              "delete"
             ],
             "title": "Operation",
             "type": "string"
@@ -6812,7 +7735,7 @@
         "type": "object"
       },
       "PatchDraftRequest": {
-        "description": "Save an edited draft revision via Form or YAML with optimistic revision concurrency.",
+        "description": "Save an edited draft revision (files and/or evidence/conflicts/rationale).",
         "properties": {
           "clarifications": {
             "anyOf": [
@@ -6827,6 +7750,59 @@
               }
             ],
             "title": "Clarifications"
+          },
+          "conflicts": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/EvidenceConflictInput"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Conflicts"
+          },
+          "decision_rationale": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decision Rationale"
+          },
+          "evidence_items": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/EvidenceAnchorInput"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evidence Items"
+          },
+          "evidence_refs": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evidence Refs"
           },
           "expected_revision": {
             "minimum": 1.0,
@@ -6860,6 +7836,20 @@
               }
             ],
             "title": "Files"
+          },
+          "pending_items": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/PendingVerificationItemInput"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pending Items"
           },
           "summary": {
             "anyOf": [
@@ -6895,6 +7885,54 @@
           "expected_revision"
         ],
         "title": "PatchDraftRequest",
+        "type": "object"
+      },
+      "PendingVerificationItemInput": {
+        "description": "Required or advisory verification item carried by a revision.",
+        "properties": {
+          "description": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Description",
+            "type": "string"
+          },
+          "item_id": {
+            "maxLength": 64,
+            "title": "Item Id",
+            "type": "string"
+          },
+          "required": {
+            "default": true,
+            "title": "Required",
+            "type": "boolean"
+          },
+          "resolution_note": {
+            "default": "",
+            "title": "Resolution Note",
+            "type": "string"
+          },
+          "status": {
+            "default": "UNRESOLVED",
+            "enum": [
+              "RESOLVED",
+              "CONFLICTED",
+              "UNRESOLVED",
+              "BUDGET_EXHAUSTED",
+              "SOURCE_UNAVAILABLE"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "target_ref": {
+            "default": "",
+            "title": "Target Ref",
+            "type": "string"
+          }
+        },
+        "required": [
+          "description"
+        ],
+        "title": "PendingVerificationItemInput",
         "type": "object"
       },
       "PermissionCatalogItem": {
@@ -7677,6 +8715,17 @@
             "title": "Action",
             "type": "string"
           },
+          "base_c_commit": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base C Commit"
+          },
           "base_commits": {
             "additionalProperties": {
               "anyOf": [
@@ -7703,8 +8752,18 @@
             "title": "Decision Id",
             "type": "string"
           },
+          "evidence_sha256": {
+            "default": "",
+            "title": "Evidence Sha256",
+            "type": "string"
+          },
           "manifest_sha256": {
             "title": "Manifest Sha256",
+            "type": "string"
+          },
+          "manifest_version": {
+            "default": "v1",
+            "title": "Manifest Version",
             "type": "string"
           },
           "reviewer_user_id": {
@@ -7797,8 +8856,41 @@
         "type": "object"
       },
       "ProposalRevisionSummary": {
-        "description": "Summary of one historical revision.",
+        "description": "Summary of one historical revision with frozen snapshot & evidence hashes.",
         "properties": {
+          "a_snapshot_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "A Snapshot Ref"
+          },
+          "b_snapshot_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "B Snapshot Ref"
+          },
+          "base_c_commit": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base C Commit"
+          },
           "base_commits": {
             "additionalProperties": {
               "anyOf": [
@@ -7813,6 +8905,17 @@
             "title": "Base Commits",
             "type": "object"
           },
+          "config_version": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Config Version"
+          },
           "created_at": {
             "title": "Created At",
             "type": "string"
@@ -7825,8 +8928,18 @@
             "title": "Edited By Username",
             "type": "string"
           },
+          "evidence_sha256": {
+            "default": "",
+            "title": "Evidence Sha256",
+            "type": "string"
+          },
           "manifest_sha256": {
             "title": "Manifest Sha256",
+            "type": "string"
+          },
+          "manifest_version": {
+            "default": "v1",
+            "title": "Manifest Version",
             "type": "string"
           },
           "revision": {
@@ -9368,6 +10481,106 @@
           "preview"
         ],
         "title": "UploadPersonalSkillData",
+        "type": "object"
+      },
+      "ValidateZoneCBatchData": {
+        "description": "Full-tree overlay validation response with v1 4-field manifest & impact analysis.",
+        "properties": {
+          "base_c_commit": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base C Commit"
+          },
+          "base_commits": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "title": "Base Commits",
+            "type": "object"
+          },
+          "files_summary": {
+            "items": {
+              "$ref": "#/components/schemas/BatchFileSummaryModel"
+            },
+            "title": "Files Summary",
+            "type": "array"
+          },
+          "impact_summary": {
+            "additionalProperties": true,
+            "title": "Impact Summary",
+            "type": "object"
+          },
+          "issues": {
+            "items": {
+              "$ref": "#/components/schemas/BatchIssueModel"
+            },
+            "title": "Issues",
+            "type": "array"
+          },
+          "manifest_sha256": {
+            "default": "",
+            "title": "Manifest Sha256",
+            "type": "string"
+          },
+          "manifest_version": {
+            "default": "v1",
+            "title": "Manifest Version",
+            "type": "string"
+          },
+          "valid": {
+            "title": "Valid",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "valid"
+        ],
+        "title": "ValidateZoneCBatchData",
+        "type": "object"
+      },
+      "ValidateZoneCBatchInput": {
+        "description": "Payload for POST /api/v1/knowledge/{project_id}/zone-c/validate-batch.",
+        "properties": {
+          "baseline_files": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ZoneCFixedBaselineFileInput"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Baseline Files"
+          },
+          "files": {
+            "items": {
+              "$ref": "#/components/schemas/ZoneCBatchFileInput"
+            },
+            "minItems": 1,
+            "title": "Files",
+            "type": "array"
+          }
+        },
+        "required": [
+          "files"
+        ],
+        "title": "ValidateZoneCBatchInput",
         "type": "object"
       },
       "ValidateZoneCData": {
@@ -11134,6 +12347,55 @@
         "title": "ZoneBTableDetailData",
         "type": "object"
       },
+      "ZoneCBatchFileInput": {
+        "description": "Single file candidate inside POST /zone-c/validate-batch.",
+        "properties": {
+          "file_path": {
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "File Path",
+            "type": "string"
+          },
+          "operation": {
+            "default": "update",
+            "enum": [
+              "create",
+              "update",
+              "delete"
+            ],
+            "title": "Operation",
+            "type": "string"
+          },
+          "structured_doc": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Structured Doc"
+          },
+          "yaml_content": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Yaml Content"
+          }
+        },
+        "required": [
+          "file_path"
+        ],
+        "title": "ZoneCBatchFileInput",
+        "type": "object"
+      },
       "ZoneCBindingView": {
         "description": "Concept-to-dataset binding summary visible only on warehouse projects.",
         "properties": {
@@ -11871,6 +13133,38 @@
           "drafts"
         ],
         "title": "ZoneCFilesData",
+        "type": "object"
+      },
+      "ZoneCFixedBaselineFileInput": {
+        "description": "Optional fixed baseline entry for deterministic full-tree batch verification.",
+        "properties": {
+          "commit_sha": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Commit Sha"
+          },
+          "file_path": {
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "File Path",
+            "type": "string"
+          },
+          "yaml_content": {
+            "title": "Yaml Content",
+            "type": "string"
+          }
+        },
+        "required": [
+          "file_path",
+          "yaml_content"
+        ],
+        "title": "ZoneCFixedBaselineFileInput",
         "type": "object"
       },
       "ZoneCFolderNode": {
@@ -13486,6 +14780,67 @@
         ]
       }
     },
+    "/api/v1/distillation/{project_id}/items/{proposal_id}/revisions/{revision}": {
+      "get": {
+        "description": "Inspect exact immutable files, evidence, and impact frozen at a given revision.",
+        "operationId": "get_distillation_queue_item_revision_api_v1_distillation__project_id__items__proposal_id__revisions__revision__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "proposal_id",
+            "required": true,
+            "schema": {
+              "title": "Proposal Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "revision",
+            "required": true,
+            "schema": {
+              "title": "Revision",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_DistillationRevisionDetail_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Distillation Queue Item Revision",
+        "tags": [
+          "distillation"
+        ]
+      }
+    },
     "/api/v1/distillation/{project_id}/proposals": {
       "post": {
         "description": "Create a manual or b_zone_alignment review proposal.",
@@ -13534,6 +14889,59 @@
           }
         },
         "summary": "Post Distillation Proposal",
+        "tags": [
+          "distillation"
+        ]
+      }
+    },
+    "/api/v1/distillation/{project_id}/proposals/from-legacy-import": {
+      "post": {
+        "description": "Convert legacy dual-template YAML into a verified multi-file S11 proposal.",
+        "operationId": "post_distillation_convert_legacy_import_api_v1_distillation__project_id__proposals_from_legacy_import_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConvertLegacyImportRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_DistillationProposalDetail_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Distillation Convert Legacy Import",
         "tags": [
           "distillation"
         ]
@@ -15028,6 +16436,59 @@
           }
         },
         "summary": "Post Knowledge Zone C Validate",
+        "tags": [
+          "zone-c-semantics"
+        ]
+      }
+    },
+    "/api/v1/knowledge/{project_id}/zone-c/validate-batch": {
+      "post": {
+        "description": "Validate a complete Zone C change batch over committed or fixed baseline trees.",
+        "operationId": "post_knowledge_zone_c_validate_batch_api_v1_knowledge__project_id__zone_c_validate_batch_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ValidateZoneCBatchInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_ValidateZoneCBatchData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Knowledge Zone C Validate Batch",
         "tags": [
           "zone-c-semantics"
         ]

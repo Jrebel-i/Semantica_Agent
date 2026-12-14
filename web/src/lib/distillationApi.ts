@@ -3,12 +3,17 @@ import { apiRequest, type ApiResult } from './apiClient';
 
 export type DistillationProposalSummary = components['schemas']['DistillationProposalSummary'];
 export type DistillationProposalDetail = components['schemas']['DistillationProposalDetail'];
+export type DistillationRevisionDetail = components['schemas']['DistillationRevisionDetail'];
 export type DistillationItemsListData = components['schemas']['DistillationItemsListData'];
 export type CreateProposalRequest = components['schemas']['CreateProposalRequest'];
+export type ConvertLegacyImportRequest = components['schemas']['ConvertLegacyImportRequest'];
 export type PatchDraftRequest = components['schemas']['PatchDraftRequest'];
 export type DecideProposalRequest = components['schemas']['DecideProposalRequest'];
 export type ReopenProposalRequest = components['schemas']['ReopenProposalRequest'];
 export type ProposalFileSnapshot = components['schemas']['ProposalFileSnapshot'];
+export type EvidenceAnchorInput = components['schemas']['EvidenceAnchorInput'];
+export type PendingVerificationItemInput = components['schemas']['PendingVerificationItemInput'];
+export type EvidenceConflictInput = components['schemas']['EvidenceConflictInput'];
 
 export async function listDistillationItems(
   projectId: string,
@@ -76,6 +81,28 @@ export async function reopenDistillationItem(
 ): Promise<ApiResult<DistillationProposalDetail>> {
   return apiRequest<DistillationProposalDetail>(
     `/api/v1/distillation/${encodeURIComponent(projectId)}/items/${encodeURIComponent(proposalId)}/reopen`,
+    { method: 'POST', body: payload },
+  );
+}
+
+export async function getDistillationRevision(
+  projectId: string,
+  proposalId: string,
+  revision: number,
+  signal?: AbortSignal,
+): Promise<ApiResult<DistillationRevisionDetail>> {
+  return apiRequest<DistillationRevisionDetail>(
+    `/api/v1/distillation/${encodeURIComponent(projectId)}/items/${encodeURIComponent(proposalId)}/revisions/${revision}`,
+    { method: 'GET', signal },
+  );
+}
+
+export async function convertLegacyImportToProposal(
+  projectId: string,
+  payload: ConvertLegacyImportRequest,
+): Promise<ApiResult<DistillationProposalDetail>> {
+  return apiRequest<DistillationProposalDetail>(
+    `/api/v1/distillation/${encodeURIComponent(projectId)}/proposals/from-legacy-import`,
     { method: 'POST', body: payload },
   );
 }

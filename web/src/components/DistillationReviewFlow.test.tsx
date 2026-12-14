@@ -213,6 +213,11 @@ describe('DistillationReviewFlow', () => {
       render(<DistillationReviewPanel project={WAREHOUSE_PROJECT} subView="alignment" />);
 
       await waitFor(() => {
+        expect(screen.getByTestId('tab-review-impact')).toBeInTheDocument();
+      });
+
+      await user.click(screen.getByTestId('tab-review-impact'));
+      await waitFor(() => {
         expect(screen.getByTestId('distill-field-pairs')).toBeInTheDocument();
       });
 
@@ -222,12 +227,15 @@ describe('DistillationReviewFlow', () => {
         expect(screen.getByTestId('distill-action-error')).toHaveTextContent('CLARIFICATION_REQUIRED');
       });
 
-      // Switch to Form mode, update display_name, clarify ambiguous field, save rev 2
+      // Switch to Evidence tab to clarify ambiguous field, then Files tab Form mode -> save rev 2
+      await user.click(screen.getByTestId('tab-review-evidence'));
+      await user.selectOptions(screen.getByTestId('clarify-select-amb_amt'), 'orders.net_amt');
+
+      await user.click(screen.getByTestId('tab-review-files'));
       await user.click(screen.getByTestId('btn-mode-form'));
       const displayInput = screen.getByTestId('input-distill-form-display-name');
       await user.clear(displayInput);
       await user.type(displayInput, '净额对齐指标');
-      await user.selectOptions(screen.getByTestId('clarify-select-amb_amt'), 'orders.net_amt');
       await user.click(screen.getByTestId('btn-distill-save-draft'));
 
       await waitFor(() => {

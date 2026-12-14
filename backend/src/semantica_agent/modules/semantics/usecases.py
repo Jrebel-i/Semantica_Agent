@@ -24,6 +24,13 @@ from semantica_agent.modules.iam.usecases import (
     _utc_now,
 )
 from semantica_agent.modules.projects.models import Project
+from semantica_agent.modules.semantics.batch_validator import (
+    MANIFEST_ALGORITHM_VERSION,
+    BaselineFileRecord,
+    BatchFileChangeInput,
+    parse_doc_safely,
+    validate_zone_c_batch_overlay,
+)
 from semantica_agent.modules.semantics.legacy_importer import build_legacy_import_plan
 from semantica_agent.modules.semantics.models import (
     ZoneCCommit,
@@ -327,6 +334,65 @@ class ImportLegacyData(BaseModel):
     review_items: list[ZoneCReviewItemModel]
     stripped_legacy_states: list[str]
     batch_manifest_sha256: str
+
+
+class ZoneCBatchFileInput(BaseModel):
+    """Single file candidate inside POST /zone-c/validate-batch."""
+
+    file_path: str = Field(min_length=1, max_length=255)
+    operation: DraftOperation = "update"
+    yaml_content: str | None = None
+    structured_doc: dict[str, Any] | None = None
+
+
+class ZoneCFixedBaselineFileInput(BaseModel):
+    """Optional fixed baseline entry for deterministic full-tree batch verification."""
+
+    file_path: str = Field(min_length=1, max_length=255)
+    yaml_content: str
+    commit_sha: str | None = None
+
+
+class ValidateZoneCBatchInput(BaseModel):
+    """Payload for POST /api/v1/knowledge/{project_id}/zone-c/validate-batch."""
+
+    files: list[ZoneCBatchFileInput] = Field(min_length=1)
+    baseline_files: list[ZoneCFixedBaselineFileInput] | None = None
+
+
+class BatchIssueModel(BaseModel):
+    """Cross-file validation diagnostic including unedited downstream file location."""
+
+    file_path: str
+    path: str
+    code: str
+    message: str
+    unedited_downstream: bool = False
+    target_ref: str | None = None
+
+
+class BatchFileSummaryModel(BaseModel):
+    """Summary of one canonicalized batch entry with per-file baseline."""
+
+    file_path: str
+    operation: str
+    layer: str
+    template_version: int
+    base_commit: str | None
+    content_sha256: str
+
+
+class ValidateZoneCBatchData(BaseModel):
+    """Full-tree overlay validation response with v1 4-field manifest & impact analysis."""
+
+    valid: bool
+    manifest_version: str = MANIFEST_ALGORITHM_VERSION
+    manifest_sha256: str = ""
+    base_c_commit: str | None = None
+    base_commits: dict[str, str | None] = Field(default_factory=dict)
+    issues: list[BatchIssueModel] = Field(default_factory=list)
+    impact_summary: dict[str, Any] = Field(default_factory=dict)
+    files_summary: list[BatchFileSummaryModel] = Field(default_factory=list)
 
 
 def _require_zone_c_project(session, project_id: str, *, require_writable: bool) -> Project:  # type: ignore[no-untyped-def]
@@ -739,6 +805,104 @@ def validate_zone_c_payload(
         ],
         normalized_yaml=res.normalized_yaml,
         structured_doc=res.structured_doc,
+    )
+
+
+def validate_zone_c_batch(
+    engine: Engine,
+    project_id: str,
+    payload: ValidateZoneCBatchInput,
+    *,
+    actor: SessionData,
+) -> ValidateZoneCBatchData:
+    """Validate a multi-file Zone C change batch against committed or fixed tree baselines."""
+    require_permission(actor, "knowledge:assets", project_id=project_id)
+    with create_session_factory(engine)() as session:
+        project = _require_zone_c_project(session, project_id, require_writable=False)
+        project_type = project.project_type
+
+        if payload.baseline_files is not None:
+            baseline_map = {
+                validate_zone_c_path(entry.file_path): BaselineFileRecord(
+                    file_path=validate_zone_c_path(entry.file_path),
+                    yaml_content=entry.yaml_content,
+                    commit_sha=entry.commit_sha,
+                    structured_doc=parse_doc_safely(entry.yaml_content),
+                )
+                for entry in payload.baseline_files
+            }
+            base_c_commit: str | None = (
+                hashlib.sha256(
+                    json.dumps(
+                        sorted((k, v.commit_sha or "") for k, v in baseline_map.items()),
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                ).hexdigest()[:16]
+                if baseline_map
+                else "empty_tree"
+            )
+        else:
+            file_rows = session.scalars(
+                select(ZoneCFile).where(ZoneCFile.project_id == project_id)
+            ).all()
+            baseline_map = {
+                row.file_path: BaselineFileRecord(
+                    file_path=row.file_path,
+                    yaml_content=row.yaml_content,
+                    commit_sha=row.commit_sha,
+                    structured_doc=parse_doc_safely(row.yaml_content),
+                )
+                for row in file_rows
+            }
+            latest_commit = session.scalar(
+                select(ZoneCCommit)
+                .where(ZoneCCommit.project_id == project_id)
+                .order_by(ZoneCCommit.created_at.desc(), ZoneCCommit.commit_id.desc())
+            )
+            if latest_commit is not None:
+                base_c_commit = latest_commit.commit_sha
+            elif baseline_map:
+                base_c_commit = hashlib.sha256(
+                    json.dumps(
+                        sorted((k, v.commit_sha or "") for k, v in baseline_map.items()),
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                ).hexdigest()[:16]
+            else:
+                base_c_commit = "empty_tree"
+
+    res = validate_zone_c_batch_overlay(
+        baseline_files=baseline_map,
+        project_type=project_type,
+        changes=[
+            BatchFileChangeInput(
+                file_path=item.file_path,
+                operation=item.operation,
+                yaml_content=item.yaml_content,
+                structured_doc=item.structured_doc,
+            )
+            for item in payload.files
+        ],
+    )
+    return ValidateZoneCBatchData(
+        valid=res.valid,
+        manifest_version=res.manifest_version,
+        manifest_sha256=res.manifest_sha256,
+        base_c_commit=base_c_commit,
+        base_commits=res.base_commits,
+        issues=[BatchIssueModel(**i.to_dict()) for i in res.issues],
+        impact_summary=res.impact_summary,
+        files_summary=[
+            BatchFileSummaryModel(
+                file_path=f.file_path,
+                operation=f.operation,
+                layer=f.layer,
+                template_version=f.template_version,
+                base_commit=f.base_commit,
+                content_sha256=f.content_sha256,
+            )
+            for f in res.prepared_files
+        ],
     )
 
 
@@ -1314,6 +1478,86 @@ def put_zone_c_file(
                 ZoneCDraft.revision == payload.revision,
             )
         )
+        from semantica_agent.modules.distillation.models import (
+            DistillationDecision,
+            DistillationProposal,
+            DistillationRevision,
+        )
+
+        proposal = session.scalar(
+            select(DistillationProposal).where(
+                DistillationProposal.project_id == project_id,
+                DistillationProposal.proposal_id == payload.proposal_id,
+            )
+        )
+        if proposal is not None:
+            current_rev = session.scalar(
+                select(DistillationRevision).where(
+                    DistillationRevision.proposal_id == proposal.proposal_id,
+                    DistillationRevision.revision == proposal.current_revision,
+                )
+            )
+            target_rev = session.scalar(
+                select(DistillationRevision).where(
+                    DistillationRevision.proposal_id == proposal.proposal_id,
+                    DistillationRevision.revision == payload.revision,
+                )
+            )
+            cur_files = (
+                json.loads(current_rev.files_json) if current_rev and current_rev.files_json else []
+            )
+            tgt_files = (
+                json.loads(target_rev.files_json) if target_rev and target_rev.files_json else []
+            )
+            if (
+                (draft is not None and draft.status == "superseded_by_multifile")
+                or len(cur_files) > 1
+                or len(tgt_files) > 1
+            ):
+                raise AppError(
+                    status_code=409,
+                    code="MULTIFILE_REVISION_REQUIRES_ATOMIC_COMMIT",
+                    message=(
+                        "Single-file PUT cannot commit a multi-file revision; "
+                        "commit the complete approved revision atomically"
+                    ),
+                )
+            if proposal.current_revision != payload.revision:
+                raise AppError(
+                    status_code=409,
+                    code="SEMANTIC_APPROVAL_REQUIRED",
+                    message="Proposal revision has been superseded; approve the latest revision",
+                )
+            if target_rev is None or not target_rev.base_c_commit or not target_rev.evidence_sha256:
+                raise AppError(
+                    status_code=409,
+                    code="BASELINE_REAPPROVAL_REQUIRED",
+                    message=(
+                        "Historical revision lacks verifiable frozen baseline; "
+                        "create a new revision and re-review"
+                    ),
+                )
+            has_s11_decisions = (
+                session.scalar(
+                    select(DistillationDecision).where(
+                        DistillationDecision.proposal_id == proposal.proposal_id
+                    )
+                )
+                is not None
+            )
+            if proposal.status == "rejected" or (
+                proposal.status == "pending_review"
+                and (proposal.current_revision > 1 or has_s11_decisions)
+            ):
+                raise AppError(
+                    status_code=409,
+                    code="SEMANTIC_APPROVAL_REQUIRED",
+                    message=(
+                        f"Proposal '{proposal.proposal_id}' rev {proposal.current_revision} "
+                        f"is '{proposal.status}', not 'approved'"
+                    ),
+                )
+
         if draft is None or draft.file_path != norm_path:
             raise AppError(
                 status_code=409,

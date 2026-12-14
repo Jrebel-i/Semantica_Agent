@@ -72,6 +72,14 @@ _UNSAFE_SQL_RE = re.compile(
     re.IGNORECASE,
 )
 _STRING_LITERAL_RE = re.compile(r"'(?:[^'\\]|\\.)*'")
+_PARAM_PLACEHOLDER_RE = re.compile(r":[a-zA-Z_][a-zA-Z0-9_]*")
+_NUMERIC_AGG_CALL_RE = re.compile(
+    r"\b(?:SUM|AVG)\s*\(\s*(?:DISTINCT\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*\)",
+    re.IGNORECASE,
+)
+_NON_NUMERIC_FIELD_TYPES = frozenset(
+    {"string", "varchar", "text", "boolean", "bool", "date", "timestamp"}
+)
 _IDENT_RE = re.compile(r"\b([a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)*)\b")
 
 _ALLOWED_SQL_KEYWORDS = frozenset(
@@ -588,6 +596,9 @@ def _check_mapping_semantics(
                         )
                     )
 
+    has_ontology_peers = any(
+        isinstance(pdoc, dict) and pdoc.get("layer") == "ontology" for pdoc in peer_docs.values()
+    )
     seen_bindings: set[str] = set()
     seen_pairs: set[tuple[str, str]] = set(peer_ds_concept_pairs)
     for idx, b in enumerate(doc.get("concept_mappings") or []):
@@ -680,6 +691,14 @@ def _check_mapping_semantics(
                                     ),
                                 )
                             )
+        elif has_ontology_peers and isinstance(concept_ref, str):
+            issues.append(
+                ValidationIssue(
+                    path=f"concept_mappings[{idx}].concept_ref",
+                    code="SEMANTIC_UNKNOWN_CONCEPT_REF",
+                    message=f"Binding references unknown concept '{concept_ref}'",
+                )
+            )
 
     seen_joins: set[str] = set()
     default_join_counts: dict[tuple[str, str], int] = {}
@@ -820,9 +839,9 @@ def _check_atomic_sql_identifiers(
                     if isinstance(meta, dict) and isinstance(meta.get("column"), str):
                         other_physical.add(meta["column"])
                     other_physical.add(lname)
-        cleaned = _STRING_LITERAL_RE.sub(" ", sql_text)
+        cleaned = _PARAM_PLACEHOLDER_RE.sub(" ", _STRING_LITERAL_RE.sub(" ", sql_text))
         for token in _IDENT_RE.findall(cleaned):
-            if token.startswith(":"):
+            if token.isdigit():
                 continue
             upper = token.upper()
             if upper in _ALLOWED_SQL_KEYWORDS:
@@ -848,6 +867,44 @@ def _check_atomic_sql_identifiers(
                     )
                 )
                 return
+            if logical_names and token not in logical_names:
+                issues.append(
+                    ValidationIssue(
+                        path=fld_path,
+                        code="SEMANTIC_UNKNOWN_DATASET_FIELD",
+                        message=(
+                            f"Expression references unknown logical field '{token}' "
+                            f"in dataset '{dataset_name}'"
+                        ),
+                    )
+                )
+                return
+
+        for agg_field in _NUMERIC_AGG_CALL_RE.findall(cleaned):
+            meta = ds_fields.get(agg_field)
+            if isinstance(meta, dict):
+                raw_type = str(meta.get("type") or "").strip().lower()
+                ext_meta = meta.get("extended_metadata")
+                default_agg = (
+                    ext_meta.get("default_aggregation") if isinstance(ext_meta, dict) else None
+                )
+                if raw_type in _NON_NUMERIC_FIELD_TYPES or default_agg == "none":
+                    reason = (
+                        f"'{raw_type}' field"
+                        if raw_type in _NON_NUMERIC_FIELD_TYPES
+                        else "field with default_aggregation=none"
+                    )
+                    issues.append(
+                        ValidationIssue(
+                            path=fld_path,
+                            code="SEMANTIC_INCOMPATIBLE_FIELD_TYPE",
+                            message=(
+                                f"Numeric aggregation cannot operate on {reason} "
+                                f"'{agg_field}' in dataset '{dataset_name}'"
+                            ),
+                        )
+                    )
+                    return
 
 
 def _check_derived_sql_and_deps(
@@ -1059,10 +1116,14 @@ def _check_semantic_rules(
     current_path: str,
     doc: dict[str, Any],
     peer_docs: dict[str, dict[str, Any]],
+    concepts: dict[str, dict[str, Any]],
     datasets: dict[str, dict[str, Any]],
     metrics: dict[str, dict[str, Any]],
     issues: list[ValidationIssue],
 ) -> None:
+    has_ontology_peers = any(
+        isinstance(pdoc, dict) and pdoc.get("layer") == "ontology" for pdoc in peer_docs.values()
+    )
     peer_metric_refs: set[str] = set()
     for path, pdoc in peer_docs.items():
         if path != current_path and isinstance(pdoc, dict) and pdoc.get("layer") == "semantic":
@@ -1088,6 +1149,19 @@ def _check_semantic_rules(
 
         sup = set(metric.get("supported_dimensions") or [])
         unsup = set(metric.get("unsupported_dimensions") or [])
+        if has_ontology_peers:
+            for dim_idx, dim_ref in enumerate(metric.get("supported_dimensions") or []):
+                if isinstance(dim_ref, str) and dim_ref not in concepts:
+                    issues.append(
+                        ValidationIssue(
+                            path=f"metrics[{idx}].supported_dimensions[{dim_idx}]",
+                            code="SEMANTIC_UNKNOWN_CONCEPT_REF",
+                            message=(
+                                f"Metric references unknown concept '{dim_ref}' "
+                                "in supported_dimensions"
+                            ),
+                        )
+                    )
         if sup & unsup:
             issues.append(
                 ValidationIssue(
@@ -1363,6 +1437,7 @@ def validate_zone_c_document(
             current_path=normalized_path,
             doc=doc,
             peer_docs=all_peers,
+            concepts=concepts,
             datasets=datasets,
             metrics=metrics,
             issues=issues,
