@@ -68,6 +68,7 @@ def post_project(
         payload,
         actor=actor,
         request_id=request_id,
+        settings=request.app.state.settings,
     )
     return make_envelope(
         code="OK",
@@ -109,6 +110,7 @@ def patch_project(
         payload,
         actor=actor,
         request_id=request_id,
+        settings=request.app.state.settings,
     )
     return make_envelope(
         code="OK",

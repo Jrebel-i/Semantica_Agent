@@ -1,5 +1,6 @@
 """Application configuration with strict validation."""
 
+import json
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -52,6 +53,35 @@ class Settings(BaseSettings):
         default="https://login.dingtalk.com/oauth2/auth", min_length=1
     )
     dingtalk_api_base_url: str = Field(default="https://api.dingtalk.com", min_length=1)
+    credential_master_keys: str = ""
+    credential_active_key_version: str = Field(default="v1", min_length=1, max_length=32)
+    default_litellm_base_url: str = Field(
+        default="https://litellm-gateway.internal.corp/v1", min_length=1
+    )
+    approved_litellm_base_urls: str = "https://litellm-gateway.internal.corp/v1"
+
+    @field_validator(
+        "credential_master_keys",
+        "approved_litellm_base_urls",
+        mode="before",
+    )
+    @classmethod
+    def _normalize_credential_csv_strings(cls, value: object) -> object:
+        if value is None:
+            return ""
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
+    @field_validator("credential_active_key_version", "default_litellm_base_url", mode="before")
+    @classmethod
+    def _strip_credential_required(cls, value: object) -> object:
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                raise ValueError("must not be empty")
+            return stripped
+        return value
 
     @field_validator(
         "dingtalk_client_id",
@@ -149,6 +179,16 @@ class Settings(BaseSettings):
             )
         if self.require_static_dir and (self.static_dir is None or not self.static_dir.is_dir()):
             raise ValueError("static_dir must point to an existing directory when required")
+        if self.app_env in {"staging", "production"} and not self.credential_master_keys.strip():
+            raise ValueError(
+                "SEMANTICA_CREDENTIAL_MASTER_KEYS must be explicitly set outside development/test"
+            )
+        parsed_keks = self.parsed_credential_master_key_materials
+        if self.credential_active_key_version not in parsed_keks:
+            raise ValueError(
+                f"Active credential key version '{self.credential_active_key_version}' "
+                "is missing from SEMANTICA_CREDENTIAL_MASTER_KEYS"
+            )
         return self
 
     @property
@@ -187,6 +227,49 @@ class Settings(BaseSettings):
         ) + self.dingtalk_allowed_redirect_uris.split(",")
         for item in candidates:
             cleaned = item.strip()
+            if cleaned and cleaned not in seen:
+                seen.append(cleaned)
+        return tuple(seen)
+
+    @property
+    def parsed_credential_master_key_materials(self) -> dict[str, str]:
+        """Parse versioned master key materials from JSON object or `v1:secret,v2:secret`."""
+        raw = self.credential_master_keys.strip()
+        result: dict[str, str] = {}
+        if raw.startswith("{"):
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict):
+                raise ValueError("SEMANTICA_CREDENTIAL_MASTER_KEYS JSON must be a version map")
+            for ver, material in parsed.items():
+                v = str(ver).strip()
+                m = str(material).strip()
+                if v and m:
+                    result[v] = m
+        elif raw:
+            for item in raw.split(","):
+                piece = item.strip()
+                if not piece:
+                    continue
+                if ":" not in piece:
+                    raise ValueError(
+                        "SEMANTICA_CREDENTIAL_MASTER_KEYS entries must follow 'version:material'"
+                    )
+                ver, material = piece.split(":", 1)
+                v = ver.strip()
+                m = material.strip()
+                if v and m:
+                    result[v] = m
+        if not result and self.app_env in {"development", "test"}:
+            result["v1"] = f"dev-only-kek::{self.auth_secret_key}"
+        return result
+
+    @property
+    def parsed_approved_litellm_base_urls(self) -> tuple[str, ...]:
+        """Return normalized unique approved LiteLLM gateway base URLs."""
+        seen: list[str] = []
+        candidates = [self.default_litellm_base_url, *self.approved_litellm_base_urls.split(",")]
+        for raw in candidates:
+            cleaned = raw.strip().rstrip("/")
             if cleaned and cleaned not in seen:
                 seen.append(cleaned)
         return tuple(seen)

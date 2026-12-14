@@ -4,6 +4,74 @@
  */
 
 export interface paths {
+    "/api/v1/admin/credentials/platform-sk": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Admin Platform Sk
+         * @description Inspect masked Platform LLM SK binding status (`admin:platform`).
+         */
+        get: operations["get_admin_platform_sk_api_v1_admin_credentials_platform_sk_get"];
+        /**
+         * Put Admin Platform Sk
+         * @description Bind or replace Platform LLM SK (`admin:platform`).
+         */
+        put: operations["put_admin_platform_sk_api_v1_admin_credentials_platform_sk_put"];
+        post?: never;
+        /**
+         * Delete Admin Platform Sk
+         * @description Unbind Platform LLM SK (`admin:platform`).
+         */
+        delete: operations["delete_admin_platform_sk_api_v1_admin_credentials_platform_sk_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/credentials/rotate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Rotate Credentials
+         * @description Start or resume KEK rotation across stored credential ciphertexts (`admin:platform`).
+         */
+        post: operations["post_rotate_credentials_api_v1_admin_credentials_rotate_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/credentials/rotations/{run_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Rotate Credentials Status
+         * @description Inspect a credential rotation run's status and verified count (`admin:platform`).
+         */
+        get: operations["get_rotate_credentials_status_api_v1_admin_credentials_rotations__run_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/auth/admin/login": {
         parameters: {
             query?: never;
@@ -208,6 +276,74 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/me/credentials": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Me Credentials
+         * @description Read caller's masked personal credential statuses without returning plaintext.
+         */
+        get: operations["get_me_credentials_api_v1_me_credentials_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/credentials/dtb-dev-key": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Put Me Dtb Dev Key
+         * @description Encrypt and bind caller's personal DTB Dev Key for read-only query & sampling.
+         */
+        put: operations["put_me_dtb_dev_key_api_v1_me_credentials_dtb_dev_key_put"];
+        post?: never;
+        /**
+         * Delete Me Dtb Dev Key
+         * @description Unbind caller's personal DTB Dev Key without blocking SQL generation/validation.
+         */
+        delete: operations["delete_me_dtb_dev_key_api_v1_me_credentials_dtb_dev_key_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/credentials/litellm-sk": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Put Me Litellm Sk
+         * @description Encrypt and bind caller's personal LiteLLM SK for online chat & model sync.
+         */
+        put: operations["put_me_litellm_sk_api_v1_me_credentials_litellm_sk_put"];
+        post?: never;
+        /**
+         * Delete Me Litellm Sk
+         * @description Unbind caller's personal LiteLLM SK.
+         */
+        delete: operations["delete_me_litellm_sk_api_v1_me_credentials_litellm_sk_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/projects": {
         parameters: {
             query?: never;
@@ -254,6 +390,30 @@ export interface paths {
          * @description Update metadata, archive, or restore an existing project.
          */
         patch: operations["patch_project_api_v1_projects__project_id__patch"];
+        trace?: never;
+    };
+    "/api/v1/projects/{project_id}/credentials/dtb-pull-key": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Put Project Dtb Pull Key
+         * @description Bind or replace a warehouse project's Service Pull Key (`admin:platform`).
+         */
+        put: operations["put_project_dtb_pull_key_api_v1_projects__project_id__credentials_dtb_pull_key_put"];
+        post?: never;
+        /**
+         * Delete Project Pull Key
+         * @description Unbind a project's Service Pull Key (`admin:platform`).
+         */
+        delete: operations["delete_project_pull_key_api_v1_projects__project_id__credentials_dtb_pull_key_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/projects/{project_id}/members": {
@@ -554,6 +714,30 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[CredentialBindResult] */
+        ApiEnvelope_CredentialBindResult_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["CredentialBindResult"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[CredentialRotationRunData] */
+        ApiEnvelope_CredentialRotationRunData_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["CredentialRotationRunData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[DingTalkCallbackData] */
         ApiEnvelope_DingTalkCallbackData_: {
             /** Code */
@@ -667,6 +851,18 @@ export interface components {
             /** Code */
             code: string;
             data?: components["schemas"]["PermissionCheckData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[PersonalCredentialsData] */
+        ApiEnvelope_PersonalCredentialsData_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["PersonalCredentialsData"] | null;
             /** Message */
             message: string;
             /** Request Id */
@@ -807,6 +1003,42 @@ export interface components {
             trace_id?: string | null;
         };
         /**
+         * BindDtbDevKeyInput
+         * @description Payload for PUT /api/v1/me/credentials/dtb-dev-key.
+         */
+        BindDtbDevKeyInput: {
+            /** Dev Key */
+            dev_key: string;
+        };
+        /**
+         * BindLiteLlmSkInput
+         * @description Payload for PUT /api/v1/me/credentials/litellm-sk.
+         */
+        BindLiteLlmSkInput: {
+            /** Api Key */
+            api_key: string;
+            /** Base Url */
+            base_url?: string | null;
+        };
+        /**
+         * BindPlatformSkInput
+         * @description Payload for PUT /api/v1/admin/credentials/platform-sk.
+         */
+        BindPlatformSkInput: {
+            /** Api Key */
+            api_key: string;
+            /** Base Url */
+            base_url?: string | null;
+        };
+        /**
+         * BindProjectDtbPullKeyInput
+         * @description Payload for PUT /api/v1/projects/{project_id}/credentials/dtb-pull-key.
+         */
+        BindProjectDtbPullKeyInput: {
+            /** Pull Key */
+            pull_key: string;
+        };
+        /**
          * CreateProjectInput
          * @description Payload for POST /api/v1/projects.
          */
@@ -887,6 +1119,28 @@ export interface components {
             title: string;
         };
         /**
+         * CredentialBindResult
+         * @description Sanitized status response returned after binding/unbinding any credential.
+         */
+        CredentialBindResult: {
+            /** Base Url */
+            base_url?: string | null;
+            /** Bound */
+            bound: boolean;
+            /** Key Version */
+            key_version?: string | null;
+            /** Masked Key */
+            masked_key?: string | null;
+            /** Owner Id */
+            owner_id: string;
+            /** Owner Type */
+            owner_type: string;
+            /** Purpose */
+            purpose: string;
+            /** Updated At Utc */
+            updated_at_utc?: string | null;
+        };
+        /**
          * CredentialBindingStatus
          * @description Sanitized personal credential readiness summary inside /auth/session.
          */
@@ -898,6 +1152,8 @@ export interface components {
             dtb_dev_key_bound: boolean;
             /** Dtb Dev Key Masked */
             dtb_dev_key_masked?: string | null;
+            /** Litellm Base Url */
+            litellm_base_url?: string | null;
             /**
              * Litellm Sk Bound
              * @default false
@@ -905,6 +1161,37 @@ export interface components {
             litellm_sk_bound: boolean;
             /** Litellm Sk Masked */
             litellm_sk_masked?: string | null;
+        };
+        /**
+         * CredentialRotationRunData
+         * @description Sanitized KEK rotation progress and verification summary.
+         */
+        CredentialRotationRunData: {
+            /** Created At Utc */
+            created_at_utc: string;
+            /** Last Credential Id */
+            last_credential_id?: string | null;
+            /** Last Error */
+            last_error?: string | null;
+            /** Remaining Count */
+            remaining_count: number;
+            /** Rotated Count */
+            rotated_count: number;
+            /** Run Id */
+            run_id: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "running" | "interrupted" | "completed" | "failed";
+            /** Target Key Version */
+            target_key_version: string;
+            /** Total Count */
+            total_count: number;
+            /** Updated At Utc */
+            updated_at_utc: string;
+            /** Verified Count */
+            verified_count: number;
         };
         /**
          * DingTalkCallbackData
@@ -1218,6 +1505,47 @@ export interface components {
             reason: string;
         };
         /**
+         * PersonalCredentialsData
+         * @description Response payload for GET /api/v1/me/credentials.
+         */
+        PersonalCredentialsData: {
+            /** Approved Litellm Base Urls */
+            approved_litellm_base_urls: string[];
+            /**
+             * Dtb Dev Key Bound
+             * @default false
+             */
+            dtb_dev_key_bound: boolean;
+            /** Dtb Dev Key Masked */
+            dtb_dev_key_masked?: string | null;
+            /** Dtb Key Version */
+            dtb_key_version?: string | null;
+            /** Dtb Updated At Utc */
+            dtb_updated_at_utc?: string | null;
+            /** Litellm Base Url */
+            litellm_base_url?: string | null;
+            /** Litellm Key Version */
+            litellm_key_version?: string | null;
+            /**
+             * Litellm Sk Bound
+             * @default false
+             */
+            litellm_sk_bound: boolean;
+            /** Litellm Sk Masked */
+            litellm_sk_masked?: string | null;
+            /** Litellm Updated At Utc */
+            litellm_updated_at_utc?: string | null;
+            /** Online Chat Available */
+            online_chat_available: boolean;
+            /** Sql Execution Available */
+            sql_execution_available: boolean;
+            /**
+             * Sql Generation Available
+             * @default true
+             */
+            sql_generation_available: boolean;
+        };
+        /**
          * ProjectItem
          * @description Serialized project summary & isolation metadata.
          */
@@ -1443,6 +1771,18 @@ export interface components {
             items: components["schemas"]["RoleItem"][];
             /** Permission Catalog */
             permission_catalog: components["schemas"]["PermissionCatalogItem"][];
+        };
+        /**
+         * RotateCredentialsInput
+         * @description Payload for POST /api/v1/admin/credentials/rotate.
+         */
+        RotateCredentialsInput: {
+            /** Max Items */
+            max_items?: number | null;
+            /** Run Id */
+            run_id?: string | null;
+            /** Target Key Version */
+            target_key_version?: string | null;
         };
         /**
          * SessionData
@@ -1692,6 +2032,143 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    get_admin_platform_sk_api_v1_admin_credentials_platform_sk_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_CredentialBindResult_"];
+                };
+            };
+        };
+    };
+    put_admin_platform_sk_api_v1_admin_credentials_platform_sk_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BindPlatformSkInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_CredentialBindResult_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_admin_platform_sk_api_v1_admin_credentials_platform_sk_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_CredentialBindResult_"];
+                };
+            };
+        };
+    };
+    post_rotate_credentials_api_v1_admin_credentials_rotate_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RotateCredentialsInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_CredentialRotationRunData_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_rotate_credentials_status_api_v1_admin_credentials_rotations__run_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_CredentialRotationRunData_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     post_admin_login_api_v1_auth_admin_login_post: {
         parameters: {
             query?: never;
@@ -2019,6 +2496,132 @@ export interface operations {
             };
         };
     };
+    get_me_credentials_api_v1_me_credentials_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_PersonalCredentialsData_"];
+                };
+            };
+        };
+    };
+    put_me_dtb_dev_key_api_v1_me_credentials_dtb_dev_key_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BindDtbDevKeyInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_CredentialBindResult_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_me_dtb_dev_key_api_v1_me_credentials_dtb_dev_key_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_CredentialBindResult_"];
+                };
+            };
+        };
+    };
+    put_me_litellm_sk_api_v1_me_credentials_litellm_sk_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BindLiteLlmSkInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_CredentialBindResult_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_me_litellm_sk_api_v1_me_credentials_litellm_sk_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_CredentialBindResult_"];
+                };
+            };
+        };
+    };
     get_projects_api_v1_projects_get: {
         parameters: {
             query?: never;
@@ -2125,6 +2728,72 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_ProjectItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_project_dtb_pull_key_api_v1_projects__project_id__credentials_dtb_pull_key_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BindProjectDtbPullKeyInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_CredentialBindResult_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_project_pull_key_api_v1_projects__project_id__credentials_dtb_pull_key_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_CredentialBindResult_"];
                 };
             };
             /** @description Validation Error */

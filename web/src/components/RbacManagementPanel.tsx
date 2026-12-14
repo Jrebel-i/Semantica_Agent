@@ -27,6 +27,14 @@ import {
   type ProjectMemberItem,
   type RoleItem,
 } from '../lib/iamApi';
+import {
+  bindPlatformCredential,
+  fetchPlatformCredential,
+  rotateCredentialsKek,
+  unbindPlatformCredential,
+  type CredentialBindResult,
+  type CredentialRotationRunData,
+} from '../lib/credentialsApi';
 import type { ProjectItem } from '../lib/projectsApi';
 import { getEffectivePermissions, isPlatformAdmin } from '../lib/rbac';
 import { AccessibleModal } from './AccessibleModal';
@@ -113,6 +121,11 @@ export function RbacManagementPanel({
   >({});
   const [grantBusyUserId, setGrantBusyUserId] = useState<string | null>(null);
 
+  const [platformCred, setPlatformCred] = useState<CredentialBindResult | null>(null);
+  const [platformSkInput, setPlatformSkInput] = useState('');
+  const [rotationResult, setRotationResult] = useState<CredentialRotationRunData | null>(null);
+  const [credAdminBusy, setCredAdminBusy] = useState(false);
+
   // Role modal state (admin:platform only)
   const [roleModalOpen, setRoleModalOpen] = useState(false);
   const [roleIdInput, setRoleIdInput] = useState('');
@@ -196,6 +209,24 @@ export function RbacManagementPanel({
   useEffect(() => {
     void loadRolesAndUsers();
   }, [loadRolesAndUsers]);
+
+  useEffect(() => {
+    if (!adminFlag) {
+      return;
+    }
+    const controller = new AbortController();
+    void fetchPlatformCredential(controller.signal).then((res) => {
+      if (
+        !controller.signal.aborted &&
+        res.ok &&
+        res.data &&
+        typeof res.data.bound === 'boolean'
+      ) {
+        setPlatformCred(res.data);
+      }
+    });
+    return () => controller.abort();
+  }, [adminFlag]);
 
   useEffect(() => {
     void loadProjectMembers(selectedProjectId);
@@ -375,6 +406,65 @@ export function RbacManagementPanel({
         loadRolesAndUsers(),
         selectedProjectId ? loadProjectMembers(selectedProjectId) : Promise.resolve(),
       ]);
+      return;
+    }
+    setSaveBanner({
+      kind: 'error',
+      text: `${res.code}: ${res.message}${res.requestId ? ` (request_id: ${res.requestId})` : ''}`,
+    });
+  };
+
+  const handleSavePlatformSk = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!platformSkInput.trim()) {
+      return;
+    }
+    setCredAdminBusy(true);
+    const res = await bindPlatformCredential({ api_key: platformSkInput });
+    setCredAdminBusy(false);
+    if (res.kind === 'unauthorized') {
+      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
+      return;
+    }
+    if (res.ok && res.data) {
+      setPlatformSkInput('');
+      setPlatformCred(res.data);
+      setSaveBanner({
+        kind: 'ok',
+        text: `平台级 LLM SK 已更新（${res.data.masked_key ?? '••••'}）。`,
+      });
+      return;
+    }
+    setSaveBanner({
+      kind: 'error',
+      text: `${res.code}: ${res.message}${res.requestId ? ` (request_id: ${res.requestId})` : ''}`,
+    });
+  };
+
+  const handleUnbindPlatformSk = async () => {
+    setCredAdminBusy(true);
+    const res = await unbindPlatformCredential();
+    setCredAdminBusy(false);
+    if (res.ok && res.data) {
+      setPlatformCred(res.data);
+      setSaveBanner({ kind: 'ok', text: '平台级 LLM SK 已解绑。' });
+    }
+  };
+
+  const handleRotateKeks = async () => {
+    setCredAdminBusy(true);
+    const res = await rotateCredentialsKek({});
+    setCredAdminBusy(false);
+    if (res.kind === 'unauthorized') {
+      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
+      return;
+    }
+    if (res.ok && res.data) {
+      setRotationResult(res.data);
+      setSaveBanner({
+        kind: 'ok',
+        text: `密钥轮换执行完成：状态 ${res.data.status}，已校验 ${res.data.verified_count}/${res.data.total_count}。`,
+      });
       return;
     }
     setSaveBanner({
@@ -941,6 +1031,80 @@ export function RbacManagementPanel({
           </div>
         )}
       </section>
+
+      {adminFlag && (
+        <section
+          data-testid="platform-credentials-section"
+          className="space-y-3 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-[16px] font-semibold">平台级模型凭据与主密钥轮换</h2>
+              <p className="text-[12px] text-[var(--muted)]">
+                Platform LLM SK 仅供 A 区后台任务与蒸馏使用，不向个人问数回退；轮换时按主键顺序重加密并逐条回读验真。
+              </p>
+            </div>
+            <button
+              type="button"
+              data-testid="btn-rotate-keks"
+              disabled={credAdminBusy}
+              onClick={() => void handleRotateKeks()}
+              className="inline-flex items-center gap-1.5 rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-[12px] font-medium hover:bg-[var(--hover)]"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              <span>执行主密钥轮换</span>
+            </button>
+          </div>
+
+          <form
+            onSubmit={(e) => void handleSavePlatformSk(e)}
+            className="flex flex-wrap items-center gap-2"
+          >
+            <input
+              type="password"
+              autoComplete="off"
+              data-testid="input-platform-sk"
+              value={platformSkInput}
+              onChange={(e) => setPlatformSkInput(e.target.value)}
+              placeholder={
+                platformCred?.bound
+                  ? `已绑定 (${platformCred.masked_key ?? '••••'}) · 输入新密钥替换`
+                  : '输入平台后台 LLM SK'
+              }
+              className="min-w-[240px] flex-1 rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[12px]"
+            />
+            <button
+              type="submit"
+              disabled={credAdminBusy || !platformSkInput.trim()}
+              data-testid="btn-save-platform-sk"
+              className="rounded-[9px] bg-[var(--primary)] px-3.5 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-50"
+            >
+              {platformCred?.bound ? '替换平台 SK' : '绑定平台 SK'}
+            </button>
+            {platformCred?.bound && (
+              <button
+                type="button"
+                disabled={credAdminBusy}
+                data-testid="btn-unbind-platform-sk"
+                onClick={() => void handleUnbindPlatformSk()}
+                className="rounded-[9px] border border-red-500/35 px-3 py-1.5 text-[12px] text-red-700 hover:bg-red-500/10 dark:text-red-300"
+              >
+                解绑
+              </button>
+            )}
+          </form>
+
+          {rotationResult && (
+            <div
+              data-testid="rotation-run-summary"
+              className="rounded-xl bg-[var(--rail)] px-3 py-2 font-mono text-[12px] text-[var(--muted)]"
+            >
+              run_id={rotationResult.run_id} · status={rotationResult.status} · verified=
+              {rotationResult.verified_count}/{rotationResult.total_count}
+            </div>
+          )}
+        </section>
+      )}
 
       <AccessibleModal
         open={roleModalOpen}

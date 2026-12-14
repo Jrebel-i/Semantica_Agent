@@ -1,4 +1,13 @@
-import { CheckCircle2, Database, FileDown, Play, RefreshCw, ShieldAlert } from 'lucide-react';
+import {
+  CheckCircle2,
+  Database,
+  FileDown,
+  KeyRound,
+  MessageSquare,
+  Play,
+  RefreshCw,
+  ShieldAlert,
+} from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { RequestGenerationGuard } from '../lib/apiClient';
@@ -22,12 +31,12 @@ import {
   type WebBuildMeta,
 } from '../lib/systemApi';
 import type { SessionData } from '../lib/authApi';
+import { PersonalSettingsPanel } from './PersonalSettingsPanel';
 import { ProjectsPanel } from './ProjectsPanel';
 import { RbacManagementPanel } from './RbacManagementPanel';
 import { RequestStateView } from './RequestStateView';
 import { SystemEventsPanel } from './SystemEventsPanel';
 import { SystemJobsPanel } from './SystemJobsPanel';
-import { useTheme } from './ThemeProvider';
 
 interface WorkbenchViewProps {
   route: ParsedWorkbenchRoute;
@@ -42,6 +51,7 @@ interface WorkbenchViewProps {
     isForbidden: boolean;
   } | null;
   onRefreshProjects?: () => Promise<void> | void;
+  onRefreshSession?: () => Promise<void> | void;
   clientBuild: WebBuildMeta | null;
   versionState: SystemResult<VersionData> | null;
   readinessState: SystemResult<ReadinessData> | null;
@@ -59,6 +69,7 @@ export function WorkbenchView({
   projectsLoading = false,
   projectsError = null,
   onRefreshProjects = () => {},
+  onRefreshSession,
   clientBuild,
   versionState,
   readinessState,
@@ -67,7 +78,6 @@ export function WorkbenchView({
   onLogout,
   onUnauthorized,
 }: WorkbenchViewProps) {
-  const { theme, setTheme } = useTheme();
   const canManageProjects = isPlatformAdmin(session);
   const [govTab, setGovTab] = useState<'projects' | 'rbac' | 'events' | 'jobs'>(() =>
     isPlatformAdmin(session) ? 'projects' : 'rbac',
@@ -365,84 +375,96 @@ export function WorkbenchView({
           )}
         </div>
       ) : route.view === 'settings' ? (
-        <section className="space-y-4">
-          {session && (
-            <div
-              data-testid="settings-identity-card"
-              className="rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-5"
-            >
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div>
-                  <h2 className="text-[16px] font-semibold">当前登录身份</h2>
-                  <p className="mt-1 text-[13px] text-[var(--muted)]">
-                    {session.user.display_name}（@{session.user.username}）· 角色{' '}
-                    <span className="font-mono">{session.user.role_id}</span>
-                  </p>
-                </div>
-                {onLogout && (
-                  <button
-                    type="button"
-                    onClick={onLogout}
-                    className="rounded-[9px] border border-[var(--line)] px-3 py-1.5 text-[13px] font-medium hover:bg-[var(--hover)]"
-                  >
-                    退出登录
-                  </button>
-                )}
-              </div>
-              <dl className="mt-4 grid gap-2 border-t border-[var(--line)] pt-3 text-[12px] sm:grid-cols-2">
-                <div>
-                  <dt className="text-[var(--muted)]">会话编号</dt>
-                  <dd className="mt-0.5 font-mono">{session.session_id}</dd>
-                </div>
-                <div>
-                  <dt className="text-[var(--muted)]">有效期至 (UTC)</dt>
-                  <dd className="mt-0.5 font-mono">{session.expires_at_utc}</dd>
-                </div>
-              </dl>
-            </div>
-          )}
-
-          <div className="rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-5">
-            <h2 className="text-[16px] font-semibold">外观与工作台偏好</h2>
-            <p className="mt-1 text-[13px] text-[var(--muted)]">
-              切换暖白浅色与松绿深色界面主题，配置保存在当前浏览器。
-            </p>
-            <div className="mt-4 flex flex-wrap gap-2">
-              <button
-                type="button"
-                onClick={() => setTheme('light')}
-                className={`rounded-[9px] border px-3.5 py-2 text-[13px] font-medium ${
-                  theme === 'light'
-                    ? 'border-[var(--primary)] bg-[var(--primary)] text-white'
-                    : 'border-[var(--line)] bg-[var(--paper)] hover:bg-[var(--hover)]'
-                }`}
-              >
-                暖白浅色 (#fffefa)
-              </button>
-              <button
-                type="button"
-                onClick={() => setTheme('dark')}
-                className={`rounded-[9px] border px-3.5 py-2 text-[13px] font-medium ${
-                  theme === 'dark'
-                    ? 'border-[var(--primary)] bg-[var(--primary)] text-white'
-                    : 'border-[var(--line)] bg-[var(--paper)] hover:bg-[var(--hover)]'
-                }`}
-              >
-                松绿深色 (#191e1a)
-              </button>
-            </div>
-          </div>
-
-          <div className="rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-5">
-            <h2 className="text-[16px] font-semibold">个人凭据与本地 MCP（待 S02 / S03 接入）</h2>
-            <p className="mt-1 text-[13px] leading-relaxed text-[var(--muted)]">
-              个人 LiteLLM SK、个人 DTB Dev Key、个人 Skill 与项目级 Service Account
-              将在身份与凭据模块完成后启用，前端永不回显明文密钥。
-            </p>
-          </div>
-        </section>
+        <PersonalSettingsPanel
+          session={session}
+          projectId={route.projectId}
+          activeProject={activeProject}
+          onRefreshSession={onRefreshSession}
+          onLogout={onLogout}
+          onUnauthorized={onUnauthorized}
+        />
       ) : (
         <div className="space-y-4">
+          {route.view === 'ask' && (
+            <section
+              data-testid="ask-credential-readiness"
+              className="rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <MessageSquare className="h-4 w-4 text-[var(--accent)]" />
+                  <h2 className="text-[15px] font-semibold">问数发送与数仓取数凭据状态</h2>
+                </div>
+                <Link
+                  to={buildWorkbenchPath({ projectId: route.projectId, view: 'settings' })}
+                  className="inline-flex items-center gap-1 rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-[12px] font-medium hover:bg-[var(--hover)]"
+                >
+                  <KeyRound className="h-3.5 w-3.5" />
+                  <span>前往个人凭据设置</span>
+                </Link>
+              </div>
+
+              <div className="mt-3 flex flex-wrap items-center gap-2.5 text-[12px]">
+                <span
+                  className={`rounded-full px-2.5 py-1 font-medium ${
+                    session?.credential_status?.litellm_sk_bound
+                      ? 'bg-[var(--tint)] text-[var(--accent)]'
+                      : 'bg-amber-500/15 text-amber-800 dark:text-amber-200'
+                  }`}
+                >
+                  {session?.credential_status?.litellm_sk_bound
+                    ? `个人 LiteLLM SK 已绑定 (${session.credential_status.litellm_sk_masked ?? '••••'})`
+                    : '未绑定个人 LiteLLM SK（412 拦截在线发送）'}
+                </span>
+                <span
+                  className={`rounded-full px-2.5 py-1 font-medium ${
+                    session?.credential_status?.dtb_dev_key_bound
+                      ? 'bg-[var(--tint)] text-[var(--accent)]'
+                      : 'bg-[var(--rail)] text-[var(--muted)]'
+                  }`}
+                >
+                  {session?.credential_status?.dtb_dev_key_bound
+                    ? `个人 DTB Dev Key 已绑定 (${session.credential_status.dtb_dev_key_masked ?? '••••'})`
+                    : '未绑定 DTB Dev Key（仅生成与校验 SQL 模式）'}
+                </span>
+              </div>
+
+              <div className="mt-4 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  data-testid="btn-ask-send"
+                  disabled={!session?.credential_status?.litellm_sk_bound}
+                  aria-disabled={!session?.credential_status?.litellm_sk_bound}
+                  className="rounded-[9px] bg-[var(--primary)] px-3.5 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {session?.credential_status?.litellm_sk_bound
+                    ? '发送问数请求（个人 SK）'
+                    : '发送问数受限 (412 · 需绑定个人 SK)'}
+                </button>
+                <button
+                  type="button"
+                  data-testid="btn-ask-sql-validate"
+                  disabled={!session?.credential_status?.litellm_sk_bound || isKnowledgeOnly}
+                  className="rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3.5 py-1.5 text-[12px] font-medium hover:bg-[var(--hover)] disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  生成与校验 SQL
+                </button>
+                <button
+                  type="button"
+                  data-testid="btn-ask-sql-execute"
+                  disabled={!session?.credential_status?.dtb_dev_key_bound || isKnowledgeOnly}
+                  aria-disabled={!session?.credential_status?.dtb_dev_key_bound || isKnowledgeOnly}
+                  className="rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3.5 py-1.5 text-[12px] font-medium hover:bg-[var(--hover)] disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {isKnowledgeOnly
+                    ? '纯知识项目不支持取数'
+                    : session?.credential_status?.dtb_dev_key_bound
+                      ? '执行只读 SQL 查询（个人 DTB Key）'
+                      : '只读执行不可用（缺个人 DTB Dev Key）'}
+                </button>
+              </div>
+            </section>
+          )}
           {activeProject && activeProjectType === 'warehouse' && activeProjectStatus === 'active' && (
             <section
               data-testid="warehouse-binding-detail"

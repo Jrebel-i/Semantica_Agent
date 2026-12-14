@@ -58,6 +58,7 @@ class CredentialBindingStatus(BaseModel):
 
     litellm_sk_bound: bool = False
     litellm_sk_masked: str | None = None
+    litellm_base_url: str | None = None
     dtb_dev_key_bound: bool = False
     dtb_dev_key_masked: str | None = None
 
@@ -554,12 +555,18 @@ def resolve_authenticated_session(
                             }
                         )
 
+            from semantica_agent.modules.credentials.usecases import (
+                build_credential_binding_status,
+            )
+
             return SessionData(
                 session_id=auth_sess.session_id,
                 expires_at_utc=_format_utc(auth_sess.expires_at),
                 user=session_user,
                 authorized_projects=authorized_projects,
-                credential_status=CredentialBindingStatus(),
+                credential_status=build_credential_binding_status(
+                    session, settings, user_id=user.user_id
+                ),
             )
     except SQLAlchemyError as exc:
         raise AppError(

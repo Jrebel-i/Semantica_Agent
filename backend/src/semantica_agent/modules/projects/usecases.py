@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import Engine, select
 from sqlalchemy.exc import SQLAlchemyError
 
+from semantica_agent.config import Settings
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.iam.authz import check_grant_bounds, require_permission
@@ -451,9 +452,14 @@ def create_project(
     *,
     actor: SessionData,
     request_id: str,
+    settings: Settings | None = None,
     now: datetime | None = None,
 ) -> ProjectItem:
     """Create a `warehouse` or `knowledge_only` project with isolated store bindings."""
+    from semantica_agent.config import get_settings
+    from semantica_agent.modules.credentials.usecases import save_project_dtb_pull_key_in_session
+
+    resolved_settings = settings or get_settings()
     require_platform_admin(actor)
     ts = _utc_now(now)
     project_id = validate_strict_project_id(payload.id)
@@ -546,6 +552,16 @@ def create_project(
                 archived_at=None,
             )
             session.add(project)
+            if payload.type == "warehouse" and has_dtb_secret and payload.dtb_pull_secret:
+                save_project_dtb_pull_key_in_session(
+                    session,
+                    settings=resolved_settings,
+                    project=project,
+                    raw_secret=payload.dtb_pull_secret,
+                    actor=actor,
+                    request_id=request_id,
+                    ts=ts,
+                )
             for member in payload.initial_members:
                 session.add(
                     ProjectMember(
@@ -673,9 +689,14 @@ def update_project(
     *,
     actor: SessionData,
     request_id: str,
+    settings: Settings | None = None,
     now: datetime | None = None,
 ) -> ProjectItem:
     """Update project metadata or transition between `active` and `archived`."""
+    from semantica_agent.config import get_settings
+    from semantica_agent.modules.credentials.usecases import save_project_dtb_pull_key_in_session
+
+    resolved_settings = settings or get_settings()
     require_platform_admin(actor)
     ts = _utc_now(now)
     resolved_provisioner = provisioner or DatabaseBackedStorageProvisioner(engine)
@@ -786,8 +807,16 @@ def update_project(
         if project.project_type == "warehouse":
             if payload.default_dialect is not None:
                 project.default_dialect = payload.default_dialect
-            if has_dtb_secret:
-                project.dtb_pull_configured = True
+            if has_dtb_secret and payload.dtb_pull_secret:
+                save_project_dtb_pull_key_in_session(
+                    session,
+                    settings=resolved_settings,
+                    project=project,
+                    raw_secret=payload.dtb_pull_secret,
+                    actor=actor,
+                    request_id=request_id,
+                    ts=ts,
+                )
 
         project.updated_at = ts
         session.commit()

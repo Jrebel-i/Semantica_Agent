@@ -168,6 +168,24 @@ function WorkbenchRouterContent() {
     return () => controller.abort();
   }, [handleUnauthorized]);
 
+  const refreshSession = useCallback(async () => {
+    const token = getStoredAccessToken();
+    if (!token) {
+      return;
+    }
+    const res = await fetchCurrentSession();
+    if (res.kind === 'ok' && res.data?.user) {
+      setSession(res.data);
+      setExpiredNotice(null);
+    } else if (res.kind === 'unauthorized') {
+      handleUnauthorized({
+        code: res.code,
+        message: res.message,
+        requestId: res.requestId,
+      });
+    }
+  }, [handleUnauthorized]);
+
   useEffect(() => {
     if (checkingSession) {
       return;
@@ -259,6 +277,7 @@ function WorkbenchRouterContent() {
         projectsLoading={projectsLoading}
         projectsError={projectsError}
         onRefreshProjects={() => void loadProjects()}
+        onRefreshSession={refreshSession}
         clientBuild={clientBuild}
         versionState={versionState}
         readinessState={readinessState}

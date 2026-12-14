@@ -436,7 +436,14 @@ export function WorkbenchShell({
                 )}
               </div>
               <div className="truncate text-[12px] text-[var(--muted)]">
-                {session ? `@${session.user.username}` : '个人设置与环境信息'}
+                {session
+                  ? session.credential_status?.litellm_sk_bound &&
+                    session.credential_status?.dtb_dev_key_bound
+                    ? '个人 SK · DTB Key 已就绪'
+                    : session.credential_status?.litellm_sk_bound
+                      ? '仅生成与校验 SQL（缺 DTB Key）'
+                      : '未绑定个人对话凭据'
+                  : '个人设置与环境信息'}
               </div>
             </div>
           </div>

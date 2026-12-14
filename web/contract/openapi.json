@@ -106,6 +106,94 @@
         "title": "ApiEnvelope[AdminLoginData]",
         "type": "object"
       },
+      "ApiEnvelope_CredentialBindResult_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CredentialBindResult"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[CredentialBindResult]",
+        "type": "object"
+      },
+      "ApiEnvelope_CredentialRotationRunData_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CredentialRotationRunData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[CredentialRotationRunData]",
+        "type": "object"
+      },
       "ApiEnvelope_DingTalkCallbackData_": {
         "properties": {
           "code": {
@@ -544,6 +632,50 @@
           "request_id"
         ],
         "title": "ApiEnvelope[PermissionCheckData]",
+        "type": "object"
+      },
+      "ApiEnvelope_PersonalCredentialsData_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PersonalCredentialsData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[PersonalCredentialsData]",
         "type": "object"
       },
       "ApiEnvelope_ProjectItem_": {
@@ -1030,6 +1162,94 @@
         "title": "ApiEnvelope[WarehouseOverviewData]",
         "type": "object"
       },
+      "BindDtbDevKeyInput": {
+        "description": "Payload for PUT /api/v1/me/credentials/dtb-dev-key.",
+        "properties": {
+          "dev_key": {
+            "maxLength": 512,
+            "minLength": 4,
+            "title": "Dev Key",
+            "type": "string"
+          }
+        },
+        "required": [
+          "dev_key"
+        ],
+        "title": "BindDtbDevKeyInput",
+        "type": "object"
+      },
+      "BindLiteLlmSkInput": {
+        "description": "Payload for PUT /api/v1/me/credentials/litellm-sk.",
+        "properties": {
+          "api_key": {
+            "maxLength": 512,
+            "minLength": 4,
+            "title": "Api Key",
+            "type": "string"
+          },
+          "base_url": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base Url"
+          }
+        },
+        "required": [
+          "api_key"
+        ],
+        "title": "BindLiteLlmSkInput",
+        "type": "object"
+      },
+      "BindPlatformSkInput": {
+        "description": "Payload for PUT /api/v1/admin/credentials/platform-sk.",
+        "properties": {
+          "api_key": {
+            "maxLength": 512,
+            "minLength": 4,
+            "title": "Api Key",
+            "type": "string"
+          },
+          "base_url": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base Url"
+          }
+        },
+        "required": [
+          "api_key"
+        ],
+        "title": "BindPlatformSkInput",
+        "type": "object"
+      },
+      "BindProjectDtbPullKeyInput": {
+        "description": "Payload for PUT /api/v1/projects/{project_id}/credentials/dtb-pull-key.",
+        "properties": {
+          "pull_key": {
+            "maxLength": 512,
+            "minLength": 4,
+            "title": "Pull Key",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pull_key"
+        ],
+        "title": "BindProjectDtbPullKeyInput",
+        "type": "object"
+      },
       "CreateProjectInput": {
         "description": "Payload for POST /api/v1/projects.",
         "properties": {
@@ -1201,6 +1421,79 @@
         "title": "CreateSystemEventInput",
         "type": "object"
       },
+      "CredentialBindResult": {
+        "description": "Sanitized status response returned after binding/unbinding any credential.",
+        "properties": {
+          "base_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base Url"
+          },
+          "bound": {
+            "title": "Bound",
+            "type": "boolean"
+          },
+          "key_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Key Version"
+          },
+          "masked_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Masked Key"
+          },
+          "owner_id": {
+            "title": "Owner Id",
+            "type": "string"
+          },
+          "owner_type": {
+            "title": "Owner Type",
+            "type": "string"
+          },
+          "purpose": {
+            "title": "Purpose",
+            "type": "string"
+          },
+          "updated_at_utc": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Updated At Utc"
+          }
+        },
+        "required": [
+          "purpose",
+          "owner_type",
+          "owner_id",
+          "bound"
+        ],
+        "title": "CredentialBindResult",
+        "type": "object"
+      },
       "CredentialBindingStatus": {
         "description": "Sanitized personal credential readiness summary inside /auth/session.",
         "properties": {
@@ -1220,6 +1513,17 @@
             ],
             "title": "Dtb Dev Key Masked"
           },
+          "litellm_base_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Litellm Base Url"
+          },
           "litellm_sk_bound": {
             "default": false,
             "title": "Litellm Sk Bound",
@@ -1238,6 +1542,88 @@
           }
         },
         "title": "CredentialBindingStatus",
+        "type": "object"
+      },
+      "CredentialRotationRunData": {
+        "description": "Sanitized KEK rotation progress and verification summary.",
+        "properties": {
+          "created_at_utc": {
+            "title": "Created At Utc",
+            "type": "string"
+          },
+          "last_credential_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Credential Id"
+          },
+          "last_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Error"
+          },
+          "remaining_count": {
+            "title": "Remaining Count",
+            "type": "integer"
+          },
+          "rotated_count": {
+            "title": "Rotated Count",
+            "type": "integer"
+          },
+          "run_id": {
+            "title": "Run Id",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "running",
+              "interrupted",
+              "completed",
+              "failed"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "target_key_version": {
+            "title": "Target Key Version",
+            "type": "string"
+          },
+          "total_count": {
+            "title": "Total Count",
+            "type": "integer"
+          },
+          "updated_at_utc": {
+            "title": "Updated At Utc",
+            "type": "string"
+          },
+          "verified_count": {
+            "title": "Verified Count",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "run_id",
+          "target_key_version",
+          "status",
+          "total_count",
+          "rotated_count",
+          "verified_count",
+          "remaining_count",
+          "created_at_utc",
+          "updated_at_utc"
+        ],
+        "title": "CredentialRotationRunData",
         "type": "object"
       },
       "DingTalkCallbackData": {
@@ -2049,6 +2435,125 @@
         "title": "PermissionCheckData",
         "type": "object"
       },
+      "PersonalCredentialsData": {
+        "description": "Response payload for GET /api/v1/me/credentials.",
+        "properties": {
+          "approved_litellm_base_urls": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Approved Litellm Base Urls",
+            "type": "array"
+          },
+          "dtb_dev_key_bound": {
+            "default": false,
+            "title": "Dtb Dev Key Bound",
+            "type": "boolean"
+          },
+          "dtb_dev_key_masked": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dtb Dev Key Masked"
+          },
+          "dtb_key_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dtb Key Version"
+          },
+          "dtb_updated_at_utc": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dtb Updated At Utc"
+          },
+          "litellm_base_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Litellm Base Url"
+          },
+          "litellm_key_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Litellm Key Version"
+          },
+          "litellm_sk_bound": {
+            "default": false,
+            "title": "Litellm Sk Bound",
+            "type": "boolean"
+          },
+          "litellm_sk_masked": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Litellm Sk Masked"
+          },
+          "litellm_updated_at_utc": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Litellm Updated At Utc"
+          },
+          "online_chat_available": {
+            "title": "Online Chat Available",
+            "type": "boolean"
+          },
+          "sql_execution_available": {
+            "title": "Sql Execution Available",
+            "type": "boolean"
+          },
+          "sql_generation_available": {
+            "default": true,
+            "title": "Sql Generation Available",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "approved_litellm_base_urls",
+          "online_chat_available",
+          "sql_execution_available"
+        ],
+        "title": "PersonalCredentialsData",
+        "type": "object"
+      },
       "ProjectItem": {
         "description": "Serialized project summary & isolation metadata.",
         "properties": {
@@ -2548,6 +3053,50 @@
           "permission_catalog"
         ],
         "title": "RoleListData",
+        "type": "object"
+      },
+      "RotateCredentialsInput": {
+        "description": "Payload for POST /api/v1/admin/credentials/rotate.",
+        "properties": {
+          "max_items": {
+            "anyOf": [
+              {
+                "maximum": 500.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Items"
+          },
+          "run_id": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Run Id"
+          },
+          "target_key_version": {
+            "anyOf": [
+              {
+                "maxLength": 32,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Key Version"
+          }
+        },
+        "title": "RotateCredentialsInput",
         "type": "object"
       },
       "SessionData": {
@@ -3151,6 +3700,173 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/api/v1/admin/credentials/platform-sk": {
+      "delete": {
+        "description": "Unbind Platform LLM SK (`admin:platform`).",
+        "operationId": "delete_admin_platform_sk_api_v1_admin_credentials_platform_sk_delete",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_CredentialBindResult_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Delete Admin Platform Sk",
+        "tags": [
+          "credentials"
+        ]
+      },
+      "get": {
+        "description": "Inspect masked Platform LLM SK binding status (`admin:platform`).",
+        "operationId": "get_admin_platform_sk_api_v1_admin_credentials_platform_sk_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_CredentialBindResult_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Admin Platform Sk",
+        "tags": [
+          "credentials"
+        ]
+      },
+      "put": {
+        "description": "Bind or replace Platform LLM SK (`admin:platform`).",
+        "operationId": "put_admin_platform_sk_api_v1_admin_credentials_platform_sk_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BindPlatformSkInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_CredentialBindResult_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put Admin Platform Sk",
+        "tags": [
+          "credentials"
+        ]
+      }
+    },
+    "/api/v1/admin/credentials/rotate": {
+      "post": {
+        "description": "Start or resume KEK rotation across stored credential ciphertexts (`admin:platform`).",
+        "operationId": "post_rotate_credentials_api_v1_admin_credentials_rotate_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RotateCredentialsInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_CredentialRotationRunData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Rotate Credentials",
+        "tags": [
+          "credentials"
+        ]
+      }
+    },
+    "/api/v1/admin/credentials/rotations/{run_id}": {
+      "get": {
+        "description": "Inspect a credential rotation run's status and verified count (`admin:platform`).",
+        "operationId": "get_rotate_credentials_status_api_v1_admin_credentials_rotations__run_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "title": "Run Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_CredentialRotationRunData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Rotate Credentials Status",
+        "tags": [
+          "credentials"
+        ]
+      }
+    },
     "/api/v1/auth/admin/login": {
       "post": {
         "description": "Authenticate platform administrator with local password and issue revocable JWT.",
@@ -3691,6 +4407,152 @@
         ]
       }
     },
+    "/api/v1/me/credentials": {
+      "get": {
+        "description": "Read caller's masked personal credential statuses without returning plaintext.",
+        "operationId": "get_me_credentials_api_v1_me_credentials_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_PersonalCredentialsData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Me Credentials",
+        "tags": [
+          "credentials"
+        ]
+      }
+    },
+    "/api/v1/me/credentials/dtb-dev-key": {
+      "delete": {
+        "description": "Unbind caller's personal DTB Dev Key without blocking SQL generation/validation.",
+        "operationId": "delete_me_dtb_dev_key_api_v1_me_credentials_dtb_dev_key_delete",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_CredentialBindResult_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Delete Me Dtb Dev Key",
+        "tags": [
+          "credentials"
+        ]
+      },
+      "put": {
+        "description": "Encrypt and bind caller's personal DTB Dev Key for read-only query & sampling.",
+        "operationId": "put_me_dtb_dev_key_api_v1_me_credentials_dtb_dev_key_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BindDtbDevKeyInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_CredentialBindResult_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put Me Dtb Dev Key",
+        "tags": [
+          "credentials"
+        ]
+      }
+    },
+    "/api/v1/me/credentials/litellm-sk": {
+      "delete": {
+        "description": "Unbind caller's personal LiteLLM SK.",
+        "operationId": "delete_me_litellm_sk_api_v1_me_credentials_litellm_sk_delete",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_CredentialBindResult_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Delete Me Litellm Sk",
+        "tags": [
+          "credentials"
+        ]
+      },
+      "put": {
+        "description": "Encrypt and bind caller's personal LiteLLM SK for online chat & model sync.",
+        "operationId": "put_me_litellm_sk_api_v1_me_credentials_litellm_sk_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BindLiteLlmSkInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_CredentialBindResult_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put Me Litellm Sk",
+        "tags": [
+          "credentials"
+        ]
+      }
+    },
     "/api/v1/projects": {
       "get": {
         "description": "List projects authorized for the authenticated user.",
@@ -3844,6 +4706,100 @@
         "summary": "Patch Project",
         "tags": [
           "projects"
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/credentials/dtb-pull-key": {
+      "delete": {
+        "description": "Unbind a project's Service Pull Key (`admin:platform`).",
+        "operationId": "delete_project_pull_key_api_v1_projects__project_id__credentials_dtb_pull_key_delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_CredentialBindResult_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Project Pull Key",
+        "tags": [
+          "credentials"
+        ]
+      },
+      "put": {
+        "description": "Bind or replace a warehouse project's Service Pull Key (`admin:platform`).",
+        "operationId": "put_project_dtb_pull_key_api_v1_projects__project_id__credentials_dtb_pull_key_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BindProjectDtbPullKeyInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_CredentialBindResult_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put Project Dtb Pull Key",
+        "tags": [
+          "credentials"
         ]
       }
     },
