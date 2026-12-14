@@ -1,0 +1,1373 @@
+"""Zone B DTB metadata pull configuration, integrity gating, and resumable execution."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any, Literal
+from uuid import uuid4
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import Engine, select
+from sqlalchemy.exc import SQLAlchemyError
+
+from semantica_agent.config import Settings
+from semantica_agent.core.errors import AppError
+from semantica_agent.db.engine import create_session_factory
+from semantica_agent.modules.credentials.models import Credential
+from semantica_agent.modules.credentials.usecases import (
+    PURPOSE_PROJECT_DTB_PULL_KEY,
+    resolve_credential_secret,
+)
+from semantica_agent.modules.iam.authz import require_permission
+from semantica_agent.modules.iam.usecases import (
+    SessionData,
+    _as_utc,
+    _format_utc,
+    _record_audit,
+    _utc_now,
+)
+from semantica_agent.modules.projects.models import Project
+from semantica_agent.modules.warehouse.gateway import (
+    DtbGatewayClient,
+    DtbGatewayError,
+    build_metadata_tables_sql,
+    build_metadata_tasks_sql,
+    normalize_scope_entries,
+)
+from semantica_agent.modules.warehouse.models import DtbPullBatch, DtbPullConfig
+
+PullBatchStatus = Literal[
+    "submitted",
+    "polling",
+    "downloading",
+    "succeeded",
+    "failed",
+    "needs_reconcile",
+]
+
+_ACTIVE_PULL_STATUSES = ("submitted", "polling", "downloading", "needs_reconcile")
+
+
+@dataclass(frozen=True, slots=True)
+class _CronSchedule:
+    minutes: frozenset[int]
+    hours: frozenset[int]
+    days: frozenset[int]
+    months: frozenset[int]
+    weekdays: frozenset[int]
+
+
+def _parse_cron_field(
+    raw: str, *, min_val: int, max_val: int, is_dow: bool = False
+) -> frozenset[int]:
+    """Parse a standard 5-field cron component (`*`, `*/n`, `a`, `a-b`, comma lists)."""
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValueError("Empty cron field")
+    allowed: set[int] = set()
+    for part in cleaned.split(","):
+        step = 1
+        base = part.strip()
+        if "/" in base:
+            base, step_str = base.split("/", 1)
+            step = int(step_str)
+            if step <= 0:
+                raise ValueError("Cron step must be positive")
+        if base == "*":
+            lo, hi = min_val, max_val
+        elif "-" in base:
+            lo_s, hi_s = base.split("-", 1)
+            lo, hi = int(lo_s), int(hi_s)
+        else:
+            val = int(base)
+            lo, hi = val, val
+        if lo < min_val or hi > max_val or lo > hi:
+            raise ValueError(f"Cron value out of bounds [{min_val}, {max_val}]")
+        for candidate in range(lo, hi + 1, step):
+            normalized = 0 if (is_dow and candidate == 7) else candidate
+            allowed.add(normalized)
+    if not allowed:
+        raise ValueError("Empty cron match set")
+    return frozenset(allowed)
+
+
+def parse_cron_expr(expr: str) -> _CronSchedule:
+    """Validate and parse a 5-field cron expression."""
+    fields = expr.strip().split()
+    if len(fields) != 5:
+        raise AppError(
+            status_code=422,
+            code="VALIDATION_ERROR",
+            message="Cron expression must have exactly 5 space-separated fields",
+        )
+    try:
+        return _CronSchedule(
+            minutes=_parse_cron_field(fields[0], min_val=0, max_val=59),
+            hours=_parse_cron_field(fields[1], min_val=0, max_val=23),
+            days=_parse_cron_field(fields[2], min_val=1, max_val=31),
+            months=_parse_cron_field(fields[3], min_val=1, max_val=12),
+            weekdays=_parse_cron_field(fields[4], min_val=0, max_val=7, is_dow=True),
+        )
+    except ValueError as exc:
+        raise AppError(
+            status_code=422,
+            code="VALIDATION_ERROR",
+            message=f"Invalid cron expression '{expr}': {exc}",
+        ) from exc
+
+
+def validate_timezone(tz_name: str) -> ZoneInfo:
+    """Validate an IANA timezone name for schedule display and execution."""
+    cleaned = tz_name.strip()
+    try:
+        return ZoneInfo(cleaned)
+    except ZoneInfoNotFoundError as exc:
+        raise AppError(
+            status_code=422,
+            code="VALIDATION_ERROR",
+            message=f"Unknown timezone '{tz_name}'",
+        ) from exc
+
+
+def compute_next_cron_utc(expr: str, timezone_name: str, *, now: datetime | None = None) -> str:
+    """Compute the next scheduled trigger timestamp in UTC ISO-8601 format."""
+    schedule = parse_cron_expr(expr)
+    tz = validate_timezone(timezone_name)
+    base_utc = _utc_now(now).replace(second=0, microsecond=0) + timedelta(minutes=1)
+    local_cursor = base_utc.astimezone(tz)
+    # Bounded 40-day scan handles monthly / daily / weekly schedules without looping forever.
+    for _ in range(40 * 24 * 60):
+        # Convert Python weekday (Mon=0..Sun=6) to cron weekday (Sun=0, Mon=1..Sat=6).
+        cron_dow = (local_cursor.weekday() + 1) % 7
+        if (
+            local_cursor.month in schedule.months
+            and local_cursor.day in schedule.days
+            and cron_dow in schedule.weekdays
+            and local_cursor.hour in schedule.hours
+            and local_cursor.minute in schedule.minutes
+        ):
+            return _format_utc(local_cursor.astimezone(UTC))
+        local_cursor += timedelta(minutes=1)
+    raise AppError(
+        status_code=422,
+        code="VALIDATION_ERROR",
+        message=f"Cron expression '{expr}' has no trigger within 40 days",
+    )
+
+
+def compute_scope_hash(
+    catalog_whitelist: Sequence[str],
+    *,
+    include_lineage: bool,
+    sync_dim_index: bool,
+) -> str:
+    """Compute deterministic SHA-256 hash of authorized pull scope & collection toggles."""
+    canonical = {
+        "catalog_whitelist": list(catalog_whitelist),
+        "include_lineage": bool(include_lineage),
+        "sync_dim_index": bool(sync_dim_index),
+    }
+    encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def row_matches_scope(catalog_name: str, database_name: str, whitelist: Sequence[str]) -> bool:
+    """Return True strictly when `(catalog_name, database_name)` falls inside whitelist."""
+    cat = catalog_name.strip()
+    db = database_name.strip()
+    if not cat or not db:
+        return False
+    fq_db = f"{cat}.{db}"
+    return cat in whitelist or fq_db in whitelist
+
+
+def verify_pagination_contiguous(
+    pages_received: list[int] | int | None,
+    pages_expected: int | None,
+) -> tuple[bool, int]:
+    """Verify page sequence has zero gaps or missing trailing pages."""
+    if pages_expected is not None:
+        if pages_expected < 1:
+            return False, 0
+        if isinstance(pages_received, list):
+            expected_seq = list(range(1, pages_expected + 1))
+            return pages_received == expected_seq, len(pages_received)
+        if isinstance(pages_received, int):
+            return pages_received == pages_expected, pages_received
+        return (pages_expected == 1), (1 if pages_expected == 1 else 0)
+
+    if isinstance(pages_received, list):
+        if not pages_received:
+            return False, 0
+        expected_seq = list(range(1, len(pages_received) + 1))
+        return pages_received == expected_seq, len(pages_received)
+    if isinstance(pages_received, int):
+        return pages_received >= 1, pages_received
+    return True, 1
+
+
+def _safe_json_loads(raw: str | None, fallback: Any) -> Any:
+    if not raw:
+        return fallback
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return fallback
+
+
+class DtbIntegrityChecks(BaseModel):
+    """Per-batch integrity & authorization checks required before staging Zone B snapshot."""
+
+    business_status_ok: bool = False
+    attachment_complete: bool = False
+    pagination_contiguous: bool = False
+    total_count_matched: bool = False
+    scope_authorized: bool = False
+    snapshot_immutable_staged: bool = False
+
+
+class DtbPullConfigItem(BaseModel):
+    """Serialized project-level DTB pull configuration & schedule state."""
+
+    project_id: str
+    enabled: bool
+    cron_expr: str
+    timezone: str
+    next_trigger_at_utc: str | None = None
+    catalog_whitelist: list[str] = Field(default_factory=list)
+    include_lineage: bool
+    sync_dim_index: bool
+    dim_index_source: str | None = None
+    approved_dim_index_sources: list[str] = Field(default_factory=list)
+    scope_hash: str
+    pull_key_bound: bool
+    pull_key_masked: str | None = None
+    gateway_base_url: str
+    updated_at_utc: str
+
+
+class UpdateDtbPullConfigInput(BaseModel):
+    """Payload for PUT /api/v1/builds/{project_id}/dtb-pull/config."""
+
+    enabled: bool = False
+    cron_expr: str = Field(default="0 2 * * *", min_length=9, max_length=64)
+    timezone: str = Field(default="UTC", min_length=1, max_length=64)
+    catalog_whitelist: list[str] = Field(min_length=1, max_length=64)
+    include_lineage: bool = True
+    sync_dim_index: bool = False
+    dim_index_source: str | None = Field(default=None, max_length=128)
+
+    @field_validator("cron_expr", "timezone", "dim_index_source", mode="before")
+    @classmethod
+    def _strip_fields(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
+
+class TriggerDtbPullInput(BaseModel):
+    """Optional overrides when manually triggering a DTB metadata pull."""
+
+    reason: str = Field(default="manual_trigger", max_length=200)
+
+
+class ResumeDtbPullBatchInput(BaseModel):
+    """Payload for POST /api/v1/builds/{project_id}/dtb-pull/batches/{batch_id}/resume."""
+
+    reconcile_action: Literal["continue_poll", "mark_failed_to_retry"] = "continue_poll"
+
+
+class DtbPullBatchItem(BaseModel):
+    """Serialized pull batch including query keys, counts, integrity, and failure stage."""
+
+    batch_id: str
+    project_id: str
+    trigger_mode: str
+    triggered_by_user_id: str
+    status: PullBatchStatus
+    current_stage: str
+    failure_stage: str | None = None
+    failure_category: str | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+    catalog_whitelist: list[str] = Field(default_factory=list)
+    include_lineage: bool = True
+    scope_hash: str
+    scope_changed: bool
+    deletion_inference_allowed: bool
+    table_query_key: str | None = None
+    task_query_key: str | None = None
+    table_row_count: int
+    table_expected_total: int | None = None
+    table_pages_received: int
+    table_pages_expected: int | None = None
+    task_row_count: int
+    task_expected_total: int | None = None
+    task_pages_received: int
+    task_pages_expected: int | None = None
+    table_artifact_sha256: str | None = None
+    table_artifact_bytes: int
+    task_artifact_sha256: str | None = None
+    task_artifact_bytes: int
+    changed_table_count: int
+    table_fqns: list[str] = Field(default_factory=list)
+    integrity_checks: DtbIntegrityChecks
+    snapshot_status: str
+    build_status: str
+    deadline_at_utc: str
+    started_at_utc: str
+    finished_at_utc: str | None = None
+
+
+class DtbPullOverviewData(BaseModel):
+    """Response payload for GET /api/v1/builds/{project_id}/dtb-pull."""
+
+    project_id: str
+    project_name: str
+    project_type: str
+    config: DtbPullConfigItem
+    items: list[DtbPullBatchItem] = Field(default_factory=list)
+    total: int
+    page: int
+    page_size: int
+    active_batch_id: str | None = None
+    latest_succeeded_batch_id: str | None = None
+
+
+def _require_warehouse_project(session, project_id: str) -> Project:  # type: ignore[no-untyped-def]
+    proj = session.scalar(select(Project).where(Project.project_id == project_id))
+    if proj is None:
+        raise AppError(
+            status_code=404,
+            code="PROJECT_NOT_FOUND",
+            message=f"Project '{project_id}' was not found",
+        )
+    if proj.project_type != "warehouse":
+        raise AppError(
+            status_code=422,
+            code="PROJECT_NO_WAREHOUSE_ZONE",
+            message=(
+                f"Project '{project_id}' is knowledge_only and does not support Zone B DTB pulls"
+            ),
+        )
+    return proj
+
+
+def _ensure_default_config(
+    session,  # type: ignore[no-untyped-def]
+    project_id: str,
+    *,
+    ts: datetime,
+) -> DtbPullConfig:
+    cfg = session.scalar(select(DtbPullConfig).where(DtbPullConfig.project_id == project_id))
+    if cfg is not None:
+        return cfg
+    default_wl = ["hive"]
+    cfg = DtbPullConfig(
+        project_id=project_id,
+        enabled=False,
+        cron_expr="0 2 * * *",
+        timezone="UTC",
+        catalog_whitelist_json=json.dumps(default_wl),
+        include_lineage=True,
+        sync_dim_index=False,
+        dim_index_source=None,
+        scope_hash=compute_scope_hash(default_wl, include_lineage=True, sync_dim_index=False),
+        updated_by_user_id=None,
+        created_at=ts,
+        updated_at=ts,
+    )
+    session.add(cfg)
+    session.flush()
+    return cfg
+
+
+def _get_pull_key_status(session, project_id: str) -> tuple[bool, str | None]:  # type: ignore[no-untyped-def]
+    cred = session.scalar(
+        select(Credential).where(
+            Credential.owner_type == "project",
+            Credential.owner_id == project_id,
+            Credential.purpose == PURPOSE_PROJECT_DTB_PULL_KEY,
+        )
+    )
+    if cred is None:
+        return False, None
+    return True, cred.masked_preview
+
+
+def _serialize_config(
+    cfg: DtbPullConfig,
+    settings: Settings,
+    *,
+    pull_key_bound: bool,
+    pull_key_masked: str | None,
+    ts: datetime,
+) -> DtbPullConfigItem:
+    wl = _safe_json_loads(cfg.catalog_whitelist_json, ["hive"])
+    next_utc = compute_next_cron_utc(cfg.cron_expr, cfg.timezone, now=ts) if cfg.enabled else None
+    return DtbPullConfigItem(
+        project_id=cfg.project_id,
+        enabled=cfg.enabled,
+        cron_expr=cfg.cron_expr,
+        timezone=cfg.timezone,
+        next_trigger_at_utc=next_utc,
+        catalog_whitelist=[str(item) for item in wl],
+        include_lineage=cfg.include_lineage,
+        sync_dim_index=cfg.sync_dim_index,
+        dim_index_source=cfg.dim_index_source,
+        approved_dim_index_sources=list(settings.parsed_dtb_approved_dim_index_sources),
+        scope_hash=cfg.scope_hash,
+        pull_key_bound=pull_key_bound,
+        pull_key_masked=pull_key_masked,
+        gateway_base_url=settings.dtb_gateway_base_url,
+        updated_at_utc=_format_utc(cfg.updated_at),
+    )
+
+
+def _serialize_batch(row: DtbPullBatch) -> DtbPullBatchItem:
+    scope_obj = _safe_json_loads(row.scope_snapshot_json, {})
+    checks_obj = _safe_json_loads(row.integrity_checks_json, {})
+    fqns = _safe_json_loads(row.table_fqns_json, [])
+    return DtbPullBatchItem(
+        batch_id=row.batch_id,
+        project_id=row.project_id,
+        trigger_mode=row.trigger_mode,
+        triggered_by_user_id=row.triggered_by_user_id,
+        status=row.status,  # type: ignore[arg-type]
+        current_stage=row.current_stage,
+        failure_stage=row.failure_stage,
+        failure_category=row.failure_category,
+        error_code=row.error_code,
+        error_message=row.error_message,
+        catalog_whitelist=[str(x) for x in scope_obj.get("catalog_whitelist", [])],
+        include_lineage=bool(scope_obj.get("include_lineage", True)),
+        scope_hash=row.scope_hash,
+        scope_changed=row.scope_changed,
+        deletion_inference_allowed=row.deletion_inference_allowed,
+        table_query_key=row.table_query_key,
+        task_query_key=row.task_query_key,
+        table_row_count=row.table_row_count,
+        table_expected_total=row.table_expected_total,
+        table_pages_received=row.table_pages_received,
+        table_pages_expected=row.table_pages_expected,
+        task_row_count=row.task_row_count,
+        task_expected_total=row.task_expected_total,
+        task_pages_received=row.task_pages_received,
+        task_pages_expected=row.task_pages_expected,
+        table_artifact_sha256=row.table_artifact_sha256,
+        table_artifact_bytes=row.table_artifact_bytes,
+        task_artifact_sha256=row.task_artifact_sha256,
+        task_artifact_bytes=row.task_artifact_bytes,
+        changed_table_count=row.changed_table_count,
+        table_fqns=[str(x) for x in fqns],
+        integrity_checks=DtbIntegrityChecks(**checks_obj),
+        snapshot_status=row.snapshot_status,
+        build_status=row.build_status,
+        deadline_at_utc=_format_utc(row.deadline_at),
+        started_at_utc=_format_utc(row.started_at),
+        finished_at_utc=_format_utc(row.finished_at) if row.finished_at is not None else None,
+    )
+
+
+def get_dtb_pull_overview(
+    engine: Engine,
+    settings: Settings,
+    project_id: str,
+    *,
+    actor: SessionData,
+    page: int = 1,
+    page_size: int = 10,
+    now: datetime | None = None,
+) -> DtbPullOverviewData:
+    """Return project DTB pull schedule config and paginated batch history."""
+    require_permission(actor, "builds:manage", project_id=project_id)
+    ts = _utc_now(now)
+    norm_page = max(1, page)
+    norm_size = min(max(1, page_size), 100)
+
+    session_factory = create_session_factory(engine)
+    try:
+        with session_factory() as session:
+            proj = _require_warehouse_project(session, project_id)
+            cfg = _ensure_default_config(session, project_id, ts=ts)
+            pull_bound, pull_masked = _get_pull_key_status(session, project_id)
+            rows = list(
+                session.scalars(
+                    select(DtbPullBatch)
+                    .where(DtbPullBatch.project_id == project_id)
+                    .order_by(DtbPullBatch.created_at.desc(), DtbPullBatch.batch_id.desc())
+                ).all()
+            )
+            session.commit()
+    except SQLAlchemyError as exc:
+        raise AppError(
+            status_code=503,
+            code="SERVICE_NOT_READY",
+            message="Database dependency unavailable while loading DTB pull overview",
+        ) from exc
+
+    active_batch = next((r.batch_id for r in rows if r.status in _ACTIVE_PULL_STATUSES), None)
+    latest_ok = next((r.batch_id for r in rows if r.status == "succeeded"), None)
+    total = len(rows)
+    start = (norm_page - 1) * norm_size
+    sliced = [_serialize_batch(r) for r in rows[start : start + norm_size]]
+    return DtbPullOverviewData(
+        project_id=proj.project_id,
+        project_name=proj.name,
+        project_type=proj.project_type,
+        config=_serialize_config(
+            cfg,
+            settings,
+            pull_key_bound=pull_bound,
+            pull_key_masked=pull_masked,
+            ts=ts,
+        ),
+        items=sliced,
+        total=total,
+        page=norm_page,
+        page_size=norm_size,
+        active_batch_id=active_batch,
+        latest_succeeded_batch_id=latest_ok,
+    )
+
+
+def update_dtb_pull_config(
+    engine: Engine,
+    settings: Settings,
+    project_id: str,
+    payload: UpdateDtbPullConfigInput,
+    *,
+    actor: SessionData,
+    request_id: str,
+    now: datetime | None = None,
+) -> DtbPullConfigItem:
+    """Update DTB pull schedule, scope whitelist, lineage, and dim-index toggles."""
+    require_permission(actor, "builds:manage", project_id=project_id)
+    try:
+        cleaned_whitelist = normalize_scope_entries(payload.catalog_whitelist)
+    except DtbGatewayError as exc:
+        raise AppError(status_code=422, code=exc.code, message=exc.message) from exc
+
+    if not cleaned_whitelist:
+        raise AppError(
+            status_code=422,
+            code="VALIDATION_ERROR",
+            message="catalog_whitelist must include at least one catalog or catalog.database",
+        )
+    parse_cron_expr(payload.cron_expr)
+    validate_timezone(payload.timezone)
+
+    approved_sources = settings.parsed_dtb_approved_dim_index_sources
+    if payload.sync_dim_index:
+        source = (payload.dim_index_source or "").strip()
+        if not source or source not in approved_sources:
+            raise AppError(
+                status_code=422,
+                code="DIM_INDEX_SOURCE_NOT_APPROVED",
+                message=(
+                    "sync_dim_index can only be enabled with an approved enumeration/dimension "
+                    "index source configured by platform admin"
+                ),
+            )
+
+    ts = _utc_now(now)
+    new_scope_hash = compute_scope_hash(
+        cleaned_whitelist,
+        include_lineage=payload.include_lineage,
+        sync_dim_index=payload.sync_dim_index,
+    )
+
+    session_factory = create_session_factory(engine)
+    try:
+        with session_factory() as session:
+            proj = _require_warehouse_project(session, project_id)
+            if proj.status != "active":
+                raise AppError(
+                    status_code=409,
+                    code="PROJECT_ARCHIVED",
+                    message=f"Project '{project_id}' is archived; DTB pull updates are suspended",
+                )
+            cfg = _ensure_default_config(session, project_id, ts=ts)
+            old_scope_hash = cfg.scope_hash
+            cfg.enabled = payload.enabled
+            cfg.cron_expr = payload.cron_expr
+            cfg.timezone = payload.timezone
+            cfg.catalog_whitelist_json = json.dumps(cleaned_whitelist)
+            cfg.include_lineage = payload.include_lineage
+            cfg.sync_dim_index = payload.sync_dim_index
+            cfg.dim_index_source = (payload.dim_index_source or "").strip() or None
+            cfg.scope_hash = new_scope_hash
+            cfg.updated_by_user_id = actor.user.user_id
+            cfg.updated_at = ts
+
+            action_name = (
+                "dtb_pull_scope_changed"
+                if old_scope_hash != new_scope_hash
+                else "dtb_pull_config_updated"
+            )
+            _record_audit(
+                session,
+                action=action_name,
+                outcome="success",
+                request_id=request_id,
+                now=ts,
+                actor_user_id=actor.user.user_id,
+                actor_username=actor.user.username,
+                session_id=actor.session_id,
+                reason_code=f"project={project_id};scope_hash={new_scope_hash[:12]}",
+            )
+            session.commit()
+            pull_bound, pull_masked = _get_pull_key_status(session, project_id)
+            return _serialize_config(
+                cfg,
+                settings,
+                pull_key_bound=pull_bound,
+                pull_key_masked=pull_masked,
+                ts=ts,
+            )
+    except SQLAlchemyError as exc:
+        raise AppError(
+            status_code=503,
+            code="SERVICE_NOT_READY",
+            message="Database dependency unavailable while saving DTB pull config",
+        ) from exc
+
+
+def _mark_batch_failed(
+    session,  # type: ignore[no-untyped-def]
+    batch: DtbPullBatch,
+    *,
+    stage: str,
+    category: str,
+    code: str,
+    message: str,
+    ts: datetime,
+    checks: DtbIntegrityChecks | None = None,
+) -> None:
+    batch.status = "failed"
+    batch.current_stage = stage
+    batch.failure_stage = stage
+    batch.failure_category = category
+    batch.error_code = code
+    batch.error_message = message
+    batch.deletion_inference_allowed = False
+    batch.snapshot_status = "rejected"
+    if checks is not None:
+        batch.integrity_checks_json = json.dumps(checks.model_dump())
+    batch.finished_at = ts
+    batch.updated_at = ts
+    session.commit()
+
+
+def _advance_dtb_pull_batch(
+    engine: Engine,
+    settings: Settings,
+    gateway_client: DtbGatewayClient,
+    *,
+    batch_id: str,
+    agent_key: str,
+    actor: SessionData,
+    request_id: str,
+    now: datetime | None = None,
+) -> DtbPullBatchItem:
+    """Execute submit -> persist key -> poll -> download -> integrity checks cleanly."""
+    session_factory = create_session_factory(engine)
+    ts = _utc_now(now)
+
+    with session_factory() as session:
+        batch = session.scalar(select(DtbPullBatch).where(DtbPullBatch.batch_id == batch_id))
+        if batch is None:
+            raise AppError(status_code=404, code="BATCH_NOT_FOUND", message="Batch not found")
+
+        scope_obj = _safe_json_loads(batch.scope_snapshot_json, {})
+        whitelist = [str(x) for x in scope_obj.get("catalog_whitelist", ["hive"])]
+        include_lineage = bool(scope_obj.get("include_lineage", True))
+
+        prev_succeeded = session.scalar(
+            select(DtbPullBatch)
+            .where(
+                DtbPullBatch.project_id == batch.project_id,
+                DtbPullBatch.status == "succeeded",
+                DtbPullBatch.batch_id != batch.batch_id,
+            )
+            .order_by(DtbPullBatch.created_at.desc(), DtbPullBatch.batch_id.desc())
+        )
+        checks = DtbIntegrityChecks(**_safe_json_loads(batch.integrity_checks_json, {}))
+
+        # --- Stage 1: Metadata Tables Query ---
+        if batch.table_artifact_sha256 is None:
+            if batch.table_query_key is None:
+                batch.current_stage = "submit_tables"
+                batch.updated_at = ts
+                session.commit()
+                try:
+                    sub_tables = gateway_client.submit_async_query(
+                        agent_key=agent_key,
+                        template_id="metadata_tables_v1",
+                        sql=build_metadata_tables_sql(whitelist),
+                        env_id=settings.dtb_gateway_env,
+                        data_source=settings.dtb_gateway_default_data_source,
+                        default_limit=0,
+                    )
+                except DtbGatewayError as exc:
+                    if exc.category == "submit_unknown":
+                        batch.status = "needs_reconcile"
+                        batch.current_stage = "submit_tables"
+                        batch.failure_stage = "submit_tables"
+                        batch.failure_category = "submit_unknown"
+                        batch.error_code = exc.code
+                        batch.error_message = exc.message
+                        batch.updated_at = ts
+                        _record_audit(
+                            session,
+                            action="dtb_pull_submit_unknown",
+                            outcome="needs_reconcile",
+                            request_id=request_id,
+                            now=ts,
+                            actor_user_id=actor.user.user_id,
+                            actor_username=actor.user.username,
+                            session_id=actor.session_id,
+                            reason_code=f"batch={batch.batch_id}",
+                        )
+                        session.commit()
+                        return _serialize_batch(batch)
+                    _mark_batch_failed(
+                        session,
+                        batch,
+                        stage="submit_tables",
+                        category=exc.category,
+                        code=exc.code,
+                        message=exc.message,
+                        ts=ts,
+                        checks=checks,
+                    )
+                    return _serialize_batch(batch)
+
+                batch.table_query_key = sub_tables.query_key
+                batch.status = "polling"
+                batch.current_stage = "poll_tables"
+                batch.updated_at = ts
+                session.commit()
+
+            # Poll tables using persisted query_key (never re-submits on restart/resume)
+            poll_tables_res = None
+            for idx in range(settings.dtb_pull_max_sync_polls):
+                if _utc_now(now) > _as_utc(batch.deadline_at):
+                    _mark_batch_failed(
+                        session,
+                        batch,
+                        stage="poll",
+                        category="deadline_exceeded",
+                        code="DTB_PULL_DEADLINE_EXCEEDED",
+                        message="DTB pull exceeded batch deadline while polling tables",
+                        ts=_utc_now(now),
+                        checks=checks,
+                    )
+                    return _serialize_batch(batch)
+                try:
+                    poll_tables_res = gateway_client.poll_query_result(
+                        agent_key=agent_key,
+                        query_key=batch.table_query_key,
+                    )
+                except DtbGatewayError as exc:
+                    if exc.category == "poll_transient":
+                        batch.status = "polling"
+                        batch.current_stage = "poll_tables"
+                        batch.error_code = exc.code
+                        batch.error_message = exc.message
+                        batch.updated_at = _utc_now(now)
+                        session.commit()
+                        return _serialize_batch(batch)
+                    _mark_batch_failed(
+                        session,
+                        batch,
+                        stage="poll",
+                        category=exc.category,
+                        code=exc.code,
+                        message=exc.message,
+                        ts=_utc_now(now),
+                        checks=checks,
+                    )
+                    return _serialize_batch(batch)
+
+                if poll_tables_res.completed:
+                    break
+                if (
+                    idx + 1 < settings.dtb_pull_max_sync_polls
+                    and settings.dtb_pull_poll_interval_seconds > 0
+                ):
+                    time.sleep(settings.dtb_pull_poll_interval_seconds)
+
+            if poll_tables_res is None or not poll_tables_res.completed:
+                batch.status = "polling"
+                batch.current_stage = "poll_tables"
+                batch.updated_at = _utc_now(now)
+                session.commit()
+                return _serialize_batch(batch)
+
+            batch.status = "downloading"
+            batch.current_stage = "download_tables"
+            batch.updated_at = _utc_now(now)
+            session.commit()
+
+            try:
+                dl_tables = gateway_client.download_query_artifact(
+                    agent_key=agent_key,
+                    query_key=batch.table_query_key,
+                    fmt="json",
+                )
+            except DtbGatewayError as exc:
+                _mark_batch_failed(
+                    session,
+                    batch,
+                    stage="download",
+                    category=exc.category,
+                    code=exc.code,
+                    message=exc.message,
+                    ts=_utc_now(now),
+                    checks=checks,
+                )
+                return _serialize_batch(batch)
+
+            t_rows = dl_tables.rows if dl_tables.rows else poll_tables_res.rows
+            t_expected_total = (
+                dl_tables.total_count
+                if dl_tables.total_count is not None
+                else poll_tables_res.total_count
+            )
+            t_pages_recv_raw = (
+                dl_tables.pages_received
+                if dl_tables.pages_received is not None
+                else poll_tables_res.pages_received
+            )
+            t_pages_expected = (
+                dl_tables.pages_expected
+                if dl_tables.pages_expected is not None
+                else poll_tables_res.pages_expected
+            )
+            t_truncated = bool(dl_tables.truncated or poll_tables_res.truncated)
+
+            pages_ok, pages_cnt = verify_pagination_contiguous(t_pages_recv_raw, t_pages_expected)
+            batch.table_row_count = len(t_rows)
+            batch.table_expected_total = t_expected_total
+            batch.table_pages_received = pages_cnt
+            batch.table_pages_expected = t_pages_expected
+            batch.table_artifact_sha256 = dl_tables.sha256
+            batch.table_artifact_bytes = len(dl_tables.content_bytes)
+            batch.raw_tables_json = json.dumps(t_rows, ensure_ascii=False)
+            batch.updated_at = _utc_now(now)
+
+            # Verify table pagination, truncation, and expected total before proceeding
+            if not pages_ok:
+                checks.business_status_ok = True
+                checks.attachment_complete = True
+                checks.pagination_contiguous = False
+                _mark_batch_failed(
+                    session,
+                    batch,
+                    stage="verify_integrity",
+                    category="incomplete_pagination",
+                    code="DTB_INTEGRITY_CHECK_FAILED",
+                    message=(
+                        f"Table metadata pagination incomplete: received={t_pages_recv_raw}, "
+                        f"expected={t_pages_expected}"
+                    ),
+                    ts=_utc_now(now),
+                    checks=checks,
+                )
+                return _serialize_batch(batch)
+
+            total_ok = not t_truncated and (
+                t_expected_total is None or len(t_rows) == t_expected_total
+            )
+            if not total_ok:
+                checks.business_status_ok = True
+                checks.attachment_complete = True
+                checks.pagination_contiguous = True
+                checks.total_count_matched = False
+                _mark_batch_failed(
+                    session,
+                    batch,
+                    stage="verify_integrity",
+                    category="truncated_or_count_mismatch",
+                    code="DTB_INTEGRITY_CHECK_FAILED",
+                    message=(
+                        f"Table metadata completeness check failed: rows={len(t_rows)}, "
+                        f"expected_total={t_expected_total}, truncated={t_truncated}"
+                    ),
+                    ts=_utc_now(now),
+                    checks=checks,
+                )
+                return _serialize_batch(batch)
+
+            fqns: list[str] = []
+            seen_fqns: set[str] = set()
+            for row in t_rows:
+                cat = str(row.get("catalog_name") or "").strip()
+                db = str(row.get("database_name") or "").strip()
+                tbl = str(row.get("table_name") or "").strip()
+                if not cat or not db or not tbl or not row_matches_scope(cat, db, whitelist):
+                    checks.business_status_ok = True
+                    checks.attachment_complete = True
+                    checks.pagination_contiguous = True
+                    checks.total_count_matched = True
+                    checks.scope_authorized = False
+                    _mark_batch_failed(
+                        session,
+                        batch,
+                        stage="verify_integrity",
+                        category="scope_violation",
+                        code="DTB_SCOPE_VIOLATION",
+                        message=(
+                            f"Received unauthorized or malformed table '{cat}.{db}.{tbl}' "
+                            f"outside whitelist {whitelist}"
+                        ),
+                        ts=_utc_now(now),
+                        checks=checks,
+                    )
+                    return _serialize_batch(batch)
+                fqn = f"{cat}.{db}.{tbl}"
+                if fqn not in seen_fqns:
+                    seen_fqns.add(fqn)
+                    fqns.append(fqn)
+
+            batch.table_fqns_json = json.dumps(sorted(fqns))
+            session.commit()
+
+        # --- Stage 2: Metadata Tasks Query (optional when include_lineage=True) ---
+        if include_lineage and batch.task_artifact_sha256 is None:
+            if batch.task_query_key is None:
+                batch.current_stage = "submit_tasks"
+                batch.updated_at = _utc_now(now)
+                session.commit()
+                try:
+                    sub_tasks = gateway_client.submit_async_query(
+                        agent_key=agent_key,
+                        template_id="metadata_tasks_v1",
+                        sql=build_metadata_tasks_sql(whitelist),
+                        env_id=settings.dtb_gateway_env,
+                        data_source=settings.dtb_gateway_default_data_source,
+                        default_limit=0,
+                    )
+                except DtbGatewayError as exc:
+                    if exc.category == "submit_unknown":
+                        batch.status = "needs_reconcile"
+                        batch.current_stage = "submit_tasks"
+                        batch.failure_stage = "submit_tasks"
+                        batch.failure_category = "submit_unknown"
+                        batch.error_code = exc.code
+                        batch.error_message = exc.message
+                        batch.updated_at = _utc_now(now)
+                        session.commit()
+                        return _serialize_batch(batch)
+                    _mark_batch_failed(
+                        session,
+                        batch,
+                        stage="submit_tasks",
+                        category=exc.category,
+                        code=exc.code,
+                        message=exc.message,
+                        ts=_utc_now(now),
+                        checks=checks,
+                    )
+                    return _serialize_batch(batch)
+
+                batch.task_query_key = sub_tasks.query_key
+                batch.status = "polling"
+                batch.current_stage = "poll_tasks"
+                batch.updated_at = _utc_now(now)
+                session.commit()
+
+            poll_tasks_res = None
+            for idx in range(settings.dtb_pull_max_sync_polls):
+                if _utc_now(now) > _as_utc(batch.deadline_at):
+                    _mark_batch_failed(
+                        session,
+                        batch,
+                        stage="poll",
+                        category="deadline_exceeded",
+                        code="DTB_PULL_DEADLINE_EXCEEDED",
+                        message="DTB pull exceeded batch deadline while polling tasks",
+                        ts=_utc_now(now),
+                        checks=checks,
+                    )
+                    return _serialize_batch(batch)
+                try:
+                    poll_tasks_res = gateway_client.poll_query_result(
+                        agent_key=agent_key,
+                        query_key=batch.task_query_key,
+                    )
+                except DtbGatewayError as exc:
+                    if exc.category == "poll_transient":
+                        batch.status = "polling"
+                        batch.current_stage = "poll_tasks"
+                        batch.error_code = exc.code
+                        batch.error_message = exc.message
+                        batch.updated_at = _utc_now(now)
+                        session.commit()
+                        return _serialize_batch(batch)
+                    _mark_batch_failed(
+                        session,
+                        batch,
+                        stage="poll",
+                        category=exc.category,
+                        code=exc.code,
+                        message=exc.message,
+                        ts=_utc_now(now),
+                        checks=checks,
+                    )
+                    return _serialize_batch(batch)
+
+                if poll_tasks_res.completed:
+                    break
+                if (
+                    idx + 1 < settings.dtb_pull_max_sync_polls
+                    and settings.dtb_pull_poll_interval_seconds > 0
+                ):
+                    time.sleep(settings.dtb_pull_poll_interval_seconds)
+
+            if poll_tasks_res is None or not poll_tasks_res.completed:
+                batch.status = "polling"
+                batch.current_stage = "poll_tasks"
+                batch.updated_at = _utc_now(now)
+                session.commit()
+                return _serialize_batch(batch)
+
+            batch.status = "downloading"
+            batch.current_stage = "download_tasks"
+            batch.updated_at = _utc_now(now)
+            session.commit()
+
+            try:
+                dl_tasks = gateway_client.download_query_artifact(
+                    agent_key=agent_key,
+                    query_key=batch.task_query_key,
+                    fmt="json",
+                )
+            except DtbGatewayError as exc:
+                _mark_batch_failed(
+                    session,
+                    batch,
+                    stage="download",
+                    category=exc.category,
+                    code=exc.code,
+                    message=exc.message,
+                    ts=_utc_now(now),
+                    checks=checks,
+                )
+                return _serialize_batch(batch)
+
+            k_rows = dl_tasks.rows if dl_tasks.rows else poll_tasks_res.rows
+            k_expected_total = (
+                dl_tasks.total_count
+                if dl_tasks.total_count is not None
+                else poll_tasks_res.total_count
+            )
+            k_pages_recv = (
+                dl_tasks.pages_received
+                if dl_tasks.pages_received is not None
+                else poll_tasks_res.pages_received
+            )
+            k_pages_expected = (
+                dl_tasks.pages_expected
+                if dl_tasks.pages_expected is not None
+                else poll_tasks_res.pages_expected
+            )
+            k_truncated = bool(dl_tasks.truncated or poll_tasks_res.truncated)
+            k_pages_ok, k_pages_cnt = verify_pagination_contiguous(k_pages_recv, k_pages_expected)
+
+            batch.task_row_count = len(k_rows)
+            batch.task_expected_total = k_expected_total
+            batch.task_pages_received = k_pages_cnt
+            batch.task_pages_expected = k_pages_expected
+            batch.task_artifact_sha256 = dl_tasks.sha256
+            batch.task_artifact_bytes = len(dl_tasks.content_bytes)
+            batch.raw_tasks_json = json.dumps(k_rows, ensure_ascii=False)
+            batch.updated_at = _utc_now(now)
+
+            if (
+                not k_pages_ok
+                or k_truncated
+                or (k_expected_total is not None and len(k_rows) != k_expected_total)
+            ):
+                checks.business_status_ok = True
+                checks.attachment_complete = True
+                checks.pagination_contiguous = k_pages_ok
+                checks.total_count_matched = False
+                _mark_batch_failed(
+                    session,
+                    batch,
+                    stage="verify_integrity",
+                    category="incomplete_pagination"
+                    if not k_pages_ok
+                    else "truncated_or_count_mismatch",
+                    code="DTB_INTEGRITY_CHECK_FAILED",
+                    message="Task metadata completeness or pagination verification failed",
+                    ts=_utc_now(now),
+                    checks=checks,
+                )
+                return _serialize_batch(batch)
+
+        # --- Stage 3: Finalize Readonly Staged Snapshot ---
+        cur_fqns = set(_safe_json_loads(batch.table_fqns_json, []))
+        prev_fqns = (
+            set(_safe_json_loads(prev_succeeded.table_fqns_json, []))
+            if prev_succeeded is not None
+            else set()
+        )
+        batch.changed_table_count = (
+            len(cur_fqns ^ prev_fqns) if prev_succeeded is not None else len(cur_fqns)
+        )
+        batch.deletion_inference_allowed = prev_succeeded is not None and not batch.scope_changed
+
+        final_checks = DtbIntegrityChecks(
+            business_status_ok=True,
+            attachment_complete=True,
+            pagination_contiguous=True,
+            total_count_matched=True,
+            scope_authorized=True,
+            snapshot_immutable_staged=True,
+        )
+        end_ts = _utc_now(now)
+        batch.integrity_checks_json = json.dumps(final_checks.model_dump())
+        batch.status = "succeeded"
+        batch.current_stage = "completed"
+        batch.failure_stage = None
+        batch.failure_category = None
+        batch.error_code = None
+        batch.error_message = None
+        batch.snapshot_status = "staged_readonly"
+        batch.finished_at = end_ts
+        batch.updated_at = end_ts
+        _record_audit(
+            session,
+            action="dtb_pull_batch_succeeded",
+            outcome="success",
+            request_id=request_id,
+            now=end_ts,
+            actor_user_id=actor.user.user_id,
+            actor_username=actor.user.username,
+            session_id=actor.session_id,
+            reason_code=(
+                f"batch={batch.batch_id};tables={len(cur_fqns)};scope_changed={batch.scope_changed}"
+            ),
+        )
+        session.commit()
+        return _serialize_batch(batch)
+
+
+def trigger_dtb_pull(
+    engine: Engine,
+    settings: Settings,
+    gateway_client: DtbGatewayClient,
+    project_id: str,
+    payload: TriggerDtbPullInput,
+    *,
+    actor: SessionData,
+    request_id: str,
+    now: datetime | None = None,
+) -> DtbPullBatchItem:
+    """Create a durable pull batch using Project Service Pull Key and advance execution."""
+    require_permission(actor, "builds:manage", project_id=project_id)
+    ts = _utc_now(now)
+
+    # Strictly resolve Project Service Pull Key (zero fallback to user DTB Dev Key).
+    resolved_key = resolve_credential_secret(
+        engine,
+        settings,
+        owner_type="project",
+        owner_id=project_id,
+        purpose=PURPOSE_PROJECT_DTB_PULL_KEY,
+    )
+
+    session_factory = create_session_factory(engine)
+    batch_id = f"dtb_{uuid4().hex[:12]}"
+    try:
+        with session_factory() as session:
+            proj = _require_warehouse_project(session, project_id)
+            if proj.status != "active":
+                raise AppError(
+                    status_code=409,
+                    code="PROJECT_ARCHIVED",
+                    message=f"Project '{project_id}' is archived; DTB pull is paused",
+                )
+            existing_active = session.scalar(
+                select(DtbPullBatch).where(
+                    DtbPullBatch.project_id == project_id,
+                    DtbPullBatch.status.in_(_ACTIVE_PULL_STATUSES),
+                )
+            )
+            if existing_active is not None:
+                raise AppError(
+                    status_code=409,
+                    code="BUILD_QUEUE_LOCKED",
+                    message=(
+                        f"Project '{project_id}' has active or unreconciled batch "
+                        f"'{existing_active.batch_id}' ({existing_active.status})"
+                    ),
+                )
+
+            cfg = _ensure_default_config(session, project_id, ts=ts)
+            whitelist = _safe_json_loads(cfg.catalog_whitelist_json, ["hive"])
+            prev_succeeded = session.scalar(
+                select(DtbPullBatch)
+                .where(
+                    DtbPullBatch.project_id == project_id,
+                    DtbPullBatch.status == "succeeded",
+                )
+                .order_by(DtbPullBatch.created_at.desc(), DtbPullBatch.batch_id.desc())
+            )
+            scope_changed = (
+                prev_succeeded is not None and prev_succeeded.scope_hash != cfg.scope_hash
+            )
+            scope_snapshot = {
+                "catalog_whitelist": whitelist,
+                "include_lineage": cfg.include_lineage,
+                "sync_dim_index": cfg.sync_dim_index,
+                "reason": payload.reason,
+            }
+            batch = DtbPullBatch(
+                batch_id=batch_id,
+                project_id=project_id,
+                trigger_mode="manual",
+                triggered_by_user_id=actor.user.user_id,
+                status="submitted",
+                current_stage="init",
+                scope_snapshot_json=json.dumps(scope_snapshot),
+                scope_hash=cfg.scope_hash,
+                scope_changed=scope_changed,
+                deletion_inference_allowed=False,
+                integrity_checks_json=json.dumps(DtbIntegrityChecks().model_dump()),
+                deadline_at=ts + timedelta(seconds=settings.dtb_pull_deadline_seconds),
+                started_at=ts,
+                created_at=ts,
+                updated_at=ts,
+            )
+            session.add(batch)
+            _record_audit(
+                session,
+                action="dtb_pull_triggered",
+                outcome="started",
+                request_id=request_id,
+                now=ts,
+                actor_user_id=actor.user.user_id,
+                actor_username=actor.user.username,
+                session_id=actor.session_id,
+                reason_code=f"project={project_id};batch={batch_id}",
+            )
+            session.commit()
+    except SQLAlchemyError as exc:
+        raise AppError(
+            status_code=503,
+            code="SERVICE_NOT_READY",
+            message="Database dependency unavailable while triggering DTB pull",
+        ) from exc
+
+    return _advance_dtb_pull_batch(
+        engine,
+        settings,
+        gateway_client,
+        batch_id=batch_id,
+        agent_key=resolved_key.secret,
+        actor=actor,
+        request_id=request_id,
+        now=now,
+    )
+
+
+def resume_dtb_pull_batch(
+    engine: Engine,
+    settings: Settings,
+    gateway_client: DtbGatewayClient,
+    project_id: str,
+    batch_id: str,
+    payload: ResumeDtbPullBatchInput,
+    *,
+    actor: SessionData,
+    request_id: str,
+    now: datetime | None = None,
+) -> DtbPullBatchItem:
+    """Resume polling using persisted query keys or explicitly reconcile an unknown submit."""
+    require_permission(actor, "builds:manage", project_id=project_id)
+    ts = _utc_now(now)
+
+    session_factory = create_session_factory(engine)
+    with session_factory() as session:
+        proj = _require_warehouse_project(session, project_id)
+        if proj.status != "active":
+            raise AppError(
+                status_code=409,
+                code="PROJECT_ARCHIVED",
+                message=f"Project '{project_id}' is archived; DTB pull resume is suspended",
+            )
+        batch = session.scalar(
+            select(DtbPullBatch).where(
+                DtbPullBatch.batch_id == batch_id,
+                DtbPullBatch.project_id == project_id,
+            )
+        )
+        if batch is None:
+            raise AppError(
+                status_code=404,
+                code="BATCH_NOT_FOUND",
+                message=f"DTB pull batch '{batch_id}' was not found",
+            )
+        if batch.status in {"succeeded", "failed"}:
+            return _serialize_batch(batch)
+
+        if batch.status == "needs_reconcile":
+            if payload.reconcile_action != "mark_failed_to_retry":
+                raise AppError(
+                    status_code=409,
+                    code="DTB_SUBMIT_OUTCOME_UNKNOWN",
+                    message=(
+                        "Batch submit outcome is unknown and cannot auto-resubmit blindly; "
+                        "reconcile explicitly before starting a new pull"
+                    ),
+                )
+            _mark_batch_failed(
+                session,
+                batch,
+                stage=batch.failure_stage or "submit_tables",
+                category="reconciled_terminated",
+                code="DTB_SUBMIT_OUTCOME_RECONCILED",
+                message="Operator confirmed unknown-submit reconciliation to unlock retry",
+                ts=ts,
+            )
+            _record_audit(
+                session,
+                action="dtb_pull_reconciled",
+                outcome="terminated",
+                request_id=request_id,
+                now=ts,
+                actor_user_id=actor.user.user_id,
+                actor_username=actor.user.username,
+                session_id=actor.session_id,
+                reason_code=f"batch={batch_id};project={project_id}",
+            )
+            session.commit()
+            return _serialize_batch(batch)
+
+    resolved_key = resolve_credential_secret(
+        engine,
+        settings,
+        owner_type="project",
+        owner_id=project_id,
+        purpose=PURPOSE_PROJECT_DTB_PULL_KEY,
+    )
+    return _advance_dtb_pull_batch(
+        engine,
+        settings,
+        gateway_client,
+        batch_id=batch_id,
+        agent_key=resolved_key.secret,
+        actor=actor,
+        request_id=request_id,
+        now=now,
+    )

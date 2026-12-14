@@ -69,10 +69,21 @@ class Settings(BaseSettings):
     )
     skill_max_files: int = Field(default=100, ge=1, le=500)
     skill_max_file_bytes: int = Field(default=1 * 1024 * 1024, ge=1024, le=20 * 1024 * 1024)
+    dtb_gateway_base_url: str = Field(
+        default="https://ai-gov-dtb.internal.invalid/api/v1/gateway/call/ai-dtb",
+        min_length=1,
+    )
+    dtb_gateway_env: int = Field(default=2, ge=1, le=99)
+    dtb_gateway_default_data_source: str = Field(default="presto", min_length=1, max_length=32)
+    dtb_pull_deadline_seconds: int = Field(default=300, ge=5, le=7200)
+    dtb_pull_poll_interval_seconds: float = Field(default=0.5, ge=0.0, le=60.0)
+    dtb_pull_max_sync_polls: int = Field(default=5, ge=1, le=200)
+    dtb_approved_dim_index_sources: str = ""
 
     @field_validator(
         "credential_master_keys",
         "approved_litellm_base_urls",
+        "dtb_approved_dim_index_sources",
         mode="before",
     )
     @classmethod
@@ -83,7 +94,13 @@ class Settings(BaseSettings):
             return value.strip()
         return value
 
-    @field_validator("credential_active_key_version", "default_litellm_base_url", mode="before")
+    @field_validator(
+        "credential_active_key_version",
+        "default_litellm_base_url",
+        "dtb_gateway_base_url",
+        "dtb_gateway_default_data_source",
+        mode="before",
+    )
     @classmethod
     def _strip_credential_required(cls, value: object) -> object:
         if isinstance(value, str):
@@ -280,6 +297,16 @@ class Settings(BaseSettings):
         candidates = [self.default_litellm_base_url, *self.approved_litellm_base_urls.split(",")]
         for raw in candidates:
             cleaned = raw.strip().rstrip("/")
+            if cleaned and cleaned not in seen:
+                seen.append(cleaned)
+        return tuple(seen)
+
+    @property
+    def parsed_dtb_approved_dim_index_sources(self) -> tuple[str, ...]:
+        """Return approved dimension index sources permitted for `sync_dim_index`."""
+        seen: list[str] = []
+        for raw in self.dtb_approved_dim_index_sources.split(","):
+            cleaned = raw.strip()
             if cleaned and cleaned not in seen:
                 seen.append(cleaned)
         return tuple(seen)

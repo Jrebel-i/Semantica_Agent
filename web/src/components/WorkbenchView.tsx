@@ -31,6 +31,7 @@ import {
   type WebBuildMeta,
 } from '../lib/systemApi';
 import type { SessionData } from '../lib/authApi';
+import { DtbPullPanel } from './DtbPullPanel';
 import { PersonalSettingsPanel } from './PersonalSettingsPanel';
 import { ProjectsPanel } from './ProjectsPanel';
 import { RbacManagementPanel } from './RbacManagementPanel';
@@ -408,6 +409,9 @@ export function WorkbenchView({
                 onUnauthorized={onUnauthorized}
               />
             )}
+          {route.view === 'builds' && route.subView === 'dtb-pull' && activeProject && (
+            <DtbPullPanel project={activeProject} onUnauthorized={onUnauthorized} />
+          )}
           {route.view === 'ask' && (
             <section
               data-testid="ask-credential-readiness"

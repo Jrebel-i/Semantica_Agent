@@ -192,6 +192,86 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/builds/{project_id}/dtb-pull": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Project Dtb Pull
+         * @description Read DTB pull schedule config and paginated batch history for a warehouse project.
+         */
+        get: operations["get_project_dtb_pull_api_v1_builds__project_id__dtb_pull_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/builds/{project_id}/dtb-pull/batches/{batch_id}/resume": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Project Dtb Pull Resume
+         * @description Resume polling a batch using persisted query keys or reconcile unknown submit.
+         */
+        post: operations["post_project_dtb_pull_resume_api_v1_builds__project_id__dtb_pull_batches__batch_id__resume_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/builds/{project_id}/dtb-pull/config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Put Project Dtb Pull Config
+         * @description Update DTB pull schedule, catalog whitelist, lineage, and dim-index flags.
+         */
+        put: operations["put_project_dtb_pull_config_api_v1_builds__project_id__dtb_pull_config_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/builds/{project_id}/dtb-pull/trigger": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Project Dtb Pull Trigger
+         * @description Manually trigger an authorized DTB metadata pull batch.
+         */
+        post: operations["post_project_dtb_pull_trigger_api_v1_builds__project_id__dtb_pull_trigger_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/iam/dingtalk-grants": {
         parameters: {
             query?: never;
@@ -1166,6 +1246,42 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[DtbPullBatchItem] */
+        ApiEnvelope_DtbPullBatchItem_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["DtbPullBatchItem"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[DtbPullConfigItem] */
+        ApiEnvelope_DtbPullConfigItem_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["DtbPullConfigItem"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[DtbPullOverviewData] */
+        ApiEnvelope_DtbPullOverviewData_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["DtbPullOverviewData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[HealthData] */
         ApiEnvelope_HealthData_: {
             /** Code */
@@ -2073,6 +2189,188 @@ export interface components {
             version_number: number;
         };
         /**
+         * DtbIntegrityChecks
+         * @description Per-batch integrity & authorization checks required before staging Zone B snapshot.
+         */
+        DtbIntegrityChecks: {
+            /**
+             * Attachment Complete
+             * @default false
+             */
+            attachment_complete: boolean;
+            /**
+             * Business Status Ok
+             * @default false
+             */
+            business_status_ok: boolean;
+            /**
+             * Pagination Contiguous
+             * @default false
+             */
+            pagination_contiguous: boolean;
+            /**
+             * Scope Authorized
+             * @default false
+             */
+            scope_authorized: boolean;
+            /**
+             * Snapshot Immutable Staged
+             * @default false
+             */
+            snapshot_immutable_staged: boolean;
+            /**
+             * Total Count Matched
+             * @default false
+             */
+            total_count_matched: boolean;
+        };
+        /**
+         * DtbPullBatchItem
+         * @description Serialized pull batch including query keys, counts, integrity, and failure stage.
+         */
+        DtbPullBatchItem: {
+            /** Batch Id */
+            batch_id: string;
+            /** Build Status */
+            build_status: string;
+            /** Catalog Whitelist */
+            catalog_whitelist?: string[];
+            /** Changed Table Count */
+            changed_table_count: number;
+            /** Current Stage */
+            current_stage: string;
+            /** Deadline At Utc */
+            deadline_at_utc: string;
+            /** Deletion Inference Allowed */
+            deletion_inference_allowed: boolean;
+            /** Error Code */
+            error_code?: string | null;
+            /** Error Message */
+            error_message?: string | null;
+            /** Failure Category */
+            failure_category?: string | null;
+            /** Failure Stage */
+            failure_stage?: string | null;
+            /** Finished At Utc */
+            finished_at_utc?: string | null;
+            /**
+             * Include Lineage
+             * @default true
+             */
+            include_lineage: boolean;
+            integrity_checks: components["schemas"]["DtbIntegrityChecks"];
+            /** Project Id */
+            project_id: string;
+            /** Scope Changed */
+            scope_changed: boolean;
+            /** Scope Hash */
+            scope_hash: string;
+            /** Snapshot Status */
+            snapshot_status: string;
+            /** Started At Utc */
+            started_at_utc: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "submitted" | "polling" | "downloading" | "succeeded" | "failed" | "needs_reconcile";
+            /** Table Artifact Bytes */
+            table_artifact_bytes: number;
+            /** Table Artifact Sha256 */
+            table_artifact_sha256?: string | null;
+            /** Table Expected Total */
+            table_expected_total?: number | null;
+            /** Table Fqns */
+            table_fqns?: string[];
+            /** Table Pages Expected */
+            table_pages_expected?: number | null;
+            /** Table Pages Received */
+            table_pages_received: number;
+            /** Table Query Key */
+            table_query_key?: string | null;
+            /** Table Row Count */
+            table_row_count: number;
+            /** Task Artifact Bytes */
+            task_artifact_bytes: number;
+            /** Task Artifact Sha256 */
+            task_artifact_sha256?: string | null;
+            /** Task Expected Total */
+            task_expected_total?: number | null;
+            /** Task Pages Expected */
+            task_pages_expected?: number | null;
+            /** Task Pages Received */
+            task_pages_received: number;
+            /** Task Query Key */
+            task_query_key?: string | null;
+            /** Task Row Count */
+            task_row_count: number;
+            /** Trigger Mode */
+            trigger_mode: string;
+            /** Triggered By User Id */
+            triggered_by_user_id: string;
+        };
+        /**
+         * DtbPullConfigItem
+         * @description Serialized project-level DTB pull configuration & schedule state.
+         */
+        DtbPullConfigItem: {
+            /** Approved Dim Index Sources */
+            approved_dim_index_sources?: string[];
+            /** Catalog Whitelist */
+            catalog_whitelist?: string[];
+            /** Cron Expr */
+            cron_expr: string;
+            /** Dim Index Source */
+            dim_index_source?: string | null;
+            /** Enabled */
+            enabled: boolean;
+            /** Gateway Base Url */
+            gateway_base_url: string;
+            /** Include Lineage */
+            include_lineage: boolean;
+            /** Next Trigger At Utc */
+            next_trigger_at_utc?: string | null;
+            /** Project Id */
+            project_id: string;
+            /** Pull Key Bound */
+            pull_key_bound: boolean;
+            /** Pull Key Masked */
+            pull_key_masked?: string | null;
+            /** Scope Hash */
+            scope_hash: string;
+            /** Sync Dim Index */
+            sync_dim_index: boolean;
+            /** Timezone */
+            timezone: string;
+            /** Updated At Utc */
+            updated_at_utc: string;
+        };
+        /**
+         * DtbPullOverviewData
+         * @description Response payload for GET /api/v1/builds/{project_id}/dtb-pull.
+         */
+        DtbPullOverviewData: {
+            /** Active Batch Id */
+            active_batch_id?: string | null;
+            config: components["schemas"]["DtbPullConfigItem"];
+            /** Items */
+            items?: components["schemas"]["DtbPullBatchItem"][];
+            /** Latest Succeeded Batch Id */
+            latest_succeeded_batch_id?: string | null;
+            /** Page */
+            page: number;
+            /** Page Size */
+            page_size: number;
+            /** Project Id */
+            project_id: string;
+            /** Project Name */
+            project_name: string;
+            /** Project Type */
+            project_type: string;
+            /** Total */
+            total: number;
+        };
+        /**
          * GrantUserAccessInput
          * @description Payload for POST /api/v1/iam/dingtalk-grants.
          */
@@ -2789,6 +3087,18 @@ export interface components {
             requeued_expired: number;
         };
         /**
+         * ResumeDtbPullBatchInput
+         * @description Payload for POST /api/v1/builds/{project_id}/dtb-pull/batches/{batch_id}/resume.
+         */
+        ResumeDtbPullBatchInput: {
+            /**
+             * Reconcile Action
+             * @default continue_poll
+             * @enum {string}
+             */
+            reconcile_action: "continue_poll" | "mark_failed_to_retry";
+        };
+        /**
          * RevokeServiceAccountData
          * @description Response payload for DELETE /api/v1/me/service-accounts/{sa_id}.
          */
@@ -3083,6 +3393,52 @@ export interface components {
             severity: "info" | "warning" | "error";
             /** Title */
             title: string;
+        };
+        /**
+         * TriggerDtbPullInput
+         * @description Optional overrides when manually triggering a DTB metadata pull.
+         */
+        TriggerDtbPullInput: {
+            /**
+             * Reason
+             * @default manual_trigger
+             */
+            reason: string;
+        };
+        /**
+         * UpdateDtbPullConfigInput
+         * @description Payload for PUT /api/v1/builds/{project_id}/dtb-pull/config.
+         */
+        UpdateDtbPullConfigInput: {
+            /** Catalog Whitelist */
+            catalog_whitelist: string[];
+            /**
+             * Cron Expr
+             * @default 0 2 * * *
+             */
+            cron_expr: string;
+            /** Dim Index Source */
+            dim_index_source?: string | null;
+            /**
+             * Enabled
+             * @default false
+             */
+            enabled: boolean;
+            /**
+             * Include Lineage
+             * @default true
+             */
+            include_lineage: boolean;
+            /**
+             * Sync Dim Index
+             * @default false
+             */
+            sync_dim_index: boolean;
+            /**
+             * Timezone
+             * @default UTC
+             */
+            timezone: string;
         };
         /**
          * UpdatePersonalSkillInput
@@ -4228,6 +4584,146 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_SessionData_"];
+                };
+            };
+        };
+    };
+    get_project_dtb_pull_api_v1_builds__project_id__dtb_pull_get: {
+        parameters: {
+            query?: {
+                page?: number;
+                page_size?: number;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_DtbPullOverviewData_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_project_dtb_pull_resume_api_v1_builds__project_id__dtb_pull_batches__batch_id__resume_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                batch_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ResumeDtbPullBatchInput"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_DtbPullBatchItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_project_dtb_pull_config_api_v1_builds__project_id__dtb_pull_config_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateDtbPullConfigInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_DtbPullConfigItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_project_dtb_pull_trigger_api_v1_builds__project_id__dtb_pull_trigger_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["TriggerDtbPullInput"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_DtbPullBatchItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
