@@ -2,13 +2,21 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Query, Request, Response
 
 from semantica_agent.core.envelope import ApiEnvelope, PaginatedData, make_envelope
 from semantica_agent.core.request_context import (
     extract_bearer_token,
     get_request_id,
     get_trace_id,
+)
+from semantica_agent.modules.iam.dingtalk_usecases import (
+    DINGTALK_BIND_COOKIE_NAME,
+    DingTalkCallbackData,
+    DingTalkCallbackInput,
+    DingTalkStartData,
+    complete_dingtalk_callback,
+    start_dingtalk_login,
 )
 from semantica_agent.modules.iam.rbac_usecases import (
     CreateRoleInput,
@@ -54,6 +62,67 @@ def post_admin_login(
     return make_envelope(
         code="OK",
         message="authenticated",
+        request_id=request_id,
+        trace_id=get_trace_id(request),
+        data=data,
+    )
+
+
+@router.get("/api/v1/auth/dingtalk/start", response_model=ApiEnvelope[DingTalkStartData])
+def get_dingtalk_start(
+    request: Request,
+    response: Response,
+    redirect_uri: Annotated[str | None, Query(max_length=512)] = None,
+    return_to: Annotated[str | None, Query(max_length=512)] = None,
+) -> ApiEnvelope[DingTalkStartData]:
+    """Issue a browser-bound OAuth state and return the DingTalk authorization redirect URI."""
+    request_id = get_request_id(request)
+    settings = request.app.state.settings
+    data, bind_nonce = start_dingtalk_login(
+        request.app.state.engine,
+        settings,
+        redirect_uri=redirect_uri,
+        return_to=return_to,
+        request_id=request_id,
+    )
+    response.set_cookie(
+        key=DINGTALK_BIND_COOKIE_NAME,
+        value=bind_nonce,
+        max_age=settings.dingtalk_state_ttl_seconds,
+        httponly=True,
+        samesite="lax",
+        path="/api/v1/auth/dingtalk",
+    )
+    return make_envelope(
+        code="OK",
+        message="started",
+        request_id=request_id,
+        trace_id=get_trace_id(request),
+        data=data,
+    )
+
+
+@router.post("/api/v1/auth/dingtalk/callback", response_model=ApiEnvelope[DingTalkCallbackData])
+def post_dingtalk_callback(
+    request: Request,
+    response: Response,
+    payload: DingTalkCallbackInput,
+) -> ApiEnvelope[DingTalkCallbackData]:
+    """Exchange DingTalk auth_code, verify single-use state & corpId, and return status or JWT."""
+    request_id = get_request_id(request)
+    bind_nonce = request.cookies.get(DINGTALK_BIND_COOKIE_NAME)
+    data = complete_dingtalk_callback(
+        request.app.state.engine,
+        request.app.state.settings,
+        request.app.state.dingtalk_client,
+        payload,
+        bind_nonce=bind_nonce,
+        request_id=request_id,
+    )
+    response.delete_cookie(key=DINGTALK_BIND_COOKIE_NAME, path="/api/v1/auth/dingtalk")
+    return make_envelope(
+        code="OK",
+        message="pending" if data.status == "pending" else "authenticated",
         request_id=request_id,
         trace_id=get_trace_id(request),
         data=data,

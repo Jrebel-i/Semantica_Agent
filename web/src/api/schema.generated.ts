@@ -24,6 +24,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/auth/dingtalk/callback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Dingtalk Callback
+         * @description Exchange DingTalk auth_code, verify single-use state & corpId, and return status or JWT.
+         */
+        post: operations["post_dingtalk_callback_api_v1_auth_dingtalk_callback_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/dingtalk/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Dingtalk Start
+         * @description Issue a browser-bound OAuth state and return the DingTalk authorization redirect URI.
+         */
+        get: operations["get_dingtalk_start_api_v1_auth_dingtalk_start_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/auth/logout": {
         parameters: {
             query?: never;
@@ -514,6 +554,30 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[DingTalkCallbackData] */
+        ApiEnvelope_DingTalkCallbackData_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["DingTalkCallbackData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[DingTalkStartData] */
+        ApiEnvelope_DingTalkStartData_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["DingTalkStartData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[HealthData] */
         ApiEnvelope_HealthData_: {
             /** Code */
@@ -843,6 +907,58 @@ export interface components {
             litellm_sk_masked?: string | null;
         };
         /**
+         * DingTalkCallbackData
+         * @description Response payload returned by POST /api/v1/auth/dingtalk/callback.
+         */
+        DingTalkCallbackData: {
+            /** Access Token */
+            access_token?: string | null;
+            /** Expires At Utc */
+            expires_at_utc?: string | null;
+            /** Expires In */
+            expires_in?: number | null;
+            /** Pending Reason */
+            pending_reason?: string | null;
+            /** Return To */
+            return_to?: string | null;
+            /** Session Id */
+            session_id?: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "active" | "pending";
+            /** Token Type */
+            token_type?: string | null;
+            user: components["schemas"]["SessionUser"];
+        };
+        /**
+         * DingTalkCallbackInput
+         * @description Payload for POST /api/v1/auth/dingtalk/callback.
+         */
+        DingTalkCallbackInput: {
+            /** Auth Code */
+            auth_code: string;
+            /** State */
+            state: string;
+        };
+        /**
+         * DingTalkStartData
+         * @description Payload returned by GET /api/v1/auth/dingtalk/start.
+         */
+        DingTalkStartData: {
+            /** Authorize Url */
+            authorize_url: string;
+            /** Expires At Utc */
+            expires_at_utc: string;
+            /** Expires In */
+            expires_in: number;
+            /** Redirect Uri */
+            redirect_uri: string;
+            /** State */
+            state: string;
+        };
+        /**
          * GrantUserAccessInput
          * @description Payload for POST /api/v1/iam/dingtalk-grants.
          */
@@ -895,6 +1011,8 @@ export interface components {
             authorized_projects: string[];
             /** Created At Utc */
             created_at_utc: string;
+            /** Dingtalk Corp Id */
+            dingtalk_corp_id?: string | null;
             /** Display Name */
             display_name: string;
             /** Role Id */
@@ -1594,6 +1712,71 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_AdminLoginData_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_dingtalk_callback_api_v1_auth_dingtalk_callback_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DingTalkCallbackInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_DingTalkCallbackData_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_dingtalk_start_api_v1_auth_dingtalk_start_get: {
+        parameters: {
+            query?: {
+                redirect_uri?: string | null;
+                return_to?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_DingTalkStartData_"];
                 };
             };
             /** @description Validation Error */

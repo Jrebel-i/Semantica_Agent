@@ -148,6 +148,7 @@ export async function apiRequest<T>(
       method,
       headers: reqHeaders,
       body: serializedBody,
+      credentials: 'same-origin',
       signal,
     });
     const headerRequestId = response.headers.get('X-Request-Id');

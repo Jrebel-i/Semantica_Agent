@@ -19,6 +19,7 @@ from semantica_agent.core.request_context import (
 )
 from semantica_agent.db.engine import create_db_engine
 from semantica_agent.db.migrate import get_expected_migration_head
+from semantica_agent.modules.iam.dingtalk import HttpDingTalkClient
 from semantica_agent.modules.iam.router import router as iam_router
 from semantica_agent.modules.iam.usecases import ensure_builtin_roles
 from semantica_agent.modules.jobs.router import router as jobs_router
@@ -151,6 +152,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.state.settings = resolved_settings
     app.state.expected_migration_head = expected_head
+    app.state.dingtalk_client = HttpDingTalkClient(resolved_settings)
 
     register_request_context_middleware(app, resolved_settings.resolved_build_id)
     register_exception_handlers(app)

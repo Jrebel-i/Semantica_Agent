@@ -1,9 +1,22 @@
-import { Lock, Plus, RefreshCw, Save, Shield, Trash2, UserPlus, Users } from 'lucide-react';
+import {
+  CheckCircle2,
+  Clock,
+  Lock,
+  Plus,
+  RefreshCw,
+  Save,
+  Shield,
+  Trash2,
+  UserPlus,
+  UserX,
+  Users,
+} from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { RequestGenerationGuard } from '../lib/apiClient';
 import type { SessionData } from '../lib/authApi';
 import {
   createRole,
+  grantUserAccess,
   listProjectMembers,
   listRoles,
   listUsers,
@@ -95,6 +108,10 @@ export function RbacManagementPanel({
 
   const [addUserId, setAddUserId] = useState('');
   const [addRoleId, setAddRoleId] = useState('user');
+  const [approvalDrafts, setApprovalDrafts] = useState<
+    Record<string, { roleId: string; projectIds: string[] }>
+  >({});
+  const [grantBusyUserId, setGrantBusyUserId] = useState<string | null>(null);
 
   // Role modal state (admin:platform only)
   const [roleModalOpen, setRoleModalOpen] = useState(false);
@@ -271,6 +288,99 @@ export function RbacManagementPanel({
       },
     ]);
     setAddUserId('');
+  };
+
+  const pendingUsers = useMemo(
+    () => users.filter((u) => u.status === 'pending'),
+    [users],
+  );
+
+  const manageableActiveUsers = useMemo(
+    () =>
+      users.filter(
+        (u) =>
+          u.status === 'active' &&
+          u.user_id !== session?.user?.user_id &&
+          (adminFlag || u.role_id !== 'admin'),
+      ),
+    [adminFlag, session?.user?.user_id, users],
+  );
+
+  const getApprovalDraft = (u: IamUserItem) => {
+    const existing = approvalDrafts[u.user_id];
+    if (existing) {
+      return existing;
+    }
+    const defaultRole = assignableRoles.some((r) => r.role_id === 'user')
+      ? 'user'
+      : (assignableRoles[0]?.role_id ?? 'user');
+    return {
+      roleId: defaultRole,
+      projectIds: selectedProjectId ? [selectedProjectId] : [],
+    };
+  };
+
+  const handleApprovePendingUser = async (u: IamUserItem) => {
+    const draft = getApprovalDraft(u);
+    setGrantBusyUserId(u.user_id);
+    setSaveBanner(null);
+    const res = await grantUserAccess({
+      user_id: u.user_id,
+      role_id: draft.roleId,
+      authorized_projects: draft.projectIds,
+      status: 'active',
+    });
+    setGrantBusyUserId(null);
+    if (res.kind === 'unauthorized') {
+      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
+      return;
+    }
+    if (res.ok && res.data) {
+      setSaveBanner({
+        kind: 'ok',
+        text: `已批准 ${u.display_name} 准入（角色：${res.data.role_name}，项目数：${res.data.authorized_projects.length}）。`,
+      });
+      await Promise.all([
+        loadRolesAndUsers(),
+        selectedProjectId ? loadProjectMembers(selectedProjectId) : Promise.resolve(),
+      ]);
+      return;
+    }
+    setSaveBanner({
+      kind: 'error',
+      text: `${res.code}: ${res.message}${res.requestId ? ` (request_id: ${res.requestId})` : ''}`,
+    });
+  };
+
+  const handleRevokeUserAccess = async (u: IamUserItem) => {
+    setGrantBusyUserId(u.user_id);
+    setSaveBanner(null);
+    const res = await grantUserAccess({
+      user_id: u.user_id,
+      role_id: u.role_id,
+      authorized_projects: [],
+      status: 'disabled',
+    });
+    setGrantBusyUserId(null);
+    if (res.kind === 'unauthorized') {
+      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
+      return;
+    }
+    if (res.ok) {
+      setSaveBanner({
+        kind: 'ok',
+        text: `已撤销 ${u.display_name} 的平台准入并注销其历史会话。`,
+      });
+      await Promise.all([
+        loadRolesAndUsers(),
+        selectedProjectId ? loadProjectMembers(selectedProjectId) : Promise.resolve(),
+      ]);
+      return;
+    }
+    setSaveBanner({
+      kind: 'error',
+      text: `${res.code}: ${res.message}${res.requestId ? ` (request_id: ${res.requestId})` : ''}`,
+    });
   };
 
   const handleSaveMembers = async () => {
@@ -591,7 +701,159 @@ export function RbacManagementPanel({
         )}
       </section>
 
-      {/* Section 2: Platform Role & 9-Permission Catalog */}
+      {/* Section 2: DingTalk Pending Admissions & Revocation */}
+      <section
+        data-testid="pending-admissions-section"
+        className="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-5"
+      >
+        <div className="flex items-center gap-2">
+          <Clock className="h-4 w-4 text-[var(--accent)]" />
+          <div>
+            <h2 className="text-[16px] font-semibold">钉钉待准入审批与账号撤权</h2>
+            <p className="text-[12px] text-[var(--muted)]">
+              首次钉钉登录成员默认处于待准入状态；批准时指定平台角色与授权项目，撤销准入将即时注销其历史会话。
+            </p>
+          </div>
+        </div>
+
+        {pendingUsers.length === 0 ? (
+          <div
+            data-testid="pending-admissions-empty"
+            className="rounded-xl border border-dashed border-[var(--line)] px-4 py-4 text-[13px] text-[var(--muted)]"
+          >
+            当前没有待准入审批的钉钉成员。
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {pendingUsers.map((u) => {
+              const draft = getApprovalDraft(u);
+              const busy = grantBusyUserId === u.user_id;
+              return (
+                <div
+                  key={u.user_id}
+                  data-testid={`pending-user-row-${u.user_id}`}
+                  className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <span className="font-medium text-[14px]">{u.display_name}</span>
+                      <span className="ml-2 font-mono text-[12px] text-[var(--muted)]">
+                        @{u.username}
+                      </span>
+                      {u.dingtalk_corp_id && (
+                        <span className="ml-2 rounded bg-[var(--rail)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--muted)]">
+                          corp: {u.dingtalk_corp_id}
+                        </span>
+                      )}
+                    </div>
+                    <span className="rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-200">
+                      待准入
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-3">
+                    <label className="text-[12px]">
+                      <span className="text-[var(--muted)]">授予角色：</span>
+                      <select
+                        data-testid={`select-approve-role-${u.user_id}`}
+                        value={draft.roleId}
+                        onChange={(e) => {
+                          const nextRoleId = e.target.value;
+                          setApprovalDrafts((prev) => ({
+                            ...prev,
+                            [u.user_id]: { ...draft, roleId: nextRoleId },
+                          }));
+                        }}
+                        className="ml-1 rounded-[9px] border border-[var(--line)] bg-[var(--sheet)] px-2.5 py-1 text-[12px]"
+                      >
+                        {assignableRoles.map((r) => (
+                          <option key={r.role_id} value={r.role_id}>
+                            {r.name} ({r.role_id})
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+
+                    <div className="flex flex-wrap items-center gap-2 text-[12px]">
+                      <span className="text-[var(--muted)]">授权项目：</span>
+                      {manageableProjects.map((proj) => {
+                        const checked = draft.projectIds.includes(proj.project_id);
+                        return (
+                          <label
+                            key={proj.project_id}
+                            className="inline-flex items-center gap-1 rounded-md border border-[var(--line)] bg-[var(--sheet)] px-2 py-1"
+                          >
+                            <input
+                              type="checkbox"
+                              data-testid={`checkbox-approve-project-${u.user_id}-${proj.project_id}`}
+                              checked={checked}
+                              onChange={() => {
+                                const nextIds = checked
+                                  ? draft.projectIds.filter((id) => id !== proj.project_id)
+                                  : [...draft.projectIds, proj.project_id];
+                                setApprovalDrafts((prev) => ({
+                                  ...prev,
+                                  [u.user_id]: { ...draft, projectIds: nextIds },
+                                }));
+                              }}
+                            />
+                            <span className="font-mono text-[11px]">{proj.project_id}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={busy}
+                      data-testid={`btn-approve-user-${u.user_id}`}
+                      onClick={() => void handleApprovePendingUser(u)}
+                      className="ml-auto inline-flex items-center gap-1.5 rounded-[9px] bg-[var(--primary)] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-60"
+                    >
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      <span>{busy ? '处理中…' : '批准准入'}</span>
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {manageableActiveUsers.length > 0 && (
+          <div className="space-y-2 border-t border-[var(--line)] pt-3">
+            <div className="text-[12px] font-medium text-[var(--muted)]">已准入活跃账号</div>
+            <div className="divide-y divide-[var(--line)] rounded-xl border border-[var(--line)] bg-[var(--paper)]">
+              {manageableActiveUsers.map((u) => (
+                <div
+                  key={u.user_id}
+                  data-testid={`active-user-row-${u.user_id}`}
+                  className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-[13px]"
+                >
+                  <div>
+                    <span className="font-medium">{u.display_name}</span>
+                    <span className="ml-2 font-mono text-[12px] text-[var(--muted)]">
+                      @{u.username} · {u.role_name} · 项目：{u.authorized_projects.join(', ') || '无'}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={grantBusyUserId === u.user_id}
+                    data-testid={`btn-revoke-user-${u.user_id}`}
+                    onClick={() => void handleRevokeUserAccess(u)}
+                    className="inline-flex items-center gap-1 rounded-[9px] border border-red-500/35 px-2.5 py-1 text-[12px] text-red-700 hover:bg-red-500/10 dark:text-red-300"
+                  >
+                    <UserX className="h-3.5 w-3.5" />
+                    <span>撤销准入</span>
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* Section 3: Platform Role & 9-Permission Catalog */}
       <section
         data-testid="roles-catalog-section"
         className="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-5"

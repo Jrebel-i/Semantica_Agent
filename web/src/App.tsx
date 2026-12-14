@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BrowserRouter, useLocation, useNavigate } from 'react-router-dom';
+import { DingTalkCallbackPage } from './components/DingTalkCallbackPage';
 import { LoginPage } from './components/LoginPage';
 import { ThemeProvider } from './components/ThemeProvider';
 import { WorkbenchShell } from './components/WorkbenchShell';
@@ -171,7 +172,7 @@ function WorkbenchRouterContent() {
     if (checkingSession) {
       return;
     }
-    if (!session && location.pathname !== '/login') {
+    if (!session && location.pathname !== '/login' && location.pathname !== '/login/callback') {
       navigate('/login', {
         replace: true,
         state: { from: `${location.pathname}${location.search}` },
@@ -202,18 +203,34 @@ function WorkbenchRouterContent() {
     );
   }
 
+  if (location.pathname === '/login/callback') {
+    return (
+      <DingTalkCallbackPage
+        search={location.search}
+        onAuthenticated={(loggedIn, returnTo) => {
+          setSession(loggedIn);
+          setExpiredNotice(null);
+          const nextPath =
+            returnTo && returnTo.startsWith('/') && !returnTo.startsWith('//') ? returnTo : '/';
+          navigate(nextPath === '/login' ? '/' : nextPath, { replace: true });
+        }}
+        onReturnToLogin={() => navigate('/login', { replace: true })}
+      />
+    );
+  }
+
   if (location.pathname === '/login' || !session) {
+    const returnTo = (location.state as { from?: string } | null)?.from || '/';
     return (
       <LoginPage
         clientBuild={clientBuild}
         apiVersion={versionState?.data ?? null}
         expiredNotice={expiredNotice}
+        returnTo={returnTo}
         onAuthenticated={(loggedIn) => {
           setSession(loggedIn);
           setExpiredNotice(null);
-          const target =
-            (location.state as { from?: string } | null)?.from || '/';
-          navigate(target === '/login' ? '/' : target, { replace: true });
+          navigate(returnTo === '/login' ? '/' : returnTo, { replace: true });
         }}
       />
     );

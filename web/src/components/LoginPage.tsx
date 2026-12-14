@@ -1,6 +1,10 @@
-import { AlertTriangle, KeyRound, Layers3, Lock, Moon, Sun } from 'lucide-react';
+import { AlertTriangle, KeyRound, Layers3, Lock, Moon, ShieldCheck, Sun } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
-import { loginWithAdminPassword, type SessionData } from '../lib/authApi';
+import {
+  loginWithAdminPassword,
+  startDingTalkLogin,
+  type SessionData,
+} from '../lib/authApi';
 import type { VersionData, WebBuildMeta } from '../lib/systemApi';
 import { useTheme } from './ThemeProvider';
 
@@ -8,6 +12,8 @@ interface LoginPageProps {
   clientBuild: WebBuildMeta | null;
   apiVersion: VersionData | null;
   expiredNotice: { code: string; message: string; requestId: string | null } | null;
+  returnTo?: string;
+  onExternalRedirect?: (url: string) => void;
   onAuthenticated: (loginSession: SessionData) => void;
 }
 
@@ -15,6 +21,8 @@ export function LoginPage({
   clientBuild,
   apiVersion,
   expiredNotice,
+  returnTo,
+  onExternalRedirect,
   onAuthenticated,
 }: LoginPageProps) {
   const { theme, setTheme } = useTheme();
@@ -49,6 +57,28 @@ export function LoginPage({
           dtb_dev_key_masked: null,
         },
       });
+      return;
+    }
+
+    setErrorBox({
+      code: res.code,
+      message: res.message,
+      requestId: res.requestId,
+    });
+  };
+
+  const handleDingTalkStart = async () => {
+    setSubmitting(true);
+    setErrorBox(null);
+    const res = await startDingTalkLogin(returnTo);
+    setSubmitting(false);
+
+    if (res.kind === 'ok' && res.data?.authorize_url) {
+      if (onExternalRedirect) {
+        onExternalRedirect(res.data.authorize_url);
+      } else {
+        window.location.assign(res.data.authorize_url);
+      }
       return;
     }
 
@@ -233,9 +263,42 @@ export function LoginPage({
               </button>
             </form>
           ) : (
-            <div className="mt-5 rounded-xl border border-dashed border-[var(--line)] bg-[var(--rail)] p-4 text-[13px] leading-relaxed text-[var(--muted)]">
-              钉钉企业扫码与待准入审批（<span className="font-mono">/auth/dingtalk/callback</span>
-              ）将在 S02.4 接入，当前请使用管理员账号密码登录。
+            <div className="mt-5 space-y-4">
+              {errorBox && (
+                <div
+                  role="alert"
+                  data-testid="login-error-box"
+                  className="rounded-xl border border-red-600/35 bg-red-500/10 p-3 text-[13px]"
+                >
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-700 dark:text-red-300" />
+                    <div className="min-w-0">
+                      <div className="font-semibold">钉钉登录发起失败（{errorBox.code}）</div>
+                      <p className="mt-0.5 text-[var(--muted)]">{errorBox.message}</p>
+                      {errorBox.requestId && (
+                        <div className="mt-1 font-mono text-[12px] text-[var(--muted)]">
+                          request_id: {errorBox.requestId}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div className="rounded-xl border border-[var(--line)] bg-[var(--rail)] p-4 text-[13px] leading-relaxed text-[var(--muted)]">
+                使用企业钉钉扫码或单点授权登录。系统将校验企业身份与授权状态；首次登录默认进入待准入隔离状态，批准后仅可访问获授权项目。
+              </div>
+
+              <button
+                type="button"
+                disabled={submitting}
+                data-testid="btn-dingtalk-start"
+                onClick={() => void handleDingTalkStart()}
+                className="flex w-full items-center justify-center gap-2 rounded-[9px] bg-[var(--primary)] px-4 py-2.5 text-[14px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-60"
+              >
+                <ShieldCheck className="h-4 w-4" />
+                <span>{submitting ? '正在跳转钉钉授权…' : '使用钉钉企业账号登录'}</span>
+              </button>
             </div>
           )}
         </div>

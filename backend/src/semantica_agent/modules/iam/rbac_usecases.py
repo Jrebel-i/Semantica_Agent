@@ -91,6 +91,7 @@ class IamUserItem(BaseModel):
     status: str
     role_id: str
     role_name: str
+    dingtalk_corp_id: str | None = None
     authorized_projects: list[str]
     created_at_utc: str
     updated_at_utc: str
@@ -407,6 +408,7 @@ def list_users(
                 status=u.status,
                 role_id=u.role_id,
                 role_name=role_obj.name if role_obj else u.role_id,
+                dingtalk_corp_id=u.dingtalk_corp_id,
                 authorized_projects=visible_projects,
                 created_at_utc=_format_utc(u.created_at),
                 updated_at_utc=_format_utc(u.updated_at),
@@ -509,13 +511,13 @@ def grant_user_access(
         for pid, member_row in existing_map.items():
             if not is_platform_admin and pid not in managed_project_ids:
                 continue
-            if pid not in target_projects or payload.status == "disabled":
+            if pid not in target_projects or payload.status in {"disabled", "pending"}:
                 session.delete(member_row)
             else:
                 member_row.role_id = role.role_id
                 member_row.updated_at = ts
 
-        if payload.status != "disabled":
+        if payload.status not in {"disabled", "pending"}:
             for pid in target_projects:
                 if pid not in existing_map:
                     session.add(
@@ -547,11 +549,11 @@ def grant_user_access(
             ).all()
         )
 
-    if payload.status == "disabled":
+    if payload.status in {"disabled", "pending"}:
         revoke_user_sessions(
             engine,
             user.user_id,
-            reason="user_disabled",
+            reason=f"user_{payload.status}",
             request_id=request_id,
             now=ts,
         )
@@ -564,6 +566,7 @@ def grant_user_access(
         status=user.status,
         role_id=role.role_id,
         role_name=role.name,
+        dingtalk_corp_id=user.dingtalk_corp_id,
         authorized_projects=final_projects,
         created_at_utc=_format_utc(user.created_at),
         updated_at_utc=_format_utc(user.updated_at),

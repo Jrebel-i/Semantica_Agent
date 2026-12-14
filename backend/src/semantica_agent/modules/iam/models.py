@@ -41,6 +41,9 @@ class IamUser(Base):
     )
     password_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
     external_subject: Mapped[str | None] = mapped_column(String(128), nullable=True, unique=True)
+    dingtalk_union_id: Mapped[str | None] = mapped_column(String(128), nullable=True, unique=True)
+    dingtalk_open_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    dingtalk_corp_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
@@ -84,3 +87,19 @@ class AuthAuditLog(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, index=True
     )
+
+
+class DingTalkOAuthState(Base):
+    """Single-use, browser-bound DingTalk OAuth state store preventing CSRF and replay."""
+
+    __tablename__ = "dingtalk_oauth_states"
+
+    state_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    browser_bind_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    redirect_uri: Mapped[str] = mapped_column(Text, nullable=False)
+    return_to: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, index=True
+    )
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

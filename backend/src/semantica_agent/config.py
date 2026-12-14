@@ -42,6 +42,42 @@ class Settings(BaseSettings):
     require_static_dir: bool = False
     host: str = Field(default="127.0.0.1", min_length=1)
     port: int = Field(default=8000, ge=1, le=65535)
+    dingtalk_client_id: str | None = None
+    dingtalk_client_secret: str | None = None
+    dingtalk_redirect_uri: str | None = None
+    dingtalk_allowed_redirect_uris: str = ""
+    dingtalk_allowed_corp_ids: str = ""
+    dingtalk_state_ttl_seconds: int = Field(default=600, ge=30, le=1800)
+    dingtalk_oauth_authorize_url: str = Field(
+        default="https://login.dingtalk.com/oauth2/auth", min_length=1
+    )
+    dingtalk_api_base_url: str = Field(default="https://api.dingtalk.com", min_length=1)
+
+    @field_validator(
+        "dingtalk_client_id",
+        "dingtalk_client_secret",
+        "dingtalk_redirect_uri",
+        mode="before",
+    )
+    @classmethod
+    def _normalize_optional_dingtalk_strings(cls, value: object) -> object:
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or None
+        return value
+
+    @field_validator(
+        "dingtalk_allowed_redirect_uris",
+        "dingtalk_allowed_corp_ids",
+        mode="before",
+    )
+    @classmethod
+    def _normalize_dingtalk_csv_strings(cls, value: object) -> object:
+        if value is None:
+            return ""
+        if isinstance(value, str):
+            return value.strip()
+        return value
 
     @field_validator("app_version", "git_sha", mode="before")
     @classmethod
@@ -124,6 +160,36 @@ class Settings(BaseSettings):
     def database_scheme(self) -> str:
         """Return database scheme without credentials for safe diagnostics."""
         return urlparse(self.database_url).scheme
+
+    @property
+    def dingtalk_enabled(self) -> bool:
+        """Return True when DingTalk OAuth client credentials and redirect URI are set."""
+        return bool(
+            self.dingtalk_client_id and self.dingtalk_client_secret and self.dingtalk_redirect_uri
+        )
+
+    @property
+    def parsed_dingtalk_allowed_corp_ids(self) -> tuple[str, ...]:
+        """Return normalized DingTalk enterprise corpId allowlist entries."""
+        seen: list[str] = []
+        for item in self.dingtalk_allowed_corp_ids.split(","):
+            cleaned = item.strip()
+            if cleaned and cleaned not in seen:
+                seen.append(cleaned)
+        return tuple(seen)
+
+    @property
+    def parsed_dingtalk_allowed_redirect_uris(self) -> tuple[str, ...]:
+        """Return ordered unique registered callback URIs for DingTalk OAuth."""
+        seen: list[str] = []
+        candidates = (
+            [self.dingtalk_redirect_uri] if self.dingtalk_redirect_uri else []
+        ) + self.dingtalk_allowed_redirect_uris.split(",")
+        for item in candidates:
+            cleaned = item.strip()
+            if cleaned and cleaned not in seen:
+                seen.append(cleaned)
+        return tuple(seen)
 
 
 @lru_cache(maxsize=1)
