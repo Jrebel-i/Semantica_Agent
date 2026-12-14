@@ -1,0 +1,154 @@
+"""FastAPI application factory for Semantica DataAgent modular monolith."""
+
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
+from sqlalchemy.exc import SQLAlchemyError
+
+from semantica_agent.config import Settings, get_settings
+from semantica_agent.core.envelope import make_envelope
+from semantica_agent.core.errors import AppError, register_exception_handlers
+from semantica_agent.core.request_context import (
+    get_request_id,
+    get_trace_id,
+    register_request_context_middleware,
+)
+from semantica_agent.db.engine import create_db_engine
+from semantica_agent.db.migrate import get_expected_migration_head
+from semantica_agent.modules.system.router import router as system_router
+from semantica_agent.modules.system.usecases import check_readiness, ensure_bootstrap_state
+
+logger = logging.getLogger("semantica_agent.app")
+
+
+def _safe_static_file(static_dir: Path, relative_path: str) -> Path | None:
+    """Resolve a static file inside static_dir, preventing path traversal."""
+    root = static_dir.resolve()
+    candidate = (root / relative_path).resolve()
+    if not candidate.is_relative_to(root):
+        return None
+    if candidate.is_file():
+        return candidate
+    return None
+
+
+def _register_api_and_mcp_fallbacks(app: FastAPI) -> None:
+    """Ensure unknown /api/* and /mcp/* routes always return JSON ApiEnvelope 404."""
+
+    @app.api_route(
+        "/api/{rest:path}",
+        methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
+        include_in_schema=False,
+    )
+    def api_not_found(rest: str) -> None:
+        raise AppError(
+            status_code=404,
+            code="NOT_FOUND",
+            message=f"API endpoint '/api/{rest}' not found",
+        )
+
+    @app.api_route(
+        "/mcp/{rest:path}",
+        methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
+        include_in_schema=False,
+    )
+    def mcp_not_found(rest: str) -> None:
+        raise AppError(
+            status_code=404,
+            code="NOT_FOUND",
+            message=f"MCP endpoint '/mcp/{rest}' not found",
+        )
+
+
+def _register_static_spa_routes(app: FastAPI, static_dir: Path | None) -> None:
+    """Serve built Vite assets and SPA deep links when static_dir is available."""
+    if static_dir is None or not static_dir.is_dir():
+
+        @app.get("/", include_in_schema=False)
+        def root_without_static(request: Request) -> JSONResponse:
+            envelope = make_envelope(
+                code="OK",
+                message="Semantica DataAgent API is running (static frontend not configured)",
+                request_id=get_request_id(request),
+                trace_id=get_trace_id(request),
+                data={"build_id": request.app.state.build_id},
+            )
+            return JSONResponse(status_code=200, content=envelope.model_dump(mode="json"))
+
+        return
+
+    @app.get("/assets/{file_path:path}", include_in_schema=False)
+    def serve_built_asset(file_path: str) -> FileResponse:
+        asset = _safe_static_file(static_dir, f"assets/{file_path}")
+        if asset is None:
+            raise HTTPException(status_code=404, detail="Static asset not found")
+        return FileResponse(asset)
+
+    @app.get("/build-meta.json", include_in_schema=False)
+    def serve_build_meta() -> FileResponse:
+        manifest = _safe_static_file(static_dir, "build-meta.json")
+        if manifest is None:
+            raise HTTPException(status_code=404, detail="Build manifest not found")
+        return FileResponse(
+            manifest,
+            media_type="application/json",
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    @app.api_route("/{full_path:path}", methods=["GET", "HEAD"], include_in_schema=False)
+    def serve_spa_deeplink(full_path: str) -> FileResponse:
+        if full_path:
+            static_file = _safe_static_file(static_dir, full_path)
+            if static_file is not None:
+                return FileResponse(static_file)
+        index_html = _safe_static_file(static_dir, "index.html")
+        if index_html is None:
+            raise HTTPException(status_code=404, detail="Frontend index.html not found")
+        return FileResponse(
+            index_html,
+            media_type="text/html",
+            headers={"Cache-Control": "no-cache"},
+        )
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    """Create and configure the FastAPI application instance."""
+    resolved_settings = settings or get_settings()
+    expected_head = get_expected_migration_head(resolved_settings.migrations_dir)
+
+    @asynccontextmanager
+    async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
+        engine = create_db_engine(resolved_settings.database_url)
+        app_instance.state.engine = engine
+        try:
+            readiness = check_readiness(
+                engine,
+                expected_head,
+                resolved_settings.database_url,
+            )
+            if readiness.checks.migrations == "ok" or readiness.checks.migrations == "missing":
+                ensure_bootstrap_state(engine, resolved_settings)
+        except SQLAlchemyError:
+            logger.warning("Database unavailable during startup; readiness probe will report 503")
+        yield
+        engine.dispose()
+
+    app = FastAPI(
+        title="Semantica DataAgent API",
+        version=resolved_settings.app_version,
+        lifespan=lifespan,
+    )
+    app.state.settings = resolved_settings
+    app.state.expected_migration_head = expected_head
+
+    register_request_context_middleware(app, resolved_settings.resolved_build_id)
+    register_exception_handlers(app)
+    app.include_router(system_router)
+    _register_api_and_mcp_fallbacks(app)
+    _register_static_spa_routes(app, resolved_settings.static_dir)
+
+    return app

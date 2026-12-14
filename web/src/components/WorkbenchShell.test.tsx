@@ -1,0 +1,241 @@
+import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { App } from '../App';
+
+function jsonResponse(payload: unknown, status = 200): Response {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+describe('WorkbenchShell & App integration', () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    document.documentElement.classList.remove('dark');
+    window.__SEMANTICA_BUILD__ = {
+      app_version: '0.1.0',
+      git_sha: 'abc1234',
+      build_id: '0.1.0+abc1234',
+      bundle_hash: 'hash12345678',
+      built_at: '2026-12-14T00:00:00Z',
+    };
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    delete window.__SEMANTICA_BUILD__;
+  });
+
+  it('renders deep link with project/session context, verifies aligned version, and toggles dark theme', async () => {
+    const user = userEvent.setup();
+    window.history.pushState({}, '', '/p/air-dw/knowledge/semantics');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/v1/system/version')) {
+          return Promise.resolve(
+            jsonResponse({
+              code: 'OK',
+              message: 'success',
+              request_id: 'req_ver_1',
+              data: {
+                app_version: '0.1.0',
+                git_sha: 'abc1234',
+                build_id: '0.1.0+abc1234',
+                migration_head: '0001_foundation_bootstrap',
+                web_build: {
+                  app_version: '0.1.0',
+                  git_sha: 'abc1234',
+                  build_id: '0.1.0+abc1234',
+                  bundle_hash: 'hash12345678',
+                  built_at: '2026-12-14T00:00:00Z',
+                },
+                build_aligned: true,
+                alignment_status: 'aligned',
+                alignment_reason: 'ok',
+                server_time_utc: '2026-12-14T00:00:00Z',
+              },
+            }),
+          );
+        }
+        return Promise.resolve(
+          jsonResponse({
+            code: 'OK',
+            message: 'ready',
+            request_id: 'req_ready_1',
+            data: {
+              status: 'ready',
+              ready: true,
+              checks: { database: 'ok', migrations: 'ok' },
+              migration_head: '0001_foundation_bootstrap',
+              expected_migration_head: '0001_foundation_bootstrap',
+              detail: 'All required dependencies are ready',
+              checked_at_utc: '2026-12-14T00:00:00Z',
+            },
+          }),
+        );
+      }),
+    );
+
+    render(<App />);
+
+    expect(screen.getByTestId('header-project-context')).toHaveTextContent('air-dw');
+    expect(screen.getByTestId('sidebar-session-context')).toHaveTextContent('当前会话');
+    expect(screen.getByRole('heading', { name: '知识资产' })).toBeInTheDocument();
+
+    await waitFor(() => {
+      expect(screen.getByTestId('environment-verification-card')).toHaveTextContent('前后端版本一致');
+    });
+
+    await user.click(screen.getByRole('button', { name: '深色' }));
+    expect(document.documentElement.classList.contains('dark')).toBe(true);
+
+    await user.click(screen.getByRole('button', { name: '浅色' }));
+    expect(document.documentElement.classList.contains('dark')).toBe(false);
+  });
+
+  it('opens mobile drawer, closes on Escape, and restores focus to trigger button', async () => {
+    const user = userEvent.setup();
+    window.history.pushState({}, '', '/');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        jsonResponse({
+          code: 'OK',
+          message: 'ok',
+          request_id: 'req_ok',
+          data: {
+            app_version: '0.1.0',
+            git_sha: 'abc1234',
+            build_id: '0.1.0+abc1234',
+            migration_head: '0001_foundation_bootstrap',
+            web_build: {
+              app_version: '0.1.0',
+              git_sha: 'abc1234',
+              build_id: '0.1.0+abc1234',
+              bundle_hash: 'hash12345678',
+              built_at: '2026-12-14T00:00:00Z',
+            },
+            build_aligned: true,
+            alignment_status: 'aligned',
+            alignment_reason: 'ok',
+            server_time_utc: '2026-12-14T00:00:00Z',
+            status: 'ready',
+            ready: true,
+            checks: { database: 'ok', migrations: 'ok' },
+            expected_migration_head: '0001_foundation_bootstrap',
+            detail: 'ready',
+            checked_at_utc: '2026-12-14T00:00:00Z',
+          },
+        }),
+      ),
+    );
+
+    render(<App />);
+
+    const trigger = screen.getByRole('button', { name: '打开导航抽屉' });
+    await user.click(trigger);
+
+    const drawer = screen.getByTestId('mobile-nav-drawer');
+    expect(drawer).toHaveAttribute('aria-modal', 'true');
+
+    await user.keyboard('{Escape}');
+    expect(screen.queryByTestId('mobile-nav-drawer')).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+  });
+
+  it('shows readiness outage banner with request_id and recovers when retried', async () => {
+    const user = userEvent.setup();
+    window.history.pushState({}, '', '/');
+
+    let readyAttempt = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/v1/system/version')) {
+          return Promise.resolve(
+            jsonResponse({
+              code: 'OK',
+              message: 'success',
+              request_id: 'req_ver_2',
+              data: {
+                app_version: '0.1.0',
+                git_sha: 'abc1234',
+                build_id: '0.1.0+abc1234',
+                migration_head: '0001_foundation_bootstrap',
+                web_build: {
+                  app_version: '0.1.0',
+                  git_sha: 'abc1234',
+                  build_id: '0.1.0+abc1234',
+                  bundle_hash: 'hash12345678',
+                  built_at: '2026-12-14T00:00:00Z',
+                },
+                build_aligned: true,
+                alignment_status: 'aligned',
+                alignment_reason: 'ok',
+                server_time_utc: '2026-12-14T00:00:00Z',
+              },
+            }),
+          );
+        }
+        readyAttempt += 1;
+        if (readyAttempt === 1) {
+          return Promise.resolve(
+            jsonResponse(
+              {
+                code: 'SERVICE_NOT_READY',
+                message: 'Database dependency check failed',
+                request_id: 'req_ready_fail_1',
+                data: {
+                  status: 'not_ready',
+                  ready: false,
+                  checks: { database: 'unreachable', migrations: 'unknown' },
+                  migration_head: null,
+                  expected_migration_head: '0001_foundation_bootstrap',
+                  detail: 'Database dependency check failed',
+                  checked_at_utc: '2026-12-14T00:00:00Z',
+                },
+              },
+              503,
+            ),
+          );
+        }
+        return Promise.resolve(
+          jsonResponse({
+            code: 'OK',
+            message: 'ready',
+            request_id: 'req_ready_ok_2',
+            data: {
+              status: 'ready',
+              ready: true,
+              checks: { database: 'ok', migrations: 'ok' },
+              migration_head: '0001_foundation_bootstrap',
+              expected_migration_head: '0001_foundation_bootstrap',
+              detail: 'All required dependencies are ready',
+              checked_at_utc: '2026-12-14T00:00:00Z',
+            },
+          }),
+        );
+      }),
+    );
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('system-alert-banner')).toHaveTextContent('req_ready_fail_1');
+    });
+
+    await user.click(screen.getByRole('button', { name: '重试检查' }));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('system-alert-banner')).not.toBeInTheDocument();
+    });
+    expect(screen.getByTestId('environment-verification-card')).toHaveTextContent('依赖就绪');
+  });
+});

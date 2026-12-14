@@ -1,0 +1,31 @@
+# Python / uv
+.venv/
+backend/.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Node / pnpm / Vite
+web/node_modules/
+web/dist/
+.vite/
+
+# Local DB & test artifacts
+*.sqlite3
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Environment / secrets (never commit)
+.env
+.env.*
+!.env.example
+
+# OS / Editor
+.DS_Store
+Thumbs.db
