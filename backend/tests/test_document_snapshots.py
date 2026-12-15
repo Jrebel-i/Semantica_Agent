@@ -1,0 +1,256 @@
+"""S04.3 public migration/import and historical reader boundaries."""
+
+import pytest
+from fastapi.testclient import TestClient
+from test_document_migration import TEST_KEK, _FakeDualModelClient
+from test_zone_c_git_commit import _bootstrap_admin_headers, _seed_user_headers
+
+from semantica_agent.app import create_app
+from semantica_agent.db.engine import create_session_factory
+
+ZONE = "/api/v1/knowledge/proj_kb/zone-a"
+
+
+def seed(client, settings, project_id="proj_kb"):
+    uid, headers = _bootstrap_admin_headers(client, settings)
+    client.headers.update(headers)
+    client.app.state.zone_a_migration_client = _FakeDualModelClient()
+    r = client.post(
+        "/api/v1/projects",
+        json=dict(id=project_id, name="知识库", type="knowledge_only", initial_members=[]),
+    )
+    assert r.status_code == 201, r.text
+    r = client.put(
+        "/api/v1/admin/platform-sk",
+        json=dict(
+            base_url="https://litellm-gateway.internal.corp/v1",
+            api_key="local-test-platform-key",
+            secret_action="replace",
+            default_distill_model="qwen-plus",
+            default_verify_model="qwen-max",
+            expected_version=1,
+        ),
+    )
+    assert r.status_code == 200, r.text
+    return uid
+
+
+def stage(client, text="初版", project_id="proj_kb", filename="orders.md"):
+    zone = f"/api/v1/knowledge/{project_id}/zone-a"
+    md = f"# 订单口径\n有效订单需已出票且非测试单。{text}\n详见规则。\n"
+    response = client.post(
+        zone + "/documents", files=[("files", (filename, md.encode(), "text/markdown"))]
+    )
+    item = response.json()["data"]["items"][0]
+    result = client.post(f"{zone}/migration-tasks/{item['task_id']}/run")
+    assert result.status_code == 200, result.text
+    return result.json()["data"]
+
+
+def deliver(client, settings, task):
+    from semantica_agent.modules.documents.snapshot_store import publish
+    from semantica_agent.modules.documents.snapshots import candidate_bytes
+
+    with create_session_factory(client.app.state.engine)() as s:
+        data = candidate_bytes(s, task["project_id"], task["task_id"])
+    digest = publish(settings.resolved_zone_a_snapshot_root, data)
+    assert digest == task["candidate_manifest_sha256"]
+    return digest
+
+
+def confirm(client, settings, task, headers=None):
+    digest = deliver(client, settings, task)
+    response = client.post(
+        f"/api/v1/knowledge/{task['project_id']}/zone-a/migration-tasks/{task['task_id']}/confirm",
+        headers=headers,
+        json={"manifest_sha256": digest},
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["data"]
+
+
+def publish_version(client, settings, text="初版", project_id="proj_kb"):
+    return confirm(client, settings, stage(client, text, project_id))
+
+
+@pytest.fixture
+def kb(migrated_settings_factory):
+    settings, _ = migrated_settings_factory()
+    settings = settings.model_copy(
+        update={"credential_master_keys": TEST_KEK, "credential_active_key_version": "v1"}
+    )
+    with TestClient(create_app(settings)) as client:
+        seed(client, settings)
+        yield client, settings
+
+
+def test_import_must_match_and_is_idempotent(kb):
+    client, settings = kb
+    task = stage(client)
+    assert task["status"] == "migrating" and task["stage"] == "staged_candidate"
+    url = f"{ZONE}/migration-tasks/{task['task_id']}"
+    assert client.post(url + "/run").json()["data"] == task
+    body = {"manifest_sha256": task["candidate_manifest_sha256"]}
+    assert client.post(url + "/confirm", json=body).status_code == 409
+    deliver(client, settings, task)
+    assert client.post(url + "/confirm", json={"manifest_sha256": "0" * 64}).status_code == 409
+    detail = ZONE + "/documents/" + task["doc_id"]
+    assert client.get(detail).json()["data"]["published_version_id"] is None
+    for _ in range(2):
+        resp = client.post(url + "/confirm", json=body)
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["data"]["status"] == "synced"
+    d = client.get(detail).json()["data"]
+    assert d["published_version_id"] == task["version_id"] and d["effective_version_id"] is None
+    assert d["active_version"]["snapshot_sha256"] == task["candidate_manifest_sha256"]
+    events = client.get(ZONE + "/snapshots").json()["data"]["events"]
+    assert [e["kind"] for e in events] == ["added"]
+    assert events[0]["mentions"][0]["normalized_term"] == "有效订单"
+
+
+def test_version_pinned_lines_and_explicit_withdrawal(kb):
+    client, settings = kb
+    first = publish_version(client, settings)
+    old = stage(client, "过渡版")
+    digest = deliver(client, settings, old)
+    latest = publish_version(client, settings, "新版")
+    assert (
+        client.post(
+            f"{ZONE}/migration-tasks/{old['task_id']}/confirm", json={"manifest_sha256": digest}
+        ).status_code
+        == 409
+    )
+    doc = ZONE + "/documents/" + first["doc_id"]
+    params = dict(version_id=first["version_id"], start_line=2, end_line=2)
+    d = client.get(doc, params=params).json()["data"]
+    assert "初版" in d["lines"][1]["text"] and d["highlighted_range"]["end_line"] == 2
+    assert d["published_version_id"] == latest["version_id"]
+    assert client.get(doc, params={**params, "end_line": 999}).status_code == 422
+    assert client.get(doc, params={**params, "version_id": "missing"}).status_code == 404
+    r = client.post(
+        "/api/v1/projects",
+        json=dict(id="proj_other", name="其他", type="knowledge_only", initial_members=[]),
+    )
+    assert r.status_code == 201, r.text
+    assert client.get(doc.replace("proj_kb", "proj_other"), params=params).status_code == 404
+    viewer = _seed_user_headers(settings, user_id="usr_other", username="viewer", role_id="user")
+    for url in (doc, ZONE + "/snapshots"):
+        denied = client.get(url, params=params, headers=viewer)
+        assert denied.status_code == 403 and "有效订单" not in denied.text
+    for _ in range(2):
+        assert client.patch(doc + "/flags", json={"is_deprecated": True}).status_code == 200
+    history = client.get(ZONE + "/snapshots").json()["data"]
+    assert [e["kind"] for e in history["events"]] == ["added", "revised", "withdrawn"]
+    assert not history["active_versions"]
+    assert client.get(doc, params=params).status_code == 200
+    settings.resolved_zone_a_snapshot_root.rename(
+        settings.resolved_zone_a_snapshot_root.with_name("offline")
+    )
+    unavailable = client.get(doc, params=params)
+    assert unavailable.status_code == 404 and unavailable.json()["code"] == "DOC_VERSION_NOT_FOUND"
+    assert "新版" not in unavailable.text
+
+
+def test_incomplete_verification_never_replaces_or_withdraws_published_evidence(kb):
+    client, settings = kb
+    first = publish_version(client, settings)
+    before = client.get(ZONE + "/snapshots").json()["data"]
+
+    class Incomplete(_FakeDualModelClient):
+        def verify_structured_candidates(self, **kwargs):
+            return {"status": "ok", "verification_diffs": []}
+
+    client.app.state.zone_a_migration_client = Incomplete()
+    result = stage(client, "截断回放")
+    assert result["status"] == "verify_warning"
+    assert not result["candidate_manifest_sha256"]
+    assert client.get(ZONE + "/snapshots").json()["data"] == before
+    detail = client.get(ZONE + "/documents/" + first["doc_id"]).json()["data"]
+    assert detail["published_version_id"] == first["version_id"]
+
+
+def test_truncated_manifest_and_corrupt_payload_cannot_be_confirmed(kb):
+    client, settings = kb
+    task = stage(client)
+    digest = deliver(client, settings, task)
+    target = settings.resolved_zone_a_snapshot_root / digest / "payload.json"
+    payload = target.read_bytes()
+    target.unlink()
+    target.write_bytes(payload[:-1])
+    result = client.post(
+        f"{ZONE}/migration-tasks/{task['task_id']}/confirm", json={"manifest_sha256": digest}
+    )
+    assert result.status_code == 409
+    assert client.get(ZONE + "/snapshots").json()["data"]["events"] == []
+    assert (
+        client.get(ZONE + "/documents/" + task["doc_id"]).json()["data"]["published_version_id"]
+        is None
+    )
+
+
+@pytest.mark.parametrize("warning", [False, True])
+def test_upgrade_rechecks_legacy_mentions_and_can_recover_previous_version(kb, warning):
+    from alembic import command
+
+    from semantica_agent.db.migrate import build_alembic_config
+
+    client, settings = kb
+    task = stage(client)
+    fake = client.app.state.zone_a_migration_client
+    if warning:
+        fake.force_temporal_warning = True
+        assert stage(client, "校验警告")["status"] == "verify_warning"
+        fake.force_temporal_warning = False
+    calls = len(fake.generate_calls)
+    cfg = build_alembic_config(settings.database_url)
+    command.downgrade(cfg, "0022_scrub_b3_previews")
+    with client.app.state.engine.begin() as conn:
+        conn.exec_driver_sql(
+            "UPDATE zone_a_documents SET published_version_id=?, "
+            "migration_status=CASE WHEN latest_version_id=? THEN 'synced' "
+            "ELSE migration_status END",
+            (task["version_id"], task["version_id"]),
+        )
+        conn.exec_driver_sql(
+            "UPDATE zone_a_document_versions SET migration_status='synced' WHERE version_number=1"
+        )
+        conn.exec_driver_sql(
+            "UPDATE zone_a_migration_tasks SET status='synced' WHERE stage='staged_candidate'"
+        )
+    command.upgrade(cfg, "head")
+    doc = ZONE + "/documents/" + task["doc_id"]
+    data = client.get(doc, params={"version_id": task["version_id"]}).json()["data"]
+    assert data["published_version_id"] is None
+    assert data["latest_task"]["stage"] == "awaiting_restage"
+    assert not data["latest_task"]["candidate_manifest_sha256"]
+    task = client.post(f"{ZONE}/migration-tasks/{task['task_id']}/run").json()["data"]
+    assert task["stage"] == "staged_candidate"
+    assert confirm(client, settings, task)["status"] == "synced"
+    fake = client.app.state.zone_a_migration_client
+    assert len(fake.generate_calls) == calls
+    assert len(fake.verify_calls) == calls + 1
+    latest = client.get(doc).json()["data"]
+    assert latest["published_version_id"] == task["version_id"]
+    if warning:
+        assert latest["latest_task"]["status"] == "verify_warning"
+        assert latest["active_version"]["migration_status"] == "verify_warning"
+
+
+def test_late_worker_failure_does_not_reopen_confirmed_import(kb):
+    client, settings = kb
+    committed = []
+
+    class Late(_FakeDualModelClient):
+        def verify_structured_candidates(self, **kwargs):
+            client.app.state.zone_a_migration_client = _FakeDualModelClient()
+            detail = client.get(f"{ZONE}/documents/{kwargs['doc_id']}").json()["data"]
+            url = f"{ZONE}/migration-tasks/{detail['latest_task']['task_id']}/run"
+            early = client.post(url).json()["data"]
+            committed.append(confirm(client, settings, early))
+            raise TimeoutError("delayed verification")
+
+    client.app.state.zone_a_migration_client = Late()
+    late = stage(client)
+    assert len(committed) == 1
+    assert late["status"] == "synced" and late["stage"] == "import_confirmed"
+    assert len(client.get(ZONE + "/snapshots").json()["data"]["events"]) == 1

@@ -53,6 +53,9 @@ spec:
             capabilities:
               drop: ["ALL"]
           volumeMounts:
+            - name: zone-a
+              mountPath: /snapshots/zone-a
+              readOnly: true
             - name: tmp
               mountPath: /tmp
           startupProbe:
@@ -84,5 +87,7 @@ spec:
               cpu: "1000m"
               memory: "1Gi"
       volumes:
+        - name: zone-a
+          emptyDir: {}
         - name: tmp
           emptyDir: {}

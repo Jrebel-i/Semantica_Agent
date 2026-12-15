@@ -1,0 +1,22 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../test
+patches:
+  - target:
+      kind: Deployment
+      name: semantica-(api|worker)
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: ignored
+      spec:
+        template:
+          spec:
+            volumes:
+              - name: zone-a
+                emptyDir: null
+                persistentVolumeClaim:
+                  claimName: semantica-zone-a
+                  readOnly: true

@@ -75,7 +75,11 @@ export async function uploadZoneADocuments(
 export async function fetchZoneADocumentDetail(
   projectId: string,
   docId: string,
-  params: { versionId?: string | null; sectionId?: string | null } = {},
+  params: {
+    versionId?: string | null;
+    sectionId?: string | null;
+    range?: { start_line: number; end_line: number } | null;
+  } = {},
   signal?: AbortSignal,
 ): Promise<ApiResult<ZoneADocumentDetailData>> {
   const qs = new URLSearchParams();
@@ -84,6 +88,10 @@ export async function fetchZoneADocumentDetail(
   }
   if (params.sectionId) {
     qs.set('section_id', params.sectionId);
+  }
+  if (params.range) {
+    qs.set('start_line', String(params.range.start_line));
+    qs.set('end_line', String(params.range.end_line));
   }
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
   return apiRequest<ZoneADocumentDetailData>(
@@ -140,5 +148,16 @@ export async function updateZoneADocumentFlags(
   return apiRequest<ZoneADocumentListItem>(
     `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-a/documents/${encodeURIComponent(docId)}/flags`,
     { method: 'PATCH', body: payload },
+  );
+}
+
+export async function confirmZoneAImport(
+  projectId: string,
+  taskId: string,
+  manifestSha256: string,
+): Promise<ApiResult<ZoneAMigrationTaskItem>> {
+  return apiRequest<ZoneAMigrationTaskItem>(
+    `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-a/migration-tasks/${encodeURIComponent(taskId)}/confirm`,
+    { method: 'POST', body: { manifest_sha256: manifestSha256 } },
   );
 }

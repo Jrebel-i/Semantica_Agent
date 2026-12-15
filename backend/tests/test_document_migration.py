@@ -294,13 +294,16 @@ def test_dual_model_migration_checkpoints_warnings_stale_guard_and_l03(
         )
         assert r_run1.status_code == 200
         t1_data = r_run1.json()["data"]
-        assert t1_data["status"] == "synced"
+        assert t1_data["status"] == "migrating"
         assert t1_data["stage"] == "staged_candidate"
         assert t1_data["completed_stages"] == ["generated", "verified"]
         assert t1_data["requires_human_review"] is True
         assert len(fake_client.generate_calls) == 1
         assert len(fake_client.verify_calls) == 1
 
+        from test_document_snapshots import confirm
+
+        confirm(client, settings, t1_data, maint_h)
         # Confirm published_version_id=v1, mentions stripped self-authority, zero Zone C writes
         d1 = client.get(
             f"/api/v1/knowledge/proj_kb/zone-a/documents/{doc_id}",
@@ -388,7 +391,8 @@ def test_dual_model_migration_checkpoints_warnings_stale_guard_and_l03(
             headers=maint_h,
         )
         assert r_v2_resume.status_code == 200
-        assert r_v2_resume.json()["data"]["status"] == "synced"
+        assert r_v2_resume.json()["data"]["status"] == "migrating"
+        confirm(client, settings, r_v2_resume.json()["data"], maint_h)
         assert len(fake_client.generate_calls) == 2
         assert len(fake_client.verify_calls) == 3
 

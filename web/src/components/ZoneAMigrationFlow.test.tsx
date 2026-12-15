@@ -37,11 +37,15 @@ describe('ZoneAMigrationFlow', () => {
     vi.unstubAllGlobals();
   });
 
-  it(
-    'displays independent deprecated flag, diffs, jumps back to highlighted lines, and retries task keeping published baseline',
-    async () => {
+  it.each(['verify_warning', 'awaiting_restage'])(
+    'keeps the synced baseline until import matches after %s',
+    async (initialStage) => {
+      let stage = initialStage;
       let deprecated = false;
-      let taskStatus: 'verify_warning' | 'synced' = 'verify_warning';
+      let imported = false;
+      let taskStatus: 'verify_warning' | 'migrating' | 'synced' =
+        stage === 'verify_warning' ? 'verify_warning' : 'migrating';
+      const baseline = initialStage === 'verify_warning' ? 'ver_1' : null;
 
       const treePayload = () => ({
         project_id: 'proj_kb',
@@ -50,7 +54,7 @@ describe('ZoneAMigrationFlow', () => {
         status_counts: {
           all: 1,
           synced: taskStatus === 'synced' ? 1 : 0,
-          migrating: 0,
+          migrating: taskStatus === 'migrating' ? 1 : 0,
           verify_warning: taskStatus === 'verify_warning' ? 1 : 0,
           pending: 0,
           failed: 0,
@@ -65,7 +69,7 @@ describe('ZoneAMigrationFlow', () => {
             file_format: 'markdown',
             latest_version_id: 'ver_2',
             latest_version_number: 2,
-            published_version_id: taskStatus === 'synced' ? 'ver_2' : 'ver_1',
+            published_version_id: taskStatus === 'synced' ? 'ver_2' : baseline,
             migration_status: taskStatus,
             is_deprecated: deprecated,
             is_frozen: false,
@@ -88,7 +92,7 @@ describe('ZoneAMigrationFlow', () => {
         file_format: 'markdown',
         is_deprecated: deprecated,
         is_frozen: false,
-        published_version_id: taskStatus === 'synced' ? 'ver_2' : 'ver_1',
+        published_version_id: taskStatus === 'synced' ? 'ver_2' : baseline,
         active_version: {
           version_id: 'ver_2',
           version_number: 2,
@@ -127,13 +131,13 @@ describe('ZoneAMigrationFlow', () => {
           version_id: 'ver_2',
           job_id: null,
           status: taskStatus,
-          stage: taskStatus === 'synced' ? 'staged_candidate' : 'verify_warning',
+          stage,
           attempt_count: 1,
           failure_stage: taskStatus === 'verify_warning' ? 'verify' : null,
           completed_stages: ['generated', 'verified'],
           generate_model: 'qwen-plus',
           verify_model: 'qwen-max',
-          candidate_manifest_sha256: 'b'.repeat(64),
+          candidate_manifest_sha256: stage === 'awaiting_restage' ? null : 'b'.repeat(64),
           stale_ignored: false,
           requires_human_review: true,
           error_code: null,
@@ -179,7 +183,7 @@ describe('ZoneAMigrationFlow', () => {
           },
         ],
         requires_human_review: true,
-        candidate_manifest_sha256: 'b'.repeat(64),
+        candidate_manifest_sha256: stage === 'awaiting_restage' ? null : 'b'.repeat(64),
         editable: false,
       });
 
@@ -190,7 +194,7 @@ describe('ZoneAMigrationFlow', () => {
           return jsonResponse({ code: 'OK', message: 'success', request_id: 'r1', data: treePayload() });
         }
         if (url.includes('/zone-a/documents/doc_1/flags') && method === 'PATCH') {
-          deprecated = true;
+          deprecated = !deprecated;
           return jsonResponse({
             code: 'OK',
             message: 'updated',
@@ -210,7 +214,8 @@ describe('ZoneAMigrationFlow', () => {
           });
         }
         if (url.includes('/migration-tasks/tsk_2/run') && method === 'POST') {
-          taskStatus = 'synced';
+          taskStatus = 'migrating';
+          stage = 'staged_candidate';
           return jsonResponse({
             code: 'OK',
             message: 'executed',
@@ -218,41 +223,78 @@ describe('ZoneAMigrationFlow', () => {
             data: detailPayload().latest_task,
           });
         }
+        if (url.endsWith('/proj_kb/zone-a/migration-tasks/tsk_2/confirm') && method === 'POST') {
+          if (!imported) {
+            return jsonResponse({ code: 'A_SNAPSHOT_MISMATCH', message: '导入清单不匹配', request_id: 'r6' }, 409);
+          }
+          taskStatus = 'synced';
+          stage = 'import_confirmed';
+          return jsonResponse({ code: 'OK', message: 'confirmed', request_id: 'r7', data: detailPayload().latest_task });
+        }
         return jsonResponse({ code: 'NOT_FOUND', message: url }, 404);
       });
       vi.stubGlobal('fetch', fetchMock);
 
       const user = userEvent.setup();
-      render(<ZoneADocumentsPanel project={KB_PROJECT} />);
+      const { rerender } = render(<ZoneADocumentsPanel project={KB_PROJECT} />);
 
       await waitFor(() => {
         expect(screen.getByTestId('open-doc-doc_1')).toBeInTheDocument();
       });
 
       await user.click(screen.getByTestId('open-doc-doc_1'));
-      await waitFor(() => {
-        expect(screen.getByTestId('zone-a-migration-tasks')).toHaveTextContent('ver_1');
-      });
+      if (initialStage === 'awaiting_restage') {
+        const restage = await screen.findByRole('button', { name: '重新核验并暂存' });
+        rerender(<ZoneADocumentsPanel project={{ ...KB_PROJECT, status: 'archived' }} />);
+        expect(restage).toBeDisabled();
+        expect(screen.queryByRole('button', { name: '核对导入清单' })).toBeNull();
+        rerender(<ZoneADocumentsPanel project={KB_PROJECT} />);
+        await user.click(restage);
+      } else {
+        await waitFor(() => {
+          expect(screen.getByTestId('zone-a-migration-tasks')).toHaveTextContent('ver_1');
+        });
 
-      // Toggle `已废弃` independently from `verify_warning`
-      await user.click(screen.getByTestId('btn-toggle-deprecated'));
-      await waitFor(() => {
-        expect(screen.getByTestId('doc-detail-deprecated-badge')).toHaveTextContent('已废弃');
-        expect(screen.getByTestId('doc-detail-migration-status')).toHaveTextContent('校验警告');
-      });
+        // Toggle `已废弃` independently from `verify_warning`
+        await user.click(screen.getByTestId('btn-toggle-deprecated'));
+        await waitFor(() => {
+          expect(screen.getByTestId('doc-detail-deprecated-badge')).toHaveTextContent('已废弃');
+          expect(screen.getByTestId('doc-detail-migration-status')).toHaveTextContent('校验警告');
+        });
 
-      // Inspect diffs tab & jump back to line 2 in original text
-      await user.click(screen.getByTestId('tab-doc-diffs'));
-      await user.click(screen.getByTestId('btn-jump-diff-0'));
-      await waitFor(() => {
-        expect(screen.getByTestId('doc-line-2')).toHaveAttribute('data-highlighted', 'true');
-      });
+        // Inspect diffs tab & jump back to line 2 in original text
+        await user.click(screen.getByTestId('tab-doc-diffs'));
+        await user.click(screen.getByTestId('btn-jump-diff-0'));
+        await waitFor(() => {
+          expect(screen.getByTestId('doc-line-2')).toHaveAttribute('data-highlighted', 'true');
+        });
 
-      // Retry migration and verify published_version_id advances to ver_2
-      await user.click(screen.getByTestId('btn-retry-migration'));
-      await waitFor(() => {
-        expect(screen.getByTestId('zone-a-migration-tasks')).toHaveTextContent('ver_2');
-      });
+        await user.click(screen.getByTestId('btn-toggle-deprecated'));
+        await waitFor(() => expect(screen.queryByTestId('doc-detail-deprecated-badge')).toBeNull());
+        // Verification stages a candidate. Only a matching import advances the synced pointer.
+        await user.click(screen.getByTestId('btn-retry-migration'));
+      }
+      const confirm = await screen.findByRole('button', { name: '核对导入清单' });
+      expect(screen.getByTestId('doc-detail-migration-status')).toHaveTextContent('待核对导入');
+      rerender(<ZoneADocumentsPanel project={{ ...KB_PROJECT, status: 'archived' }} />);
+      expect(confirm).toBeDisabled();
+      await user.click(confirm);
+      expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith('/confirm'))).toBe(false);
+      rerender(<ZoneADocumentsPanel project={KB_PROJECT} />);
+      await user.click(confirm);
+      expect(await screen.findByRole('alert')).toHaveTextContent('导入清单不匹配');
+      expect(screen.getByTestId('zone-a-migration-tasks')).toHaveTextContent(`最近同步：${baseline ?? '尚未同步'}`);
+      expect(screen.getByTestId('doc-detail-migration-status')).not.toHaveTextContent('已同步');
+      imported = true;
+      await user.click(screen.getByRole('button', { name: '核对导入清单' }));
+      await waitFor(() => expect(screen.getByTestId('doc-detail-migration-status')).toHaveTextContent('已同步'));
+      expect(screen.getByTestId('zone-a-migration-tasks')).toHaveTextContent('最近同步：ver_2');
+      expect(screen.getByTestId('zone-a-migration-tasks')).toHaveTextContent('当前生效：暂无发布信息');
+      expect(screen.queryByRole('button', { name: '核对导入清单' })).toBeNull();
+      const confirms = fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/confirm'));
+      expect(confirms.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([
+        { manifest_sha256: 'b'.repeat(64) }, { manifest_sha256: 'b'.repeat(64) },
+      ]);
     },
     15000,
   );

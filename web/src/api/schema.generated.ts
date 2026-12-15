@@ -824,6 +824,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/knowledge/{project_id}/zone-a/migration-tasks/{task_id}/confirm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Confirm Document Snapshot */
+        post: operations["confirm_document_snapshot_api_v1_knowledge__project_id__zone_a_migration_tasks__task_id__confirm_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/knowledge/{project_id}/zone-a/migration-tasks/{task_id}/retry": {
         parameters: {
             query?: never;
@@ -858,6 +875,23 @@ export interface paths {
          * @description Execute or checkpoint-resume dual-model migration for a Zone A task.
          */
         post: operations["post_run_zone_a_migration_task_api_v1_knowledge__project_id__zone_a_migration_tasks__task_id__run_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/knowledge/{project_id}/zone-a/snapshots": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Document Snapshots */
+        get: operations["list_document_snapshots_api_v1_knowledge__project_id__zone_a_snapshots_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2424,6 +2458,18 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[SnapshotHistory] */
+        ApiEnvelope_SnapshotHistory_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["SnapshotHistory"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[SystemEventItem] */
         ApiEnvelope_SystemEventItem_: {
             /** Code */
@@ -2845,6 +2891,11 @@ export interface components {
             proposal_id: string;
             /** Revision */
             revision: number;
+        };
+        /** ConfirmSnapshot */
+        ConfirmSnapshot: {
+            /** Manifest Sha256 */
+            manifest_sha256: string;
         };
         /**
          * ConflictSide
@@ -3713,6 +3764,8 @@ export interface components {
             migration_status: "synced" | "migrating" | "verify_warning" | "pending" | "failed";
             /** Parser Version */
             parser_version: string;
+            /** Snapshot Sha256 */
+            snapshot_sha256?: string | null;
             /** Version Id */
             version_id: string;
             /** Version Number */
@@ -5455,6 +5508,45 @@ export interface components {
             /** Total Size Bytes */
             total_size_bytes: number;
         };
+        /** SnapshotEvent */
+        SnapshotEvent: {
+            /** Content Sha256 */
+            content_sha256: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Doc Id */
+            doc_id: string;
+            /** Event Id */
+            event_id: number;
+            /** Kind */
+            kind: string;
+            /** Mentions */
+            mentions: {
+                [key: string]: unknown;
+            }[];
+            /** Parser Version */
+            parser_version: string;
+            /** Snapshot Sha256 */
+            snapshot_sha256: string;
+            /** Version Id */
+            version_id: string;
+        };
+        /** SnapshotHistory */
+        SnapshotHistory: {
+            /** Active Versions */
+            active_versions: {
+                [key: string]: string;
+            };
+            /** Events */
+            events: components["schemas"]["SnapshotEvent"][];
+            /** Project Id */
+            project_id: string;
+            /** Snapshot Ref */
+            snapshot_ref: string;
+        };
         /**
          * SubmitJobInput
          * @description Input payload for submitting a persistent background job.
@@ -6059,6 +6151,8 @@ export interface components {
              * @default false
              */
             editable: boolean;
+            /** Effective Version Id */
+            effective_version_id?: string | null;
             /** File Format */
             file_format: string;
             /** Filename */
@@ -6118,6 +6212,8 @@ export interface components {
         ZoneADocumentListItem: {
             /** Doc Id */
             doc_id: string;
+            /** Effective Version Id */
+            effective_version_id?: string | null;
             /** File Format */
             file_format: string;
             /** Filename */
@@ -6195,6 +6291,11 @@ export interface components {
             generate_model?: string | null;
             /** Job Id */
             job_id?: string | null;
+            /**
+             * Legacy Baseline
+             * @default false
+             */
+            legacy_baseline: boolean;
             /** Project Id */
             project_id: string;
             /**
@@ -8552,6 +8653,8 @@ export interface operations {
             query?: {
                 version_id?: string | null;
                 section_id?: string | null;
+                start_line?: number | null;
+                end_line?: number | null;
             };
             header?: never;
             path: {
@@ -8689,6 +8792,42 @@ export interface operations {
             };
         };
     };
+    confirm_document_snapshot_api_v1_knowledge__project_id__zone_a_migration_tasks__task_id__confirm_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConfirmSnapshot"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ZoneAMigrationTaskItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     post_retry_zone_a_migration_task_api_v1_knowledge__project_id__zone_a_migration_tasks__task_id__retry_post: {
         parameters: {
             query?: never;
@@ -8740,6 +8879,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_ZoneAMigrationTaskItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_document_snapshots_api_v1_knowledge__project_id__zone_a_snapshots_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_SnapshotHistory_"];
                 };
             };
             /** @description Validation Error */

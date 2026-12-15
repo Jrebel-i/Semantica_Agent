@@ -9,6 +9,11 @@ REPO_ROOT="${REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
 source "${SCRIPT_DIR}/lib.sh"
 
 require_release_targets
+case "${ZONE_A_STORAGE:-disabled}" in
+  disabled) OVERLAY=test ;;
+  pvc) OVERLAY=zone-a ;;
+  *) log_error "ZONE_A_STORAGE must be disabled or pvc"; exit 1 ;;
+esac
 require_safe_namespace "${APP_NAMESPACE}"
 validate_test_domain "${TEST_DOMAIN}"
 
@@ -71,6 +76,11 @@ if ! run_remote_ssh "${DEPLOY_HOST}" \
   exit 1
 fi
 
+if [[ "${OVERLAY}" == zone-a ]]; then
+  run_remote_ssh "${DEPLOY_HOST}" \
+    "kubectl --context '${CLUSTER_CONTEXT}' -n '${APP_NAMESPACE}' get pvc semantica-zone-a >/dev/null"
+fi
+
 log_info "Step 6/7: Running single migration Job 'semantica-migrate-${RUN_ID}' before updating workloads..."
 run_remote_ssh "${DEPLOY_HOST}" \
   "kubectl --context '${CLUSTER_CONTEXT}' apply -f '${REMOTE_DEPLOY_DIR}/k8s/base/migration-job.yaml' >/dev/null"
@@ -83,14 +93,14 @@ fi
 log_info "Inspecting kustomize diff and applying workloads..."
 DIFF_RC=0
 run_remote_ssh "${DEPLOY_HOST}" \
-  "kubectl --context '${CLUSTER_CONTEXT}' diff -k '${REMOTE_DEPLOY_DIR}/k8s/overlays/test'" || DIFF_RC=$?
+  "kubectl --context '${CLUSTER_CONTEXT}' diff -k '${REMOTE_DEPLOY_DIR}/k8s/overlays/${OVERLAY}'" || DIFF_RC=$?
 if [[ "${DIFF_RC}" -gt 1 ]]; then
   log_error "kubectl diff failed with exit code ${DIFF_RC}; halting apply."
   exit "${DIFF_RC}"
 fi
 
 run_remote_ssh "${DEPLOY_HOST}" \
-  "kubectl --context '${CLUSTER_CONTEXT}' apply -k '${REMOTE_DEPLOY_DIR}/k8s/overlays/test'"
+  "kubectl --context '${CLUSTER_CONTEXT}' apply -k '${REMOTE_DEPLOY_DIR}/k8s/overlays/${OVERLAY}'"
 
 run_remote_ssh "${DEPLOY_HOST}" \
   "kubectl --context '${CLUSTER_CONTEXT}' -n '${APP_NAMESPACE}' rollout status deployment/semantica-api --timeout=600s"

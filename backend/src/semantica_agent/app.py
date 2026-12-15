@@ -143,6 +143,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
         engine = create_db_engine(resolved_settings.database_url)
+        engine.update_execution_options(zone_a_root=resolved_settings.resolved_zone_a_snapshot_root)
         app_instance.state.engine = engine
         app_instance.state.project_provisioner = DatabaseBackedStorageProvisioner(engine)
         try:

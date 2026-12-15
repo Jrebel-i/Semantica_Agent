@@ -10,6 +10,7 @@ from semantica_agent.core.request_context import (
     get_request_id,
     get_trace_id,
 )
+from semantica_agent.modules.documents.snapshots import ConfirmSnapshot, SnapshotHistory
 from semantica_agent.modules.documents.usecases import (
     CreateFolderInput,
     UpdateDocumentFlagsInput,
@@ -19,6 +20,7 @@ from semantica_agent.modules.documents.usecases import (
     ZoneAFolderNode,
     ZoneAMigrationTaskItem,
     ZoneATreeData,
+    confirm_zone_a_snapshot,
     create_zone_a_folder,
     execute_zone_a_migration_task,
     get_zone_a_document_detail,
@@ -27,6 +29,7 @@ from semantica_agent.modules.documents.usecases import (
     retry_zone_a_migration_task,
     update_zone_a_document_flags,
     upload_zone_a_documents,
+    zone_a_snapshots,
 )
 from semantica_agent.modules.iam.usecases import SessionData, resolve_authenticated_session
 
@@ -150,6 +153,8 @@ def get_knowledge_zone_a_document(
     doc_id: str,
     version_id: Annotated[str | None, Query(max_length=64)] = None,
     section_id: Annotated[str | None, Query(max_length=64)] = None,
+    start_line: Annotated[int | None, Query(ge=1)] = None,
+    end_line: Annotated[int | None, Query(ge=1)] = None,
 ) -> ApiEnvelope[ZoneADocumentDetailData]:
     """Read immutable versioned document original with section anchors and line numbers."""
     actor = _require_actor(request)
@@ -160,6 +165,8 @@ def get_knowledge_zone_a_document(
         actor=actor,
         version_id=version_id,
         section_id=section_id,
+        start_line=start_line,
+        end_line=end_line,
     )
     return make_envelope(
         code="OK",
@@ -285,6 +292,40 @@ def patch_zone_a_document_flags(
         code="OK",
         message="updated",
         request_id=request_id,
+        trace_id=get_trace_id(request),
+        data=data,
+    )
+
+
+@router.post("/api/v1/knowledge/{project_id}/zone-a/migration-tasks/{task_id}/confirm")
+def confirm_document_snapshot(
+    request: Request, project_id: str, task_id: str, payload: ConfirmSnapshot
+) -> ApiEnvelope[ZoneAMigrationTaskItem]:
+    request_id = get_request_id(request)
+    data = confirm_zone_a_snapshot(
+        request.app.state.engine,
+        project_id,
+        task_id,
+        payload.manifest_sha256,
+        actor=_require_actor(request),
+        request_id=request_id,
+    )
+    return make_envelope(
+        code="OK",
+        message="confirmed",
+        request_id=request_id,
+        trace_id=get_trace_id(request),
+        data=data,
+    )
+
+
+@router.get("/api/v1/knowledge/{project_id}/zone-a/snapshots")
+def list_document_snapshots(request: Request, project_id: str) -> ApiEnvelope[SnapshotHistory]:
+    data = zone_a_snapshots(request.app.state.engine, project_id, actor=_require_actor(request))
+    return make_envelope(
+        code="OK",
+        message="success",
+        request_id=get_request_id(request),
         trace_id=get_trace_id(request),
         data=data,
     )

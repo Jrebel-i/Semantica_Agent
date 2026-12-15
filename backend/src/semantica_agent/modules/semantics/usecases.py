@@ -2005,6 +2005,7 @@ def _execute_reconcile_or_commit(
             )
             from semantica_agent.modules.distillation.usecases import (
                 _compute_blocking_counts,
+                _require_fresh_zone_a_evidence,
                 _revision_ambiguities,
                 _revision_clarifications,
                 _revision_evidence_refs,
@@ -2289,7 +2290,8 @@ def _execute_reconcile_or_commit(
                     ),
                 )
 
-            # A completed Git write must still reconcile even if B1 changed afterwards.
+            # A completed Git write must still reconcile even if A or B1 changed afterwards.
+            _require_fresh_zone_a_evidence(session, project_id, rev, ev_refs, ev_items, conflicts)
             if any(f.get("layer") == "mapping" for f in raw_files):
                 from semantica_agent.modules.warehouse.usecases import (
                     _resolve_target_succeeded_batch,

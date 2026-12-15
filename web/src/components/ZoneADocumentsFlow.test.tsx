@@ -59,6 +59,9 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
 
   it('expands search matches and restores folders on clear, uploads under selected folder, locates doc, and clears checkboxes on project switch', async () => {
     const user = userEvent.setup();
+    let missing = false;
+    let latestReturned = false;
+    const ranges: string[] = [];
     const kbProj: ProjectItem = {
       project_id: 'proj_kb',
       name: '纯知识甲',
@@ -333,7 +336,11 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
           );
         }
         if (url.includes('/api/v1/knowledge/proj_kb/zone-a/documents/doc_new')) {
-          const isV1 = url.includes('version_id=ver_new_1');
+          const isV1 = url.includes('version_id=ver_new_1') && !latestReturned;
+          if (isV1 && missing) {
+            return Promise.resolve(jsonResponse({ code: 'DOC_VERSION_NOT_FOUND', message: 'not found', request_id: 'r1' }, 404));
+          }
+          ranges.push(url.split('?')[1]);
           const sec1Highlighted = url.includes('section_id=sec_2');
           return Promise.resolve(
             jsonResponse({
@@ -389,6 +396,7 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
                   { line_no: 1, text: isV1 ? '# 新导入指南 v1' : '# 新导入指南 v2', section_id: 'sec_1', page_number: null, paragraph_index: null },
                   { line_no: 2, text: '## 核心规则正文内容', section_id: 'sec_2', page_number: null, paragraph_index: null },
                 ],
+                mentions: [{ mention_id: 'men_1', normalized_term: '指南', start_line: 1, end_line: 2 }],
                 highlighted_range: sec1Highlighted ? { start_line: 2, end_line: 2, section_id: 'sec_2' } : null,
                 editable: false,
               },
@@ -446,6 +454,23 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
     await waitFor(() => {
       expect(screen.getByTestId('doc-line-1')).toHaveTextContent('v1');
     });
+
+    await user.click(screen.getByTestId('tab-doc-candidates'));
+    await user.click(screen.getByTestId('btn-jump-mention-men_1'));
+    expect(await screen.findByTestId('doc-line-2')).toHaveAttribute('data-highlighted', 'true');
+    expect(screen.getByTestId('doc-line-1')).toHaveTextContent('v1');
+    missing = true;
+    await user.click(screen.getByTestId('btn-section-sec_2'));
+    expect(await screen.findByTestId('state-error')).toHaveTextContent('历史证据不可用');
+    expect(screen.queryByTestId('doc-line-1')).toBeNull();
+    expect(ranges.map((query) => Object.fromEntries(new URLSearchParams(query)))).toContainEqual({
+      version_id: 'ver_new_1', start_line: '1', end_line: '2',
+    });
+    latestReturned = true;
+    await user.click(screen.getByRole('button', { name: '重试' }));
+    expect(await screen.findByTestId('state-error')).toHaveTextContent('DOC_VERSION_MISMATCH');
+    expect(screen.queryByTestId('doc-line-1')).toBeNull();
+    expect(new URLSearchParams(ranges.at(-1)).get('version_id')).toBe('ver_new_1');
 
     // 3. Check document box then switch project -> selection is cleared cleanly!
     await user.click(screen.getByTestId('checkbox-doc-doc_new'));

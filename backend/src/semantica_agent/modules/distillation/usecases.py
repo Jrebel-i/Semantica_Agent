@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from datetime import datetime
 from typing import Any, Literal
 from uuid import uuid4
@@ -19,7 +20,10 @@ from semantica_agent.modules.distillation.models import (
     DistillationProposal,
     DistillationRevision,
 )
-from semantica_agent.modules.documents.models import ZoneADocument
+from semantica_agent.modules.documents.snapshots import (
+    current_snapshot_ref,
+    require_current_evidence,
+)
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import SessionData, _format_utc, _record_audit, _utc_now
 from semantica_agent.modules.jobs.models import BackgroundJob
@@ -461,26 +465,7 @@ def _resolve_frozen_project_context(session: Session, project: Project) -> dict[
     else:
         base_c_commit = "empty_tree"
 
-    doc_rows = list(
-        session.scalars(
-            select(ZoneADocument).where(
-                ZoneADocument.project_id == project.project_id,
-                ZoneADocument.is_deprecated.is_(False),
-            )
-        ).all()
-    )
-    if doc_rows:
-        doc_digest = hashlib.sha256(
-            json.dumps(
-                sorted(
-                    (d.doc_id, d.published_version_id or "", d.migration_status) for d in doc_rows
-                ),
-                separators=(",", ":"),
-            ).encode("utf-8")
-        ).hexdigest()[:12]
-        a_snapshot_ref = f"a_snap_{doc_digest}"
-    else:
-        a_snapshot_ref = "a_snap_empty"
+    a_snapshot_ref = current_snapshot_ref(session, project.project_id)
 
     if project.project_type == "knowledge_only":
         b_snapshot_ref: str | None = None
@@ -680,6 +665,57 @@ def _revision_evidence_refs(rev: DistillationRevision, proposal: DistillationPro
     if rev.evidence_sha256:
         return [str(x) for x in _parse_json_list(rev.evidence_refs_json)]
     return [str(x) for x in _parse_json_list(proposal.evidence_refs_json)]
+
+
+def _zone_a_anchors(
+    refs: list[str], items: list[dict[str, Any]], conflicts: list[dict[str, Any]]
+) -> set[tuple[str, str]]:
+    """Collect document versions, including legacy doc_id@version_id#lines references."""
+    anchors = set()
+    sources = [*refs]
+    for item in items:
+        if item.get("source_type") == "zone_a" or item.get("doc_id"):
+            anchors.add((item.get("doc_id") or "", item.get("version_id") or ""))
+    for conflict in conflicts:
+        for key in ("side_a", "side_b"):
+            side = conflict.get(key) or {}
+            if side.get("doc_id"):
+                anchors.add((side["doc_id"], side.get("version_id") or ""))
+            else:
+                sources.append(side.get("source_ref") or "")
+    for ref in sources:
+        doc, _, version = ref.strip().partition("#")[0].partition("@")
+        if doc.startswith(("doc_", "doc:")):
+            anchors.add((doc, version))
+    return anchors
+
+
+def _require_fresh_zone_a_evidence(
+    session: Session,
+    project_id: str,
+    revision: DistillationRevision,
+    refs: list[str],
+    items: list[dict[str, Any]],
+    conflicts: list[dict[str, Any]],
+) -> None:
+    anchors = _zone_a_anchors(refs, items, conflicts)
+    if not anchors:
+        return
+    published = require_current_evidence(
+        session, project_id, revision.a_snapshot_ref, {doc for doc, _ in anchors}
+    )
+    # Before the first import older proposals may contain only symbolic names (doc_air@v2).
+    if revision.a_snapshot_ref == "a_snap_empty" and all(
+        doc and not re.fullmatch(r"doc_[0-9a-f]{14}", doc) and not version.startswith("ver_")
+        for doc, version in anchors
+    ):
+        return
+    if not anchors.issubset(published.items()):
+        raise AppError(
+            status_code=409,
+            code="A_EVIDENCE_STALE",
+            message="A 区证据版本不可用，请重新核对文档后再审批",
+        )
 
 
 def _revision_field_pairs(
@@ -1518,17 +1554,18 @@ def patch_distillation_draft(
                 )
             )
 
-        ev_refs = (
-            list(payload.evidence_refs)
-            if payload.evidence_refs is not None
-            else _revision_evidence_refs(current_rev, proposal)
-        )
+        old_refs = _revision_evidence_refs(current_rev, proposal)
+        old_items = [
+            x for x in _parse_json_list(current_rev.evidence_items_json) if isinstance(x, dict)
+        ]
+        old_conflicts = [
+            x for x in _parse_json_list(current_rev.conflicts_json) if isinstance(x, dict)
+        ]
+        ev_refs = list(payload.evidence_refs) if payload.evidence_refs is not None else old_refs
         ev_items = (
             [ev.model_dump() for ev in payload.evidence_items]
             if payload.evidence_items is not None
-            else [
-                x for x in _parse_json_list(current_rev.evidence_items_json) if isinstance(x, dict)
-            ]
+            else old_items
         )
         pending_items = (
             [pi.model_dump() for pi in payload.pending_items]
@@ -1540,7 +1577,7 @@ def patch_distillation_draft(
         conflicts = (
             [cf.model_dump() for cf in payload.conflicts]
             if payload.conflicts is not None
-            else [x for x in _parse_json_list(current_rev.conflicts_json) if isinstance(x, dict)]
+            else old_conflicts
         )
         rationale = (
             payload.decision_rationale.strip()
@@ -1562,6 +1599,10 @@ def patch_distillation_draft(
         )
 
         ctx = _resolve_frozen_project_context(session, project)
+        # Editing a rationale or re-sending the same anchors must not refresh their snapshot.
+        anchors = _zone_a_anchors(ev_refs, ev_items, conflicts)
+        if anchors and anchors == _zone_a_anchors(old_refs, old_items, old_conflicts):
+            ctx["a_snapshot_ref"] = current_rev.a_snapshot_ref
         evidence_sha256 = _compute_evidence_sha256(
             a_snapshot_ref=ctx["a_snapshot_ref"],
             b_snapshot_ref=ctx["b_snapshot_ref"],
@@ -1874,6 +1915,10 @@ def decide_distillation_item(
                     code="DISTILL_EVIDENCE_REQUIRED",
                     message="Generated proposals require traceable evidence before approval",
                 )
+
+            _require_fresh_zone_a_evidence(
+                session, project_id, current_rev, ev_refs, ev_items, conflicts
+            )
 
             # Re-verify full-tree overlay right before recording approval.
             raw_files = [f for f in _parse_json_list(current_rev.files_json) if isinstance(f, dict)]

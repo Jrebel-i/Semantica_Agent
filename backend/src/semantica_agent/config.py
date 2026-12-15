@@ -83,6 +83,7 @@ class Settings(BaseSettings):
     infra_health_stale_seconds: int = Field(default=600, ge=10, le=86400)
     model_capability_stale_seconds: int = Field(default=3600, ge=10, le=604800)
     runner_verifier_url: str | None = Field(default=None, max_length=512)
+    zone_a_snapshot_root: Path | None = None
     zone_c_git_root: Path | None = None
 
     @field_validator(
@@ -317,6 +318,12 @@ class Settings(BaseSettings):
             if cleaned and cleaned not in seen:
                 seen.append(cleaned)
         return tuple(seen)
+
+    @property
+    def resolved_zone_a_snapshot_root(self) -> Path:
+        if self.zone_a_snapshot_root is not None:
+            return self.zone_a_snapshot_root.expanduser()
+        return self.resolved_zone_c_git_root.parent / ".zone_a_snapshots"
 
     @property
     def resolved_zone_c_git_root(self) -> Path:

@@ -115,3 +115,18 @@ kubectl --context "<test-cluster-context>" -n semantica-agent-test rollout statu
 | 预期结果 | 迁移头 `<head>`、pod `imageID` 匹配、`/readyz` HTTP 200、`build_aligned: true` |
 | 实测输出 | 附脱敏 `release-record.json`、`smoke-result.json` 与浏览器检查结果 |
 | 清理与回滚状态 | `cleanup.sh` 已执行，回滚基线 `<previous_api_image>` 已登记 |
+
+## 7. A 区只读快照与独立导入
+
+最小启动环境默认使用 `ZONE_A_STORAGE=disabled`，API、worker 各自挂载只读空目录，无法交付或确认快照。已启用快照的环境在每次发布、回滚时都要保留 `ZONE_A_STORAGE=pvc`，避免旧版证据暂时不可用。
+
+1. 在目标命名空间带外预置独立的 `semantica-zone-a` 共享 PVC，要求跨节点可见、支持 POSIX 硬链接、目录 fsync 和独立备份。根目录属主设为 10002，组为 10001，权限 0750。限制可创建 Pod 或 Job 的身份，仅允许导入作业以可写方式挂载该卷。通过密钥服务创建 `semantica-zone-a-reader`，仅含 `SEMANTICA_DATABASE_URL`，使用只允许查询 `zone_a_migration_tasks`、`zone_a_document_versions` 和 `zone_a_concept_mentions` 的数据库账号。
+2. 导出 `ZONE_A_STORAGE=pvc` 后执行标准发布。核对 `overlays/zone-a` 渲染结果中两个 Deployment 的卷源与挂载点均为只读。API、worker 的 `SEMANTICA_ZONE_A_SNAPSHOT_ROOT` 均应指向 `/snapshots/zone-a`。在隔离环境尝试从两个 Pod 在挂载点新建文件，均应因只读文件系统失败。
+3. 使用本次发布生成的 `k8s/zone-a-import-job.yaml` 副本。该作业不参与应用滚动发布。将 args 三项依次替换为阶段为 `staged_candidate` 的项目编号、任务编号及 `candidate_manifest_sha256`。核对镜像摘要和命名空间后，由发布身份执行 `kubectl --context "$CLUSTER_CONTEXT" -n "$APP_NAMESPACE" create -f "$IMPORT_JOB_FILE"`。等作业成功，留存输出的任务编号与摘要。等价入口为 `python -m semantica_agent.modules.documents.snapshot_store PROJECT_ID TASK_ID MANIFEST_SHA256`，仅在独立导入环境运行。
+4. 有权限的维护者使用同一个任务编号向 `POST /api/v1/knowledge/{project_id}/zone-a/migration-tasks/{task_id}/confirm` 提交 `{"manifest_sha256":"<导入作业返回的摘要>"}`。确认成功才算同步。S07 生效另行核对。作业中断时可按原参数重试，已存在的文件逐字节核对，清单最后可见。遇到摘要冲突应保留现场，核查暂存版本与卷备份，禁止覆盖历史快照。恢复后从另一节点按旧版本号核验原文行号。
+
+### 从 0022 及更早版本升级
+
+迁移前暂停新上传并排空旧版迁移任务。0023 会清除未经过只读交付核对的同步指针，保留原文、生成检查点和原先指针所指的版本。旧进程如果在迁移后仍尝试直接写入已同步状态，数据库约束会拒绝该事务。切换完成后检查并重试中断的任务。
+
+在文档阅读器选择待重新核验的版本，执行“重新核验并暂存”。系统复用生成结果，重新调用独立核验模型。新版本有警告或失败时，可先选中原先通过的版本完成核验与交付。按上文第 3、4 步导入并核对清单。旧版恢复不会覆盖新版的警告或失败状态。只有收到交付确认的版本可供后续构建选用，生效版本由 S07 发布链路提供。

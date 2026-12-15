@@ -25,6 +25,7 @@ def create_celery_app(settings: Settings | None = None) -> Celery:
     @celery.task(name="semantica.execute_job", shared=False)
     def execute_job_task(job_id: str) -> str:
         engine = create_db_engine(resolved.database_url)
+        engine.update_execution_options(zone_a_root=resolved.resolved_zone_a_snapshot_root)
         try:
             return run_claimed_job(
                 engine,

@@ -2496,6 +2496,50 @@
         "title": "ApiEnvelope[SessionData]",
         "type": "object"
       },
+      "ApiEnvelope_SnapshotHistory_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SnapshotHistory"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[SnapshotHistory]",
+        "type": "object"
+      },
       "ApiEnvelope_SystemEventItem_": {
         "properties": {
           "code": {
@@ -3835,6 +3879,20 @@
           "revision"
         ],
         "title": "CommitApprovedRevisionInput",
+        "type": "object"
+      },
+      "ConfirmSnapshot": {
+        "properties": {
+          "manifest_sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Manifest Sha256",
+            "type": "string"
+          }
+        },
+        "required": [
+          "manifest_sha256"
+        ],
+        "title": "ConfirmSnapshot",
         "type": "object"
       },
       "ConflictSide": {
@@ -6191,6 +6249,17 @@
           "parser_version": {
             "title": "Parser Version",
             "type": "string"
+          },
+          "snapshot_sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Snapshot Sha256"
           },
           "version_id": {
             "title": "Version Id",
@@ -10645,6 +10714,98 @@
         "title": "SkillUploadPreviewData",
         "type": "object"
       },
+      "SnapshotEvent": {
+        "properties": {
+          "content_sha256": {
+            "title": "Content Sha256",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "doc_id": {
+            "title": "Doc Id",
+            "type": "string"
+          },
+          "event_id": {
+            "title": "Event Id",
+            "type": "integer"
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "mentions": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Mentions",
+            "type": "array"
+          },
+          "parser_version": {
+            "title": "Parser Version",
+            "type": "string"
+          },
+          "snapshot_sha256": {
+            "title": "Snapshot Sha256",
+            "type": "string"
+          },
+          "version_id": {
+            "title": "Version Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "event_id",
+          "kind",
+          "doc_id",
+          "version_id",
+          "snapshot_sha256",
+          "created_at",
+          "parser_version",
+          "content_sha256",
+          "mentions"
+        ],
+        "title": "SnapshotEvent",
+        "type": "object"
+      },
+      "SnapshotHistory": {
+        "properties": {
+          "active_versions": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Active Versions",
+            "type": "object"
+          },
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/SnapshotEvent"
+            },
+            "title": "Events",
+            "type": "array"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "snapshot_ref": {
+            "title": "Snapshot Ref",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "snapshot_ref",
+          "active_versions",
+          "events"
+        ],
+        "title": "SnapshotHistory",
+        "type": "object"
+      },
       "SubmitJobInput": {
         "description": "Input payload for submitting a persistent background job.",
         "properties": {
@@ -12194,6 +12355,17 @@
             "title": "Editable",
             "type": "boolean"
           },
+          "effective_version_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Effective Version Id"
+          },
           "file_format": {
             "title": "File Format",
             "type": "string"
@@ -12350,6 +12522,17 @@
           "doc_id": {
             "title": "Doc Id",
             "type": "string"
+          },
+          "effective_version_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Effective Version Id"
           },
           "file_format": {
             "title": "File Format",
@@ -12565,6 +12748,11 @@
               }
             ],
             "title": "Job Id"
+          },
+          "legacy_baseline": {
+            "default": false,
+            "title": "Legacy Baseline",
+            "type": "boolean"
           },
           "project_id": {
             "title": "Project Id",
@@ -17214,6 +17402,40 @@
               ],
               "title": "Section Id"
             }
+          },
+          {
+            "in": "query",
+            "name": "start_line",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Start Line"
+            }
+          },
+          {
+            "in": "query",
+            "name": "end_line",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "End Line"
+            }
           }
         ],
         "responses": {
@@ -17459,6 +17681,67 @@
         ]
       }
     },
+    "/api/v1/knowledge/{project_id}/zone-a/migration-tasks/{task_id}/confirm": {
+      "post": {
+        "operationId": "confirm_document_snapshot_api_v1_knowledge__project_id__zone_a_migration_tasks__task_id__confirm_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "title": "Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfirmSnapshot"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_ZoneAMigrationTaskItem_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Confirm Document Snapshot",
+        "tags": [
+          "zone-a-documents"
+        ]
+      }
+    },
     "/api/v1/knowledge/{project_id}/zone-a/migration-tasks/{task_id}/retry": {
       "post": {
         "description": "Retry a failed Zone A migration task cleanly.",
@@ -17558,6 +17841,48 @@
           }
         },
         "summary": "Post Run Zone A Migration Task",
+        "tags": [
+          "zone-a-documents"
+        ]
+      }
+    },
+    "/api/v1/knowledge/{project_id}/zone-a/snapshots": {
+      "get": {
+        "operationId": "list_document_snapshots_api_v1_knowledge__project_id__zone_a_snapshots_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_SnapshotHistory_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Document Snapshots",
         "tags": [
           "zone-a-documents"
         ]

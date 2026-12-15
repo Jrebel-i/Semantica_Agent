@@ -105,6 +105,7 @@ class ZoneADocumentVersion(Base):
     file_format: Mapped[str] = mapped_column(String(16), nullable=False)
     file_size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
     parser_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    snapshot_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     normalized_text: Mapped[str] = mapped_column(Text, nullable=False)
     lines_json: Mapped[str] = mapped_column(Text, nullable=False)
     sections_json: Mapped[str] = mapped_column(Text, nullable=False)
@@ -151,6 +152,7 @@ class ZoneAMigrationTask(Base):
     generated_payload_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     verification_payload_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     candidate_manifest_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    legacy_baseline: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     stale_ignored: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     requires_human_review: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -202,4 +204,20 @@ class ZoneAConceptMention(Base):
     source_authority: Mapped[str | None] = mapped_column(String(128), nullable=True)
     matched_entity_ref: Mapped[str | None] = mapped_column(String(256), nullable=True)
     claim_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class ZoneASnapshotEvent(Base):
+    """Append-only input changes. Member deletion must not erase the change record."""
+
+    __tablename__ = "zone_a_snapshot_events"
+    __table_args__ = (Index("ix_zone_a_events_project", "project_id", "event_id"),)
+    event_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    project_id: Mapped[str] = mapped_column(
+        String(48), ForeignKey("projects.project_id", ondelete="CASCADE"), nullable=False
+    )
+    doc_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    version_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    snapshot_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

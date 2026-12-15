@@ -156,7 +156,10 @@ class HttpPlatformDualModelClient:
 
         try:
             outer = json.loads(raw_resp)
-            content = str(outer["choices"][0]["message"]["content"])
+            choice = outer["choices"][0]
+            if choice.get("finish_reason") not in (None, "stop"):
+                raise ValueError("Incomplete model output")
+            content = str(choice["message"]["content"])
         except Exception as exc:
             raise DualModelCallError(
                 stage=stage,
@@ -401,10 +404,27 @@ def audit_dual_model_outputs(
 
         sanitized_candidates.append(cand_copy)
 
-    # Audit verified_mentions (preferring verify output if supplied, else generated mentions).
+    # Only independent verification can authorize a mention. Missing output is
+    # not equivalent to an explicit empty result.
     raw_mentions = verification_payload.get("verified_mentions")
+    required = ("verified_mentions", "verification_diffs", "pending_verification_items")
+    if any(not isinstance(verification_payload.get(key), list) for key in required) or (
+        verification_payload.get("truncated")
+        or generated_payload.get("truncated")
+        or not isinstance(generated_payload.get("candidates"), list)
+        or not isinstance(generated_payload.get("mentions"), list)
+        or not verification_payload.get("status")
+    ):
+        verification_diffs.append(
+            dict(
+                diff_id="incomplete_response",
+                code="INCOMPLETE_RESPONSE",
+                severity="warning",
+                message="核验响应不完整，不能发布",
+            )
+        )
     if not isinstance(raw_mentions, list):
-        raw_mentions = generated_payload.get("mentions") or []
+        raw_mentions = []
 
     verified_mentions: list[dict[str, Any]] = []
     for idx, m_raw in enumerate(raw_mentions):
@@ -512,9 +532,9 @@ def audit_dual_model_outputs(
 
     verify_status_raw = str(verification_payload.get("status") or "ok").strip().lower()
     has_warnings = (
-        verify_status_raw == "warning" or len(verification_diffs) > 0 or len(pending_items) > 0
+        verify_status_raw != "ok" or len(verification_diffs) > 0 or len(pending_items) > 0
     )
-    final_status = "verify_warning" if has_warnings else "synced"
+    final_status = "verify_warning" if has_warnings else "migrating"
 
     manifest_payload = {
         "project_id": project_id,

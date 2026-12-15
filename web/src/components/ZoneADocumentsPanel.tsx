@@ -13,6 +13,7 @@ import {
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { RequestGenerationGuard } from '../lib/apiClient';
 import {
+  confirmZoneAImport,
   createZoneAFolder,
   fetchZoneADocumentDetail,
   fetchZoneATree,
@@ -63,7 +64,11 @@ interface ZoneADocumentsPanelProps {
   onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
 }
 
-export function ZoneADocumentsPanel({ project, onUnauthorized }: ZoneADocumentsPanelProps) {
+export function ZoneADocumentsPanel(props: ZoneADocumentsPanelProps) {
+  return <ProjectDocuments key={props.project.project_id} {...props} />;
+}
+
+function ProjectDocuments({ project, onUnauthorized }: ZoneADocumentsPanelProps) {
   const projectId = project.project_id;
   const isArchived = project.status === 'archived';
 
@@ -123,32 +128,23 @@ export function ZoneADocumentsPanel({ project, onUnauthorized }: ZoneADocumentsP
 
   const treeGuardRef = useRef(new RequestGenerationGuard());
   const detailGuardRef = useRef(new RequestGenerationGuard());
+  const actionGuardRef = useRef(new RequestGenerationGuard());
+  const firstHighlightedLine = useRef<HTMLDivElement>(null);
 
-  // Reset per-project selection, folder, and reading position immediately on project switch.
   useEffect(() => {
-    treeGuardRef.current.abort();
-    detailGuardRef.current.abort();
-    setSelectedDocIds([]);
-    setActiveDocId(null);
-    setSelectedVersionId(null);
-    setSelectedSectionId(null);
-    setDocDetail(null);
-    setDocError(null);
-    setReaderTab('original');
-    setJumpRange(null);
-    setTaskActionError(null);
-    setSelectedFolder('');
-    setStatusFilter('ALL');
-    setSearchInput('');
-    setPage(1);
-    setExpandedFolders({});
-    preSearchExpandedRef.current = null;
-    wasSearchingRef.current = false;
-    setMobileReading(false);
-    savedScrollTopRef.current = 0;
-    setTreeData(null);
-    setTreeError(null);
-  }, [projectId]);
+    const tree = treeGuardRef.current;
+    const detail = detailGuardRef.current;
+    const action = actionGuardRef.current;
+    return () => {
+      tree.abort();
+      detail.abort();
+      action.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    firstHighlightedLine.current?.scrollIntoView?.({ block: 'nearest' });
+  }, [docDetail, readerTab]);
 
   const loadTree = useCallback(
     async (opts?: { overrideFolder?: string; overridePage?: number }) => {
@@ -217,11 +213,12 @@ export function ZoneADocumentsPanel({ project, onUnauthorized }: ZoneADocumentsP
     async (docId: string, versionId: string | null, sectionId: string | null) => {
       const { generation, signal } = detailGuardRef.current.next();
       setDocLoading(true);
+      setDocDetail(null);
       setDocError(null);
       const res = await fetchZoneADocumentDetail(
         projectId,
         docId,
-        { versionId, sectionId },
+        { versionId, sectionId, range: jumpRange },
         signal,
       );
       if (!detailGuardRef.current.isCurrent(generation) || res.aborted) {
@@ -233,20 +230,36 @@ export function ZoneADocumentsPanel({ project, onUnauthorized }: ZoneADocumentsP
         return;
       }
       if (res.ok && res.data && Array.isArray(res.data.lines)) {
+        if (
+          res.data.doc_id !== docId ||
+          res.data.project_id !== projectId ||
+          (versionId && res.data.active_version.version_id !== versionId)
+        ) {
+          setDocError({
+            code: 'DOC_VERSION_MISMATCH',
+            message: '历史证据不可用，返回的文档或版本与请求不符。',
+            requestId: res.requestId,
+          });
+          return;
+        }
         setDocDetail(res.data);
         return;
       }
-      setDocDetail(null);
       setDocError({
         code: res.code,
-        message: res.message,
+        message: res.code === 'DOC_VERSION_NOT_FOUND'
+          ? `历史证据不可用，未找到版本 ${versionId ?? ''} 的原文快照。`
+          : res.message,
         requestId: res.requestId,
       });
     },
-    [onUnauthorized, projectId],
+    [jumpRange, onUnauthorized, projectId],
   );
 
   useEffect(() => {
+    actionGuardRef.current.abort();
+    setTaskActionPending(false);
+    setTaskActionError(null);
     if (!activeDocId) {
       setDocDetail(null);
       setDocError(null);
@@ -269,18 +282,23 @@ export function ZoneADocumentsPanel({ project, onUnauthorized }: ZoneADocumentsP
   };
 
   const handleJumpToLines = (startLine: number, endLine: number) => {
+    if (!docDetail) return;
+    setSelectedVersionId(docDetail.active_version.version_id);
+    setSelectedSectionId(null);
     setJumpRange({ start_line: startLine, end_line: endLine });
     setReaderTab('original');
   };
 
   const handleToggleFlag = async (field: 'is_deprecated' | 'is_frozen') => {
     if (!docDetail || isArchived) return;
+    const { generation } = actionGuardRef.current.next();
     setTaskActionPending(true);
     setTaskActionError(null);
     const nextVal = field === 'is_deprecated' ? !docDetail.is_deprecated : !docDetail.is_frozen;
     const res = await updateZoneADocumentFlags(projectId, docDetail.doc_id, {
       [field]: nextVal,
     });
+    if (!actionGuardRef.current.isCurrent(generation)) return;
     setTaskActionPending(false);
     if (res.kind === 'unauthorized') {
       onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
@@ -292,15 +310,35 @@ export function ZoneADocumentsPanel({ project, onUnauthorized }: ZoneADocumentsP
     }
     await Promise.all([
       loadTree(),
-      loadDocDetail(docDetail.doc_id, selectedVersionId, selectedSectionId),
+      loadDocDetail(docDetail.doc_id, docDetail.active_version.version_id, selectedSectionId),
     ]);
   };
 
-  const handleRunMigration = async () => {
-    if (!docDetail?.latest_task || isArchived) return;
+  const task = docDetail?.latest_task;
+  const currentMigration =
+    task?.status === 'migrating' &&
+    !task.stale_ignored &&
+    task.version_id === docDetail?.active_version.version_id &&
+    task.doc_id === docDetail.doc_id &&
+    task.project_id === projectId &&
+    ((task.legacy_baseline && !docDetail.published_version_id) ||
+      !docDetail.versions.some((v) => v.version_number > docDetail.active_version.version_number));
+  const restaging = currentMigration && task.stage === 'awaiting_restage';
+  const staged = currentMigration && task.stage === 'staged_candidate';
+  const manifest = staged ? task.candidate_manifest_sha256 : null;
+  const migrationLabel = restaging ? '待重新核验' : staged ? '待核对导入' : null;
+
+  const handleMigration = async (operation: 'run' | 'confirm') => {
+    if (!docDetail || !task || isArchived || taskActionPending) return;
+    if ((restaging || staged) && docDetail.is_deprecated) return;
+    if (operation === 'confirm' && !manifest) return;
+    const { generation } = actionGuardRef.current.next();
     setTaskActionPending(true);
     setTaskActionError(null);
-    const res = await runZoneAMigrationTask(projectId, docDetail.latest_task.task_id);
+    const res = operation === 'run'
+      ? await runZoneAMigrationTask(projectId, task.task_id)
+      : await confirmZoneAImport(projectId, task.task_id, manifest!);
+    if (!actionGuardRef.current.isCurrent(generation)) return;
     setTaskActionPending(false);
     if (res.kind === 'unauthorized') {
       onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
@@ -311,15 +349,17 @@ export function ZoneADocumentsPanel({ project, onUnauthorized }: ZoneADocumentsP
     }
     await Promise.all([
       loadTree(),
-      loadDocDetail(docDetail.doc_id, selectedVersionId, selectedSectionId),
+      loadDocDetail(docDetail.doc_id, docDetail.active_version.version_id, selectedSectionId),
     ]);
   };
 
   const handleRetryMigration = async () => {
     if (!docDetail?.latest_task || isArchived) return;
+    const { generation } = actionGuardRef.current.next();
     setTaskActionPending(true);
     setTaskActionError(null);
     const retryRes = await retryZoneAMigrationTask(projectId, docDetail.latest_task.task_id);
+    if (!actionGuardRef.current.isCurrent(generation)) return;
     if (retryRes.kind === 'unauthorized') {
       setTaskActionPending(false);
       onUnauthorized?.({
@@ -335,13 +375,14 @@ export function ZoneADocumentsPanel({ project, onUnauthorized }: ZoneADocumentsP
       return;
     }
     const runRes = await runZoneAMigrationTask(projectId, docDetail.latest_task.task_id);
+    if (!actionGuardRef.current.isCurrent(generation)) return;
     setTaskActionPending(false);
     if (!runRes.ok) {
       setTaskActionError(`${runRes.code}: ${runRes.message}`);
     }
     await Promise.all([
       loadTree(),
-      loadDocDetail(docDetail.doc_id, selectedVersionId, selectedSectionId),
+      loadDocDetail(docDetail.doc_id, docDetail.active_version.version_id, selectedSectionId),
     ]);
   };
 
@@ -419,6 +460,8 @@ export function ZoneADocumentsPanel({ project, onUnauthorized }: ZoneADocumentsP
     if (firstDoc?.doc_id) {
       setActiveDocId(firstDoc.doc_id);
       setSelectedVersionId(firstDoc.version_id ?? null);
+      setJumpRange(null);
+      setReaderTab('original');
       setSelectedSectionId(null);
     }
   };
@@ -542,10 +585,10 @@ export function ZoneADocumentsPanel({ project, onUnauthorized }: ZoneADocumentsP
       </div>
 
       {/* Main Split Workspace */}
-      <div className="grid gap-4 lg:grid-cols-12">
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
         {/* Left/Center Index Pane (hidden on narrow viewport when reading a doc) */}
         <div
-          className={`space-y-3 lg:col-span-5 ${mobileReading ? 'hidden lg:block' : 'block'}`}
+          className={`min-w-0 space-y-3 lg:col-span-5 ${mobileReading ? 'hidden lg:block' : 'block'}`}
           data-testid="zone-a-index-pane"
         >
           {/* Search & 5-state Filters */}
@@ -759,7 +802,7 @@ export function ZoneADocumentsPanel({ project, onUnauthorized }: ZoneADocumentsP
 
         {/* Right Versioned Reader Pane */}
         <div
-          className={`lg:col-span-7 ${mobileReading ? 'block' : 'hidden lg:block'}`}
+          className={`min-w-0 lg:col-span-7 ${mobileReading ? 'block' : 'hidden lg:block'}`}
           data-testid="zone-a-doc-reader"
         >
           <div className="rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-5">
@@ -806,13 +849,13 @@ export function ZoneADocumentsPanel({ project, onUnauthorized }: ZoneADocumentsP
                       <FileText className="h-4 w-4 shrink-0 text-[var(--accent)]" />
                       <h3 className="truncate text-[16px] font-semibold">{docDetail.title}</h3>
                     </div>
-                    <p className="mt-1 truncate font-mono text-[12px] text-[var(--muted)]">
+                    <p className="mt-1 break-all font-mono text-[12px] text-[var(--muted)]">
                       {docDetail.folder_path || '根目录'} / {docDetail.filename} · 摘要{' '}
-                      {docDetail.active_version.content_sha256.slice(0, 12)}
+                      {docDetail.active_version.content_sha256.slice(0, 12)} · {docDetail.active_version.parser_version}
                     </p>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center gap-2">
                     <button
                       type="button"
                       disabled={isArchived || taskActionPending}
@@ -868,9 +911,9 @@ export function ZoneADocumentsPanel({ project, onUnauthorized }: ZoneADocumentsP
                   className="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3 text-[12px]"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                    <div className="flex min-w-0 flex-wrap items-center gap-2 break-all font-mono text-[11px]">
                       <span data-testid="doc-detail-migration-status">
-                        状态：{statusLabel(docDetail.active_version.migration_status)}
+                        状态：{migrationLabel ?? statusLabel(docDetail.active_version.migration_status)}
                       </span>
                       {docDetail.is_deprecated && (
                         <span
@@ -881,7 +924,10 @@ export function ZoneADocumentsPanel({ project, onUnauthorized }: ZoneADocumentsP
                         </span>
                       )}
                       <span>
-                        生效基线：{docDetail.published_version_id ?? '尚无生效快照'}
+                        最近同步：{docDetail.published_version_id ?? '尚未同步'}
+                      </span>
+                      <span>
+                        当前生效：{docDetail.effective_version_id ?? '暂无发布信息'}
                       </span>
                       {docDetail.latest_task && (
                         <span>
@@ -901,7 +947,7 @@ export function ZoneADocumentsPanel({ project, onUnauthorized }: ZoneADocumentsP
                             type="button"
                             disabled={isArchived || taskActionPending}
                             data-testid="btn-run-migration"
-                            onClick={() => void handleRunMigration()}
+                            onClick={() => void handleMigration('run')}
                             className="rounded-lg bg-[var(--primary)] px-2.5 py-1 text-[11px] font-medium text-white disabled:opacity-50"
                           >
                             执行双模型迁移
@@ -923,6 +969,28 @@ export function ZoneADocumentsPanel({ project, onUnauthorized }: ZoneADocumentsP
                     )}
                   </div>
 
+                  {(restaging || staged) && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--tint)] p-2">
+                      <span>
+                        {restaging
+                          ? '将复用生成结果，重新独立核验后再生成导入清单。'
+                          : '候选已暂存。独立导入完成后，核对清单以确认同步。'}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={isArchived || taskActionPending || docDetail.is_deprecated || (staged && !manifest)}
+                        onClick={() => void handleMigration(restaging ? 'run' : 'confirm')}
+                        className="rounded-lg bg-[var(--primary)] px-3 py-1.5 font-medium text-white disabled:opacity-50"
+                      >
+                        {restaging ? '重新核验并暂存' : '核对导入清单'}
+                      </button>
+                    </div>
+                  )}
+                  {docDetail.active_version.snapshot_sha256 && (
+                    <p className="break-all font-mono text-[11px] text-[var(--muted)]">
+                      快照 SHA-256 · {docDetail.active_version.snapshot_sha256}
+                    </p>
+                  )}
                   {taskActionError && (
                     <div
                       data-testid="zone-a-task-error"
@@ -1025,7 +1093,7 @@ export function ZoneADocumentsPanel({ project, onUnauthorized }: ZoneADocumentsP
                             key={m.mention_id}
                             className="flex flex-wrap items-start justify-between gap-2 rounded-lg border border-[var(--line)] bg-[var(--sheet)] p-2.5"
                           >
-                            <div className="space-y-0.5">
+                            <div className="min-w-0 space-y-0.5 [overflow-wrap:anywhere]">
                               <div className="font-semibold">
                                 {m.normalized_term} ·{' '}
                                 <span className="font-mono text-[11px] text-[var(--accent)]">
@@ -1104,6 +1172,7 @@ export function ZoneADocumentsPanel({ project, onUnauthorized }: ZoneADocumentsP
                           data-testid={`btn-section-${sec.section_id}`}
                           onClick={() => {
                             setJumpRange(null);
+                            setSelectedVersionId(docDetail.active_version.version_id);
                             setSelectedSectionId(sec.section_id);
                           }}
                           className={`rounded-lg px-2.5 py-1 text-[12px] transition-colors ${
@@ -1132,6 +1201,7 @@ export function ZoneADocumentsPanel({ project, onUnauthorized }: ZoneADocumentsP
                       return (
                         <div
                           key={ln.line_no}
+                          ref={ln.line_no === activeRange?.start_line ? firstHighlightedLine : null}
                           data-testid={`doc-line-${ln.line_no}`}
                           data-highlighted={hl ? 'true' : 'false'}
                           className={`flex items-start gap-3 px-3 py-1.5 text-[13px] ${

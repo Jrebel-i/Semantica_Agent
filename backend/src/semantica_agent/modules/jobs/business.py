@@ -54,7 +54,10 @@ def ready(engine: Engine, row: BackgroundJob, settings: Settings | None) -> bool
         task = session.get(ZoneAMigrationTask, task_id)
         if not task or task.job_id != row.job_id or task.project_id != row.project_id:
             return False
-        if task.status in {"synced", "verify_warning", "failed"}:
+        if task.status in {"synced", "verify_warning", "failed"} or task.stage in {
+            "staged_candidate",
+            "stale_ignored",
+        }:
             return True
         config = session.get(PlatformModelConfig, "default")
         if not config or not config.base_url.strip():
@@ -73,7 +76,10 @@ def ready(engine: Engine, row: BackgroundJob, settings: Settings | None) -> bool
 
 
 def _migration_outcome(task: ZoneAMigrationTask | ZoneAMigrationTaskItem) -> JobExecutionOutcome:
-    if task.status not in {"synced", "verify_warning"}:
+    if task.status not in {"synced", "verify_warning"} and task.stage not in {
+        "staged_candidate",
+        "stale_ignored",
+    }:
         return JobExecutionOutcome(
             status="failed", error_code=task.error_code or "MIGRATION_FAILED"
         )
@@ -97,7 +103,10 @@ def execute(
                 task = session.get(ZoneAMigrationTask, job.payload["task_id"])
                 if not task or task.job_id != job.job_id or task.project_id != job.project_id:
                     return JobExecutionOutcome(status="failed", error_code="MIGRATION_JOB_STALE")
-                if task.status in {"synced", "verify_warning", "failed"}:
+                if task.status in {"synced", "verify_warning", "failed"} or task.stage in {
+                    "staged_candidate",
+                    "stale_ignored",
+                }:
                     return _migration_outcome(task)
         if job.kind == "zone_a.migrate":
             result = execute_zone_a_migration_task(
