@@ -105,6 +105,17 @@ def compute_manifest_sha256_v1(entries: list[dict[str, Any]]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def frozen_manifest_matches(entries: list[dict[str, Any]], expected_sha256: str) -> bool:
+    """Verify the stored canonical YAML bytes as well as the hashes covered by manifest v1."""
+    for item in entries:
+        content = item.get("yaml_content")
+        if not isinstance(content, str) or (
+            hashlib.sha256(content.encode("utf-8")).hexdigest() != item.get("content_sha256")
+        ):
+            return False
+    return compute_manifest_sha256_v1(entries) == expected_sha256
+
+
 def parse_doc_safely(yaml_content: str) -> dict[str, Any]:
     """Parse baseline YAML into dict when valid; returns empty dict otherwise."""
     try:

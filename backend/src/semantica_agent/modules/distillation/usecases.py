@@ -9,7 +9,7 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
-from sqlalchemy import Engine, select
+from sqlalchemy import Engine, select, update
 from sqlalchemy.orm import Session
 
 from semantica_agent.core.errors import AppError
@@ -30,6 +30,7 @@ from semantica_agent.modules.semantics.batch_validator import (
     BaselineFileRecord,
     BatchFileChangeInput,
     compute_manifest_sha256_v1,
+    frozen_manifest_matches,
     parse_doc_safely,
     validate_zone_c_batch_overlay,
 )
@@ -1571,7 +1572,23 @@ def patch_distillation_draft(
         next_revision = proposal.current_revision + 1
         affected_metrics = list(impact_summary.get("affected_metrics") or [])
 
-        proposal.current_revision = next_revision
+        # Claim the revision before inserting it. Another editor can finish during validation.
+        claimed = session.execute(
+            update(DistillationProposal)
+            .where(
+                DistillationProposal.project_id == project_id,
+                DistillationProposal.proposal_id == proposal_id,
+                DistillationProposal.current_revision == payload.expected_revision,
+            )
+            .values(current_revision=next_revision)
+        )
+        if claimed.rowcount != 1:
+            raise AppError(
+                status_code=409,
+                code="REVISION_CONFLICT",
+                message=f"Revision {payload.expected_revision} was superseded while saving",
+            )
+
         proposal.status = "pending_review"
         proposal.approved_revision = None
         proposal.approved_by_user_id = None
@@ -1642,6 +1659,11 @@ def patch_distillation_draft(
                 linked_draft.revision = next_revision
                 if len(prepared_files) == 1:
                     f0 = prepared_files[0]
+                    linked_draft.file_path = f0["file_path"]
+                    linked_draft.operation = f0["operation"]
+                    linked_draft.base_commit = f0["base_commit"]
+                    linked_draft.layer = f0["layer"]
+                    linked_draft.template_version = f0["template_version"]
                     linked_draft.yaml_content = f0["yaml_content"]
                     linked_draft.content_sha256 = f0["content_sha256"]
                     linked_draft.diff_text = f0["diff_text"]
@@ -1848,6 +1870,12 @@ def decide_distillation_item(
 
             # Re-verify full-tree overlay right before recording approval.
             raw_files = [f for f in _parse_json_list(current_rev.files_json) if isinstance(f, dict)]
+            if not frozen_manifest_matches(raw_files, current_rev.manifest_sha256):
+                raise AppError(
+                    status_code=409,
+                    code="MANIFEST_HASH_MISMATCH",
+                    message="Frozen file contents differ from the reviewed manifest",
+                )
             _validate_and_prepare_files(
                 session=session,
                 project=project,

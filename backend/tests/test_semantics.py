@@ -481,7 +481,7 @@ def test_zone_c_catalog_validation_drafts_and_legacy_import(
         with sqlite3.connect(db_path) as conn:
             assert conn.execute("SELECT COUNT(*) FROM zone_c_commits").fetchone()[0] == 3
 
-        # Server-side approval (simulating S11 decision) enables PUT commit & idempotent retry
+        # A stale approved draft flag cannot replace the actual S11 decision.
         engine = create_db_engine(settings.database_url)
         try:
             with create_session_factory(engine)() as session:
@@ -491,6 +491,32 @@ def test_zone_c_catalog_validation_drafts_and_legacy_import(
                 session.commit()
         finally:
             engine.dispose()
+
+        forged = client.put(
+            "/api/v1/knowledge/proj_dw/zone-c/files",
+            headers=admin_h,
+            json={
+                "file_path": draft_data["file_path"],
+                "yaml_content": draft_data["yaml_content"],
+                "commit_message": "missing decision",
+                "proposal_id": draft_data["proposal_id"],
+                "revision": draft_data["revision"],
+            },
+        )
+        assert forged.status_code == 409
+        assert forged.json()["code"] == "SEMANTIC_APPROVAL_REQUIRED"
+        item = f"/api/v1/distillation/proj_dw/items/{draft_data['proposal_id']}"
+        proposal = client.get(item, headers=admin_h).json()["data"]
+        approved = client.post(
+            f"{item}/decide",
+            headers=admin_h,
+            json={
+                "action": "approve",
+                "expected_revision": draft_data["revision"],
+                "expected_manifest_sha256": proposal["manifest_sha256"],
+            },
+        )
+        assert approved.status_code == 200, approved.text
 
         # Tampering YAML after approval is STILL rejected (digest mismatch)!
         tampered_put = client.put(

@@ -310,11 +310,12 @@ class ZoneCGitAdapter:
             for file_path, content in files:
                 target = self._safe_target_path(file_path)
                 target.write_text(content, encoding="utf-8")
-                git_rel_paths.append(f"c_zone/{validate_zone_c_path(file_path)}")
+                git_rel_paths.append(f":(literal)c_zone/{validate_zone_c_path(file_path)}")
 
             self._run_git(["add", "--", *git_rel_paths], check=True)
             self._run_git(
-                ["commit", "-m", full_msg],
+                # A killed worker can leave other paths staged in the shared index.
+                ["commit", "--only", "-m", full_msg, "--", *git_rel_paths],
                 check=True,
                 author_name=author_name,
                 author_email=author_email,

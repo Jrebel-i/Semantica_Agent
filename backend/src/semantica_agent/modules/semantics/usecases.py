@@ -32,6 +32,7 @@ from semantica_agent.modules.semantics.batch_validator import (
     BaselineFileRecord,
     BatchFileChangeInput,
     compute_manifest_sha256_v1,
+    frozen_manifest_matches,
     parse_doc_safely,
     validate_zone_c_batch_overlay,
 )
@@ -1898,227 +1899,31 @@ def put_zone_c_file(
                 ),
             )
 
-        draft = session.scalar(
-            select(ZoneCDraft).where(
-                ZoneCDraft.project_id == project_id,
-                ZoneCDraft.proposal_id == payload.proposal_id,
-                ZoneCDraft.revision == payload.revision,
+    run = _execute_reconcile_or_commit(
+        engine,
+        project_id,
+        proposal_id=payload.proposal_id,
+        revision=payload.revision,
+        expected_manifest_sha256=None,
+        commit_message=payload.commit_message,
+        actor=actor,
+        request_id=request_id,
+        reconcile_only=False,
+        zone_c_git_root=zone_c_git_root,
+        single_file=(norm_path, content_sha),
+        now=ts,
+    )
+    with create_session_factory(engine)() as session:
+        commit_row = session.scalars(
+            select(ZoneCCommit).where(
+                ZoneCCommit.project_id == project_id,
+                ZoneCCommit.proposal_id == payload.proposal_id,
+                ZoneCCommit.revision == payload.revision,
+                ZoneCCommit.commit_sha == run.commit_sha,
+                ZoneCCommit.file_path == norm_path,
+                ZoneCCommit.content_sha256 == content_sha,
             )
-        )
-        from semantica_agent.modules.distillation.models import (
-            DistillationDecision,
-            DistillationProposal,
-            DistillationRevision,
-        )
-
-        proposal = session.scalar(
-            select(DistillationProposal).where(
-                DistillationProposal.project_id == project_id,
-                DistillationProposal.proposal_id == payload.proposal_id,
-            )
-        )
-        proposal_rev: DistillationRevision | None = None
-        if proposal is not None:
-            current_rev = session.scalar(
-                select(DistillationRevision).where(
-                    DistillationRevision.proposal_id == proposal.proposal_id,
-                    DistillationRevision.revision == proposal.current_revision,
-                )
-            )
-            target_rev = session.scalar(
-                select(DistillationRevision).where(
-                    DistillationRevision.proposal_id == proposal.proposal_id,
-                    DistillationRevision.revision == payload.revision,
-                )
-            )
-            proposal_rev = target_rev
-            cur_files = (
-                json.loads(current_rev.files_json) if current_rev and current_rev.files_json else []
-            )
-            tgt_files = (
-                json.loads(target_rev.files_json) if target_rev and target_rev.files_json else []
-            )
-            if (
-                (draft is not None and draft.status == "superseded_by_multifile")
-                or len(cur_files) > 1
-                or len(tgt_files) > 1
-            ):
-                raise AppError(
-                    status_code=409,
-                    code="MULTIFILE_REVISION_REQUIRES_ATOMIC_COMMIT",
-                    message=(
-                        "Single-file PUT cannot commit a multi-file revision; "
-                        "commit the complete approved revision atomically"
-                    ),
-                )
-            if proposal.current_revision != payload.revision:
-                raise AppError(
-                    status_code=409,
-                    code="SEMANTIC_APPROVAL_REQUIRED",
-                    message="Proposal revision has been superseded; approve the latest revision",
-                )
-            if target_rev is None or not target_rev.base_c_commit or not target_rev.evidence_sha256:
-                raise AppError(
-                    status_code=409,
-                    code="BASELINE_REAPPROVAL_REQUIRED",
-                    message=(
-                        "Historical revision lacks verifiable frozen baseline; "
-                        "create a new revision and re-review"
-                    ),
-                )
-            has_s11_decisions = (
-                session.scalar(
-                    select(DistillationDecision).where(
-                        DistillationDecision.proposal_id == proposal.proposal_id
-                    )
-                )
-                is not None
-            )
-            if proposal.status == "rejected" or (
-                proposal.status == "pending_review"
-                and (proposal.current_revision > 1 or has_s11_decisions)
-            ):
-                raise AppError(
-                    status_code=409,
-                    code="SEMANTIC_APPROVAL_REQUIRED",
-                    message=(
-                        f"Proposal '{proposal.proposal_id}' rev {proposal.current_revision} "
-                        f"is '{proposal.status}', not 'approved'"
-                    ),
-                )
-
-        if draft is None or draft.file_path != norm_path:
-            raise AppError(
-                status_code=409,
-                code="SEMANTIC_APPROVAL_REQUIRED",
-                message="Matching review proposal revision not found for this file",
-            )
-        if draft.content_sha256 != content_sha:
-            raise AppError(
-                status_code=409,
-                code="SEMANTIC_APPROVAL_REQUIRED",
-                message="Draft content changed after review; re-approval is required",
-            )
-        if draft.status == "committed":
-            existing_commit = session.scalar(
-                select(ZoneCCommit).where(
-                    ZoneCCommit.project_id == project_id,
-                    ZoneCCommit.proposal_id == draft.proposal_id,
-                    ZoneCCommit.revision == draft.revision,
-                )
-            )
-            if existing_commit is not None:
-                return ZoneCCommitData(
-                    commit_id=existing_commit.commit_id,
-                    project_id=existing_commit.project_id,
-                    commit_sha=existing_commit.commit_sha,
-                    proposal_id=existing_commit.proposal_id,
-                    revision=int(existing_commit.revision),
-                    file_path=existing_commit.file_path,
-                    content_sha256=existing_commit.content_sha256,
-                    commit_message=existing_commit.commit_message,
-                    created_at_utc=_format_utc(existing_commit.created_at),
-                )
-        if draft.status != "approved":
-            raise AppError(
-                status_code=409,
-                code="SEMANTIC_APPROVAL_REQUIRED",
-                message=(
-                    f"Proposal '{draft.proposal_id}' rev {draft.revision} "
-                    f"is '{draft.status}', not 'approved'"
-                ),
-            )
-
-        git_adapter = _resolve_git_adapter(engine, project, zone_c_git_root=zone_c_git_root)
-        manifest_sha = (
-            proposal_rev.manifest_sha256
-            if proposal_rev is not None
-            else compute_manifest_sha256_v1(
-                [
-                    {
-                        "file_path": norm_path,
-                        "operation": draft.operation,
-                        "content_sha256": content_sha,
-                        "base_commit": draft.base_commit,
-                    }
-                ]
-            )
-        )
-        with git_adapter.project_lock():
-            new_sha, parent_sha = git_adapter.commit_files_atomically(
-                files=[(norm_path, canonical_yaml)],
-                commit_message=payload.commit_message,
-                trailers=_build_git_trailers(
-                    project_id=project_id,
-                    proposal_id=draft.proposal_id,
-                    revision=int(draft.revision),
-                    manifest_sha256=manifest_sha,
-                    evidence_sha256=proposal_rev.evidence_sha256 if proposal_rev else "",
-                ),
-                author_name=actor.user.username,
-                author_email=f"{actor.user.username}@semantica.local.invalid",
-            )
-            commit_row = _persist_committed_file(
-                session,
-                project=project,
-                project_id=project_id,
-                project_type=project.project_type,
-                file_path=norm_path,
-                layer=val.layer,
-                template_version=val.template_version,
-                canonical_yaml=canonical_yaml,
-                content_sha256=content_sha,
-                proposal_id=draft.proposal_id,
-                revision=int(draft.revision),
-                commit_message=payload.commit_message,
-                actor_user_id=actor.user.user_id,
-                ts=ts,
-                commit_sha=new_sha,
-                parent_commit_sha=parent_sha,
-                manifest_sha256=manifest_sha,
-            )
-            if proposal is not None and proposal_rev is not None:
-                build_job = _ensure_s07_build_job(
-                    session,
-                    project_id=project_id,
-                    commit_sha=new_sha,
-                    proposal_id=proposal.proposal_id,
-                    revision=int(draft.revision),
-                    manifest_sha256=manifest_sha,
-                    evidence_sha256=proposal_rev.evidence_sha256 or "",
-                    actor_user_id=actor.user.user_id,
-                    ts=ts,
-                )
-                _complete_commit_jobs(
-                    session,
-                    project_id=project_id,
-                    proposal_id=proposal.proposal_id,
-                    revision=int(draft.revision),
-                    commit_sha=new_sha,
-                    build_job_id=build_job.job_id,
-                    ts=ts,
-                )
-                proposal.commit_status = "committed"
-                proposal.committed_sha = new_sha
-                proposal.committed_revision = int(draft.revision)
-                proposal.committed_at = ts
-                proposal.build_job_id = build_job.job_id
-                proposal.updated_at = ts
-            draft.status = "committed"
-            draft.commit_message = payload.commit_message
-            draft.updated_at = ts
-            _record_audit(
-                session,
-                action="zone_c_file_committed",
-                outcome="success",
-                request_id=request_id,
-                now=ts,
-                actor_user_id=actor.user.user_id,
-                actor_username=actor.user.username,
-                session_id=actor.session_id,
-                reason_code=f"{project_id}:{commit_row.commit_sha}",
-            )
-            session.commit()
+        ).one()
         return ZoneCCommitData(
             commit_id=commit_row.commit_id,
             project_id=commit_row.project_id,
@@ -2143,6 +1948,7 @@ def _execute_reconcile_or_commit(
     actor: SessionData,
     request_id: str,
     reconcile_only: bool,
+    single_file: tuple[str, str] | None = None,
     zone_c_git_root: Path | None = None,
     after_git_commit_hook: Callable[[str], None] | None = None,
     now: datetime | None = None,
@@ -2169,28 +1975,6 @@ def _execute_reconcile_or_commit(
                 _revision_evidence_refs,
             )
 
-            existing_run = session.scalar(
-                select(ZoneCCommitRun).where(
-                    ZoneCCommitRun.project_id == project_id,
-                    ZoneCCommitRun.proposal_id == proposal_id,
-                    ZoneCCommitRun.revision == revision,
-                )
-            )
-            if existing_run is not None and existing_run.status == "committed":
-                if (
-                    expected_manifest_sha256
-                    and existing_run.manifest_sha256 != expected_manifest_sha256
-                ):
-                    raise AppError(
-                        status_code=409,
-                        code="MANIFEST_HASH_MISMATCH",
-                        message=(
-                            f"Expected manifest '{expected_manifest_sha256}', "
-                            f"committed manifest is '{existing_run.manifest_sha256}'"
-                        ),
-                    )
-                return _commit_run_to_detail(existing_run, idempotent_replay=True)
-
             proposal = session.scalar(
                 select(DistillationProposal).where(
                     DistillationProposal.project_id == project_id,
@@ -2215,6 +1999,46 @@ def _execute_reconcile_or_commit(
                     code="SEMANTIC_APPROVAL_REQUIRED",
                     message=f"Revision {revision} not found on proposal '{proposal_id}'",
                 )
+
+            raw_files = json.loads(rev.files_json or "[]")
+            if single_file is not None:
+                if len(raw_files) > 1:
+                    raise AppError(
+                        status_code=409,
+                        code="MULTIFILE_REVISION_REQUIRES_ATOMIC_COMMIT",
+                        message="Single-file PUT cannot commit a multi-file revision",
+                    )
+                if (
+                    len(raw_files) != 1
+                    or (raw_files[0]["file_path"], raw_files[0]["content_sha256"]) != single_file
+                ):
+                    raise AppError(
+                        status_code=409,
+                        code="SEMANTIC_APPROVAL_REQUIRED",
+                        message="Path or content does not match the reviewed file",
+                    )
+
+            existing_run = session.scalar(
+                select(ZoneCCommitRun).where(
+                    ZoneCCommitRun.project_id == project_id,
+                    ZoneCCommitRun.proposal_id == proposal_id,
+                    ZoneCCommitRun.revision == revision,
+                )
+            )
+            if existing_run is not None and existing_run.status == "committed":
+                if (
+                    expected_manifest_sha256
+                    and existing_run.manifest_sha256 != expected_manifest_sha256
+                ):
+                    raise AppError(
+                        status_code=409,
+                        code="MANIFEST_HASH_MISMATCH",
+                        message=(
+                            f"Expected manifest '{expected_manifest_sha256}', "
+                            f"committed manifest is '{existing_run.manifest_sha256}'"
+                        ),
+                    )
+                return _commit_run_to_detail(existing_run, idempotent_replay=True)
 
             if proposal.current_revision != revision:
                 raise AppError(
@@ -2265,7 +2089,6 @@ def _execute_reconcile_or_commit(
                     ),
                 )
 
-            raw_files = [f for f in json.loads(rev.files_json or "[]") if isinstance(f, dict)]
             if not raw_files:
                 raise AppError(
                     status_code=422,
@@ -2280,9 +2103,8 @@ def _execute_reconcile_or_commit(
                         message="File deletion is not enabled for Zone C commits",
                     )
 
-            recomputed_manifest = compute_manifest_sha256_v1(raw_files)
             if (
-                recomputed_manifest != rev.manifest_sha256
+                not frozen_manifest_matches(raw_files, rev.manifest_sha256)
                 or approve_decision.manifest_sha256 != rev.manifest_sha256
                 or (
                     expected_manifest_sha256 is not None
@@ -2603,6 +2425,13 @@ def _execute_reconcile_or_commit(
                     code=first_err.code if first_err else "SEMANTIC_SCHEMA_VIOLATION",
                     message=first_err.message if first_err else "Full-tree batch validation failed",
                     data={"issues": [i.to_dict() for i in overlay_res.issues]},
+                )
+
+            if overlay_res.manifest_sha256 != rev.manifest_sha256:
+                raise AppError(
+                    status_code=409,
+                    code="MANIFEST_HASH_MISMATCH",
+                    message="Canonical file contents differ from the approved manifest",
                 )
 
             # 4. Commit atomically into project's real Git repository
