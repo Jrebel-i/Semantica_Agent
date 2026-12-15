@@ -799,6 +799,7 @@ def test_zone_b_lineage_graph_api_hops_cycles_ambiguity_conflict_and_rbac(
                     "timezone": "UTC",
                     "catalog_whitelist": ["hive", "doris"],
                     "include_lineage": False,
+                    "confirm_scope_change": True,
                     "sync_dim_index": False,
                 },
             ).status_code

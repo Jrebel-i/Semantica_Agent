@@ -576,7 +576,7 @@ def parse_zone_b_tables(
             "policy_reason": policy_reason,
             "partition_columns": partition_columns_sorted,
             "unknown_seq_columns": unknown_seq_sorted,
-            "grain_candidates": sorted(grain_candidates),
+            "grain_candidates": grain_candidates,
             "join_key_uniqueness_proven": False,
             "columns": [
                 {
@@ -590,6 +590,12 @@ def parse_zone_b_tables(
                 for c in sorted_columns
             ],
         }
+        # Keep declared key order. Grain hints alone never prove uniqueness.
+        primary_key = next(
+            (_parse_str_list(r["primary_key"]) for r in rows if r.get("primary_key")), []
+        )
+        if primary_key:
+            b1_doc["primary_key"] = primary_key
         b1_yaml = yaml.safe_dump(
             b1_doc,
             sort_keys=False,
@@ -601,7 +607,7 @@ def parse_zone_b_tables(
 
         core_payload = {
             "table_fqn": norm_fqn,
-            "grain_candidates": sorted(grain_candidates),
+            "grain_candidates": grain_candidates,
             "columns": [
                 {
                     "name": c["column_name"],
@@ -613,6 +619,8 @@ def parse_zone_b_tables(
                 for c in sorted_columns
             ],
         }
+        if primary_key:
+            core_payload["primary_key"] = primary_key
         schema_core_hash = hashlib.sha256(
             json.dumps(core_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest()
@@ -649,7 +657,7 @@ def parse_zone_b_tables(
                 columns=sorted_columns,
                 partition_columns=partition_columns_sorted,
                 unknown_seq_columns=unknown_seq_sorted,
-                grain_candidates=sorted(grain_candidates),
+                grain_candidates=grain_candidates,
                 field_diffs=field_diffs,
                 diagnostics=diagnostics,
                 cross_table_candidates=cross_candidates,

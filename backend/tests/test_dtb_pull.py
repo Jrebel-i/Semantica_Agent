@@ -123,7 +123,7 @@ class FakeDtbGatewayClient:
             completed=True,
             progress=1.0,
             rows=rows,
-            total_count=len(rows),
+            total_count=None if self.mode == "unknown_total" else len(rows),
             pages_received=[1],
             pages_expected=1,
             truncated=False,
@@ -152,7 +152,16 @@ class FakeDtbGatewayClient:
         pages_received: list[int] | int | None = [1]
         pages_expected: int | None = 1
         truncated = False
-        if is_table and self.mode == "gap_pages_list":
+        kind = "table" if is_table else "task"
+        if self.mode == f"{kind}_digest_mismatch":
+            sha = "0" * 64
+        elif self.mode == f"{kind}_empty_attachment":
+            rows = []
+            body = b"[]"
+            sha = hashlib.sha256(body).hexdigest()
+        elif self.mode == "unknown_total":
+            total_count = None
+        elif is_table and self.mode == "gap_pages_list":
             pages_received = [1, 3]
             pages_expected = 3
         elif is_table and self.mode == "gap_pages_count":
@@ -383,6 +392,11 @@ def test_dtb_pull_gates_scope_isolation_and_restart_resume(
         for mode_name, exp_stage, exp_cat in [
             ("poll_auth_200", "poll", "auth_error"),
             ("incomplete_download", "download", "incomplete_download"),
+            ("table_digest_mismatch", "verify_integrity", "artifact_digest_mismatch"),
+            ("task_digest_mismatch", "verify_integrity", "artifact_digest_mismatch"),
+            ("table_empty_attachment", "verify_integrity", "truncated_or_count_mismatch"),
+            ("task_empty_attachment", "verify_integrity", "truncated_or_count_mismatch"),
+            ("unknown_total", "verify_integrity", "truncated_or_count_mismatch"),
             ("gap_pages_list", "verify_integrity", "incomplete_pagination"),
             ("gap_pages_count", "verify_integrity", "incomplete_pagination"),
             ("count_mismatch", "verify_integrity", "truncated_or_count_mismatch"),
@@ -426,6 +440,7 @@ def test_dtb_pull_gates_scope_isolation_and_restart_resume(
                 "cron_expr": "0 2 * * *",
                 "timezone": "UTC",
                 "catalog_whitelist": ["hive.air_dw"],
+                "confirm_scope_change": True,
                 "include_lineage": True,
                 "sync_dim_index": False,
             },

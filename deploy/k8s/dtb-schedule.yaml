@@ -1,0 +1,52 @@
+# Optional. Render namespace and image, configure the approved gateway, then unsuspend.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: semantica-dtb-schedule
+  namespace: __APP_NAMESPACE__
+spec:
+  suspend: true
+  schedule: "* * * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 60
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: semantica-dtb-schedule
+            app.kubernetes.io/part-of: semantica-agent
+        spec:
+          restartPolicy: Never
+          serviceAccountName: semantica-app
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: schedule
+              image: __APP_IMAGE_DIGEST__
+              command: ["python", "-m", "semantica_agent.modules.warehouse.scheduler"]
+              envFrom:
+                - configMapRef:
+                    name: semantica-app-config
+                - secretRef:
+                    name: semantica-app-secrets
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests:
+                  cpu: 150m
+                  memory: 256Mi
+                limits:
+                  cpu: "1"
+                  memory: 1Gi

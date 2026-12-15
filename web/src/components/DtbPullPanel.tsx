@@ -13,6 +13,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { RequestGenerationGuard } from '../lib/apiClient';
 import type { ProjectItem } from '../lib/projectsApi';
 import {
+  confirmDtbPullImport,
   fetchDtbPullOverview,
   resumeDtbPullBatch,
   triggerDtbPull,
@@ -20,6 +21,7 @@ import {
   type DtbPullBatchItem,
   type DtbPullOverviewData,
 } from '../lib/warehouseApi';
+import { AccessibleModal } from './AccessibleModal';
 import { RequestStateView } from './RequestStateView';
 
 interface DtbPullPanelProps {
@@ -32,7 +34,7 @@ const STATUS_META: Record<
   { label: string; badgeClass: string }
 > = {
   succeeded: {
-    label: '已就绪（只读暂存）',
+    label: '拉取完成',
     badgeClass: 'bg-[var(--tint)] text-[var(--accent)]',
   },
   polling: {
@@ -57,7 +59,11 @@ const STATUS_META: Record<
   },
 };
 
-export function DtbPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
+export function DtbPullPanel(props: DtbPullPanelProps) {
+  return <ProjectPullPanel key={props.project.project_id} {...props} />;
+}
+
+function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
   const [overview, setOverview] = useState<DtbPullOverviewData | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<{
@@ -76,17 +82,24 @@ export function DtbPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
   const [cronExpr, setCronExpr] = useState('0 2 * * *');
   const [timezone, setTimezone] = useState('UTC');
   const [whitelistText, setWhitelistText] = useState('hive');
+  const [maxDeletions, setMaxDeletions] = useState('0');
+  const [needsApproval, setNeedsApproval] = useState(false);
+  const [confirmed, setConfirmed] = useState(false);
   const [includeLineage, setIncludeLineage] = useState(true);
   const [syncDimIndex, setSyncDimIndex] = useState(false);
   const [dimIndexSource, setDimIndexSource] = useState('');
+  const [editingConfig, setEditingConfig] = useState(false);
   const [savingConfig, setSavingConfig] = useState(false);
   const [triggering, setTriggering] = useState(false);
-  const [resumingBatchId, setResumingBatchId] = useState<string | null>(null);
+  const [pendingBatchId, setPendingBatchId] = useState<string | null>(null);
 
   const guardRef = useRef(new RequestGenerationGuard());
 
   const syncFormFromOverview = useCallback((next: DtbPullOverviewData) => {
     setEnabled(next.config.enabled);
+    setMaxDeletions(String(next.config.max_deletions ?? 0));
+    setNeedsApproval(next.config.scope_approval_required ?? false);
+    setConfirmed(false);
     setCronExpr(next.config.cron_expr);
     setTimezone(next.config.timezone);
     setWhitelistText((next.config.catalog_whitelist ?? ['hive']).join(', '));
@@ -124,11 +137,17 @@ export function DtbPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
   }, [onUnauthorized, page, project.project_id, syncFormFromOverview]);
 
   useEffect(() => {
-    setOverview(null);
-    setBanner(null);
-    setPage(1);
+    const guard = guardRef.current;
     void loadOverview();
+    return () => guard.abort();
   }, [loadOverview, project.project_id]);
+
+  const cancelConfig = () => {
+    if (savingConfig) return;
+    if (overview) syncFormFromOverview(overview);
+    setBanner(null);
+    setEditingConfig(false);
+  };
 
   const handleSaveConfig = async (event: FormEvent) => {
     event.preventDefault();
@@ -145,16 +164,24 @@ export function DtbPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
     }
     setSavingConfig(true);
     setBanner(null);
+    const { generation } = guardRef.current.next();
     const res = await updateDtbPullConfig(project.project_id, {
       enabled,
       cron_expr: cronExpr.trim(),
       timezone: timezone.trim(),
       catalog_whitelist: whitelist,
+      max_deletions: Number(maxDeletions),
+      confirm_scope_change: needsApproval && confirmed,
       include_lineage: includeLineage,
       sync_dim_index: syncDimIndex,
-      dim_index_source: dimIndexSource.trim() || null,
+      dim_index_source: syncDimIndex ? dimIndexSource.trim() : null,
     });
     setSavingConfig(false);
+    if (!guardRef.current.isCurrent(generation)) return;
+    if (!res.ok && res.code === 'SCOPE_CONFIRMATION_REQUIRED') {
+      setNeedsApproval(true);
+      setConfirmed(false);
+    }
 
     if (res.kind === 'unauthorized') {
       onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
@@ -171,14 +198,32 @@ export function DtbPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
       kind: 'ok',
       text: `已保存 DTB 拉取配置与授权范围（scope_hash: ${res.data.scope_hash.slice(0, 12)}）。`,
     });
-    await loadOverview();
+    const saved = res.data;
+    setEditingConfig(false);
+    if (overview && overview.config.scope_hash !== saved.scope_hash) {
+      setOverview({
+        ...overview,
+        config: saved,
+        items: [],
+        total: 0,
+        page: 1,
+        latest_succeeded_batch_id: null,
+        active_batch_id: null,
+      });
+      if (page === 1) await loadOverview();
+      else setPage(1);
+    } else {
+      setOverview((current) => current && { ...current, config: saved });
+    }
   };
 
   const handleTriggerPull = async () => {
     setTriggering(true);
     setBanner(null);
+    const { generation } = guardRef.current.next();
     const res = await triggerDtbPull(project.project_id, 'manual_ui_trigger');
     setTriggering(false);
+    if (!guardRef.current.isCurrent(generation)) return;
 
     if (res.kind === 'unauthorized') {
       onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
@@ -202,18 +247,22 @@ export function DtbPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
             ? `拉取批次 ${batch.batch_id} 已提交（queryKey: ${batch.table_query_key ?? '-'}），等待继续轮询完成。`
             : `${batch.error_code ?? batch.status}: ${batch.error_message ?? '拉取未完成'}`,
     });
-    setPage(1);
-    await loadOverview();
+    if (page !== 1) setPage(1);
+    else await loadOverview();
   };
 
-  const handleResumeBatch = async (
+  const handleBatchAction = async (
     batch: DtbPullBatchItem,
-    reconcileAction: 'continue_poll' | 'mark_failed_to_retry',
+    reconcileAction: 'continue_poll' | 'mark_failed_to_retry' | 'confirm_import',
   ) => {
-    setResumingBatchId(batch.batch_id);
+    setPendingBatchId(batch.batch_id);
     setBanner(null);
-    const res = await resumeDtbPullBatch(project.project_id, batch.batch_id, reconcileAction);
-    setResumingBatchId(null);
+    const { generation } = guardRef.current.next();
+    const res = reconcileAction === 'confirm_import'
+      ? await confirmDtbPullImport(project.project_id, batch.batch_id)
+      : await resumeDtbPullBatch(project.project_id, batch.batch_id, reconcileAction);
+    setPendingBatchId(null);
+    if (!guardRef.current.isCurrent(generation)) return;
 
     if (res.kind === 'unauthorized') {
       onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
@@ -224,10 +273,17 @@ export function DtbPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
         kind: 'error',
         text: `${res.code}: ${res.message}${res.requestId ? ` (request_id: ${res.requestId})` : ''}`,
       });
-      await loadOverview();
+      if (reconcileAction !== 'confirm_import') await loadOverview();
       return;
     }
     const updated = res.data;
+    if (reconcileAction === 'confirm_import') {
+      setOverview((current) => current && ({
+        ...current,
+        items: current.items?.map((item) => item.batch_id === updated.batch_id ? updated : item),
+      }));
+      return;
+    }
     setBanner({
       kind: updated.status === 'failed' || updated.status === 'needs_reconcile' ? 'error' : 'ok',
       text:
@@ -248,26 +304,40 @@ export function DtbPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
     );
   }
 
-  if (loadError) {
-    return (
-      <RequestStateView
-        state={{
-          kind: loadError.isForbidden ? 'forbidden' : 'error',
-          code: loadError.code,
-          message: loadError.message,
-          requestId: loadError.requestId,
-          onRetry: () => void loadOverview(),
-        }}
-      />
-    );
-  }
+  const errorNotice = loadError && (
+    <RequestStateView
+      state={{
+        kind: loadError.isForbidden ? 'forbidden' : 'error',
+        code: loadError.code,
+        message: loadError.message,
+        requestId: loadError.requestId,
+        onRetry: () => void loadOverview(),
+      }}
+    />
+  );
+  if (loadError && (!overview || loadError.isForbidden)) return errorNotice;
 
   const config = overview?.config;
   const batches = overview?.items ?? [];
   const total = overview?.total ?? 0;
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const approvedSources = config?.approved_dim_index_sources ?? [];
+  const busy = loading || triggering || savingConfig || !!pendingBatchId;
   const archived = project.status !== 'active';
+
+  const notice = banner && (
+    <div
+      data-testid="dtb-pull-banner"
+      role={banner.kind === 'error' ? 'alert' : 'status'}
+      className={`rounded-xl border px-3.5 py-2.5 text-[13px] ${
+        banner.kind === 'error'
+          ? 'border-red-500/30 bg-red-500/10 text-red-900 dark:text-red-200'
+          : 'border-[var(--accent)]/40 bg-[var(--tint)] text-[var(--ink)]'
+      }`}
+    >
+      {banner.text}
+    </div>
+  );
 
   return (
     <div data-testid="dtb-pull-panel" className="space-y-5">
@@ -308,20 +378,40 @@ export function DtbPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
               <span className="inline-flex items-center gap-1">
                 <Clock className="h-3.5 w-3.5" />
                 <span>
-                  {config?.timezone ?? 'UTC'} ·{' '}
-                  {config?.next_trigger_at_utc
-                    ? `下次计划：${config.next_trigger_at_utc}`
-                    : '定时未开启'}
+                  {config?.cron_expr} · {config?.timezone} ·{' '}
+                  {archived ? '归档项目已暂停调度'
+                    : config?.scope_approval_required ? '等待范围核准'
+                    : !config?.enabled ? '定时未开启'
+                    : config.next_trigger_at_utc ? `下次计划：${config.next_trigger_at_utc}`
+                    : '下次计划待确认'}
                 </span>
               </span>
             </div>
+            <p className="break-all text-[12px] text-[var(--muted)]">
+              授权范围：{config?.catalog_whitelist?.join('、')} · 删除候选上限：{config?.max_deletions}
+            </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
+              data-testid="btn-edit-dtb-config"
+              aria-haspopup="dialog"
+              disabled={busy || archived || !overview}
+              onClick={() => {
+                if (!overview) return;
+                syncFormFromOverview(overview);
+                setBanner(null);
+                setEditingConfig(true);
+              }}
+              className="rounded-[9px] border border-[var(--line)] px-3 py-1.5 text-[12px] hover:bg-[var(--hover)] disabled:opacity-55"
+            >
+              拉取设置
+            </button>
+            <button
+              type="button"
               data-testid="btn-refresh-dtb-overview"
-              disabled={loading}
+              disabled={busy}
               onClick={() => void loadOverview()}
               className="inline-flex items-center gap-1.5 rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-[12px] font-medium hover:bg-[var(--hover)]"
             >
@@ -331,7 +421,7 @@ export function DtbPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
             <button
               type="button"
               data-testid="btn-trigger-dtb-pull"
-              disabled={triggering || archived}
+              disabled={busy || archived || config?.scope_approval_required}
               onClick={() => void handleTriggerPull()}
               className="inline-flex items-center gap-1.5 rounded-[9px] bg-[var(--primary)] px-3.5 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:cursor-not-allowed disabled:opacity-55"
             >
@@ -342,144 +432,183 @@ export function DtbPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
         </div>
       </section>
 
-      {banner && (
-        <div
-          data-testid="dtb-pull-banner"
-          role={banner.kind === 'error' ? 'alert' : 'status'}
-          className={`rounded-xl border px-3.5 py-2.5 text-[13px] ${
-            banner.kind === 'error'
-              ? 'border-red-500/30 bg-red-500/10 text-red-900 dark:text-red-200'
-              : 'border-[var(--accent)]/40 bg-[var(--tint)] text-[var(--ink)]'
-          }`}
-        >
-          {banner.text}
-        </div>
-      )}
+      {!editingConfig && notice}
 
-      {/* Config Form */}
-      <form
-        data-testid="dtb-pull-config-form"
-        onSubmit={(e) => void handleSaveConfig(e)}
-        className="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-5"
+      <AccessibleModal
+        open={editingConfig}
+        title="定时拉取设置"
+        onClose={cancelConfig}
+        maxWidthClass="max-w-3xl"
       >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="text-[15px] font-semibold">授权范围与拉取策略</h3>
-          <span className="font-mono text-[11px] text-[var(--muted)]">
-            scope_hash: {config?.scope_hash.slice(0, 12) ?? '-'}
-          </span>
-        </div>
-
-        <div className="grid gap-3.5 sm:grid-cols-2">
-          <div>
-            <label htmlFor="dtb-whitelist-input" className="block text-[12px] font-medium">
-              授权库表范围白名单（逗号分隔 `catalog` 或 `catalog.database`）
-            </label>
-            <input
-              id="dtb-whitelist-input"
-              data-testid="input-dtb-whitelist"
-              type="text"
-              value={whitelistText}
-              onChange={(e) => setWhitelistText(e.target.value)}
-              placeholder="例如 hive.air_dw, hive.hotel_dw"
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[12px]"
-            />
-          </div>
-
-          <div className="grid grid-cols-2 gap-2.5">
-            <div>
-              <label htmlFor="dtb-cron-input" className="block text-[12px] font-medium">
-                定时 Cron 表达式
-              </label>
-              <input
-                id="dtb-cron-input"
-                data-testid="input-dtb-cron"
-                type="text"
-                value={cronExpr}
-                onChange={(e) => setCronExpr(e.target.value)}
-                className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[12px]"
-              />
+        <form
+          data-testid="dtb-pull-config-form"
+          onSubmit={(e) => void handleSaveConfig(e)}
+          className="space-y-4"
+        >
+          {notice}
+          <fieldset disabled={archived || busy} className="min-w-0 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-[15px] font-semibold">授权范围与拉取策略</h3>
+              <span className="font-mono text-[11px] text-[var(--muted)]">
+                scope_hash: {config?.scope_hash.slice(0, 12) ?? '-'}
+              </span>
             </div>
-            <div>
-              <label htmlFor="dtb-tz-input" className="block text-[12px] font-medium">
-                调度时区
-              </label>
-              <input
-                id="dtb-tz-input"
-                data-testid="input-dtb-timezone"
-                type="text"
-                value={timezone}
-                onChange={(e) => setTimezone(e.target.value)}
-                className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[12px]"
-              />
+
+            <div className="grid gap-3.5 sm:grid-cols-2">
+              <div>
+                <label htmlFor="dtb-whitelist-input" className="block text-[12px] font-medium">
+                  授权库表范围白名单（逗号分隔 `catalog` 或 `catalog.database`）
+                </label>
+                <input
+                  id="dtb-whitelist-input"
+                  data-testid="input-dtb-whitelist"
+                  type="text"
+                  value={whitelistText}
+                  onChange={(e) => {
+                    setWhitelistText(e.target.value);
+                    setConfirmed(false);
+                  }}
+                  placeholder="例如 hive.air_dw, hive.hotel_dw"
+                  className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[12px]"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label htmlFor="dtb-cron-input" className="block text-[12px] font-medium">
+                    定时 Cron 表达式
+                  </label>
+                  <input
+                    id="dtb-cron-input"
+                    data-testid="input-dtb-cron"
+                    type="text"
+                    value={cronExpr}
+                    onChange={(e) => setCronExpr(e.target.value)}
+                    className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[12px]"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="dtb-tz-input" className="block text-[12px] font-medium">
+                    调度时区
+                  </label>
+                  <input
+                    id="dtb-tz-input"
+                    data-testid="input-dtb-timezone"
+                    type="text"
+                    value={timezone}
+                    onChange={(e) => setTimezone(e.target.value)}
+                    className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[12px]"
+                  />
+                </div>
+              </div>
             </div>
-          </div>
-        </div>
 
-        <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-[13px]">
-          <label className="inline-flex items-center gap-2">
-            <input
-              type="checkbox"
-              data-testid="checkbox-dtb-enabled"
-              checked={enabled}
-              onChange={(e) => setEnabled(e.target.checked)}
-            />
-            <span>启用定时自动拉取</span>
-          </label>
-          <label className="inline-flex items-center gap-2">
-            <input
-              type="checkbox"
-              data-testid="checkbox-dtb-lineage"
-              checked={includeLineage}
-              onChange={(e) => setIncludeLineage(e.target.checked)}
-            />
-            <span>采集任务血缘 (`metadata_tasks_v1`)</span>
-          </label>
-          <label className="inline-flex items-center gap-2">
-            <input
-              type="checkbox"
-              data-testid="checkbox-dtb-dim-index"
-              checked={syncDimIndex}
-              onChange={(e) => setSyncDimIndex(e.target.checked)}
-            />
-            <span>同步已批准维度枚举索引</span>
-          </label>
-        </div>
+            <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-[13px]">
+              <label className="inline-flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  data-testid="checkbox-dtb-enabled"
+                  checked={enabled}
+                  onChange={(e) => setEnabled(e.target.checked)}
+                />
+                <span>启用定时自动拉取</span>
+              </label>
+              <label className="inline-flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  data-testid="checkbox-dtb-lineage"
+                  checked={includeLineage}
+                  onChange={(e) => {
+                    setIncludeLineage(e.target.checked);
+                    setConfirmed(false);
+                  }}
+                />
+                <span>采集任务血缘 (`metadata_tasks_v1`)</span>
+              </label>
+              <label className="inline-flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  data-testid="checkbox-dtb-dim-index"
+                  checked={syncDimIndex}
+                  disabled={!syncDimIndex && approvedSources.length === 0}
+                  onChange={(e) => {
+                    setSyncDimIndex(e.target.checked);
+                    setConfirmed(false);
+                  }}
+                />
+                <span>
+                  同步已批准维度枚举索引
+                  {approvedSources.length === 0 && '（暂无已批准的数据源）'}
+                </span>
+              </label>
+            </div>
 
-        {syncDimIndex && (
-          <div>
-            <label htmlFor="dtb-dim-source" className="block text-[12px] font-medium">
-              已批准维度枚举数据源标识（仅允许平台管理员预置白名单）
+            {syncDimIndex && (
+              <div>
+                <label htmlFor="dtb-dim-source" className="block text-[12px] font-medium">
+                  已批准维度枚举数据源标识（仅允许平台管理员预置白名单）
+                </label>
+                <select
+                  id="dtb-dim-source"
+                  data-testid="input-dtb-dim-source"
+                  required
+                  value={approvedSources.includes(dimIndexSource) ? dimIndexSource : ''}
+                  onChange={(e) => {
+                    setDimIndexSource(e.target.value);
+                    setConfirmed(false);
+                  }}
+                  className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[12px]"
+                >
+                  <option value="">请选择已批准的数据源，或关闭同步</option>
+                  {approvedSources.map((source) => <option key={source}>{source}</option>)}
+                </select>
+              </div>
+            )}
+
+            <label className="flex flex-wrap items-center gap-2 text-[13px]">
+              删除候选表数上限
+              <input
+                type="number"
+                min={0}
+                required
+                value={maxDeletions}
+                onChange={(e) => setMaxDeletions(e.target.value)}
+                className="w-24 rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5"
+              />
             </label>
-            <input
-              id="dtb-dim-source"
-              data-testid="input-dtb-dim-source"
-              type="text"
-              value={dimIndexSource}
-              onChange={(e) => setDimIndexSource(e.target.value)}
-              placeholder={
-                approvedSources.length > 0
-                  ? `可选：${approvedSources.join(', ')}`
-                  : '当前环境尚未批准任何维度数据源'
-              }
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[12px]"
-            />
-          </div>
-        )}
-
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="text-[12px] text-[var(--muted)]">
-            若收紧白名单范围，下次成功拉取将自动禁用删表差集推断并按新范围重建只读基线。
-          </span>
-          <button
-            type="submit"
-            data-testid="btn-save-dtb-config"
-            disabled={savingConfig || archived}
-            className="rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3.5 py-1.5 text-[12px] font-medium hover:bg-[var(--hover)] disabled:opacity-55"
-          >
-            {savingConfig ? '保存中…' : '保存拉取配置'}
-          </button>
-        </div>
-      </form>
+            {needsApproval && (
+              <label className="flex items-start gap-2 text-[13px] text-amber-900 dark:text-amber-200">
+                <input
+                  type="checkbox"
+                  checked={confirmed}
+                  onChange={(e) => setConfirmed(e.target.checked)}
+                />
+                我已核准当前范围，下一次完整拉取将重新建立全量基线，不推断删表。
+              </label>
+            )}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[12px] text-[var(--muted)]">
+                仅对相同范围的完整快照推断删除候选。超过上限时暂停交付，保留旧批次。
+              </span>
+              <button
+                type="button"
+                onClick={cancelConfig}
+                className="ml-auto rounded-[9px] px-3 py-1.5 text-[12px] hover:bg-[var(--hover)]"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                data-testid="btn-save-dtb-config"
+                disabled={savingConfig || archived || (needsApproval && !confirmed)}
+                className="rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3.5 py-1.5 text-[12px] font-medium hover:bg-[var(--hover)] disabled:opacity-55"
+              >
+                {savingConfig ? '保存中…' : '保存拉取配置'}
+              </button>
+            </div>
+          </fieldset>
+        </form>
+      </AccessibleModal>
 
       {/* Batches List */}
       <section className="space-y-3">
@@ -488,12 +617,14 @@ export function DtbPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
           <span className="text-[12px] text-[var(--muted)]">共 {total} 条批次</span>
         </div>
 
-        {batches.length === 0 ? (
+        {errorNotice ?? (loading ? (
+          <RequestStateView state={{ kind: 'loading', label: '正在刷新当前范围的批次…' }} />
+        ) : batches.length === 0 ? (
           <div
             data-testid="dtb-batches-empty"
             className="rounded-2xl border border-dashed border-[var(--line)] bg-[var(--sheet)] p-6 text-center text-[13px] text-[var(--muted)]"
           >
-            尚未执行过 DTB 元数据拉取。确认项目已绑定 Service Pull Key 与白名单范围后点击「立即手动拉取」。
+            当前范围暂无 DTB 元数据拉取记录。确认项目已绑定 Service Pull Key 与白名单范围后点击「立即手动拉取」。
           </div>
         ) : (
           <div data-testid="dtb-batches-list" className="space-y-3">
@@ -503,6 +634,13 @@ export function DtbPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
                 badgeClass: 'bg-[var(--rail)] text-[var(--muted)]',
               };
               const checks = batch.integrity_checks;
+              const canImport =
+                batch.status === 'succeeded' &&
+                batch.snapshot_status === 'staged_readonly' &&
+                !!batch.manifest_sha256 &&
+                batch.batch_id === overview?.latest_succeeded_batch_id &&
+                batch.scope_hash === config?.scope_hash &&
+                !config?.scope_approval_required;
               const isResumable =
                 batch.status === 'polling' ||
                 batch.status === 'downloading' ||
@@ -511,7 +649,7 @@ export function DtbPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
                 <article
                   key={batch.batch_id}
                   data-testid={`dtb-batch-card-${batch.batch_id}`}
-                  className="space-y-2.5 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-4"
+                  className="space-y-2.5 break-all rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-4"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2">
@@ -538,23 +676,33 @@ export function DtbPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">
+                      {canImport && (
+                          <button
+                            type="button"
+                            disabled={busy || archived}
+                            onClick={() => void handleBatchAction(batch, 'confirm_import')}
+                            className="rounded-[9px] bg-[var(--primary)] px-3 py-1 text-[12px] font-medium text-white disabled:opacity-55"
+                          >
+                            {pendingBatchId === batch.batch_id ? '核验中…' : '核验交付并提交候选构建'}
+                          </button>
+                        )}
                       {isResumable && (
                         <button
                           type="button"
                           data-testid={`btn-resume-dtb-batch-${batch.batch_id}`}
-                          disabled={resumingBatchId === batch.batch_id || archived}
-                          onClick={() => void handleResumeBatch(batch, 'continue_poll')}
+                          disabled={busy || archived}
+                          onClick={() => void handleBatchAction(batch, 'continue_poll')}
                           className="rounded-[9px] bg-[var(--primary)] px-3 py-1 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-55"
                         >
-                          {resumingBatchId === batch.batch_id ? '轮询中…' : '继续轮询'}
+                          {pendingBatchId === batch.batch_id ? '轮询中…' : '继续轮询'}
                         </button>
                       )}
                       {batch.status === 'needs_reconcile' && (
                         <button
                           type="button"
                           data-testid={`btn-reconcile-dtb-batch-${batch.batch_id}`}
-                          disabled={resumingBatchId === batch.batch_id || archived}
-                          onClick={() => void handleResumeBatch(batch, 'mark_failed_to_retry')}
+                          disabled={busy || archived}
+                          onClick={() => void handleBatchAction(batch, 'mark_failed_to_retry')}
                           className="rounded-[9px] border border-amber-500/40 bg-amber-500/10 px-3 py-1 text-[12px] font-medium text-amber-900 hover:bg-amber-500/20 dark:text-amber-200"
                         >
                           确认终止并解锁重拉
@@ -576,7 +724,38 @@ export function DtbPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
                         {batch.task_expected_total !== null && ` / 预期 ${batch.task_expected_total}`}
                       </span>
                     )}
-                    <span>表清单数：{batch.changed_table_count}</span>
+                    {!batch.include_lineage && <span>血缘未采集</span>}
+                    <span>变更表数：{batch.changed_table_count}</span>
+                    <span>{batch.trigger_mode === 'scheduled' ? '定时拉取' : '手动拉取'} · {batch.started_at_utc}</span>
+                  </div>
+
+                  <div className="space-y-1 break-all text-[12px]">
+                    {batch.snapshot_status === 'staged_readonly' && <p>{canImport ? '只读暂存，待核验交付' : '只读暂存，当前不可交付'}</p>}
+                    {batch.snapshot_status === 'imported' && <p>只读快照已交付</p>}
+                    {batch.snapshot_status === 'rejected' && <p>快照已拒绝</p>}
+                    {batch.build_status === 'queued' ? (
+                      <>
+                        <p>候选构建已排队 · {batch.build_job_id}</p>
+                        <p>生效版本请查看双轨构建。</p>
+                      </>
+                    ) : <p>候选构建未触发</p>}
+                    {batch.manifest_sha256 && (
+                      <p className="font-mono text-[11px] text-[var(--muted)]">清单 SHA-256 · {batch.manifest_sha256}</p>
+                    )}
+                    {batch.failure_category === 'deletion_limit_exceeded' && (
+                      <p className="text-amber-900 dark:text-amber-200">删除候选表数超过上限，已暂停交付。请核对范围和清单。</p>
+                    )}
+                    {[
+                      { label: '变更表', tables: batch.changed_tables },
+                      { label: '删除候选', tables: batch.deletion_candidates },
+                    ].map(({ label, tables }) => tables && tables.length > 0 && (
+                      <details key={label}>
+                        <summary className="cursor-pointer text-[var(--accent)]">{label}（{tables.length}）</summary>
+                        <ul className="max-h-44 overflow-auto font-mono">
+                          {tables.map((table) => <li key={table}>{table}</li>)}
+                        </ul>
+                      </details>
+                    ))}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px] text-[var(--muted)]">
@@ -650,7 +829,7 @@ export function DtbPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
                   <button
                     type="button"
                     data-testid="btn-dtb-prev-page"
-                    disabled={page <= 1}
+                    disabled={busy || page <= 1}
                     onClick={() => setPage((p) => Math.max(1, p - 1))}
                     className="rounded-lg border border-[var(--line)] px-2.5 py-1 hover:bg-[var(--hover)] disabled:opacity-50"
                   >
@@ -659,7 +838,7 @@ export function DtbPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
                   <button
                     type="button"
                     data-testid="btn-dtb-next-page"
-                    disabled={page >= totalPages}
+                    disabled={busy || page >= totalPages}
                     onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
                     className="rounded-lg border border-[var(--line)] px-2.5 py-1 hover:bg-[var(--hover)] disabled:opacity-50"
                   >
@@ -669,7 +848,7 @@ export function DtbPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
               </div>
             )}
           </div>
-        )}
+        ))}
       </section>
     </div>
   );

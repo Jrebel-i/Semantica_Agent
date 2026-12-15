@@ -45,7 +45,7 @@ from semantica_agent.modules.semantics.models import (
     ZoneCDraft,
     ZoneCFile,
 )
-from semantica_agent.modules.warehouse.models import DtbPullBatch
+from semantica_agent.modules.warehouse.usecases import _resolve_target_succeeded_batch
 
 ALLOWED_PROPOSAL_SOURCES = frozenset(
     {"conversation", "coldstart", "correction", "gaps", "manual", "b_zone_alignment"}
@@ -470,14 +470,7 @@ def _resolve_frozen_project_context(session: Session, project: Project) -> dict[
     if project.project_type == "knowledge_only":
         b_snapshot_ref: str | None = None
     else:
-        b_batch = session.scalar(
-            select(DtbPullBatch)
-            .where(
-                DtbPullBatch.project_id == project.project_id,
-                DtbPullBatch.status == "succeeded",
-            )
-            .order_by(DtbPullBatch.created_at.desc(), DtbPullBatch.batch_id.desc())
-        )
+        b_batch = _resolve_target_succeeded_batch(session, project.project_id, None)
         b_snapshot_ref = b_batch.batch_id if b_batch is not None else "b_snap_empty"
 
     cfg = session.scalar(

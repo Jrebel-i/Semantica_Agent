@@ -19,6 +19,7 @@ from semantica_agent.modules.warehouse.usecases import (
     ZoneBCatalogTreeData,
     ZoneBLineageGraphData,
     ZoneBTableDetailData,
+    confirm_import,
     get_dtb_pull_overview,
     get_zone_b_catalog_tree,
     get_zone_b_lineage_graph,
@@ -248,6 +249,32 @@ def get_project_zone_b_lineage_graph(
         code="OK",
         message="success",
         request_id=get_request_id(request),
+        trace_id=get_trace_id(request),
+        data=data,
+    )
+
+
+@router.post(
+    "/api/v1/builds/{project_id}/dtb-pull/batches/{batch_id}/confirm-import",
+    response_model=ApiEnvelope[DtbPullBatchItem],
+)
+def confirm_dtb_import(
+    request: Request, project_id: str, batch_id: str
+) -> ApiEnvelope[DtbPullBatchItem]:
+    """Check the independent delivery before enqueueing the S07 candidate."""
+    request_id = get_request_id(request)
+    data = confirm_import(
+        request.app.state.engine,
+        request.app.state.settings,
+        project_id,
+        batch_id,
+        actor=_require_actor(request),
+        request_id=request_id,
+    )
+    return make_envelope(
+        code="OK",
+        message="verified",
+        request_id=request_id,
         trace_id=get_trace_id(request),
         data=data,
     )

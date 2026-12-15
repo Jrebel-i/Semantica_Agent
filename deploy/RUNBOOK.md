@@ -130,3 +130,10 @@ kubectl --context "<test-cluster-context>" -n semantica-agent-test rollout statu
 迁移前暂停新上传并排空旧版迁移任务。0023 会清除未经过只读交付核对的同步指针，保留原文、生成检查点和原先指针所指的版本。旧进程如果在迁移后仍尝试直接写入已同步状态，数据库约束会拒绝该事务。切换完成后检查并重试中断的任务。
 
 在文档阅读器选择待重新核验的版本，执行“重新核验并暂存”。系统复用生成结果，重新调用独立核验模型。新版本有警告或失败时，可先选中原先通过的版本完成核验与交付。按上文第 3、4 步导入并核对清单。旧版恢复不会覆盖新版的警告或失败状态。只有收到交付确认的版本可供后续构建选用，生效版本由 S07 发布链路提供。
+
+## 8. B 区批次只读交付
+
+1. 沿用第 7 节的共享 PVC 和 `ZONE_A_STORAGE=pvc`。带外预建卷内 `zone_b` 子目录，属主 10003、组 10001、权限 0750。存储须支持同目录原子重命名与目录 fsync。预建禁用令牌挂载的 `semantica-zone-b-importer` ServiceAccount，及只含 `SEMANTICA_DATABASE_URL` 的 `semantica-zone-b-reader` Secret。数据库账号仅授予 `projects`、`dtb_pull_configs`、`dtb_pull_batches`、`zone_b_table_snapshots` 的查询权。限制可创建 Job 的身份。B 区导入作业仅以可写方式挂载该子目录，API 和 worker 保持全卷只读。
+2. 从本次发布渲染的 `k8s/zone-b-import-job.yaml` 复制一份，核对命名空间、镜像摘要。将 args 依次替换为成功且处于 `staged_readonly` 的项目编号、批次编号和 `manifest_sha256`。由发布身份执行 `kubectl --context "$CLUSTER_CONTEXT" -n "$APP_NAMESPACE" create -f "$IMPORT_JOB_FILE"`，留存作业输出的批次和摘要。等价独立入口为 `python -m semantica_agent.modules.warehouse.snapshot_store PROJECT_ID BATCH_ID MANIFEST_SHA256`。作业不执行 B3，不持有拉取凭据，也不修改数据库。
+3. 核对作业成功且摘要相同后，具备 `builds:manage` 权限的维护者向 `POST /api/v1/builds/{project_id}/dtb-pull/batches/{batch_id}/confirm-import` 发送空请求。检查只读端核验结果、候选构建状态和任务编号。另在 S07 确认生效版本。旧批次无清单时需重新拉取。
+4. 测试环境从 API、worker 验证无法在子目录写入，跨节点核对 `zone_b/<manifest_sha256>/manifest.json` 和表文件。文件名前缀是完整三段表名 UTF-8 字节的 SHA-256。导入中断后用原参数重放，已交付目录仅复核。确认导入作业均已退出后可清理其未发布的隐藏临时目录。遇到冲突保留现场，核对暂存记录与卷备份，禁止覆盖历史快照。

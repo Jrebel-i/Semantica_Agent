@@ -6371,6 +6371,17 @@
             "title": "Batch Id",
             "type": "string"
           },
+          "build_job_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Build Job Id"
+          },
           "build_status": {
             "title": "Build Status",
             "type": "string"
@@ -6386,6 +6397,13 @@
             "title": "Changed Table Count",
             "type": "integer"
           },
+          "changed_tables": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Changed Tables",
+            "type": "array"
+          },
           "current_stage": {
             "title": "Current Stage",
             "type": "string"
@@ -6393,6 +6411,13 @@
           "deadline_at_utc": {
             "title": "Deadline At Utc",
             "type": "string"
+          },
+          "deletion_candidates": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Deletion Candidates",
+            "type": "array"
           },
           "deletion_inference_allowed": {
             "title": "Deletion Inference Allowed",
@@ -6460,6 +6485,17 @@
           },
           "integrity_checks": {
             "$ref": "#/components/schemas/DtbIntegrityChecks"
+          },
+          "manifest_sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Manifest Sha256"
           },
           "project_id": {
             "title": "Project Id",
@@ -6691,6 +6727,11 @@
             "title": "Include Lineage",
             "type": "boolean"
           },
+          "max_deletions": {
+            "default": 0,
+            "title": "Max Deletions",
+            "type": "integer"
+          },
           "next_trigger_at_utc": {
             "anyOf": [
               {
@@ -6720,6 +6761,11 @@
               }
             ],
             "title": "Pull Key Masked"
+          },
+          "scope_approval_required": {
+            "default": false,
+            "title": "Scope Approval Required",
+            "type": "boolean"
           },
           "scope_hash": {
             "title": "Scope Hash",
@@ -11273,6 +11319,11 @@
             "title": "Catalog Whitelist",
             "type": "array"
           },
+          "confirm_scope_change": {
+            "default": false,
+            "title": "Confirm Scope Change",
+            "type": "boolean"
+          },
           "cron_expr": {
             "default": "0 2 * * *",
             "maxLength": 64,
@@ -11301,6 +11352,12 @@
             "default": true,
             "title": "Include Lineage",
             "type": "boolean"
+          },
+          "max_deletions": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Max Deletions",
+            "type": "integer"
           },
           "sync_dim_index": {
             "default": false,
@@ -16555,6 +16612,58 @@
           }
         },
         "summary": "Get Project Dtb Pull",
+        "tags": [
+          "zone-b-dtb-pull"
+        ]
+      }
+    },
+    "/api/v1/builds/{project_id}/dtb-pull/batches/{batch_id}/confirm-import": {
+      "post": {
+        "description": "Check the independent delivery before enqueueing the S07 candidate.",
+        "operationId": "confirm_dtb_import_api_v1_builds__project_id__dtb_pull_batches__batch_id__confirm_import_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "batch_id",
+            "required": true,
+            "schema": {
+              "title": "Batch Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_DtbPullBatchItem_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Confirm Dtb Import",
         "tags": [
           "zone-b-dtb-pull"
         ]

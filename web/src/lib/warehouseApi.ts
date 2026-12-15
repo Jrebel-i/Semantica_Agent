@@ -59,6 +59,16 @@ export async function triggerDtbPull(
   );
 }
 
+export async function confirmDtbPullImport(
+  projectId: string,
+  batchId: string,
+): Promise<ApiResult<DtbPullBatchItem>> {
+  return apiRequest<DtbPullBatchItem>(
+    `/api/v1/builds/${encodeURIComponent(projectId)}/dtb-pull/batches/${encodeURIComponent(batchId)}/confirm-import`,
+    { method: 'POST' },
+  );
+}
+
 export async function resumeDtbPullBatch(
   projectId: string,
   batchId: string,

@@ -420,6 +420,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/builds/{project_id}/dtb-pull/batches/{batch_id}/confirm-import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Confirm Dtb Import
+         * @description Check the independent delivery before enqueueing the S07 candidate.
+         */
+        post: operations["confirm_dtb_import_api_v1_builds__project_id__dtb_pull_batches__batch_id__confirm_import_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/builds/{project_id}/dtb-pull/batches/{batch_id}/resume": {
         parameters: {
             query?: never;
@@ -3861,16 +3881,22 @@ export interface components {
         DtbPullBatchItem: {
             /** Batch Id */
             batch_id: string;
+            /** Build Job Id */
+            build_job_id?: string | null;
             /** Build Status */
             build_status: string;
             /** Catalog Whitelist */
             catalog_whitelist?: string[];
             /** Changed Table Count */
             changed_table_count: number;
+            /** Changed Tables */
+            changed_tables?: string[];
             /** Current Stage */
             current_stage: string;
             /** Deadline At Utc */
             deadline_at_utc: string;
+            /** Deletion Candidates */
+            deletion_candidates?: string[];
             /** Deletion Inference Allowed */
             deletion_inference_allowed: boolean;
             /** Error Code */
@@ -3889,6 +3915,8 @@ export interface components {
              */
             include_lineage: boolean;
             integrity_checks: components["schemas"]["DtbIntegrityChecks"];
+            /** Manifest Sha256 */
+            manifest_sha256?: string | null;
             /** Project Id */
             project_id: string;
             /** Scope Changed */
@@ -3958,6 +3986,11 @@ export interface components {
             gateway_base_url: string;
             /** Include Lineage */
             include_lineage: boolean;
+            /**
+             * Max Deletions
+             * @default 0
+             */
+            max_deletions: number;
             /** Next Trigger At Utc */
             next_trigger_at_utc?: string | null;
             /** Project Id */
@@ -3966,6 +3999,11 @@ export interface components {
             pull_key_bound: boolean;
             /** Pull Key Masked */
             pull_key_masked?: string | null;
+            /**
+             * Scope Approval Required
+             * @default false
+             */
+            scope_approval_required: boolean;
             /** Scope Hash */
             scope_hash: string;
             /** Sync Dim Index */
@@ -5756,6 +5794,11 @@ export interface components {
             /** Catalog Whitelist */
             catalog_whitelist: string[];
             /**
+             * Confirm Scope Change
+             * @default false
+             */
+            confirm_scope_change: boolean;
+            /**
              * Cron Expr
              * @default 0 2 * * *
              */
@@ -5772,6 +5815,11 @@ export interface components {
              * @default true
              */
             include_lineage: boolean;
+            /**
+             * Max Deletions
+             * @default 0
+             */
+            max_deletions: number;
             /**
              * Sync Dim Index
              * @default false
@@ -8154,6 +8202,38 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_DtbPullOverviewData_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    confirm_dtb_import_api_v1_builds__project_id__dtb_pull_batches__batch_id__confirm_import_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                batch_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_DtbPullBatchItem_"];
                 };
             };
             /** @description Validation Error */
