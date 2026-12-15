@@ -5,8 +5,8 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import os
-import shutil
 import subprocess
+import tempfile
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -94,6 +94,7 @@ class ZoneCGitAdapter:
         *,
         check: bool = True,
         binary: bool = False,
+        index: str | None = None,
         author_name: str = "Semantica Bot",
         author_email: str = "semantica-bot@local.invalid",
     ) -> subprocess.CompletedProcess[bytes] | subprocess.CompletedProcess[str]:
@@ -115,7 +116,7 @@ class ZoneCGitAdapter:
         ]
         res = subprocess.run(
             cmd,
-            env=self._base_env(),
+            env={**self._base_env(), **({"GIT_INDEX_FILE": index} if index else {})},
             capture_output=True,
             text=not binary,
             check=False,
@@ -270,20 +271,23 @@ class ZoneCGitAdapter:
         target.parent.mkdir(parents=True, exist_ok=True)
         return target
 
-    def _cleanup_failed_staging(self, parent_sha: str | None) -> None:
-        if parent_sha is not None:
-            self._run_git(["reset", "--hard", parent_sha], check=False)
-            self._run_git(["clean", "-fd", "--", "c_zone"], check=False)
-        else:
-            self._run_git(["rm", "-rf", "--cached", "--ignore-unmatch", "."], check=False)
-            c_zone_dir = self.repo_dir / "c_zone"
-            if c_zone_dir.exists():
-                shutil.rmtree(c_zone_dir, ignore_errors=True)
+    def has_verified_parent(self, parent, reviewed, baseline):
+        if not parent:
+            return not baseline and reviewed == "empty_tree"
+        if (
+            reviewed != "empty_tree"
+            and self._run_git(
+                ["merge-base", "--is-ancestor", reviewed, parent], check=False
+            ).returncode
+        ):
+            return False
+        return self.read_tree(parent) == baseline
 
     def commit_files_atomically(
         self,
         *,
         files: list[tuple[str, str]],
+        expected_head: str | None = None,
         commit_message: str,
         trailers: dict[str, str],
         author_name: str = "Semantica Bot",
@@ -305,32 +309,40 @@ class ZoneCGitAdapter:
             msg_lines.append(f"{key}: {val}")
         full_msg = "\n".join(msg_lines)
 
-        try:
-            git_rel_paths: list[str] = []
-            for file_path, content in files:
+        if expected_head and expected_head != (parent_sha or "empty_tree"):
+            raise AppError(status_code=409, code="BASE_COMMIT_STALE", message="Git 基准已变化")
+        # An isolated index excludes files left staged by an interrupted worker.
+        with tempfile.TemporaryDirectory(dir=self.repo_dir / ".git") as temp:
+            index = str(Path(temp) / "index")
+            self._run_git(["read-tree", parent_sha or "--empty"], index=index)
+            paths = []
+            staged = []
+            for n, (file_path, content) in enumerate(files):
                 target = self._safe_target_path(file_path)
-                target.write_text(content, encoding="utf-8")
-                git_rel_paths.append(f":(literal)c_zone/{validate_zone_c_path(file_path)}")
-
-            self._run_git(["add", "--", *git_rel_paths], check=True)
-            self._run_git(
-                # A killed worker can leave other paths staged in the shared index.
-                ["commit", "--only", "-m", full_msg, "--", *git_rel_paths],
-                check=True,
+                source = Path(temp) / str(n)
+                source.write_bytes(content.encode())
+                staged.append((target, source))
+                blob = str(self._run_git(["hash-object", "-w", "--", str(source)]).stdout).strip()
+                path = "c_zone/" + validate_zone_c_path(file_path)
+                paths.append(":(literal)" + path)
+                self._run_git(
+                    ["update-index", "--add", "--cacheinfo", f"100644,{blob},{path}"], index=index
+                )
+            tree = str(self._run_git(["write-tree"], index=index).stdout).strip()
+            parents = ["-p", parent_sha] if parent_sha else []
+            result = self._run_git(
+                ["commit-tree", tree, *parents, "-m", full_msg],
                 author_name=author_name,
                 author_email=author_email,
             )
-        except Exception:
-            self._cleanup_failed_staging(parent_sha)
-            raise
-
-        new_sha = self.get_head_sha()
-        if new_sha is None:
-            raise AppError(
-                status_code=500,
-                code="GIT_COMMIT_FAILED",
-                message="Git commit finished without readable HEAD SHA",
-            )
+            new_sha = str(result.stdout).strip()
+            if self._run_git(
+                ["update-ref", "HEAD", new_sha, parent_sha or "0" * 40], check=False
+            ).returncode:
+                raise AppError(status_code=409, code="BASE_COMMIT_STALE", message="Git 基准已变化")
+            for target, source in staged:
+                source.replace(target)
+            self._run_git(["reset", "-q", new_sha, "--", *paths])
         return new_sha, parent_sha
 
     def read_tree(self, commit_sha: str) -> dict[str, str]:

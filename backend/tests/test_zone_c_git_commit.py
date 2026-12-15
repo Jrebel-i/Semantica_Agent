@@ -1028,3 +1028,182 @@ def test_manual_concurrent_patch_returns_conflict(manual_revision, monkeypatch):
     assert (winner.status_code, loser.status_code) == (200, 409)
     assert loser.json()["code"] == "REVISION_CONFLICT"
     assert client.get(url).json()["data"]["current_revision"] == 2
+
+
+def _independent_draft(client):
+    response = client.post(
+        f"{ZONE}/drafts",
+        json={
+            "file_path": "ontology/shop.yaml",
+            "operation": "create",
+            "yaml_content": """layer: ontology
+template_version: 3
+concepts:
+  - ref: concept:shop__region
+    concept_type: ValueType
+    display_name: 门店区域
+    description: 门店区域
+    extends: String
+    origin: manual
+""",
+        },
+    )
+    assert response.status_code == 201, response.text
+    return response.json()["data"]
+
+
+@pytest.mark.parametrize("mode", ["approve", "commit", "recover"])
+def test_independent_approval_keeps_reviewed_base_and_actual_parent(manual_revision, mode):
+    client, settings, draft = manual_revision
+    repo = _manual_repo(settings)
+    before = repo.get_head_sha()
+    other = _approve_manual(client, _independent_draft(client))
+    if mode != "approve":
+        payload = _approve_manual(client, draft)
+    result = client.put(f"{ZONE}/files", json=other)
+    assert result.status_code == 200, result.text
+    parent = repo.get_head_sha()
+    assert parent != before
+    if mode == "approve":
+        payload = _approve_manual(client, draft)
+    target = {"proposal_id": draft["proposal_id"], "revision": 1}
+    if mode == "recover":
+        _interrupt_commit(client, settings, target)
+    result = client.put(f"{ZONE}/files", json=payload)
+    assert result.status_code == 200, result.text
+    run = client.post(f"{ZONE}/commits", json=target).json()["data"]
+    assert run["base_c_commit"] == before and run["parent_commit_sha"] == parent
+    assert repo.inspect_head_commit().parent_sha == parent
+    assert run["recovered_from_git"] == (mode == "recover")
+    assert _git_count(repo.repo_dir) == 3
+
+
+@pytest.mark.parametrize("direction", ["source", "consumer"])
+def test_other_path_does_not_hide_a_dependency_change(manual_revision, direction):
+    client, settings, draft = manual_revision
+    related = client.post(
+        f"{ZONE}/drafts",
+        json={
+            "file_path": "ontology/shop.yaml",
+            "operation": "create",
+            "yaml_content": """layer: ontology
+template_version: 3
+concepts:
+  - ref: concept:shop__region
+    concept_type: ValueType
+    display_name: 门店区域
+    description: 门店区域
+    extends: String
+    origin: manual
+rules:
+  - ref: rule:shop__issuer
+    display_name: 票务归属
+    description: 按出票方航司归属
+    concept_refs: ['concept:air__plating_carrier']
+""",
+        },
+    )
+    assert related.status_code == 201, related.text
+    air = _approve_manual(client, draft)
+    shop = _approve_manual(client, related.json()["data"])
+    first, second = (air, shop) if direction == "source" else (shop, air)
+    assert client.put(f"{ZONE}/files", json=first).status_code == 200
+    rejected = client.put(f"{ZONE}/files", json=second)
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["code"] == "BASE_COMMIT_STALE"
+    assert _git_count(_manual_repo(settings).repo_dir) == 2
+
+
+def test_frozen_evidence_must_match_the_approved_digest(manual_revision):
+    client, settings, draft = manual_revision
+    payload = _approve_manual(client, draft)
+    with create_session_factory(client.app.state.engine)() as db:
+        rev = db.query(DistillationRevision).filter_by(proposal_id=draft["proposal_id"]).one()
+        rev.decision_rationale = "审批后修改"
+        db.commit()
+    rejected = client.put(f"{ZONE}/files", json=payload)
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["code"] == "EVIDENCE_HASH_MISMATCH"
+    assert _git_count(_manual_repo(settings).repo_dir) == 1
+
+
+def test_compare_and_swap_rejects_a_late_head_change(manual_revision, monkeypatch):
+    client, settings, draft = manual_revision
+    payload = _approve_manual(client, draft)
+    repo = _manual_repo(settings)
+    run = ZoneCGitAdapter._run_git
+    raced = []
+
+    def advance(self, args, **kwargs):
+        if args[0] == "update-ref" and not raced:
+            run(self, ["commit", "--allow-empty", "-m", "Concurrent edit"])
+            raced.append(repo.get_head_sha())
+        return run(self, args, **kwargs)
+
+    monkeypatch.setattr(ZoneCGitAdapter, "_run_git", advance)
+    result = client.put(f"{ZONE}/files", json=payload)
+    assert result.status_code == 409, result.text
+    assert raced == [repo.get_head_sha()]
+    assert _git_count(repo.repo_dir) == 2
+    assert repo.get_file_content_at_head(draft["file_path"]) != payload["yaml_content"]
+    path = repo.repo_dir / "c_zone" / draft["file_path"]
+    assert path.read_text() == repo.get_file_content_at_head(draft["file_path"])
+
+
+def test_broken_path_baseline_rejects_approval(manual_revision):
+    client, _, draft = manual_revision
+    with create_session_factory(client.app.state.engine)() as db:
+        rev = db.query(DistillationRevision).filter_by(proposal_id=draft["proposal_id"]).one()
+        manifest = rev.manifest_sha256
+        rev.base_commits_json = "broken"
+        db.commit()
+    result = client.post(
+        f"{ITEMS}/{draft['proposal_id']}/decide",
+        json=dict(action="approve", expected_revision=1, expected_manifest_sha256=manifest),
+    )
+    assert result.status_code == 409, result.text
+
+
+def test_reconcile_pre_upgrade_interruption_with_exact_parent(manual_revision):
+    client, settings, draft = manual_revision
+    payload = _approve_manual(client, draft)
+    target = dict(proposal_id=draft["proposal_id"], revision=1)
+    repo = _manual_repo(settings)
+    with create_session_factory(client.app.state.engine)() as db:
+        rev = db.query(DistillationRevision).filter_by(**target).one()
+        summary = json.loads(rev.impact_summary_json)
+        summary.pop("review_dependencies")
+        rev.impact_summary_json = json.dumps(summary)
+        rev.evidence_sha256 = review._compute_evidence_sha256(
+            impact_summary=summary,
+            base_c_commit=rev.base_c_commit,
+            a_snapshot_ref=rev.a_snapshot_ref,
+            b_snapshot_ref=rev.b_snapshot_ref,
+            config_version=rev.config_version,
+            evidence_refs=[],
+            evidence_items=[],
+            pending_items=[],
+            conflicts=[],
+            field_pairs=[],
+            ambiguous_candidates=[],
+            clarifications={},
+            decision_rationale="",
+        )
+        db.query(DistillationDecision).filter_by(
+            **target
+        ).one().evidence_sha256 = rev.evidence_sha256
+        sha, _ = repo.commit_files_atomically(
+            files=[(payload["file_path"], payload["yaml_content"])],
+            commit_message="Approved",
+            trailers={
+                "Semantica-Project": "proj_air",
+                "Semantica-Proposal": draft["proposal_id"],
+                "Semantica-Revision": "1",
+                "Semantica-Manifest-SHA256": rev.manifest_sha256,
+                "Semantica-Evidence-SHA256": rev.evidence_sha256,
+            },
+        )
+        db.commit()
+    result = client.post(f"{ZONE}/commits/reconcile", json=target)
+    assert result.status_code == 200, result.text
+    assert result.json()["data"]["commit_sha"] == sha

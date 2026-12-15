@@ -8,8 +8,9 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from semantica_agent.config import Settings
+from semantica_agent.core.errors import AppError
 from semantica_agent.modules.distillation.models import DistillationRevision
-from semantica_agent.modules.distillation.usecases import _compute_evidence_sha256, _zone_a_anchors
+from semantica_agent.modules.distillation.usecases import _zone_a_anchors, verify_review_evidence
 from semantica_agent.modules.documents import snapshots
 from semantica_agent.modules.documents.models import ZoneADocument, ZoneASnapshotEvent
 from semantica_agent.modules.documents.parser import PARSER_VERSION
@@ -290,21 +291,10 @@ def _reviewed_links(session, project_id, view, assets, allow_stale):
             raise ValueError("Missing review")
         items = json.loads(rev.evidence_items_json)
         refs, conflicts = json.loads(rev.evidence_refs_json), json.loads(rev.conflicts_json)
-        digest = _compute_evidence_sha256(
-            a_snapshot_ref=rev.a_snapshot_ref,
-            b_snapshot_ref=rev.b_snapshot_ref,
-            config_version=rev.config_version,
-            evidence_items=items,
-            evidence_refs=refs,
-            conflicts=conflicts,
-            pending_items=json.loads(rev.pending_items_json),
-            field_pairs=json.loads(rev.field_pairs_json),
-            ambiguous_candidates=json.loads(rev.ambiguous_candidates_json),
-            clarifications=json.loads(rev.clarifications_json),
-            decision_rationale=rev.decision_rationale,
-        )
-        if digest != rev.evidence_sha256:
-            raise ValueError("Damaged review evidence")
+        try:
+            verify_review_evidence(rev)
+        except AppError as exc:
+            raise ValueError("Damaged review evidence") from exc
         anchors = _zone_a_anchors(refs, items, conflicts)
         view["reviews"][path] = dict(
             commit=commit.commit_sha,

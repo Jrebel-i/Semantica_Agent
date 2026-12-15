@@ -394,6 +394,8 @@ def _compute_manifest_sha256(files: list[dict[str, Any]]) -> str:
 
 def _compute_evidence_sha256(
     *,
+    impact_summary: dict,
+    base_c_commit: str,
     a_snapshot_ref: str | None,
     b_snapshot_ref: str | None,
     config_version: int | None,
@@ -407,6 +409,11 @@ def _compute_evidence_sha256(
     decision_rationale: str,
 ) -> str:
     payload = {
+        **(
+            {"review": impact_summary, "base": base_c_commit}
+            if "review_dependencies" in impact_summary
+            else {}
+        ),
         "a_snapshot_ref": a_snapshot_ref,
         "b_snapshot_ref": b_snapshot_ref,
         "config_version": config_version,
@@ -421,6 +428,54 @@ def _compute_evidence_sha256(
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def reviewed_files(rev: DistillationRevision):
+    try:
+        files = json.loads(rev.files_json)
+        bases = json.loads(rev.base_commits_json)
+        if (
+            isinstance(files, list)
+            and isinstance(bases, dict)
+            and len(files) == len(bases)
+            and bases == {f["file_path"]: f["base_commit"] for f in files}
+            and frozen_manifest_matches(files, rev.manifest_sha256)
+        ):
+            return files, bases
+    except (ValueError, TypeError, KeyError, AttributeError):
+        pass
+    raise AppError(
+        status_code=409, code="MANIFEST_HASH_MISMATCH", message="文件或路径基准无法核验，请重新审校"
+    )
+
+
+def verify_review_evidence(rev: DistillationRevision) -> dict:
+    try:
+        impact = json.loads(rev.impact_summary_json)
+        actual = _compute_evidence_sha256(
+            impact_summary=impact,
+            base_c_commit=rev.base_c_commit,
+            a_snapshot_ref=rev.a_snapshot_ref,
+            b_snapshot_ref=rev.b_snapshot_ref,
+            config_version=rev.config_version,
+            evidence_refs=json.loads(rev.evidence_refs_json),
+            evidence_items=json.loads(rev.evidence_items_json),
+            pending_items=json.loads(rev.pending_items_json),
+            conflicts=json.loads(rev.conflicts_json),
+            field_pairs=json.loads(rev.field_pairs_json),
+            ambiguous_candidates=json.loads(rev.ambiguous_candidates_json),
+            clarifications=json.loads(rev.clarifications_json),
+            decision_rationale=rev.decision_rationale,
+        )
+        if isinstance(impact, dict) and actual == rev.evidence_sha256:
+            return impact
+    except (ValueError, TypeError, AttributeError):
+        pass
+    raise AppError(
+        status_code=409,
+        code="EVIDENCE_HASH_MISMATCH",
+        message="证据或审校基准无法核验，请保存新修订后重新审校",
+    )
 
 
 def _compute_evidence_fingerprint(
@@ -967,6 +1022,8 @@ def register_manual_zone_c_draft_proposal(
     impact_summary = overlay_res.impact_summary if overlay_res.valid else {}
     affected_metrics = list(impact_summary.get("affected_metrics") or [])
     evidence_sha256 = _compute_evidence_sha256(
+        impact_summary=impact_summary,
+        base_c_commit=ctx["base_c_commit"],
         a_snapshot_ref=ctx["a_snapshot_ref"],
         b_snapshot_ref=ctx["b_snapshot_ref"],
         config_version=ctx["config_version"],
@@ -1223,6 +1280,8 @@ def _create_frozen_proposal_record(
 ) -> DistillationProposalDetail:
     ctx = _resolve_frozen_project_context(session, project)
     evidence_sha256 = _compute_evidence_sha256(
+        impact_summary=impact_summary,
+        base_c_commit=ctx["base_c_commit"],
         a_snapshot_ref=ctx["a_snapshot_ref"],
         b_snapshot_ref=ctx["b_snapshot_ref"],
         config_version=ctx["config_version"],
@@ -1600,6 +1659,8 @@ def patch_distillation_draft(
         if anchors and anchors == _zone_a_anchors(old_refs, old_items, old_conflicts):
             ctx["a_snapshot_ref"] = current_rev.a_snapshot_ref
         evidence_sha256 = _compute_evidence_sha256(
+            impact_summary=impact_summary,
+            base_c_commit=ctx["base_c_commit"],
             a_snapshot_ref=ctx["a_snapshot_ref"],
             b_snapshot_ref=ctx["b_snapshot_ref"],
             config_version=ctx["config_version"],
@@ -1825,17 +1886,8 @@ def decide_distillation_item(
                 )
 
             live_ctx = _resolve_frozen_project_context(session, project)
-            if live_ctx["base_c_commit"] != current_rev.base_c_commit:
-                raise AppError(
-                    status_code=409,
-                    code="BASE_COMMIT_STALE",
-                    message=(
-                        f"Project Zone C HEAD drifted from '{current_rev.base_c_commit}' "
-                        f"to '{live_ctx['base_c_commit']}'"
-                    ),
-                )
-
-            recorded_base_commits = _parse_json_dict(current_rev.base_commits_json)
+            reviewed = verify_review_evidence(current_rev)
+            raw_files, recorded_base_commits = reviewed_files(current_rev)
             if recorded_base_commits:
                 current_files = {
                     row.file_path: row.commit_sha
@@ -1917,23 +1969,20 @@ def decide_distillation_item(
             )
 
             # Re-verify full-tree overlay right before recording approval.
-            raw_files = [f for f in _parse_json_list(current_rev.files_json) if isinstance(f, dict)]
+            from semantica_agent.modules.semantics.batch_validator import (
+                matches_review,
+                needs_b_snapshot,
+            )
+
             if (
-                any(f.get("layer") == "mapping" for f in raw_files)
-                and live_ctx["b_snapshot_ref"] != current_rev.b_snapshot_ref
-            ):
+                needs_b_snapshot(reviewed) or any(f.get("layer") == "mapping" for f in raw_files)
+            ) and live_ctx["b_snapshot_ref"] != current_rev.b_snapshot_ref:
                 raise AppError(
                     status_code=409,
                     code="MAPPING_VERSION_STALE",
-                    message="B1 快照已变化，请更新映射修订后再审批",
+                    message="B1 快照已变化，请更新关联依据后再审批",
                 )
-            if not frozen_manifest_matches(raw_files, current_rev.manifest_sha256):
-                raise AppError(
-                    status_code=409,
-                    code="MANIFEST_HASH_MISMATCH",
-                    message="Frozen file contents differ from the reviewed manifest",
-                )
-            _validate_and_prepare_files(
+            _, _, manifest, live_impact = _validate_and_prepare_files(
                 session=session,
                 project=project,
                 file_inputs=[
@@ -1946,6 +1995,12 @@ def decide_distillation_item(
                 ],
             )
 
+            if manifest != current_rev.manifest_sha256 or not matches_review(reviewed, live_impact):
+                raise AppError(
+                    status_code=409,
+                    code="BASE_COMMIT_STALE",
+                    message="文件、关联依赖或影响范围已变化，请重新审校",
+                )
             proposal.status = "approved"
             proposal.approved_revision = proposal.current_revision
             proposal.approved_by_user_id = actor.user.user_id

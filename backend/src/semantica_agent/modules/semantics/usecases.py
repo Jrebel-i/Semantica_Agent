@@ -37,7 +37,6 @@ from semantica_agent.modules.semantics.batch_validator import (
     BaselineFileRecord,
     BatchFileChangeInput,
     compute_manifest_sha256_v1,
-    frozen_manifest_matches,
     parse_doc_safely,
     validate_zone_c_batch_overlay,
 )
@@ -2120,10 +2119,13 @@ def _execute_reconcile_or_commit(
             )
             from semantica_agent.modules.distillation.usecases import (
                 _compute_blocking_counts,
+                _load_baseline_file_records,
                 _require_fresh_zone_a_evidence,
                 _revision_ambiguities,
                 _revision_clarifications,
                 _revision_evidence_refs,
+                reviewed_files,
+                verify_review_evidence,
             )
 
             proposal = session.scalar(
@@ -2151,7 +2153,7 @@ def _execute_reconcile_or_commit(
                     message=f"Revision {revision} not found on proposal '{proposal_id}'",
                 )
 
-            raw_files = json.loads(rev.files_json or "[]")
+            raw_files, recorded_base_commits = reviewed_files(rev)
             if single_file is not None:
                 if len(raw_files) > 1:
                     raise AppError(
@@ -2255,8 +2257,11 @@ def _execute_reconcile_or_commit(
                     )
 
             if (
-                not frozen_manifest_matches(raw_files, rev.manifest_sha256)
-                or approve_decision.manifest_sha256 != rev.manifest_sha256
+                approve_decision.manifest_sha256 != rev.manifest_sha256
+                or approve_decision.base_c_commit != rev.base_c_commit
+                or approve_decision.base_commits_json != rev.base_commits_json
+                or approve_decision.evidence_sha256 != rev.evidence_sha256
+                or approve_decision.project_id != project_id
                 or (
                     expected_manifest_sha256 is not None
                     and expected_manifest_sha256 != rev.manifest_sha256
@@ -2301,13 +2306,41 @@ def _execute_reconcile_or_commit(
                 or f"Apply approved {proposal_id} rev {revision}"
             )[:240]
 
+            from .batch_validator import matches_review, needs_b_snapshot
+
+            frozen = verify_review_evidence(rev)
+            baseline_map = _load_baseline_file_records(session, project_id)
+            overlay_res = validate_zone_c_batch_overlay(
+                baseline_files=baseline_map,
+                project_type=project.project_type,
+                changes=[
+                    BatchFileChangeInput(
+                        file_path=str(rf["file_path"]),
+                        operation=str(rf.get("operation", "update")),
+                        yaml_content=str(rf["yaml_content"]),
+                    )
+                    for rf in raw_files
+                ],
+            )
+            expected_parent = project.git_head or None
+            baseline_tree = {path: r.yaml_content for path, r in baseline_map.items()}
+            parent_verified = git_adapter.has_verified_parent(
+                expected_parent, rev.base_c_commit, baseline_tree
+            )
+            dependencies_current = overlay_res.valid and matches_review(
+                frozen, overlay_res.impact_summary
+            )
+            safe_overlay = (
+                parent_verified
+                and dependencies_current
+                and overlay_res.manifest_sha256 == rev.manifest_sha256
+            )
             # 1. Pre-crash Git HEAD inspection & exact trailer/parent/path/digest verification
             head_info = git_adapter.inspect_head_commit()
             if head_info is not None and (
                 head_info.trailers.get("Semantica-Proposal") == proposal_id
                 and head_info.trailers.get("Semantica-Revision") == str(revision)
             ):
-                expected_parent = None if rev.base_c_commit == "empty_tree" else rev.base_c_commit
 
                 def _head_matches_expected_blobs() -> bool:
                     if not set(head_info.changed_files.keys()).issubset(expected_files_map.keys()):
@@ -2325,12 +2358,23 @@ def _execute_reconcile_or_commit(
                                 return False
                     return True
 
+                # An interrupted pre-upgrade write cannot be rebased. Match its exact parent.
+                legacy_recovery = (
+                    "review_dependencies" not in frozen
+                    and rev.base_c_commit == (expected_parent or "empty_tree")
+                    and parent_verified
+                    and overlay_res.valid
+                    and overlay_res.manifest_sha256 == rev.manifest_sha256
+                )
                 matches_all = (
                     head_info.trailers.get("Semantica-Project") == project_id
                     and head_info.trailers.get("Semantica-Manifest-SHA256") == rev.manifest_sha256
                     and head_info.trailers.get("Semantica-Evidence-SHA256", "")
                     == (rev.evidence_sha256 or "")
                     and head_info.parent_sha == expected_parent
+                    and (safe_overlay or legacy_recovery)
+                    and git_adapter.read_tree(head_info.commit_sha)
+                    == {**baseline_tree, **{f["file_path"]: f["yaml_content"] for f in raw_files}}
                     and not head_info.has_non_zone_c_changes
                     and _head_matches_expected_blobs()
                 )
@@ -2407,7 +2451,7 @@ def _execute_reconcile_or_commit(
 
             # A completed Git write must still reconcile even if A or B1 changed afterwards.
             _require_fresh_zone_a_evidence(session, project_id, rev, ev_refs, ev_items, conflicts)
-            if any(f.get("layer") == "mapping" for f in raw_files):
+            if needs_b_snapshot(frozen) or any(f.get("layer") == "mapping" for f in raw_files):
                 from semantica_agent.modules.warehouse.usecases import (
                     _resolve_target_succeeded_batch,
                 )
@@ -2423,7 +2467,6 @@ def _execute_reconcile_or_commit(
             # 2. Check separate whole-tree HEAD and per-path baselines
             live_git_head = (head_info.commit_sha if head_info else None) or "empty_tree"
             live_db_head = project.git_head or "empty_tree"
-            recorded_base_commits = json.loads(rev.base_commits_json or "{}")
             live_file_shas = {
                 row.file_path: row.commit_sha
                 for row in session.scalars(
@@ -2445,16 +2488,17 @@ def _execute_reconcile_or_commit(
                         }
                     )
 
-            head_drifted = rev.base_c_commit not in {live_git_head, live_db_head} or (
-                live_db_head != live_git_head and rev.base_c_commit != live_git_head
-            )
-            if head_drifted or drifted_paths:
+            if live_git_head != live_db_head or drifted_paths or not safe_overlay:
                 conflict_details: dict[str, Any] = {
                     "reason": "Baseline commit moved before atomic Git commit executed",
                     "expected_base_c_commit": rev.base_c_commit,
                     "live_git_head": live_git_head,
                     "live_db_head": live_db_head,
                     "drifted_paths": drifted_paths,
+                    "parent_verified": parent_verified,
+                    "dependencies_current": dependencies_current,
+                    "reviewed_dependencies": frozen.get("review_dependencies"),
+                    "live_dependencies": overlay_res.impact_summary.get("review_dependencies"),
                     "preserved_revision": revision,
                 }
                 conflict_json = json.dumps(conflict_details, ensure_ascii=False)
@@ -2559,49 +2603,8 @@ def _execute_reconcile_or_commit(
                     },
                 )
 
-            # 3. Full-tree overlay re-validation before touching Git
-            baseline_rows = session.scalars(
-                select(ZoneCFile).where(ZoneCFile.project_id == project_id)
-            ).all()
-            baseline_map = {
-                r.file_path: BaselineFileRecord(
-                    file_path=r.file_path,
-                    yaml_content=r.yaml_content,
-                    commit_sha=r.commit_sha,
-                    structured_doc=parse_doc_safely(r.yaml_content),
-                )
-                for r in baseline_rows
-            }
-            overlay_res = validate_zone_c_batch_overlay(
-                baseline_files=baseline_map,
-                project_type=project.project_type,
-                changes=[
-                    BatchFileChangeInput(
-                        file_path=str(rf["file_path"]),
-                        operation=str(rf.get("operation", "update")),
-                        yaml_content=str(rf["yaml_content"]),
-                    )
-                    for rf in raw_files
-                ],
-            )
-            if not overlay_res.valid:
-                first_err = overlay_res.issues[0] if overlay_res.issues else None
-                raise AppError(
-                    status_code=422,
-                    code=first_err.code if first_err else "SEMANTIC_SCHEMA_VIOLATION",
-                    message=first_err.message if first_err else "Full-tree batch validation failed",
-                    data={"issues": [i.to_dict() for i in overlay_res.issues]},
-                )
-
-            if overlay_res.manifest_sha256 != rev.manifest_sha256:
-                raise AppError(
-                    status_code=409,
-                    code="MANIFEST_HASH_MISMATCH",
-                    message="Canonical file contents differ from the approved manifest",
-                )
-
-            # 4. Commit atomically into project's real Git repository
             new_sha, parent_sha = git_adapter.commit_files_atomically(
+                expected_head=live_git_head,
                 files=[(f.file_path, f.yaml_content) for f in overlay_res.prepared_files],
                 commit_message=resolved_msg,
                 trailers=_build_git_trailers(

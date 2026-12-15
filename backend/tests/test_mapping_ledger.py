@@ -389,3 +389,30 @@ def test_incomplete_or_non_boolean_predicate_is_rejected(ledger, predicate):
         ),
     )
     assert response.status_code == 422
+
+
+def test_derived_metric_requires_current_physical_evidence(ledger):
+    client, _, uid = ledger
+    path = next(p for p in _air_docs() if p.startswith("semantic"))
+    draft = client.post(
+        ZONE + "/drafts",
+        json=dict(
+            file_path=path,
+            operation="update",
+            yaml_content=_air_docs()[path].replace("当期退票张数率", "退票比率"),
+        ),
+    )
+    assert draft.status_code == 201, draft.text
+    with create_session_factory(client.app.state.engine)() as db:
+        rev = db.scalars(select(DistillationRevision)).one()
+    approved = client.post(
+        f"/api/v1/distillation/proj_air/items/{rev.proposal_id}/decide",
+        json=dict(
+            action="approve", expected_revision=1, expected_manifest_sha256=rev.manifest_sha256
+        ),
+    )
+    assert approved.status_code == 200, approved.text
+    seed_b1(client.app.state.engine, uid, 3)
+    result = client.post(ZONE + "/commits", json=dict(proposal_id=rev.proposal_id, revision=1))
+    assert result.status_code == 409, result.text
+    assert result.json()["code"] == "MAPPING_VERSION_STALE"

@@ -141,6 +141,40 @@ def _own_payload(item: MappingAsset) -> dict[str, Any]:
     return {k: v for k, v in item.payload.items() if k not in children.get(item.kind, ())}
 
 
+def _review_dependencies(items, affected, paths):
+    # Include inputs of downstream consumers as well as direct edits (including deletes).
+    relevant = {ref for ref, item in items.items() if item.file_path in paths or ref in affected}
+    pending = list(relevant)
+    while pending:
+        item = items[pending.pop()]
+        for ref in item.sources:
+            if ref in items and ref not in relevant:
+                relevant.add(ref)
+                pending.append(ref)
+    values = {
+        ref: [items[ref].file_path, items[ref].payload, items[ref].sources]
+        for ref in sorted(relevant)
+    }
+    digest = hashlib.sha256(json.dumps(values, sort_keys=True, separators=(",", ":")).encode())
+    physical = any(
+        items[r].kind in {"mapping", "dataset", "binding", "field", "join", "segment"}
+        for r in relevant
+    )
+    return {"sha256": digest.hexdigest(), "physical": physical}
+
+
+def needs_b_snapshot(summary):
+    return any(d["physical"] for d in summary.get("review_dependencies", []))
+
+
+def matches_review(frozen, current):
+    # Files outside the closure are validated, but not part of the approval.
+    def scope(summary):
+        return {k: v for k, v in summary.items() if k != "unedited_checked_files"}
+
+    return bool(frozen.get("review_dependencies")) and scope(frozen) == scope(current)
+
+
 def _compute_impact_summary(
     *,
     prepared_files: list[PreparedBatchFile],
@@ -194,7 +228,11 @@ def _compute_impact_summary(
                     ),
                 }
 
+    paths = {f.file_path for f in prepared_files}
     return {
+        "review_dependencies": [
+            _review_dependencies(items, affected, paths) for items in (old, new)
+        ],
         "affected_metrics": sorted(ref for ref in affected if ref.startswith("metric:")),
         "affected_entities": sorted(affected),
         "reverse_dependencies": list(reverse.values()),
