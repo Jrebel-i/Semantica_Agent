@@ -14,6 +14,7 @@ function jsonResponse(payload: unknown, status = 200): Response {
 }
 
 const WAREHOUSE_PROJECT: ProjectItem = {
+  storage_backend: 'legacy',
   project_id: 'proj_dw',
   name: '数仓甲',
   description: '',

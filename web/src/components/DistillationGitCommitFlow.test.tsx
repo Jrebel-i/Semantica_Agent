@@ -6,6 +6,7 @@ import type { ProjectItem } from '../lib/projectsApi';
 import { DistillationReviewPanel } from './DistillationReviewPanel';
 
 const WAREHOUSE_PROJECT: ProjectItem = {
+  storage_backend: 'legacy',
   project_id: 'proj_air',
   name: '航旅数仓',
   type: 'warehouse',

@@ -90,3 +90,14 @@ def test_builds_include_worker_and_workbench_consumers():
             ["backend/src/semantica_agent/modules/jobs/business.py"]
         ).backend
     )
+
+
+def test_projects_include_pg_and_legacy_checks():
+    plan = select_tests(["backend/src/semantica_agent/modules/projects/pg_scope.py"])
+    assert not plan.all_backend
+    assert {
+        "tests/test_projects.py",
+        "tests/test_project_pg.py",
+        "tests/test_postgres_projects.py",
+        "tests/test_migrations.py",
+    } <= plan.backend

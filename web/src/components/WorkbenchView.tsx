@@ -70,6 +70,16 @@ interface WorkbenchViewProps {
   onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
 }
 
+function StorageSummary({ project }: { project: ProjectItem | WarehouseOverviewData }) {
+  if (project.storage_backend === 'postgresql') return <>PostgreSQL</>;
+  return (
+    <>
+      Neo4j <span className="break-all font-mono">{project.neo4j_db || '未提供'}</span> ·{' '}
+      Milvus <span className="break-all font-mono">{project.milvus_collection || '未提供'}</span>
+    </>
+  );
+}
+
 export function WorkbenchView({
   route,
   session,
@@ -534,13 +544,9 @@ export function WorkbenchView({
                       {warehouseOverview.default_dialect}
                     </dd>
                   </div>
-                  <div>
-                    <dt className="text-[var(--muted)]">隔离图库</dt>
-                    <dd className="mt-0.5 font-mono">{warehouseOverview.neo4j_db}</dd>
-                  </div>
-                  <div>
-                    <dt className="text-[var(--muted)]">隔离向量集合</dt>
-                    <dd className="mt-0.5 font-mono">{warehouseOverview.milvus_collection}</dd>
+                  <div className="sm:col-span-2">
+                    <dt className="text-[var(--muted)]">检索后端</dt>
+                    <dd className="mt-0.5"><StorageSummary project={warehouseOverview} /></dd>
                   </div>
                   <div>
                     <dt className="text-[var(--muted)]">DTB 拉取</dt>
@@ -564,9 +570,7 @@ export function WorkbenchView({
                     纯知识空间 · {activeProject.project_id}
                   </h2>
                   <p className="mt-1 text-[13px] text-[var(--muted)]">
-                    隔离存储：<span className="font-mono">{activeProject.neo4j_db}</span> /{' '}
-                    <span className="font-mono">{activeProject.milvus_collection}</span> · 无 DTB
-                    配置与数仓绑定。
+                    检索后端：<StorageSummary project={activeProject} /> · 无 DTB 配置与数仓绑定。
                   </p>
                 </div>
                 <div className="flex flex-wrap gap-2">

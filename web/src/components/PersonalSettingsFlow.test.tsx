@@ -73,6 +73,7 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
     const writes: unknown[] = [];
     const failures = { stale: false, read: false, save: false, sync: false };
     const warehouseProj: ProjectItem = {
+      storage_backend: 'legacy',
       project_id: 'proj_dw',
       name: '数仓甲',
       description: '',

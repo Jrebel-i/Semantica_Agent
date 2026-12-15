@@ -532,22 +532,27 @@ def _resolve_principal(
     from semantica_agent.modules.projects.models import Project, ProjectMember
 
     session_user = _build_session_user(user, role)
+
+    def project_summary(proj: Project, role_id: str, permissions: list[str]) -> dict[str, object]:
+        return {
+            "project_id": proj.project_id,
+            "name": proj.name,
+            "type": proj.project_type,
+            "status": proj.status,
+            "default_dialect": proj.default_dialect,
+            "storage_backend": proj.storage_backend,
+            "neo4j_db": proj.neo4j_db,
+            "milvus_collection": proj.milvus_collection,
+            "project_role_id": role_id,
+            "effective_permissions": permissions,
+        }
+
     authorized_projects: list[dict[str, object]] = []
     if "admin:platform" in session_user.permissions:
         proj_rows = list(session.scalars(select(Project).order_by(Project.project_id.asc())).all())
         for proj in proj_rows:
             authorized_projects.append(
-                {
-                    "project_id": proj.project_id,
-                    "name": proj.name,
-                    "type": proj.project_type,
-                    "status": proj.status,
-                    "default_dialect": proj.default_dialect,
-                    "neo4j_db": proj.neo4j_db,
-                    "milvus_collection": proj.milvus_collection,
-                    "project_role_id": user.role_id,
-                    "effective_permissions": list(session_user.permissions),
-                }
+                project_summary(proj, user.role_id, list(session_user.permissions))
             )
     else:
         memberships = list(
@@ -577,17 +582,7 @@ def _resolve_principal(
                 if not effective_perms:
                     continue
                 authorized_projects.append(
-                    {
-                        "project_id": proj.project_id,
-                        "name": proj.name,
-                        "type": proj.project_type,
-                        "status": proj.status,
-                        "default_dialect": proj.default_dialect,
-                        "neo4j_db": proj.neo4j_db,
-                        "milvus_collection": proj.milvus_collection,
-                        "project_role_id": proj_role.role_id,
-                        "effective_permissions": effective_perms,
-                    }
+                    project_summary(proj, proj_role.role_id, effective_perms)
                 )
 
     return session_user, authorized_projects

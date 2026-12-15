@@ -179,6 +179,7 @@ describe('DingTalk OAuth login, pending isolation, and admin approval UI', () =>
     // Now simulate approved DingTalk callback -> active JWT -> scoped workbench with proj_alpha only.
     window.history.pushState({}, '', '/login/callback?authCode=code_alice&state=state_active_1');
     const alphaProj: ProjectItem = {
+      storage_backend: 'legacy',
       project_id: 'proj_alpha',
       name: '数仓甲',
       description: '',
@@ -300,6 +301,7 @@ describe('DingTalk OAuth login, pending isolation, and admin approval UI', () =>
     window.history.pushState({}, '', '/governance');
 
     const projAlpha: ProjectItem = {
+      storage_backend: 'legacy',
       project_id: 'proj_alpha',
       name: '数仓甲',
       description: '',

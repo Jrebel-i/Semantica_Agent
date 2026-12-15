@@ -34,6 +34,7 @@ function page(items: BuildItem[] = [], current: BuildItem | null = null,
 function view(id = 'kb', status: ProjectItem['status'] = 'active', allowed = true,
   tab = 'pipeline', type: ProjectItem['type'] = 'knowledge_only') {
   const project: ProjectItem = {
+    storage_backend: 'legacy',
     project_id: id, type, name: id, status, description: '', b_table_count: 0,
     created_at_utc: created, updated_at_utc: created, dtb_pull_configured: false,
     git_repo_url: '', members_version: 1, milvus_collection: '', neo4j_db: '',

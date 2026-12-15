@@ -14,6 +14,7 @@ function jsonResponse(payload: unknown, status = 200): Response {
 }
 
 const KB_PROJECT: ProjectItem = {
+  storage_backend: 'legacy',
   project_id: 'proj_kb',
   name: '纯知识乙',
   description: '',

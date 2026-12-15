@@ -205,6 +205,12 @@ def submit_build(
     factory = create_session_factory(engine)
     with factory() as session:
         project = project_for(session, pid, actor, write=True)
+        if project.storage_backend == "postgresql":
+            raise AppError(
+                status_code=409,
+                code="PROJECT_PG_BUILD_UNAVAILABLE",
+                message="PostgreSQL 项目尚未开放构建",
+            )
         _available(session, pid)
         base = current_id(session, pid)
         if payload.mode == "incremental" and not base:

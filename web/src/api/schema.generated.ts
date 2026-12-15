@@ -3480,6 +3480,12 @@ export interface components {
             /** Name */
             name: string;
             /**
+             * Storage Backend
+             * @default legacy
+             * @enum {string}
+             */
+            storage_backend: "legacy" | "postgresql";
+            /**
              * Type
              * @enum {string}
              */
@@ -5546,11 +5552,11 @@ export interface components {
              */
             members_version: number;
             /** Milvus Collection */
-            milvus_collection: string;
+            milvus_collection: string | null;
             /** Name */
             name: string;
             /** Neo4J Db */
-            neo4j_db: string;
+            neo4j_db: string | null;
             /** Project Id */
             project_id: string;
             provision_state: components["schemas"]["ProvisionStepState"];
@@ -5559,6 +5565,11 @@ export interface components {
              * @enum {string}
              */
             status: "provisioning" | "active" | "init_failed" | "archived";
+            /**
+             * Storage Backend
+             * @enum {string}
+             */
+            storage_backend: "legacy" | "postgresql";
             /**
              * Type
              * @enum {string}
@@ -5736,6 +5747,8 @@ export interface components {
              * @enum {string}
              */
             graph_db: "pending" | "done" | "failed";
+            /** Postgresql */
+            postgresql?: ("pending" | "done" | "failed") | null;
             /**
              * Vector Collection
              * @default pending
@@ -6697,9 +6710,9 @@ export interface components {
             /** Git Head */
             git_head?: string | null;
             /** Milvus Collection */
-            milvus_collection: string;
+            milvus_collection: string | null;
             /** Neo4J Db */
-            neo4j_db: string;
+            neo4j_db: string | null;
             /** Project Id */
             project_id: string;
             /**
@@ -6708,6 +6721,11 @@ export interface components {
              * @constant
              */
             project_type: "warehouse";
+            /**
+             * Storage Backend
+             * @enum {string}
+             */
+            storage_backend: "legacy" | "postgresql";
         };
         /**
          * WebBuildMeta

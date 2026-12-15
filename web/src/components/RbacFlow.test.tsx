@@ -130,6 +130,7 @@ describe('RBAC navigation, deep-link enforcement, and concurrent member editing'
     window.history.pushState({}, '', '/governance');
 
     const managedProj: ProjectItem = {
+      storage_backend: 'legacy',
       project_id: 'dw_alpha',
       name: '数仓甲',
       description: '',

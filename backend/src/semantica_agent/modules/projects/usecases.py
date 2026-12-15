@@ -25,6 +25,8 @@ from semantica_agent.modules.projects.provisioner import (
     ProjectStorageProvisioner,
 )
 
+from .pg_scope import register
+
 logger = logging.getLogger("semantica_agent.projects")
 
 ProjectType = Literal["warehouse", "knowledge_only"]
@@ -42,9 +44,13 @@ class InitialMemberInput(BaseModel):
     role_id: str = Field(min_length=1, max_length=64)
 
 
+StorageBackend = Literal["legacy", "postgresql"]
+
+
 class CreateProjectInput(BaseModel):
     """Payload for POST /api/v1/projects."""
 
+    storage_backend: StorageBackend = "legacy"
     id: str = Field(min_length=1, max_length=48)
     name: str = Field(min_length=1, max_length=128)
     description: str = Field(default="", max_length=500)
@@ -70,6 +76,7 @@ class UpdateProjectInput(BaseModel):
 class ProvisionStepState(BaseModel):
     """Per-step provisioning status for resumable project creation."""
 
+    postgresql: Literal["pending", "done", "failed"] | None = None
     graph_db: Literal["pending", "done", "failed"] = "pending"
     vector_collection: Literal["pending", "done", "failed"] = "pending"
 
@@ -84,8 +91,9 @@ class ProjectItem(BaseModel):
     default_dialect: SqlDialect | None = None
     git_repo_url: str
     dtb_pull_configured: bool
-    neo4j_db: str
-    milvus_collection: str
+    storage_backend: StorageBackend
+    neo4j_db: str | None
+    milvus_collection: str | None
     status: ProjectStatus
     provision_state: ProvisionStepState
     last_error: str | None = None
@@ -144,8 +152,9 @@ class WarehouseOverviewData(BaseModel):
     project_id: str
     project_type: Literal["warehouse"] = "warehouse"
     default_dialect: SqlDialect
-    neo4j_db: str
-    milvus_collection: str
+    storage_backend: StorageBackend
+    neo4j_db: str | None
+    milvus_collection: str | None
     dtb_pull_configured: bool
     b_table_count: int
     git_head: str | None = None
@@ -205,6 +214,7 @@ def _serialize_project(row: Project) -> ProjectItem:
         default_dialect=row.default_dialect,  # type: ignore[arg-type]
         git_repo_url=row.git_repo_url,
         dtb_pull_configured=bool(row.dtb_pull_configured),
+        storage_backend=row.storage_backend,
         neo4j_db=row.neo4j_db,
         milvus_collection=row.milvus_collection,
         status=row.status,  # type: ignore[arg-type]
@@ -339,6 +349,47 @@ def _execute_provisioning_steps(
                 code="NOT_FOUND",
                 message=f"Project '{project_id}' not found",
             )
+        if project.storage_backend == "postgresql":
+            session.refresh(project, with_for_update=True)
+            if project.status not in ("provisioning", "init_failed"):
+                return _serialize_project(project)
+            state = _parse_provision_state(project.provision_state_json)
+            project.updated_at = ts
+            try:
+                # Roll back a failed registration without releasing the project lock.
+                with session.begin_nested():
+                    register(session, project)
+            except AppError as exc:
+                state.postgresql = "failed"
+                project.status = "init_failed"
+                project.last_error = f"postgresql: {exc.code}"
+                project.provision_state_json = state.model_dump_json()
+                _record_project_audit(
+                    session,
+                    action="project_provision_failed",
+                    outcome="failed",
+                    request_id=request_id,
+                    now=ts,
+                    actor=actor,
+                    reason_code=f"{project_id}:{exc.code}",
+                )
+                session.commit()
+                raise
+            state.postgresql = "done"
+            project.status = "active"
+            project.provision_state_json = state.model_dump_json()
+            project.last_error = None
+            _record_project_audit(
+                session,
+                action="project_provision_resumed" if is_retry else "project_created",
+                outcome="success",
+                request_id=request_id,
+                now=ts,
+                actor=actor,
+                reason_code=project_id,
+            )
+            session.commit()
+            return _serialize_project(project)
         state = _parse_provision_state(project.provision_state_json)
         neo4j_db = project.neo4j_db
         milvus_collection = project.milvus_collection
@@ -484,21 +535,27 @@ def create_project(
         resolved_dialect = payload.default_dialect or "Doris"
         dtb_configured = bool(has_dtb_secret or payload.dtb_pull_configured)
 
-    neo4j_db = f"sda_{project_id}"
-    milvus_collection = f"sda_{project_id}_chunks"
+    pg = payload.storage_backend == "postgresql"
+    if pg and engine.dialect.name != "postgresql":
+        raise AppError(
+            status_code=503, code="PROJECT_PG_UNAVAILABLE", message="当前环境未配置 PostgreSQL"
+        )
+    neo4j_db = None if pg else f"sda_{project_id}"
+    milvus_collection = None if pg else f"sda_{project_id}_chunks"
     owner_token = f"own_{uuid4().hex}"
     resolved_provisioner = provisioner or DatabaseBackedStorageProvisioner(engine)
     session_factory = create_session_factory(engine)
 
     try:
         with session_factory() as session:
-            conflict = session.scalar(
-                select(Project).where(
-                    (Project.project_id == project_id)
+            condition = Project.project_id == project_id
+            if not pg:
+                condition = (
+                    condition
                     | (Project.neo4j_db == neo4j_db)
                     | (Project.milvus_collection == milvus_collection)
                 )
-            )
+            conflict = session.scalar(select(Project).where(condition))
             if conflict is not None:
                 raise AppError(
                     status_code=409,
@@ -538,10 +595,13 @@ def create_project(
                 default_dialect=resolved_dialect,
                 git_repo_url=payload.git_repo_url.strip(),
                 dtb_pull_configured=dtb_configured,
+                storage_backend=payload.storage_backend,
                 neo4j_db=neo4j_db,
                 milvus_collection=milvus_collection,
                 status="provisioning",
-                provision_state_json=ProvisionStepState().model_dump_json(),
+                provision_state_json=ProvisionStepState(
+                    postgresql="pending" if pg else None
+                ).model_dump_json(),
                 last_error=None,
                 owner_token=owner_token,
                 git_head=None,
@@ -778,12 +838,15 @@ def update_project(
                         code="PROJECT_RESTORE_CHECK_FAILED",
                         message=(f"Member '{member.user_id}' authorization is invalid for restore"),
                     )
-            resolved_provisioner.verify_ownership(
-                neo4j_db=project.neo4j_db,
-                milvus_collection=project.milvus_collection,
-                project_id=project.project_id,
-                owner_token=project.owner_token,
-            )
+            if project.storage_backend == "postgresql":
+                register(session, project, restore=True)
+            else:
+                resolved_provisioner.verify_ownership(
+                    neo4j_db=project.neo4j_db,
+                    milvus_collection=project.milvus_collection,
+                    project_id=project.project_id,
+                    owner_token=project.owner_token,
+                )
             project.status = "active"
             project.archived_at = None
             _record_project_audit(
@@ -850,6 +913,7 @@ def get_warehouse_overview(
     return WarehouseOverviewData(
         project_id=verified.project_id,
         default_dialect=verified.default_dialect or "Doris",
+        storage_backend=verified.storage_backend,
         neo4j_db=verified.neo4j_db,
         milvus_collection=verified.milvus_collection,
         dtb_pull_configured=verified.dtb_pull_configured,

@@ -20,8 +20,11 @@ class Project(Base):
     default_dialect: Mapped[str | None] = mapped_column(String(32), nullable=True)
     git_repo_url: Mapped[str] = mapped_column(String(512), nullable=False, default="")
     dtb_pull_configured: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
-    neo4j_db: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
-    milvus_collection: Mapped[str] = mapped_column(String(80), nullable=False, unique=True)
+    storage_backend: Mapped[str] = mapped_column(
+        String(16), default="legacy", server_default="legacy"
+    )
+    neo4j_db: Mapped[str | None] = mapped_column(String(64), nullable=True, unique=True)
+    milvus_collection: Mapped[str | None] = mapped_column(String(80), nullable=True, unique=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     provision_state_json: Mapped[str] = mapped_column(Text, nullable=False)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)

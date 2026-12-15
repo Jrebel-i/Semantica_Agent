@@ -63,6 +63,7 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
     let latestReturned = false;
     const ranges: string[] = [];
     const kbProj: ProjectItem = {
+      storage_backend: 'legacy',
       project_id: 'proj_kb',
       name: '纯知识甲',
       description: '',

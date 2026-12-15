@@ -50,6 +50,20 @@ def run_migrations_online() -> None:
     if pool.NullPool is not None:
         pass
     with connectable.connect() as connection:
+        if connection.dialect.name == "postgresql":
+            # Historical revisions already exceed Alembic's default VARCHAR(32).
+            with connection.begin():
+                connection.exec_driver_sql(
+                    "CREATE TABLE IF NOT EXISTS alembic_version "
+                    "(version_num varchar(128) PRIMARY KEY)"
+                )
+                if connection.exec_driver_sql(
+                    "SELECT atttypmod FROM pg_attribute WHERE attrelid = "
+                    "'alembic_version'::regclass AND attname = 'version_num'"
+                ).scalar_one() in range(5, 132):
+                    connection.exec_driver_sql(
+                        "ALTER TABLE alembic_version ALTER COLUMN version_num TYPE varchar(128)"
+                    )
         context.configure(
             connection=connection,
             target_metadata=target_metadata,

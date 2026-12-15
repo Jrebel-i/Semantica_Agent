@@ -153,3 +153,24 @@ kubectl --context "<test-cluster-context>" -n semantica-agent-test rollout statu
 在双轨构建历史中选择「对比并回滚」，核对 A、B、C、Mapping 摘要、依赖、禁用项及两侧索引版本。当前指针变更后需重新预览。目标索引不完整时禁止切换。若恢复后需要重新应用较新发布，也从历史中选择该版本。回滚不会恢复已撤销的权限或解除较新的禁用项。
 
 核对当前版本和 `knowledge_rollbacks` 的前后版本记录。保留全部发布及其索引，使用旧发布的请求可继续读取。旧自动请求暂停为 `ROLLBACK_PAUSED`，新来源仍能触发构建。确认需发布已保留的新来源时，按当前基线手动构建。
+
+## PostgreSQL 项目开通验证（S02.5）
+
+升级顺序为迁移、客户端、受限账号核验、隔离项目试开通。历史项目和省略
+`storage_backend` 的请求继续使用 `legacy`。选择 `postgresql` 仅供新项目隔离验证。
+此阶段尚未开放 PG 构建和检索，不会自动切流。已有 PG 项目时禁止降级到要求
+旧库字段非空的版本。保留旧后端与已有发布，切换前须完成 L15。
+
+1. 在隔离业务库由数据库管理员将 vector、pg_trgm 安装到 public。独立迁移账号
+   拥有业务表和新建 schema。运行和构建分别以 semantica_runtime、semantica_builder
+   直接登录。两者均不得加入其他角色、拥有表、创建角色或库、复制、绕过 RLS
+   或拥有超级权限。禁止对应用开放任意 SQL 或自行设置授权上下文。
+2. 迁移账号在线升级至 head 后执行 [检索授权](postgres/search-grants.sql)。
+   另按职责配置 public 业务表权限。运行账号需要项目、成员及审计等业务读写，
+   构建授权核验需要读取用户、角色、项目、成员和发布记录。禁止应用使用迁移凭据。
+3. 工作台选择 PostgreSQL。若扩展、身份、策略或权限不符，修正配置后用原 ID 续建。
+   归属冲突时核查原项目，禁止重写归属或关闭策略绕过核验。
+4. 本地用非 root 账号指定 `SEMANTICA_TEST_PG_BIN` 为含 initdb、pg_ctl 和 psql
+   的绝对目录，确保对应服务器已安装上述扩展文件。在 backend 运行
+   `python -m pytest tests/test_postgres_projects.py -q`。用例创建独立临时实例，
+   仅用私有 Unix socket，未指定工具目录时跳过。此检查不替代隔离集群演练。

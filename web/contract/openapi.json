@@ -5187,6 +5187,15 @@
             "title": "Name",
             "type": "string"
           },
+          "storage_backend": {
+            "default": "legacy",
+            "enum": [
+              "legacy",
+              "postgresql"
+            ],
+            "title": "Storage Backend",
+            "type": "string"
+          },
           "type": {
             "enum": [
               "warehouse",
@@ -10834,16 +10843,30 @@
             "type": "integer"
           },
           "milvus_collection": {
-            "title": "Milvus Collection",
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Milvus Collection"
           },
           "name": {
             "title": "Name",
             "type": "string"
           },
           "neo4j_db": {
-            "title": "Neo4J Db",
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Neo4J Db"
           },
           "project_id": {
             "title": "Project Id",
@@ -10860,6 +10883,14 @@
               "archived"
             ],
             "title": "Status",
+            "type": "string"
+          },
+          "storage_backend": {
+            "enum": [
+              "legacy",
+              "postgresql"
+            ],
+            "title": "Storage Backend",
             "type": "string"
           },
           "type": {
@@ -10882,6 +10913,7 @@
           "type",
           "git_repo_url",
           "dtb_pull_configured",
+          "storage_backend",
           "neo4j_db",
           "milvus_collection",
           "status",
@@ -11280,6 +11312,22 @@
             ],
             "title": "Graph Db",
             "type": "string"
+          },
+          "postgresql": {
+            "anyOf": [
+              {
+                "enum": [
+                  "pending",
+                  "done",
+                  "failed"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Postgresql"
           },
           "vector_collection": {
             "default": "pending",
@@ -13726,12 +13774,26 @@
             "title": "Git Head"
           },
           "milvus_collection": {
-            "title": "Milvus Collection",
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Milvus Collection"
           },
           "neo4j_db": {
-            "title": "Neo4J Db",
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Neo4J Db"
           },
           "project_id": {
             "title": "Project Id",
@@ -13742,11 +13804,20 @@
             "default": "warehouse",
             "title": "Project Type",
             "type": "string"
+          },
+          "storage_backend": {
+            "enum": [
+              "legacy",
+              "postgresql"
+            ],
+            "title": "Storage Backend",
+            "type": "string"
           }
         },
         "required": [
           "project_id",
           "default_dialect",
+          "storage_backend",
           "neo4j_db",
           "milvus_collection",
           "dtb_pull_configured",
