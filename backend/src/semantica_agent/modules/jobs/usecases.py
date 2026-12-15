@@ -160,7 +160,7 @@ class JobExecutionOutcome:
 
 
 JobDispatcher = Callable[[str], bool | None]
-BUSINESS_KINDS = {"feedback.draft", "zone_a.migrate", "zone_c_commit", "s07_build"}
+BUSINESS_KINDS = {"query.execute", "feedback.draft", "zone_a.migrate", "zone_c_commit", "s07_build"}
 JobHandler = Callable[[ClaimedJob], JobExecutionOutcome]
 
 
@@ -575,7 +575,7 @@ def run_claimed_job(
         assert settings is not None
         registry[row.kind] = lambda job: business.execute(engine, settings, job, migration_client)
 
-    if row.kind == "feedback.draft":
+    if row.kind in ("query.execute", "feedback.draft"):
         lease_seconds = max(lease_seconds, 120)
     claimed = claim_job(engine, job_id, lease_seconds=lease_seconds, now=now_fn())
     if claimed is None:
@@ -626,7 +626,7 @@ def run_claimed_job(
         )
         return "needs_reconcile"
 
-    if outcome.error_code == "BUILD_LEASE_LOST":
+    if outcome.error_code in ("QUERY_LEASE_LOST", "BUILD_LEASE_LOST"):
         return "stale_lease_rejected"
     fail_job(
         engine,
@@ -752,6 +752,21 @@ def scan_and_recover_jobs(
                     updated_at=ts,
                 )
             )
+            if res.rowcount == 1 and row.kind == "query.execute":
+                from semantica_agent.modules.query.execution import Execution, audit
+
+                execution = session.scalar(
+                    select(Execution).where(Execution.job_id == row.job_id).with_for_update()
+                )
+                if execution and execution.status in ("queued", "submitting", "polling"):
+                    execution.status = "unknown" if execution.status == "submitting" else "failed"
+                    execution.error_code = (
+                        "QUERY_SUBMIT_UNKNOWN"
+                        if execution.status == "unknown"
+                        else "QUERY_RECOVERY_EXHAUSTED"
+                    )
+                    execution.updated_at = ts
+                    audit(session, execution, "fail", execution.status)
             if res.rowcount == 1 and row.kind == "feedback.draft":
                 from semantica_agent.modules.distillation.feedback import Feedback
 
@@ -796,7 +811,7 @@ def list_jobs(
     page_size: int = 10,
 ) -> PaginatedData[JobItem]:
     """List background jobs with server-side pagination and business effect counts."""
-    filters = []
+    filters = [BackgroundJob.kind != "query.execute"]
     if project_id:
         filters.append(BackgroundJob.project_id == project_id)
     if state:
@@ -850,7 +865,7 @@ def get_job_detail(
     try:
         with session_factory() as session:
             row = session.scalar(select(BackgroundJob).where(BackgroundJob.job_id == job_id))
-            if row is None:
+            if row is None or row.kind == "query.execute":
                 raise AppError(
                     status_code=404,
                     code="NOT_FOUND",

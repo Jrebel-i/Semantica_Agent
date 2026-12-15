@@ -33,6 +33,7 @@ from semantica_agent.modules.iam.usecases import (
 from semantica_agent.modules.operations.models import AgentRunner
 from semantica_agent.modules.operations.runners import _is_runner_selectable, active_build, allowed
 from semantica_agent.modules.projects.models import Project
+from semantica_agent.modules.query import execution
 from semantica_agent.modules.query.web import EditSQL, ValidationResult, revalidate
 from semantica_agent.modules.workspace.model_pool import PersonalModelPool, personal_models
 
@@ -287,6 +288,7 @@ def delete_chat_session(
     with create_session_factory(request.app.state.engine).begin() as db:
         row, _ = _owned(db, actor, session_id, project_id, write=True)
         stopped = journal.cancel(db, session_id)
+        execution.check_session_deletion(db, session_id)
         db.delete(row)
         _audit(db, actor, request, "chat_deleted", row)
     cancel_runtime(request.app.state, stopped)
@@ -297,8 +299,17 @@ def delete_chat_session(
     "/{session_id}/messages/{message_id}/revalidate-sql",
     response_model=ApiEnvelope[ValidationResult],
 )
-def revalidate_sql(request: Request, session_id: str, message_id: str, payload: EditSQL):
-    result = revalidate(request.app.state, _actor(request), session_id, message_id, payload)
+def revalidate_sql(
+    request: Request,
+    session_id: str,
+    message_id: str,
+    payload: EditSQL,
+    project_id: str | None = None,
+):
+    project_id = resolve_project_scope(request, project_id)
+    result = revalidate(
+        request.app.state, _actor(request), session_id, message_id, payload, project_id
+    )
     return _reply(request, result)
 
 
@@ -585,3 +596,31 @@ def clone_share(
         db.add(row)
         _audit(db, actor, request, "chat_cloned", row)
         return _reply(request, ChatSessionItem.model_validate(row))
+
+
+@router.get("/{session_id}/messages/{message_id}/queries")
+def message_queries(
+    request: Request, session_id: str, message_id: str, project_id: str | None = None
+) -> ApiEnvelope[execution.Queries]:
+    project_id = resolve_project_scope(request, project_id)
+    return _reply(
+        request,
+        execution.history(request.app.state, _actor(request), session_id, message_id, project_id),
+    )
+
+
+@router.post("/{session_id}/messages/{message_id}/execute-query")
+def execute_query(
+    request: Request,
+    session_id: str,
+    message_id: str,
+    payload: execution.Confirmation,
+    project_id: str | None = None,
+) -> ApiEnvelope[execution.QueryExecution]:
+    project_id = resolve_project_scope(request, project_id)
+    return _reply(
+        request,
+        execution.confirm(
+            request.app.state, _actor(request), session_id, message_id, project_id, payload
+        ),
+    )

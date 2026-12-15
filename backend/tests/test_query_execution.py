@@ -1,0 +1,387 @@
+import secrets
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+from sqlalchemy import select
+from test_chat_runs import BODY, events
+from test_chat_sessions import data
+from test_query_sample import KEY
+from test_zone_b_publication import warehouse as warehouse
+
+from semantica_agent.modules.jobs.usecases import run_claimed_job
+from semantica_agent.modules.warehouse.gateway import PollQueryResult, SubmitQueryResult
+
+
+@pytest.fixture
+def card(warehouse):
+    return make_card(warehouse)
+
+
+def make_card(warehouse):
+    from test_agent_runners_and_probes import DIGEST_PI_V1, FakeRunnerVerifier, runner_catalog
+    from test_build_sources import prepare_warehouse
+    from test_chat_runs import API, KB, Pi
+    from test_join_proofs import release
+    from test_personal_model_pool import RUNNERS, SYNC, PersonalGateway, bind
+    from test_query_mapping import PERIOD, SALES
+
+    client, gateway, factory, _ = warehouse
+    state = client.app.state
+    state.settings.chat_sandbox = runner_catalog()
+    state.agent_runner_verifier = FakeRunnerVerifier()
+    state.personal_model_gateway = PersonalGateway()
+    data(client.get(RUNNERS))
+    data(client.post(RUNNERS + "/pi/verify", json={"candidate_image_digest": DIGEST_PI_V1}))
+    bind(client)
+    data(client.post(SYNC))
+    prepare_warehouse(warehouse)
+    release(warehouse)
+    state.chat_sandbox = Pi()
+    fields = ["plating_carrier", "main_carrier"]
+    field = fields[0]
+
+    def stream(req):
+        yield {"type": "ready"}
+        context = yield {"type": "search"}
+        assert context["selected_meaning"]["evidence_ref"] == "concept:air__" + field
+        assert not context["ambiguity_candidates"]
+        yield {
+            "type": "sql",
+            "sql": f"SELECT {field},ROUND(SUM(net_sales_amt),2) FROM {SALES} "
+            f"WHERE {PERIOD} AND os_type='android' GROUP BY {field}",
+        }
+        yield {"type": "completed"}
+
+    state.chat_sandbox.stream = stream
+    path = API + "/" + data(client.post(API, json=dict(KB, project_id="proj_dw")))["session_id"]
+    response = client.post(
+        path + "/messages",
+        json=dict(
+            BODY,
+            client_request_id="query-card",
+            content="按承运人统计上月安卓端净销售额",
+            dialect="Doris",
+        ),
+    )
+    frame = events(response)[-1]
+    assert "hitl.clarification" in response.text, response.text[-800:]
+    assert {o["key"] for o in frame["options"]} == set(fields)
+    url = path + "/clarifications/" + frame["clarification_id"]
+    plan = events(
+        client.post(url + "/resolve", json=dict(expected_revision=0, selected_option_key=field))
+    )
+    assert plan[-1]["can_generate_sql"] and field == plan[-1]["selected_option_key"]
+    response = client.post(url + "/continue", json=dict(expected_revision=1))
+    assert "sql.validated" in response.text and "run.completed" in response.text, response.text[
+        -500:
+    ]
+
+    event = next(e for e in events(response) if e.get("ready_to_execute"))
+    base = path + "/messages/" + frame["message_id"]
+    return client, base, event, factory
+
+
+def test_exact_confirmation_and_replay(card, monkeypatch):
+    client, base, event, factory = card
+    url = base + "/execute-query"
+    summary = event["plan_summary"]
+    assert summary["filters"] and summary["time_filters"]
+    body = dict(version=summary["version"], sha256=summary["sha256"])
+    assert client.post(url, json=body).status_code == 412
+    key = secrets.token_urlsafe(24)
+    data(client.put(KEY, json=dict(dev_key=key)))
+    assert client.post(url, json=dict(body, sha256="0" * 64)).status_code == 409
+    with ThreadPoolExecutor(2) as pool:
+        responses = [pool.submit(client.post, url, json=body) for _ in range(2)]
+        one, two = [data(r.result()) for r in responses]
+    assert one == two and one["status"] == "queued"
+    from semantica_agent.modules.iam.models import AuthAuditLog
+    from semantica_agent.modules.query import worker
+    from semantica_agent.modules.query.execution import Execution
+
+    with factory() as db:
+        job = db.scalars(select(Execution)).one().job_id
+    state = client.app.state
+    gateway = state.dtb_gateway_client
+    monkeypatch.setattr(worker, "HttpDtbGatewayClient", lambda settings: gateway)
+    calls = []
+
+    def submit(**kw):
+        assert kw["agent_key"] == key and kw["sql"] == event["sql"]
+        assert kw["data_source"] == "doris_ai"
+        with factory() as db:
+            assert db.scalar(select(AuthAuditLog).where(AuthAuditLog.action == "query_submit"))
+        calls.append(1)
+        return SubmitQueryResult(query_key="1234")
+
+    def poll(**kw):
+        assert kw["agent_key"] == key and kw["query_key"] == "1234"
+        return PollQueryResult(completed=True, progress=1, total_count=4)
+
+    gateway.submit_personal_query = submit
+    gateway.poll_query_result = poll
+    assert run_claimed_job(state.engine, job, settings=state.settings) == "succeeded"
+    result = data(client.post(url, json=body))
+    assert len(calls) == 1 and result["status"] == "completed" and result["row_count"] == 4
+    assert data(client.get(base + "/queries"))["executions"] == [result]
+    assert key not in str(result) and "1234" not in str(result.get("query_key", ""))
+
+
+def test_edit_losing_android_revokes_old_confirmation(card):
+    client, base, event, _ = card
+    summary = event["plan_summary"]
+    import re
+
+    sql = re.sub(r"(?i) AND [`]?os_type[`]?\s*=\s*'android'", "", event["sql"])
+    assert "android" not in sql
+    assert (
+        client.post(base + "/revalidate-sql", json=dict(sql=sql, dialect="Doris")).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            base + "/execute-query", json=dict(version=summary["version"], sha256=summary["sha256"])
+        ).status_code
+        == 409
+    )
+
+
+def _confirm(card):
+    client, base, event, _ = card
+    summary = event["plan_summary"]
+    data(client.put(KEY, json=dict(dev_key=secrets.token_urlsafe(24))))
+    payload = dict(version=summary["version"], sha256=summary["sha256"])
+    return data(client.post(base + "/execute-query", json=payload))
+
+
+@pytest.mark.parametrize(
+    "change", ["field", "disabled", "mapping", "permission", "release", "expire", "edit", "audit"]
+)
+def test_after_confirmation_changes_stop_before_gateway(card, monkeypatch, change):
+    from semantica_agent.modules.builds.models import CurrentRelease
+    from semantica_agent.modules.iam.models import IamUser
+    from semantica_agent.modules.query import plans, worker
+    from semantica_agent.modules.query.execution import Execution
+
+    client, base, event, factory = card
+    confirmed = _confirm(card)
+    state = client.app.state
+    gateway = state.dtb_gateway_client
+    monkeypatch.setattr(worker, "HttpDtbGatewayClient", lambda settings: gateway)
+    calls = []
+    gateway.submit_personal_query = lambda **kwargs: calls.append("submit")
+    gateway.poll_query_result = lambda **kwargs: calls.append("poll")
+    with factory.begin() as db:
+        row = db.get(Execution, confirmed["query_exec_id"])
+        job = row.job_id
+        if change == "permission":
+            db.get(IamUser, row.user_id).status = "disabled"
+        elif change == "release":
+            db.delete(db.get(CurrentRelease, row.project_id))
+        elif change == "expire":
+            plan = db.get(plans.QueryPlan, row.slot)
+            plan.validation = dict(plan.validation, expires_at=1)
+    if change in {"field", "mapping", "disabled"}:
+        original = plans.read_release
+
+        def changed(*args, **kw):
+            view = original(*args, **kw)
+            if change == "field":
+                for node in view.manifest["graph"]:
+                    if node["kind"] == "table":
+                        table = node["payload"]
+                        table["columns"] = [
+                            c for c in table["columns"] if c["name"] != "net_sales_amt"
+                        ]
+            elif change == "disabled":
+                view.manifest["evidence"]["field:sales.net_amount"]["sql_eligible"] = False
+            else:
+                view.manifest["c_commit"] = "new-mapping"
+            return view
+
+        monkeypatch.setattr(plans, "read_release", changed)
+    elif change == "edit":
+        edit = data(
+            client.post(base + "/revalidate-sql", json=dict(sql=event["sql"], dialect="Doris"))
+        )
+        assert edit["plan_summary"]["version"] != confirmed["version"]
+    elif change == "audit":
+        from semantica_agent.modules.query import execution
+
+        record = execution._record_audit
+
+        def deny(*a, **kw):
+            if kw["action"] == "query_submit":
+                raise RuntimeError("audit unavailable")
+            record(*a, **kw)
+
+        monkeypatch.setattr(execution, "_record_audit", deny)
+    result = run_claimed_job(state.engine, job, settings=state.settings)
+    assert not calls
+    assert result == "failed"
+    with factory() as db:
+        row = db.get(Execution, confirmed["query_exec_id"])
+        assert row.status == "failed" and not row.query_key
+
+
+def test_confirmation_audit_is_atomic_and_expired_plan_cannot_be_claimed(card, monkeypatch):
+    from semantica_agent.core.errors import AppError
+    from semantica_agent.modules.jobs.models import BackgroundJob
+    from semantica_agent.modules.query import execution
+
+    client, base, event, factory = card
+
+    def deny(*a, **kw):
+        raise AppError(status_code=503, code="AUDIT", message="不可写")
+
+    with monkeypatch.context() as scope:
+        scope.setattr(execution, "_record_audit", deny)
+        summary = event["plan_summary"]
+        data(client.put(KEY, json=dict(dev_key=secrets.token_urlsafe(24))))
+        payload = dict(version=summary["version"], sha256=summary["sha256"])
+        assert client.post(base + "/execute-query", json=payload).status_code == 503
+    with factory.begin() as db:
+        assert not db.scalar(select(execution.Execution))
+        assert not db.scalar(select(BackgroundJob).where(BackgroundJob.kind == "query.execute"))
+        plan = db.scalar(
+            select(execution.QueryPlan).where(execution.QueryPlan.chat_session.is_not(None))
+        )
+        plan.validation = dict(plan.validation, expires_at=1)
+    assert client.post(base + "/execute-query", json=payload).status_code == 409
+    assert client.get(base + "/queries?project_id=other").status_code == 404
+
+
+def test_prevent_other_tabs_or_cross_project_confirmations(card, monkeypatch):
+    from test_agent_runners_and_probes import _seed_user
+
+    from semantica_agent.modules.query import worker
+    from semantica_agent.modules.query.execution import Execution
+
+    client, base, event, factory = card
+    state = client.app.state
+    peer = _seed_user(state.settings, user_id="other_admin", username="peer", role_id="admin")
+    summary = event["plan_summary"]
+    old = dict(version=summary["version"], sha256=summary["sha256"])
+    assert client.get(base + "/queries", headers=peer).status_code == 404
+    assert client.post(base + "/execute-query", json=old, headers=peer).status_code == 404
+    assert (
+        client.post(
+            base + "/execute-query", json=old, headers={"X-Semantica-Project": "other"}
+        ).status_code
+        == 404
+    )
+    data(client.put(KEY, json=dict(dev_key=secrets.token_urlsafe(24))))
+
+    def edit():
+        plan = data(
+            client.post(base + "/revalidate-sql", json=dict(sql=event["sql"], dialect="Presto"))
+        )
+        assert data(client.get(base + "/queries"))["plan"] == plan
+        v = plan["plan_summary"]
+        return dict(version=v["version"], sha256=v["sha256"])
+
+    url = base + "/execute-query"
+    fresh = edit()
+    assert client.post(url, json=old).status_code == 409
+    queued = data(client.post(url, json=fresh))
+    with factory() as db:
+        job = db.get(Execution, queued["query_exec_id"]).job_id
+    gateway = state.dtb_gateway_client
+    monkeypatch.setattr(worker, "HttpDtbGatewayClient", lambda settings: gateway)
+    calls = []
+
+    def timeout(**kw):
+        assert kw["data_source"] == "presto"
+        calls.append(1)
+        raise TimeoutError
+
+    gateway.submit_personal_query = timeout
+    assert run_claimed_job(state.engine, job, settings=state.settings) == "needs_reconcile"
+    assert data(client.post(url, json=fresh))["status"] == "unknown"
+    assert client.post(url, json=edit()).json()["code"] == "QUERY_SUBMIT_UNKNOWN"
+    assert calls == [1]
+
+
+def test_deleting_a_session_never_orphans_a_live_query(card):
+    from semantica_agent.modules.query.execution import Execution
+
+    client, base, _, factory = card
+    key = _confirm(card)["query_exec_id"]
+    path = base.split("/messages/")[0]
+    for status in ("queued", "submitting", "polling"):
+        with factory.begin() as db:
+            db.get(Execution, key).status = status
+        response = client.delete(path)
+        assert response.status_code == 409 and response.json()["code"] == "QUERY_IN_PROGRESS"
+        assert data(client.get(base + "/queries"))["executions"][0]["status"] == status
+    with factory.begin() as db:
+        db.get(Execution, key).status = "completed"
+    data(client.delete(path))
+    assert client.get(base + "/queries").status_code == 404
+
+
+def test_dispatch_and_lock_time_disable(card, monkeypatch):
+    from semantica_agent.modules.builds import dispatch
+    from semantica_agent.modules.builds.models import Build, RuntimeDisable
+    from semantica_agent.modules.query import plans, worker
+    from semantica_agent.modules.query.execution import Execution
+
+    client, base, event, factory = card
+    key = _confirm(card)["query_exec_id"]
+    state = client.app.state
+    with factory() as db:
+        job = db.get(Execution, key).job_id
+    queued = []
+    monkeypatch.setattr(dispatch, "dispatch_job_via_celery", lambda _, jid: queued.append(jid))
+    dispatch.dispatch(state.engine, state.settings)
+    dispatch.dispatch(state.engine, state.settings)
+    assert queued.count(job) == 1
+    jobs = "/api/v1/system/jobs"
+    from test_agent_runners_and_probes import _seed_user
+
+    peer = _seed_user(state.settings, user_id="other_admin", username="peer", role_id="admin")
+    for headers in ({}, peer):
+        assert not data(client.get(jobs + "?kind=query.execute", headers=headers))["total"]
+        assert client.get(jobs + "/" + job, headers=headers).status_code == 404
+    anonymous = client.build_request("GET", jobs + "/" + job)
+    del anonymous.headers["authorization"]
+    assert client.send(anonymous).status_code in (401, 404)
+    original = plans.recheck
+
+    def late(state, plan):
+        result = original(state, plan)
+        with factory.begin() as db:
+            src = db.scalar(select(Build).where(Build.release_id == plan.release_id))
+            db.add(
+                RuntimeDisable(
+                    project_id=plan.project_id,
+                    ref="field:sales.net_amount",
+                    reasons='["已禁用"]',
+                    source_job_id=src.job_id,
+                )
+            )
+        return result
+
+    monkeypatch.setattr(plans, "recheck", late)
+    gateway = state.dtb_gateway_client
+    monkeypatch.setattr(worker, "HttpDtbGatewayClient", lambda settings: gateway)
+    gateway.submit_personal_query = lambda **kw: pytest.fail("禁用后不允许提交")
+    assert run_claimed_job(state.engine, job, settings=state.settings) == "failed"
+    assert data(client.get(base + "/queries"))["executions"][0]["status"] == "failed"
+
+
+def test_lost_original_scope_blocks_revalidation(card):
+    from sqlalchemy import delete
+
+    from semantica_agent.modules.chat.models import ChatEvent
+
+    client, base, event, factory = card
+    with factory.begin() as db:
+        db.execute(delete(ChatEvent).where(ChatEvent.event == "sql.validated"))
+    assert (
+        client.post(
+            base + "/revalidate-sql", json=dict(sql=event["sql"], dialect="Doris")
+        ).status_code
+        == 409
+    )
+    assert not data(client.get(base + "/queries"))["plan"]

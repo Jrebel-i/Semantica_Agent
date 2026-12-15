@@ -68,12 +68,15 @@ def require_active(db, plan):
     actor = resolve_job_actor(db, user_id=plan.user_id, job_id=plan.slot)
     require_permission(actor, "ask:chat", project_id=plan.project_id)
     project = db.get(Project, plan.project_id)
-    if (
-        not project
-        or project.status != "active"
-        or project.project_type != "warehouse"
-        or current_id(db, plan.project_id) != plan.release_id
-    ):
+    if not project or project.status != "active" or project.project_type != "warehouse":
+        raise stale()
+    if current_id(db, plan.project_id) != plan.release_id:
+        if plan.chat_session:
+            raise AppError(
+                status_code=409,
+                code="QUERY_RELEASE_CHANGED",
+                message="发布已切换，请按当前发布重新提问",
+            )
         raise stale()
     if plan.mcp_session:
         ctx = db.get(McpSession, plan.mcp_session)
@@ -172,6 +175,30 @@ def evaluate(state, plan, sql, dialect, context=None):
             preview_limit=20,
             expires_at=int((_utc_now() + timedelta(minutes=15)).timestamp()),
         )
+        if plan.chat_session:
+            from .confirmation_scope import describe
+
+            checks = result["checks"]
+            try:
+                summary = describe(normalized, dialect)
+            except (ValueError, KeyError, RecursionError, OverflowError):
+                plan.validation = None
+                result.update(valid=False, normalized_sql=None, errors=["无法核验查询范围"])
+                return result
+            plan.validation.update(
+                **summary,
+                tables=checks["catalog_schema"]["tables_verified"],
+                partitions=checks["partition_filter"]["partitions_pruned"],
+                checks=dict(
+                    syntax=checks["syntax_readonly"],
+                    catalog_schema=checks["catalog_schema"],
+                    partition_filter=checks["partition_filter"],
+                ),
+                result_target="本次会话的个人查询工作区",
+            )
+            result["plan_summary"] = {
+                k: v for k, v in plan.validation.items() if k not in ("sql", "checks")
+            }
     return result
 
 
@@ -275,3 +302,20 @@ def recheck(state, plan):
         raise stale()
     _current_plan(state, plan)
     return result
+
+
+def verify_submission(db, settings, plan):
+    """Repeat mutable eligibility checks after obtaining the project and plan locks."""
+    from semantica_agent.modules.builds.policy import baseline, restrict
+    from semantica_agent.modules.builds.usecases import check_scope
+    from semantica_agent.modules.builds.views import _runtime_blocks
+
+    pid = plan.project_id
+    project = db.get(Project, pid)
+    manifest = baseline(db, pid, plan.release_id)
+    check_scope(db, settings, pid, manifest)
+    restrict(manifest, _runtime_blocks(db, settings, project, manifest))
+    v = plan.validation
+    result, refs = validate(manifest, v["sql"], v["dialect"], set(plan.selected_refs))
+    if not result["valid"] or result["normalized_sql"] != v["sql"] or refs != v["refs"]:
+        raise stale()

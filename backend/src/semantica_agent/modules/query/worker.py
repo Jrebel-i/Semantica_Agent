@@ -1,0 +1,224 @@
+"""Lease-bound single submission and resumable polling of confirmed personal queries."""
+
+import time
+from contextlib import contextmanager
+from types import SimpleNamespace
+
+from sqlalchemy.exc import SQLAlchemyError
+
+from semantica_agent.core.errors import AppError
+from semantica_agent.db.engine import create_session_factory
+from semantica_agent.modules.iam.usecases import _as_utc, _utc_now
+from semantica_agent.modules.jobs.models import BackgroundJob
+from semantica_agent.modules.jobs.usecases import JobExecutionOutcome
+from semantica_agent.modules.warehouse.gateway import (
+    AGENT_KEY_PATTERN,
+    QUERY_KEY_PATTERN,
+    DtbGatewayError,
+    HttpDtbGatewayClient,
+    PollQueryResult,
+    SubmitQueryResult,
+)
+
+from . import plans
+from .execution import Execution, active_plan, audit, personal
+
+
+class _LeaseLost(Exception):
+    pass
+
+
+@contextmanager
+def _locked(engine, job):
+    with create_session_factory(engine).begin() as db:
+        if engine.dialect.name == "sqlite":
+            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        lease = db.get(BackgroundJob, job.job_id, with_for_update=True)
+        if (
+            not lease
+            or lease.state != "running"
+            or (lease.lease_token, lease.attempt) != (job.lease_token, job.attempt)
+            or not lease.lease_until
+            or _as_utc(lease.lease_until) <= _utc_now()
+        ):
+            raise _LeaseLost
+        row = db.get(Execution, job.payload["query_exec_id"], with_for_update=True)
+        if not row or (row.job_id, row.project_id, row.user_id, row.version) != (
+            job.job_id,
+            job.project_id,
+            job.user_id,
+            job.dedupe_key,
+        ):
+            raise _LeaseLost
+        yield db, row
+        if _as_utc(lease.lease_until) <= _utc_now():
+            raise _LeaseLost
+
+
+def _finish(db, row, status, code=None):
+    row.status = status
+    row.updated_at = _utc_now()
+    row.error_code = code
+    if status == "completed":
+        audit(db, row, "complete", "succeeded")
+    else:
+        try:
+            with db.begin_nested():
+                audit(db, row, "fail", status)
+        except (AppError, RuntimeError, SQLAlchemyError):
+            # A failed audit can never authorize a request. Keep the failed or
+            # unknown execution visible even when the audit store itself is down.
+            row.error_code = "QUERY_AUDIT_FAILED"
+    return _outcome(row)
+
+
+def _outcome(row):
+    if row.status == "completed":
+        return JobExecutionOutcome(status="succeeded", result={"query_exec_id": row.query_exec_id})
+    return JobExecutionOutcome(
+        status="unknown_external" if row.status == "unknown" else "failed",
+        error_code=row.error_code,
+    )
+
+
+def _credential(state, row):
+    key, marker = personal(state.engine, state.settings, row.user_id)
+    if marker != row.credential_digest or not AGENT_KEY_PATTERN.fullmatch(key):
+        raise plans.stale()
+    return key
+
+
+def _remaining(state, job):
+    now = time.monotonic()
+    if state.deadline <= now:
+        raise AppError(status_code=504, code="DTB_QUERY_TIMEOUT", message="查询超时")
+    # Leave a commit window to persist an ID or yield to the next polling attempt.
+    lease = (_as_utc(job.lease_until) - _utc_now()).total_seconds() - 5
+    if lease <= 0:
+        raise DtbGatewayError(
+            category="poll_transient", code="QUERY_LEASE_END", message="Lease ending"
+        )
+    return min(lease, state.deadline - now)
+
+
+def _bounded(client, seconds):
+    return client.with_timeout(seconds) if hasattr(client, "with_timeout") else client
+
+
+def _submit(state, job, client, plan):
+    plans.recheck(state, plan)
+    with _locked(state.engine, job) as (db, row):
+        if row.status != "queued" or row.query_key:
+            raise _LeaseLost
+        plans.verify_submission(db, state.settings, active_plan(db, row))
+        key = _credential(state, row)
+        sql = row.validation["sql"]
+        source = {"doris": "doris_ai", "presto": "presto"}[row.validation["dialect"].lower()]
+        client = _bounded(client, _remaining(state, job))
+        row.status = "submitting"
+        row.updated_at = _utc_now()
+        audit(db, row, "submit", "authorized")
+    # No external call until the durable marker and authorization have committed.
+    result = client.submit_personal_query(
+        agent_key=key,
+        sql=sql,
+        env_id=state.settings.dtb_gateway_env,
+        data_source=source,
+        default_limit=0,
+    )
+    if (
+        not isinstance(result, SubmitQueryResult)
+        or result.raw_status != "200"
+        or not QUERY_KEY_PATTERN.fullmatch(result.query_key)
+    ):
+        raise ValueError
+    with _locked(state.engine, job) as (_, row):
+        if row.status != "submitting":
+            raise _LeaseLost
+        row.query_key = result.query_key
+        row.status = "polling"
+        row.updated_at = _utc_now()
+
+
+def _authorize_poll(state, db, row):
+    plan = db.get(plans.QueryPlan, row.slot, with_for_update=True)
+    if not plan or (plan.user_id, plan.project_id) != (row.user_id, row.project_id):
+        raise plans.stale()
+    plans.require_active(db, plan)
+    return _credential(state, row)
+
+
+def _poll(state, job, client):
+    while True:
+        with _locked(state.engine, job) as (db, row):
+            if row.status != "polling" or not row.query_key:
+                raise _LeaseLost
+            key = _authorize_poll(state, db, row)
+            query_key = row.query_key
+        result = _bounded(client, _remaining(state, job)).poll_query_result(
+            agent_key=key, query_key=query_key
+        )
+        remaining = _remaining(state, job)
+        if not isinstance(result, PollQueryResult):
+            raise ValueError
+        if result.completed:
+            if (
+                not result.progress >= 1
+                or result.total_count is not None
+                and (type(result.total_count) is not int or not 0 <= result.total_count < 2**63)
+            ):
+                raise ValueError
+            with _locked(state.engine, job) as (db, row):
+                if row.status != "polling" or row.query_key != query_key:
+                    raise _LeaseLost
+                _authorize_poll(state, db, row)
+                row.row_count = result.total_count
+                return _finish(db, row, "completed")
+        time.sleep(min(remaining, max(0.05, state.settings.dtb_pull_poll_interval_seconds)))
+
+
+def _run(state, job):
+    with _locked(state.engine, job) as (db, row):
+        if row.status == "submitting":
+            return _finish(db, row, "unknown", "QUERY_SUBMIT_UNKNOWN")
+        if row.status not in {"queued", "polling"}:
+            return _outcome(row)
+        plan = active_plan(db, row) if row.status == "queued" else None
+    age = max(0, (_utc_now() - _as_utc(row.created_at)).total_seconds())
+    state.deadline = time.monotonic() + state.settings.dtb_pull_deadline_seconds - age
+    _remaining(state, job)
+    client = HttpDtbGatewayClient(state.settings)
+    if plan is not None:
+        _submit(state, job, client, plan)
+    return _poll(state, job, client)
+
+
+def _failure(engine, job, exc):
+    with _locked(engine, job) as (db, row):
+        category = exc.category if isinstance(exc, DtbGatewayError) else None
+        if row.status == "submitting" and category not in ("auth_error", "business_error"):
+            return _finish(db, row, "unknown", "QUERY_SUBMIT_UNKNOWN")
+        if row.status == "polling" and (category == "poll_transient" or isinstance(exc, OSError)):
+            if job.attempt < job.max_attempts:
+                return JobExecutionOutcome(
+                    status="failed", error_code="DTB_POLL_FAILED", retryable=True
+                )
+        if isinstance(exc, AppError):
+            code = exc.code
+        elif row.status == "queued":
+            code = "QUERY_AUTHORIZATION_FAILED"
+        elif row.status == "polling":
+            code = "DTB_POLL_FAILED"
+        else:
+            code = "DTB_SUBMIT_REJECTED"
+        return _finish(db, row, "failed", code)
+
+
+def execute(engine, settings, job) -> JobExecutionOutcome:
+    try:
+        try:
+            return _run(SimpleNamespace(engine=engine, settings=settings), job)
+        except (AppError, RuntimeError, OSError, TypeError, ValueError, SQLAlchemyError) as exc:
+            return _failure(engine, job, exc)
+    except _LeaseLost:
+        return JobExecutionOutcome(status="failed", error_code="QUERY_LEASE_LOST")

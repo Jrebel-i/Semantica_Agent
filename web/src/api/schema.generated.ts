@@ -728,6 +728,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/chat/sessions/{session_id}/messages/{message_id}/execute-query": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Execute Query */
+        post: operations["execute_query_api_v1_chat_sessions__session_id__messages__message_id__execute_query_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/chat/sessions/{session_id}/messages/{message_id}/queries": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Message Queries */
+        get: operations["message_queries_api_v1_chat_sessions__session_id__messages__message_id__queries_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/chat/sessions/{session_id}/messages/{message_id}/revalidate-sql": {
         parameters: {
             query?: never;
@@ -3294,6 +3328,30 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[Queries] */
+        ApiEnvelope_Queries_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["Queries"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[QueryExecution] */
+        ApiEnvelope_QueryExecution_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["QueryExecution"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[ReadinessData] */
         ApiEnvelope_ReadinessData_: {
             /** Code */
@@ -4300,6 +4358,13 @@ export interface components {
         ConfirmSnapshot: {
             /** Manifest Sha256 */
             manifest_sha256: string;
+        };
+        /** Confirmation */
+        Confirmation: {
+            /** Sha256 */
+            sha256: string;
+            /** Version */
+            version: string;
         };
         /**
          * ConflictSide
@@ -7093,6 +7158,39 @@ export interface components {
             revision?: number | null;
             /** Yaml Content */
             yaml_content: string;
+        };
+        /** Queries */
+        Queries: {
+            /** Executions */
+            executions: components["schemas"]["QueryExecution"][];
+            plan: components["schemas"]["ValidationResult"] | null;
+        };
+        /** QueryExecution */
+        QueryExecution: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Dialect */
+            dialect: string;
+            /** Elapsed Ms */
+            elapsed_ms: number;
+            /** Error Code */
+            error_code: string | null;
+            /** Query Exec Id */
+            query_exec_id: string;
+            /** Row Count */
+            row_count: number | null;
+            /** Sql */
+            sql: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "queued" | "submitting" | "polling" | "completed" | "failed" | "unknown";
+            /** Version */
+            version: string;
         };
         /**
          * ReadinessChecks
@@ -11493,9 +11591,83 @@ export interface operations {
             };
         };
     };
+    execute_query_api_v1_chat_sessions__session_id__messages__message_id__execute_query_post: {
+        parameters: {
+            query?: {
+                project_id?: string | null;
+            };
+            header?: never;
+            path: {
+                session_id: string;
+                message_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Confirmation"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_QueryExecution_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    message_queries_api_v1_chat_sessions__session_id__messages__message_id__queries_get: {
+        parameters: {
+            query?: {
+                project_id?: string | null;
+            };
+            header?: never;
+            path: {
+                session_id: string;
+                message_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_Queries_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     revalidate_sql_api_v1_chat_sessions__session_id__messages__message_id__revalidate_sql_post: {
         parameters: {
-            query?: never;
+            query?: {
+                project_id?: string | null;
+            };
             header?: never;
             path: {
                 session_id: string;

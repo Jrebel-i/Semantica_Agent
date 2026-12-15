@@ -230,6 +230,7 @@ def produce(state, req, kind):
                             checks=checked["checks"],
                             dialect=dialect,
                             ready_to_execute=True,
+                            plan_summary=checked["plan_summary"],
                         )
                     has_plan = True
                 elif frame["type"] == "completed" and (length or has_plan):

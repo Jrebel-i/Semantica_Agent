@@ -146,7 +146,7 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
       {[current.agent_runner, current.model_id, current.thinking_level, warehouse && current.dialect].filter(Boolean).join(' · ')}
     </p>}
     {current?.shared_summary && !runs.blocked && <div className="space-y-2"><h3>已克隆的问答摘要</h3><SummaryText summary={current.shared_summary}/></div>}
-    <ChatTranscript turns={runs.turns} warehouse={warehouse}/>
+    <ChatTranscript turns={runs.turns} warehouse={warehouse} readOnly={readOnly} bound={!!session.credential_status?.dtb_dev_key_bound} />
     <OwnerShares focusSession={()=>{(rename.current ?? title.current)?.focus();}} />
     {runs.busy && !runs.active && !runs.problem && <p role="status">正在发送问题…</p>}
     {current && runs.active && <button type="button" className={control}

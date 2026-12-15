@@ -1,3 +1,4 @@
+import {isPlanSummary,type PlanSummary} from './queryPlan';
 import type { components } from '../api/schema.generated';
 
 type RunEvent = components['schemas']['RunEvent'];
@@ -21,7 +22,7 @@ export type Turn = Omit<StoredRun, 'events'> & {
   clarification?:Clarification;
   plan?:{summary:string;canGenerateSql:boolean};
   awaitingClarification?:boolean;
-  sql?:{text:string; dialect:string};
+  sql?:{text:string; dialect:string; original?:PlanSummary};
 };
 
 export function isCitation(value:unknown, release?:string): value is Citation {
@@ -130,6 +131,7 @@ export function append(turn:Turn, sessionId:string, {event,data}:RunEvent):Turn 
     const checks = data.checks as Record<string,{passed?:boolean}> | undefined;
     if (['syntax_readonly','catalog_schema','partition_filter'].every(key=>checks?.[key]?.passed===true)) {
       next.sql = {text:data.sql,dialect:data.dialect};
+      if(isPlanSummary(data.plan_summary)) next.sql.original=data.plan_summary;
     }
   } else if (event==='run.failed' || event==='run.cancelled' || event==='run.completed') {
     next.status = event==='run.completed'?'completed':event==='run.failed'?'failed':'cancelled';

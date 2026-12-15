@@ -180,3 +180,15 @@ def test_eval_cases_cover_review_and_promotion():
     assert {"tests/test_eval_cases.py", "tests/test_eval_gold.py",
             "tests/test_tickets.py", "tests/test_chat_pg.py"} <= plan.backend
     assert {"src/components/CasePanel.test.tsx", "src/lib/caseGold.test.ts"} <= plan.web
+
+
+def test_query_confirmation_uses_jobs_and_message_card():
+    plan = select_tests([
+        "backend/src/semantica_agent/modules/query/execution.py",
+        "web/src/components/useMessageQuery.ts",
+    ])
+    assert plan.parallel
+    assert {"tests/test_query_execution.py", "tests/test_query_execution_pg.py",
+            "tests/test_jobs.py", "tests/test_query_worker.py",
+            "tests/test_confirmation_scope.py"} <= plan.backend
+    assert {"src/components/QueryCard.test.tsx", "src/lib/queryPlan.test.ts"} <= plan.web

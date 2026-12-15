@@ -143,7 +143,7 @@ kubectl --context "<test-cluster-context>" -n semantica-agent-test rollout statu
 1. 升级至 0028，核对 API、worker 的项目 Git 仓库与只读快照根目录一致。原有自动构建请求保留待处理，首次在「构建与同步 → 双轨构建」手动提交全量。数仓项目先完成第 8 节，纯知识项目跳过 B 区。
 2. 在平台基础设施配置中登记受信的 Neo4j、Milvus、embedding 服务根地址和各自的独立平台凭据。Neo4j 使用 Basic 认证，凭据格式为用户名和密码以英文冒号连接。Milvus 与 embedding 使用 Bearer 认证。embedding 须支持 `/v1/embeddings`，参数中填入 `model`、`dim` 和 `batch_size`。仅开发或测试环境的 SQLite 在未配置服务时使用本地替身。
 3. 按项目预置独立图库及已加载的强一致向量集合。图库对 KnowledgeItem 的 (version, ordinal) 和 (version, item_id) 建索引。向量集合使用非自增主键 pk VARCHAR(64)、version VARCHAR(32)、ordinal INT64、payload VARCHAR(65535)、vector FLOAT_VECTOR(dim)。两库的 ordinal = -1 保存完整性标记，业务查询限定版本且 ordinal ≥ 0。启用前核对实例支持项目资源名、Neo4j 事务 HTTP 接口和 Milvus v2 读写接口。
-4. 启动 Celery worker 后，使用 [构建调度模板](k8s/build-dispatch.yaml) 配置命名空间、镜像摘要和 Git 卷 `semantica-zone-c`，核对只读挂载的仓库和 `semantica-zone-a` 与 worker 一致。模板默认暂停且独立于基础部署。核对数据库及 Redis 连接后解除暂停，每分钟合并已确认的数仓导入及审批提交请求，扫描全量、增量构建及过期租约。也可单次运行 `python -m semantica_agent.modules.builds.dispatch`。只向队列传递作业编号。
+4. 启动 Celery worker 后，使用 [构建调度模板](k8s/build-dispatch.yaml) 配置命名空间、镜像摘要和 Git 卷 `semantica-zone-c`，核对只读挂载的仓库和 `semantica-zone-a` 与 worker 一致。模板默认暂停且独立于基础部署。核对数据库及 Redis 连接后解除暂停，每分钟合并已确认的数仓导入及审批提交请求，扫描全量和增量构建、本人已确认的查询及过期租约。也可单次运行 `python -m semantica_agent.modules.builds.dispatch`。只向队列传递作业编号。
 5. 有基线后可手动增量构建。范围、解析器或索引配置变化时重新全量构建。数仓项目从作业进入「查看快照差异」，按风险等级核对证据与影响路径。来源未核验时不得推断删除。
 6. 默认允许隔离已定位的受损引用。严格模式下在 API、调度器和 worker 统一设置 `SEMANTICA_BUILD_STRICT_ISOLATION=true`。若出现 `BUILD_POLICY_BLOCKED`，检查影响范围和隔离清单，修复来源并重建。旧发布仍受运行时禁用约束。
 5. 在隔离环境记录提交前后生效版本、两库数量、阶段、耗时和资源峰值。首库写完中断 worker 时旧指针应保留，租约过期后接管应使用全新版本。发布事务提交后重启不得重复发布。若输入已变更或核验失败，检查授权、来源交付和平台配置，再提交全量。失败的候选不参与检索，保留现场待排查。

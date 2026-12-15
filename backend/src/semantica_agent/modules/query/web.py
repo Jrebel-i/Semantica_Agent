@@ -3,12 +3,15 @@
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
+from sqlalchemy import select
 from sqlalchemy.orm.exc import StaleDataError
 
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory
+from semantica_agent.modules.chat.models import ChatEvent, ChatRun
 from semantica_agent.modules.iam.authz import require_permission
 
+from .confirmation_scope import preserves
 from .plans import QueryPlan, evaluate, require_active, stale, web_slot
 
 
@@ -27,25 +30,56 @@ class ValidationResult(BaseModel):
     plan_summary: dict
 
 
-def revalidate(state, actor, sid, mid, payload):
+def revalidate(state, actor, sid, mid, payload, pid=None):
     factory = create_session_factory(state.engine)
     try:
         with factory.begin() as db:
             plan = db.get(QueryPlan, web_slot(sid, mid), with_for_update=True)
-            if not plan or (plan.user_id, plan.chat_session, plan.message_id) != (
-                actor.user.user_id,
-                sid,
-                mid,
+            if (
+                not plan
+                or (pid and pid != plan.project_id)
+                or (plan.user_id, plan.chat_session, plan.message_id)
+                != (
+                    actor.user.user_id,
+                    sid,
+                    mid,
+                )
             ):
                 raise AppError(
                     status_code=404, code="QUERY_MESSAGE_NOT_FOUND", message="查询消息不存在"
                 )
             require_permission(actor, "ask:chat", project_id=plan.project_id)
             require_active(db, plan)
+            original = db.scalar(
+                select(ChatEvent.payload)
+                .join(ChatRun)
+                .where(
+                    ChatRun.message_id == mid,
+                    ChatRun.session_id == sid,
+                    ChatRun.user_id == plan.user_id,
+                    ChatEvent.event == "sql.validated",
+                )
+            )
+            missing_origin = not original and db.scalar(
+                select(ChatRun.run_id).where(ChatRun.message_id == mid)
+            )
             # Invalidate before any potentially slow index/proof reads, including failures.
             plan.validation = None
             plan.revision += 1
+        if missing_origin:
+            raise stale()
         result = evaluate(state, plan, payload.sql, payload.dialect)
+        if (
+            original
+            and result["valid"]
+            and not preserves(
+                original["sql"], original["dialect"], result["normalized_sql"], payload.dialect
+            )
+        ):
+            plan.validation = None
+            result.update(valid=False, normalized_sql=None, errors=["请保留原问题的业务筛选条件"])
+            result.pop("plan_summary", None)
+            result["checks"]["catalog_schema"].update(passed=False, detail="业务筛选条件已变化")
         checks = result["checks"]
         checks["syntax"] = checks.pop("syntax_readonly")
         with factory.begin() as db:
@@ -60,5 +94,4 @@ def revalidate(state, actor, sid, mid, payload):
             db.add(plan)
     except StaleDataError as exc:
         raise stale() from exc
-    result["plan_summary"] = {k: v for k, v in plan.validation.items() if k != "sql"}
     return result

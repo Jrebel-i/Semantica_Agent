@@ -1,6 +1,6 @@
 # 路由与验收归属
 
-基于[契约 §2–3](../../init/Semantica%20Api%20And%20Mcp%20Contracts.md)的分工快照。REST 路径均省略 `/api/v1`，基线 88 条，含本表扩展共 103 条，含流式与文件响应。每条只指定一个对外入口负责人，跨模块业务写入交数据所有者。建议新增的操作见[总览](README.md)，不计入本表。S01 和 S14 负责工程与部署，不新增业务路由。
+基于[契约 §2–3](../../init/Semantica%20Api%20And%20Mcp%20Contracts.md)的分工快照。REST 路径均省略 `/api/v1`，基线 88 条，含本表扩展共 104 条，含流式与文件响应。每条只指定一个对外入口负责人，跨模块业务写入交数据所有者。建议新增的操作见[总览](README.md)，不计入本表。S01 和 S14 负责工程与部署，不新增业务路由。
 
 [快照差异](../snapshot-alignment.md)沿用 S05 的批次信息、S07 的构建读视图和 S11 的修订记录。BZoneDiffReport 是内部协作契约，S08 和 S09 共享查询准入与禁用判定。
 
@@ -133,7 +133,7 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 | --- | --- | --- |
 | POST | `/retrieval/{project_id}/debug-search` | `retrieval:debug` |
 
-## [S09](09-query.md) · 3 项
+## [S09](09-query.md) · 4 项
 
 #52 扩展入口 `POST /knowledge/{project_id}/zone-b/tables/{table_fqn}/sample` 同时要求 `knowledge:assets` 和 `ask:chat`。请求必须带表详情的 `batch_id`，与当前发布不符返回 409。可选列和行数及结果与 [MCP 个人取样](../project-mcp.md) 一致。只使用本人 Dev Key，无凭据返回 412。
 
@@ -141,6 +141,7 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 | --- | --- | --- |
 | POST | `/chat/sessions/{session_id}/messages/{message_id}/revalidate-sql` | `ask:chat` |
 | POST | `/chat/sessions/{session_id}/messages/{message_id}/execute-query` | `ask:chat` |
+| GET | `/chat/sessions/{session_id}/messages/{message_id}/queries` | `ask:chat` |
 | GET | `/chat/queries/{query_exec_id}/export` | `ask:chat` |
 
 ## [S10](10-chat.md) · 18 项

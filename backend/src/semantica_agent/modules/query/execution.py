@@ -1,0 +1,271 @@
+"""Personal query confirmation. The only external submitter is the leased worker."""
+
+from datetime import datetime
+from typing import Literal
+from uuid import uuid4
+
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import JSON, BigInteger, DateTime, ForeignKey, Index, String, select, update
+from sqlalchemy.orm import Mapped, mapped_column
+
+from semantica_agent.core.errors import AppError
+from semantica_agent.db.base import Base
+from semantica_agent.db.engine import create_session_factory
+from semantica_agent.modules.builds.policy import digest
+from semantica_agent.modules.chat.models import ChatRun
+from semantica_agent.modules.credentials.usecases import (
+    PURPOSE_USER_DTB_DEV_KEY,
+    resolve_credential_secret,
+)
+from semantica_agent.modules.iam.authz import require_permission
+from semantica_agent.modules.iam.usecases import _as_utc, _record_audit, _utc_now
+from semantica_agent.modules.jobs.usecases import SubmitJobInput, submit_job_in_session
+
+from .plans import QueryPlan, recheck, require_active, stale, web_slot
+from .web import ValidationResult
+
+
+class Execution(Base):
+    __tablename__ = "query_executions"
+    __table_args__ = (Index("ix_execution_slot", "slot", "created_at"),)
+    query_exec_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    slot: Mapped[str] = mapped_column(ForeignKey("query_plans.slot", ondelete="CASCADE"))
+    version: Mapped[str] = mapped_column(String(32), unique=True)
+    user_id: Mapped[str] = mapped_column(String(64))
+    project_id: Mapped[str] = mapped_column(String(64))
+    job_id: Mapped[str] = mapped_column(String(64), unique=True)
+    credential_digest: Mapped[str] = mapped_column(String(64))
+    validation: Mapped[dict] = mapped_column(JSON)
+    status: Mapped[str] = mapped_column(String(16))
+    query_key: Mapped[str | None] = mapped_column(String(128))
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    row_count: Mapped[int | None] = mapped_column(BigInteger)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class Confirmation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version: str = Field(pattern=r"^[0-9a-f]{32}$")
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class QueryExecution(BaseModel):
+    query_exec_id: str
+    version: str
+    status: Literal["queued", "submitting", "polling", "completed", "failed", "unknown"]
+    error_code: str | None
+    created_at: datetime
+    row_count: int | None
+    elapsed_ms: int
+    sql: str
+    dialect: str
+
+
+class Queries(BaseModel):
+    plan: ValidationResult | None
+    executions: list[QueryExecution]
+
+
+def personal(engine, settings, uid):
+    credential = resolve_credential_secret(
+        engine, settings, owner_type="user", owner_id=uid, purpose=PURPOSE_USER_DTB_DEV_KEY
+    )
+    return credential.secret, digest(credential.credential_id + ":" + credential.secret)
+
+
+def audit(db, row, stage, outcome):
+    _record_audit(
+        db,
+        action="query_" + stage,
+        actor_user_id=row.user_id,
+        session_id=row.query_exec_id,
+        outcome=outcome,
+        request_id=row.query_exec_id,
+        now=_utc_now(),
+        reason_code=row.project_id,
+    )
+    db.flush()
+
+
+def _view(row):
+    created = _as_utc(row.created_at)
+    return QueryExecution(
+        query_exec_id=row.query_exec_id,
+        version=row.version,
+        status=row.status,
+        error_code=row.error_code,
+        created_at=created,
+        row_count=row.row_count,
+        elapsed_ms=max(0, int((_as_utc(row.updated_at) - created).total_seconds() * 1000)),
+        sql=row.validation["sql"],
+        dialect=row.validation["dialect"],
+    )
+
+
+def _owned_plan(db, uid, slot, pid=None, *, lock=False):
+    plan = db.get(QueryPlan, slot, with_for_update=lock)
+    if not plan or plan.user_id != uid or not plan.chat_session or (pid and pid != plan.project_id):
+        raise AppError(status_code=404, code="QUERY_MESSAGE_NOT_FOUND", message="查询消息不存在")
+    run = db.scalar(
+        select(ChatRun).where(
+            ChatRun.session_id == plan.chat_session,
+            ChatRun.message_id == plan.message_id,
+            ChatRun.user_id == uid,
+            ChatRun.project_id == plan.project_id,
+            ChatRun.is_evaluation.is_(False),
+            ChatRun.status == "completed",
+        )
+    )
+    if not run or run.release_id != plan.release_id:
+        raise stale()
+    return plan
+
+
+def active_plan(db, row):
+    from semantica_agent.modules.projects.models import Project
+
+    db.get(Project, row.project_id, with_for_update=True)
+    plan = _owned_plan(db, row.user_id, row.slot, row.project_id, lock=True)
+    require_active(db, plan)
+    if (
+        not plan.validation
+        or plan.validation != row.validation
+        or plan.validation["version"] != row.version
+        or plan.validation["expires_at"] <= _utc_now().timestamp()
+    ):
+        raise stale()
+    return plan
+
+
+def _history(plan):
+    return (
+        select(Execution)
+        .where(
+            Execution.slot == plan.slot,
+            Execution.project_id == plan.project_id,
+            Execution.user_id == plan.user_id,
+        )
+        .order_by(Execution.created_at.desc())
+    )
+
+
+def history(state, actor, sid, mid, pid):
+    with create_session_factory(state.engine)() as db:
+        plan = _owned_plan(db, actor.user.user_id, web_slot(sid, mid), pid)
+        require_permission(actor, "ask:chat", project_id=plan.project_id)
+        result = Queries(plan=None, executions=[_view(r) for r in db.scalars(_history(plan))])
+        v = plan.validation
+        if v and "checks" in v:
+            result.plan = ValidationResult(
+                valid=True,
+                checks=v["checks"],
+                errors=[],
+                normalized_sql=v["sql"],
+                dialect=v["dialect"],
+                plan_summary={k: x for k, x in v.items() if k not in {"checks", "sql"}},
+            )
+        return result
+
+
+def _prior(db, plan, payload):
+    rows = list(db.scalars(_history(plan)))
+    for row in rows:
+        if row.version == payload.version:
+            if row.validation["sha256"] != payload.sha256:
+                raise stale()
+            return _view(row)
+    for row in rows:
+        if row.status == "unknown":
+            raise AppError(
+                status_code=409, code="QUERY_SUBMIT_UNKNOWN", message="提交结果未知，禁止重复取数"
+            )
+        if row.status in ("queued", "submitting", "polling"):
+            raise AppError(status_code=409, code="QUERY_IN_PROGRESS", message="已有查询正在处理")
+    if (
+        not plan.validation
+        or "checks" not in plan.validation
+        or (plan.validation["version"], plan.validation["sha256"])
+        != (payload.version, payload.sha256)
+    ):
+        raise stale()
+    return None
+
+
+def confirm(state, actor, sid, mid, pid, payload):
+    factory = create_session_factory(state.engine)
+    uid = actor.user.user_id
+    slot = web_slot(sid, mid)
+    with factory() as db:
+        plan = _owned_plan(db, uid, slot, pid)
+        require_permission(actor, "ask:chat", project_id=plan.project_id)
+        if prior := _prior(db, plan, payload):
+            return prior
+        db.expunge(plan)
+    recheck(state, plan)
+    _, marker = personal(state.engine, state.settings, uid)
+    with factory.begin() as db:
+        if db.get_bind().dialect.name == "sqlite":
+            db.execute(
+                update(QueryPlan).where(QueryPlan.slot == slot).values(revision=QueryPlan.revision)
+            )
+        from semantica_agent.modules.projects.models import Project
+
+        db.get(Project, plan.project_id, with_for_update=True)
+        live = _owned_plan(db, uid, slot, pid, lock=True)
+        if prior := _prior(db, live, payload):
+            return prior
+        now = _utc_now()
+        row = Execution(
+            query_exec_id=uuid4().hex,
+            slot=slot,
+            user_id=uid,
+            project_id=plan.project_id,
+            version=payload.version,
+            validation=plan.validation,
+            status="queued",
+            credential_digest=marker,
+            created_at=now,
+            updated_at=now,
+        )
+        active_plan(db, row)
+        job = submit_job_in_session(
+            db,
+            SubmitJobInput(
+                project_id=row.project_id,
+                kind="query.execute",
+                dedupe_key=row.version,
+                payload={"query_exec_id": row.query_exec_id},
+            ),
+            user_id=uid,
+        )
+        row.job_id = job.job_id
+        db.add(row)
+        audit(db, row, "confirm", "authorized")
+        return _view(row)
+
+
+def check_session_deletion(db, sid):
+    """Serialize against confirmation before cascading the session's plan slots."""
+    if db.get_bind().dialect.name == "sqlite":
+        db.execute(
+            update(QueryPlan)
+            .where(QueryPlan.chat_session == sid)
+            .values(revision=QueryPlan.revision)
+        )
+    slots = list(
+        db.scalars(
+            select(QueryPlan.slot)
+            .where(QueryPlan.chat_session == sid)
+            .order_by(QueryPlan.slot)
+            .with_for_update()
+        )
+    )
+    if slots and db.scalar(
+        select(Execution.query_exec_id)
+        .where(Execution.slot.in_(slots), Execution.status.in_(("queued", "submitting", "polling")))
+        .limit(1)
+    ):
+        raise AppError(
+            status_code=409, code="QUERY_IN_PROGRESS", message="取数仍在处理中，请稍后再删除会话"
+        )

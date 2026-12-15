@@ -492,24 +492,19 @@ def test_join_proof_is_frozen_and_verified_in_the_same_rls_release(stores, sandb
         verify_release(reader, owner, pid, version, inputs)
 
 
-def test_pg_worker_publishes_authorized_join_and_rechecks_quality(
-    sandbox_pg, tmp_path, monkeypatch
-):
+@pytest.fixture
+def pg_warehouse(sandbox_pg, tmp_path, monkeypatch):
     import secrets
 
     from fastapi.testclient import TestClient
-    from test_build_incremental import submit
-    from test_build_sources import prepare_warehouse
     from test_dtb_pull import TEST_KEK, FakeDtbGatewayClient
-    from test_join_proofs import JOIN, METRIC, PID, approved, report
+    from test_join_proofs import PID
     from test_zone_b_publication import BASE as DTB
     from test_zone_b_publication import CONFIG
 
     from semantica_agent.app import create_app
     from semantica_agent.db.engine import create_session_factory
     from semantica_agent.modules.builds import worker
-    from semantica_agent.modules.builds.views import read_release
-    from semantica_agent.modules.jobs.usecases import run_claimed_job
     from semantica_agent.modules.operations.models import InfraService
 
     owner, admin, url, *_ = sandbox_pg
@@ -520,6 +515,7 @@ def test_pg_worker_publishes_authorized_join_and_rechecks_quality(
             zone_c_git_root=tmp_path / "git",
             credential_master_keys=TEST_KEK,
             dtb_pull_max_sync_polls=1,
+            credential_active_key_version="v1",
         )
     )
     now = datetime.now(UTC)
@@ -554,28 +550,40 @@ def test_pg_worker_publishes_authorized_join_and_rechecks_quality(
             f"{BASE}/{PID}/credentials/dtb-pull-key", json=dict(pull_key=secrets.token_urlsafe(30))
         ).is_success
         assert client.put(DTB + "/config", json=CONFIG).is_success
-        prepare_warehouse(
-            (client, gateway, factory, settings.resolved_zone_a_snapshot_root / "zone_b")
-        )
-        digest, _ = approved(client)
-        jobs = f"/api/v1/builds/{PID}/jobs"
-        job = submit(client, "full", jobs)
-        result = run_claimed_job(engine, job, settings=settings)
-        with factory() as db:
-            row = db.get(BackgroundJob, job)
-            assert result == "succeeded", row.error_code
-            uid = row.user_id
-        view = read_release(engine, settings, PID, user_id=uid)
-        assert view.storage_backend == "postgresql"
-        assert view.manifest["join_proofs"][JOIN]["report_sha256"] == digest
-        assert view.manifest["evidence"][METRIC]["sql_eligible"]
-        from test_mcp_metadata import cli
-        from test_query_grain import SQL
+        yield client, gateway, factory, settings.resolved_zone_a_snapshot_root / "zone_b"
 
-        ask = cli(client)
-        args = dict(sql=SQL, dialect="Doris")
-        assert ask("validate_sql", **args)["structuredContent"]["valid"]
-        report(client, kind="sample")
-        assert not ask("validate_sql", **args)["structuredContent"]["valid"]
-        stale = read_release(engine, settings, PID, user_id=uid)
-        assert not stale.manifest["evidence"][METRIC]["sql_eligible"]
+
+def test_pg_worker_publishes_authorized_join_and_rechecks_quality(pg_warehouse):
+    from test_build_incremental import submit
+    from test_build_sources import prepare_warehouse
+    from test_join_proofs import JOIN, METRIC, PID, approved, report
+
+    from semantica_agent.modules.builds.views import read_release
+    from semantica_agent.modules.jobs.usecases import run_claimed_job
+
+    client, _, factory, _ = pg_warehouse
+    engine = client.app.state.engine
+    settings = client.app.state.settings
+    prepare_warehouse(pg_warehouse)
+    digest, _ = approved(client)
+    jobs = f"/api/v1/builds/{PID}/jobs"
+    job = submit(client, "full", jobs)
+    result = run_claimed_job(engine, job, settings=settings)
+    with factory() as db:
+        row = db.get(BackgroundJob, job)
+        assert result == "succeeded", row.error_code
+        uid = row.user_id
+    view = read_release(engine, settings, PID, user_id=uid)
+    assert view.storage_backend == "postgresql"
+    assert view.manifest["join_proofs"][JOIN]["report_sha256"] == digest
+    assert view.manifest["evidence"][METRIC]["sql_eligible"]
+    from test_mcp_metadata import cli
+    from test_query_grain import SQL
+
+    ask = cli(client)
+    args = dict(sql=SQL, dialect="Doris")
+    assert ask("validate_sql", **args)["structuredContent"]["valid"]
+    report(client, kind="sample")
+    assert not ask("validate_sql", **args)["structuredContent"]["valid"]
+    stale = read_release(engine, settings, PID, user_id=uid)
+    assert not stale.manifest["evidence"][METRIC]["sql_eligible"]

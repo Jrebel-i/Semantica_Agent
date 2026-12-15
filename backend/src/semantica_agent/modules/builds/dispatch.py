@@ -1,4 +1,4 @@
-"""Periodic build outbox dispatch and expired worker recovery."""
+"""Periodic build and personal query outbox dispatch and expired worker recovery."""
 
 from sqlalchemy import Engine, select
 
@@ -18,8 +18,10 @@ def dispatch(engine: Engine, settings: Settings):
         engine,
         lambda jid: dispatch_job_via_celery(settings, jid),
         settings=settings,
-        job_filter=(BackgroundJob.kind == "s07_build")
-        & BackgroundJob.job_id.in_(select(Build.job_id)),
+        job_filter=(
+            (BackgroundJob.kind == "s07_build") & BackgroundJob.job_id.in_(select(Build.job_id))
+        )
+        | (BackgroundJob.kind == "query.execute"),
     )
 
 
