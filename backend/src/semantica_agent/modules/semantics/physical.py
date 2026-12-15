@@ -21,6 +21,12 @@ _TYPES = {
 }
 
 
+def integral_widening(before: str, after: str) -> bool:
+    """Only lossless widening of signed integral types has a portable range proof."""
+    widths = {"tinyint": 8, "smallint": 16, "int": 32, "integer": 32, "bigint": 64}
+    return widths.get(before.strip().lower(), 65) < widths.get(after.strip().lower(), 0)
+
+
 @dataclass(frozen=True)
 class _Schema:
     types: dict[str, str]
@@ -108,7 +114,12 @@ def _check_dataset(
                 _block(field, "dangling", "B1 未找到原物理列，请核对映射")
             elif current.types[name] in {"", "unknown"}:
                 _block(field, "unverified", "B1 列类型未知")
-            elif before and name in before.types and current.types[name] != before.types[name]:
+            elif (
+                before
+                and name in before.types
+                and current.types[name] != before.types[name]
+                and not integral_widening(before.types[name], current.types[name])
+            ):
                 _block(field, "incompatible", "B1 列类型发生变化")
 
     grain = [fields.get(key) for key in ds.payload["grain"]]

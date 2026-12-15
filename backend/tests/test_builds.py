@@ -99,9 +99,11 @@ def test_partial_write_takeover_fences_old_worker_and_pins_readers(workspace, mo
 
     original = sources.compile_sources
 
-    def next_input(*args):
-        inputs = original(*args)
-        inputs["graph"] = [{"id": "doc"}]
+    def next_input(*args, **kwargs):
+        inputs = original(*args, **kwargs)
+        inputs["graph"] = [
+            {"id": "doc", "kind": "document", "zone": "A", "sources": [], "reverse_refs": []}
+        ]
         inputs["chunks"] = [{"id": "block", "text": "新文档", "source": "doc"}]
         return inputs
 

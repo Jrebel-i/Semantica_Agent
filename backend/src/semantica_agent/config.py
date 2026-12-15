@@ -36,6 +36,7 @@ class Settings(BaseSettings):
     redis_url: str = DEV_DEFAULT_REDIS_URL
     job_lease_seconds: int = Field(default=30, ge=5, le=3600)
     job_default_max_attempts: int = Field(default=3, ge=1, le=10)
+    build_strict_isolation: bool = False
     auth_secret_key: str = Field(default=DEV_DEFAULT_AUTH_SECRET, min_length=32)
     session_ttl_seconds: int = Field(default=28800, ge=60, le=604800)
     static_dir: Path | None = None

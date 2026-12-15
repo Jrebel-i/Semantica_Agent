@@ -14,7 +14,8 @@ from semantica_agent.modules.projects.models import Project
 
 from .indexes import open_reader
 from .models import Build
-from .usecases import check_scope, current_id, digest
+from .policy import comparable, current_disables, digest, restrict
+from .usecases import check_scope, current_id
 
 
 @dataclass(frozen=True)
@@ -80,4 +81,46 @@ def _read(engine, settings, pid, user_id, release_id, *, export) -> ReleaseView:
         raise AppError(
             status_code=503, code="RELEASE_UNAVAILABLE", message="发布索引无法核验"
         ) from exc
+    if inputs["b_version"]:
+        with create_session_factory(engine)() as session:
+            check_scope(session, settings, pid, inputs)
+            restrict(inputs, _runtime_blocks(session, settings, project, inputs))
     return ReleaseView(pid, version, inputs)
+
+
+def _runtime_blocks(session, settings, project, inputs):
+    """Apply negative evidence only. Never add an unpublished asset to a pinned read."""
+    from semantica_agent.modules.documents.snapshots import current_snapshot_ref
+    from semantica_agent.modules.warehouse.models import DtbPullBatch
+
+    from .diff import compare
+    from .sources import compile_sources
+
+    pid = project.project_id
+    blocked = {r.ref: json.loads(r.reasons) for r in current_disables(session, pid)}
+    latest = session.scalar(
+        select(DtbPullBatch.batch_id)
+        .where(
+            DtbPullBatch.project_id == pid,
+            DtbPullBatch.status == "succeeded",
+            DtbPullBatch.snapshot_status == "imported",
+        )
+        .order_by(DtbPullBatch.created_at.desc())
+        .limit(1)
+    )
+    try:
+        if (
+            latest == inputs["b_version"]
+            and current_snapshot_ref(session, pid) == inputs["a_version"]
+            and comparable(session, inputs, inputs)
+        ):
+            return blocked
+        candidate = compile_sources(session, settings, session.get(Project, pid), allow_stale=True)
+        if not comparable(session, inputs, candidate):
+            raise ValueError("Scope baseline required")
+        blocked.update(compare(session, project, inputs, candidate)["disabled"])
+    except (AppError, ValueError, OSError, KeyError, TypeError):
+        for node in inputs["graph"]:
+            if node["zone"] == "B" or node.get("sql_eligible"):
+                blocked[node["id"]] = ["来源变更尚无法核验"]
+    return blocked

@@ -34,6 +34,7 @@ import type { SessionData } from '../lib/authApi';
 import { AskModelControls, useAskDraft } from './AskModelControls';
 import { usePersonalModels } from './usePersonalModels';
 import { DistillationReviewPanel } from './DistillationReviewPanel';
+import { BuildDiffPanel } from './BuildDiffPanel';
 import { BuildPanel } from './BuildPanel';
 import { DtbPullPanel } from './DtbPullPanel';
 import { PersonalSettingsPanel } from './PersonalSettingsPanel';
@@ -124,6 +125,7 @@ export function WorkbenchView({
     }
   }, [canManageProjects, govTab]);
 
+  const buildReportView = route.view === 'builds' && route.subView !== 'dtb-pull';
   useEffect(() => {
     // Always clear previous project's warehouse binding detail immediately upon switching.
     setWarehouseOverview(null);
@@ -131,6 +133,7 @@ export function WorkbenchView({
 
     if (
       !hasViewAccess ||
+      buildReportView ||
       !activeProjectId ||
       activeProjectType !== 'warehouse' ||
       activeProjectStatus !== 'active'
@@ -160,7 +163,7 @@ export function WorkbenchView({
         });
       }
     });
-  }, [activeProjectId, activeProjectStatus, activeProjectType, hasViewAccess, onUnauthorized]);
+  }, [activeProjectId, activeProjectStatus, activeProjectType, hasViewAccess, buildReportView, onUnauthorized]);
 
   const isKnowledgeOnly = activeProjectType === 'knowledge_only';
   const isDirectWarehouseSubViewBlocked =
@@ -422,6 +425,12 @@ export function WorkbenchView({
           onLogout={onLogout}
           onUnauthorized={onUnauthorized}
         />
+      ) : route.view === 'builds' && route.subView === 'diff' ? (
+        activeProject?.type === 'warehouse' && session && activeProject.project_id === route.projectId ? (
+          <BuildDiffPanel key={draftScope} projectId={activeProject.project_id} onUnauthorized={onUnauthorized} />
+        ) : (
+          <RequestStateView state={{ kind: 'empty', title: '请选择数仓项目', description: '选择项目后即可查看快照差异。' }} />
+        )
       ) : route.view === 'builds' && (route.subView === 'pipeline' || !route.subView) ? (
         activeProject && session && activeProject.project_id === route.projectId ? (
           <BuildPanel

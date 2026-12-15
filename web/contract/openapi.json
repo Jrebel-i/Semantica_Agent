@@ -3949,6 +3949,210 @@
         "title": "Body_post_me_skills_upload_api_v1_me_skills_upload_post",
         "type": "object"
       },
+      "BuildDiff": {
+        "properties": {
+          "a_snapshot": {
+            "title": "A Snapshot",
+            "type": "string"
+          },
+          "affected": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Affected",
+            "type": "array"
+          },
+          "base_release_id": {
+            "title": "Base Release Id",
+            "type": "string"
+          },
+          "base_snapshot_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base Snapshot Id"
+          },
+          "c_commit": {
+            "title": "C Commit",
+            "type": "string"
+          },
+          "counts": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Counts",
+            "type": "object"
+          },
+          "disabled": {
+            "additionalProperties": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "title": "Disabled",
+            "type": "object"
+          },
+          "documents": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Documents",
+            "type": "array"
+          },
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/BuildDiffEntry"
+            },
+            "title": "Entries",
+            "type": "array"
+          },
+          "gate": {
+            "title": "Gate",
+            "type": "string"
+          },
+          "generated_at": {
+            "title": "Generated At",
+            "type": "string"
+          },
+          "impact_known": {
+            "title": "Impact Known",
+            "type": "boolean"
+          },
+          "job_id": {
+            "title": "Job Id",
+            "type": "string"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          },
+          "policy_version": {
+            "title": "Policy Version",
+            "type": "string"
+          },
+          "rules_version": {
+            "title": "Rules Version",
+            "type": "string"
+          },
+          "scope_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Scope Hash"
+          },
+          "stale": {
+            "title": "Stale",
+            "type": "boolean"
+          },
+          "target_snapshot_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Snapshot Id"
+          }
+        },
+        "required": [
+          "job_id",
+          "base_release_id",
+          "base_snapshot_id",
+          "target_snapshot_id",
+          "scope_hash",
+          "c_commit",
+          "a_snapshot",
+          "rules_version",
+          "policy_version",
+          "generated_at",
+          "gate",
+          "counts",
+          "entries",
+          "disabled",
+          "affected",
+          "impact_known",
+          "documents",
+          "next_cursor",
+          "stale"
+        ],
+        "title": "BuildDiff",
+        "type": "object"
+      },
+      "BuildDiffEntry": {
+        "properties": {
+          "diff_type": {
+            "title": "Diff Type",
+            "type": "string"
+          },
+          "evidence": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Evidence",
+            "type": "array"
+          },
+          "fields": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Fields",
+            "type": "array"
+          },
+          "paths": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Paths",
+            "type": "array"
+          },
+          "reasons": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Reasons",
+            "type": "array"
+          },
+          "risk": {
+            "title": "Risk",
+            "type": "string"
+          },
+          "table_ref": {
+            "title": "Table Ref",
+            "type": "string"
+          }
+        },
+        "required": [
+          "table_ref",
+          "diff_type",
+          "risk",
+          "reasons",
+          "evidence",
+          "paths",
+          "fields"
+        ],
+        "title": "BuildDiffEntry",
+        "type": "object"
+      },
       "BuildInput": {
         "additionalProperties": false,
         "properties": {
@@ -4059,6 +4263,10 @@
             ],
             "title": "Release Id"
           },
+          "reused_chunks": {
+            "title": "Reused Chunks",
+            "type": "integer"
+          },
           "stage": {
             "title": "Stage",
             "type": "string"
@@ -4083,6 +4291,7 @@
           "graph_total",
           "chunk_count",
           "chunk_total",
+          "reused_chunks",
           "a_version",
           "b_version",
           "c_commit",
@@ -4130,6 +4339,16 @@
             "title": "Page Size",
             "type": "integer"
           },
+          "report": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BuildDiff"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "total": {
             "title": "Total",
             "type": "integer"
@@ -4146,7 +4365,8 @@
           "total",
           "total_pages",
           "active_job_id",
-          "current"
+          "current",
+          "report"
         ],
         "title": "BuildPage",
         "type": "object"
@@ -17332,6 +17552,51 @@
               "maximum": 100,
               "minimum": 1,
               "title": "Page Size",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "job_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Job Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "risk",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "pattern": "^L[123]$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Risk"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Cursor",
               "type": "integer"
             }
           }

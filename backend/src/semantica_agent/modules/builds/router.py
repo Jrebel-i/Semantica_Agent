@@ -36,10 +36,23 @@ def history(
     project_id: str,
     page: Annotated[int, Query(ge=1)] = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
+    job_id: Annotated[str | None, Query(max_length=64)] = None,
+    risk: Annotated[str | None, Query(pattern="^L[123]$")] = None,
+    cursor: Annotated[int, Query(ge=0)] = 0,
 ) -> ApiEnvelope[BuildPage]:
 
     return _reply(
-        request, list_builds(request.app.state.engine, project_id, _actor(request), page, page_size)
+        request,
+        list_builds(
+            request.app.state.engine,
+            project_id,
+            _actor(request),
+            page,
+            page_size,
+            job_id=job_id,
+            risk=risk,
+            cursor=cursor,
+        ),
     )
 
 

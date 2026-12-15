@@ -1,6 +1,5 @@
-"""Full builds pin the exact verified inputs before competing for the project slot."""
+"""Project builds pin the exact verified inputs before competing for the project slot."""
 
-import hashlib
 import json
 from math import ceil
 
@@ -11,6 +10,13 @@ from semantica_agent.config import Settings
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.builds.models import Build, CurrentRelease
+from semantica_agent.modules.builds.policy import (
+    assess,
+    baseline,
+    digest,
+    record_disables,
+    report_for,
+)
 from semantica_agent.modules.builds.schemas import BuildInput, BuildItem, BuildPage
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import SessionData, _format_utc, _record_audit, _utc_now
@@ -61,7 +67,8 @@ def active_job(session: Session, pid: str) -> str | None:
 def _item(build: Build, job: BackgroundJob) -> BuildItem:
     return BuildItem(
         job_id=build.job_id,
-        mode="full",
+        mode=build.mode,
+        reused_chunks=build.reused_chunks,
         trigger_reason=build.trigger_reason,
         status=job.state,
         stage="failed" if job.state == "failed" else build.stage,
@@ -82,7 +89,17 @@ def _history(pid: str):
     return select(Build, BackgroundJob).join(BackgroundJob).where(Build.project_id == pid)
 
 
-def list_builds(engine: Engine, pid: str, actor: SessionData, page: int, size: int) -> BuildPage:
+def list_builds(
+    engine: Engine,
+    pid: str,
+    actor: SessionData,
+    page: int,
+    size: int,
+    *,
+    job_id: str | None = None,
+    risk: str | None = None,
+    cursor: int = 0,
+) -> BuildPage:
     with create_session_factory(engine)() as session:
         project_for(session, pid, actor)
         current = session.execute(
@@ -102,7 +119,16 @@ def list_builds(engine: Engine, pid: str, actor: SessionData, page: int, size: i
             .offset((page - 1) * size)
             .limit(size)
         )
+        query = _history(pid)
+        if job_id:
+            query = query.where(Build.job_id == job_id)
+        target = session.execute(
+            query.order_by(BackgroundJob.created_at.desc(), Build.job_id.desc()).limit(1)
+        ).first()
+        if job_id and not target:
+            raise AppError(status_code=404, code="BUILD_NOT_FOUND", message="未找到指定构建")
         return BuildPage(
+            report=report_for(target, current_id(session, pid), risk, cursor),
             items=[_item(*row) for row in rows],
             page=page,
             page_size=size,
@@ -123,27 +149,32 @@ def _available(session: Session, pid: str) -> None:
         )
 
 
-def compile_manifest(session: Session, settings: Settings, engine: Engine, project: Project) -> str:
+def compile_manifest(
+    session: Session,
+    settings: Settings,
+    engine: Engine,
+    project: Project,
+    base: str | None,
+    mode: str,
+) -> tuple[str, dict | None]:
     from .indexes import index_config
     from .sources import compile_sources
 
     try:
-        inputs = compile_sources(session, settings, project)
+        previous = baseline(session, project.project_id, base) if base else None
+        inputs = compile_sources(session, settings, project, allow_stale=bool(previous))
         inputs["index_config"] = index_config(settings, engine, project)
         inputs["project_id"] = project.project_id
+        delta = assess(session, project, previous, inputs, mode, settings.build_strict_isolation)
         return json.dumps(
             inputs, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
-        )
+        ), delta
     except (ValueError, OSError, KeyError, TypeError) as exc:
         raise AppError(
             status_code=409,
             code="BUILD_INPUT_INVALID",
             message="无法核验构建来源或索引配置，请检查快照与平台设置",
         ) from exc
-
-
-def digest(manifest: str) -> str:
-    return hashlib.sha256(manifest.encode()).hexdigest()
 
 
 def submit_build(
@@ -153,21 +184,19 @@ def submit_build(
     actor: SessionData,
     payload: BuildInput,
     request_id: str,
+    *,
+    event_ids: list[str] | None = None,
 ) -> BuildItem:
     factory = create_session_factory(engine)
     with factory() as session:
         project = project_for(session, pid, actor, write=True)
         _available(session, pid)
         base = current_id(session, pid)
-        if payload.mode != "full":
-            if not base:
-                raise AppError(
-                    status_code=409, code="FULL_BUILD_REQUIRED", message="首次请执行全量构建"
-                )
+        if payload.mode == "incremental" and not base:
             raise AppError(
-                status_code=409, code="INCREMENTAL_UNAVAILABLE", message="暂仅支持全量构建"
+                status_code=409, code="FULL_BUILD_REQUIRED", message="首次请执行全量构建"
             )
-        manifest = compile_manifest(session, settings, engine, project)
+        manifest, delta = compile_manifest(session, settings, engine, project, base, payload.mode)
     fingerprint = digest(manifest)
     inputs = json.loads(manifest)
     with factory.begin() as session:
@@ -177,29 +206,44 @@ def submit_build(
         existing = session.execute(
             _history(pid).where(Build.published_digest == fingerprint)
         ).one_or_none()
-        if existing:
-            return _item(*existing)
         if current_id(session, pid) != base:
             raise AppError(
                 status_code=409, code="BUILD_BASE_CHANGED", message="生效版本已变更，请重试"
             )
         now = _utc_now()
-        job = submit_job_in_session(
-            session,
-            SubmitJobInput(
-                project_id=pid,
-                kind="s07_build",
-                dedupe_key=f"full:{fingerprint}",
-                input_version=fingerprint,
-            ),
-            user_id=actor.user.user_id,
-            now=now,
+        blocked = (delta and delta["gate"] == "blocked") or (
+            settings.build_strict_isolation and inputs["quarantine"]
         )
+        if blocked:
+            existing = None
+        if event_ids:
+            from .events import bind
+
+            job = bind(
+                session, pid, event_ids, actor, existing[0] if existing else None, fingerprint
+            )
+        if existing:
+            return _item(*existing)
+        if not event_ids:
+            job = submit_job_in_session(
+                session,
+                SubmitJobInput(
+                    project_id=pid,
+                    kind="s07_build",
+                    dedupe_key=f"{payload.mode}:{fingerprint}",
+                    input_version=fingerprint,
+                ),
+                user_id=actor.user.user_id,
+                now=now,
+            )
         build = Build(
             job_id=job.job_id,
             project_id=pid,
             trigger_reason=payload.trigger_reason,
             base_release=base,
+            mode=payload.mode,
+            reused_chunks=0,
+            report_json=json.dumps(delta, ensure_ascii=False, sort_keys=True) if delta else None,
             a_version=inputs["a_version"],
             b_version=inputs["b_version"],
             c_commit=inputs["c_commit"],
@@ -211,6 +255,15 @@ def submit_build(
             chunk_count=0,
         )
         session.add(build)
+        session.flush()
+        if delta:
+            record_disables(session, build, delta)
+        if blocked:
+            row = session.get(BackgroundJob, job.job_id)
+            row.state = "failed"
+            row.error_code = "BUILD_POLICY_BLOCKED"
+            build.stage = "failed"
+            session.flush()
         _record_audit(
             session,
             action="build_submitted",

@@ -2985,6 +2985,68 @@ export interface components {
             /** Relative Paths */
             relative_paths?: string[] | null;
         };
+        /** BuildDiff */
+        BuildDiff: {
+            /** A Snapshot */
+            a_snapshot: string;
+            /** Affected */
+            affected: string[];
+            /** Base Release Id */
+            base_release_id: string;
+            /** Base Snapshot Id */
+            base_snapshot_id: string | null;
+            /** C Commit */
+            c_commit: string;
+            /** Counts */
+            counts: {
+                [key: string]: number;
+            };
+            /** Disabled */
+            disabled: {
+                [key: string]: string[];
+            };
+            /** Documents */
+            documents: string[];
+            /** Entries */
+            entries: components["schemas"]["BuildDiffEntry"][];
+            /** Gate */
+            gate: string;
+            /** Generated At */
+            generated_at: string;
+            /** Impact Known */
+            impact_known: boolean;
+            /** Job Id */
+            job_id: string;
+            /** Next Cursor */
+            next_cursor: number | null;
+            /** Policy Version */
+            policy_version: string;
+            /** Rules Version */
+            rules_version: string;
+            /** Scope Hash */
+            scope_hash: string | null;
+            /** Stale */
+            stale: boolean;
+            /** Target Snapshot Id */
+            target_snapshot_id: string | null;
+        };
+        /** BuildDiffEntry */
+        BuildDiffEntry: {
+            /** Diff Type */
+            diff_type: string;
+            /** Evidence */
+            evidence: string[];
+            /** Fields */
+            fields: string[];
+            /** Paths */
+            paths: string[];
+            /** Reasons */
+            reasons: string[];
+            /** Risk */
+            risk: string;
+            /** Table Ref */
+            table_ref: string;
+        };
         /** BuildInput */
         BuildInput: {
             /**
@@ -3021,6 +3083,8 @@ export interface components {
             mode: string;
             /** Release Id */
             release_id: string | null;
+            /** Reused Chunks */
+            reused_chunks: number;
             /** Stage */
             stage: string;
             /** Status */
@@ -3039,6 +3103,7 @@ export interface components {
             page: number;
             /** Page Size */
             page_size: number;
+            report: components["schemas"]["BuildDiff"] | null;
             /** Total */
             total: number;
             /** Total Pages */
@@ -8531,6 +8596,9 @@ export interface operations {
             query?: {
                 page?: number;
                 page_size?: number;
+                job_id?: string | null;
+                risk?: string | null;
+                cursor?: number;
             };
             header?: never;
             path: {

@@ -29,10 +29,31 @@ spec:
             runAsGroup: 10001
             seccompProfile:
               type: RuntimeDefault
+          volumes:
+            - name: snapshots
+              persistentVolumeClaim:
+                claimName: semantica-zone-a
+                readOnly: true
+            - name: git
+              persistentVolumeClaim:
+                claimName: __ZONE_C_GIT_CLAIM__
+                readOnly: true
           containers:
             - name: schedule
               image: __APP_IMAGE_DIGEST__
               command: ["python", "-m", "semantica_agent.modules.builds.dispatch"]
+              env:
+                - name: SEMANTICA_ZONE_A_SNAPSHOT_ROOT
+                  value: /snapshots/zone-a
+                - name: SEMANTICA_ZONE_C_GIT_ROOT
+                  value: /snapshots/zone-c
+              volumeMounts:
+                - name: snapshots
+                  mountPath: /snapshots/zone-a
+                  readOnly: true
+                - name: git
+                  mountPath: /snapshots/zone-c
+                  readOnly: true
               envFrom:
                 - configMapRef:
                     name: semantica-app-config

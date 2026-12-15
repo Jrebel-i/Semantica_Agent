@@ -245,7 +245,7 @@ def _tree(session, settings, project, view):
     return docs
 
 
-def _reviewed_links(session, project_id, view, assets):
+def _reviewed_links(session, project_id, view, assets, allow_stale):
     """Only a committed S11 target and exact anchor can connect a mention to a C asset."""
     links = defaultdict(set)
     mentions = defaultdict(list)
@@ -298,9 +298,11 @@ def _reviewed_links(session, project_id, view, assets):
         anchors = _zone_a_anchors(refs, items, conflicts)
         view["reviews"][path] = dict(
             commit=commit.commit_sha,
+            b_snapshot=rev.b_snapshot_ref,
             evidence_sha256=rev.evidence_sha256,
             anchors=[list(pair) for pair in sorted(anchors)],
         )
+        stale = set()
         for doc, version in sorted(anchors):
             if rev.a_snapshot_ref == "a_snap_empty" and not version.startswith("ver_"):
                 continue
@@ -310,11 +312,25 @@ def _reviewed_links(session, project_id, view, assets):
                 or meta["version_id"] != version
                 or meta["event_id"] > int(rev.a_snapshot_ref.split("_")[2])
             ):
-                raise ValueError("Stale approved evidence")
+                if not allow_stale:
+                    raise ValueError("Stale approved evidence")
+                stale.add(doc)
+        if stale:
+            # A legacy review can anchor a whole file without specifying an entity.
+            # Keep the immutable anchor for audit only and fence all such targets.
+            targets = set()
+            in_file = {ref for ref, asset in assets.items() if asset.file_path == path}
+            for doc in sorted(stale):
+                linked = {i.get("target_ref") for i in items if i.get("doc_id") == doc}
+                targets.update(linked & in_file if linked and linked <= assets.keys() else in_file)
+            view["reviews"][path].update(
+                stale_targets=sorted(targets), stale_documents=sorted(stale)
+            )
         for item in items:
             ref, doc = item.get("target_ref"), item.get("doc_id")
             if (
                 not doc
+                or doc in stale
                 or doc not in view["documents"]
                 or ref not in assets
                 or assets[ref].file_path != path
@@ -342,10 +358,10 @@ def _reviewed_links(session, project_id, view, assets):
     return links
 
 
-def _semantics(session, settings, project, view, nodes):
+def _semantics(session, settings, project, view, nodes, allow_stale):
     docs = _tree(session, settings, project, view)
     assets = analyze(session, project, docs, view["b_version"], include_yaml=False)
-    links = _reviewed_links(session, project.project_id, view, assets)
+    links = _reviewed_links(session, project.project_id, view, assets, allow_stale)
     for ref, asset in sorted(assets.items()):
         physical = asset.kind not in {"concept", "mapping"}
         sources = set(asset.sources) | links[ref]
@@ -380,7 +396,9 @@ def _semantics(session, settings, project, view, nodes):
         )
 
 
-def compile_sources(session: Session, settings: Settings, project: Project) -> dict:
+def compile_sources(
+    session: Session, settings: Settings, project: Project, *, allow_stale: bool = False
+) -> dict:
     """Return deterministic JSON or fail before any candidate can be written."""
     view = dict(
         project_id=project.project_id,
@@ -415,7 +433,7 @@ def compile_sources(session: Session, settings: Settings, project: Project) -> d
         _documents(session, project.project_id, view, nodes)
         if project.project_type == "warehouse":
             _warehouse(session, settings, project.project_id, view, nodes)
-        _semantics(session, settings, project, view, nodes)
+        _semantics(session, settings, project, view, nodes, allow_stale)
         for node in nodes.values():
             node["reverse_refs"] = []
         for ref in sorted(nodes):

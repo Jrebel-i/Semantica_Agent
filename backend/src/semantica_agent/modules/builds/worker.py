@@ -19,8 +19,10 @@ from semantica_agent.modules.jobs.usecases import ClaimedJob, JobExecutionOutcom
 from semantica_agent.modules.operations.models import InfraService
 from semantica_agent.modules.warehouse.publication import latest_success, lock_project
 
+from .events import complete_covered
 from .indexes import open_indexes
 from .models import Build, CurrentRelease
+from .policy import baseline, clear_repaired
 from .usecases import check_scope, compile_manifest, current_id, digest, project_for
 
 
@@ -71,11 +73,12 @@ def _fence(session: Session, job: ClaimedJob, **values) -> None:
         raise AppError(status_code=409, code="BUILD_LEASE_LOST", message="构建租约已失效")
 
 
-def _progress(engine: Engine, job: ClaimedJob, stage: str):
+def _progress(engine: Engine, job: ClaimedJob, stage: str, reused: int = 0):
     with create_session_factory(engine).begin() as session:
         _fence(session, job)
         build = session.get(Build, job.job_id)
         build.stage = stage
+        build.reused_chunks = reused
         build.graph_count = 0 if stage == "graph" else build.graph_total
         build.chunk_count = build.chunk_total if stage == "verify" else 0
 
@@ -130,11 +133,20 @@ def _publish(engine: Engine, job: ClaimedJob, version: str, inputs: dict, settin
             error_code=None,
             error_message=None,
         )
+        if build.report_json:
+            report = json.loads(build.report_json)
+            report["disabled"] = {
+                ref: r for ref, r in report["disabled"].items() if ref in inputs["quarantine"]
+            }
+            build.report_json = json.dumps(report, ensure_ascii=False, sort_keys=True)
         build.release_id = version
         build.published_digest = job.input_version
         build.stage = "published"
         session.flush()
+        clear_repaired(session, build, inputs)
         session.merge(CurrentRelease(project_id=pid, release_id=version))
+        session.flush()
+        complete_covered(session, build)
         _record_audit(
             session,
             action="build_published",
@@ -148,7 +160,18 @@ def _publish(engine: Engine, job: ClaimedJob, version: str, inputs: dict, settin
 
 
 def _check_inputs(session, settings, engine, project, job):
-    if digest(compile_manifest(session, settings, engine, project)) != job.input_version:
+    build = session.get(Build, job.job_id)
+    if current_id(session, job.project_id) != build.base_release:
+        raise AppError(status_code=409, code="BUILD_BASE_CHANGED", message="生效基准已变化")
+    manifest, delta = compile_manifest(
+        session, settings, engine, project, build.base_release, build.mode
+    )
+    if (
+        (delta and delta["gate"] == "blocked")
+        or digest(manifest) != job.input_version
+        or delta != (json.loads(build.report_json) if build.report_json else None)
+        or (settings.build_strict_isolation and json.loads(manifest)["quarantine"])
+    ):
         raise AppError(status_code=409, code="BUILD_INPUT_CHANGED", message="构建输入已变更")
 
 
@@ -169,12 +192,23 @@ def execute_build(engine: Engine, settings: Settings, job: ClaimedJob) -> JobExe
                     raise ValueError("Invalid build input")
                 _check_inputs(session, settings, engine, project, job)
                 inputs = json.loads(build.manifest)
+                previous = (
+                    baseline(session, job.project_id, build.base_release)
+                    if build.mode == "incremental"
+                    else None
+                )
             stores = open_indexes(settings, engine, project, inputs["index_config"])
+            if previous:
+                stores.verify(build.base_release, previous["graph"], previous["chunks"])
             _progress(engine, job, "graph")
             stores.write_graph(version, inputs["graph"])
             _progress(engine, job, "vectors")
-            stores.write_vectors(version, inputs["chunks"])
-            _progress(engine, job, "verify")
+            if previous:
+                reused = stores.write_incremental(version, inputs["chunks"], build.base_release)
+            else:
+                stores.write_vectors(version, inputs["chunks"])
+                reused = 0
+            _progress(engine, job, "verify", reused)
             stores.verify(version, inputs["graph"], inputs["chunks"])
             with create_session_factory(engine)() as session:
                 project = project_for(session, job.project_id, actor, write=True)

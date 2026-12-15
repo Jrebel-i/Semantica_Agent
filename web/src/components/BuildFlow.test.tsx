@@ -12,7 +12,7 @@ const created = '2026-12-15T02:00:00Z';
 const running: BuildItem = {
   job_id: 'job_a', mode: 'full', trigger_reason: '更新口径', status: 'running',
   stage: 'vectors', created_at: created, graph_count: 4, graph_total: 4, chunk_count: 2,
-  chunk_total: 7, a_version: 'docs_a', b_version: null, c_commit: 'commit_a',
+  chunk_total: 7, reused_chunks: 0, a_version: 'docs_a', b_version: null, c_commit: 'commit_a',
   release_id: null, failure: null,
 };
 const published: BuildItem = {
@@ -23,16 +23,18 @@ function response(data: unknown, status = 200, code = 'OK') {
   return Response.json({ code, request_id: 'req_build', message: code, data }, { status });
 }
 
-function page(items: BuildItem[] = [], current: BuildItem | null = null) {
+function page(items: BuildItem[] = [], current: BuildItem | null = null,
+  report: components['schemas']['BuildPage']['report'] = null) {
   return response({
     items, page: 1, page_size: 20, total: items.length, total_pages: items.length ? 1 : 0,
-    active_job_id: items.find(job => job.status === 'running')?.job_id ?? null, current,
+    active_job_id: items.find(job => job.status === 'running')?.job_id ?? null, current, report,
   } satisfies components['schemas']['BuildPage']);
 }
 
-function view(id = 'kb', status: ProjectItem['status'] = 'active', allowed = true) {
+function view(id = 'kb', status: ProjectItem['status'] = 'active', allowed = true,
+  tab = 'pipeline', type: ProjectItem['type'] = 'knowledge_only') {
   const project: ProjectItem = {
-    project_id: id, type: 'knowledge_only', name: id, status, description: '', b_table_count: 0,
+    project_id: id, type, name: id, status, description: '', b_table_count: 0,
     created_at_utc: created, updated_at_utc: created, dtb_pull_configured: false,
     git_repo_url: '', members_version: 1, milvus_collection: '', neo4j_db: '',
     provision_state: { graph_db: 'done', vector_collection: 'done' },
@@ -40,7 +42,7 @@ function view(id = 'kb', status: ProjectItem['status'] = 'active', allowed = tru
   return (
     <MemoryRouter>
       <WorkbenchView
-        route={parseWorkbenchPath(`/p/${id}/builds/pipeline`)}
+        route={parseWorkbenchPath(`/p/${id}/builds/${tab}`)}
         activeProject={project}
         session={{
           session_id: 'session', expires_at_utc: created,
@@ -62,9 +64,9 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-async function startBuild() {
+async function startBuild(name = '全量构建') {
   const user = userEvent.setup();
-  await user.click(await screen.findByRole('button', { name: '全量构建' }));
+  await user.click(await screen.findByRole('button', { name }));
   const start = screen.getByRole('button', { name: '开始构建' });
   expect(start).toBeDisabled();
   await user.type(screen.getByLabelText('触发原因'), ' 更新口径 ');
@@ -78,6 +80,7 @@ it('requires a confirmed first full build, polls the two indexes and never reque
   vi.stubGlobal('fetch', fetch);
   render(view());
   expect(await screen.findByText(/首次发布请先全量构建/)).toBeVisible();
+  expect(screen.getByRole('button', { name: '增量构建' })).toBeDisabled();
   await startBuild();
   expect(await screen.findByText(/向量索引 2 \/ 7/)).toBeVisible();
   expect(screen.getByText(/图索引 4 \/ 4/)).toBeVisible();
@@ -104,6 +107,7 @@ it('focuses a competing build on conflict, keeps the published version after fai
   await startBuild();
   const conflict = await screen.findByRole('article');
   expect(conflict).toHaveTextContent('job_a');
+  expect(screen.getByRole('button', { name: '增量构建' })).toBeDisabled();
   await waitFor(() => expect(conflict).toHaveFocus());
   expect(screen.getByText(/当前生效版本/)).toHaveTextContent('release_previous');
   const user = userEvent.setup();
@@ -176,4 +180,112 @@ it('keeps the previous page visible but disables writes on read failures, then r
   await userEvent.click(screen.getByRole('button', { name: /重试/ }));
   expect(await screen.findByText(/job_old/)).toBeVisible();
   expect(fetch.mock.calls[2][0]).toBe('/api/v1/builds/kb/jobs?page=2&page_size=20');
+});
+
+const failed: BuildItem = {
+  ...running, mode: 'incremental', status: 'failed', stage: 'failed', failure: '分区失效', reused_chunks: 3,
+};
+const report: components['schemas']['BuildDiff'] = {
+  job_id: failed.job_id, base_release_id: published.release_id!, base_snapshot_id: 'base_b',
+  target_snapshot_id: 'target_b', scope_hash: 'scope_a', c_commit: 'commit_a', a_snapshot: 'docs_a',
+  rules_version: 'v1', policy_version: 'strict', generated_at: created, gate: 'blocked', stale: true,
+  counts: { UNCHANGED: 2, ADDED: 1, MODIFIED: 1, REMOVED: 0 },
+  entries: [{
+    table_ref: 'sales.core.orders', diff_type: 'MODIFIED', risk: 'L3', reasons: ['分区列缺失'],
+    evidence: ['B1:orders'], paths: ['orders.ds → metric.sales'], fields: ['ds DATE → ∅'],
+  }],
+  disabled: { 'metric.sales': ['依赖分区失效'] }, affected: ['metric.sales'], impact_known: false,
+  documents: [], next_cursor: null,
+};
+
+it('submits incremental builds, preserves the reason when a full rebuild is required and shows document impact', async () => {
+  const fetch = vi.fn().mockResolvedValueOnce(page([failed], published, {
+    ...report, documents: ['撤回 docs_old'], base_snapshot_id: null, target_snapshot_id: null,
+    disabled: {}, entries: [], stale: false,
+  })).mockResolvedValueOnce(response(null, 409, 'FULL_BUILD_REQUIRED'))
+    .mockResolvedValueOnce(response(running)).mockResolvedValueOnce(page([running], published));
+  vi.stubGlobal('fetch', fetch);
+  render(view());
+  await startBuild('增量构建');
+  expect(fetch.mock.calls[1][1].body).toEqual(JSON.stringify({ mode: 'incremental', trigger_reason: '更新口径' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('请改用全量构建');
+  expect(screen.getByLabelText('触发原因')).toHaveValue(' 更新口径 ');
+  await userEvent.click(screen.getByRole('button', { name: '取消' }));
+  expect(screen.getByText(/复用向量 3/)).toBeVisible();
+  expect(screen.getByText(/撤回 docs_old/)).toBeVisible();
+  expect(screen.getByText(/metric.sales/)).toBeVisible();
+  await userEvent.click(screen.getByRole('button', { name: '重试增量构建' }));
+  await userEvent.click(screen.getByRole('button', { name: '开始构建' }));
+  expect(fetch.mock.calls[2][1].body).toEqual(fetch.mock.calls[1][1].body);
+});
+
+function diff(id = 'dw', allowed = true) {
+  return view(id, 'active', allowed, 'diff', 'warehouse');
+}
+
+it('shows the release comparison, pins risk and pagination to the job, and restores the table selection', async () => {
+  const result = (next_cursor: number | null) => page([failed], published, { ...report, next_cursor });
+  const fetch = vi.fn().mockResolvedValueOnce(result(null)).mockResolvedValueOnce(result(50))
+    .mockResolvedValueOnce(result(null)).mockResolvedValueOnce(result(50));
+  vi.stubGlobal('fetch', fetch);
+  render(diff());
+  expect(await screen.findByText(/base_b/)).toBeVisible();
+  for (const text of ['target_b', '未变 2', '新增 1', '修改 1', '删除 0', '全局阻断', '报告已过期',
+    '影响范围未知', '依赖分区失效']) {
+    expect(screen.getByText(new RegExp(text))).toBeVisible();
+  }
+  const user = userEvent.setup();
+  await user.selectOptions(screen.getByLabelText('风险等级'), 'L3');
+  const table = await screen.findByRole('button', { name: /sales.core.orders/ });
+  expect(table).toHaveTextContent('L3');
+  await user.click(table);
+  for (const text of ['ds DATE → ∅', '分区列缺失', 'B1:orders', 'orders.ds → metric.sales']) {
+    expect(screen.getByText(text)).toBeVisible();
+  }
+  await user.click(screen.getByRole('button', { name: '返回表列表' }));
+  expect(table).toHaveFocus();
+  expect(screen.getByLabelText('风险等级')).toHaveValue('L3');
+  await user.click(screen.getByRole('button', { name: '下一页' }));
+  await user.click(await screen.findByRole('button', { name: '上一页' }));
+  expect(fetch.mock.calls.slice(1).map(([url]) => url)).toEqual([0, 50, 0].map(
+    cursor => `/api/v1/builds/dw/jobs?job_id=job_a&risk=L3&cursor=${cursor}`,
+  ));
+});
+
+it('never invents deletion counts after a failed input, ignores old projects and guards direct diff links', async () => {
+  let resolve!: (value: Response) => void;
+  const fetch = vi.fn().mockReturnValueOnce(new Promise<Response>(done => { resolve = done; }))
+    .mockResolvedValueOnce(page([{ ...failed, failure: '来源截断' }], published));
+  vi.stubGlobal('fetch', fetch);
+  const { rerender } = render(diff());
+  rerender(diff('other'));
+  expect(await screen.findByText(/来源截断/)).toBeVisible();
+  await act(async () => resolve(page([failed], published, report)));
+  expect(screen.getByText(/暂无可比较的快照/)).toBeVisible();
+  expect(screen.queryByText(/删除|base_b/)).toBeNull();
+  rerender(diff('other', false));
+  rerender(view('kb', 'active', true, 'diff'));
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it('opens the chosen historical job, retries the same report and clears it after permission loss', async () => {
+  const fetch = vi.fn().mockResolvedValueOnce(page([failed], published))
+    .mockResolvedValueOnce(response(null, 503, 'UNAVAILABLE'))
+    .mockResolvedValueOnce(page([published], published, report))
+    .mockResolvedValueOnce(response(null, 403, 'IAM_PERMISSION_DENIED'));
+  vi.stubGlobal('fetch', fetch);
+  const { rerender } = render(view('dw', 'active', true, 'pipeline', 'warehouse'));
+  const link = await screen.findByRole('link', { name: '查看快照差异' });
+  expect(link).toHaveAttribute('href', '/p/dw/builds/diff?job_id=job_a');
+  await userEvent.click(link);
+  rerender(diff());
+  expect(await screen.findByRole('alert')).toHaveTextContent('UNAVAILABLE');
+  await userEvent.click(screen.getByRole('button', { name: /重试/ }));
+  expect(await screen.findByText(/base_b/)).toBeVisible();
+  await userEvent.click(screen.getByRole('button', { name: '刷新快照差异' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('IAM_PERMISSION_DENIED');
+  expect(screen.queryByText(/base_b/)).toBeNull();
+  expect(fetch.mock.calls.slice(1).map(([url]) => url)).toEqual(
+    Array(3).fill('/api/v1/builds/dw/jobs?job_id=job_a&cursor=0'),
+  );
 });

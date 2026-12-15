@@ -18,6 +18,9 @@ class Build(Base):
     b_version: Mapped[str | None] = mapped_column(Text)
     c_commit: Mapped[str | None] = mapped_column(Text)
     manifest: Mapped[str] = deferred(mapped_column(Text, nullable=False))
+    mode: Mapped[str] = mapped_column(String(16), default="full", server_default="full")
+    reused_chunks: Mapped[int] = mapped_column(default=0, server_default="0")
+    report_json: Mapped[str | None] = mapped_column(Text, deferred=True)
     stage: Mapped[str] = mapped_column(String(20))
     graph_total: Mapped[int]
     chunk_total: Mapped[int]
@@ -32,3 +35,13 @@ class CurrentRelease(Base):
 
     project_id: Mapped[str] = mapped_column(ForeignKey("projects.project_id"), primary_key=True)
     release_id: Mapped[str] = mapped_column(ForeignKey("knowledge_builds.release_id"))
+
+
+class RuntimeDisable(Base):
+    """A damaged dependency stays disabled across pointer changes."""
+
+    __tablename__ = "knowledge_disables"
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.project_id"), primary_key=True)
+    ref: Mapped[str] = mapped_column(Text, primary_key=True)
+    reasons: Mapped[str] = mapped_column(Text)
+    source_job_id: Mapped[str] = mapped_column(ForeignKey("knowledge_builds.job_id"))

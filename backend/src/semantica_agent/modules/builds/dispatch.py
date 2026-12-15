@@ -1,4 +1,4 @@
-"""Periodic full-build outbox dispatch and expired worker recovery."""
+"""Periodic build outbox dispatch and expired worker recovery."""
 
 from sqlalchemy import Engine, select
 
@@ -8,10 +8,12 @@ from semantica_agent.modules.jobs.celery_app import dispatch_job_via_celery
 from semantica_agent.modules.jobs.models import BackgroundJob
 from semantica_agent.modules.jobs.usecases import scan_and_recover_jobs
 
+from .events import drain
 from .models import Build
 
 
 def dispatch(engine: Engine, settings: Settings):
+    drain(engine, settings)
     return scan_and_recover_jobs(
         engine,
         lambda jid: dispatch_job_via_celery(settings, jid),

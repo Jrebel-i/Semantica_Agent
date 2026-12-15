@@ -132,18 +132,18 @@ class IndexReader:
         self.stores = stores
         self.config = config
 
-    def _read(self, kind: StoreKind, version: str) -> list[dict]:
+    def _records(self, kind: StoreKind, version: str) -> list[dict]:
         _check_version(version)
         payload = self.stores.get(kind, version)
         if not payload or payload["digest"] != _digest(version, self.config, payload["rows"]):
             raise ValueError("Missing or corrupt candidate index")
-        return [row["source"] for row in payload["rows"]]
+        return payload["rows"]
 
     def read_graph(self, version: str) -> list[dict]:
-        return self._read("graph_db", version)
+        return [row["source"] for row in self._records("graph_db", version)]
 
     def read_vectors(self, version: str) -> list[dict]:
-        return self._read("vector_collection", version)
+        return [row["source"] for row in self._records("vector_collection", version)]
 
     def verify(self, version: str, graph: list[dict], chunks: list[dict]):
         if self.read_graph(version) != graph or self.read_vectors(version) != chunks:
@@ -151,23 +151,42 @@ class IndexReader:
 
 
 class Indexes(IndexReader):
-    def _write(self, kind: StoreKind, version: str, rows: list[dict]):
+    def write_incremental(self, version: str, rows: list[dict], base_version: str) -> int:
+        """Build a standalone vector index from the worker's verified, compatible base."""
+        if version == base_version:
+            raise ValueError("Cannot overwrite the base index")
+        base = self._records("vector_collection", base_version)
+        by_id = {record["source"]["id"]: record for record in base}
+        if len(by_id) != len(base):
+            raise ValueError("Duplicate base identifier")
+        return self._write("vector_collection", version, rows, by_id)
+
+    def _write(
+        self, kind: StoreKind, version: str, rows: list[dict], base: dict | None = None
+    ) -> int:
         _check_version(version)
         if len({row["id"] for row in rows}) != len(rows):
             raise ValueError("Duplicate index identifier")
-        records = []
-        for batch in batched(rows, self.config.get("batch_size", 64)):
-            if kind == "graph_db":
-                records.extend({"source": row} for row in batch)
-            else:
-                vectors = self.stores.embed([row["text"] for row in batch])
-                records.extend(
-                    {"source": row, "vector": vector}
-                    for row, vector in zip(batch, vectors, strict=True)
-                )
+        records = [{"source": row} for row in rows]
+        reused = 0
+        if kind == "vector_collection":
+            if base:
+                for record in records:
+                    source = record["source"]
+                    old = base.get(source["id"])
+                    if old and old["source"] == source:
+                        record["vector"] = old["vector"]
+                        reused += 1
+
+            pending = (record for record in records if "vector" not in record)
+            for batch in batched(pending, self.config.get("batch_size", 64)):
+                vectors = self.stores.embed([record["source"]["text"] for record in batch])
+                for record, vector in zip(batch, vectors, strict=True):
+                    record["vector"] = vector
         self.stores.put(
             kind, version, {"rows": records, "digest": _digest(version, self.config, records)}
         )
+        return reused
 
     def write_graph(self, version: str, rows: list[dict]):
         self._write("graph_db", version, rows)

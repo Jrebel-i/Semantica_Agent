@@ -24,6 +24,7 @@ class BuildItem(BaseModel):
     graph_total: int
     chunk_count: int
     chunk_total: int
+    reused_chunks: int
     a_version: str | None
     b_version: str | None
     c_commit: str | None
@@ -31,6 +32,39 @@ class BuildItem(BaseModel):
     failure: str | None
 
 
+class BuildDiffEntry(BaseModel):
+    table_ref: str
+    diff_type: str
+    risk: str
+    reasons: list[str]
+    evidence: list[str]
+    paths: list[str]
+    fields: list[str]
+
+
+class BuildDiff(BaseModel):
+    job_id: str
+    base_release_id: str
+    base_snapshot_id: str | None
+    target_snapshot_id: str | None
+    scope_hash: str | None
+    c_commit: str
+    a_snapshot: str
+    rules_version: str
+    policy_version: str
+    generated_at: str
+    gate: str
+    counts: dict[str, int]
+    entries: list[BuildDiffEntry]
+    disabled: dict[str, list[str]]
+    affected: list[str]
+    impact_known: bool
+    documents: list[str]
+    next_cursor: int | None
+    stale: bool
+
+
 class BuildPage(PaginatedData[BuildItem]):
     active_job_id: str | None
     current: BuildItem | None
+    report: BuildDiff | None
