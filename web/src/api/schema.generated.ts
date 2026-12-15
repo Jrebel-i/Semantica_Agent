@@ -1072,6 +1072,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/knowledge/{project_id}/zone-c/mapping-ledger": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read Mapping Ledger
+         * @description Read the complete mapping graph for a project-scoped pair of versions.
+         */
+        get: operations["read_mapping_ledger_api_v1_knowledge__project_id__zone_c_mapping_ledger_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/knowledge/{project_id}/zone-c/mapping-ledger/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Preview Mapping Change
+         * @description Validate a single proposed mapping edit without persisting it.
+         */
+        post: operations["preview_mapping_change_api_v1_knowledge__project_id__zone_c_mapping_ledger_preview_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/knowledge/{project_id}/zone-c/validate": {
         parameters: {
             query?: never;
@@ -2096,6 +2136,30 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[MappingLedger] */
+        ApiEnvelope_MappingLedger_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["MappingLedger"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[MappingPreview] */
+        ApiEnvelope_MappingPreview_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["MappingPreview"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[ModelCapabilitiesListData] */
         ApiEnvelope_ModelCapabilitiesListData_: {
             /** Code */
@@ -3055,6 +3119,10 @@ export interface components {
             commit_message?: string | null;
             /** File Path */
             file_path: string;
+            /** Mapping Batch Id */
+            mapping_batch_id?: string | null;
+            /** Mapping Commit Sha */
+            mapping_commit_sha?: string | null;
             /**
              * Operation
              * @default update
@@ -4264,6 +4332,103 @@ export interface components {
             revoked: boolean;
             /** Session Id */
             session_id: string;
+        };
+        /** MappingAsset */
+        MappingAsset: {
+            /** Affected Metrics */
+            affected_metrics?: string[];
+            /** Column */
+            column?: string | null;
+            /** Columns */
+            columns?: string[];
+            /** Dataset */
+            dataset?: string | null;
+            /** Field */
+            field?: string | null;
+            /** File Path */
+            file_path: string;
+            /** Issues */
+            issues?: string[];
+            /** Kind */
+            kind: string;
+            /** Name */
+            name: string;
+            /** Payload */
+            payload?: {
+                [key: string]: unknown;
+            };
+            /** Ref */
+            ref: string;
+            /** Reverse Refs */
+            reverse_refs?: string[];
+            /** Schema Core Hash */
+            schema_core_hash?: string | null;
+            /** Sources */
+            sources?: string[];
+            /**
+             * Sql Eligible
+             * @default false
+             */
+            sql_eligible: boolean;
+            /**
+             * Status
+             * @default valid
+             */
+            status: string;
+            /** Table Ref */
+            table_ref?: string | null;
+            /** Yaml Content */
+            yaml_content: string;
+        };
+        /** MappingChange */
+        MappingChange: {
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "bind" | "remap";
+            /** Batch Id */
+            batch_id: string;
+            /** Column */
+            column?: string | null;
+            /** Commit Sha */
+            commit_sha: string;
+            /** Composite Keys */
+            composite_keys?: string[] | null;
+            /** Concept Ref */
+            concept_ref?: string | null;
+            /** Dataset */
+            dataset: string;
+            /** Field */
+            field: string;
+            /** Filter Predicate */
+            filter_predicate?: string | null;
+        };
+        /** MappingLedger */
+        MappingLedger: {
+            /** Batch Id */
+            batch_id: string | null;
+            /** Commit Sha */
+            commit_sha: string;
+            /** Impact Refs */
+            impact_refs: string[];
+            /** Items */
+            items: components["schemas"]["MappingAsset"][];
+            /** Project Id */
+            project_id: string;
+            /** Read Only */
+            read_only: boolean;
+        };
+        /** MappingPreview */
+        MappingPreview: {
+            /** Base Commit */
+            base_commit: string;
+            /** File Path */
+            file_path: string;
+            /** Impact Refs */
+            impact_refs: string[];
+            /** Yaml Content */
+            yaml_content: string;
         };
         /**
          * ModelCapabilitiesListData
@@ -6875,6 +7040,8 @@ export interface components {
          * @description Full entity detail view with YAML, structured fields, bindings, and dependencies.
          */
         ZoneCEntityDetail: {
+            /** Batch Id */
+            batch_id?: string | null;
             /** Binding Status */
             binding_status: string;
             /** Bindings */
@@ -6893,20 +7060,33 @@ export interface components {
             entity_ref: string;
             /** File Path */
             file_path: string;
+            /** Impact Refs */
+            impact_refs?: string[];
             /** Layer */
             layer: string;
             /** Origin */
             origin: string;
+            /** Physical Issues */
+            physical_issues?: string[];
             /** Reverse References */
             reverse_references?: components["schemas"]["ZoneCDependencyLink"][];
             /** Source File Yaml */
             source_file_yaml: string;
+            /** Sources */
+            sources?: string[];
+            /**
+             * Sql Eligible
+             * @default false
+             */
+            sql_eligible: boolean;
             /** Structured Payload */
             structured_payload: {
                 [key: string]: unknown;
             };
             /** Sub Type */
             sub_type?: string | null;
+            /** Tree Commit Sha */
+            tree_commit_sha?: string | null;
             /** Yaml Content */
             yaml_content: string;
         };
@@ -8987,6 +9167,76 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_ImportLegacyData_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    read_mapping_ledger_api_v1_knowledge__project_id__zone_c_mapping_ledger_get: {
+        parameters: {
+            query?: {
+                batch_id?: string | null;
+                commit_sha?: string | null;
+                entity_ref?: string | null;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_MappingLedger_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    preview_mapping_change_api_v1_knowledge__project_id__zone_c_mapping_ledger_preview_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MappingChange"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_MappingPreview_"];
                 };
             };
             /** @description Validation Error */

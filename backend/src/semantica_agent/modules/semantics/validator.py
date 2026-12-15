@@ -508,11 +508,22 @@ def _check_ontology_semantics(
 
         if c.get("concept_type") == "EntityType":
             relations = c.get("relations") or []
-            rel_by_name = {
-                r.get("name"): r
-                for r in relations
-                if isinstance(r, dict) and r.get("type") == "identified-by"
-            }
+            rel_by_name = {}
+            for rel_idx, relation in enumerate(relations):
+                if not isinstance(relation, dict) or relation.get("type") != "identified-by":
+                    continue
+                name = relation.get("name")
+                if not isinstance(name, str):
+                    continue
+                if name in rel_by_name:
+                    issues.append(
+                        ValidationIssue(
+                            path=f"concepts[{idx}].relations[{rel_idx}].name",
+                            code="SEMANTIC_DUPLICATE_REF",
+                            message="An identifier must resolve to exactly one relation",
+                        )
+                    )
+                rel_by_name[name] = relation
             for id_idx, id_name in enumerate(c.get("identify_by") or []):
                 rel = rel_by_name.get(id_name)
                 if rel is None:
@@ -541,6 +552,110 @@ def _check_ontology_semantics(
                     )
 
 
+_SQL_FUNCTIONS = frozenset(
+    "SUM COUNT AVG MIN MAX ROUND COALESCE NULLIF "
+    "ABS FLOOR CEIL CEILING CAST IF LEAST GREATEST".split()
+)
+
+
+def logical_fields(sql_text: str) -> set[str]:
+    """Distinguish e.g. COUNT(field) from a logical field named count."""
+    cleaned = _PARAM_PLACEHOLDER_RE.sub(" ", _STRING_LITERAL_RE.sub(" ", sql_text))
+    names = set()
+    for match in _IDENT_RE.finditer(cleaned):
+        token = match.group()
+        upper = token.upper()
+        if upper in _SQL_FUNCTIONS:
+            if cleaned[match.end() :].lstrip().startswith("("):
+                continue
+        elif upper in _ALLOWED_SQL_KEYWORDS:
+            continue
+        names.add(token)
+    return names
+
+
+# Restricted mapping predicates use scalar comparisons, joined by boolean operators.
+_OPERAND = r"(?:'(?:(?:''|[^'\\])|\\.)*'|:?[a-zA-Z_]\w*|[-+]?\d+(?:\.\d+)?)"
+_COMPARISON = re.compile(
+    rf"{_OPERAND}\s*(?:"
+    rf"(?:<>|!=|>=|<=|=|<|>|\b(?:NOT\s+)?I?LIKE\b)\s*{_OPERAND}"
+    rf"|\bIS\s+(?:NOT\s+)?(?:NULL|TRUE|FALSE)\b"
+    rf"|\b(?:NOT\s+)?BETWEEN\s+{_OPERAND}\s+AND\s+{_OPERAND}"
+    rf"|\b(?:NOT\s+)?IN\s*\(\s*{_OPERAND}(?:\s*,\s*{_OPERAND})*\s*\))",
+    re.I,
+)
+_BOOLEAN_TOKEN = re.compile(r"\b(?:AND|OR|NOT)\b|[()]", re.I)
+
+
+def _valid_predicate(text: str) -> bool:
+    text = text.strip()
+    pos = depth = 0
+    expect_term = True
+    while pos < len(text):
+        if text[pos].isspace():
+            pos += 1
+            continue
+        if expect_term and (comparison := _COMPARISON.match(text, pos)):
+            pos = comparison.end()
+            expect_term = False
+            continue
+        op = _BOOLEAN_TOKEN.match(text, pos)
+        if not op:
+            return False
+        token = op.group().upper()
+        if expect_term and token in {"NOT", "("}:
+            depth += int(token == "(")
+        elif not expect_term and token == ")" and depth:
+            depth -= 1
+        elif not expect_term and token in {"AND", "OR"}:
+            expect_term = True
+        else:
+            return False
+        pos = op.end()
+    return depth == 0 and not expect_term
+
+
+def numeric_aggregate_fields(sql_text: str) -> set[str]:
+    """Include arithmetic and nested calls inside SUM and AVG, ignoring quoted text."""
+    cleaned = _STRING_LITERAL_RE.sub(" ", sql_text)
+    names = set()
+    depth = 0
+    start = 0
+    for match in re.finditer(r"\b(?:SUM|AVG)\s*\(|[()]", cleaned, re.I):
+        token = match.group()
+        if depth == 0:
+            if token.endswith("(") and token != "(":
+                depth = 1
+                start = match.end()
+        elif token.endswith("("):
+            depth += 1
+        else:
+            depth -= 1
+            if depth == 0:
+                names.update(logical_fields(cleaned[start : match.start()]))
+    return names
+
+
+def identifier_fields(
+    concept: dict[str, Any],
+    dataset: dict[str, Any],
+    bindings: dict[tuple[str, str], str],
+) -> list[str | None]:
+    """Resolve ordered identifiers by explicit value binding, then logical field name."""
+    targets = {
+        r["name"]: r.get("target")
+        for r in concept.get("relations") or []
+        if isinstance(r, dict)
+        and r.get("type") == "identified-by"
+        and isinstance(r.get("name"), str)
+    }
+    fields = dataset.get("fields", {})
+    return [
+        bindings.get((dataset["name"], targets.get(key)), key if key in fields else None)
+        for key in concept.get("identify_by") or []
+    ]
+
+
 def _check_mapping_semantics(
     *,
     current_path: str,
@@ -548,8 +663,10 @@ def _check_mapping_semantics(
     peer_docs: dict[str, dict[str, Any]],
     concepts: dict[str, dict[str, Any]],
     datasets: dict[str, dict[str, Any]],
+    bindings: dict[str, dict[str, Any]],
     issues: list[ValidationIssue],
 ) -> None:
+    default_join_counts: dict[tuple[str, str], int] = {}
     peer_dataset_names: set[str] = set()
     peer_binding_refs: set[str] = set()
     peer_join_refs: set[str] = set()
@@ -568,6 +685,12 @@ def _check_mapping_semantics(
             for j in pdoc.get("joins") or []:
                 if isinstance(j, dict) and isinstance(j.get("ref"), str):
                     peer_join_refs.add(j["ref"])
+                    if (
+                        j.get("is_default_join") is True
+                        and isinstance(j.get("from"), str)
+                        and isinstance(j.get("to"), str)
+                    ):
+                        default_join_counts[(j["from"], j["to"])] = 1
 
     local_datasets: dict[str, dict[str, Any]] = {}
     for idx, ds in enumerate(doc.get("datasets") or []):
@@ -599,6 +722,11 @@ def _check_mapping_semantics(
     has_ontology_peers = any(
         isinstance(pdoc, dict) and pdoc.get("layer") == "ontology" for pdoc in peer_docs.values()
     )
+    bound_fields = {
+        (b["dataset"], b["concept_ref"]): b["field"]
+        for b in bindings.values()
+        if all(isinstance(b.get(key), str) for key in ("dataset", "concept_ref", "field"))
+    }
     seen_bindings: set[str] = set()
     seen_pairs: set[tuple[str, str]] = set(peer_ds_concept_pairs)
     for idx, b in enumerate(doc.get("concept_mappings") or []):
@@ -660,6 +788,22 @@ def _check_mapping_semantics(
                     message="filter_predicate contains disallowed SQL statement or comment tokens",
                 )
             )
+        elif isinstance(pred, str) and not _valid_predicate(pred):
+            issues.append(
+                ValidationIssue(
+                    path=f"concept_mappings[{idx}].filter_predicate",
+                    code="SEMANTIC_INVALID_PREDICATE",
+                    message="请使用完整的比较条件，可用 AND、OR、NOT 和括号组合",
+                )
+            )
+        elif isinstance(pred, str) and ds_obj is not None:
+            _check_atomic_sql_identifiers(
+                sql_text=pred,
+                fld_path=f"concept_mappings[{idx}].filter_predicate",
+                dataset_name=ds_name,
+                datasets=datasets,
+                issues=issues,
+            )
 
         if isinstance(concept_ref, str) and concept_ref in concepts:
             c_obj = concepts[concept_ref]
@@ -679,7 +823,16 @@ def _check_mapping_semantics(
                     )
                 elif ds_obj is not None:
                     ds_fields = ds_obj.get("fields") or {}
+                    expected = identifier_fields(c_obj, ds_obj, bound_fields)
                     for k_idx, key_field in enumerate(comp_keys):
+                        if expected[k_idx] is not None and key_field != expected[k_idx]:
+                            issues.append(
+                                ValidationIssue(
+                                    path=f"concept_mappings[{idx}].composite_keys[{k_idx}]",
+                                    code="SEMANTIC_COMPOSITE_KEYS_MISMATCH",
+                                    message="Composite key order must match identify_by",
+                                )
+                            )
                         if key_field not in ds_fields:
                             issues.append(
                                 ValidationIssue(
@@ -701,7 +854,6 @@ def _check_mapping_semantics(
             )
 
     seen_joins: set[str] = set()
-    default_join_counts: dict[tuple[str, str], int] = {}
     for idx, j in enumerate(doc.get("joins") or []):
         if not isinstance(j, dict):
             continue
@@ -748,6 +900,21 @@ def _check_mapping_semantics(
         if src_ds is not None and dst_ds is not None:
             src_fields = src_ds.get("fields") or {}
             dst_fields = dst_ds.get("fields") or {}
+            pairs = list(j.get("join_keys") or [])
+            if isinstance(j.get("partition_alignment"), dict):
+                pairs.append(j["partition_alignment"])
+            for side in ("from", "to"):
+                keys = [
+                    p[side] for p in pairs if isinstance(p, dict) and isinstance(p.get(side), str)
+                ]
+                if len(keys) != len(set(keys)):
+                    issues.append(
+                        ValidationIssue(
+                            path=f"joins[{idx}].join_keys",
+                            code="SEMANTIC_INVALID_JOIN",
+                            message=f"Repeated '{side}' join key or partition",
+                        )
+                    )
             for p_idx, pair_obj in enumerate(j.get("join_keys") or []):
                 if isinstance(pair_obj, dict):
                     if pair_obj.get("from") not in src_fields:
@@ -840,12 +1007,7 @@ def _check_atomic_sql_identifiers(
                         other_physical.add(meta["column"])
                     other_physical.add(lname)
         cleaned = _PARAM_PLACEHOLDER_RE.sub(" ", _STRING_LITERAL_RE.sub(" ", sql_text))
-        for token in _IDENT_RE.findall(cleaned):
-            if token.isdigit():
-                continue
-            upper = token.upper()
-            if upper in _ALLOWED_SQL_KEYWORDS:
-                continue
+        for token in sorted(logical_fields(sql_text)):
             if "." in token:
                 issues.append(
                     ValidationIssue(
@@ -1238,6 +1400,15 @@ def _check_semantic_rules(
         scope = metric.get("scope")
         if scope == "dataset":
             ds_name = metric.get("dataset")
+            for f_idx, req_f in enumerate(metric.get("required_filters") or []):
+                if isinstance(req_f, str):
+                    _check_atomic_sql_identifiers(
+                        sql_text=req_f,
+                        fld_path=f"metrics[{idx}].required_filters[{f_idx}]",
+                        dataset_name=ds_name if isinstance(ds_name, str) else None,
+                        datasets=datasets,
+                        issues=issues,
+                    )
             if isinstance(expr, dict):
                 if isinstance(expr.get("sql"), str):
                     _check_atomic_sql_identifiers(
@@ -1410,7 +1581,7 @@ def validate_zone_c_document(
 
     # Cross-layer & intra-layer semantic verification
     all_peers = peer_docs or {}
-    concepts, datasets, metrics, _bindings = _merge_project_symbols(
+    concepts, datasets, metrics, bindings = _merge_project_symbols(
         current_path=normalized_path,
         current_doc=doc,
         peer_docs=all_peers,
@@ -1425,6 +1596,7 @@ def validate_zone_c_document(
         )
     elif layer == "mapping":
         _check_mapping_semantics(
+            bindings=bindings,
             current_path=normalized_path,
             doc=doc,
             peer_docs=all_peers,

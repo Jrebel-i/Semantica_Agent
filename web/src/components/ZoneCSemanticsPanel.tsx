@@ -35,11 +35,11 @@ import {
   type ZoneCFilesData,
   type ZoneCFolderNode,
 } from '../lib/semanticsApi';
+import { MappingLedgerPanel, mappingStatuses } from './MappingLedgerPanel';
 import { AccessibleModal } from './AccessibleModal';
 import { RequestStateView } from './RequestStateView';
 
 type ZoneCTab = 'concepts' | 'metrics' | 'mapping' | 'contracts';
-type MappingSubTab = 'bindings' | 'datasets' | 'joins';
 type EditorMode = 'form' | 'yaml';
 
 interface ZoneCSemanticsPanelProps {
@@ -466,7 +466,11 @@ function buildDocFromFormState(form: EditorFormState): Record<string, unknown> {
   return cloned;
 }
 
-export function ZoneCSemanticsPanel({
+export function ZoneCSemanticsPanel(props: ZoneCSemanticsPanelProps) {
+  return <ProjectSemantics key={JSON.stringify([props.project.project_id, props.initialSubView])} {...props} />;
+}
+
+function ProjectSemantics({
   project,
   initialSubView,
   onUnauthorized,
@@ -478,6 +482,7 @@ export function ZoneCSemanticsPanel({
 
   const initialTab = useMemo<ZoneCTab>(() => {
     const qp = searchParams.get('tab');
+    if (!isKnowledgeOnly && searchParams.has('commit_sha') && searchParams.has('entity_ref')) return 'mapping';
     if (qp === 'concepts' || qp === 'metrics' || qp === 'contracts') {
       return qp;
     }
@@ -491,7 +496,6 @@ export function ZoneCSemanticsPanel({
   }, [initialSubView, isKnowledgeOnly, searchParams]);
 
   const [activeTab, setActiveTab] = useState<ZoneCTab>(initialTab);
-  const [mappingSubTab, setMappingSubTab] = useState<MappingSubTab>('bindings');
   const [searchInput, setSearchInput] = useState('');
   const [bindingFilter, setBindingFilter] = useState<string>('');
   const [page, setPage] = useState<number>(() => {
@@ -505,7 +509,7 @@ export function ZoneCSemanticsPanel({
   const [selectedFilePath, setSelectedFilePath] = useState<string | null>(() =>
     searchParams.get('path'),
   );
-  const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
+  const [mobileDetailOpen, setMobileDetailOpen] = useState(() => !!selectedEntityRef);
 
   const [entitiesData, setEntitiesData] = useState<ZoneCEntitiesData | null>(null);
   const [entitiesLoading, setEntitiesLoading] = useState(false);
@@ -550,46 +554,14 @@ export function ZoneCSemanticsPanel({
   const listScrollRef = useRef<HTMLDivElement | null>(null);
   const savedScrollTopRef = useRef(0);
 
-  // Reset per-project ephemeral state on project switch
+  // Project and route changes remount this view. Browser history can also replace just the query.
   useEffect(() => {
-    setPage(1);
-    setSelectedEntityRef(searchParams.get('entity_ref'));
-    setSelectedFilePath(searchParams.get('path'));
-    setSavedDraftBanner(null);
-    setLegacyResult(null);
-    setMobileDetailOpen(false);
-    if (isKnowledgeOnly && activeTab === 'mapping') {
-      setActiveTab('concepts');
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projectId, isKnowledgeOnly]);
-
-  // Honor external subView switch (/mapping vs /semantics)
-  useEffect(() => {
-    if (initialSubView === 'mapping' && !isKnowledgeOnly) {
-      setActiveTab('mapping');
-    }
-  }, [initialSubView, isKnowledgeOnly]);
-
-  // Honor URL searchParams changes from external link clicks / history pop
-  useEffect(() => {
-    const qpTab = searchParams.get('tab');
-    const qpRef = searchParams.get('entity_ref');
-    if (qpRef) {
-      setSelectedEntityRef(qpRef);
-    }
-    if (qpTab === 'concepts' || qpTab === 'metrics' || qpTab === 'contracts') {
-      setActiveTab(qpTab);
-    } else if (qpTab === 'mapping' && !isKnowledgeOnly) {
-      setActiveTab('mapping');
-    } else if (qpRef) {
-      if (qpRef.startsWith('metric:')) {
-        setActiveTab('metrics');
-      } else if (qpRef.startsWith('concept:')) {
-        setActiveTab('concepts');
-      }
-    }
-  }, [searchParams, isKnowledgeOnly]);
+    const ref = searchParams.get('entity_ref');
+    const tab = !searchParams.has('tab') && initialTab !== 'mapping' && ref?.startsWith('metric:')
+      ? 'metrics' : initialTab;
+    setActiveTab(tab);
+    setSelectedEntityRef(tab === 'mapping' ? null : ref);
+  }, [searchParams, initialTab]);
 
   const syncQuery = useCallback(
     (updates: Record<string, string | null>) => {
@@ -640,9 +612,10 @@ export function ZoneCSemanticsPanel({
       return;
     }
     if (!res.ok || !res.data || !res.data.items || !Array.isArray(res.data.items.items)) {
+      setEntitiesData(null);
       setEntitiesError({
         code: res.code || 'SEMANTIC_LOAD_FAILED',
-        message: res.message || '无法加载 C 区语义目录',
+        message: res.kind === 'forbidden' ? '无权访问语义目录' : res.message || '无法加载 C 区语义目录',
         requestId: res.requestId,
         isForbidden: res.kind === 'forbidden',
       });
@@ -683,16 +656,22 @@ export function ZoneCSemanticsPanel({
     }
     if (res.ok && res.data && Array.isArray(res.data.folders)) {
       setFilesData(res.data);
+    } else if (res.kind === 'forbidden') {
+      setFilesData(null);
     }
   }, [onUnauthorized, page, projectId, selectedFilePath, selectedFolder]);
 
   useEffect(() => {
-    void loadEntities();
-  }, [loadEntities]);
+    const guard = entitiesGuardRef.current;
+    if (activeTab === 'concepts' || activeTab === 'metrics') void loadEntities();
+    return () => guard.abort();
+  }, [activeTab, loadEntities]);
 
   useEffect(() => {
-    void loadFiles();
-  }, [loadFiles]);
+    const guard = filesGuardRef.current;
+    if (activeTab === 'contracts') void loadFiles();
+    return () => guard.abort();
+  }, [activeTab, loadFiles]);
 
   const handleSelectEntity = (ref: string) => {
     if (listScrollRef.current) {
@@ -923,9 +902,19 @@ export function ZoneCSemanticsPanel({
 
   const entities = entitiesData?.items.items ?? [];
   const totalPages = entitiesData?.items.total_pages ?? 1;
-  const selectedEntity = entitiesData?.selected_entity ?? null;
-  const mappingSummary = entitiesData?.mapping_summary ?? null;
+  const selectedEntity = entitiesData?.selected_entity?.entity_ref === selectedEntityRef
+    ? entitiesData.selected_entity : null;
+  const commitSha = searchParams.get('commit_sha');
+  const batchId = searchParams.get('batch_id');
+  const mappingRef = searchParams.get('entity_ref');
   const draftsList = filesData?.drafts ?? [];
+  const openDependency = (ref: string) => {
+    if (isKnowledgeOnly || !selectedEntity?.tree_commit_sha) return handleSelectEntity(ref);
+    syncQuery({
+      tab: 'mapping', entity_ref: ref, commit_sha: selectedEntity.tree_commit_sha,
+      batch_id: selectedEntity.batch_id ?? null,
+    });
+  };
 
   return (
     <div data-testid="zone-c-semantics-panel" className="space-y-4">
@@ -943,32 +932,34 @@ export function ZoneCSemanticsPanel({
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            disabled={isArchived}
-            data-testid="btn-open-legacy-import"
-            onClick={() => {
-              setLegacyError(null);
-              setLegacyOpen(true);
-            }}
-            className="inline-flex items-center gap-1.5 rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-[13px] font-medium hover:bg-[var(--hover)] disabled:opacity-50"
-          >
-            <UploadCloud className="h-3.5 w-3.5" />
-            <span>旧双模板导入</span>
-          </button>
+        {activeTab !== 'mapping' && (
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={isArchived}
+              data-testid="btn-open-legacy-import"
+              onClick={() => {
+                setLegacyError(null);
+                setLegacyOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-[13px] font-medium hover:bg-[var(--hover)] disabled:opacity-50"
+            >
+              <UploadCloud className="h-3.5 w-3.5" />
+              <span>旧双模板导入</span>
+            </button>
 
-          <button
-            type="button"
-            disabled={isArchived}
-            data-testid="btn-open-zone-c-editor"
-            onClick={() => openEditorFromEntity(selectedEntity)}
-            className="inline-flex items-center gap-1.5 rounded-[9px] bg-[var(--primary)] px-3.5 py-1.5 text-[13px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-50"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            <span>{selectedEntity ? '编辑实体草稿' : '新建语义草稿'}</span>
-          </button>
-        </div>
+            <button
+              type="button"
+              disabled={isArchived}
+              data-testid="btn-open-zone-c-editor"
+              onClick={() => openEditorFromEntity(selectedEntity)}
+              className="inline-flex items-center gap-1.5 rounded-[9px] bg-[var(--primary)] px-3.5 py-1.5 text-[13px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-50"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>{selectedEntity ? '编辑实体草稿' : '新建语义草稿'}</span>
+            </button>
+          </div>
+        )}
       </div>
 
       {/* 4 Views matching Prototype #6 */}
@@ -998,7 +989,9 @@ export function ZoneCSemanticsPanel({
               onClick={() => {
                 setActiveTab(tab.id);
                 setPage(1);
-                syncQuery({ tab: tab.id, page: '1' });
+                setSelectedEntityRef(null);
+                setMobileDetailOpen(false);
+                syncQuery({ tab: tab.id, page: '1', entity_ref: null, commit_sha: null, batch_id: null });
               }}
               className={`rounded-lg border px-3 py-1.5 text-[13px] transition-colors ${
                 active
@@ -1014,144 +1007,16 @@ export function ZoneCSemanticsPanel({
 
       {/* Mapping Workbench View (Warehouse only) */}
       {activeTab === 'mapping' && !isKnowledgeOnly && (
-        <div
-          data-testid="zone-c-mapping-view"
-          className="space-y-3 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-4"
-        >
-          <div className="flex flex-wrap gap-2">
-            {(
-              [
-                { id: 'bindings', label: `概念绑定 (${mappingSummary?.bindings.length ?? 0})` },
-                { id: 'datasets', label: `逻辑数据集 (${mappingSummary?.datasets.length ?? 0})` },
-                { id: 'joins', label: `表关联路径 (${mappingSummary?.joins.length ?? 0})` },
-              ] as Array<{ id: MappingSubTab; label: string }>
-            ).map((sub) => (
-              <button
-                key={sub.id}
-                type="button"
-                data-testid={`tab-mapping-${sub.id}`}
-                onClick={() => setMappingSubTab(sub.id)}
-                className={`rounded-md px-2.5 py-1 text-[12px] font-medium ${
-                  mappingSubTab === sub.id
-                    ? 'bg-[var(--tint)] text-[var(--accent)]'
-                    : 'bg-[var(--rail)] text-[var(--muted)] hover:text-[var(--ink)]'
-                }`}
-              >
-                {sub.label}
-              </button>
-            ))}
-          </div>
-
-          {mappingSubTab === 'bindings' && (
-            <div className="space-y-2">
-              {mappingSummary && mappingSummary.bindings.length > 0 ? (
-                mappingSummary.bindings.map((b) => (
-                  <div
-                    key={b.binding_ref}
-                    data-testid={`mapping-binding-${b.binding_ref}`}
-                    className="rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3 text-[13px]"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <button
-                        type="button"
-                        onClick={() => handleSelectEntity(b.concept_ref)}
-                        className="font-mono font-semibold text-[var(--accent)] hover:underline"
-                      >
-                        {b.concept_ref}
-                      </button>
-                      <span className="font-mono text-[11px] text-[var(--muted)]">
-                        {b.binding_ref} · {b.file_path}
-                      </span>
-                    </div>
-                    <div className="mt-1 font-mono text-[12px] text-[var(--muted)]">
-                      {b.dataset}.{b.field} → {b.table_ref}.{b.column}
-                      {b.filter_predicate ? ` · WHERE ${b.filter_predicate}` : ''}
-                      {(b.composite_keys ?? []).length > 0
-                        ? ` · keys: [${(b.composite_keys ?? []).join(', ')}]`
-                        : ''}
-                    </div>
-                  </div>
-                ))
-              ) : (
-                <RequestStateView
-                  state={{
-                    kind: 'empty',
-                    title: '暂无 Mapping v1 绑定记录',
-                    description: '当前数仓项目尚未提交 mappings/*.mapping.yaml 文件。',
-                  }}
-                />
-              )}
-            </div>
-          )}
-
-          {mappingSubTab === 'datasets' && (
-            <div className="space-y-2">
-              {mappingSummary && mappingSummary.datasets.length > 0 ? (
-                mappingSummary.datasets.map((ds) => (
-                  <div
-                    key={ds.name}
-                    className="rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3 text-[13px]"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="font-mono font-semibold">{ds.name}</span>
-                      <span className="font-mono text-[12px] text-[var(--muted)]">
-                        {ds.table_ref}
-                      </span>
-                    </div>
-                    <div className="mt-1 font-mono text-[12px] text-[var(--muted)]">
-                      grain: [{ds.grain.join(', ')}] · fields: {Object.keys(ds.fields).join(', ')}
-                    </div>
-                  </div>
-                ))
-              ) : (
-                <RequestStateView
-                  state={{
-                    kind: 'empty',
-                    title: '暂无逻辑数据集',
-                    description: '提交 Mapping v1 定义后将在此列出数据集粒度与投影列。',
-                  }}
-                />
-              )}
-            </div>
-          )}
-
-          {mappingSubTab === 'joins' && (
-            <div className="space-y-2">
-              {mappingSummary && mappingSummary.joins.length > 0 ? (
-                mappingSummary.joins.map((j) => (
-                  <div
-                    key={j.ref}
-                    className="rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3 text-[13px]"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="font-mono font-semibold">
-                        {j.from_dataset} → {j.to_dataset} ({j.cardinality})
-                      </span>
-                      <span className="rounded bg-[var(--rail)] px-2 py-0.5 font-mono text-[11px] text-[var(--muted)]">
-                        {j.verification_status}
-                        {j.is_default_join ? ' · default' : ''}
-                      </span>
-                    </div>
-                    <div className="mt-1 font-mono text-[12px] text-[var(--muted)]">
-                      keys: {j.join_keys.map((k) => `${k.from}=${k.to}`).join(', ')}
-                      {j.partition_alignment
-                        ? ` · partition: ${j.partition_alignment.from}=${j.partition_alignment.to}`
-                        : ''}
-                    </div>
-                  </div>
-                ))
-              ) : (
-                <RequestStateView
-                  state={{
-                    kind: 'empty',
-                    title: '暂无表关联声明',
-                    description: '暂无 joins 路径配置。',
-                  }}
-                />
-              )}
-            </div>
-          )}
-        </div>
+        <MappingLedgerPanel
+          key={JSON.stringify([projectId, commitSha, batchId, mappingRef])}
+          projectId={projectId}
+          commitSha={commitSha}
+          batchId={batchId}
+          entityRef={mappingRef}
+          archived={isArchived}
+          onSaved={loadFiles}
+          onUnauthorized={onUnauthorized}
+        />
       )}
 
       {/* Contracts & Directory Tree View */}
@@ -1230,10 +1095,10 @@ export function ZoneCSemanticsPanel({
                   <span className="font-mono font-semibold text-[var(--ink)]">ontology v3</span>：仅维护
                   EntityType / ValueType 概念与关系，严禁内嵌物理表列或 SQL 聚合公式。
                 </li>
-                <li>
+                {!isKnowledgeOnly && <li>
                   <span className="font-mono font-semibold text-[var(--ink)]">mapping v1</span>：独立维护逻辑数据集、B1
                   绑定与定向关联，不接受作者自报已验证。
-                </li>
+                </li>}
                 <li>
                   <span className="font-mono font-semibold text-[var(--ink)]">semantic v2</span>：原子指标仅引用逻辑字段，派生指标仅通过{' '}
                   <span className="font-mono">AGG(dataset.metric)</span> 引用原子指标且依赖集/维度交集一致。
@@ -1310,6 +1175,9 @@ export function ZoneCSemanticsPanel({
                     { id: '', label: '全部绑定状态' },
                     { id: 'bound', label: '已绑定' },
                     { id: 'unbound', label: '未绑定' },
+                    { id: 'dangling', label: '悬空' },
+                    { id: 'incompatible', label: '不兼容' },
+                    { id: 'unverified', label: '待核验' },
                   ].map((opt) => (
                     <button
                       key={opt.id || 'all'}
@@ -1376,6 +1244,7 @@ export function ZoneCSemanticsPanel({
                           </span>
                           <span className="shrink-0 rounded bg-[var(--rail)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--muted)]">
                             {ent.sub_type || ent.entity_kind} · {ent.origin}
+                            {!isKnowledgeOnly && mappingStatuses[ent.binding_status] && ' · ' + mappingStatuses[ent.binding_status]}
                           </span>
                         </div>
                         <div className="mt-0.5 truncate font-mono text-[11px] text-[var(--muted)]">
@@ -1497,7 +1366,7 @@ export function ZoneCSemanticsPanel({
                                 key={dep.entity_ref}
                                 type="button"
                                 data-testid={`dep-link-${dep.entity_ref}`}
-                                onClick={() => handleSelectEntity(dep.entity_ref)}
+                                onClick={() => openDependency(dep.entity_ref)}
                                 className="inline-flex items-center gap-1 rounded-lg border border-[var(--accent)]/40 bg-[var(--tint)] px-2.5 py-1 font-mono text-[12px] font-medium text-[var(--accent)] hover:underline"
                               >
                                 <GitBranch className="h-3.5 w-3.5" />
@@ -1555,20 +1424,57 @@ export function ZoneCSemanticsPanel({
                             <span>物理概念绑定（{(selectedEntity.bindings ?? []).length}）</span>
                           </div>
                           {(selectedEntity.bindings ?? []).map((b) => (
-                            <div
+                            <button
+                              onClick={() => openDependency(b.binding_ref)}
                               key={b.binding_ref}
                               data-testid={`concept-binding-${b.dataset}`}
-                              className="rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1.5 font-mono"
+                              className="block w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1.5 text-left font-mono [overflow-wrap:anywhere] hover:underline"
                             >
                               {b.binding_ref}: {b.dataset}.{b.field} → {b.table_ref}.{b.column}
                               {b.filter_predicate ? ` (${b.filter_predicate})` : ''}
-                            </div>
+                            </button>
                           ))}
                         </div>
                       ) : (
                         <div className="text-[var(--muted)]">尚无物理表列绑定。</div>
                       )}
                     </div>
+                  )}
+
+                  {selectedEntity.tree_commit_sha && (
+                    <section data-testid="asset-dependencies"
+                      className="space-y-2 rounded-xl border border-[var(--line)] p-3 text-[13px] [overflow-wrap:anywhere]">
+                      <p className="text-xs text-[var(--muted)]" title={selectedEntity.tree_commit_sha}>
+                        C · {selectedEntity.tree_commit_sha.slice(0, 10)}
+                        {!isKnowledgeOnly && selectedEntity.batch_id && '　B1 · ' + selectedEntity.batch_id}
+                      </p>
+                      {!isKnowledgeOnly && !selectedEntity.sql_eligible && (
+                        <p>{mappingStatuses[selectedEntity.binding_status]} · 不可用于自动生成 SQL</p>
+                      )}
+                      {selectedEntity.physical_issues?.map((issue, i) => <p key={i}>{issue}</p>)}
+                      <h4 className="font-semibold">来源</h4>
+                      <div className="flex flex-wrap gap-2">
+                        {(selectedEntity.sources ?? []).map(ref => (
+                          <button key={ref} className="text-left text-[var(--accent)] hover:underline"
+                            onClick={() => openDependency(ref)}>{ref} →</button>
+                        ))}
+                        {!selectedEntity.sources?.length && '无'}
+                      </div>
+                      <h4 className="font-semibold">反向依赖</h4>
+                      <div className="flex flex-wrap gap-2">
+                        {selectedEntity.reverse_references?.map(dep => (
+                          <button key={dep.entity_ref} className="text-left text-[var(--accent)] hover:underline"
+                            onClick={() => openDependency(dep.entity_ref)}>{dep.display_name} →</button>
+                        ))}
+                        {!selectedEntity.reverse_references?.length && '无'}
+                      </div>
+                      {!isKnowledgeOnly && (
+                        <button className="font-medium text-[var(--accent)] hover:underline"
+                          onClick={() => openDependency(selectedEntity.entity_ref)}>
+                          查看该版本影响范围（{selectedEntity.impact_refs?.length ?? 0}）→
+                        </button>
+                      )}
+                    </section>
                   )}
 
                   {/* Evidence / Boundary Notes / Canonical YAML */}
@@ -2008,7 +1914,7 @@ export function ZoneCSemanticsPanel({
               />
             </div>
 
-            <button
+            {!isKnowledgeOnly && <button
               type="button"
               data-testid="btn-fill-legacy-sample"
               onClick={() => {
@@ -2019,7 +1925,7 @@ export function ZoneCSemanticsPanel({
             >
               <Link2 className="h-3.5 w-3.5" />
               <span>填入示例旧模板</span>
-            </button>
+            </button>}
           </div>
 
           <div className="grid gap-3 sm:grid-cols-2">

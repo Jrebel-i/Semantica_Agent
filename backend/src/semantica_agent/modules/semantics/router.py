@@ -40,6 +40,8 @@ from semantica_agent.modules.semantics.usecases import (
     validate_zone_c_payload,
 )
 
+from .mapping_types import MappingChange, MappingLedger, MappingPreview
+
 router = APIRouter(tags=["zone-c-semantics"])
 
 
@@ -331,6 +333,54 @@ def post_knowledge_zone_c_import_legacy(
         payload,
         actor=actor,
         request_id=get_request_id(request),
+    )
+    return make_envelope(
+        code="OK",
+        message="success",
+        request_id=get_request_id(request),
+        trace_id=get_trace_id(request),
+        data=data,
+    )
+
+
+@router.get("/api/v1/knowledge/{project_id}/zone-c/mapping-ledger")
+def read_mapping_ledger(
+    request: Request,
+    project_id: str,
+    batch_id: Annotated[str | None, Query(min_length=1, max_length=64)] = None,
+    commit_sha: Annotated[str | None, Query(min_length=1, max_length=64)] = None,
+    entity_ref: Annotated[str | None, Query(min_length=1, max_length=320)] = None,
+) -> ApiEnvelope[MappingLedger]:
+    """Read the complete mapping graph for a project-scoped pair of versions."""
+    from .ledger import read_ledger
+
+    data = read_ledger(
+        request.app.state.engine,
+        project_id,
+        actor=_require_actor(request),
+        batch_id=batch_id,
+        commit_sha=commit_sha,
+        entity_ref=entity_ref,
+        git_root=request.app.state.settings.resolved_zone_c_git_root,
+    )
+    return make_envelope(
+        code="OK",
+        message="success",
+        request_id=get_request_id(request),
+        trace_id=get_trace_id(request),
+        data=data,
+    )
+
+
+@router.post("/api/v1/knowledge/{project_id}/zone-c/mapping-ledger/preview")
+def preview_mapping_change(
+    request: Request, project_id: str, payload: MappingChange
+) -> ApiEnvelope[MappingPreview]:
+    """Validate a single proposed mapping edit without persisting it."""
+    from .ledger import preview_change
+
+    data = preview_change(
+        request.app.state.engine, project_id, payload, actor=_require_actor(request)
     )
     return make_envelope(
         code="OK",

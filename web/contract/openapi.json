@@ -1440,6 +1440,94 @@
         "title": "ApiEnvelope[LogoutData]",
         "type": "object"
       },
+      "ApiEnvelope_MappingLedger_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MappingLedger"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[MappingLedger]",
+        "type": "object"
+      },
+      "ApiEnvelope_MappingPreview_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MappingPreview"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[MappingPreview]",
+        "type": "object"
+      },
       "ApiEnvelope_ModelCapabilitiesListData_": {
         "properties": {
           "code": {
@@ -4370,6 +4458,32 @@
             "minLength": 1,
             "title": "File Path",
             "type": "string"
+          },
+          "mapping_batch_id": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mapping Batch Id"
+          },
+          "mapping_commit_sha": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mapping Commit Sha"
           },
           "operation": {
             "default": "update",
@@ -7647,6 +7761,322 @@
           "session_id"
         ],
         "title": "LogoutData",
+        "type": "object"
+      },
+      "MappingAsset": {
+        "properties": {
+          "affected_metrics": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Affected Metrics",
+            "type": "array"
+          },
+          "column": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Column"
+          },
+          "columns": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Columns",
+            "type": "array"
+          },
+          "dataset": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dataset"
+          },
+          "field": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Field"
+          },
+          "file_path": {
+            "title": "File Path",
+            "type": "string"
+          },
+          "issues": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Issues",
+            "type": "array"
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "payload": {
+            "additionalProperties": true,
+            "title": "Payload",
+            "type": "object"
+          },
+          "ref": {
+            "title": "Ref",
+            "type": "string"
+          },
+          "reverse_refs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Reverse Refs",
+            "type": "array"
+          },
+          "schema_core_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Schema Core Hash"
+          },
+          "sources": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Sources",
+            "type": "array"
+          },
+          "sql_eligible": {
+            "default": false,
+            "title": "Sql Eligible",
+            "type": "boolean"
+          },
+          "status": {
+            "default": "valid",
+            "title": "Status",
+            "type": "string"
+          },
+          "table_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Table Ref"
+          },
+          "yaml_content": {
+            "title": "Yaml Content",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ref",
+          "kind",
+          "name",
+          "file_path",
+          "yaml_content"
+        ],
+        "title": "MappingAsset",
+        "type": "object"
+      },
+      "MappingChange": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "bind",
+              "remap"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "batch_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Batch Id",
+            "type": "string"
+          },
+          "column": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Column"
+          },
+          "commit_sha": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Commit Sha",
+            "type": "string"
+          },
+          "composite_keys": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Composite Keys"
+          },
+          "concept_ref": {
+            "anyOf": [
+              {
+                "maxLength": 192,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Concept Ref"
+          },
+          "dataset": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Dataset",
+            "type": "string"
+          },
+          "field": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Field",
+            "type": "string"
+          },
+          "filter_predicate": {
+            "anyOf": [
+              {
+                "maxLength": 1000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Filter Predicate"
+          }
+        },
+        "required": [
+          "batch_id",
+          "commit_sha",
+          "action",
+          "dataset",
+          "field"
+        ],
+        "title": "MappingChange",
+        "type": "object"
+      },
+      "MappingLedger": {
+        "properties": {
+          "batch_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Batch Id"
+          },
+          "commit_sha": {
+            "title": "Commit Sha",
+            "type": "string"
+          },
+          "impact_refs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Impact Refs",
+            "type": "array"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/MappingAsset"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "read_only": {
+            "title": "Read Only",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "project_id",
+          "commit_sha",
+          "batch_id",
+          "read_only",
+          "items",
+          "impact_refs"
+        ],
+        "title": "MappingLedger",
+        "type": "object"
+      },
+      "MappingPreview": {
+        "properties": {
+          "base_commit": {
+            "title": "Base Commit",
+            "type": "string"
+          },
+          "file_path": {
+            "title": "File Path",
+            "type": "string"
+          },
+          "impact_refs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Impact Refs",
+            "type": "array"
+          },
+          "yaml_content": {
+            "title": "Yaml Content",
+            "type": "string"
+          }
+        },
+        "required": [
+          "file_path",
+          "base_commit",
+          "yaml_content",
+          "impact_refs"
+        ],
+        "title": "MappingPreview",
         "type": "object"
       },
       "ModelCapabilitiesListData": {
@@ -14181,6 +14611,17 @@
       "ZoneCEntityDetail": {
         "description": "Full entity detail view with YAML, structured fields, bindings, and dependencies.",
         "properties": {
+          "batch_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Batch Id"
+          },
           "binding_status": {
             "title": "Binding Status",
             "type": "string"
@@ -14223,6 +14664,13 @@
             "title": "File Path",
             "type": "string"
           },
+          "impact_refs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Impact Refs",
+            "type": "array"
+          },
           "layer": {
             "title": "Layer",
             "type": "string"
@@ -14230,6 +14678,13 @@
           "origin": {
             "title": "Origin",
             "type": "string"
+          },
+          "physical_issues": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Physical Issues",
+            "type": "array"
           },
           "reverse_references": {
             "items": {
@@ -14241,6 +14696,18 @@
           "source_file_yaml": {
             "title": "Source File Yaml",
             "type": "string"
+          },
+          "sources": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Sources",
+            "type": "array"
+          },
+          "sql_eligible": {
+            "default": false,
+            "title": "Sql Eligible",
+            "type": "boolean"
           },
           "structured_payload": {
             "additionalProperties": true,
@@ -14257,6 +14724,17 @@
               }
             ],
             "title": "Sub Type"
+          },
+          "tree_commit_sha": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tree Commit Sha"
           },
           "yaml_content": {
             "title": "Yaml Content",
@@ -18049,6 +18527,156 @@
           }
         },
         "summary": "Post Knowledge Zone C Import Legacy",
+        "tags": [
+          "zone-c-semantics"
+        ]
+      }
+    },
+    "/api/v1/knowledge/{project_id}/zone-c/mapping-ledger": {
+      "get": {
+        "description": "Read the complete mapping graph for a project-scoped pair of versions.",
+        "operationId": "read_mapping_ledger_api_v1_knowledge__project_id__zone_c_mapping_ledger_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "batch_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Batch Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "commit_sha",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Commit Sha"
+            }
+          },
+          {
+            "in": "query",
+            "name": "entity_ref",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 320,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Entity Ref"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_MappingLedger_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Read Mapping Ledger",
+        "tags": [
+          "zone-c-semantics"
+        ]
+      }
+    },
+    "/api/v1/knowledge/{project_id}/zone-c/mapping-ledger/preview": {
+      "post": {
+        "description": "Validate a single proposed mapping edit without persisting it.",
+        "operationId": "preview_mapping_change_api_v1_knowledge__project_id__zone_c_mapping_ledger_preview_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MappingChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_MappingPreview_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Preview Mapping Change",
         "tags": [
           "zone-c-semantics"
         ]

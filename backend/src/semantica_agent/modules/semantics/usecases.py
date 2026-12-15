@@ -263,6 +263,12 @@ class ZoneCEntityDetail(BaseModel):
     binding_status: str
     structured_payload: dict[str, Any]
     yaml_content: str
+    tree_commit_sha: str | None = None
+    sources: list[str] = Field(default_factory=list)
+    impact_refs: list[str] = Field(default_factory=list)
+    sql_eligible: bool = False
+    physical_issues: list[str] = Field(default_factory=list)
+    batch_id: str | None = None
     source_file_yaml: str
     bindings: list[ZoneCBindingView] = Field(default_factory=list)
     dependency_links: list[ZoneCDependencyLink] = Field(default_factory=list)
@@ -285,6 +291,8 @@ class CreateZoneCDraftInput(BaseModel):
 
     file_path: str = Field(min_length=1, max_length=240)
     operation: DraftOperation = "update"
+    mapping_batch_id: str | None = Field(default=None, min_length=1, max_length=64)
+    mapping_commit_sha: str | None = Field(default=None, min_length=1, max_length=64)
     base_commit: str | None = Field(default=None, max_length=64)
     yaml_content: str | None = None
     structured_doc: dict[str, Any] | None = None
@@ -1112,6 +1120,12 @@ def get_zone_c_entities(
 ) -> ZoneCEntitiesData:
     """List Zone C entities and optionally inspect a single entity by stable `entity_ref`."""
     require_permission(actor, "knowledge:assets", project_id=project_id)
+    from semantica_agent.modules.warehouse.usecases import _resolve_target_succeeded_batch
+
+    from .dependencies import impact_refs
+    from .ledger import analyze
+    from .validator import load_strict_yaml
+
     with create_session_factory(engine)() as session:
         project = _require_zone_c_project(session, project_id, require_writable=False)
         all_entities = session.scalars(
@@ -1136,6 +1150,30 @@ def get_zone_c_entities(
             binding_views = []
             mapping_summary = None
 
+        batch = (
+            _resolve_target_succeeded_batch(session, project_id, None)
+            if project.project_type == "warehouse"
+            else None
+        )
+        batch_id = batch.batch_id if batch else None
+        graph = analyze(
+            session,
+            project,
+            {
+                p: load_strict_yaml(f.yaml_content)
+                for p, f in file_by_path.items()
+                if f.layer != "mapping" or project.project_type == "warehouse"
+            },
+            batch_id,
+            include_yaml=False,
+        )
+
+        def status(row: ZoneCEntity) -> str:
+            asset = graph.get(row.entity_ref)
+            if project.project_type == "warehouse" and asset and asset.status != "valid":
+                return asset.status
+            return row.binding_status
+
         filtered = list(all_entities)
         if project.project_type == "knowledge_only":
             filtered = [e for e in filtered if e.layer in {"ontology", "semantic"}]
@@ -1144,7 +1182,7 @@ def get_zone_c_entities(
         if origin:
             filtered = [e for e in filtered if e.origin == origin]
         if binding_status:
-            filtered = [e for e in filtered if e.binding_status == binding_status]
+            filtered = [e for e in filtered if status(e) == binding_status]
         if search:
             q = search.strip().lower()
             filtered = [
@@ -1178,60 +1216,28 @@ def get_zone_c_entities(
             if project.project_type == "warehouse" and ent.entity_kind == "concept":
                 ent_bindings = [b for b in binding_views if b.concept_ref == ent.entity_ref]
 
-            dep_links: list[ZoneCDependencyLink] = []
-            if ent.entity_kind == "metric":
-                for dep_ref in payload.get("depends_on_metrics") or []:
-                    dep_ent = ent_by_ref.get(dep_ref)
-                    if dep_ent is not None:
-                        dep_payload = json.loads(dep_ent.payload_json)
-                        dep_links.append(
+            def links(refs: list[str]) -> list[ZoneCDependencyLink]:
+                result = []
+                for ref in refs:
+                    row = ent_by_ref.get(ref)
+                    if row and ref in graph:
+                        body = graph[ref].payload
+                        result.append(
                             ZoneCDependencyLink(
-                                entity_ref=dep_ent.entity_ref,
-                                entity_kind=dep_ent.entity_kind,
-                                display_name=dep_ent.display_name,
-                                scope=dep_payload.get("scope"),
-                                dataset=dep_payload.get("dataset"),
-                                file_path=dep_ent.file_path,
-                                binding_status=dep_ent.binding_status,
+                                entity_ref=ref,
+                                entity_kind=row.entity_kind,
+                                display_name=row.display_name,
+                                scope=body.get("scope"),
+                                dataset=body.get("dataset"),
+                                file_path=row.file_path,
+                                binding_status=status(row),
                             )
                         )
+                return result
 
-            reverse_refs: list[ZoneCDependencyLink] = []
-            for other in all_entities:
-                if other.entity_ref == ent.entity_ref:
-                    continue
-                other_payload = json.loads(other.payload_json)
-                is_ref = False
-                if ent.entity_kind == "concept":
-                    if other.entity_kind == "metric" and (
-                        ent.entity_ref in (other_payload.get("supported_dimensions") or [])
-                        or ent.entity_ref in (other_payload.get("unsupported_dimensions") or [])
-                    ):
-                        is_ref = True
-                    elif (
-                        project.project_type == "warehouse"
-                        and other.entity_kind == "binding"
-                        and other_payload.get("concept_ref") == ent.entity_ref
-                    ):
-                        is_ref = True
-                elif ent.entity_kind == "metric":
-                    if other.entity_kind == "metric" and ent.entity_ref in (
-                        other_payload.get("depends_on_metrics") or []
-                    ):
-                        is_ref = True
-                if is_ref:
-                    reverse_refs.append(
-                        ZoneCDependencyLink(
-                            entity_ref=other.entity_ref,
-                            entity_kind=other.entity_kind,
-                            display_name=other.display_name,
-                            scope=other_payload.get("scope"),
-                            dataset=other_payload.get("dataset"),
-                            file_path=other.file_path,
-                            binding_status=other.binding_status,
-                        )
-                    )
-
+            asset = graph.get(ent.entity_ref)
+            dep_links = links(payload.get("depends_on_metrics", []))
+            reverse_refs = links(asset.reverse_refs) if asset else []
             selected_detail = ZoneCEntityDetail(
                 entity_ref=ent.entity_ref,
                 entity_kind=ent.entity_kind,
@@ -1241,7 +1247,17 @@ def get_zone_c_entities(
                 file_path=ent.file_path,
                 layer=ent.layer,
                 origin=ent.origin,
-                binding_status=ent.binding_status,
+                binding_status=status(ent),
+                tree_commit_sha=project.git_head or "empty_tree",
+                batch_id=batch_id,
+                sources=asset.sources if asset else [],
+                impact_refs=impact_refs(graph, ent.entity_ref),
+                sql_eligible=bool(
+                    asset and asset.sql_eligible and batch and project.status == "active"
+                ),
+                physical_issues=asset.issues
+                if asset and project.project_type == "warehouse"
+                else [],
                 structured_payload=payload,
                 yaml_content=ent_yaml,
                 source_file_yaml=src_file.yaml_content if src_file else ent_yaml,
@@ -1267,7 +1283,7 @@ def get_zone_c_entities(
                         file_path=e.file_path,
                         layer=e.layer,
                         origin=e.origin,
-                        binding_status=e.binding_status,
+                        binding_status=status(e),
                         commit_sha=e.commit_sha,
                         updated_at_utc=_format_utc(e.updated_at),
                     )
@@ -1299,6 +1315,12 @@ def create_zone_c_draft(
 
     with create_session_factory(engine)() as session:
         project = _require_zone_c_project(session, project_id, require_writable=True)
+        if payload.mapping_batch_id is not None or payload.mapping_commit_sha is not None:
+            from .ledger import require_mapping_versions
+
+            require_mapping_versions(
+                session, project, payload.mapping_batch_id, payload.mapping_commit_sha
+            )
         existing_file = session.scalar(
             select(ZoneCFile).where(
                 ZoneCFile.project_id == project_id,
@@ -1346,6 +1368,17 @@ def create_zone_c_draft(
             )
 
         canonical_yaml = val.normalized_yaml
+        if payload.mapping_batch_id:
+            from .ledger import validate_ledger_draft
+            from .validator import load_strict_yaml
+
+            validate_ledger_draft(
+                session,
+                project,
+                payload.mapping_batch_id,
+                norm_path,
+                load_strict_yaml(canonical_yaml),
+            )
         content_sha = hashlib.sha256(canonical_yaml.encode("utf-8")).hexdigest()
         old_yaml = existing_file.yaml_content if existing_file else ""
         diff_text = (
@@ -1410,6 +1443,8 @@ def create_zone_c_draft(
             content_sha256=content_sha,
             diff_text=diff_text,
             commit_message=payload.commit_message,
+            expected_mapping_batch=payload.mapping_batch_id,
+            expected_mapping_head=payload.mapping_commit_sha,
         )
         _record_audit(
             session,
@@ -2253,6 +2288,20 @@ def _execute_reconcile_or_commit(
                         f"'{proposal_id}' revision {revision}"
                     ),
                 )
+
+            # A completed Git write must still reconcile even if B1 changed afterwards.
+            if any(f.get("layer") == "mapping" for f in raw_files):
+                from semantica_agent.modules.warehouse.usecases import (
+                    _resolve_target_succeeded_batch,
+                )
+
+                batch = _resolve_target_succeeded_batch(session, project_id, None)
+                if (batch.batch_id if batch else "b_snap_empty") != rev.b_snapshot_ref:
+                    raise AppError(
+                        status_code=409,
+                        code="MAPPING_VERSION_STALE",
+                        message="审批后 B1 快照已变化，请重新核对映射",
+                    )
 
             # 2. Check separate whole-tree HEAD and per-path baselines
             live_git_head = (head_info.commit_sha if head_info else None) or "empty_tree"

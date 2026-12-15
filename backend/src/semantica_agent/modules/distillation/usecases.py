@@ -491,7 +491,7 @@ def _resolve_frozen_project_context(session: Session, project: Project) -> dict[
                 DtbPullBatch.project_id == project.project_id,
                 DtbPullBatch.status == "succeeded",
             )
-            .order_by(DtbPullBatch.created_at.desc())
+            .order_by(DtbPullBatch.created_at.desc(), DtbPullBatch.batch_id.desc())
         )
         b_snapshot_ref = b_batch.batch_id if b_batch is not None else "b_snap_empty"
 
@@ -896,9 +896,16 @@ def register_manual_zone_c_draft_proposal(
     content_sha256: str,
     diff_text: str,
     commit_message: str | None,
+    expected_mapping_batch: str | None = None,
+    expected_mapping_head: str | None = None,
 ) -> None:
     """Register an S11 manual review proposal with frozen snapshots inside S06 draft tx."""
     ctx = _resolve_frozen_project_context(session, project)
+    if expected_mapping_batch and (
+        ctx["b_snapshot_ref"] != expected_mapping_batch
+        or ctx["base_c_commit"] != expected_mapping_head
+    ):
+        raise AppError(status_code=409, code="MAPPING_VERSION_STALE", message="映射基准已变化")
     file_entry = {
         "file_path": file_path,
         "operation": operation,
@@ -1870,6 +1877,15 @@ def decide_distillation_item(
 
             # Re-verify full-tree overlay right before recording approval.
             raw_files = [f for f in _parse_json_list(current_rev.files_json) if isinstance(f, dict)]
+            if (
+                any(f.get("layer") == "mapping" for f in raw_files)
+                and live_ctx["b_snapshot_ref"] != current_rev.b_snapshot_ref
+            ):
+                raise AppError(
+                    status_code=409,
+                    code="MAPPING_VERSION_STALE",
+                    message="B1 快照已变化，请更新映射修订后再审批",
+                )
             if not frozen_manifest_matches(raw_files, current_rev.manifest_sha256):
                 raise AppError(
                     status_code=409,

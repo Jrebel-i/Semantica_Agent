@@ -9,12 +9,17 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from semantica_agent.modules.semantics.validator import (
+    LAYER_VERSION_MAP,
     StrictYamlError,
+    _build_layer_validator,
     load_strict_yaml,
     render_canonical_yaml,
     validate_zone_c_document,
     validate_zone_c_path,
 )
+
+from .dependencies import downstream, index_dependencies
+from .mapping_types import MappingAsset, build_assets
 
 MANIFEST_ALGORITHM_VERSION = "v1"
 
@@ -124,25 +129,11 @@ def parse_doc_safely(yaml_content: str) -> dict[str, Any]:
         return {}
 
 
-def _extract_doc_refs(doc: dict[str, Any]) -> dict[str, tuple[str, str]]:
-    """Return ref -> (kind, file_local_summary) within a structured document."""
-    refs: dict[str, tuple[str, str]] = {}
-    layer = doc.get("layer")
-    if layer == "ontology":
-        for c in doc.get("concepts") or []:
-            if isinstance(c, dict) and isinstance(c.get("ref"), str):
-                refs[c["ref"]] = ("concept", str(c.get("display_name") or ""))
-    elif layer == "mapping":
-        if isinstance(doc.get("ref"), str):
-            refs[doc["ref"]] = ("mapping", doc["ref"])
-        for ds in doc.get("datasets") or []:
-            if isinstance(ds, dict) and isinstance(ds.get("name"), str):
-                refs[f"dataset:{ds['name']}"] = ("dataset", ds["name"])
-    elif layer == "semantic":
-        for m in doc.get("metrics") or []:
-            if isinstance(m, dict) and isinstance(m.get("ref"), str):
-                refs[m["ref"]] = ("metric", str(m.get("display_name") or ""))
-    return refs
+def _own_payload(item: MappingAsset) -> dict[str, Any]:
+    # Child definitions have their own stable references. Comparing them twice
+    # would report every metric in the dataset for a single column remap.
+    children = {"mapping": {"datasets", "concept_mappings", "joins"}, "dataset": {"fields"}}
+    return {k: v for k, v in item.payload.items() if k not in children.get(item.kind, ())}
 
 
 def _compute_impact_summary(
@@ -151,110 +142,111 @@ def _compute_impact_summary(
     baseline_files: dict[str, BaselineFileRecord],
     overlaid_docs: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
-    changed_paths = {f.file_path for f in prepared_files}
-    touched_concepts: set[str] = set()
-    touched_datasets: set[str] = set()
-    touched_metrics: set[str] = set()
-    changed_keys: list[dict[str, str]] = []
-
-    for f in prepared_files:
-        doc = f.structured_doc
-        new_refs = _extract_doc_refs(doc)
-        old_rec = baseline_files.get(f.file_path)
-        old_refs = _extract_doc_refs(old_rec.structured_doc) if old_rec else {}
-
-        for ref in sorted(set(new_refs) | set(old_refs)):
-            if ref not in old_refs:
-                kind = new_refs[ref][0]
-                change = "added"
-            elif ref not in new_refs:
-                kind = old_refs[ref][0]
-                change = "removed"
-            else:
-                kind = new_refs[ref][0]
-                change = "modified"
-            changed_keys.append(
-                {"file_path": f.file_path, "ref": ref, "kind": kind, "change": change}
-            )
-            if kind == "concept":
-                touched_concepts.add(ref)
-            elif kind == "dataset":
-                touched_datasets.add(ref.split(":", 1)[1])
-            elif kind == "metric":
-                touched_metrics.add(ref)
-
-    affected_metrics: set[str] = set(touched_metrics)
-    affected_entities: set[str] = (
-        touched_concepts | {f"dataset:{ds}" for ds in touched_datasets} | touched_metrics
+    old = build_assets(
+        {path: rec.structured_doc for path, rec in baseline_files.items()}, include_yaml=False
     )
-    reverse_dependencies: list[dict[str, str]] = []
-
-    def _add_rev_dep(src_ref: str, dep_ref: str, dep_path: str, rel: str) -> None:
-        item = {
-            "source_ref": src_ref,
-            "dependent_ref": dep_ref,
-            "dependent_file_path": dep_path,
-            "relationship": rel,
-        }
-        if item not in reverse_dependencies:
-            reverse_dependencies.append(item)
-
-    # First pass: direct dependents on touched concepts / datasets / atomic metrics
-    for path, doc in sorted(overlaid_docs.items()):
-        if not isinstance(doc, dict):
+    new = build_assets(overlaid_docs, include_yaml=False)
+    changed_keys = []
+    for ref in sorted(old.keys() | new.keys()):
+        if ref in old and ref in new and _own_payload(old[ref]) == _own_payload(new[ref]):
             continue
-        layer = doc.get("layer")
-        if layer == "mapping":
-            for cb in doc.get("concept_mappings") or []:
-                if isinstance(cb, dict) and cb.get("concept_ref") in touched_concepts:
-                    b_ref = str(cb.get("ref") or path)
-                    _add_rev_dep(cb["concept_ref"], b_ref, path, "concept_binding")
-                    if isinstance(cb.get("dataset"), str):
-                        touched_datasets.add(cb["dataset"])
-                        affected_entities.add(b_ref)
-        elif layer == "semantic":
-            for m in doc.get("metrics") or []:
-                if not isinstance(m, dict) or not isinstance(m.get("ref"), str):
-                    continue
-                m_ref = m["ref"]
-                ds = m.get("dataset")
-                if isinstance(ds, str) and ds in touched_datasets:
-                    affected_metrics.add(m_ref)
-                    affected_entities.add(m_ref)
-                    _add_rev_dep(f"dataset:{ds}", m_ref, path, "dataset_metric")
-                for dim in m.get("supported_dimensions") or []:
-                    if dim in touched_concepts:
-                        affected_metrics.add(m_ref)
-                        affected_entities.add(m_ref)
-                        _add_rev_dep(dim, m_ref, path, "supported_dimension")
-                for dep in m.get("depends_on_metrics") or []:
-                    if dep in touched_metrics:
-                        affected_metrics.add(m_ref)
-                        affected_entities.add(m_ref)
-                        _add_rev_dep(dep, m_ref, path, "derived_metric")
+        item = new.get(ref) or old[ref]
+        changed_keys.append(
+            {
+                "file_path": item.file_path,
+                "ref": ref,
+                "kind": item.kind,
+                "change": "added"
+                if ref not in old
+                else "removed"
+                if ref not in new
+                else "modified",
+            }
+        )
 
-    # Second pass: transitively affected derived metrics depending on newly affected metrics
-    for path, doc in sorted(overlaid_docs.items()):
-        if not isinstance(doc, dict) or doc.get("layer") != "semantic":
-            continue
-        for m in doc.get("metrics") or []:
-            if not isinstance(m, dict) or not isinstance(m.get("ref"), str):
-                continue
-            m_ref = m["ref"]
-            for dep in m.get("depends_on_metrics") or []:
-                if dep in affected_metrics:
-                    affected_metrics.add(m_ref)
-                    affected_entities.add(m_ref)
-                    _add_rev_dep(dep, m_ref, path, "derived_metric")
+    # Traverse both trees so removed keys and detached bindings retain their old consumers.
+    roots = {entry["ref"] for entry in changed_keys}
+    affected = set()
+    reverse = {}
+    relationships = {
+        ("concept", "binding"): "concept_binding",
+        ("concept", "metric"): "supported_dimension",
+        ("metric", "metric"): "derived_metric",
+    }
+    for items in (old, new):
+        index_dependencies(items)
+        for ref in sorted(downstream(items, roots)):
+            affected.add(ref)
+            item = items[ref]
+            for target in item.reverse_refs:
+                dep = items[target]
+                reverse[ref, target] = {
+                    "source_ref": ref,
+                    "dependent_ref": target,
+                    "dependent_file_path": dep.file_path,
+                    "relationship": relationships.get(
+                        (item.kind, dep.kind), f"{item.kind}_{dep.kind}"
+                    ),
+                }
 
-    unedited_checked = sorted(p for p in baseline_files if p not in changed_paths)
     return {
-        "affected_metrics": sorted(affected_metrics),
-        "affected_entities": sorted(affected_entities),
-        "reverse_dependencies": reverse_dependencies,
-        "unedited_checked_files": unedited_checked,
+        "affected_metrics": sorted(ref for ref in affected if ref.startswith("metric:")),
+        "affected_entities": sorted(affected),
+        "reverse_dependencies": list(reverse.values()),
+        "unedited_checked_files": sorted(
+            baseline_files.keys() - {f.file_path for f in prepared_files}
+        ),
         "changed_keys": changed_keys,
     }
+
+
+def _target_ref(doc: dict[str, Any], path: str) -> str | None:
+    section, _, raw_index = path.partition("[")
+    index = raw_index.partition("]")[0]
+    entries = doc.get(section)
+    if isinstance(entries, list) and index.isdigit() and int(index) < len(entries):
+        entry = entries[int(index)]
+        if isinstance(entry, dict):
+            return entry.get("ref")
+    return None
+
+
+def _downstream_issues(
+    issues: list[BatchValidationIssue],
+    baseline_files: dict[str, BaselineFileRecord],
+    changed_paths: set[str],
+    impact: dict[str, Any],
+) -> list[BatchValidationIssue]:
+    """Locate unchanged metric definitions whose bindings or atomic inputs failed validation."""
+    broken = {i.target_ref for i in issues if i.target_ref}
+    for kind in ("binding:", "metric:"):
+        for edge in impact["reverse_dependencies"]:
+            source = edge["source_ref"]
+            target = edge["dependent_ref"]
+            path = edge["dependent_file_path"]
+            if (
+                path in changed_paths
+                or not source.startswith(kind)
+                or source not in broken
+                or target in broken
+                or not target.startswith("metric:")
+            ):
+                continue
+            metrics = baseline_files[path].structured_doc["metrics"]
+            idx = next(i for i, m in enumerate(metrics) if m["ref"] == target)
+            key = "depends_on_metrics" if kind == "metric:" else "supported_dimensions"
+            issues.append(
+                BatchValidationIssue(
+                    file_path=path,
+                    path=f"metrics[{idx}].{key}",
+                    code="SEMANTIC_INVALID_DEPENDENCY",
+                    target_ref=target,
+                    message=f"{target} 依赖的 {source} 未通过校验",
+                    unedited_downstream=True,
+                )
+            )
+            broken.add(target)
+    return issues
 
 
 def validate_zone_c_batch_overlay(
@@ -489,11 +481,53 @@ def validate_zone_c_batch_overlay(
                             f"{iss.message}"
                         ),
                         unedited_downstream=True,
+                        target_ref=_target_ref(rec.structured_doc, iss.path),
                     )
                 )
 
-    if issues:
+    # A caller-supplied historical baseline may itself be malformed. Only
+    # build the graph for schema-valid documents, including replaced originals.
+    if len(prepared_files) != len(changes) or any(
+        issue.code
+        in {
+            "SEMANTIC_SCHEMA_VIOLATION",
+            "SEMANTIC_UNKNOWN_FIELD",
+            "SEMANTIC_UNKNOWN_TEMPLATE",
+            "SEMANTIC_INVALID_YAML",
+        }
+        for issue in issues
+    ):
         return BatchValidationResult(valid=False, issues=issues)
+
+    for path in sorted(changed_path_set & baseline_files.keys()):
+        doc = baseline_files[path].structured_doc
+        layer = doc.get("layer")
+        if (
+            not isinstance(layer, str)
+            or layer not in LAYER_VERSION_MAP
+            or not _build_layer_validator(layer).is_valid(doc)
+        ):
+            issues.append(
+                BatchValidationIssue(
+                    file_path=path,
+                    path="$",
+                    code="SEMANTIC_SCHEMA_VIOLATION",
+                    message="基线文件结构无效，无法比较引用变化",
+                )
+            )
+            return BatchValidationResult(valid=False, issues=issues)
+
+    impact_summary = _compute_impact_summary(
+        prepared_files=prepared_files,
+        baseline_files=baseline_files,
+        overlaid_docs=overlaid_docs,
+    )
+    if issues:
+        return BatchValidationResult(
+            valid=False,
+            impact_summary=impact_summary,
+            issues=_downstream_issues(issues, baseline_files, changed_path_set, impact_summary),
+        )
 
     prepared_files.sort(key=lambda item: item.file_path)
     base_commits = {f.file_path: f.base_commit for f in prepared_files}
@@ -507,11 +541,6 @@ def validate_zone_c_batch_overlay(
             }
             for f in prepared_files
         ]
-    )
-    impact_summary = _compute_impact_summary(
-        prepared_files=prepared_files,
-        baseline_files=baseline_files,
-        overlaid_docs=overlaid_docs,
     )
     return BatchValidationResult(
         valid=True,

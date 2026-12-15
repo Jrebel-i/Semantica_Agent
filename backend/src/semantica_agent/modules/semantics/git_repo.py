@@ -332,3 +332,22 @@ class ZoneCGitAdapter:
                 message="Git commit finished without readable HEAD SHA",
             )
         return new_sha, parent_sha
+
+    def read_tree(self, commit_sha: str) -> dict[str, str]:
+        """Read only the caller's project-ledger commit, never the working directory."""
+        listing = self._run_git(["ls-tree", "-r", "-z", commit_sha, "--", "c_zone/"], binary=True)
+        docs = {}
+        for entry in listing.stdout.split(b"\0"):
+            if not entry:
+                continue
+            header, raw_path = entry.split(b"\t", 1)
+            mode, kind, oid = header.split()
+            if mode != b"100644" or kind != b"blob":
+                raise AppError(
+                    status_code=409, code="SEMANTIC_INVALID_PATH", message="非法资产类型"
+                )
+            path = validate_zone_c_path(raw_path.decode().removeprefix("c_zone/"))
+            docs[path] = self._run_git(
+                ["cat-file", "blob", oid.decode()], binary=True
+            ).stdout.decode()
+        return docs

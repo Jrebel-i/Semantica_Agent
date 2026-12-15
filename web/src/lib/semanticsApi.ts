@@ -115,6 +115,7 @@ export async function createZoneCDraft(
     yamlContent?: string | null;
     structuredDoc?: Record<string, unknown> | null;
     commitMessage?: string | null;
+    mappingVersion?: { batch_id: string; commit_sha: string };
   },
 ): Promise<ApiResult<ZoneCDraftSummary>> {
   return apiRequest<ZoneCDraftSummary>(
@@ -128,6 +129,10 @@ export async function createZoneCDraft(
         yaml_content: payload.yamlContent ?? null,
         structured_doc: payload.structuredDoc ?? null,
         commit_message: payload.commitMessage ?? null,
+        ...(payload.mappingVersion && {
+          mapping_batch_id: payload.mappingVersion.batch_id,
+          mapping_commit_sha: payload.mappingVersion.commit_sha,
+        }),
       },
     },
   );
@@ -190,5 +195,33 @@ export async function reconcileZoneCCommit(
   return apiRequest<ZoneCCommitRunDetail>(
     `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-c/commits/reconcile`,
     { method: 'POST', body: payload },
+  );
+}
+
+export type MappingAsset = components['schemas']['MappingAsset'];
+export type MappingLedger = components['schemas']['MappingLedger'];
+export type MappingChange = components['schemas']['MappingChange'];
+export type MappingPreview = components['schemas']['MappingPreview'];
+
+export function fetchMappingLedger(
+  projectId: string,
+  version: { commit_sha?: string | null; batch_id?: string | null; entity_ref?: string | null },
+  signal: AbortSignal,
+) {
+  const query = new URLSearchParams();
+  for (const key of ['commit_sha', 'batch_id', 'entity_ref'] as const) {
+    const value = version[key];
+    if (value) query.set(key, value);
+  }
+  return apiRequest<MappingLedger>(
+    `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-c/mapping-ledger${query.size ? '?' + query : ''}`,
+    { signal },
+  );
+}
+
+export function previewMappingChange(projectId: string, change: MappingChange, signal: AbortSignal) {
+  return apiRequest<MappingPreview>(
+    `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-c/mapping-ledger/preview`,
+    { method: 'POST', body: change, signal },
   );
 }
