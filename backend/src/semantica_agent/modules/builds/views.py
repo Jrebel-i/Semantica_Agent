@@ -14,7 +14,7 @@ from semantica_agent.modules.projects.models import Project
 
 from .indexes import verify_published
 from .models import Build
-from .policy import comparable, current_disables, digest, restrict
+from .policy import baseline, comparable, current_disables, digest, restrict
 from .usecases import check_scope, current_id
 
 
@@ -27,6 +27,7 @@ class ReleaseView:
     storage_backend: str = "legacy"
     manifest_digest: str = ""
     member_count: int | None = None
+    a_recall_enabled: bool = True
 
 
 def read_release(
@@ -94,6 +95,21 @@ def _read(
         if digest(build.manifest) != build.published_digest:
             raise AppError(status_code=503, code="RELEASE_INVALID", message="发布清单无法核验")
         inputs = json.loads(build.manifest)
+        # Preserve the pinned content while enforcing a subsequent archive transition.
+        a_recall_enabled = (
+            inputs.get("a_policy", {"online_recall": True}).get("online_recall") is True
+        )
+        if release_id and not export:
+            current = current_id(session, pid)
+            if current != version:
+                a_recall_enabled = (
+                    bool(current)
+                    and a_recall_enabled
+                    and baseline(session, pid, current)
+                    .get("a_policy", {"online_recall": True})
+                    .get("online_recall")
+                    is True
+                )
         if inputs["b_version"]:
             check_scope(session, settings, pid, inputs)
         published = build.storage_backend
@@ -123,7 +139,9 @@ def _read(
             restrict(inputs, _runtime_blocks(session, settings, project, inputs))
     if vectors is not None:
         vectors = {chunk["id"]: vectors[chunk["id"]] for chunk in inputs["chunks"]}
-    return ReleaseView(pid, version, inputs, vectors, selected, fingerprint, member_count)
+    return ReleaseView(
+        pid, version, inputs, vectors, selected, fingerprint, member_count, a_recall_enabled
+    )
 
 
 def _runtime_blocks(session, settings, project, inputs):

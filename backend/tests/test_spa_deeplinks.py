@@ -49,7 +49,7 @@ def test_missing_static_asset_returns_404_not_html(
         existing = client.get("/assets/index-1234.js")
         missing = client.get("/assets/missing-9999.js")
         manifest = client.get("/build-meta.json")
-        unknown_mcp = client.post("/mcp/air-dw")
+        unknown_mcp = client.post("/mcp/air-dw/unknown")
 
     assert existing.status_code == 200
     assert "semantica" in existing.text

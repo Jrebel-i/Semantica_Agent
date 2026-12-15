@@ -69,15 +69,22 @@ def _documents(session, project_id, view, nodes):
     expected = {
         k: (v.version_id, v.snapshot_sha256) for k, v in last.items() if v.kind != "withdrawn"
     }
-    selected = dict(
-        session.execute(
-            select(ZoneADocument.doc_id, ZoneADocument.published_version_id).where(
+    published = {
+        row.doc_id: row
+        for row in session.execute(
+            select(
+                ZoneADocument.doc_id,
+                ZoneADocument.published_version_id,
+                ZoneADocument.folder_path,
+                ZoneADocument.filename,
+            ).where(
                 ZoneADocument.project_id == project_id,
                 ZoneADocument.is_deprecated.is_(False),
                 ZoneADocument.published_version_id.is_not(None),
             )
-        ).all()
-    )
+        )
+    }
+    selected = {doc: row.published_version_id for doc, row in published.items()}
     if expected != {d: (v, h) for d, v, h in active} or selected != {d: v for d, v, _ in active}:
         raise ValueError("Incomplete document snapshot")
     cutoff = max((v.event_id for v in last.values()), default=0)
@@ -94,8 +101,14 @@ def _documents(session, project_id, view, nodes):
                 "verify_model",
             )
         }
+        row = published[doc]
+        path = "/".join(filter(None, ["quick_base", row.folder_path, row.filename]))
         view["documents"][doc] = dict(
-            meta, snapshot_sha256=digest, event_id=last[doc].event_id, line_count=len(data["lines"])
+            meta,
+            file_path=path,
+            snapshot_sha256=digest,
+            event_id=last[doc].event_id,
+            line_count=len(data["lines"]),
         )
         nodes[doc] = dict(id=doc, zone="A", kind="document", sources=[], **meta)
         previous = 0

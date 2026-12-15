@@ -425,6 +425,12 @@ def list_service_accounts(
     )
 
 
+def _audit_reference(row: McpServiceAccount) -> str:
+    """The unique SA key identifies the owner, project and scope within the 64-char audit field."""
+    reference = f"sa_id={row.sa_id};project={row.project_id};scope={row.scope}"
+    return reference if len(reference) <= 64 else f"sa_id={row.sa_id};scope={row.scope}"
+
+
 def create_service_account(
     engine: Engine,
     payload: CreateServiceAccountInput,
@@ -558,7 +564,7 @@ def create_service_account(
                 actor_user_id=actor.user.user_id,
                 actor_username=actor.user.username,
                 session_id=actor.session_id,
-                reason_code=f"sa_id={sa_id};project={proj.project_id};scope={spec.code}",
+                reason_code=_audit_reference(row),
             )
             session.commit()
             session.refresh(row)
@@ -625,7 +631,7 @@ def revoke_service_account(
                     actor_user_id=actor.user.user_id,
                     actor_username=actor.user.username,
                     session_id=actor.session_id,
-                    reason_code=f"sa_id={row.sa_id};project={row.project_id}",
+                    reason_code=_audit_reference(row),
                 )
                 session.commit()
             effective_revoked_at = _format_utc(row.revoked_at or ts)

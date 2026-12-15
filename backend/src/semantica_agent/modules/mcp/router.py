@@ -1,0 +1,253 @@
+"""Project Streamable HTTP. JSON responses only, no unsolicited server event stream."""
+
+import hashlib
+import json
+import secrets
+from pathlib import Path
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Request, Response
+from fastapi.responses import JSONResponse
+from sqlalchemy import select
+from sqlalchemy.orm.exc import StaleDataError
+
+from semantica_agent.core.errors import AppError
+from semantica_agent.core.request_context import extract_bearer_token
+from semantica_agent.db.engine import create_session_factory
+from semantica_agent.modules.workspace.service_accounts import verify_mcp_service_account_token
+
+from .models import McpSession
+
+router = APIRouter(include_in_schema=False)
+VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")
+TOOLS = json.loads(Path(__file__).with_name("tools.json").read_text(encoding="utf8"))
+
+
+def error(code, message, status=400, rid=None):
+    return JSONResponse(
+        {"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": message}},
+        status_code=status,
+    )
+
+
+def result(rid, data, headers=None):
+    return JSONResponse({"jsonrpc": "2.0", "id": rid, "result": data}, headers=headers)
+
+
+def authenticate(request, project_id):
+    if project_id != project_id.strip() or len(request.headers.getlist("authorization")) != 1:
+        raise AppError(status_code=401, code="MCP_SA_INVALID", message="需要项目凭据")
+    return verify_mcp_service_account_token(
+        request.app.state.engine,
+        project_id=project_id,
+        bearer_token=extract_bearer_token(request),
+        required_scope="knowledge_read",
+        required_permission="ask:chat",
+    )
+
+
+MAX_BODY = 65536
+
+
+async def body(request: Request) -> bytes | None:
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > MAX_BODY:
+            return None
+        raw.extend(chunk)
+    return bytes(raw)
+
+
+def unique_object(pairs):
+    obj = dict(pairs)
+    if len(pairs) != len(obj):
+        raise ValueError("Duplicate JSON key")
+    return obj
+
+
+def initialize(session, actor, params, rid):
+    requested = params.get("protocolVersion")
+    client = params.get("clientInfo")
+    if (
+        not isinstance(requested, str)
+        or not isinstance(params.get("capabilities"), dict)
+        or not isinstance(client, dict)
+        or not all(isinstance(client.get(k), str) for k in ("name", "version"))
+    ):
+        return error(-32602, "Invalid initialize params", 200, rid)
+    version = requested if requested in VERSIONS else VERSIONS[0]
+    token = secrets.token_urlsafe(32)
+    session.add(
+        McpSession(
+            session_hash=hashlib.sha256(token.encode()).hexdigest(),
+            sa_id=actor.sa_id,
+            user_id=actor.owner_user_id,
+            project_id=actor.project_id,
+            initialized=False,
+            protocol=version,
+            evidence={},
+        )
+    )
+    session.commit()
+    return result(
+        rid,
+        dict(
+            protocolVersion=version,
+            capabilities={"tools": {}},
+            serverInfo={"name": "semantica", "version": "1"},
+        ),
+        {"Mcp-Session-Id": token},
+    )
+
+
+@router.api_route("/mcp/{project_id}", methods=["POST", "GET", "DELETE"])
+def mcp(project_id: str, request: Request, raw: Annotated[bytes | None, Depends(body)]):
+    # This CLI-only endpoint never accepts browser origins or cookies for authentication.
+    if "origin" in request.headers:
+        return error(-32600, "Origin denied", 403)
+    try:
+        actor = authenticate(request, project_id)
+        return dispatch(request, raw, actor)
+    except AppError as exc:
+        return error(-32001, exc.code, exc.status_code)
+    except StaleDataError:
+        return error(-32002, "Session changed, retry request", 409)
+
+
+def dispatch(request, raw, actor):
+    rid = method = None
+    params = {}
+    if request.method == "POST":
+        if (
+            request.headers.get("content-type", "").split(";")[0].strip().lower()
+            != "application/json"
+        ):
+            return error(-32600, "Content-Type must be application/json", 415)
+        accepted = {
+            item.partition(";")[0].strip().lower()
+            for header in request.headers.getlist("accept")
+            for item in header.split(",")
+        }
+        if accepted and not accepted.intersection({"*/*", "application/*", "application/json"}):
+            return error(-32600, "Client must accept JSON", 406)
+        if raw is None:
+            return error(-32600, "Request too large", 413)
+        try:
+            msg = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
+            # Reject non-finite numbers and invalid surrogate pairs before processing any fields.
+            json.dumps(msg, ensure_ascii=False, allow_nan=False).encode()
+        except (ValueError, RecursionError):
+            return error(-32700, "Parse error")
+        if (
+            not isinstance(msg, dict)
+            or msg.get("jsonrpc") != "2.0"
+            or not isinstance(msg.get("method"), str)
+        ):
+            return error(-32600, "Invalid request")
+        rid = msg.get("id")
+        method = msg["method"]
+        params = msg.get("params", {})
+        if not isinstance(params, dict) or ("id" in msg and type(rid) not in (int, str)):
+            return error(-32600, "Invalid request")
+        if (rid is None) != method.startswith("notifications/"):
+            return error(-32600, "Invalid request")
+    sid = request.headers.get("mcp-session-id")
+    with create_session_factory(request.app.state.engine)() as session:
+        if method == "initialize" and sid is None:
+            return initialize(session, actor, params, rid)
+        if not sid or len(request.headers.getlist("mcp-session-id")) != 1:
+            return error(-32600, "Session required")
+        context = session.scalar(
+            select(McpSession).where(
+                McpSession.session_hash == hashlib.sha256(sid.encode()).hexdigest(),
+                McpSession.sa_id == actor.sa_id,
+                McpSession.project_id == actor.project_id,
+                McpSession.user_id == actor.owner_user_id,
+            )
+        )
+        if not context:
+            return error(-32001, "Session not found", 404, rid)
+        if (
+            len(request.headers.getlist("mcp-protocol-version")) > 1
+            or request.headers.get("mcp-protocol-version", "2025-03-26") != context.protocol
+        ):
+            return error(-32600, "Unsupported protocol version")
+        if request.method == "GET":
+            return Response(status_code=405, headers={"Allow": "POST, DELETE"})
+        if request.method == "DELETE":
+            session.delete(context)
+            session.commit()
+            return Response(status_code=204)
+        if rid is None:
+            if method == "notifications/initialized":
+                context.initialized = True
+                session.commit()
+            return Response(status_code=202)
+        if method == "ping":
+            return result(rid, {})
+        if not context.initialized:
+            return error(-32002, "Session not initialized", 200, rid)
+        if method == "tools/list":
+            return result(rid, {"tools": TOOLS})
+        if method == "tools/call":
+            return call_tool(request, session, context, actor, rid, params)
+        return error(-32601, "Method not found", 200, rid)
+
+
+def tool_result(rid, data, failed=False, notice=None):
+    text = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False)
+    content = [dict(type="text", text=text)]
+    output = dict(content=content, isError=failed)
+    if isinstance(data, dict):
+        output["structuredContent"] = data
+        content.append(dict(type="text", text=notice))
+    return result(rid, output)
+
+
+def call_tool(request, session, context, actor, rid, params):
+    from jsonschema import Draft202012Validator
+
+    from semantica_agent.modules.builds.pg_retention import pin_release
+
+    from . import evidence
+
+    name = params.get("name")
+    args = params.get("arguments", {})
+    tool = next((tool for tool in TOOLS if tool["name"] == name), None)
+    if not tool:
+        return error(-32602, "Unknown tool", 200, rid)
+    schema = tool["inputSchema"]
+    if not Draft202012Validator(schema).is_valid(args) or args.keys() - schema["properties"].keys():
+        return tool_result(rid, "INVALID_TOOL_ARGUMENTS", True)
+    if actor.project_type == "knowledge_only" and name in {
+        "describe_tables",
+        "trace_lineage",
+        "sample_table_data",
+        "validate_sql",
+        "execute_query",
+    }:
+        return tool_result(rid, "PROJECT_NO_WAREHOUSE_ZONE", True)
+    if name not in {"search_knowledge", "read_knowledge_doc"}:
+        return tool_result(rid, "TOOL_UNAVAILABLE", True)
+    session.expunge(context)
+    session.rollback()
+    try:
+        if name == "search_knowledge":
+            data, notice = evidence.search(request.app.state, actor, context, args)
+        else:
+            notice = None
+            data = evidence.read(request.app.state, context, args)
+    except AppError as exc:
+        return tool_result(rid, exc.code + " · 证据不可用，请核对条件或重新检索", True)
+    except (ValueError, KeyError, TypeError, OSError, IndexError):
+        return tool_result(rid, "EVIDENCE_UNAVAILABLE", True)
+    authenticate(request, actor.project_id)
+    if context.backend == "postgresql":
+        pin_release(
+            session, context.user_id, context.project_id, context.release_id, permission="ask:chat"
+        )
+    # Optimistic lock rejects a concurrent close or an incompatible first-search winner.
+    context.revision += 1
+    session.add(context)
+    session.commit()
+    return tool_result(rid, data, notice=notice)

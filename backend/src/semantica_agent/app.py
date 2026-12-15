@@ -29,6 +29,7 @@ from semantica_agent.modules.iam.dingtalk import HttpDingTalkClient
 from semantica_agent.modules.iam.router import router as iam_router
 from semantica_agent.modules.iam.usecases import ensure_builtin_roles
 from semantica_agent.modules.jobs.router import router as jobs_router
+from semantica_agent.modules.mcp.router import router as mcp_router
 from semantica_agent.modules.operations.healthcheck import HttpInfraHealthChecker
 from semantica_agent.modules.operations.probing import (
     HttpAgentRunnerVerifier,
@@ -192,6 +193,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(semantics_router)
     app.include_router(builds_router)
     app.include_router(retrieval_router)
+    app.include_router(mcp_router)
     app.include_router(chat_router)
     app.include_router(warehouse_router)
     app.include_router(operations_router)

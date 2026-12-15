@@ -1,0 +1,305 @@
+"""Project the verified release into §3 evidence without exposing debug records."""
+
+from collections import defaultdict
+
+from sqlalchemy.orm import Session
+
+from semantica_agent.core.errors import AppError
+from semantica_agent.modules.builds.views import read_release
+from semantica_agent.modules.documents.snapshots import verified_payload
+from semantica_agent.modules.retrieval import ranking
+from semantica_agent.modules.retrieval.schemas import DebugSearch
+from semantica_agent.modules.semantics.validator import validate_zone_c_path
+
+
+def unavailable():
+    return AppError(status_code=404, code="EVIDENCE_UNAVAILABLE", message="出处不可用，请重新检索")
+
+
+def bind(context, release):
+    if (
+        release.project_id != context.project_id
+        or context.release_id
+        and (context.release_id, context.backend) != (release.release_id, release.storage_backend)
+    ):
+        raise unavailable()
+    context.release_id = release.release_id
+    context.backend = release.storage_backend
+
+
+def search(state, actor, context, args):
+    query = args["query"].strip()
+    if not query or len(query) > 512:
+        raise AppError(
+            status_code=422, code="INVALID_QUERY", message="请输入 1 至 512 个字符的检索词"
+        )
+    allowed = {"A", "C", "B"} if actor.project_type == "warehouse" else {"A", "C"}
+    zones = sorted(allowed.intersection(args.get("zones", allowed)))
+    shared = (state.engine, state.settings, context.project_id)
+    hits = []
+    if zones:
+        request = DebugSearch(
+            query=query,
+            zones=zones,
+            channels=["exact", "lexical", "vector", "c_graph", "dim_values"],
+            release_id=context.release_id,
+            top_k=args.get("top_k", 8),
+        )
+        results, release = ranking.search(
+            *shared, context.user_id, request, permission="ask:chat", include_release=True
+        )
+        hits = results.hits
+    else:
+        release = read_release(*shared, user_id=context.user_id, release_id=context.release_id)
+    bind(context, release)
+    view = release.manifest
+    data = dict(
+        project_id=context.project_id,
+        project_type=actor.project_type,
+        c_zone_hits=[],
+        a_zone_chunks=[],
+        b_zone_tables=[],
+        similar_tickets=[],
+        ambiguity_candidates=[],
+    )
+    chunks = {c["id"]: c for c in view["chunks"] if c["zone"] == "A"}
+    nodes = {n["id"]: n for n in view["graph"]}
+    evidence = dict(context.evidence)
+    restricted = False
+    for hit in hits:
+        if hit.zone not in zones:
+            continue
+        score = hit.rerank_score if hit.rerank_score is not None else hit.score
+        if hit.zone == "A":
+            chunk = chunks[hit.ref]
+            doc = chunk["doc_id"]
+            meta = view["documents"][doc]
+            path = meta.get("file_path")
+            if not path or chunk["version_id"] != meta["version_id"]:
+                raise unavailable()
+            anchor = chunk["source"]
+            start, end = chunk["start_line"], chunk["end_line"]
+            item = dict(doc_id=doc, file_path=path, anchor=anchor, line_range=f"L{start}-L{end}")
+            data["a_zone_chunks"].append(dict(item, snippet=hit.snippet, rerank_score=score))
+            evidence[hit.ref] = dict(item, zone="A", version_id=chunk["version_id"])
+        elif hit.zone == "B":
+            table = nodes[hit.ref]["payload"]
+            data["b_zone_tables"].append(
+                dict(
+                    table_fqn=table["table_fqn"],
+                    layer=table["table_layer"],
+                    grain="、".join(table.get("grain_candidates", [])),
+                    partition_columns=table["partition_columns"],
+                    score=score,
+                )
+            )
+        else:
+            path = "c_zone/" + validate_zone_c_path(hit.source)
+            payload = nodes.get(hit.ref, {}).get("payload", {})
+            extra = {}
+            if hit.kind == "metric" and hit.sql_eligible and actor.project_type == "warehouse":
+                extra = metric_fields(nodes[hit.ref], nodes, view["policy"]["dialect"])
+            data["c_zone_hits"].append(
+                dict(
+                    **extra,
+                    entity_ref=hit.ref,
+                    entity_kind=hit.kind,
+                    display_name=hit.title,
+                    description=payload.get("description") or hit.snippet,
+                    yaml_file=None if hit.reasons else path,
+                    rerank_score=score,
+                )
+            )
+            if hit.reasons:
+                restricted = True
+            else:
+                evidence[hit.ref] = dict(zone="C", file_path=path)
+    if "C" in zones:
+        data["ambiguity_candidates"] = ambiguities(
+            query, nodes, view["evidence"], actor.project_type == "warehouse"
+        )
+    context.evidence = evidence
+    notices = ["仅展示有限候选。未命中或来源关闭不能证明知识不存在。"]
+    if restricted:
+        notices.append("隔离资产仅供解释，禁止读取原始映射或用于取数。")
+    if "A" in zones and not release.a_recall_enabled:
+        notices.append("A 区在线召回已关闭，仅能核对已获准的历史锚点。")
+    if "TICKETS" in args.get("zones", ["TICKETS"]):
+        notices.append("历史工单来源尚未接通。")
+    if zones:
+        notices.extend(results.degraded)
+    return data, " ".join(notices)
+
+
+def ambiguities(query, nodes, evidence, warehouse):
+    """Check visible meanings before top_k can suppress a competing role."""
+    bindings = defaultdict(list)
+    if warehouse:
+        for node in nodes.values():
+            if node["kind"] == "binding" and node.get("sql_eligible"):
+                bindings[node["payload"]["concept_ref"]].append(node)
+    choices = defaultdict(list)
+    for ref, node in nodes.items():
+        if node["zone"] != "C" or node["kind"] not in {"concept", "metric"}:
+            continue
+        payload = node["payload"]
+        name = payload.get("display_name") or node.get("name") or ref
+        labels = [name, *(payload.get("ai_context") or {}).get("synonyms", [])]
+        for term in sorted(
+            {
+                query if query.casefold() in label.casefold() else label
+                for label in labels
+                if label
+                and (query.casefold() in label.casefold() or label.casefold() in query.casefold())
+            }
+        ):
+            for binding in bindings[ref] or [None]:
+                item = dict(entity_ref=ref, display_name=name)
+                if binding:
+                    if role := binding["payload"].get("role_alias"):
+                        item["display_name"] += f"（{role}）"
+                    if column := evidence.get(binding["id"], {}).get("column"):
+                        item["column"] = column
+                if len(choices[term]) < 20 and item not in choices[term]:
+                    choices[term].append(item)
+    return [
+        dict(term=term, candidates=rows[:20])
+        for term, rows in sorted(choices.items())
+        if len(rows) > 1
+    ][:20]
+
+
+def read(state, context, args):
+    zone, path = args["zone"], args["path"]
+    refs = {
+        key: item
+        for key, item in context.evidence.items()
+        if item["zone"] == zone and item["file_path"] == path
+    }
+    if (
+        not refs
+        or not context.release_id
+        or any(p in {"", ".", ".."} for p in path.split("/"))
+        or "\\" in path
+    ):
+        raise unavailable()
+    release = read_release(
+        state.engine,
+        state.settings,
+        context.project_id,
+        user_id=context.user_id,
+        release_id=context.release_id,
+    )
+    bind(context, release)
+    view = release.manifest
+    if zone == "C":
+        return read_yaml(state, view, context, refs, args)
+    matches = [
+        (key, r) for key, r in refs.items() if "anchor" not in args or r["anchor"] == args["anchor"]
+    ]
+    if len({(r["doc_id"], r["version_id"]) for _, r in matches}) != 1:
+        raise unavailable()
+    sample = matches[0][1]
+    doc = sample["doc_id"]
+    meta = view["documents"][doc]
+    if meta.get("file_path") != path or meta["version_id"] != sample["version_id"]:
+        raise unavailable()
+    if not release.a_recall_enabled and not args.get("anchor"):
+        raise unavailable()
+    anchors = {r["anchor"] for _, r in matches}
+    ranges = [
+        c
+        for c in view["chunks"]
+        if c["zone"] == "A"
+        and c["doc_id"] == doc
+        and c["version_id"] == meta["version_id"]
+        and c["source"] in anchors
+    ]
+    if not ranges:
+        raise unavailable()
+    first = min(c["start_line"] for c in ranges)
+    last = max(c["end_line"] for c in ranges)
+    start, end = int(args.get("start_line", first)), int(args.get("end_line", last))
+    if not first <= start <= end <= last:
+        raise unavailable()
+    with Session(state.engine) as db:
+        data = verified_payload(
+            db, context.project_id, doc, meta["version_id"], meta["snapshot_sha256"]
+        )
+    if (
+        data["parser_version"] != meta["parser_version"]
+        or data["content_sha256"] != meta["content_sha256"]
+    ):
+        raise unavailable()
+    lines = data["lines"][start - 1 : end]
+    if any(meta["version_id"] + ":" + line["section_id"] not in anchors for line in lines):
+        raise unavailable()
+    return "\n".join(line["text"] for line in lines)
+
+
+def metric_fields(node, nodes, dialect):
+    """Only publish physical references reachable from a currently eligible metric."""
+    pending = [node["id"]]
+    seen = set()
+    tables = set()
+    while pending:
+        ref = pending.pop()
+        if ref in seen or ref not in nodes:
+            continue
+        seen.add(ref)
+        dependency = nodes[ref]
+        if dependency["kind"] == "table":
+            tables.add(dependency["payload"]["table_fqn"])
+        elif (
+            dependency["kind"] in {"metric", "dataset", "binding", "join"}
+            and dependency["sql_eligible"]
+        ):
+            pending.extend(dependency["sources"])
+    if not tables:
+        return {}
+    payload = node["payload"]
+    expr = payload["expression"]
+    expressions = {dialect.lower(): expr["sql"]} if dialect else {}
+    for item in expr.get("nonportable_dialects", []):
+        expressions[item["dialect"].lower()] = item["expression"]
+    return dict(
+        base_table_refs=sorted(tables),
+        required_filters=payload.get("required_filters", []),
+        dialect_expressions=expressions,
+    )
+
+
+def read_yaml(state, view, context, refs, args):
+    """Only return a full Git file if every entry survives publication and live fencing."""
+    from semantica_agent.modules.projects.models import Project
+    from semantica_agent.modules.semantics.batch_validator import _own_payload
+    from semantica_agent.modules.semantics.mapping_types import build_assets
+    from semantica_agent.modules.semantics.usecases import _resolve_git_adapter
+    from semantica_agent.modules.semantics.validator import load_strict_yaml
+
+    path = args["path"].removeprefix("c_zone/")
+    if "anchor" in args and args["anchor"] not in refs:
+        raise unavailable()
+    active = {
+        n["id"]: n["payload"]
+        for n in view["graph"]
+        if n["zone"] == "C" and n.get("file_path") == path
+    }
+    if not refs.keys() <= active.keys():
+        raise unavailable()
+    with Session(state.engine) as db:
+        project = db.get(Project, context.project_id)
+        repo = _resolve_git_adapter(
+            state.engine, project, zone_c_git_root=state.settings.resolved_zone_c_git_root
+        )
+    raw = repo.read_tree(view["c_commit"])[path]
+    assets = build_assets({path: load_strict_yaml(raw)}, include_yaml=False)
+    if {key: _own_payload(asset) for key, asset in assets.items()} != active:
+        raise unavailable()
+    if "start_line" not in args and "end_line" not in args:
+        return raw
+    lines = raw.splitlines()
+    start, end = int(args.get("start_line", 1)), int(args.get("end_line", len(lines)))
+    if not 1 <= start <= end <= len(lines):
+        raise unavailable()
+    return "\n".join(lines[start - 1 : end])

@@ -1,0 +1,328 @@
+"""CLI Streamable HTTP against real S03 accounts and published S07 views."""
+
+import json
+from pathlib import Path
+
+from test_document_snapshots import kb as kb
+from test_zone_b_publication import warehouse as warehouse
+
+URL = "/mcp/proj_kb"
+ACCOUNTS = "/api/v1/me/service-accounts"
+VERSION = "2025-11-25"
+
+
+def account(client, suffix="cli", project="proj_kb"):
+    response = client.post(
+        ACCOUNTS,
+        json=dict(project_id=project, name_suffix=suffix, scope="knowledge_read", expires_days=30),
+    )
+    assert response.status_code == 201, response.json().get("code")
+    data = response.json()["data"]
+    return {
+        "Authorization": "Bearer " + data["client_secret"],
+        "Accept": "application/json, text/event-stream",
+    }, data["service_account"]["sa_id"]
+
+
+def rpc(client, h, method, params=None, *, url=URL):
+    message = dict(jsonrpc="2.0", method=method, params=params or {})
+    if not method.startswith("notifications/"):
+        message["id"] = 1
+    return client.post(url, headers=h, json=message)
+
+
+def initialize(client, h, url=URL):
+    start = rpc(
+        client,
+        h,
+        "initialize",
+        dict(protocolVersion=VERSION, capabilities={}, clientInfo=dict(name="cli", version="1")),
+        url=url,
+    )
+    assert start.status_code == 200, start.text
+    assert start.json()["result"]["capabilities"]["tools"] == {}
+    h = dict(
+        h, **{"Mcp-Session-Id": start.headers["Mcp-Session-Id"], "MCP-Protocol-Version": VERSION}
+    )
+    assert "error" in rpc(client, h, "tools/list", url=url).json()
+    assert rpc(client, h, "notifications/initialized", url=url).status_code == 202
+    return h
+
+
+def test_negotiated_cli_tools_revocation_and_close(kb):
+    client, _ = kb
+    h, sa = account(client)
+    headers = initialize(client, h)
+    tools = rpc(client, headers, "tools/list").json()["result"]["tools"]
+    contract = (
+        Path(__file__).resolve().parents[2] / "init" / "Semantica Api And Mcp Contracts.md"
+    ).read_text()
+    expected = {
+        part.split("`")[1]: json.loads(part.split("```json")[1].split("```")[0])
+        for part in contract.split("### 3.2")[1].split("#### 工具 ")[1:11]
+    }
+    assert len(tools) == 10
+    assert {t["name"]: t["inputSchema"] for t in tools} == expected
+    assert client.get(URL, headers=headers).status_code == 405
+    assert rpc(client, headers, "tools/list", url="/mcp/another").status_code == 403
+    assert (
+        rpc(client, {**headers, "Origin": "https://other.invalid"}, "tools/list").status_code == 403
+    )
+    other, _ = account(client, "other")
+    assert rpc(client, {**headers, **other}, "tools/list").status_code == 404
+    closed = initialize(client, h)
+    assert client.delete(URL, headers=closed).is_success
+    assert rpc(client, closed, "tools/list").status_code == 404
+    assert client.delete(ACCOUNTS + "/" + sa).is_success
+    assert rpc(client, headers, "tools/list").status_code == 401
+
+
+def call(client, h, name="search_knowledge", url=URL, **arguments):
+    response = rpc(client, h, "tools/call", dict(name=name, arguments=arguments), url=url)
+    assert response.status_code == 200, response.text
+    return response.json()["result"]
+
+
+def test_real_release_cross_file_paths_and_historical_anchors(kb):
+    from test_build_incremental import execute, submit
+    from test_document_snapshots import confirm, publish_version, stage
+    from test_retrieval import search
+
+    client, settings = kb
+    h, _ = account(client)
+    headers = initialize(client, h)
+    first = publish_version(client, settings)
+    confirm(client, settings, stage(client, "补充规则", filename="index.md"))
+    execute(client, submit(client, "full"))
+    assert call(client, headers, "read_knowledge_doc", zone="A", path="quick_base/orders.md")[
+        "isError"
+    ]
+    result = call(client, headers, query="初版", top_k=1)
+    rows = result["structuredContent"]["a_zone_chunks"]
+    assert len(rows) == 1 and rows[0]["doc_id"] == first["doc_id"]
+    assert "未命中" in str(result["content"])
+    assert call(client, headers, "read_knowledge_doc", zone="A", path="quick_base/index.md")[
+        "isError"
+    ]
+    rows = call(client, headers, query="初版")["structuredContent"]["a_zone_chunks"]
+    assert [row["file_path"] for row in rows] == ["quick_base/orders.md", "quick_base/index.md"]
+    assert [row["snippet"] for row in rows] == [hit["snippet"] for hit in search(client)["hits"]]
+    assert not call(client, headers, query="初版", zones=["B"])["structuredContent"][
+        "a_zone_chunks"
+    ]
+
+    def read(h, row, **params):
+        return call(
+            client,
+            h,
+            "read_knowledge_doc",
+            zone="A",
+            **{"path": row["file_path"], "anchor": row["anchor"], **params},
+        )
+
+    assert "补充规则" in str(read(headers, rows[1]))
+    for path in (
+        "",
+        "/",
+        "quick_base",
+        "quick_base/",
+        "quick_base/../orders.md",
+        "orders.md",
+        "quick_base/%2e%2e/orders.md",
+        "quick_base/unknown.md",
+    ):
+        assert read(headers, rows[0], path=path)["isError"]
+    for invalid in (dict(anchor="missing"), dict(start_line=3, end_line=2), dict(start_line=100)):
+        assert read(headers, rows[0], **invalid)["isError"]
+    publish_version(client, settings, "第二版")
+    assert "第二版" not in str(read(headers, rows[0]))
+    execute(client, submit(client))
+    old = read(headers, rows[0], start_line=2, end_line=2)
+    assert "初版" in str(old) and "第二版" not in str(old) and "详见规则" not in str(old)
+    assert "初版" in str(call(client, headers, query="初版"))
+    fresh = initialize(client, h)
+    new = call(client, fresh, query="第二版")["structuredContent"]["a_zone_chunks"][0]
+    assert "第二版" in str(read(fresh, new))
+    assert read(fresh, rows[0])["isError"]
+    assert "初版" not in str(read(fresh, new))
+
+
+def test_warehouse_projections_and_runtime_quarantine(warehouse):
+    import yaml
+    from test_build_diff import NET, REFUND, SALES, _next
+    from test_build_incremental import URL as JOBS
+    from test_build_incremental import execute, submit
+    from test_build_sources import prepare_warehouse
+
+    client, gateway, _, _ = warehouse
+    prepare_warehouse(warehouse)
+    url = URL.replace("proj_kb", "proj_dw")
+    execute(client, submit(client, "full", JOBS.replace("proj_kb", "proj_dw")))
+    h, _ = account(client, project="proj_dw")
+    headers = initialize(client, h, url)
+    options = call(client, headers, url=url, query="承运人", zones=["C"], top_k=1)[
+        "structuredContent"
+    ]["ambiguity_candidates"]
+    assert {item["column"] for item in options[0]["candidates"]} == {
+        "main_carrier",
+        "plating_carrier",
+    }
+    table = call(client, headers, url=url, query=SALES, zones=["B"])["structuredContent"]
+    assert table["b_zone_tables"][0]["table_fqn"] == SALES
+    assert table["b_zone_tables"][0]["layer"] == gateway.tables_rows[0]["table_layer"]
+    assert isinstance(table["b_zone_tables"][0]["grain"], str)
+    hits = call(client, headers, url=url, query=NET, zones=["C"], top_k=1)["structuredContent"][
+        "c_zone_hits"
+    ]
+    net = next(hit for hit in hits if hit["entity_ref"] == NET)
+    assert net["yaml_file"] == "c_zone/semantic/air.yaml"
+    assert net["base_table_refs"] == [SALES] and net["required_filters"]
+
+    def read():
+        return call(client, headers, "read_knowledge_doc", url=url, zone="C", path=net["yaml_file"])
+
+    original = read()
+    assert not original["isError"]
+    assert REFUND in {
+        item["ref"] for item in yaml.safe_load(original["content"][0]["text"])["metrics"]
+    }
+    next(r for r in gateway.tables_rows if r["column_name"] == "refund_ticket_cnt")[
+        "column_name"
+    ] = "refund_new"
+    _next(warehouse)
+    assert read()["isError"]
+    latest = call(client, headers, url=url, query=REFUND)
+    assert REFUND in str(latest) and "SUM(refunded)" not in str(latest)
+    assert "仅供解释" in str(latest)
+
+
+def test_rejects_schema_violations_restricted_and_unavailable_tools(kb):
+    client, _ = kb
+    h, _ = account(client)
+    headers = initialize(client, h)
+    for params in [
+        dict(query="x", top_k=0),
+        dict(query="x", top_k=21),
+        dict(query="x", top_k=1.5),
+        dict(query="x", zones=["Z"]),
+        dict(query="x", release_id="x"),
+        dict(query="x", project_id="other"),
+    ]:
+        assert "INVALID_TOOL_ARGUMENTS" in str(call(client, headers, **params))
+    for name, params in [
+        ("describe_tables", dict(table_fqns=["a.b.c"])),
+        ("trace_lineage", dict(table_fqn="a.b.c")),
+        ("sample_table_data", dict(table_fqn="a.b.c")),
+        ("validate_sql", dict(sql="SELECT 1", dialect="Doris")),
+        ("execute_query", dict(sql="SELECT 1", dialect="Doris")),
+    ]:
+        assert "PROJECT_NO_WAREHOUSE_ZONE" in str(call(client, headers, name, **params))
+    assert "TOOL_UNAVAILABLE" in str(call(client, headers, "lookup_dim_values", keyword="测试"))
+
+
+def test_archive_switch_blocks_old_sessions_except_previously_issued_anchor(kb, monkeypatch):
+    from test_build_incremental import execute, submit
+    from test_document_snapshots import publish_version
+
+    from semantica_agent.modules.builds import sources
+
+    client, settings = kb
+    publish_version(client, settings)
+    execute(client, submit(client, "full"))
+    h, _ = account(client)
+    headers = initialize(client, h)
+    row = call(client, headers, query="初版")["structuredContent"]["a_zone_chunks"][0]
+    original = sources.compile_sources
+
+    def archived(*args, **kwargs):
+        inputs = original(*args, **kwargs)
+        inputs["a_policy"] = {"mode": "archived", "online_recall": False}
+        return inputs
+
+    # The policy management UI belongs to S04. Use the real builder and immutable release.
+    monkeypatch.setattr(sources, "compile_sources", archived)
+    execute(client, submit(client, "full"))
+    for cli in (headers, initialize(client, h)):
+        result = call(client, cli, query="初版")
+        assert not result["structuredContent"]["a_zone_chunks"]
+        assert "已关闭" in str(result["content"])
+        assert call(client, cli, "read_knowledge_doc", zone="A", path=row["file_path"])["isError"]
+        anchored = call(
+            client, cli, "read_knowledge_doc", zone="A", path=row["file_path"], anchor=row["anchor"]
+        )
+        assert ("初版" in str(anchored)) == (cli == headers)
+
+
+def test_real_user_loses_access_while_context_is_open(kb):
+    from test_build_incremental import execute, submit
+    from test_document_snapshots import publish_version
+    from test_zone_c_git_commit import _seed_user_headers
+
+    client, settings = kb
+    publish_version(client, settings)
+    execute(client, submit(client, "full"))
+    user = _seed_user_headers(settings, user_id="usr_cli", username="cli", role_id="user")
+    membership = "/api/v1/projects/proj_kb/members"
+    assert client.put(
+        membership, json=dict(expected_version=1, members=[dict(user_id="usr_cli", role_id="user")])
+    ).is_success
+    response = client.post(
+        ACCOUNTS,
+        headers=user,
+        json=dict(project_id="proj_kb", name_suffix="cli", scope="knowledge_read", expires_days=30),
+    )
+    assert response.status_code == 201
+    token = response.json()["data"]["client_secret"]
+    headers = initialize(
+        client,
+        {"Authorization": "Bearer " + token, "Accept": "application/json, text/event-stream"},
+    )
+    assert "初版" in str(call(client, headers, query="初版"))
+    assert client.put(membership, json=dict(expected_version=2, members=[])).is_success
+    denied = rpc(
+        client, headers, "tools/call", dict(name="search_knowledge", arguments=dict(query="初版"))
+    )
+    assert denied.status_code == 403 and "初版" not in denied.text and token not in denied.text
+
+
+def test_transport_declines_invalid_envelopes_and_unsupported_negotiation(kb):
+    client, _ = kb
+    h, _ = account(client)
+    headers = initialize(client, h)
+    assert (
+        rpc(client, {**headers, "MCP-Protocol-Version": "unsupported"}, "ping").status_code == 400
+    )
+    assert rpc(client, {**headers, "Accept": "text/html"}, "tools/list").status_code == 406
+    assert rpc(client, headers, "unknown").json()["error"]["code"] == -32601
+    assert rpc(client, h, "ping").status_code == 400
+    bad = {**headers, "Content-Type": "application/json"}
+    assert client.post(URL, headers=bad, content=b"[").json()["error"]["code"] == -32700
+    assert (
+        client.post(
+            URL, headers=bad, content=b'{"jsonrpc":"2.0","method":"ping","id":1,"id":2}'
+        ).status_code
+        == 400
+    )
+    assert client.post(URL, headers=bad, content=b" " * 65537).status_code == 413
+    assert rpc(client, headers, "ping").json() == dict(jsonrpc="2.0", id=1, result={})
+
+
+def test_multiple_roles_need_clarification_but_knowledge_only_never_exposes_columns():
+    from semantica_agent.modules.mcp.evidence import ambiguities
+
+    nodes = {"airport": dict(kind="concept", zone="C", name="机场", payload={})}
+    evidence = {}
+    for role in ("出发", "到达"):
+        nodes[role] = dict(
+            id=role,
+            zone="C",
+            kind="binding",
+            sql_eligible=True,
+            payload={"concept_ref": "airport", "role_alias": role},
+        )
+        evidence[role] = dict(column=role)
+    options = ambiguities("机场", nodes, evidence, True)
+    assert {c["column"] for c in options[0]["candidates"]} == {"出发", "到达"}
+    assert not ambiguities("机场", nodes, evidence, False)
+    nodes["出发"]["sql_eligible"] = False
+    assert not ambiguities("机场", nodes, evidence, True)

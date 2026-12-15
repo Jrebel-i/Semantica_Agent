@@ -1,0 +1,336 @@
+[
+  {
+    "name": "search_knowledge",
+    "description": "在本会话的固定发布检索证据。只返回有限候选，未命中不能证明知识不存在。",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "query"
+      ],
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "提炼后的核心检索词，建议同时包含业务指标名、筛选维度与统计主体，例如：'安卓端 承运人 净出票量 净销售额'"
+        },
+        "zones": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "C",
+              "A",
+              "B",
+              "TICKETS"
+            ]
+          },
+          "default": [
+            "C",
+            "A",
+            "B",
+            "TICKETS"
+          ],
+          "description": "限定检索的知识分区；仅 A+C 项目会自动忽略 B 区"
+        },
+        "top_k": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20,
+          "default": 8
+        }
+      }
+    }
+  },
+  {
+    "name": "read_knowledge_doc",
+    "description": "读取本会话检索返回的真实路径与锚点。",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "zone",
+        "path"
+      ],
+      "properties": {
+        "zone": {
+          "type": "string",
+          "enum": [
+            "A",
+            "C"
+          ]
+        },
+        "path": {
+          "type": "string",
+          "description": "例如 'quick_base/air/航空出票与销售额口径规范.md' 或 'c_zone/semantic/air_sales_metrics.yaml'"
+        },
+        "anchor": {
+          "type": "string",
+          "description": "可选章节锚点 ID，如 's1'"
+        },
+        "start_line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "end_line": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    }
+  },
+  {
+    "name": "describe_tables",
+    "description": "读取 B1 物理表精确定义与 C 区语义绑定（当前不可用）",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "table_fqns"
+      ],
+      "properties": {
+        "table_fqns": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 10,
+          "items": {
+            "type": "string"
+          },
+          "description": "三段式物理表全限定名数组，如 ['hive.air_dw.dws_air_ticket_sales_1d']"
+        }
+      }
+    }
+  },
+  {
+    "name": "lookup_dim_values",
+    "description": "维度枚举值归一化映射（当前不可用）",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "keyword"
+      ],
+      "properties": {
+        "keyword": {
+          "type": "string",
+          "description": "用户提问中的自然语言维度词，如 '安卓'、'国航'、'国际航线'"
+        },
+        "table_fqn": {
+          "type": "string",
+          "description": "可选限定物理事实表或维表名"
+        },
+        "column_name": {
+          "type": "string",
+          "description": "可选限定字段名，如 'os_type' 或 'plating_carrier'"
+        },
+        "top_k": {
+          "type": "integer",
+          "default": 10
+        }
+      }
+    }
+  },
+  {
+    "name": "trace_lineage",
+    "description": "B2/B3 表级与字段级加工血缘追踪（当前不可用）",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "table_fqn"
+      ],
+      "properties": {
+        "table_fqn": {
+          "type": "string"
+        },
+        "column_name": {
+          "type": "string",
+          "description": "可选：指定具体字段名以精确追踪字段级转换表达式"
+        },
+        "direction": {
+          "type": "string",
+          "enum": [
+            "upstream",
+            "downstream",
+            "both"
+          ],
+          "default": "upstream"
+        },
+        "depth": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 5,
+          "default": 2
+        },
+        "include_etl_sql": {
+          "type": "boolean",
+          "default": true,
+          "description": "是否附带 B3 etl_task.sql 中的核心加工 SQL 片段与调度 Cron"
+        }
+      }
+    }
+  },
+  {
+    "name": "sample_table_data",
+    "description": "最新分区安全只读探查取样（当前不可用）",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "table_fqn"
+      ],
+      "properties": {
+        "table_fqn": {
+          "type": "string"
+        },
+        "columns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 15
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20,
+          "default": 5
+        }
+      }
+    }
+  },
+  {
+    "name": "request_clarification",
+    "description": "多口径歧义挂起与结构化澄清卡片（当前不可用）",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "question",
+        "options"
+      ],
+      "properties": {
+        "question": {
+          "type": "string",
+          "description": "简明扼要的口径澄清问题标题"
+        },
+        "options": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 5,
+          "items": {
+            "type": "object",
+            "required": [
+              "key",
+              "title",
+              "description",
+              "evidence_ref"
+            ],
+            "properties": {
+              "key": {
+                "type": "string",
+                "description": "选项唯一标识，如字段名或实体 ref"
+              },
+              "title": {
+                "type": "string",
+                "description": "展示标题，如 '出票承运人 plating_carrier'"
+              },
+              "badge": {
+                "type": "string",
+                "description": "可选业务场景标签，如 '财务/销售审定默认'"
+              },
+              "description": {
+                "type": "string",
+                "description": "该口径的计算边界说明"
+              },
+              "evidence_ref": {
+                "type": "string",
+                "description": "A 区或 C 区出处引用，如 '航空出票与销售额口径规范.md#L15'"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "name": "validate_sql",
+    "description": "三重静态与元数据护栏校验（当前不可用）",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "sql",
+        "dialect"
+      ],
+      "properties": {
+        "sql": {
+          "type": "string"
+        },
+        "dialect": {
+          "type": "string",
+          "enum": [
+            "Doris",
+            "Presto"
+          ]
+        }
+      }
+    }
+  },
+  {
+    "name": "execute_query",
+    "description": "两步确认只读取数与全量结果文件落盘（当前不可用）",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "sql",
+        "dialect"
+      ],
+      "properties": {
+        "sql": {
+          "type": "string",
+          "description": "必须已通过 validate_sql 校验的只读 SQL"
+        },
+        "dialect": {
+          "type": "string",
+          "enum": [
+            "Doris",
+            "Presto"
+          ]
+        },
+        "export_filename_stem": {
+          "type": "string",
+          "description": "用于生成用户下载文件名的语义前缀，如 'android_top5_carriers_nov'"
+        }
+      }
+    }
+  },
+  {
+    "name": "report_knowledge_gap",
+    "description": "证据缺失自动上报与防幻觉兜底（当前不可用）",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "user_question",
+        "missing_concepts",
+        "searched_scope"
+      ],
+      "properties": {
+        "user_question": {
+          "type": "string",
+          "description": "触发缺口的原始用户问题"
+        },
+        "missing_concepts": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string"
+          },
+          "description": "缺失口径定义或物理映射的具体术语/指标列表"
+        },
+        "searched_scope": {
+          "type": "string",
+          "description": "已检索过的表名、文档与关键词摘要，便于数据工程师复核"
+        },
+        "candidate_b_tables": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "可选：已检索到可能相关但无法确认口径的候选 B 区物理表"
+        }
+      }
+    }
+  }
+]

@@ -124,6 +124,10 @@ _ELIGIBLE = text("""
                         LEFT JOIN public.background_jobs j ON j.job_id=d.job_id
                         WHERE d.project_id=:pid AND d.base_release=:rid
                           AND (j.state IS NULL OR j.state NOT IN ('failed','succeeded')))
+       AND NOT EXISTS (SELECT FROM public.mcp_sessions m
+                        JOIN public.mcp_service_accounts a ON a.sa_id=m.sa_id
+                        WHERE m.project_id=:pid AND m.release_id=:rid
+                        AND a.revoked_at IS NULL AND a.expires_at>CURRENT_TIMESTAMP)
        AND NOT EXISTS (SELECT FROM public.chat_sessions
                         WHERE project_id=:pid AND lifecycle<>'archived')
        AND NOT EXISTS (SELECT FROM public.distillation_proposals

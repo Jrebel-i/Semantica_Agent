@@ -151,7 +151,9 @@ def rerank(engine, settings, pid, query, texts):
 _ALIASES = {"neo4j_bm25": "lexical", "milvus_vector": "vector"}
 
 
-def search(engine, settings, pid, user_id, request, *, permission="retrieval:debug"):
+def search(
+    engine, settings, pid, user_id, request, *, permission="retrieval:debug", include_release=False
+):
     from semantica_agent.modules.builds.views import read_for_search
 
     try:
@@ -164,7 +166,8 @@ def search(engine, settings, pid, user_id, request, *, permission="retrieval:deb
             permission=permission,
             backend=request.backend,
         )
-        return rank(engine, settings, release, request, user_id=user_id, permission=permission)
+        results = rank(engine, settings, release, request, user_id=user_id, permission=permission)
+        return (results, release) if include_release else results
     except (SQLAlchemyError, ValueError, TypeError, KeyError, OSError, IndexError) as exc:
         raise AppError(
             status_code=503, code="RETRIEVAL_UNAVAILABLE", message="发布检索来源不可用，请稍后重试"
@@ -173,7 +176,9 @@ def search(engine, settings, pid, user_id, request, *, permission="retrieval:deb
 
 def rank(engine, settings, release, request, *, user_id=None, permission="retrieval:debug"):
     zones = set(request.zones)
-    if not release.manifest.get("a_policy", {}).get("online_recall", True):
+    if not release.a_recall_enabled or not release.manifest.get("a_policy", {}).get(
+        "online_recall", True
+    ):
         zones.discard("A")
     units = catalog(release.manifest, zones)
     q = request.query.casefold()
