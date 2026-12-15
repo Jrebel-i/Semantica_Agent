@@ -215,3 +215,27 @@ def test_releases_pin_selected_document_until_new_build(kb):
         assert {row["version_id"] for row in chunks} == {task["version_id"]}
         assert expected in str(chunks) and forbidden not in str(chunks)
         assert "待审核" not in str(release.manifest)
+
+
+def test_only_projects_with_scenario_files_pin_the_optional_template(kb):
+    client, settings = kb
+    assert "scenario" not in compile_project(client)["templates"]
+    with create_session_factory(client.app.state.engine)() as session:
+        uid = session.get(Project, "proj_kb").created_by
+    commit_zone_c_file_baseline(
+        client.app.state.engine,
+        "proj_kb",
+        file_path="scenarios/air.yaml",
+        yaml_content="""layer: scenario
+template_version: 1
+scenarios:
+  - ref: scenario:air__adp
+    display_name: 机票 ADP
+    description: 场景组织清单
+""",
+        actor_user_id=uid,
+        zone_c_git_root=settings.resolved_zone_c_git_root,
+    )
+    view = compile_project(client)
+    assert view["templates"]["scenario"] == 1
+    assert "scenario:air__adp" not in str(view["graph"] + view["chunks"])

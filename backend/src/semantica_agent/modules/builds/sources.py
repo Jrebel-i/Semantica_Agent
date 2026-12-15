@@ -229,7 +229,15 @@ def _tree(session, settings, project, view):
     for path, doc in docs.items():
         row = files[path]
         validation = validate_zone_c_document(
-            file_path=path, structured_doc=doc, project_type=project.project_type, peer_docs=docs
+            file_path=path,
+            structured_doc=doc,
+            project_type=project.project_type,
+            peer_docs=docs,
+            resolve_documents=lambda ids: {
+                doc_id: view["documents"][doc_id]["version_id"]
+                for doc_id in ids
+                if doc_id in view["documents"]
+            },
         )
         if (
             not validation.valid
@@ -237,6 +245,8 @@ def _tree(session, settings, project, view):
             or hashlib.sha256(raw[path].encode()).hexdigest() != row.content_sha256
         ):
             raise ValueError("Invalid committed semantics")
+        if doc["layer"] == "scenario":
+            view["templates"]["scenario"] = LAYER_VERSION_MAP["scenario"]
         if doc["layer"] == "mapping":
             mappings[path] = row.content_sha256
     view["mapping_sha256"] = hashlib.sha256(
@@ -406,7 +416,7 @@ def compile_sources(
         a_version=None,
         b_version=None,
         c_commit=project.git_head or "empty_tree",
-        templates=dict(LAYER_VERSION_MAP),
+        templates={k: v for k, v in LAYER_VERSION_MAP.items() if k != "scenario"},
         mapping_sha256=None,
         scope_hash=None,
         manifest_sha256=None,
