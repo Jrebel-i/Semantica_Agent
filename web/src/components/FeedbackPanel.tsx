@@ -1,3 +1,4 @@
+import {FeedbackScan} from './FeedbackScan';
 import {useCallback, useEffect, useRef, useState, type ReactNode} from 'react';
 import type {components} from '../api/schema.generated';
 import {apiRequest, RequestGenerationGuard, type ApiRequestOptions} from '../lib/apiClient';
@@ -12,6 +13,8 @@ type Props = {
   renderProposal: (id:string, deny:()=>void)=>ReactNode;
 };
 
+const sourceKinds:Record<string,string>={clarification:'已完成澄清',correction:'用户纠错',ticket:'审定工单',sql:'脱敏历史 SQL'};
+const channelLabels={gaps:'知识缺口',correction:'用户纠错',conversation:'对话演化',coldstart:'历史 SQL 冷启动'};
 const labels:Record<string,string> = {
   open:'已入队', RESOLVED:'已解决', CONFLICTED:'存在冲突', UNRESOLVED:'未解决',
   BUDGET_EXHAUSTED:'预算耗尽', SOURCE_UNAVAILABLE:'来源不可用',
@@ -22,10 +25,14 @@ const limit=20;
 
 export function FeedbackPanel({project,channel,canRetry,onUnauthorized,renderProposal}:Props) {
   const root='/api/v1/distillation/'+encodeURIComponent(project.project_id)+'/'+channel+'/items';
+  const [stale,setStale]=useState(false);
+  const [denied,setDenied]=useState(false);
   const [keyword,setKeyword]=useState('');
   const [query,setQuery]=useState({keyword:'',status:'',offset:0});
   const [page,setPage]=useState<Page|null>(null);
   const [selected,setSelected]=useState('');
+  const hasSelection=useRef(false);
+  hasSelection.current=!!selected;
   const [item,setItem]=useState<Feedback|null>(null);
   const [loading,setLoading]=useState(false);
   const [error,setError]=useState('');
@@ -41,8 +48,10 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,renderPro
   const guard=useRef(new RequestGenerationGuard());
   const deny=useCallback(()=>{
     guard.current.abort();
+    setDenied(true);
     setLoading(false);
     setMobileDetail(false);
+    setStale(false);
     setPage(null);
     setItem(null);
     setSelected('');
@@ -54,6 +63,7 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,renderPro
     const {signal}=requests.next();
     setLoading(true);
     setMobileDetail(false);
+    setStale(false);
     setPage(null);
     setSelected('');
     setItem(null);
@@ -67,6 +77,7 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,renderPro
       if(!result.ok || !result.data || result.data.items.some(row=>row.channel!==channel)) {
         return setError('列表加载失败，请刷新重试。');
       }
+      setDenied(false);
       setPage(result.data);
     });
     return ()=>requests.abort();
@@ -105,7 +116,14 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,renderPro
 
   const offset=query.offset;
   return <section className="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-4 text-[14px] [overflow-wrap:anywhere]">
-    <h2 className="text-base font-semibold">{channel==='gaps'?'知识缺口':'用户纠错'} · {project.name}</h2>
+    <h2 className="text-base font-semibold">{channelLabels[channel]} · {project.name}</h2>
+    {!denied && (channel==='conversation' || channel==='coldstart') &&
+      <FeedbackScan key={project.status+String(canRetry)} channel={channel} project={project} canScan={canRetry} onUnauthorized={onUnauthorized}
+        onDenied={deny} onScanned={()=>{
+          if(hasSelection.current) setStale(true);
+          else setQuery(prev=>({...prev,offset:0}));
+        }}/>}
+    {stale && <p role="status">扫描完成，已保留当前详情。请先保存修改，再刷新候选列表。</p>}
     <form className="flex flex-wrap gap-2" onSubmit={e=>{
       e.preventDefault();
       setQuery({...query,keyword:keyword.trim(),offset:0});
@@ -145,8 +163,10 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,renderPro
         <h3 className="font-semibold">{item.question}</h3>
         <p className="text-xs text-[var(--muted)]">{item.item_id} · 发布版本 {item.release_id} · {labels[item.status]} · 触发 {item.trigger_count} 次</p>
         <dl className="space-y-2">
+          {item.source_kind && <Field title="候选来源" value={sourceKinds[item.source_kind] ?? '其他'}/>}
+          <Field title="来源引用" value={item.source_refs}/>
           <Field title="目标引用" value={item.target_entity_ref}/>
-          <Field title={channel==='gaps'?'登记原因':'纠错原因'} value={item.reason}/>
+          <Field title={channel==='correction'?'纠错原因':'登记原因'} value={item.reason}/>
           <Field title="期望定义" value={item.expected_definition}/>
           <Field title="有冲突的其他期望定义" value={item.alternatives}/>
           <Field title="缺失概念" value={item.missing_concepts}/>

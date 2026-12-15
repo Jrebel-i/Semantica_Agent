@@ -3200,6 +3200,50 @@
         "title": "ApiEnvelope[SampleResult]",
         "type": "object"
       },
+      "ApiEnvelope_ScanReport_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScanReport"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[ScanReport]",
+        "type": "object"
+      },
       "ApiEnvelope_ScenarioCatalog_": {
         "properties": {
           "code": {
@@ -4655,6 +4699,54 @@
           "request_id"
         ],
         "title": "ApiEnvelope[list[CliCard]]",
+        "type": "object"
+      },
+      "ApiEnvelope_list_ScanReport__": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ScanReport"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Data"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[list[ScanReport]]",
         "type": "object"
       },
       "AttachmentItem": {
@@ -9428,7 +9520,9 @@
           "channel": {
             "enum": [
               "correction",
-              "gaps"
+              "gaps",
+              "conversation",
+              "coldstart"
             ],
             "title": "Channel",
             "type": "string"
@@ -9516,6 +9610,18 @@
             "title": "Searched Scope",
             "type": "array"
           },
+          "source_kind": {
+            "default": "",
+            "title": "Source Kind",
+            "type": "string"
+          },
+          "source_refs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Source Refs",
+            "type": "array"
+          },
           "status": {
             "title": "Status",
             "type": "string"
@@ -9599,7 +9705,9 @@
           "channel": {
             "enum": [
               "correction",
-              "gaps"
+              "gaps",
+              "conversation",
+              "coldstart"
             ],
             "title": "Channel",
             "type": "string"
@@ -9809,6 +9917,93 @@
           "section_id"
         ],
         "title": "HighlightedLineRange",
+        "type": "object"
+      },
+      "HistoryRecord": {
+        "additionalProperties": false,
+        "properties": {
+          "dialect": {
+            "enum": [
+              "Presto",
+              "Doris"
+            ],
+            "title": "Dialect",
+            "type": "string"
+          },
+          "occurred_at": {
+            "format": "date-time",
+            "title": "Occurred At",
+            "type": "string"
+          },
+          "source_id": {
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "title": "Source Id",
+            "type": "string"
+          },
+          "sql": {
+            "maxLength": 8000,
+            "minLength": 1,
+            "title": "Sql",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source_id",
+          "occurred_at",
+          "dialect",
+          "sql"
+        ],
+        "title": "HistoryRecord",
+        "type": "object"
+      },
+      "HistoryWindow": {
+        "additionalProperties": false,
+        "properties": {
+          "authorized": {
+            "title": "Authorized",
+            "type": "boolean"
+          },
+          "end": {
+            "format": "date-time",
+            "title": "End",
+            "type": "string"
+          },
+          "limit": {
+            "maximum": 100.0,
+            "minimum": 1.0,
+            "title": "Limit",
+            "type": "integer"
+          },
+          "min_frequency": {
+            "maximum": 100.0,
+            "minimum": 1.0,
+            "title": "Min Frequency",
+            "type": "integer"
+          },
+          "records": {
+            "items": {
+              "$ref": "#/components/schemas/HistoryRecord"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "title": "Records",
+            "type": "array"
+          },
+          "start": {
+            "format": "date-time",
+            "title": "Start",
+            "type": "string"
+          }
+        },
+        "required": [
+          "start",
+          "end",
+          "limit",
+          "authorized",
+          "min_frequency",
+          "records"
+        ],
+        "title": "HistoryWindow",
         "type": "object"
       },
       "IamUserItem": {
@@ -14165,6 +14360,88 @@
         "title": "SampleResult",
         "type": "object"
       },
+      "ScanReport": {
+        "properties": {
+          "channel": {
+            "enum": [
+              "conversation",
+              "coldstart"
+            ],
+            "title": "Channel",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "deduplicated": {
+            "default": 0,
+            "title": "Deduplicated",
+            "type": "integer"
+          },
+          "drafted": {
+            "default": 0,
+            "title": "Drafted",
+            "type": "integer"
+          },
+          "end": {
+            "format": "date-time",
+            "title": "End",
+            "type": "string"
+          },
+          "failed": {
+            "default": 0,
+            "title": "Failed",
+            "type": "integer"
+          },
+          "failures": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Failures",
+            "type": "array"
+          },
+          "queued": {
+            "default": 0,
+            "title": "Queued",
+            "type": "integer"
+          },
+          "release_id": {
+            "title": "Release Id",
+            "type": "string"
+          },
+          "scan_id": {
+            "title": "Scan Id",
+            "type": "string"
+          },
+          "scanned": {
+            "default": 0,
+            "title": "Scanned",
+            "type": "integer"
+          },
+          "skipped": {
+            "default": 0,
+            "title": "Skipped",
+            "type": "integer"
+          },
+          "start": {
+            "format": "date-time",
+            "title": "Start",
+            "type": "string"
+          }
+        },
+        "required": [
+          "scan_id",
+          "channel",
+          "start",
+          "end",
+          "created_at",
+          "release_id"
+        ],
+        "title": "ScanReport",
+        "type": "object"
+      },
       "ScenarioCatalog": {
         "properties": {
           "a_snapshot_ref": {
@@ -17111,6 +17388,39 @@
           "built_at"
         ],
         "title": "WebBuildMeta",
+        "type": "object"
+      },
+      "Window": {
+        "additionalProperties": false,
+        "properties": {
+          "authorized": {
+            "title": "Authorized",
+            "type": "boolean"
+          },
+          "end": {
+            "format": "date-time",
+            "title": "End",
+            "type": "string"
+          },
+          "limit": {
+            "maximum": 100.0,
+            "minimum": 1.0,
+            "title": "Limit",
+            "type": "integer"
+          },
+          "start": {
+            "format": "date-time",
+            "title": "Start",
+            "type": "string"
+          }
+        },
+        "required": [
+          "start",
+          "end",
+          "limit",
+          "authorized"
+        ],
+        "title": "Window",
         "type": "object"
       },
       "ZoneABatchUploadData": {
@@ -23438,6 +23748,110 @@
         ]
       }
     },
+    "/api/v1/distillation/{project_id}/coldstart/scan": {
+      "post": {
+        "operationId": "coldstart_api_v1_distillation__project_id__coldstart_scan_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HistoryWindow"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_ScanReport_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Coldstart",
+        "tags": [
+          "distillation"
+        ]
+      }
+    },
+    "/api/v1/distillation/{project_id}/conversation/extract": {
+      "post": {
+        "operationId": "extract_api_v1_distillation__project_id__conversation_extract_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Window"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_ScanReport_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Extract",
+        "tags": [
+          "distillation"
+        ]
+      }
+    },
     "/api/v1/distillation/{project_id}/items": {
       "get": {
         "description": "List review queue items for a project with optional source/status filters.",
@@ -23999,7 +24413,9 @@
             "schema": {
               "enum": [
                 "correction",
-                "gaps"
+                "gaps",
+                "conversation",
+                "coldstart"
               ],
               "title": "Channel",
               "type": "string"
@@ -24104,7 +24520,9 @@
             "schema": {
               "enum": [
                 "correction",
-                "gaps"
+                "gaps",
+                "conversation",
+                "coldstart"
               ],
               "title": "Channel",
               "type": "string"
@@ -24168,7 +24586,9 @@
             "schema": {
               "enum": [
                 "correction",
-                "gaps"
+                "gaps",
+                "conversation",
+                "coldstart"
               ],
               "title": "Channel",
               "type": "string"
@@ -24217,6 +24637,61 @@
           }
         },
         "summary": "Retry",
+        "tags": [
+          "distillation"
+        ]
+      }
+    },
+    "/api/v1/distillation/{project_id}/{channel}/scans": {
+      "get": {
+        "operationId": "scans_api_v1_distillation__project_id___channel__scans_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "channel",
+            "required": true,
+            "schema": {
+              "enum": [
+                "conversation",
+                "coldstart"
+              ],
+              "title": "Channel",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_list_ScanReport__"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Scans",
         "tags": [
           "distillation"
         ]

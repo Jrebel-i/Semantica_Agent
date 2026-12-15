@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 
+import pytest
 import test_pg_store as store
 from sqlalchemy.orm import Session
 from test_agent_runners_and_probes import DIGEST_PI_V1, TEST_KEK, FakeRunnerVerifier
@@ -22,7 +23,10 @@ stores = store.stores
 pytestmark = store.pytestmark
 
 
-def test_archived_answer_pins_release_until_deletion(stores, sandbox_pg, monkeypatch, tmp_path):
+@pytest.mark.parametrize("scan", [False, True], ids=["retire-after-deletion", "concurrent-scan"])
+def test_archived_answer_pins_release_until_deletion(
+    stores, sandbox_pg, monkeypatch, tmp_path, scan
+):
     pid, owner, reader, builder = stores
     client = sandbox_pg[0]
     state = client.app.state
@@ -94,6 +98,9 @@ def test_archived_answer_pins_release_until_deletion(stores, sandbox_pg, monkeyp
             assert frames[-2]["delta"] == "安卓原生客户端"
             _check_ticket_scope(client, reader, pid, old, path, frames[0]["message_id"])
             _concurrent_selection(client, path, monkeypatch)
+            if scan:
+                _concurrent_scan(client, path)
+                return
             snapshot = dict(
                 message_id=frames[0]["message_id"],
                 question_summary="客户端口径",
@@ -245,3 +252,15 @@ def _concurrent_selection(client, path, monkeypatch):
             assert "files" not in db.get(ChatRun, frames[-1]["run_id"]).clarification
         assert len(calls) == 2 and calls[0].attachments == calls[1].attachments
         assert len([f for f in first if f.get("selected_option_key")]) == 1
+
+
+def _concurrent_scan(client, path):
+    from test_distillation_scans import window
+
+    pid = data(client.get(path))["project_id"]
+    scan_url = "/api/v1/distillation/" + pid + "/conversation/extract"
+    with ThreadPoolExecutor(2) as workers:
+        both = [workers.submit(client.post, scan_url, json=window()) for _ in range(2)]
+        reports = [data(f.result()) for f in both]
+    assert sorted(r["queued"] for r in reports) == [0, 1], reports
+    assert sum(r["deduplicated"] for r in reports) == 1

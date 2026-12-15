@@ -41,7 +41,7 @@ BACKEND = {
         "multifile_revision_freeze snapshot_approval build*"
     ),
     "distillation": (
-        "feedback* frozen_sources investigation join_proofs distillation_* "
+        "feedback* conversation_sources sql_history chat_pg frozen_sources investigation join_proofs distillation_* "
         "multifile_revision_freeze zone_c_git_commit "
         "mapping_ledger build*"
     ),
@@ -59,7 +59,7 @@ FRONTEND = {
     "dtbpull warehouse zoneb": "DtbPull ZoneB MappingLedger",
     "zonea documents": "ZoneA DistillationMultifile",
     "zonec semantics mapping": "ZoneC MappingLedger DistillationGit semanticsApi",
-    "distillation joinevidence feedback": "FeedbackPanel Distillation MappingLedger",
+    "distillation joinevidence feedback": "FeedbackPanel FeedbackScan feedbackScan Distillation MappingLedger",
     "ticket": "TicketFlow ChatSessionsFlow chatRun WorkbenchShell",
     "chat usechat useattachments clarification cliclarification": (
         "ChatSessionsFlow Personal WorkbenchShell chatRun sseParser "
@@ -123,7 +123,7 @@ def select_tests(paths):
                         str(f.relative_to(BACK))
                         for f in (BACK / "tests").glob(f"test_{pattern}.py")
                     )
-            if path.name in {"router.py", "app.py", "openapi_export.py"} or path.name.endswith("_router.py"):
+            if path.name in {"router.py", "scans.py", "app.py", "openapi_export.py"} or path.name.endswith("_router.py"):
                 plan.contract = True
                 if module in {"query", "mcp"}:
                     plan.web.update({

@@ -454,3 +454,11 @@ def test_gateway_deadline_ends_continuous_body_and_reclaims_timer(monkeypatch):
         )
     assert reading.is_set() and closed.is_set() and interrupted.is_set()
     assert not [t for t in threads() if t not in active and t.name == "investigation-deadline"]
+
+
+def test_scan_hints_cannot_replace_verified_definition(worker):
+    worker.items = []
+    worker.complete = lambda **kw: dict(definition="", citations=[])
+    for channel in ("conversation", "coldstart"):
+        result = worker.run(source=channel, expert_hint=CLAIM, expected_definition=CLAIM)
+        assert result.status == "UNRESOLVED" and not result.proposal

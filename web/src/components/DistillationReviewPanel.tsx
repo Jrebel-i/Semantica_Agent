@@ -92,7 +92,8 @@ function defaultSourceForSubView(subView: string | null): string {
 
 export function DistillationReviewPanel(props: DistillationReviewPanelProps) {
   const channel = props.subView;
-  if (channel !== 'gaps' && channel !== 'correction') return <ProposalReviewPanel {...props} />;
+  if (channel === 'coldstart' && props.project.type !== 'warehouse') return <p role="alert">纯知识项目不支持历史 SQL 扫描。</p>;
+  if (channel !== 'gaps' && channel !== 'correction' && channel !== 'conversation' && channel !== 'coldstart') return <ProposalReviewPanel {...props} />;
   return <FeedbackPanel key={props.project.project_id + ':' + channel} project={props.project}
     channel={channel} canRetry={!!props.canRetryFeedback} onUnauthorized={props.onUnauthorized}
     renderProposal={(id, onDenied) => <ProposalReviewPanel key={id} {...props} fixedId={id} onDenied={onDenied} />} />;

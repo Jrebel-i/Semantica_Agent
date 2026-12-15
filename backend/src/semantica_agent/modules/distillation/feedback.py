@@ -24,7 +24,8 @@ from semantica_agent.modules.projects.models import Project
 
 from .usecases import EvidenceAnchorInput
 
-Channel = Literal["correction", "gaps"]
+Channel = Literal["correction", "gaps", "conversation", "coldstart"]
+PREFIXES = {"correction": "COR-", "gaps": "GAP-", "conversation": "CHAT-", "coldstart": "SQL-"}
 KIND = "feedback.draft"
 
 
@@ -67,6 +68,8 @@ class FeedbackReceipt(BaseModel):
 
 
 class FeedbackItem(BaseModel):
+    source_kind: str = ""
+    source_refs: list[str] = Field(default_factory=list)
     item_id: str
     channel: Channel
     question: str
@@ -134,12 +137,13 @@ def digest(*parts):
     ).hexdigest()
 
 
-def project_lock(db, pid, uid, permission):
+def project_lock(db, pid, uid, permission, *additional):
     project = db.get(Project, pid, with_for_update=True)
     if not project or project.status != "active":
         raise invalid()
     actor = resolve_job_actor(db, user_id=uid, job_id="feedback")
-    require_permission(actor, permission, project_id=pid)
+    for required in (permission, *additional):
+        require_permission(actor, required, project_id=pid)
     return project
 
 
@@ -176,6 +180,7 @@ def record(
     missing=(),
     searched=(),
     tables=(),
+    scope_version=None,
 ):
     pid = project.project_id
     build = db.scalar(
@@ -205,6 +210,8 @@ def record(
         fields["target_entity_ref"],
         fields["missing_concepts"],
     )
+    if scope_version:
+        scope = digest(scope, scope_version)
     fingerprint = digest(scope, uid, ref, fields)
     row = db.scalar(select(Feedback).where(Feedback.scope_key == scope))
     if db.get(Mention, fingerprint):
@@ -212,7 +219,7 @@ def record(
     now = _utc_now()
     if not row:
         row = Feedback(
-            item_id=("GAP-" if channel == "gaps" else "COR-") + uuid4().hex,
+            item_id=PREFIXES[channel] + uuid4().hex,
             project_id=pid,
             channel=channel,
             scope_key=scope,
@@ -321,3 +328,23 @@ def gap(db, context, args):
         auto_draft_triggered=True,
         user_facing_notice=f"已登记至知识缺口队列 {row.item_id}，待知识维护者审校。",
     )
+
+
+def check_scan_sources(db, row):
+    if row.channel not in {"conversation", "coldstart"}:
+        return
+    from semantica_agent.modules.builds.usecases import current_id
+
+    if current_id(db, row.project_id) != row.release_id:
+        raise invalid()
+    if row.channel == "conversation":
+        from .conversations import still_valid
+
+        refs = db.execute(
+            select(Mention.user_id, Mention.source_ref).where(Mention.item_id == row.item_id)
+        ).all()
+        if not refs or not all(
+            still_valid(db, uid=uid, pid=row.project_id, release_id=row.release_id, source_ref=ref)
+            for uid, ref in refs
+        ):
+            raise invalid()

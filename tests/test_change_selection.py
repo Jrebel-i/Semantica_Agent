@@ -158,3 +158,14 @@ def test_clarification_flows_cover_cli_and_chat():
                 "tests/test_chat_choices.py"} <= plan.backend
     plan = select_tests(["web/src/components/ClarificationCard.tsx"])
     assert "src/components/ChatSessionsFlow.test.tsx" in plan.web
+
+
+def test_scan_consumers_and_contract():
+    plan = select_tests([
+        "backend/src/semantica_agent/modules/distillation/scans.py",
+        "web/src/components/FeedbackScan.tsx",
+    ])
+    assert plan.contract and plan.parallel
+    assert {"tests/test_distillation_scans.py", "tests/test_conversation_sources.py",
+            "tests/test_chat_pg.py", "tests/test_sql_history.py"} <= plan.backend
+    assert {"src/components/FeedbackScan.test.tsx", "src/lib/feedbackScan.test.ts"} <= plan.web

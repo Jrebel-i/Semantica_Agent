@@ -9,7 +9,7 @@ from semantica_agent.modules.jobs.models import BackgroundJob
 from semantica_agent.modules.jobs.usecases import JobExecutionOutcome, complete_in_session
 
 from . import investigation
-from .feedback import Feedback, invalid, project_lock
+from .feedback import Feedback, check_scan_sources, invalid, project_lock
 from .usecases import _register_draft, _resolve_frozen_project_context
 
 
@@ -42,7 +42,8 @@ def _investigate(engine, settings, job, row):
 def _draft(db, job, row, result):
     project = project_lock(db, job.project_id, job.user_id, "ask:chat")
     actor = resolve_job_actor(db, user_id=job.user_id, job_id=job.job_id)
-    if job.payload.get("retry"):
+    check_scan_sources(db, row)
+    if job.payload.get("retry") or row.channel in {"conversation", "coldstart"}:
         require_permission(actor, "distill:manage", project_id=job.project_id)
     current = _resolve_frozen_project_context(db, project)
     frozen = row.details["frozen"]
@@ -72,7 +73,8 @@ def execute_feedback(engine, settings, job):
         with Session(engine) as db:
             actor = resolve_job_actor(db, user_id=job.user_id, job_id=job.job_id)
             require_permission(actor, "ask:chat", project_id=job.project_id)
-            if job.payload.get("retry"):
+            check_scan_sources(db, initial)
+            if job.payload.get("retry") or initial.channel in {"conversation", "coldstart"}:
                 require_permission(actor, "distill:manage", project_id=job.project_id)
         result = _investigate(engine, settings, job, initial)
     except (AppError, TimeoutError, OSError):

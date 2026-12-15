@@ -1,0 +1,267 @@
+import {act, cleanup, fireEvent, render, screen} from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import {afterEach, expect, it, vi} from 'vitest';
+import type {components} from '../api/schema.generated';
+import {DistillationReviewPanel} from './DistillationReviewPanel';
+
+const project={project_id:'proj_dw',name:'订单分析',type:'warehouse',status:'active'} as components['schemas']['ProjectItem'];
+const root='/api/v1/distillation/proj_dw/';
+const report={
+  scan_id:'scan-1',channel:'conversation',release_id:'r9',created_at:'2026-12-15T05:00:00Z',
+  start:'2026-12-01T00:00:00.000Z',end:'2026-12-13T00:00:00.000Z',
+  scanned:8,deduplicated:3,queued:2,drafted:1,failed:2,skipped:1,failures:['1 条来源已失效或补证未完成'],
+};
+const empty={items:[],total:0,page:1,page_size:20,total_pages:0};
+function reply(data:unknown,status=200){
+  return new Response(JSON.stringify({code:status===200?'OK':'ERROR',message:'原始报错勿回显',request_id:'scan',data}),{status});
+}
+function fields(){
+  fireEvent.change(screen.getByLabelText('开始时间（UTC）'),{target:{value:'2026-12-01T00:00'}});
+  fireEvent.change(screen.getByLabelText('结束时间（UTC）'),{target:{value:'2026-12-13T00:00'}});
+  fireEvent.change(screen.getByLabelText('扫描上限'),{target:{value:'36'}});
+}
+afterEach(()=>{cleanup();vi.unstubAllGlobals();});
+
+it('scans an authorized conversation window once and separates queued from drafted',async()=>{
+  const user=userEvent.setup();
+  const writes:unknown[]=[];
+  const reads:string[]=[];
+  vi.stubGlobal('fetch',vi.fn(async(path:string,init:RequestInit)=>{
+    if(init.method==='POST'){
+      writes.push([path,JSON.parse(String(init.body))]);
+      return reply(report);
+    }
+    reads.push(path);
+    return reply(path.endsWith('/scans')?[]:empty);
+  }));
+  render(<DistillationReviewPanel project={project} canRetryFeedback subView="conversation"/>);
+  const submit=await screen.findByRole('button',{name:'扫描对话'});
+  expect(submit).toBeDisabled();
+  expect(screen.getByText(/本人已完成的澄清/)).toBeVisible();
+  expect(screen.getByText(/排除评测/)).toBeVisible();
+  fields();
+  await user.click(screen.getByLabelText(/我已获授权/));
+  await user.dblClick(submit);
+  expect(await screen.findByText('扫描 8')).toBeVisible();
+  for(const value of ['去重 3','入队 2','成稿 1','失败 2','跳过 1',report.failures[0]]){
+    expect(screen.getByText(value)).toBeVisible();
+  }
+  expect(submit).toBeDisabled();
+  expect(writes).toEqual([[root+'conversation/extract',{start:report.start,end:report.end,authorized:true,limit:36}]]);
+  expect(reads.filter(path=>path.includes('/conversation/items?'))).toHaveLength(2);
+  expect(reads).toContain(root+'conversation/scans');
+});
+
+const record={source_id:'log_22',occurred_at:'2026-12-01T13:00:00+08:00',dialect:'Presto',sql:'SELECT quantity FROM orders'};
+it.each(['paste','upload'])('sends only the authorized SQL batch via %s, clears it and shows its source',async mode=>{
+  const user=userEvent.setup();
+  const writes:unknown[]=[];
+  const candidate={item_id:'i9',channel:'coldstart',question:'订单量口径',release_id:'r9',status:'open',
+    source_kind:'sql',source_refs:['log_22'],trigger_count:3};
+  vi.stubGlobal('fetch',vi.fn(async(path:string,init:RequestInit)=>{
+    if(init.method==='POST'){
+      writes.push([path,JSON.parse(String(init.body))]);
+      return reply({...report,channel:'coldstart'});
+    }
+    if(path.endsWith('/scans')) return reply([]);
+    if(path.endsWith('/items/i9')) return reply(candidate);
+    return reply(writes.length?{...empty,total:1,items:[candidate]}:empty);
+  }));
+  render(<DistillationReviewPanel project={project} canRetryFeedback subView="coldstart"/>);
+  const submit=await screen.findByRole('button',{name:'扫描历史 SQL'});
+  expect(screen.getByText(/不会执行/)).toBeVisible();
+  expect(screen.getByText(/独立证据/)).toBeVisible();
+  fields();
+  fireEvent.change(screen.getByLabelText('最低模板频次'),{target:{value:'1'}});
+  const textarea=screen.getByLabelText('脱敏 SQL 批次');
+  const consent=screen.getByLabelText(/我已获授权/);
+  const value=JSON.stringify([record]);
+  if(mode==='paste') fireEvent.change(textarea,{target:{value}});
+  else await user.upload(screen.getByLabelText('上传 JSON 文件'),new File([value],'batch.json',{type:'application/json'}));
+  await user.click(consent);
+  await user.click(submit);
+  expect(await screen.findByText('扫描 8')).toBeVisible();
+  expect(textarea).toHaveValue('');
+  expect(consent).not.toBeChecked();
+  expect(writes).toEqual([[root+'coldstart/scan',{start:report.start,end:report.end,authorized:true,limit:36,min_frequency:1,records:[record]}]]);
+  await user.click(await screen.findByRole('button',{name:/订单量口径/}));
+  expect(await screen.findByText('log_22')).toBeVisible();
+  expect(screen.getByText('脱敏历史 SQL')).toBeVisible();
+  expect(screen.queryByText(record.sql)).toBeNull();
+});
+
+it('does not load SQL history for knowledge projects, even on direct entry',async()=>{
+  const fetch=vi.fn(async()=>reply([]));
+  vi.stubGlobal('fetch',fetch);
+  render(<DistillationReviewPanel project={{...project,type:'knowledge_only'}} canRetryFeedback subView="coldstart"/>);
+  expect(screen.queryByLabelText('上传 JSON 文件')).toBeNull();
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it.each(['unauthorized','archived'])('allows viewing recent reports without scans for %s',async mode=>{
+  const fetch=vi.fn(async(path:string)=>reply(path.endsWith('/scans')?[report,{...report,scan_id:'scan-0'}]:empty));
+  vi.stubGlobal('fetch',fetch);
+  const user=userEvent.setup();
+  render(<DistillationReviewPanel project={mode==='archived'?{...project,status:'archived'}:project}
+    canRetryFeedback={mode==='archived'} subView="conversation"/>);
+  expect(await screen.findByText(/scan-1/)).toBeVisible();
+  expect(screen.queryByRole('button',{name:'扫描对话'})).toBeNull();
+  expect(screen.queryByRole('checkbox')).toBeNull();
+  await user.click(screen.getByText(/更早的扫描/));
+  expect(screen.getByText(/scan-0/)).toBeVisible();
+});
+
+it('requires new consent after edits and rejects mixed, oversized and invalid batches before sending',async()=>{
+  const user=userEvent.setup();
+  const writes:string[]=[];
+  vi.stubGlobal('fetch',vi.fn(async(path:string,init:RequestInit)=>{
+    if(init.method==='POST') writes.push(path);
+    return reply(path.endsWith('/scans')?[]:empty);
+  }));
+  render(<DistillationReviewPanel project={project} canRetryFeedback subView="coldstart"/>);
+  const submit=screen.getByText('扫描历史 SQL');
+  const consent=screen.getByLabelText(/我已获授权/);
+  const textarea=screen.getByLabelText('脱敏 SQL 批次');
+  const upload=screen.getByLabelText('上传 JSON 文件');
+  await user.click(consent);
+  fields();
+  expect(consent).not.toBeChecked();
+  fireEvent.change(screen.getByLabelText('开始时间（UTC）'),{target:{value:'2025-12-01T00:00'}});
+  await user.click(consent);
+  await user.click(submit);
+  expect(await screen.findByRole('alert')).toHaveTextContent('90 天');
+  fields();
+  await user.click(consent);
+  fireEvent.change(textarea,{target:{value:'not JSON'}});
+  expect(consent).not.toBeChecked();
+  await user.click(consent);
+  await user.click(submit);
+  expect(await screen.findByRole('alert')).toHaveTextContent('JSON');
+  expect(textarea).toHaveValue('not JSON');
+  const value=JSON.stringify([record]);
+  fireEvent.change(textarea,{target:{value}});
+  await user.click(consent);
+  await user.upload(upload,new File([value],'both.json',{type:'application/json'}));
+  expect(consent).not.toBeChecked();
+  await user.click(consent);
+  await user.click(submit);
+  expect(await screen.findByRole('alert')).toHaveTextContent('只能选择一种');
+  fireEvent.change(textarea,{target:{value:''}});
+  await user.upload(upload,new File([' '.repeat(1048576)+value],'large.json',{type:'application/json'}));
+  await user.click(consent);
+  await user.click(submit);
+  expect(await screen.findByRole('alert')).toHaveTextContent('1 MiB');
+  expect(writes).toEqual([]);
+});
+
+it('retains input after a failed scan, hides raw errors and clears both reports and candidates on revocation',async()=>{
+  let submissions=0;
+  const user=userEvent.setup();
+  const candidate={item_id:'c1',question:'订单线索',channel:'coldstart',status:'open',trigger_count:1};
+  vi.stubGlobal('fetch',vi.fn(async(path:string,init:RequestInit)=>{
+    if(init.method==='POST') return reply(null,++submissions===1?503:403);
+    return reply(path.endsWith('/scans')?[{...report,channel:'coldstart'}]:{...empty,total:1,items:[candidate]});
+  }));
+  render(<DistillationReviewPanel project={project} canRetryFeedback subView="coldstart"/>);
+  expect(await screen.findByText(/scan-1/)).toBeVisible();
+  expect(await screen.findByText('订单线索')).toBeVisible();
+  const input=screen.getByLabelText('脱敏 SQL 批次');
+  const value=JSON.stringify([record]);
+  fireEvent.change(input,{target:{value}});
+  const authorize=screen.getByLabelText(/我已获授权/);
+  const submit=screen.getByText('扫描历史 SQL');
+  await user.click(authorize);
+  await user.click(submit);
+  expect(await screen.findByRole('alert')).toHaveTextContent('无法确认');
+  expect(screen.queryByText(/原始报错/)).toBeNull();
+  expect(input).toHaveValue(value);
+  await user.click(authorize);
+  await user.click(submit);
+  expect(await screen.findByText(/当前无权访问此来源/)).toBeVisible();
+  expect(screen.queryByText(/scan-1/)).toBeNull();
+  expect(screen.queryByText('订单线索')).toBeNull();
+  expect(screen.queryByLabelText('脱敏 SQL 批次')).toBeNull();
+});
+
+it('does not restore the old scan receipt or its batch after switching projects',async()=>{
+  const user=userEvent.setup();
+  let finish!:(response:Response)=>void;
+  const wait=new Promise<Response>(resolve=>{finish=resolve;});
+  vi.stubGlobal('fetch',vi.fn(async(path:string,init:RequestInit)=>{
+    if(init.method==='POST') return wait;
+    return reply(path.endsWith('/scans')?[]:empty);
+  }));
+  const view=render(<DistillationReviewPanel project={project} canRetryFeedback subView="coldstart"/>);
+  fireEvent.change(screen.getByLabelText('脱敏 SQL 批次'),{target:{value:JSON.stringify([record])}});
+  await user.click(screen.getByLabelText(/我已获授权/));
+  await user.click(screen.getByText('扫描历史 SQL'));
+  expect(await screen.findByText('扫描中…')).toBeVisible();
+  view.rerender(<DistillationReviewPanel project={{...project,project_id:'other'}} canRetryFeedback subView="coldstart"/>);
+  await act(async()=>finish(reply({...report,channel:'coldstart'})));
+  expect(screen.queryByText(/scan-1/)).toBeNull();
+  expect(screen.getByLabelText('脱敏 SQL 批次')).toHaveValue('');
+  expect(screen.getByLabelText(/我已获授权/)).not.toBeChecked();
+});
+
+it('clears only batch content and consent, leaving the configured scan window intact',async()=>{
+  const user=userEvent.setup();
+  vi.stubGlobal('fetch',vi.fn(async(path:string)=>reply(path.endsWith('/scans')?[]:empty)));
+  render(<DistillationReviewPanel project={project} canRetryFeedback subView="coldstart"/>);
+  fields();
+  const file=screen.getByLabelText<HTMLInputElement>('上传 JSON 文件');
+  const text=screen.getByLabelText('脱敏 SQL 批次');
+  await user.upload(file,new File(['[]'],'wrong.json',{type:'application/json'}));
+  fireEvent.change(text,{target:{value:JSON.stringify([record])}});
+  await user.click(screen.getByLabelText(/我已获授权/));
+  await user.click(screen.getByText('清空批次'));
+  expect(text).toHaveValue('');
+  expect(file.files).toHaveLength(0);
+  expect(screen.getByLabelText(/我已获授权/)).not.toBeChecked();
+  expect(screen.getByLabelText('扫描上限')).toHaveValue(36);
+});
+
+it('shows refreshed draft counts and does not resubmit a scan on refresh',async()=>{
+  const user=userEvent.setup();
+  const writes:string[]=[];
+  let reads=0;
+  vi.stubGlobal('fetch',vi.fn(async(path:string,init:RequestInit)=>{
+    if(init.method==='POST') writes.push(path);
+    return reply(path.endsWith('/scans')?[{...report,drafted:reads++}]:empty);
+  }));
+  render(<DistillationReviewPanel project={project} subView="conversation"/>);
+  expect(await screen.findByText('成稿 0')).toBeVisible();
+  await user.click(screen.getByText('刷新记录'));
+  expect(await screen.findByText('成稿 1')).toBeVisible();
+  expect(writes).toEqual([]);
+});
+
+it('does not reuse consent when scan permissions are restored in place',async()=>{
+  const user=userEvent.setup();
+  vi.stubGlobal('fetch',vi.fn(async(path:string)=>reply(path.endsWith('/scans')?[]:empty)));
+  const editable=<DistillationReviewPanel project={project} canRetryFeedback subView="coldstart"/>;
+  const view=render(editable);
+  await user.click(screen.getByLabelText(/我已获授权/));
+  view.rerender(<DistillationReviewPanel project={project} subView="coldstart"/>);
+  expect(screen.queryByRole('checkbox')).toBeNull();
+  view.rerender(editable);
+  expect(screen.getByLabelText(/我已获授权/)).not.toBeChecked();
+});
+
+it('keeps expert edits and the original candidate visible when new conversation clues arrive',async()=>{
+  const user=userEvent.setup();
+  const candidate={item_id:'c1',question:'订单线索',channel:'conversation',source_kind:'ticket',
+    source_refs:['T-1'],status:'BUDGET_EXHAUSTED',expert_hint:'',trigger_count:1};
+  vi.stubGlobal('fetch',vi.fn(async(path:string,init:RequestInit)=>{
+    if(init.method==='POST') return reply(report);
+    if(path.endsWith('/items/c1')) return reply(candidate);
+    return reply(path.endsWith('/scans')?[]:{...empty,total:1,items:[candidate]});
+  }));
+  render(<DistillationReviewPanel project={project} canRetryFeedback subView="conversation"/>);
+  await user.click(await screen.findByText('订单线索'));
+  expect(await screen.findByText('审定工单')).toBeVisible();
+  await user.type(screen.getByLabelText('专家提示'),'核对日期');
+  await user.click(screen.getByLabelText(/我已获授权/));
+  await user.click(screen.getByText('扫描对话'));
+  expect(await screen.findByText('扫描 8')).toBeVisible();
+  expect(screen.getByLabelText('专家提示')).toHaveValue('核对日期');
+});

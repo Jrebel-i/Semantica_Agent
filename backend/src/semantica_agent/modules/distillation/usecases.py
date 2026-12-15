@@ -2019,8 +2019,8 @@ def decide_distillation_item(
             )
 
         if payload.action == "approve":
-            if proposal.source in {"correction", "gaps"}:
-                from .feedback import Feedback
+            if proposal.source in {"correction", "gaps", "conversation", "coldstart"}:
+                from .feedback import PREFIXES, Feedback, check_scan_sources
 
                 initial_refs = session.scalar(
                     select(DistillationRevision.evidence_refs_json).where(
@@ -2028,9 +2028,26 @@ def decide_distillation_item(
                         DistillationRevision.revision == 1,
                     )
                 )
-                for ref in _parse_json_list(initial_refs):
-                    if isinstance(ref, str) and ref.startswith(("GAP-", "COR-")):
+                refs = _parse_json_list(initial_refs)
+                if proposal.source in {"conversation", "coldstart"}:
+                    if (
+                        len(refs) != 1
+                        or not isinstance(refs[0], str)
+                        or not refs[0].startswith(PREFIXES[proposal.source])
+                        or not (origin := session.get(Feedback, refs[0]))
+                        or origin.channel != proposal.source
+                        or origin.project_id != project_id
+                    ):
+                        raise AppError(
+                            status_code=409,
+                            code="FEEDBACK_CHANGED",
+                            message="无法确认扫描来源，请重新核对",
+                        )
+                for ref in refs:
+                    if isinstance(ref, str) and ref.startswith(tuple(PREFIXES.values())):
                         source = session.get(Feedback, ref)
+                        if source:
+                            check_scan_sources(session, source)
                         if source and (
                             source.project_id != project_id
                             or source.details["proposal_id"] != proposal_id

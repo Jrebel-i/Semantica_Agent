@@ -60,7 +60,7 @@ export function isWarehouseOnlySubView(view: WorkbenchViewId, subView: string | 
   if (view === 'builds' && (subView === 'dtb-pull' || subView === 'diff')) {
     return true;
   }
-  if (view === 'distillation' && subView === 'alignment') {
+  if (view === 'distillation' && (subView === 'alignment' || subView === 'coldstart')) {
     return true;
   }
   return false;

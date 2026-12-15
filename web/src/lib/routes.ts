@@ -59,6 +59,7 @@ export const WORKBENCH_VIEWS: ReadonlyArray<ViewDefinition> = [
     description: '对话演化、冷启动、用户纠错、知识缺口与 B-C 语义对齐审校。',
     group: 'engineering',
     subViews: [
+      { id: 'all', label: '全部提案' },
       { id: 'conversation', label: '自主演化' },
       { id: 'coldstart', label: '冷启动发现' },
       { id: 'correction', label: '用户纠错' },

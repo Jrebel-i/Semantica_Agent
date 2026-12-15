@@ -1,6 +1,6 @@
 # 路由与验收归属
 
-基于[契约 §2–3](../../init/Semantica%20Api%20And%20Mcp%20Contracts.md)的分工快照。REST 路径均省略 `/api/v1`，基线 88 条，含本表扩展共 102 条，含流式与文件响应。每条只指定一个对外入口负责人，跨模块业务写入交数据所有者。建议新增的操作见[总览](README.md)，不计入本表。S01 和 S14 负责工程与部署，不新增业务路由。
+基于[契约 §2–3](../../init/Semantica%20Api%20And%20Mcp%20Contracts.md)的分工快照。REST 路径均省略 `/api/v1`，基线 88 条，含本表扩展共 103 条，含流式与文件响应。每条只指定一个对外入口负责人，跨模块业务写入交数据所有者。建议新增的操作见[总览](README.md)，不计入本表。S01 和 S14 负责工程与部署，不新增业务路由。
 
 [快照差异](../snapshot-alignment.md)沿用 S05 的批次信息、S07 的构建读视图和 S11 的修订记录。BZoneDiffReport 是内部协作契约，S08 和 S09 共享查询准入与禁用判定。
 
@@ -174,7 +174,7 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 
 发送时使用 `attachments` 传附件编号、`active_personal_skill_ids` 传本人启用的技能编号。Web 同时提交编号到版本号的映射 `active_personal_skill_versions`，版本变化时返回 409 `CHAT_SKILL_CHANGED`，保留未发送附件。会话详情中的 `client_request_id` 可核对断线前提交的轮次。技能另需 `personal:workspace`，最多 5 个，限合计 256 KiB 的 UTF-8 文本包。旧技能包的附属文件若只留有截断预览，需要重新上传。受理时一次性消费所选附件并固定技能版本，失败重发同一请求号只回放已受理的轮次。文件只读挂载到本轮 Pod，历史仅保留挂载元数据和回答。
 
-## [S11](11-distillation.md) · 12 项
+## [S11](11-distillation.md) · 13 项
 
 | 方法 | 路径 | 入口权限 |
 | --- | --- | --- |
@@ -182,8 +182,9 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 | GET | `/distillation/{project_id}/{channel}/items` | `distill:manage` |
 | GET | `/distillation/{project_id}/{channel}/items/{item_id}` | `distill:manage` |
 | POST | `/distillation/{project_id}/{channel}/items/{item_id}/retry` | `distill:manage` |
-| POST | `/distillation/{project_id}/coldstart/scan` | `distill:manage` |
-| POST | `/distillation/{project_id}/conversation/extract` | `distill:manage` |
+| POST | `/distillation/{project_id}/coldstart/scan` | `distill:manage` + `ask:chat` |
+| POST | `/distillation/{project_id}/conversation/extract` | `distill:manage` + `ask:chat` |
+| GET | `/distillation/{project_id}/{channel}/scans` | `distill:manage` |
 | PATCH | `/distillation/{project_id}/{channel}/items/{item_id}/draft` | `distill:manage` |
 | POST | `/distillation/{project_id}/{channel}/items/{item_id}/re-reason` | `distill:manage` |
 | POST | `/distillation/{project_id}/{channel}/items/{item_id}/reset-draft` | `distill:manage` |

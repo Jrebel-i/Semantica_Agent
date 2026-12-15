@@ -281,7 +281,7 @@ def investigate(
             backend=backend,
         )
         if (
-            source not in ("gaps", "correction")
+            source not in ("gaps", "correction", "conversation", "coldstart")
             or scope["project_type"] != project_type
             or (frozen is not None and frozen != scope)
             or project_type not in ("knowledge_only", "warehouse")
@@ -534,6 +534,8 @@ def _review(engine, project_id, finish, source, source_id, data, answer, items, 
         for i in cited
     ):
         pending.append("原文与概念的指向关系尚未核实")
+    if not definition and source in ("coldstart", "conversation"):
+        return finish("UNRESOLVED", remaining=["来源仅提供检索线索，需另有已核实的定义原文"])
     if not definition:
         definition = data["expected_definition"] or data["expert_hint"]
         if not definition:

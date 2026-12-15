@@ -110,3 +110,9 @@ it.each([
   ['?page=1',null], ['?share=chat_1','chat_1'], ['?share=',''],
   ['?share=%2F',''], ['?share=x&share=y',''], ['?project_id=other&share=a',''],
 ] as const)('isolates share query %s', (search,id)=>expect(chatShareId(search)).toBe(id));
+
+it('keeps the combined proposal queue accessible alongside the two scan channels',()=>{
+  expect(parseWorkbenchPath('/p/air-dw/distillation/all')).toEqual({
+    projectId:'air-dw',view:'distillation',subView:'all',isUnknownPath:false,
+  });
+});
