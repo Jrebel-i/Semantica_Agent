@@ -231,13 +231,21 @@ def call_tool(request, session, context, actor, rid, params):
         or (name == "lookup_dim_values" and ("table_fqn" in args or "column_name" in args))
     ):
         return tool_result(rid, "PROJECT_NO_WAREHOUSE_ZONE", True)
-    if name not in {"search_knowledge", "read_knowledge_doc"} and name not in metadata.TOOLS:
+    if (
+        name not in {"search_knowledge", "read_knowledge_doc", "validate_sql"}
+        and name not in metadata.TOOLS
+    ):
         return tool_result(rid, "TOOL_UNAVAILABLE", True)
     session.expunge(context)
     session.rollback()
     try:
         if name == "search_knowledge":
             data, notice = evidence.search(request.app.state, actor, context, args)
+        elif name == "validate_sql":
+            from semantica_agent.modules.query.plans import cli_validation, require_active
+
+            data, plan = cli_validation(request.app.state, context, args)
+            notice = "仅静态校验，未执行查询。计划绑定当前会话与发布。"
         elif name in metadata.TOOLS:
             data, notice = metadata.query(
                 request.app.state, context, actor.project_type, name, args
@@ -257,5 +265,9 @@ def call_tool(request, session, context, actor, rid, params):
     # Optimistic lock rejects a concurrent close or an incompatible first-search winner.
     context.revision += 1
     session.add(context)
+    if name == "validate_sql":
+        session.flush()
+        require_active(session, plan)
+        session.add(plan)
     session.commit()
     return tool_result(rid, data, notice=notice)

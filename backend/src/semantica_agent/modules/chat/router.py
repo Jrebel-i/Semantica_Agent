@@ -19,6 +19,7 @@ from semantica_agent.modules.iam.usecases import (
     resolve_authenticated_session,
 )
 from semantica_agent.modules.projects.models import Project
+from semantica_agent.modules.query.web import EditSQL, ValidationResult, revalidate
 from semantica_agent.modules.workspace.model_pool import PersonalModelPool, personal_models
 
 from .models import (
@@ -237,3 +238,12 @@ def delete_chat_session(
         db.delete(row)
         _audit(db, actor, request, "chat_deleted", row)
         return _reply(request, ChatSessionItem.model_validate(row))
+
+
+@router.post(
+    "/{session_id}/messages/{message_id}/revalidate-sql",
+    response_model=ApiEnvelope[ValidationResult],
+)
+def revalidate_sql(request: Request, session_id: str, message_id: str, payload: EditSQL):
+    result = revalidate(request.app.state, _actor(request), session_id, message_id, payload)
+    return _reply(request, result)

@@ -247,7 +247,7 @@
   },
   {
     "name": "validate_sql",
-    "description": "三重静态与元数据护栏校验（当前不可用）",
+    "description": "校验只读语法、同版表列映射与关联粒度、分区过滤，不执行查询",
     "inputSchema": {
       "type": "object",
       "required": [

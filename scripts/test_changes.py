@@ -18,7 +18,8 @@ WEB = ROOT / "web"
 # Include consumers with behavior that a direct import graph would miss (HTTP, jobs, etc.).
 BACKEND = {
     "projects": "projects project_pg postgres_projects pg_* migrations auth rbac build* retrieval*",
-    "mcp": "project_mcp mcp_metadata pg_mcp pg_retention service_accounts retrieval* build_sources spa_deeplinks",
+    "query": "query_* project_mcp pg_mcp join_proofs chat_sessions",
+    "mcp": "query_* project_mcp mcp_metadata pg_mcp pg_retention service_accounts retrieval* build_sources spa_deeplinks",
     "retrieval": "project_mcp pg_* retrieval* build* snapshot_*",
     "builds": "mcp_metadata join_proofs pg_* postgres_projects retrieval* ossie_export build* jobs migrations zone_b_publication zone_c_git_commit snapshot_*",
     "warehouse": "mcp_metadata pg_mcp dtb_* zone_b_* lineage_regressions mapping_* multifile_revision_freeze build*",
@@ -103,6 +104,11 @@ def select_tests(paths):
                     )
             if path.name in {"router.py", "app.py", "openapi_export.py"}:
                 plan.contract = True
+                if module in {"query", "mcp"}:
+                    plan.web.update({
+                        "src/components/ChatSessionsFlow.test.tsx",
+                        "src/components/WorkbenchShell.test.tsx",
+                    })
         elif name.startswith("web/"):
             for prefixes, targets in FRONTEND.items():
                 if name.startswith(

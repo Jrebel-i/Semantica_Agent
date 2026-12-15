@@ -3200,6 +3200,50 @@
         "title": "ApiEnvelope[ValidateZoneCData]",
         "type": "object"
       },
+      "ApiEnvelope_ValidationResult_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ValidationResult"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[ValidationResult]",
+        "type": "object"
+      },
       "ApiEnvelope_VerifiedMcpServiceAccount_": {
         "properties": {
           "code": {
@@ -8348,6 +8392,29 @@
           "page_size"
         ],
         "title": "DtbPullOverviewData",
+        "type": "object"
+      },
+      "EditSQL": {
+        "additionalProperties": false,
+        "properties": {
+          "dialect": {
+            "enum": [
+              "Doris",
+              "Presto"
+            ],
+            "title": "Dialect",
+            "type": "string"
+          },
+          "sql": {
+            "title": "Sql",
+            "type": "string"
+          }
+        },
+        "required": [
+          "sql",
+          "dialect"
+        ],
+        "title": "EditSQL",
         "type": "object"
       },
       "EvidenceAnchorInput": {
@@ -14987,6 +15054,52 @@
         "title": "ValidationIssueModel",
         "type": "object"
       },
+      "ValidationResult": {
+        "properties": {
+          "checks": {
+            "additionalProperties": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Checks",
+            "type": "object"
+          },
+          "dialect": {
+            "title": "Dialect",
+            "type": "string"
+          },
+          "errors": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Errors",
+            "type": "array"
+          },
+          "normalized_sql": {
+            "title": "Normalized Sql",
+            "type": "string"
+          },
+          "plan_summary": {
+            "additionalProperties": true,
+            "title": "Plan Summary",
+            "type": "object"
+          },
+          "valid": {
+            "title": "Valid",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "valid",
+          "dialect",
+          "checks",
+          "errors",
+          "normalized_sql",
+          "plan_summary"
+        ],
+        "title": "ValidationResult",
+        "type": "object"
+      },
       "VerifiedMcpServiceAccount": {
         "description": "Verified caller identity and effective bounded scope returned to S08 MCP handlers.",
         "properties": {
@@ -20602,6 +20715,67 @@
           }
         },
         "summary": "Update Chat Session",
+        "tags": [
+          "chat"
+        ]
+      }
+    },
+    "/api/v1/chat/sessions/{session_id}/messages/{message_id}/revalidate-sql": {
+      "post": {
+        "operationId": "revalidate_sql_api_v1_chat_sessions__session_id__messages__message_id__revalidate_sql_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "message_id",
+            "required": true,
+            "schema": {
+              "title": "Message Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EditSQL"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_ValidationResult_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Revalidate Sql",
         "tags": [
           "chat"
         ]

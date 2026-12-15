@@ -32,19 +32,13 @@ def test_shared_or_unmapped_files_expand_only_their_side():
     assert select_tests(["web/src/components/NewThing.tsx"]).all_web
     assert select_tests(["backend/src/semantica_agent/db/engine.py"]).all_backend
     assert not select_tests(["web/src/App.tsx"]).all_backend
-    assert not select_tests(
-        ["backend/src/semantica_agent/app.py", "web/src/App.tsx"]
-    ).parallel
+    assert not select_tests(["backend/src/semantica_agent/app.py", "web/src/App.tsx"]).parallel
 
 
 def test_docs_and_specific_tests():
     assert not select_tests(["docs/README.md"]).web
-    assert select_tests(["backend/tests/test_auth.py"]).backend == {
-        "tests/test_auth.py"
-    }
-    assert select_tests(["web/src/lib/routes.test.ts"]).web == {
-        "src/lib/routes.test.ts"
-    }
+    assert select_tests(["backend/tests/test_auth.py"]).backend == {"tests/test_auth.py"}
+    assert select_tests(["web/src/lib/routes.test.ts"]).web == {"src/lib/routes.test.ts"}
 
 
 def test_parallel_failure_is_propagated(tmp_path, monkeypatch):
@@ -86,9 +80,7 @@ def test_builds_include_worker_and_workbench_consumers():
     assert plan.parallel
     assert (
         "tests/test_builds.py"
-        in select_tests(
-            ["backend/src/semantica_agent/modules/jobs/business.py"]
-        ).backend
+        in select_tests(["backend/src/semantica_agent/modules/jobs/business.py"]).backend
     )
 
 
@@ -101,3 +93,20 @@ def test_projects_include_pg_and_legacy_checks():
         "tests/test_postgres_projects.py",
         "tests/test_migrations.py",
     } <= plan.backend
+
+
+def test_query_changes_cover_consumers_without_expanding_both_suites():
+    root = "backend/src/semantica_agent/modules/"
+    plan = select_tests([root + "query/syntax.py", root + "mcp/router.py"])
+    assert not plan.all_backend and not plan.all_web
+    assert {
+        "tests/test_query_syntax.py",
+        "tests/test_project_mcp.py",
+        "tests/test_pg_mcp.py",
+        "tests/test_join_proofs.py",
+    } <= plan.backend
+    assert "tests/test_query_syntax.py" in select_tests([root + "mcp/router.py"]).backend
+    assert "tests/test_auth.py" not in plan.backend
+    assert plan.contract and plan.parallel
+    assert "src/components/ChatSessionsFlow.test.tsx" in plan.web
+    assert select_tests([root + "mcp/router.py", "web/src/App.tsx"]).all_web

@@ -569,6 +569,13 @@ def test_pg_worker_publishes_authorized_join_and_rechecks_quality(
         assert view.storage_backend == "postgresql"
         assert view.manifest["join_proofs"][JOIN]["report_sha256"] == digest
         assert view.manifest["evidence"][METRIC]["sql_eligible"]
+        from test_mcp_metadata import cli
+        from test_query_grain import SQL
+
+        ask = cli(client)
+        args = dict(sql=SQL, dialect="Doris")
+        assert ask("validate_sql", **args)["structuredContent"]["valid"]
         report(client, kind="sample")
+        assert not ask("validate_sql", **args)["structuredContent"]["valid"]
         stale = read_release(engine, settings, PID, user_id=uid)
         assert not stale.manifest["evidence"][METRIC]["sql_eligible"]

@@ -591,6 +591,23 @@ export interface paths {
         patch: operations["update_chat_session_api_v1_chat_sessions__session_id__patch"];
         trace?: never;
     };
+    "/api/v1/chat/sessions/{session_id}/messages/{message_id}/revalidate-sql": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Revalidate Sql */
+        post: operations["revalidate_sql_api_v1_chat_sessions__session_id__messages__message_id__revalidate_sql_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/distillation/{project_id}/items": {
         parameters: {
             query?: never;
@@ -2887,6 +2904,18 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[ValidationResult] */
+        ApiEnvelope_ValidationResult_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["ValidationResult"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[VerifiedMcpServiceAccount] */
         ApiEnvelope_VerifiedMcpServiceAccount_: {
             /** Code */
@@ -4637,6 +4666,16 @@ export interface components {
             project_type: string;
             /** Total */
             total: number;
+        };
+        /** EditSQL */
+        EditSQL: {
+            /**
+             * Dialect
+             * @enum {string}
+             */
+            dialect: "Doris" | "Presto";
+            /** Sql */
+            sql: string;
         };
         /**
          * EvidenceAnchorInput
@@ -7134,6 +7173,27 @@ export interface components {
             message: string;
             /** Path */
             path: string;
+        };
+        /** ValidationResult */
+        ValidationResult: {
+            /** Checks */
+            checks: {
+                [key: string]: {
+                    [key: string]: unknown;
+                };
+            };
+            /** Dialect */
+            dialect: string;
+            /** Errors */
+            errors: string[];
+            /** Normalized Sql */
+            normalized_sql: string;
+            /** Plan Summary */
+            plan_summary: {
+                [key: string]: unknown;
+            };
+            /** Valid */
+            valid: boolean;
         };
         /**
          * VerifiedMcpServiceAccount
@@ -9819,6 +9879,42 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_ChatSessionItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    revalidate_sql_api_v1_chat_sessions__session_id__messages__message_id__revalidate_sql_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                session_id: string;
+                message_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EditSQL"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ValidationResult_"];
                 };
             };
             /** @description Validation Error */
