@@ -28,6 +28,7 @@ import {
   importZoneCLegacy,
   validateZoneCDraft,
   type ImportLegacyData,
+  type ValidateZoneCData,
   type ValidationIssueModel,
   type ZoneCDraftSummary,
   type ZoneCEntitiesData,
@@ -534,10 +535,10 @@ function ProjectSemantics({
   const [editorForm, setEditorForm] = useState<EditorFormState>(() =>
     buildFormStateFromDoc({ layer: 'ontology', template_version: 3, concepts: [] }),
   );
-  const [validationState, setValidationState] = useState<{
-    valid: boolean;
-    issues: ValidationIssueModel[];
-  } | null>(null);
+  const scenarioYaml = editorMode === 'yaml' && draftFilePath.trim().startsWith('scenarios/');
+  const [validationState, setValidationState] = useState<
+    Pick<ValidateZoneCData, 'valid' | 'issues' | 'document_versions'> | null
+  >(null);
   const [editorSubmitting, setEditorSubmitting] = useState(false);
   const [savedDraftBanner, setSavedDraftBanner] = useState<ZoneCDraftSummary | null>(null);
 
@@ -758,7 +759,7 @@ function ProjectSemantics({
       });
       setEditorSubmitting(false);
       if (res.ok && res.data) {
-        setValidationState({ valid: res.data.valid, issues: res.data.issues });
+        setValidationState(res.data);
         if (res.data.normalized_yaml) {
           setDraftYamlText(res.data.normalized_yaml);
         }
@@ -780,7 +781,7 @@ function ProjectSemantics({
       });
       return;
     }
-    setValidationState({ valid: res.data.valid, issues: res.data.issues });
+    setValidationState(res.data);
     if (!res.data.valid || !res.data.structured_doc) {
       // Keep user in YAML mode with unsaved draft preserved so issues can be fixed inline
       return;
@@ -813,7 +814,7 @@ function ProjectSemantics({
       });
       return;
     }
-    setValidationState({ valid: res.data.valid, issues: res.data.issues });
+    setValidationState(res.data);
     if (res.data.valid && res.data.normalized_yaml && editorMode === 'form') {
       setDraftYamlText(res.data.normalized_yaml);
     }
@@ -821,6 +822,7 @@ function ProjectSemantics({
 
   const handleSaveDraft = async (e: FormEvent) => {
     e.preventDefault();
+    if (scenarioYaml) return;
     setEditorSubmitting(true);
     const payload =
       editorMode === 'yaml'
@@ -1548,8 +1550,12 @@ function ProjectSemantics({
                 data-testid="input-draft-file-path"
                 type="text"
                 value={draftFilePath}
-                onChange={(e) => setDraftFilePath(e.target.value)}
-                placeholder="ontology/air.yaml 或 semantic/air.yaml"
+                readOnly={editorSubmitting}
+                onChange={(e) => {
+                  setDraftFilePath(e.target.value);
+                  setValidationState(null);
+                }}
+                placeholder="ontology/air.yaml 或 scenarios/air/adp.yaml"
                 className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[12px]"
               />
             </div>
@@ -1576,7 +1582,7 @@ function ProjectSemantics({
               <button
                 type="button"
                 data-testid="btn-mode-form"
-                disabled={editorSubmitting}
+                disabled={editorSubmitting || scenarioYaml}
                 onClick={() => void handleSwitchEditorMode('form')}
                 className={`rounded-lg px-3 py-1 text-[12px] font-medium ${
                   editorMode === 'form'
@@ -1613,20 +1619,30 @@ function ProjectSemantics({
             </button>
           </div>
 
+          {scenarioYaml && (
+            <p className="text-[12px] text-[var(--muted)]">
+              业务场景 v1 目前仅支持 YAML 校验，校验不会保存草稿或触发构建。
+            </p>
+          )}
           {validationState && (
             <div
               role={validationState.valid ? 'status' : 'alert'}
               data-testid="zone-c-validation-result"
-              className={`rounded-xl border px-3 py-2 text-[12px] ${
+              className={`rounded-xl border px-3 py-2 text-[12px] [overflow-wrap:anywhere] ${
                 validationState.valid
                   ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-900 dark:text-emerald-200'
                   : 'border-red-500/35 bg-red-500/10 text-red-900 dark:text-red-200'
               }`}
             >
               {validationState.valid ? (
-                <div className="flex items-center gap-1.5 font-medium">
-                  <CheckCircle2 className="h-4 w-4 shrink-0" />
-                  <span>Schema 与跨层校验通过</span>
+                <div>
+                  <div className="flex items-center gap-1.5 font-medium">
+                    <CheckCircle2 className="h-4 w-4 shrink-0" />
+                    <span>Schema 与跨层校验通过</span>
+                  </div>
+                  {Object.entries(validationState.document_versions ?? {}).map(([id, version]) => (
+                    <p key={id} className="mt-1 font-mono">文档 {id} · 版本 {version}</p>
+                  ))}
                 </div>
               ) : (
                 <div className="space-y-1">
@@ -1656,7 +1672,11 @@ function ProjectSemantics({
                 data-testid="textarea-draft-yaml"
                 rows={12}
                 value={draftYamlText}
-                onChange={(e) => setDraftYamlText(e.target.value)}
+                readOnly={editorSubmitting}
+                onChange={(e) => {
+                  setDraftYamlText(e.target.value);
+                  setValidationState(null);
+                }}
                 className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] p-3 font-mono text-[12px]"
               />
             </div>
@@ -1873,7 +1893,7 @@ function ProjectSemantics({
             </button>
             <button
               type="submit"
-              disabled={editorSubmitting}
+              disabled={editorSubmitting || scenarioYaml}
               data-testid="btn-save-draft"
               className="rounded-[9px] bg-[var(--primary)] px-4 py-1.5 text-[13px] font-medium text-white disabled:opacity-60"
             >

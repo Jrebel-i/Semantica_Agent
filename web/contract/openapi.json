@@ -13266,6 +13266,17 @@
       "ValidateZoneCBatchData": {
         "description": "Full-tree overlay validation response with v1 4-field manifest & impact analysis.",
         "properties": {
+          "a_snapshot_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "A Snapshot Ref"
+          },
           "base_c_commit": {
             "anyOf": [
               {
@@ -13289,6 +13300,13 @@
               ]
             },
             "title": "Base Commits",
+            "type": "object"
+          },
+          "document_versions": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Document Versions",
             "type": "object"
           },
           "files_summary": {
@@ -13334,6 +13352,17 @@
       "ValidateZoneCBatchInput": {
         "description": "Payload for POST /api/v1/knowledge/{project_id}/zone-c/validate-batch.",
         "properties": {
+          "a_snapshot_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "A Snapshot Ref"
+          },
           "baseline_files": {
             "anyOf": [
               {
@@ -13366,6 +13395,24 @@
       "ValidateZoneCData": {
         "description": "Response payload for strict Zone C validation (and YAML<->Form conversion).",
         "properties": {
+          "a_snapshot_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "A Snapshot Ref"
+          },
+          "document_versions": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Document Versions",
+            "type": "object"
+          },
           "issues": {
             "items": {
               "$ref": "#/components/schemas/ValidationIssueModel"
@@ -13433,6 +13480,17 @@
       "ValidateZoneCInput": {
         "description": "Payload for POST /api/v1/knowledge/{project_id}/zone-c/validate.",
         "properties": {
+          "a_snapshot_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "A Snapshot Ref"
+          },
           "file_path": {
             "maxLength": 240,
             "minLength": 1,

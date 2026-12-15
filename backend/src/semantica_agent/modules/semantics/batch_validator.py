@@ -10,10 +10,12 @@ from typing import Any
 
 from semantica_agent.modules.semantics.validator import (
     LAYER_VERSION_MAP,
+    DocumentResolver,
     StrictYamlError,
     _build_layer_validator,
     load_strict_yaml,
     render_canonical_yaml,
+    scenario_document_ids,
     validate_zone_c_document,
     validate_zone_c_path,
 )
@@ -254,6 +256,7 @@ def validate_zone_c_batch_overlay(
     baseline_files: dict[str, BaselineFileRecord],
     project_type: str,
     changes: list[BatchFileChangeInput],
+    resolve_documents: DocumentResolver | None = None,
 ) -> BatchValidationResult:
     """Overlay full change batch onto baseline tree and validate changed + unedited peers."""
     issues: list[BatchValidationIssue] = []
@@ -399,6 +402,21 @@ def validate_zone_c_batch_overlay(
     }
     overlaid_docs.update(incoming_docs)
 
+    # S04 locks the project after reading shared storage. Resolve the entire
+    # overlay before per-file checks so no later file reads storage under that lock.
+    cited_ids: set[str] = set()
+    for path, doc in overlaid_docs.items():
+        if (
+            path.startswith("scenarios/")
+            and doc.get("layer") == "scenario"
+            and _build_layer_validator("scenario").is_valid(doc)
+        ):
+            cited_ids.update(scenario_document_ids(doc["scenarios"]))
+    versions = resolve_documents(cited_ids) if cited_ids and resolve_documents else {}
+
+    def resolved_versions(ids: set[str]) -> dict[str, str]:
+        return {key: versions[key] for key in ids if key in versions}
+
     prepared_files: list[PreparedBatchFile] = []
     for norm_path, op, yaml_content, structured_doc, _raw in parsed_entries:
         val = validate_zone_c_document(
@@ -407,6 +425,7 @@ def validate_zone_c_batch_overlay(
             structured_doc=structured_doc,
             project_type=project_type,
             peer_docs=overlaid_docs,
+            resolve_documents=resolved_versions,
         )
         if (
             not val.valid
@@ -468,6 +487,7 @@ def validate_zone_c_batch_overlay(
             yaml_content=rec.yaml_content,
             project_type=project_type,
             peer_docs=overlaid_docs,
+            resolve_documents=resolved_versions,
         )
         if not down_val.valid:
             for iss in down_val.issues:

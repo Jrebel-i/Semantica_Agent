@@ -9,7 +9,8 @@
 | [本体 v3](ontology/air.yaml) | 概念、标识、同义词、关系句和适用边界 | 库表列、过滤 SQL、聚合公式 |
 | [Mapping v1](mappings/air.mapping.yaml) | 逻辑数据集与字段到 B1 的绑定、粒度、维值条件和定向关联 | 指标聚合、样本值、作者自行声明的验证结论 |
 | [语义 v2](semantic/air.yaml) | 原子和派生指标、必选过滤、口径变体、可用维度 | 物理表名、临时推测的关联路径 |
-| [三类文件共用的 JSON Schema](templates/assets.schema.yaml) | 按 `layer` 和 `template_version` 分支校验，递归拒绝未声明字段 | 审批决定、运行态证明 |
+| 可选的 [scenario v1](../../docs/business-scenarios.md) | `scenarios/` 下按稳定键引用同项目可见文档、概念和指标，约束组内唯一与概览范围 | 业务定义、物理映射和计算规则 |
+| [三层及场景清单共用的 JSON Schema](templates/assets.schema.yaml) | 按 `layer` 和 `template_version` 分支校验，递归拒绝未声明字段 | 审批决定、运行态证明 |
 
 采用现有 `ontology/`、`semantic/`、`overrides/`、`templates/` 并新增 `mappings/*.mapping.yaml`。文件可以按域分目录。Mapping 是 S06 内一种资产，沿用 S11 审校、S07 发布和现有 10 个 MCP 工具。B1 记录源结构和候选关系，B2 表达加工血缘，B3 保存脱敏 ETL SQL。个人取样不得进入共享快照。
 

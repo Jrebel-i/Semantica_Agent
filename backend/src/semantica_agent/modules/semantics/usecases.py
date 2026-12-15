@@ -14,10 +14,15 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import Engine, select
+from sqlalchemy.orm import Session
 
 from semantica_agent.core.envelope import PaginatedData
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory
+from semantica_agent.modules.documents.snapshots import (
+    current_snapshot_ref,
+    require_current_evidence,
+)
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import (
     SessionData,
@@ -50,6 +55,7 @@ from semantica_agent.modules.semantics.models import (
 )
 from semantica_agent.modules.semantics.validator import (
     render_canonical_yaml,
+    require_writable_zone_c_path,
     validate_zone_c_document,
     validate_zone_c_path,
 )
@@ -73,6 +79,8 @@ class ValidateZoneCInput(BaseModel):
     yaml_content: str | None = None
     structured_doc: dict[str, Any] | None = None
 
+    a_snapshot_ref: str | None = None
+
     @field_validator("file_path", mode="before")
     @classmethod
     def _strip_path(cls, value: object) -> object:
@@ -83,6 +91,8 @@ class ValidateZoneCData(BaseModel):
     """Response payload for strict Zone C validation (and YAML<->Form conversion)."""
 
     valid: bool
+    a_snapshot_ref: str | None = None
+    document_versions: dict[str, str] = Field(default_factory=dict)
     layer: str | None = None
     template_version: int | None = None
     issues: list[ValidationIssueModel]
@@ -440,6 +450,7 @@ class ValidateZoneCBatchInput(BaseModel):
 
     files: list[ZoneCBatchFileInput] = Field(min_length=1)
     baseline_files: list[ZoneCFixedBaselineFileInput] | None = None
+    a_snapshot_ref: str | None = None
 
 
 class BatchIssueModel(BaseModel):
@@ -468,6 +479,8 @@ class ValidateZoneCBatchData(BaseModel):
     """Full-tree overlay validation response with v1 4-field manifest & impact analysis."""
 
     valid: bool
+    a_snapshot_ref: str | None = None
+    document_versions: dict[str, str] = Field(default_factory=dict)
     manifest_version: str = MANIFEST_ALGORITHM_VERSION
     manifest_sha256: str = ""
     base_c_commit: str | None = None
@@ -857,6 +870,31 @@ def _reindex_project_entities(
                     )
 
 
+class _ScenarioDocuments:
+    """Resolve only cited documents, pinning one S04 snapshot for the validation request."""
+
+    def __init__(self, session: Session, project_id: str, expected: str | None):
+        self.session = session
+        self.project_id = project_id
+        self.expected = expected
+        self.snapshot: str | None = None
+        self.versions: dict[str, str] = {}
+
+    def __call__(self, ids: set[str]) -> dict[str, str]:
+        self.snapshot = current_snapshot_ref(self.session, self.project_id)
+        if self.expected is not None and self.expected != self.snapshot:
+            return {}
+        try:
+            self.versions = require_current_evidence(
+                self.session, self.project_id, self.snapshot, ids
+            )
+        except AppError as error:
+            if error.code != "A_EVIDENCE_STALE":
+                raise
+            return {}
+        return self.versions
+
+
 def validate_zone_c_payload(
     engine: Engine,
     project_id: str,
@@ -869,17 +907,19 @@ def validate_zone_c_payload(
     with create_session_factory(engine)() as session:
         project = _require_zone_c_project(session, project_id, require_writable=False)
         peer_docs = _load_peer_docs(session, project_id)
-        project_type = project.project_type
-
-    res = validate_zone_c_document(
-        file_path=payload.file_path,
-        yaml_content=payload.yaml_content,
-        structured_doc=payload.structured_doc,
-        project_type=project_type,
-        peer_docs=peer_docs,
-    )
+        documents = _ScenarioDocuments(session, project_id, payload.a_snapshot_ref)
+        res = validate_zone_c_document(
+            file_path=payload.file_path,
+            yaml_content=payload.yaml_content,
+            structured_doc=payload.structured_doc,
+            project_type=project.project_type,
+            peer_docs=peer_docs,
+            resolve_documents=documents,
+        )
     return ValidateZoneCData(
         valid=res.valid,
+        a_snapshot_ref=documents.snapshot if res.valid else None,
+        document_versions=documents.versions if res.valid else {},
         layer=res.layer,
         template_version=res.template_version,
         issues=[
@@ -913,6 +953,30 @@ def validate_zone_c_batch(
                 )
                 for entry in payload.baseline_files
             }
+            # A caller-supplied historical tree is not proof of project membership.
+            if any(
+                item.file_path.strip().startswith("scenarios/")
+                for item in [*payload.files, *payload.baseline_files]
+            ):
+                actual = {
+                    row.file_path: (row.commit_sha, row.yaml_content)
+                    for row in session.scalars(
+                        select(ZoneCFile).where(ZoneCFile.project_id == project_id)
+                    )
+                }
+                supplied = {p: (f.commit_sha, f.yaml_content) for p, f in baseline_map.items()}
+                if supplied != actual or len(supplied) != len(payload.baseline_files):
+                    return ValidateZoneCBatchData(
+                        valid=False,
+                        issues=[
+                            BatchIssueModel(
+                                file_path="",
+                                path="baseline_files",
+                                code="SEMANTIC_BASE_COMMIT_CONFLICT",
+                                message="无法核对本项目的场景校验基准",
+                            )
+                        ],
+                    )
             base_c_commit: str | None = (
                 hashlib.sha256(
                     json.dumps(
@@ -955,21 +1019,25 @@ def validate_zone_c_batch(
             else:
                 base_c_commit = "empty_tree"
 
-    res = validate_zone_c_batch_overlay(
-        baseline_files=baseline_map,
-        project_type=project_type,
-        changes=[
-            BatchFileChangeInput(
-                file_path=item.file_path,
-                operation=item.operation,
-                yaml_content=item.yaml_content,
-                structured_doc=item.structured_doc,
-            )
-            for item in payload.files
-        ],
-    )
+        documents = _ScenarioDocuments(session, project_id, payload.a_snapshot_ref)
+        res = validate_zone_c_batch_overlay(
+            resolve_documents=documents,
+            baseline_files=baseline_map,
+            project_type=project_type,
+            changes=[
+                BatchFileChangeInput(
+                    file_path=item.file_path,
+                    operation=item.operation,
+                    yaml_content=item.yaml_content,
+                    structured_doc=item.structured_doc,
+                )
+                for item in payload.files
+            ],
+        )
     return ValidateZoneCBatchData(
         valid=res.valid,
+        a_snapshot_ref=documents.snapshot if res.valid else None,
+        document_versions=documents.versions if res.valid else {},
         manifest_version=res.manifest_version,
         manifest_sha256=res.manifest_sha256,
         base_c_commit=base_c_commit,
@@ -1310,7 +1378,7 @@ def create_zone_c_draft(
 ) -> ZoneCDraftSummary:
     """Validate and save a reviewable manual draft without modifying files or Git history."""
     require_permission(actor, "knowledge:assets", project_id=project_id)
-    norm_path = validate_zone_c_path(payload.file_path)
+    norm_path = require_writable_zone_c_path(payload.file_path)
     ts = _utc_now(now)
 
     with create_session_factory(engine)() as session:
@@ -1894,7 +1962,7 @@ def put_zone_c_file(
 ) -> ZoneCCommitData:
     """Commit an approved 1-file Zone C revision via real Git (locks multi-file proposals)."""
     require_permission(actor, "knowledge:assets", project_id=project_id)
-    norm_path = validate_zone_c_path(payload.file_path)
+    norm_path = require_writable_zone_c_path(payload.file_path)
     ts = _utc_now(now)
 
     with create_session_factory(engine)() as session:

@@ -6521,11 +6521,17 @@ export interface components {
          * @description Full-tree overlay validation response with v1 4-field manifest & impact analysis.
          */
         ValidateZoneCBatchData: {
+            /** A Snapshot Ref */
+            a_snapshot_ref?: string | null;
             /** Base C Commit */
             base_c_commit?: string | null;
             /** Base Commits */
             base_commits?: {
                 [key: string]: string | null;
+            };
+            /** Document Versions */
+            document_versions?: {
+                [key: string]: string;
             };
             /** Files Summary */
             files_summary?: components["schemas"]["BatchFileSummaryModel"][];
@@ -6553,6 +6559,8 @@ export interface components {
          * @description Payload for POST /api/v1/knowledge/{project_id}/zone-c/validate-batch.
          */
         ValidateZoneCBatchInput: {
+            /** A Snapshot Ref */
+            a_snapshot_ref?: string | null;
             /** Baseline Files */
             baseline_files?: components["schemas"]["ZoneCFixedBaselineFileInput"][] | null;
             /** Files */
@@ -6563,6 +6571,12 @@ export interface components {
          * @description Response payload for strict Zone C validation (and YAML<->Form conversion).
          */
         ValidateZoneCData: {
+            /** A Snapshot Ref */
+            a_snapshot_ref?: string | null;
+            /** Document Versions */
+            document_versions?: {
+                [key: string]: string;
+            };
             /** Issues */
             issues: components["schemas"]["ValidationIssueModel"][];
             /** Layer */
@@ -6583,6 +6597,8 @@ export interface components {
          * @description Payload for POST /api/v1/knowledge/{project_id}/zone-c/validate.
          */
         ValidateZoneCInput: {
+            /** A Snapshot Ref */
+            a_snapshot_ref?: string | null;
             /** File Path */
             file_path: string;
             /** Structured Doc */

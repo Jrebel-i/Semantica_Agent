@@ -45,6 +45,7 @@ from semantica_agent.modules.semantics.models import (
     ZoneCDraft,
     ZoneCFile,
 )
+from semantica_agent.modules.semantics.validator import require_writable_zone_c_path
 from semantica_agent.modules.warehouse.usecases import _resolve_target_succeeded_batch
 
 ALLOWED_PROPOSAL_SOURCES = frozenset(
@@ -611,6 +612,8 @@ def _validate_and_prepare_files(
     file_inputs: list[FileChangeInput],
 ) -> tuple[list[dict[str, Any]], dict[str, str | None], str, dict[str, Any]]:
     """Overlay full change batch onto Zone C baseline and validate changed + unedited files."""
+    for item in file_inputs:
+        require_writable_zone_c_path(item.file_path)
     baseline = _load_baseline_file_records(session, project.project_id)
     res = validate_zone_c_batch_overlay(
         baseline_files=baseline,

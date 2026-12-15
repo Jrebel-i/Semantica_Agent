@@ -3,26 +3,31 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 import yaml
-from jsonschema import Draft202012Validator
+from jsonschema import Draft202012Validator, ValidationError
 
 from semantica_agent.core.errors import AppError
 
-ALLOWED_TOP_DIRS = frozenset({"ontology", "semantic", "mappings", "overrides", "templates"})
+ALLOWED_TOP_DIRS = frozenset(
+    {"ontology", "semantic", "mappings", "overrides", "templates", "scenarios"}
+)
 LAYER_VERSION_MAP: dict[str, int] = {
     "ontology": 3,
     "mapping": 1,
     "semantic": 2,
+    "scenario": 1,
 }
 DIR_EXPECTED_LAYER: dict[str, str] = {
     "ontology": "ontology",
     "mappings": "mapping",
     "semantic": "semantic",
+    "scenarios": "scenario",
 }
 
 FORBIDDEN_VERIFICATION_KEYS = frozenset(
@@ -298,6 +303,16 @@ def validate_zone_c_path(raw_path: str) -> str:
             message="Zone C asset path must end with .yaml or .yml inside an allowed folder",
         )
     return cleaned
+
+
+def require_writable_zone_c_path(raw_path: str) -> str:
+    """Scenario v1 is validation-only until draft and review support is available."""
+    path = validate_zone_c_path(raw_path)
+    if path.startswith("scenarios/"):
+        raise AppError(
+            status_code=422, code="SCENARIO_VALIDATION_ONLY", message="业务场景暂仅支持校验"
+        )
+    return path
 
 
 def load_strict_yaml(yaml_content: str) -> dict[str, Any]:
@@ -1447,6 +1462,120 @@ def _check_semantic_rules(
             )
 
 
+def _scenario_schema_issues(error: ValidationError) -> list[ValidationIssue]:
+    """Locate invalid keys/items without embedding input or entire arrays in errors."""
+    path = list(error.absolute_path)
+    value = error.instance
+    if error.validator == "additionalProperties":
+        return [
+            ValidationIssue(
+                _format_error_path([*path, key]), "SEMANTIC_UNKNOWN_FIELD", "场景清单不支持此字段"
+            )
+            for key in value
+            if key not in error.schema["properties"]
+        ]
+    if error.validator == "required":
+        return [
+            ValidationIssue(
+                _format_error_path([*path, key]), "SEMANTIC_SCHEMA_VIOLATION", "缺少必填字段"
+            )
+            for key in error.validator_value
+            if key not in value
+        ]
+    if error.validator == "uniqueItems":
+        duplicates = []
+        seen = set()
+        for i, item in enumerate(value):
+            if path[-1] == "document_refs" and isinstance(item, dict):
+                item = item.get("doc_id")
+                suffix = [i, "doc_id"]
+            else:
+                suffix = [i]
+            if isinstance(item, str):
+                if item in seen:
+                    duplicates.append(
+                        ValidationIssue(
+                            _format_error_path(path + suffix),
+                            "SEMANTIC_DUPLICATE_REF",
+                            "列表内不能重复",
+                        )
+                    )
+                seen.add(item)
+        if duplicates:
+            return duplicates
+    return [
+        ValidationIssue(
+            _format_error_path(path),
+            "SEMANTIC_SCHEMA_VIOLATION",
+            "字段类型、格式或取值不符合场景清单规范",
+        )
+    ]
+
+
+DocumentResolver = Callable[[set[str]], dict[str, str]]
+
+
+def scenario_document_ids(scenarios: list[dict[str, Any]]) -> set[str]:
+    """Collect cited IDs from schema-valid scenario entries."""
+    return {item["doc_id"] for entry in scenarios for item in entry.get("document_refs", [])}
+
+
+def _check_scenarios(
+    scenarios: list[dict[str, Any]],
+    resolve_documents: DocumentResolver | None,
+    current_path: str,
+    peers: dict[str, dict[str, Any]],
+    concepts: dict[str, Any],
+    metrics: dict[str, Any],
+    issues: list[ValidationIssue],
+) -> None:
+    existing = {
+        entry["ref"]
+        for path, peer in peers.items()
+        if path != current_path
+        and peer.get("layer") == "scenario"
+        and isinstance(peer.get("scenarios"), list)
+        for entry in peer["scenarios"]
+        if isinstance(entry, dict) and isinstance(entry.get("ref"), str)
+    }
+
+    def unresolved(path: str) -> None:
+        issues.append(
+            ValidationIssue(path, "SEMANTIC_UNRESOLVED_REF", "当前项目和版本中无法解析该引用")
+        )
+
+    ids = scenario_document_ids(scenarios)
+    versions = resolve_documents(ids) if ids and resolve_documents else {}
+    for i, entry in enumerate(scenarios):
+        base = f"scenarios[{i}]"
+        if entry["ref"] in existing:
+            issues.append(
+                ValidationIssue(f"{base}.ref", "SEMANTIC_DUPLICATE_REF", "场景稳定键在项目内重复")
+            )
+        existing.add(entry["ref"])
+        for j, item in enumerate(entry.get("document_refs", [])):
+            if item["doc_id"] not in versions:
+                unresolved(f"{base}.document_refs[{j}].doc_id")
+        for j, ref in enumerate(entry.get("concept_refs", [])):
+            if ref not in concepts:
+                unresolved(f"{base}.concept_refs[{j}]")
+        grouped: set[str] = set()
+        for group_index, group in enumerate(entry.get("metric_groups", [])):
+            for j, ref in enumerate(group["metrics"]):
+                grouped.add(ref)
+                if ref not in metrics:
+                    unresolved(f"{base}.metric_groups[{group_index}].metrics[{j}]")
+        for j, ref in enumerate(entry.get("overview_metrics", [])):
+            if ref not in grouped:
+                issues.append(
+                    ValidationIssue(
+                        f"{base}.overview_metrics[{j}]",
+                        "SEMANTIC_INVALID_OVERVIEW",
+                        "概览只能选择已分组指标",
+                    )
+                )
+
+
 def validate_zone_c_document(
     *,
     file_path: str,
@@ -1454,8 +1583,9 @@ def validate_zone_c_document(
     structured_doc: dict[str, Any] | None = None,
     project_type: str = "warehouse",
     peer_docs: dict[str, dict[str, Any]] | None = None,
+    resolve_documents: DocumentResolver | None = None,
 ) -> ValidationOutcome:
-    """Validate path, strict YAML, closed JSON Schema, and 3-layer cross references."""
+    """Validate path, strict YAML, closed JSON Schema, and cross references."""
     normalized_path = validate_zone_c_path(file_path)
     issues: list[ValidationIssue] = []
 
@@ -1496,7 +1626,7 @@ def validate_zone_c_document(
                 ValidationIssue(
                     path="layer",
                     code="SEMANTIC_UNKNOWN_TEMPLATE",
-                    message="Unknown or missing layer (must be ontology, mapping, or semantic)",
+                    message="Expected layer ontology, mapping, semantic or scenario",
                 )
             ],
             structured_doc=doc,
@@ -1529,6 +1659,12 @@ def validate_zone_c_document(
             )
         )
 
+    if layer == "scenario" and top_dir != "scenarios" and expected_dir_layer is None:
+        issues.append(
+            ValidationIssue(
+                "layer", "SEMANTIC_LAYER_PATH_MISMATCH", "场景清单须放在 scenarios/ 目录"
+            )
+        )
     if project_type == "knowledge_only" and layer == "mapping":
         issues.append(
             ValidationIssue(
@@ -1569,6 +1705,9 @@ def validate_zone_c_document(
     validator = _build_layer_validator(layer)
     seen_schema_msgs: set[tuple[str, str]] = set()
     for err in sorted(validator.iter_errors(doc), key=lambda e: list(e.absolute_path)):
+        if layer == "scenario":
+            issues.extend(_scenario_schema_issues(err))
+            continue
         err_path = _format_error_path(list(err.absolute_path))
         if err.validator == "additionalProperties":
             code = "SEMANTIC_UNKNOWN_FIELD"
@@ -1613,6 +1752,17 @@ def validate_zone_c_document(
             datasets=datasets,
             metrics=metrics,
             issues=issues,
+        )
+
+    elif layer == "scenario" and not issues:
+        _check_scenarios(
+            doc["scenarios"],
+            resolve_documents,
+            normalized_path,
+            all_peers,
+            concepts,
+            metrics,
+            issues,
         )
 
     # Deduplicate issues preserving order

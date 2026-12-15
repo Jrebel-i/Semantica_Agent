@@ -1,8 +1,8 @@
 # 业务场景与语义资产如何关联
 
-**设计已采纳，尚未实施 · 2026-12-14**　[S15 主 Issue #71 · Step 1 场景组织与审校（前后端）](https://github.com/Jrebel-i/Semantica_Agent/issues/71)
+**场景清单校验已实现 · 2026-12-15**　[S15 主 Issue #71 · Step 1 场景组织与审校（前后端）](https://github.com/Jrebel-i/Semantica_Agent/issues/71)
 
-在 C 区增加可选的业务场景清单（Scenario），把场景文档、业务概念和指标组织在一起。沿用现有三层的定义和计算规则。Step 1 作为独立的前后端任务，在 S06 和 S07 全部合入 `master` 之后启动。当前 [S06](specs/06-semantics.md) 和 [C 区规范](../init/c_zone/README.md) 按原范围交付。
+在 C 区增加可选的业务场景清单（Scenario），把场景文档、业务概念和指标组织在一起。沿用现有三层的定义和计算规则。[#72](https://github.com/Jrebel-i/Semantica_Agent/issues/72) 已支持单文件和整批校验。目录浏览、场景编辑、审校与发布验收见后续任务。校验保留输入，不写 Git 或触发构建。
 
 ## 从机票 ADP 的两个问题出发
 
