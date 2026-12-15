@@ -2804,6 +2804,50 @@
         "title": "ApiEnvelope[RollbackPreview]",
         "type": "object"
       },
+      "ApiEnvelope_RunItem_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RunItem"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[RunItem]",
+        "type": "object"
+      },
       "ApiEnvelope_SampleResult_": {
         "properties": {
           "code": {
@@ -5112,6 +5156,13 @@
             "minLength": 1,
             "title": "Project Id",
             "type": "string"
+          },
+          "runs": {
+            "items": {
+              "$ref": "#/components/schemas/RunItem"
+            },
+            "title": "Runs",
+            "type": "array"
           },
           "session_id": {
             "title": "Session Id",
@@ -12924,6 +12975,67 @@
         "title": "RotateCredentialsInput",
         "type": "object"
       },
+      "RunEvent": {
+        "properties": {
+          "data": {
+            "additionalProperties": true,
+            "title": "Data",
+            "type": "object"
+          },
+          "event": {
+            "title": "Event",
+            "type": "string"
+          }
+        },
+        "required": [
+          "event",
+          "data"
+        ],
+        "title": "RunEvent",
+        "type": "object"
+      },
+      "RunItem": {
+        "properties": {
+          "content": {
+            "title": "Content",
+            "type": "string"
+          },
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/RunEvent"
+            },
+            "title": "Events",
+            "type": "array"
+          },
+          "message_id": {
+            "title": "Message Id",
+            "type": "string"
+          },
+          "run_id": {
+            "title": "Run Id",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "running",
+              "completed",
+              "cancelled",
+              "failed"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "message_id",
+          "content",
+          "status",
+          "events"
+        ],
+        "title": "RunItem",
+        "type": "object"
+      },
       "SampleInput": {
         "additionalProperties": false,
         "properties": {
@@ -13586,6 +13698,88 @@
         "title": "SearchHit",
         "type": "object"
       },
+      "SendMessage": {
+        "additionalProperties": false,
+        "properties": {
+          "active_personal_skill_ids": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 0,
+            "title": "Active Personal Skill Ids",
+            "type": "array"
+          },
+          "agent_runner": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Agent Runner",
+            "type": "string"
+          },
+          "attachments": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 0,
+            "title": "Attachments",
+            "type": "array"
+          },
+          "client_request_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "pattern": "^[a-zA-Z0-9_-]+$",
+            "title": "Client Request Id",
+            "type": "string"
+          },
+          "content": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Content",
+            "type": "string"
+          },
+          "dialect": {
+            "anyOf": [
+              {
+                "enum": [
+                  "Doris",
+                  "Presto"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dialect"
+          },
+          "model_id": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Model Id",
+            "type": "string"
+          },
+          "thinking_level": {
+            "anyOf": [
+              {
+                "maxLength": 32,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Thinking Level"
+          }
+        },
+        "required": [
+          "agent_runner",
+          "model_id",
+          "client_request_id",
+          "content"
+        ],
+        "title": "SendMessage",
+        "type": "object"
+      },
       "ServiceAccountItem": {
         "description": "Non-secret persisted view of an issued MCP Service Account.",
         "properties": {
@@ -14146,6 +14340,21 @@
           "terms"
         ],
         "title": "SourceReview",
+        "type": "object"
+      },
+      "StopMessage": {
+        "properties": {
+          "run_id": {
+            "maxLength": 32,
+            "minLength": 1,
+            "title": "Run Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id"
+        ],
+        "title": "StopMessage",
         "type": "object"
       },
       "SubmitJobInput": {
@@ -20866,6 +21075,74 @@
         ]
       }
     },
+    "/api/v1/chat/sessions/{session_id}/messages": {
+      "post": {
+        "operationId": "send_api_v1_chat_sessions__session_id__messages_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SendMessage"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Send",
+        "tags": [
+          "chat"
+        ]
+      }
+    },
     "/api/v1/chat/sessions/{session_id}/messages/{message_id}/revalidate-sql": {
       "post": {
         "operationId": "revalidate_sql_api_v1_chat_sessions__session_id__messages__message_id__revalidate_sql_post",
@@ -20922,6 +21199,152 @@
           }
         },
         "summary": "Revalidate Sql",
+        "tags": [
+          "chat"
+        ]
+      }
+    },
+    "/api/v1/chat/sessions/{session_id}/runs/{run_id}/events": {
+      "get": {
+        "operationId": "replay_api_v1_chat_sessions__session_id__runs__run_id__events_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "title": "Run Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "title": "After",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Replay",
+        "tags": [
+          "chat"
+        ]
+      }
+    },
+    "/api/v1/chat/sessions/{session_id}/stop": {
+      "post": {
+        "operationId": "stop_api_v1_chat_sessions__session_id__stop_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StopMessage"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_RunItem_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Stop",
         "tags": [
           "chat"
         ]

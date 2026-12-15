@@ -295,3 +295,10 @@ async function request<T>(
     };
   }
 }
+
+export function requestEventStream(path:string, options:ApiRequestOptions) {
+  return request<Response>(path, {
+    ...options, cache:'no-store', headers:{Accept:'text/event-stream, application/json'},
+  }, async response=>response.headers.get('Content-Type')?.split(';')[0]==='text/event-stream'
+    ? response : null);
+}

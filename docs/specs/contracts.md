@@ -33,9 +33,9 @@ S08 持有项目 MCP 传输及工具注册，以下模块提供用例。工具�
 | `execute_query` | S09 | S09-A3 / S09-A4 |
 | `report_knowledge_gap` | S11 | S11-A3 / S11-A4 |
 
-S10 负责按轮次持久化、推送和恢复下列 8 种事件。S08 关联工具调用，S09 产生校验明细，S11 提供缺口编号。验收见 S10-A1 至 S10-A4。
+S10 负责按轮次持久化、推送和恢复下列 10 种事件。S08 关联工具调用，S09 产生校验明细，S11 提供缺口编号。验收见 S10-A1 至 S10-A4。
 
-`session.ready`、`tool.call`、`tool.result`、`hitl.clarification`、`sql.validated`、`gap.reported`、`message.delta`、`run.completed`。
+`session.ready`、`tool.call`、`tool.result`、`hitl.clarification`、`sql.validated`、`gap.reported`、`message.delta`、`run.completed`、`run.failed`、`run.cancelled`。
 
 ## [S02](02-identity-projects.md) · 13 项
 
@@ -143,7 +143,7 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 | POST | `/chat/sessions/{session_id}/messages/{message_id}/execute-query` | `ask:chat` |
 | GET | `/chat/queries/{query_exec_id}/export` | `ask:chat` |
 
-## [S10](10-chat.md) · 8 项
+## [S10](10-chat.md) · 9 项
 
 | 方法 | 路径 | 入口权限 |
 | --- | --- | --- |
@@ -153,8 +153,11 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 | PATCH | `/chat/sessions/{session_id}` | `ask:chat` |
 | DELETE | `/chat/sessions/{session_id}` | `ask:chat` |
 | POST | `/chat/sessions/{session_id}/messages` | `ask:chat` |
+| GET | `/chat/sessions/{session_id}/runs/{run_id}/events?after={seq}` | `ask:chat` |
 | POST | `/chat/sessions/{session_id}/stop` | `ask:chat` |
 | POST | `/chat/sessions/{session_id}/clarifications/{clarification_id}/resolve` | `ask:chat` |
+
+发送正文和配置时携带会话内唯一的 `client_request_id`，同编号同内容重发只回放。响应头 `X-Chat-Run-Id` 和 `X-Chat-Message-Id` 可在首帧前识别轮次。停止请求指定 `run_id`。详情的 `runs` 按时间排列，事件为 `{event,data}`，每帧数据携带会话、轮次、消息编号及从 1 开始的 `seq`。续读只返回大于游标的事件。归档保留历史引用，删除时级联移除轮次。运行器不可用时不在 API 进程执行模型。首轮授权有效期五分钟。
 
 ## [S11](11-distillation.md) · 10 项
 

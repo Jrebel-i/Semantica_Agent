@@ -1,3 +1,4 @@
+import {useChatRuns} from './useChatRuns';
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import type { components } from '../api/schema.generated';
 import { apiRequest, RequestGenerationGuard, type ApiRequestOptions } from '../lib/apiClient';
@@ -16,6 +17,7 @@ type Props = {
 const root = '/api/v1/chat/sessions';
 
 function useSessions({projectId, scope, enabled, onUnauthorized}: Props) {
+  const runs = useChatRuns(projectId,onUnauthorized);
   const storageKey = 'chat-selection:' + scope;
   const [current, setCurrent] = useState<Item | null>(null);
   const [history, setHistory] = useState<Page | null>(null);
@@ -30,8 +32,8 @@ function useSessions({projectId, scope, enabled, onUnauthorized}: Props) {
   const id = current?.session_id ?? '';
   const draft: Draft = drafts[id] ?? { text: '', agent: current?.agent_runner, model: current?.model_id,
     level: current?.thinking_level ?? undefined, dialect: current?.dialect ?? undefined };
-  function setDraft(value: Draft) {
-    setDrafts(prev => ({ ...prev, [id]: value }));
+  function setDraft(value: Draft, sessionId=id) {
+    setDrafts(prev => ({ ...prev, [sessionId]: value }));
   }
 
   useEffect(() => {
@@ -43,6 +45,7 @@ function useSessions({projectId, scope, enabled, onUnauthorized}: Props) {
     setHistoryError('');
     void apiRequest<Page>(root + '?' + params, {signal}).then(res => {
       if (!guard.isCurrent(generation) || res.aborted) return;
+      if (res.kind === 'forbidden') runs.revoke();
       if (res.kind === 'unauthorized') onUnauthorized?.(res);
       const data = res.data;
       if (!res.ok || !data || !Array.isArray(data.items) || data.items.some(row => row.project_id !== projectId)) {
@@ -83,6 +86,7 @@ function useSessions({projectId, scope, enabled, onUnauthorized}: Props) {
   function newSession() {
     remember();
     selection.current.abort();
+    runs.load('',[]);
     setCurrent(null);
     setError('');
     setPending(false);
@@ -95,12 +99,13 @@ function useSessions({projectId, scope, enabled, onUnauthorized}: Props) {
     const path = sessionId ? root + '/' + encodeURIComponent(sessionId) + '?' + new URLSearchParams({project_id:projectId}) : root;
     setPending(true);
     setError('');
-    const result = await apiRequest<Item>(path, {method, signal, body});
+    const result = await apiRequest<Item>(path, {method, signal, body, cache:'no-store'});
     if (!selection.current.isCurrent(generation) || result.aborted) return false;
     setPending(false);
     if (result.kind === 'unauthorized') onUnauthorized?.(result);
     const row = result.data;
     if (!result.ok || !row?.session_id || row.project_id !== projectId || (sessionId && row.session_id !== sessionId)) {
+      if ([401,403,404].includes(result.httpStatus) && sessionId===id) runs.revoke();
       if (result.httpStatus === 404 && !current) remember();
       setError(result.ok ? '会话信息不匹配，请重新选择。' : result.message || '会话操作失败，请重试。');
       return false;
@@ -112,10 +117,11 @@ function useSessions({projectId, scope, enabled, onUnauthorized}: Props) {
         return copy;
       });
       newSession();
-      return true;
+      return row;
     }
     remember(row.session_id);
-    setCurrent(row);
+    if (method!=='PATCH') runs.load(row.session_id,row.runs ?? []);
+    setCurrent({...row,runs:[]});
     if (method === 'POST' || (body && 'configuration' in body)) {
       setDrafts(prev => {
         const next = { ...prev };
@@ -129,9 +135,9 @@ function useSessions({projectId, scope, enabled, onUnauthorized}: Props) {
       });
     }
     if (method !== 'GET' || row.lifecycle !== filter.lifecycle) setFilter({lifecycle:row.lifecycle, search:'', page:1});
-    return true;
+    return row;
   }
-  return { current, draft, setDraft, history, filter, setFilter, historyError, pending, error,
+  return { runs, current, draft, setDraft, history, filter, setFilter, historyError, pending, error,
     retry: () => setRevision(n => n+1), newSession,
     open: (sessionId:string) => request('GET', sessionId),
     create: (payload:Create) => request('POST','',payload),

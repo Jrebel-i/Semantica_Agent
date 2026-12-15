@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
-from sqlalchemy import DateTime, ForeignKey, Index, String
+from sqlalchemy import JSON, DateTime, ForeignKey, Index, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from semantica_agent.db.base import Base
@@ -51,10 +51,35 @@ class CreateChatSession(ChatConfiguration):
     title: Title = "新会话"
 
 
+class SendMessage(ChatConfiguration):
+    client_request_id: str = Field(min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_-]+$")
+    content: str = Field(min_length=1, max_length=512)
+    attachments: list[str] = Field(default_factory=list, max_length=0)
+    active_personal_skill_ids: list[str] = Field(default_factory=list, max_length=0)
+
+
+class StopMessage(BaseModel):
+    run_id: str = Field(min_length=1, max_length=32)
+
+
+class RunEvent(BaseModel):
+    event: str
+    data: dict
+
+
+class RunItem(BaseModel):
+    run_id: str
+    message_id: str
+    content: str
+    status: Literal["running", "completed", "cancelled", "failed"]
+    events: list[RunEvent]
+
+
 class ChatSessionItem(CreateChatSession):
     model_config = ConfigDict(from_attributes=True)
     session_id: str
     lifecycle: Lifecycle
+    runs: list[RunItem] = Field(default_factory=list)
     updated_at: datetime
 
     @field_validator("updated_at")
@@ -68,3 +93,43 @@ class UpdateChatSession(BaseModel):
     title: Title | None = None
     lifecycle: Lifecycle | None = None
     configuration: ChatConfiguration | None = None
+
+
+class ChatRun(Base):
+    __tablename__ = "chat_runs"
+    __table_args__ = (UniqueConstraint("session_id", "client_request_id"),)
+    run_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    session_id: Mapped[str] = mapped_column(
+        ForeignKey("chat_sessions.session_id", ondelete="CASCADE")
+    )
+    login_session_id: Mapped[str] = mapped_column(String(64))
+    active_slot: Mapped[str | None] = mapped_column(String(64), unique=True)
+    message_id: Mapped[str] = mapped_column(String(32), unique=True)
+    client_request_id: Mapped[str] = mapped_column(String(64))
+    fingerprint: Mapped[str] = mapped_column(String(64))
+    content: Mapped[str] = mapped_column(String(512))
+    user_id: Mapped[str] = mapped_column(String(64))
+    project_id: Mapped[str] = mapped_column(String(48))
+    release_id: Mapped[str] = mapped_column(String(32))
+    backend: Mapped[str] = mapped_column(String(16))
+    agent_runner: Mapped[str] = mapped_column(String(64))
+    model_id: Mapped[str] = mapped_column(String(256))
+    thinking_level: Mapped[str | None] = mapped_column(String(32))
+    dialect: Mapped[str | None] = mapped_column(String(16))
+    mcp_hash: Mapped[str] = mapped_column(String(64))
+    model_hash: Mapped[str] = mapped_column(String(64))
+    search_done: Mapped[bool] = mapped_column(default=False)
+    status: Mapped[str] = mapped_column(String(16))
+    seq: Mapped[int] = mapped_column(default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class ChatEvent(Base):
+    __tablename__ = "chat_events"
+    run_id: Mapped[str] = mapped_column(
+        ForeignKey("chat_runs.run_id", ondelete="CASCADE"), primary_key=True
+    )
+    seq: Mapped[int] = mapped_column(primary_key=True)
+    event: Mapped[str] = mapped_column(String(32))
+    payload: Mapped[dict] = mapped_column(JSON)

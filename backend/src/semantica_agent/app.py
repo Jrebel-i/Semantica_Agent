@@ -1,8 +1,9 @@
 """FastAPI application factory for Semantica DataAgent modular monolith."""
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
@@ -20,6 +21,7 @@ from semantica_agent.core.request_context import (
 from semantica_agent.db.engine import create_db_engine
 from semantica_agent.db.migrate import get_expected_migration_head
 from semantica_agent.modules.builds.router import router as builds_router
+from semantica_agent.modules.chat.grants import router as grant_router
 from semantica_agent.modules.chat.router import router as chat_router
 from semantica_agent.modules.credentials.router import router as credentials_router
 from semantica_agent.modules.distillation.router import router as distillation_router
@@ -150,6 +152,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         engine = create_db_engine(resolved_settings.database_url)
         engine.update_execution_options(zone_a_root=resolved_settings.resolved_zone_a_snapshot_root)
         app_instance.state.engine = engine
+        if resolved_settings.chat_sandbox:
+            from semantica_agent.modules.chat.sandbox import for_gateway
+
+            app_instance.state.chat_sandbox = for_gateway(
+                engine, **resolved_settings.chat_sandbox.model_dump()
+            )
         app_instance.state.project_provisioner = DatabaseBackedStorageProvisioner(engine)
         try:
             readiness = check_readiness(
@@ -162,8 +170,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 ensure_builtin_roles(engine)
         except SQLAlchemyError:
             logger.warning("Database unavailable during startup; readiness probe will report 503")
-        yield
-        engine.dispose()
+        cleanup = None
+        if resolved_settings.chat_sandbox:
+            cleanup = asyncio.create_task(app_instance.state.chat_sandbox.maintain())
+        try:
+            yield
+        finally:
+            if cleanup:
+                cleanup.cancel()
+                with suppress(asyncio.CancelledError):
+                    await cleanup
+            engine.dispose()
 
     app = FastAPI(
         title="Semantica DataAgent API",
@@ -195,6 +212,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(retrieval_router)
     app.include_router(mcp_router)
     app.include_router(chat_router)
+    app.include_router(grant_router)
     app.include_router(warehouse_router)
     app.include_router(operations_router)
     app.include_router(distillation_router)

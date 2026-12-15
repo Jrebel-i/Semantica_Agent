@@ -7,6 +7,8 @@ export const CONTRACT_SSE_EVENTS = [
   'gap.reported',
   'message.delta',
   'run.completed',
+  'run.failed',
+  'run.cancelled',
 ] as const;
 
 export type ContractSseEventName = (typeof CONTRACT_SSE_EVENTS)[number];
@@ -34,6 +36,8 @@ export class ContractSseStreamDecoder {
   }
 
   feedText(chunk: string): SseParseResult {
+    // A transport chunk can split either CRLF in the SSE delimiter.
+    if (this.buffer.endsWith('\r') && chunk.startsWith('\n')) this.buffer = this.buffer.slice(0,-1);
     this.buffer += chunk.replace(/\r\n/g, '\n');
     return this.drainCompleteBlocks();
   }
@@ -118,5 +122,26 @@ function parseSingleBlock(
     return {
       error: { rawEvent, reason: 'Malformed JSON in SSE data frame' },
     };
+  }
+}
+
+// A clean EOF and a network interruption both resume at the last committed event.
+// Never flush an incomplete block from a disconnected transport.
+export async function* readSse(body: ReadableStream<Uint8Array>, signal: AbortSignal) {
+  const reader = body.getReader();
+  const decoder = new ContractSseStreamDecoder();
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    while (!signal.aborted) {
+      const result = await reader.read().catch(() => null);
+      if (signal.aborted || !result || result.done) return;
+      const { frames, errors } = decoder.feedBytes(result.value);
+      if (errors.length) throw new Error('Invalid event stream');
+      if (frames.length) yield frames;
+    }
+  } finally {
+    signal.removeEventListener('abort', cancel);
+    cancel();
   }
 }

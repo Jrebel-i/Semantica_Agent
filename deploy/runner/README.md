@@ -1,0 +1,33 @@
+# #51 首轮问答运行时
+
+本地开发默认关闭。使用仓库根目录作构建上下文，由授权构建节点按 S14 构建 `deploy/runner/Dockerfile`。在 S13 验证 pi 0.52.3 的启动和 RPC 握手，激活本次镜像摘要。构建会从 npm 安装固定版本的 pi，验收以实际构建摘要为准。
+
+会话管理进程配置 `SEMANTICA_CHAT_SANDBOX` 为 JSON 对象。四项必填，以下仅为格式示例。
+
+```json
+{
+  "context": "<隔离集群上下文>",
+  "namespace": "<会话命名空间>",
+  "app_namespace": "<应用命名空间>",
+  "image": "<仓库地址>/runner@sha256:<64位小写十六进制摘要>"
+}
+```
+
+## 部署前准备
+
+- 管理进程需要提供 kubectl 和受限的 kubeconfig，基础应用镜像没有附带 kubectl。仅授权会话命名空间的 Pod 创建、查询、列举、监视、删除和 pods/exec，以及 NetworkPolicy 列表读取。使用专用身份、ResourceQuota 和集群准入规则，限制镜像、卷、服务账号和 Pod 安全配置，禁止额外注入容器。不要把集群授权挂入 runner。
+- 使用独立会话命名空间，预置不可变 ConfigMap `semantica-agent-rules`。键 `AGENTS.md` 取本次提交的 `init/Agents.md`，键 `ca.crt` 存放模型代理的公开 CA 证书。确保命名空间内没有应用凭据。部署前核对规则版本。
+- 在应用命名空间提供 `semantica-model-proxy` Service，目标 Pod 标签 `app=semantica-model-proxy`，服务端口和目标端口均为 TCP 443。证书覆盖 `semantica-model-proxy.<应用命名空间>.svc`。仅转发 POST `/internal/chat/projects/{project_id}/runs/{run_id}/model/v1/chat/completions` 到网关同路径。保留 Authorization 和流式响应，禁用缓存、缓冲及请求体和授权头日志。
+- 会话命名空间只预置一条 NetworkPolicy。用后端环境运行以下命令渲染后，按发布流程审阅并安装到会话命名空间。策略允许访问上述模型代理及 kube-system 中标签为 k8s-app=kube-dns 的 DNS 服务。先验证集群 CNI 确实执行策略，检查 DNS 与代理证书，再开放问答。
+
+```bash
+python -c 'import json,sys; from semantica_agent.modules.chat.sandbox import network_policy; print(json.dumps(network_policy(sys.argv[1])))' '<应用命名空间>'
+```
+
+## 生命周期与复验
+
+每轮使用独立 Pod，名字为 `pi-` 加 run_id 的 SHA-256 前 48 位。网关在 Pod Ready 后调用 search_knowledge，检索成功才通过 exec 标准输入发送本轮问题、证据和短期模型授权。MCP 短授权留在网关。pi 禁用本地工具和扩展，按 [RPC](https://github.com/badlogic/pi-mono/blob/v0.52.3/packages/coding-agent/docs/rpc.md) 发送提示，使用[自定义模型](https://github.com/badlogic/pi-mono/blob/v0.52.3/packages/coding-agent/docs/models.md)连接代理。候选 SQL 经独立帧提交服务端校验。
+
+结束、失败和停止会请求删除 Pod，最长运行 600 秒。创建超时时按本次创建标记核对归属。网关每分钟清理创建超过 12 分钟、名称和标记均符合本适配器约束的残留 Pod。网关持续离线时由集群运维按运行编号核对终态并回收。Pod 限时只负责终止执行。重建后的历史从服务端读取。本票仅覆盖首轮文本，未接入技能、附件、已执行结果文件的重新挂载。
+
+按 S10-A4 验证双用户并行、跨会话文件不可读、越权出站失败、撤权和取消后代理拒绝、Pod 销毁及临时卷回收。核对实际 pi 消息体、中文流、工具轨迹和引用。当前离线测试仅使用本地进程替身，无真实集群验收结论。

@@ -1,0 +1,154 @@
+"""Each frame and its cursor commit together. A terminal commit releases the session slot."""
+
+import asyncio
+import json
+
+from fastapi.responses import StreamingResponse
+from sqlalchemy import select
+
+from semantica_agent.core.errors import AppError
+from semantica_agent.db.engine import create_session_factory
+from semantica_agent.modules.iam.usecases import _as_utc, _utc_now
+
+from .models import ChatEvent, ChatRun, RunEvent, RunItem
+
+
+def append(db, run, event, **payload):
+    if run.status != "running":
+        raise AppError(status_code=409, code="CHAT_FINISHED", message="本轮已结束")
+    if event.startswith("run."):
+        run.status = event.split(".")[1]
+        run.active_slot = None
+    if event == "tool.result":
+        run.search_done = True
+    run.seq += 1
+    db.add(
+        ChatEvent(
+            run_id=run.run_id,
+            seq=run.seq,
+            event=event,
+            payload=dict(
+                session_id=run.session_id,
+                run_id=run.run_id,
+                message_id=run.message_id,
+                seq=run.seq,
+                **payload,
+            ),
+        )
+    )
+    db.flush()
+
+
+def expire(db, run):
+    if run.status == "running" and _as_utc(run.expires_at) <= _utc_now():
+        append(db, run, "run.failed", code="RUN_INTERRUPTED")
+
+
+def find(db, sid, rid, *, lock=False):
+    run = db.get(ChatRun, rid, with_for_update=lock)
+    if not run or run.session_id != sid:
+        raise AppError(status_code=404, code="CHAT_RUN_NOT_FOUND", message="轮次不存在")
+    return run
+
+
+def cancel(db, sid, rid=None):
+    run = (
+        find(db, sid, rid, lock=True)
+        if rid
+        else db.scalar(select(ChatRun).where(ChatRun.active_slot == sid).with_for_update())
+    )
+    if run and run.status == "running":
+        append(db, run, "run.cancelled")
+        return run.run_id
+    return None
+
+
+def frames(db, run, after):
+    rows = db.scalars(
+        select(ChatEvent)
+        .where(ChatEvent.run_id == run.run_id, ChatEvent.seq > after, ChatEvent.seq <= run.seq)
+        .order_by(ChatEvent.seq)
+    )
+    return [RunEvent(event=e.event, data=e.payload) for e in rows]
+
+
+def item(db, run, events=None):
+    return RunItem(
+        run_id=run.run_id,
+        message_id=run.message_id,
+        content=run.content,
+        status=run.status,
+        events=frames(db, run, 0) if events is None else events,
+    )
+
+
+def history(db, sid):
+    active = db.scalar(
+        select(ChatRun)
+        .where(ChatRun.active_slot == sid, ChatRun.expires_at <= _utc_now())
+        .with_for_update()
+    )
+    if active:
+        expire(db, active)
+    runs = db.scalars(
+        select(ChatRun)
+        .where(ChatRun.session_id == sid)
+        .order_by(ChatRun.created_at, ChatRun.run_id)
+    ).all()
+    if not runs:
+        return []
+    cursors = {run.run_id: run.seq for run in runs}
+    grouped = {rid: [] for rid in cursors}
+    for e in db.scalars(
+        select(ChatEvent)
+        .join(ChatRun)
+        .where(ChatRun.session_id == sid)
+        .order_by(ChatEvent.run_id, ChatEvent.seq)
+    ):
+        if e.seq <= cursors.get(e.run_id, 0):
+            grouped[e.run_id].append(RunEvent(event=e.event, data=e.payload))
+    return [item(db, r, grouped[r.run_id]) for r in runs]
+
+
+def subscribe(request, sid, rid, pid, after, authorize):
+    factory = create_session_factory(request.app.state.engine)
+
+    def read(cursor):
+        with factory.begin() as db:
+            authorize(db, request, sid, pid)
+            run = find(db, sid, rid, lock=True)
+            expire(db, run)
+            if cursor > run.seq:
+                raise AppError(status_code=409, code="CHAT_CURSOR_INVALID", message="请刷新会话")
+            return frames(db, run, cursor), run.status, run.message_id
+
+    initial = read(after)
+
+    async def stream():
+        cursor = after
+        batch, status, _ = initial
+        while True:
+            for frame in batch:
+                cursor = frame.data["seq"]
+                data = json.dumps(frame.data, ensure_ascii=False)
+                yield f"event: {frame.event}\ndata: {data}\n\n"
+            if status != "running":
+                return
+            await asyncio.sleep(0.15)
+            if await request.is_disconnected():
+                return
+            try:
+                batch, status, _ = await asyncio.to_thread(read, cursor)
+            except AppError:
+                return
+
+    return StreamingResponse(
+        stream(),
+        media_type="text/event-stream",
+        headers={
+            "X-Chat-Run-Id": rid,
+            "X-Chat-Message-Id": initial[2],
+            "Cache-Control": "no-store",
+            "X-Accel-Buffering": "no",
+        },
+    )

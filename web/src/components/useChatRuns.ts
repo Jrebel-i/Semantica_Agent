@@ -1,0 +1,178 @@
+import {useEffect, useRef, useState} from 'react';
+import type {components} from '../api/schema.generated';
+import {apiRequest, requestEventStream, RequestGenerationGuard, type ApiRequestOptions} from '../lib/apiClient';
+import {append, restoreTurn, startTurn, type Turn, type StoredRun} from '../lib/chatRun';
+import {readSse} from '../lib/sseParser';
+
+type Question = components['schemas']['SendMessage'];
+
+export function useChatRuns(projectId:string|null, onUnauthorized:ApiRequestOptions['onUnauthorized']) {
+  const guard = useRef(new RequestGenerationGuard());
+  // Keep the same key if the server accepted the POST but its response never arrived.
+  const unacknowledged = useRef<{key:string;question:Question} | null>(null);
+  const [turns,setTurns] = useState<Turn[]>([]);
+  const [problem,setProblem] = useState('');
+  const [blocked,setBlocked] = useState(false);
+  const [stopping,setStopping] = useState(false);
+  const [busy,setBusy] = useState(false);
+  useEffect(()=>{
+    const requests = guard.current;
+    return ()=>requests.abort();
+  },[]);
+
+  function revoke() {
+    guard.current.abort();
+    unacknowledged.current = null;
+    setTurns([]);
+    setBusy(false);
+    setStopping(false);
+    setBlocked(true);
+    setProblem('已无权访问此会话。');
+  }
+
+  function load(id:string, runs:StoredRun[]) {
+    guard.current.abort();
+    unacknowledged.current = null;
+    setStopping(false);
+    setProblem('');
+    setBlocked(false);
+    setBusy(false);
+    try {
+      const restored = runs.map(run=>restoreTurn(run,id));
+      setTurns(restored);
+      const active = restored.find(turn=>turn.status==='running');
+      if (active) void follow(id,restored,active);
+    } catch {
+      setBlocked(true);
+      setTurns([]);
+      setProblem('历史记录不完整，请重新打开会话。');
+    }
+  }
+
+  function sessionPath(id:string, endpoint='') {
+    return '/api/v1/chat/sessions/'+encodeURIComponent(id)+endpoint+'?'+new URLSearchParams({project_id:projectId!});
+  }
+
+  async function stop(id:string) {
+    if (!active || stopping) return;
+    const {signal} = guard.current.next();
+    setStopping(true);
+    const response = await apiRequest<StoredRun>(sessionPath(id,'/stop'),{
+      signal,onUnauthorized,method:'POST',body:{run_id:active.run_id},
+    });
+    if (signal.aborted) return;
+    if ([401,403,404].includes(response.httpStatus)) return revoke();
+    setStopping(false);
+    setBusy(false);
+    const run = response.data;
+    if (response.ok && run?.run_id===active.run_id && run.message_id===active.message_id) {
+      try {
+        const final = restoreTurn(run,id);
+        if (final.code==='ACCESS_REVOKED') return revoke();
+        if (final.status!=='running') {
+          setTurns(turns.map(t=>t===active?final:t));
+          setProblem('');
+          return;
+        }
+      } catch {
+        // Keep the last confirmed frames until the user reloads.
+      }
+    }
+    setProblem('无法确认停止，请重新打开会话查看状态。');
+  }
+
+  async function follow(id:string, history:Turn[], turn:Turn, question?:Question, accepted?:()=>void) {
+    const {signal} = guard.current.next();
+
+    setProblem('');
+    setBusy(true);
+    function display() {
+      accepted?.();
+      accepted = undefined;
+      setTurns([...history.filter(t=>t.run_id!==turn.run_id),turn]);
+    }
+    for (let attempt=0; attempt<3; attempt++) {
+      const cursor = turn.run_id ? sessionPath(id,'/runs/'+encodeURIComponent(turn.run_id)+'/events')+'&after='+turn.seq : null;
+      const response = await requestEventStream(cursor ?? sessionPath(id,'/messages'), {
+        signal,onUnauthorized,method:cursor?'GET':'POST',body:cursor?undefined:question,
+      });
+      if (signal.aborted) return;
+      if ([401,403,404].includes(response.httpStatus)) return revoke();
+      if (response.httpStatus===0) continue;
+      if (!response.ok || !response.data?.body) {
+        if (response.httpStatus===412) setProblem('请检查个人模型密钥与问数配置。');
+        else if (response.code==='CHAT_BUSY') setProblem('会话正在生成，请重新打开会话。');
+        else if (response.code==='CHAT_SANDBOX_UNAVAILABLE') setProblem('隔离运行环境未就绪，请稍后重试。');
+        else setProblem('请求失败，请重新打开会话。');
+        setBusy(false);
+        return;
+      }
+      const run_id = response.data.headers.get('X-Chat-Run-Id');
+      const message_id = response.data.headers.get('X-Chat-Message-Id');
+      if (!turn.run_id && run_id && message_id) {
+        turn = {...turn,run_id,message_id};
+        display();
+      }
+      try {
+        for await (const frames of readSse(response.data.body,signal)) {
+          if (signal.aborted) return;
+          for (const frame of frames) {
+            turn = append(turn,id,frame);
+            if (turn.code==='ACCESS_REVOKED') return revoke();
+            if (turn.status!=='running') break;
+          }
+          display();
+          if (turn.status!=='running') {
+            setBusy(false);
+            return;
+          }
+        }
+        if (signal.aborted) return;
+      } catch {
+        if (signal.aborted) return;
+        // Sequence gaps or malformed frames require a fresh authorized snapshot.
+        const result = await apiRequest<components['schemas']['ChatSessionItem']>(sessionPath(id),{
+          signal,onUnauthorized,cache:'no-store',
+        });
+        if (signal.aborted) return;
+        if ([401,403,404].includes(result.httpStatus)) return revoke();
+        const row = result.data;
+        if (!result.ok || row?.project_id!==projectId || row?.session_id!==id) break;
+        try {
+          const restored = (row.runs ?? []).map(run=>restoreTurn(run,id));
+          const match = restored.find(t=>t.run_id===turn.run_id && t.message_id===turn.message_id);
+          if (!match || match.seq<turn.seq) break;
+          history = restored;
+          turn = match;
+          display();
+          if (turn.status!=='running') {
+            setBusy(false);
+            return;
+          }
+        } catch {
+          break;
+        }
+      }
+    }
+    setProblem(turn.run_id?'连接中断，请重新打开会话。':'连接中断，请重试发送。');
+    setBusy(false);
+  }
+
+  function send(id:string, payload:Omit<Question,'client_request_id'>, accepted:()=>void) {
+    if (busy || active || blocked) return;
+    const key = JSON.stringify([id,payload]);
+    if (unacknowledged.current?.key!==key) {
+      const bytes = crypto.getRandomValues(new Uint8Array(16));
+      const client_request_id = Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');
+      unacknowledged.current = {key,question:{...payload,client_request_id}};
+    }
+    const {question} = unacknowledged.current;
+    void follow(id,turns,startTurn(question.content),question,()=>{
+      unacknowledged.current = null;
+      accepted();
+    });
+  }
+
+  const active = turns.find(t=>t.status==='running');
+  return {turns,load,send,stop,revoke,busy:blocked || busy || !!active,problem,active,stopping};
+}

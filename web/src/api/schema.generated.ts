@@ -591,6 +591,23 @@ export interface paths {
         patch: operations["update_chat_session_api_v1_chat_sessions__session_id__patch"];
         trace?: never;
     };
+    "/api/v1/chat/sessions/{session_id}/messages": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Send */
+        post: operations["send_api_v1_chat_sessions__session_id__messages_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/chat/sessions/{session_id}/messages/{message_id}/revalidate-sql": {
         parameters: {
             query?: never;
@@ -602,6 +619,40 @@ export interface paths {
         put?: never;
         /** Revalidate Sql */
         post: operations["revalidate_sql_api_v1_chat_sessions__session_id__messages__message_id__revalidate_sql_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/chat/sessions/{session_id}/runs/{run_id}/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Replay */
+        get: operations["replay_api_v1_chat_sessions__session_id__runs__run_id__events_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/chat/sessions/{session_id}/stop": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Stop */
+        post: operations["stop_api_v1_chat_sessions__session_id__stop_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2813,6 +2864,18 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[RunItem] */
+        ApiEnvelope_RunItem_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["RunItem"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[SampleResult] */
         ApiEnvelope_SampleResult_: {
             /** Code */
@@ -3501,6 +3564,8 @@ export interface components {
             model_id: string;
             /** Project Id */
             project_id: string;
+            /** Runs */
+            runs?: components["schemas"]["RunItem"][];
             /** Session Id */
             session_id: string;
             /** Thinking Level */
@@ -6392,6 +6457,31 @@ export interface components {
             /** Target Key Version */
             target_key_version?: string | null;
         };
+        /** RunEvent */
+        RunEvent: {
+            /** Data */
+            data: {
+                [key: string]: unknown;
+            };
+            /** Event */
+            event: string;
+        };
+        /** RunItem */
+        RunItem: {
+            /** Content */
+            content: string;
+            /** Events */
+            events: components["schemas"]["RunEvent"][];
+            /** Message Id */
+            message_id: string;
+            /** Run Id */
+            run_id: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "running" | "completed" | "cancelled" | "failed";
+        };
         /** SampleInput */
         SampleInput: {
             /** Batch Id */
@@ -6622,6 +6712,25 @@ export interface components {
              */
             zone: "A" | "B" | "C";
         };
+        /** SendMessage */
+        SendMessage: {
+            /** Active Personal Skill Ids */
+            active_personal_skill_ids?: string[];
+            /** Agent Runner */
+            agent_runner: string;
+            /** Attachments */
+            attachments?: string[];
+            /** Client Request Id */
+            client_request_id: string;
+            /** Content */
+            content: string;
+            /** Dialect */
+            dialect?: ("Doris" | "Presto") | null;
+            /** Model Id */
+            model_id: string;
+            /** Thinking Level */
+            thinking_level?: string | null;
+        };
         /**
          * ServiceAccountItem
          * @description Non-secret persisted view of an issued MCP Service Account.
@@ -6837,6 +6946,11 @@ export interface components {
             terms: string[];
             /** Version Id */
             version_id: string;
+        };
+        /** StopMessage */
+        StopMessage: {
+            /** Run Id */
+            run_id: string;
         };
         /**
          * SubmitJobInput
@@ -9955,6 +10069,43 @@ export interface operations {
             };
         };
     };
+    send_api_v1_chat_sessions__session_id__messages_post: {
+        parameters: {
+            query?: {
+                project_id?: string | null;
+            };
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SendMessage"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": string;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     revalidate_sql_api_v1_chat_sessions__session_id__messages__message_id__revalidate_sql_post: {
         parameters: {
             query?: never;
@@ -9978,6 +10129,78 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_ValidationResult_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    replay_api_v1_chat_sessions__session_id__runs__run_id__events_get: {
+        parameters: {
+            query?: {
+                project_id?: string | null;
+                after?: number;
+            };
+            header?: never;
+            path: {
+                session_id: string;
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": string;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    stop_api_v1_chat_sessions__session_id__stop_post: {
+        parameters: {
+            query?: {
+                project_id?: string | null;
+            };
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StopMessage"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_RunItem_"];
                 };
             };
             /** @description Validation Error */

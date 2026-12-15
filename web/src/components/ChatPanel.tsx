@@ -1,3 +1,4 @@
+import {ChatTranscript} from './ChatTranscript';
 import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import type { SessionData } from '../lib/authApi';
@@ -18,7 +19,7 @@ export function ChatPanel({project, session, models}: {
 }) {
   const chat = useChatSessions();
   const composer = useAskDraft(models);
-  const {current, draft, setDraft, pending, error} = chat;
+  const {runs, current, draft, setDraft, pending, error} = chat;
   const {runner, model, level, ready} = composer;
   const [notice, setNotice] = useState('');
   const title = useRef<HTMLHeadingElement>(null);
@@ -38,18 +39,28 @@ export function ChatPanel({project, session, models}: {
   const bound = session.credential_status?.litellm_sk_bound && models.pool?.bound !== false;
   const canConfigure = canAccessView(session, 'settings', projectId);
   const readOnly = project.status !== 'active' || current?.lifecycle === 'archived';
-  const canSave = bound && ready && !pending && !readOnly;
+  const canSave = bound && ready && !pending && !readOnly && !runs.busy;
 
-  async function save() {
+  const question = draft.text.trim();
+  const tooLong = Array.from(question).length>512;
+  async function save(send=false) {
     if (!canSave || !runner || !model) return;
     const configuration = {
       agent_runner: runner.agent_id, model_id: model.model_id, thinking_level: level,
       ...(warehouse && {dialect}),
     };
     setNotice('');
-    const success = current ? await chat.change({configuration}) : await chat.create({
+    const selected = current ?? await chat.create({
       project_id: projectId, title: draft.title?.trim() || '新会话', ...configuration,
     });
+    if (!selected) return;
+    if (send) {
+      runs.send(selected.session_id,{...configuration,content:question},()=>{
+        setDraft({...draft,text:''},selected.session_id);
+      });
+      return;
+    }
+    const success = !current || await chat.change({configuration});
     if (success) setNotice('会话设置已保存，草稿仍留在本页。');
   }
 
@@ -61,12 +72,12 @@ export function ChatPanel({project, session, models}: {
     </div>
     {current && project.status === 'active' && (
       <div className="flex flex-wrap gap-2">
-        <button className={control} disabled={pending} onClick={()=>{setName(current.title); setDialog('rename');}}>改名</button>
-        <button className={control} disabled={pending} onClick={()=>{
+        <button className={control} disabled={pending || runs.busy} onClick={()=>{setName(current.title); setDialog('rename');}}>改名</button>
+        <button className={control} disabled={pending || runs.busy} onClick={()=>{
           setNotice('');
           void chat.change({lifecycle:readOnly?'active':'archived'});
         }}>{readOnly?'恢复会话':'归档'}</button>
-        <button className={control+' text-red-700 dark:text-red-300'} disabled={pending} onClick={()=>setDialog('delete')}>删除</button>
+        <button className={control+' text-red-700 dark:text-red-300'} disabled={pending || runs.busy} onClick={()=>setDialog('delete')}>删除</button>
         <AccessibleModal open={dialog!==null} title={dialog==='rename'?'会话改名':'永久删除会话？'}
           onClose={()=>{if (!pending) setDialog(null);}}>
           <form className="space-y-4" onSubmit={async event=>{
@@ -96,17 +107,30 @@ export function ChatPanel({project, session, models}: {
     {current && <p className="break-all text-[var(--muted)]">
       {[current.agent_runner, current.model_id, current.thinking_level, warehouse && current.dialect].filter(Boolean).join(' · ')}
     </p>}
-    <fieldset disabled={readOnly || pending} className="min-w-0" onChange={()=>setNotice('')}>
+    <ChatTranscript turns={runs.turns} warehouse={warehouse}/>
+    {runs.busy && !runs.active && !runs.problem && <p role="status">正在发送问题…</p>}
+    {current && runs.active && <button type="button" className={control}
+      disabled={runs.stopping || pending} onClick={()=>void runs.stop(current.session_id)}>
+      {runs.stopping?'正在停止…':'停止生成'}
+    </button>}
+    {runs.problem && <p role="alert">{runs.problem}</p>}
+    <fieldset disabled={readOnly || pending || runs.busy} className="min-w-0" onChange={()=>setNotice('')}>
       {!current && <input className={control+' w-full'} aria-label="会话名称" placeholder="会话名称（选填）" maxLength={128}
         value={draft.title ?? ''} onChange={event=>setDraft({...draft,title:event.target.value})} />}
       {bound && canConfigure && <AskModelControls models={models} composer={composer} projectId={projectId} />}
+      {tooLong && <p role="alert">问题最多 512 个字符。</p>}
+      {draft.image && <p>本轮仅支持文本，请先移除图片。</p>}
+      {runner && runner.agent_id!=='pi' && <p>请选择 pi 运行器发送问题。</p>}
       <div className="mt-4 flex flex-wrap items-center gap-2">
         {warehouse && <select aria-label="问数方言" value={dialect} className={control}
           onChange={event=>setDraft({...draft,dialect:event.target.value==='Doris'?'Doris':'Presto'})}>
           <option>Doris</option><option>Presto</option>
         </select>}
+        {bound && canConfigure && <button type="button" disabled={!canSave || !question || tooLong || !!draft.image || runner?.agent_id!=='pi'}
+          className="rounded-lg bg-[var(--primary)] px-3 py-2 text-white disabled:opacity-50"
+          onClick={()=>void save(true)}>发送问题</button>}
         <button type="button" data-testid="btn-ask-send" disabled={!canSave} onClick={()=>void save()}
-          className="rounded-lg bg-[var(--primary)] px-3 py-2 font-medium text-white disabled:opacity-50">
+          className={control}>
           {!bound ? '需绑定个人密钥 (412)' : current ? '保存会话设置' : '创建会话'}
         </button>
       </div>
@@ -114,7 +138,7 @@ export function ChatPanel({project, session, models}: {
     {pending && <p role="status">正在处理会话…</p>}
     {error && !dialog ? <p role="alert">{error}</p> : notice && <p role="status">{notice}</p>}
     {warehouse && <div className="flex flex-wrap gap-3 text-[var(--muted)]">
-      <button data-testid="btn-ask-sql-validate" disabled={!canSave} onClick={()=>setNotice('已具备模型凭据，SQL 校验将在问数消息接入后开放。')}>SQL 校验条件</button>
+      <button data-testid="btn-ask-sql-validate" disabled={!canSave} onClick={()=>setNotice('已具备模型凭据，只有通过校验的 SQL 才会在回答中显示。')}>SQL 校验条件</button>
       <button data-testid="btn-ask-sql-execute" disabled={readOnly || !session.credential_status?.dtb_dev_key_bound} onClick={()=>setNotice('已绑定只读取数凭据。取数需要先生成并确认查询计划。')}>只读取数{session.credential_status?.dtb_dev_key_bound?'已绑定':'未绑定'}</button>
     </div>}
   </section>;

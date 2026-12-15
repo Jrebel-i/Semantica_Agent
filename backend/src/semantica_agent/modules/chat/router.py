@@ -1,16 +1,23 @@
 """Authenticated per-owner chat session controls."""
 
+from datetime import timedelta
+from hashlib import sha256
 from math import ceil
+from threading import Thread
 from uuid import uuid4
 
 from fastapi import APIRouter, Query, Request
+from fastapi.responses import StreamingResponse
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from semantica_agent.core.envelope import ApiEnvelope, PaginatedData, make_envelope
 from semantica_agent.core.errors import AppError
 from semantica_agent.core.request_context import extract_bearer_token, get_request_id, get_trace_id
 from semantica_agent.db.engine import create_session_factory
+from semantica_agent.modules.builds.pg_retention import pin_release
+from semantica_agent.modules.builds.views import read_release
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import (
     SessionData,
@@ -22,14 +29,21 @@ from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.query.web import EditSQL, ValidationResult, revalidate
 from semantica_agent.modules.workspace.model_pool import PersonalModelPool, personal_models
 
+from . import grants, journal
 from .models import (
     ChatConfiguration,
+    ChatRun,
     ChatSession,
     ChatSessionItem,
     CreateChatSession,
     Lifecycle,
+    RunItem,
+    SendMessage,
+    StopMessage,
     UpdateChatSession,
 )
+from .producer import cancel_runtime, produce
+from .sandbox import SandboxRequest
 
 router = APIRouter(prefix="/api/v1/chat/sessions", tags=["chat"])
 
@@ -147,9 +161,11 @@ def create_chat_session(
 def get_chat_session(
     request: Request, session_id: str, project_id: str | None = None
 ) -> ApiEnvelope[ChatSessionItem]:
-    with create_session_factory(request.app.state.engine)() as db:
+    with create_session_factory(request.app.state.engine).begin() as db:
         row, _ = _owned(db, _actor(request), session_id, project_id)
-        return _reply(request, ChatSessionItem.model_validate(row))
+        result = ChatSessionItem.model_validate(row)
+        result.runs = journal.history(db, session_id)
+        return _reply(request, result)
 
 
 @router.get("")
@@ -197,6 +213,7 @@ def update_chat_session(
     actor = _actor(request)
     state = request.app.state
     factory = create_session_factory(state.engine)
+    stopped = None
     pool = None
     if payload.configuration is not None:
         # Release the preflight read before S03 opens its own connection. Recheck
@@ -209,6 +226,8 @@ def update_chat_session(
         if len(payload.model_fields_set) != 1:
             raise AppError(status_code=422, code="VALIDATION_ERROR", message="请指定一项会话变更")
         if payload.lifecycle:
+            if payload.lifecycle == "archived":
+                stopped = journal.cancel(db, session_id)
             row.lifecycle = payload.lifecycle
             action = "chat_archived" if row.lifecycle == "archived" else "chat_restored"
         elif payload.title:
@@ -225,7 +244,8 @@ def update_chat_session(
             raise AppError(status_code=422, code="VALIDATION_ERROR", message="会话变更不能为空")
         row.updated_at = _utc_now(None)
         _audit(db, actor, request, action, row)
-        return _reply(request, ChatSessionItem.model_validate(row))
+    cancel_runtime(state, stopped)
+    return _reply(request, ChatSessionItem.model_validate(row))
 
 
 @router.delete("/{session_id}")
@@ -235,9 +255,11 @@ def delete_chat_session(
     actor = _actor(request)
     with create_session_factory(request.app.state.engine).begin() as db:
         row, _ = _owned(db, actor, session_id, project_id, write=True)
+        stopped = journal.cancel(db, session_id)
         db.delete(row)
         _audit(db, actor, request, "chat_deleted", row)
-        return _reply(request, ChatSessionItem.model_validate(row))
+    cancel_runtime(request.app.state, stopped)
+    return _reply(request, ChatSessionItem.model_validate(row))
 
 
 @router.post(
@@ -246,4 +268,143 @@ def delete_chat_session(
 )
 def revalidate_sql(request: Request, session_id: str, message_id: str, payload: EditSQL):
     result = revalidate(request.app.state, _actor(request), session_id, message_id, payload)
+    return _reply(request, result)
+
+
+def _reader(db, request, sid, pid):
+    _owned(db, _actor(request), sid, pid)
+
+
+def _prior(db, sid, payload, fingerprint):
+    old = db.scalar(
+        select(ChatRun).where(
+            ChatRun.session_id == sid, ChatRun.client_request_id == payload.client_request_id
+        )
+    )
+    if old and old.fingerprint != fingerprint:
+        raise AppError(
+            status_code=409, code="CHAT_IDEMPOTENCY_CONFLICT", message="请求编号已用于其他内容"
+        )
+    return old
+
+
+def _busy():
+    return AppError(status_code=409, code="CHAT_BUSY", message="会话已有进行中的轮次")
+
+
+def _start(request, sid, pid, payload):
+    state = request.app.state
+    factory = create_session_factory(state.engine)
+    actor = _actor(request)
+    fingerprint = sha256(payload.model_dump_json().encode()).hexdigest()
+    with factory() as db:
+        chat, _ = _owned(db, actor, sid, pid)
+        if old := _prior(db, sid, payload, fingerprint):
+            return old.run_id
+        pid = chat.project_id
+    if not payload.content.strip():
+        raise AppError(status_code=422, code="CHAT_EMPTY", message="请输入问题")
+    pool = personal_models(state.engine, state.settings, actor=actor)
+    with factory() as db:
+        chat, project = _owned(db, actor, sid, pid)
+        _configuration(pool, project, payload)
+    if not getattr(state, "chat_sandbox", None) or payload.agent_runner != "pi":
+        raise AppError(
+            status_code=503, code="CHAT_SANDBOX_UNAVAILABLE", message="隔离运行环境未就绪"
+        )
+    uid = actor.user.user_id
+    view = read_release(state.engine, state.settings, pid, user_id=uid)
+    try:
+        with factory.begin() as db:
+            chat, project = _owned(db, actor, sid, pid, write=True)
+            if chat.lifecycle != "active":
+                raise AppError(status_code=409, code="CHAT_ARCHIVED", message="请先恢复会话")
+            if old := _prior(db, sid, payload, fingerprint):
+                return old.run_id
+            active = db.scalar(select(ChatRun).where(ChatRun.active_slot == sid).with_for_update())
+            if active:
+                journal.expire(db, active)
+                if active.status == "running":
+                    raise _busy()
+            if view.storage_backend == "postgresql":
+                pin_release(db, uid, pid, view.release_id, permission="ask:chat")
+            config = _configuration(pool, project, payload)
+            now = _utc_now()
+            chat.updated_at = now
+            for k, v in config.items():
+                setattr(chat, k, v)
+            run = ChatRun(
+                run_id=uuid4().hex,
+                session_id=sid,
+                login_session_id=actor.session_id,
+                user_id=uid,
+                project_id=pid,
+                message_id=uuid4().hex,
+                client_request_id=payload.client_request_id,
+                fingerprint=fingerprint,
+                active_slot=sid,
+                content=payload.content,
+                status="running",
+                release_id=view.release_id,
+                backend=view.storage_backend,
+                created_at=now,
+                expires_at=now + timedelta(minutes=5),
+                **config,
+            )
+            req = SandboxRequest(
+                run.run_id,
+                sid,
+                uid,
+                pid,
+                run.release_id,
+                run.backend,
+                run.model_id,
+                run.thinking_level,
+                run.content,
+                grants.issue(run, "mcp"),
+                grants.issue(run, "model"),
+            )
+            db.add(run)
+            _audit(db, actor, request, "chat_sent", chat)
+    except IntegrityError:
+        with factory() as db:
+            if old := _prior(db, sid, payload, fingerprint):
+                return old.run_id
+        raise _busy() from None
+    Thread(target=produce, args=(state, req, project.project_type), daemon=True).start()
+    return run.run_id
+
+
+_SSE = {200: {"content": {"text/event-stream": {"schema": {"type": "string"}}}}}
+
+
+@router.post("/{session_id}/messages", response_class=StreamingResponse, responses=_SSE)
+def send(request: Request, session_id: str, payload: SendMessage, project_id: str | None = None):
+    rid = _start(request, session_id, project_id, payload)
+    return journal.subscribe(request, session_id, rid, project_id, 0, _reader)
+
+
+@router.get("/{session_id}/runs/{run_id}/events", response_class=StreamingResponse, responses=_SSE)
+def replay(
+    request: Request,
+    session_id: str,
+    run_id: str,
+    project_id: str | None = None,
+    after: int = Query(0, ge=0),
+):
+    return journal.subscribe(request, session_id, run_id, project_id, after, _reader)
+
+
+@router.post("/{session_id}/stop")
+def stop(
+    request: Request, session_id: str, payload: StopMessage, project_id: str | None = None
+) -> ApiEnvelope[RunItem]:
+    actor = _actor(request)
+    with create_session_factory(request.app.state.engine).begin() as db:
+        chat, _ = _owned(db, actor, session_id, project_id, write=True)
+        stopped = journal.cancel(db, session_id, payload.run_id)
+        if stopped:
+            _audit(db, actor, request, "chat_stopped", chat)
+        result = journal.item(db, journal.find(db, session_id, payload.run_id))
+    cancel_runtime(request.app.state, stopped)
     return _reply(request, result)

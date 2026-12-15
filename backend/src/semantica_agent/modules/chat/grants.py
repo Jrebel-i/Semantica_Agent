@@ -1,0 +1,287 @@
+"""Short-lived, audience-separated sandbox grants and the pi model gateway."""
+
+import hashlib
+import json
+import secrets
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
+from typing import Literal
+from urllib.parse import urlsplit
+
+from fastapi import APIRouter, Request
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from semantica_agent.core.errors import AppError
+from semantica_agent.core.request_context import extract_bearer_token
+from semantica_agent.db.engine import create_session_factory
+from semantica_agent.modules.credentials.usecases import (
+    PURPOSE_USER_LITELLM_SK,
+    _validate_approved_gateway,
+    resolve_credential_secret,
+)
+from semantica_agent.modules.iam.authz import require_permission
+from semantica_agent.modules.iam.models import AuthSession
+from semantica_agent.modules.iam.usecases import SessionData, _as_utc, _utc_now, resolve_job_actor
+from semantica_agent.modules.projects.models import Project
+from semantica_agent.modules.workspace.model_pool import _binding_ref, _credential, personal_models
+
+from .models import ChatRun, ChatSession
+
+router = APIRouter(
+    prefix="/internal/chat/projects/{project_id}/runs/{run_id}/model/v1", include_in_schema=False
+)
+
+
+def _denied():
+    return AppError(status_code=401, code="CHAT_GRANT_INVALID", message="轮次授权无效或已过期")
+
+
+def _digest(run: ChatRun, token: str, audience: str) -> str:
+    # Cover the immutable scope so copying a digest cannot transfer authority.
+    scope = (
+        audience,
+        run.run_id,
+        run.session_id,
+        run.login_session_id,
+        run.user_id,
+        run.project_id,
+        run.release_id,
+        run.backend,
+        run.agent_runner,
+        run.model_id,
+        run.thinking_level,
+        _as_utc(run.expires_at).isoformat(),
+    )
+    return hashlib.sha256(json.dumps([scope, token]).encode()).hexdigest()
+
+
+def issue(run: ChatRun, audience: str) -> str:
+    token = secrets.token_urlsafe(32)
+    digest = _digest(run, token, audience)
+    if audience == "mcp":
+        run.mcp_hash = digest
+    elif audience == "model":
+        run.model_hash = digest
+    else:
+        raise ValueError("unknown grant audience")
+    return token
+
+
+def verify(db: Session, token: str, audience: str, project_id: str, run_id: str) -> ChatRun:
+    run, _ = _authorize(db, token, audience, project_id, run_id)
+    return run
+
+
+def _authorize(
+    db: Session, token: str, audience: str, project_id: str, run_id: str
+) -> tuple[ChatRun, SessionData]:
+    run = db.get(ChatRun, run_id, populate_existing=True)
+    if not run or run.project_id != project_id or audience not in ("model", "mcp"):
+        raise _denied()
+    expected = run.model_hash if audience == "model" else run.mcp_hash
+    if not token or not secrets.compare_digest(expected, _digest(run, token, audience)):
+        raise _denied()
+    now = _utc_now()
+    if (
+        run.status != "running"
+        or run.active_slot != run.session_id
+        or _as_utc(run.expires_at) <= now
+        or run.agent_runner != "pi"
+        or (audience == "model" and not run.search_done)
+    ):
+        raise _denied()
+    login = db.get(AuthSession, run.login_session_id, populate_existing=True)
+    if (
+        not login
+        or login.user_id != run.user_id
+        or login.revoked_at
+        or _as_utc(login.expires_at) <= now
+    ):
+        raise _denied()
+    chat = db.get(ChatSession, run.session_id, populate_existing=True)
+    if (
+        not chat
+        or chat.owner_user_id != run.user_id
+        or chat.project_id != project_id
+        or chat.lifecycle != "active"
+        or chat.model_id != run.model_id
+        or chat.agent_runner != run.agent_runner
+        or chat.thinking_level != run.thinking_level
+    ):
+        raise _denied()
+    project = db.get(Project, project_id, populate_existing=True)
+    if not project or project.status != "active":
+        raise _denied()
+    actor = resolve_job_actor(db, user_id=run.user_id, job_id=run_id)
+    require_permission(actor, "ask:chat", project_id=project_id)
+    return run, actor
+
+
+class TextBlock(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    type: Literal["text"]
+    text: str
+
+
+class Message(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    role: Literal["system", "user", "assistant"]
+    content: str | list[TextBlock]
+
+
+class Completion(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    model: str
+    stream: Literal[True]
+    messages: list[Message] = Field(min_length=1)
+    max_tokens: int | None = Field(default=None, gt=0)
+    stream_options: dict | None = None
+
+
+def _chunks(connection, response, key, expires_at, recheck):
+    # Only expose pi's text stream and token counts. Gateway diagnostics can contain credentials.
+    tail = ""
+    escaped_key = json.dumps(key)[1:-1]
+    try:
+        with response:
+            while _utc_now() < expires_at:
+                line = response.readline(1024 * 1024)
+                if not line or not line.endswith(b"\n"):
+                    break
+                if not line.startswith(b"data:"):
+                    continue
+                data = line[5:].strip()
+                if data == b"[DONE]":
+                    recheck()
+                    yield "data: [DONE]\n\n"
+                    return
+                item = json.loads(data)
+                if "error" in item:
+                    break
+                choices = []
+                for choice in item["choices"]:
+                    delta = choice["delta"]
+                    clean = {k: delta[k] for k in ("role", "content") if k in delta}
+                    content = clean.get("content") or ""
+                    if not isinstance(content, str) or key in tail + content:
+                        raise ValueError
+                    tail = (tail + content)[-(len(key) - 1) :]
+                    choices.append(
+                        dict(
+                            index=choice["index"],
+                            delta=clean,
+                            finish_reason=choice.get("finish_reason"),
+                        )
+                    )
+                chunk = {"choices": choices}
+                if usage := item.get("usage"):
+                    chunk["usage"] = {
+                        k: usage[k]
+                        for k in ("prompt_tokens", "completion_tokens", "total_tokens")
+                        if k in usage
+                    }
+                encoded = json.dumps(chunk, ensure_ascii=False)
+                if escaped_key in encoded:
+                    break
+                recheck()
+                yield f"data: {encoded}\n\n"
+    except (
+        AppError,
+        SQLAlchemyError,
+        OSError,
+        HTTPException,
+        ValueError,
+        TypeError,
+        KeyError,
+        AttributeError,
+        RecursionError,
+    ):
+        pass
+    finally:
+        connection.close()
+    yield 'data: {"error":{"message":"Model stream interrupted"}}\n\n'
+
+
+def _stream(base_url, key, body, expires_at, recheck):
+    url = urlsplit(base_url)
+    if (
+        url.scheme not in ("http", "https")
+        or not url.hostname
+        or url.username is not None
+        or url.query
+        or url.fragment
+    ):
+        raise _denied()
+    transport = HTTPSConnection if url.scheme == "https" else HTTPConnection
+    connection = transport(url.hostname, url.port, timeout=30)
+    encoded = json.dumps(body).encode()
+    recheck()
+    try:
+        connection.request(
+            "POST",
+            url.path.rstrip("/") + "/chat/completions",
+            encoded,
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": "Bearer " + key,
+                "Accept": "text/event-stream",
+            },
+        )
+        response = connection.getresponse()
+        if response.status != 200 or response.headers.get_content_type() != "text/event-stream":
+            response.close()
+            raise ValueError()
+    except (OSError, HTTPException, ValueError):
+        connection.close()
+        raise AppError(
+            status_code=502, code="CHAT_MODEL_UNAVAILABLE", message="模型网关不可用"
+        ) from None
+    return StreamingResponse(
+        _chunks(connection, response, key, expires_at, recheck), media_type="text/event-stream"
+    )
+
+
+@router.post("/chat/completions")
+def completions(request: Request, project_id: str, run_id: str, payload: Completion):
+    from .router import _configuration
+
+    if len(request.headers.getlist("authorization")) != 1:
+        raise _denied()
+    state = request.app.state
+    factory = create_session_factory(state.engine)
+    token = extract_bearer_token(request)
+    with factory() as db:
+        run, actor = _authorize(db, token, "model", project_id, run_id)
+        if payload.model != run.model_id:
+            raise AppError(status_code=403, code="CHAT_MODEL_FORBIDDEN", message="模型与轮次不匹配")
+        project = db.get(Project, project_id)
+    auth = resolve_credential_secret(
+        state.engine,
+        state.settings,
+        owner_type="user",
+        owner_id=run.user_id,
+        purpose=PURPOSE_USER_LITELLM_SK,
+    )
+    url = _validate_approved_gateway(auth.metadata.get("base_url"), state.settings)
+    pool = personal_models(state.engine, state.settings, actor=actor)
+    _configuration(pool, project, run)
+
+    def recheck():
+        with factory() as db:
+            _, current = _authorize(db, token, "model", project_id, run_id)
+            require_permission(current, "personal:workspace")
+            row = _credential(db, run.user_id)
+            if (
+                not row
+                or row.credential_id != auth.credential_id
+                or _binding_ref(row) != auth.metadata.get("binding_ref", auth.credential_id)
+            ):
+                raise _denied()
+
+    body = payload.model_dump(exclude_none=True)
+    body["stream_options"] = {"include_usage": True}
+    if run.thinking_level:
+        body["reasoning_effort"] = run.thinking_level
+    return _stream(url, auth.secret, body, _as_utc(run.expires_at), recheck)

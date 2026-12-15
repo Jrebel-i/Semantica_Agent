@@ -1,0 +1,195 @@
+"""Drive the isolated runner independently of the HTTP subscriber."""
+
+import re
+import time
+from contextlib import closing, suppress
+from types import SimpleNamespace
+from uuid import uuid4
+
+from semantica_agent.core.errors import AppError
+from semantica_agent.db.engine import create_session_factory
+from semantica_agent.modules.iam.usecases import _as_utc, _utc_now
+from semantica_agent.modules.mcp import evidence
+from semantica_agent.modules.query.plans import evaluate, message_plan, require_active
+
+from . import grants
+from .journal import append, find
+from .models import ChatRun, ChatSession
+
+
+def citations(state, ctx, data):
+    anchors = {
+        (e["doc_id"], e["line_range"]): e["version_id"]
+        for e in ctx.evidence.values()
+        if e["zone"] == "A"
+    }
+    for chunk in data["a_zone_chunks"]:
+        start, end = chunk["line_range"].replace("L", "").split("-")
+        detail = evidence.read(
+            state,
+            ctx,
+            dict(
+                zone="A",
+                path=chunk["file_path"],
+                anchor=chunk["anchor"],
+                start_line=int(start),
+                end_line=int(end),
+            ),
+        )
+        yield dict(
+            detail=detail[:8192],
+            zone="A",
+            ref=chunk["file_path"] + "#" + chunk["line_range"],
+            excerpt=chunk["snippet"],
+            anchor=chunk["anchor"],
+            doc_id=chunk["doc_id"],
+            version_id=anchors[chunk["doc_id"], chunk["line_range"]],
+        )
+    for hit in data["c_zone_hits"]:
+        yield dict(
+            detail=hit["display_name"] + " · " + hit["entity_kind"] + " · " + hit["entity_ref"],
+            zone="C",
+            ref=hit["entity_ref"],
+            excerpt=hit["description"],
+            source=hit["yaml_file"],
+        )
+    for table in data["b_zone_tables"]:
+        yield dict(
+            zone="B",
+            ref=table["table_fqn"],
+            excerpt=table["grain"] or table["table_fqn"],
+            detail="分区字段 " + ("、".join(table["partition_columns"]) or "无"),
+        )
+
+
+def cancel_runtime(state, rid):
+    if rid:
+        with suppress(Exception):
+            state.chat_sandbox.cancel(rid)
+
+
+def produce(state, req, kind):
+    factory = create_session_factory(state.engine)
+
+    def authorized(db):
+        run = find(db, req.session_id, req.run_id, lock=True)
+        grants.verify(db, req.mcp_token, "mcp", req.project_id, req.run_id)
+        return run
+
+    def emit(event, **fields):
+        with factory.begin() as db:
+            append(db, authorized(db), event, **fields)
+
+    error = "RUN_INTERRUPTED"
+    try:
+        with factory.begin() as db:
+            authorized(db)
+        with closing(state.chat_sandbox.stream(req)) as stream:
+            if next(stream)["type"] != "ready":
+                raise ValueError
+            emit(
+                "session.ready", pod_status="ready", release_id=req.release_id, backend=req.backend
+            )
+            if next(stream)["type"] != "search":
+                raise ValueError
+            call = dict(tool="search_knowledge", call_id=uuid4().hex)
+            emit("tool.call", args={"query": req.question}, **call)
+            error = "RETRIEVAL_FAILED"
+            started = time.monotonic()
+            ctx = SimpleNamespace(
+                project_id=req.project_id,
+                user_id=req.user_id,
+                backend=req.backend,
+                release_id=req.release_id,
+                evidence={},
+            )
+            result, notice = evidence.search(
+                state, SimpleNamespace(project_type=kind), ctx, dict(query=req.question)
+            )
+            refs = [
+                dict(c, id=f"cite-{n}", release_id=req.release_id)
+                for n, c in enumerate(citations(state, ctx, result), 1)
+            ]
+            emit(
+                "tool.result",
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+                summary=f"命中 {len(refs)} 条证据。{notice}",
+                citations=refs,
+                **call,
+            )
+            if not refs or result["ambiguity_candidates"]:
+                error = "EVIDENCE_INSUFFICIENT" if not refs else "CLARIFICATION_REQUIRED"
+                raise ValueError
+            error = "RUN_INTERRUPTED"
+            frame = stream.send(dict(result, notice=notice))
+            pending = ""
+            length = 0
+            has_plan = False
+            while True:
+                if frame["type"] == "text":
+                    text = frame["text"]
+                    length += len(text)
+                    if not isinstance(text, str) or length > 65536:
+                        raise ValueError
+                    pending += text
+                    # Hold trailing Latin tokens across chunks, including a split SELECT.
+                    if re.search(
+                        r"(?i)(?<![a-z0-9_])(?:select|with|insert|update|delete|drop|alter|create|merge|truncate)(?![a-z0-9_])|```",
+                        pending,
+                    ):
+                        raise ValueError
+                    suffix = re.search(r"[a-zA-Z0-9_`]+$", pending)
+                    end = suffix.start() if suffix else len(pending)
+                    if end:
+                        emit("message.delta", delta=pending[:end])
+                        pending = pending[end:]
+                elif frame["type"] == "sql" and kind == "warehouse" and not has_plan:
+                    with factory() as db:
+                        run = authorized(db)
+                        dialect = run.dialect
+                        plan = message_plan(
+                            db.get(ChatSession, req.session_id),
+                            run.message_id,
+                            req.release_id,
+                            {
+                                h["entity_ref"]
+                                for h in result["c_zone_hits"]
+                                if h["yaml_file"]
+                                and h["entity_ref"].startswith(("metric:", "segment:", "binding:"))
+                            },
+                        )
+                    checked = evaluate(state, plan, frame["sql"], dialect)
+                    if not checked["valid"]:
+                        raise ValueError
+                    with factory.begin() as db:
+                        run = authorized(db)
+                        require_active(db, plan)
+                        db.add(plan)
+                        append(
+                            db,
+                            run,
+                            "sql.validated",
+                            sql=checked["normalized_sql"],
+                            checks=checked["checks"],
+                            dialect=dialect,
+                            ready_to_execute=True,
+                        )
+                    has_plan = True
+                elif frame["type"] == "completed" and (length or has_plan):
+                    if pending:
+                        emit("message.delta", delta=pending)
+                    emit("run.completed")
+                    return
+                else:
+                    raise ValueError
+                frame = next(stream)
+    except Exception as exc:
+        with factory.begin() as db:
+            run = db.get(ChatRun, req.run_id, with_for_update=True)
+            if run and run.status == "running":
+                if _as_utc(run.expires_at) <= _utc_now():
+                    error = "RUN_INTERRUPTED"
+                elif isinstance(exc, AppError) and exc.status_code in (401, 403):
+                    error = "ACCESS_REVOKED"
+                append(db, run, "run.failed", code=error)
+        # Closing the runner iterator owns cleanup, even after a failed create.

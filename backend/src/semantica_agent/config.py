@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from semantica_agent.request_budget import ModelBudget
@@ -18,6 +18,14 @@ ALLOWED_REDIS_SCHEMES = frozenset({"redis", "rediss"})
 DEV_DEFAULT_DATABASE_URL = "sqlite:///./semantica_dev.sqlite3"
 DEV_DEFAULT_REDIS_URL = "redis://127.0.0.1:6379/0"
 DEV_DEFAULT_AUTH_SECRET = "dev-only-change-before-staging-or-prod-32bytes"
+
+
+class ChatSandboxSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    context: str
+    namespace: str
+    app_namespace: str
+    image: str
 
 
 class Settings(BaseSettings):
@@ -88,6 +96,7 @@ class Settings(BaseSettings):
     infra_allowed_host_patterns: str = ""
     infra_health_stale_seconds: int = Field(default=600, ge=10, le=86400)
     model_capability_stale_seconds: int = Field(default=3600, ge=10, le=604800)
+    chat_sandbox: ChatSandboxSettings | None = None
     runner_verifier_url: str | None = Field(default=None, max_length=512)
     zone_a_snapshot_root: Path | None = None
     zone_c_git_root: Path | None = None

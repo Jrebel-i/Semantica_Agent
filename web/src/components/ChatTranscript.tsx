@@ -1,0 +1,63 @@
+import { useState } from 'react';
+import type { Turn } from '../lib/chatRun';
+import { AccessibleModal } from './AccessibleModal';
+
+const failures = new Map([
+  ['RETRIEVAL_FAILED','知识检索失败，请稍后重试。'],
+  ['CLARIFICATION_REQUIRED','存在多种口径，请在问题中明确具体口径。'],
+  ['EVIDENCE_INSUFFICIENT','本轮证据不足，无法回答。'],
+  ['ACCESS_REVOKED','本轮已中断，请重新提问。'],
+  ['RUN_INTERRUPTED','本轮已中断，请重新提问。'],
+]);
+
+export function ChatTranscript({turns,warehouse}: {turns: Turn[]; warehouse:boolean}) {
+  return turns.map(turn=><ChatTurn key={turn.run_id} turn={turn} warehouse={warehouse} />);
+}
+
+function ChatTurn({turn,warehouse}: {turn:Turn; warehouse:boolean}) {
+  const [open,setOpen] = useState(false);
+  return <article className="space-y-3 border-t border-[var(--line)] pt-4 [overflow-wrap:anywhere]">
+    <p className="ml-auto w-fit max-w-[90%] whitespace-pre-wrap rounded-2xl bg-[var(--tint)] px-4 py-2 text-[15px]">{turn.content}</p>
+    <details className="text-[var(--muted)]">
+      <summary className="w-fit cursor-pointer rounded-full border border-[var(--line)] px-3 py-1">
+        运行过程 · {turn.tools.size} 次工具调用
+      </summary>
+      <div className="mt-2 space-y-2 border-l-2 border-[var(--line)] pl-3">
+        {turn.release && <p>发布版本 {turn.release} · {turn.backend}</p>}
+        {Array.from(turn.tools,([id,tool])=><div key={id}>
+          <code>{tool.name}</code> {tool.elapsed!==undefined && <span>{tool.elapsed} ms</span>}
+          <p>{tool.summary}</p>
+        </div>)}
+      </div>
+    </details>
+    <p className="whitespace-pre-wrap text-[15px] leading-7">{turn.answer}</p>
+    {warehouse && turn.status==='completed' && turn.sql && <details className="rounded-xl border border-[var(--line)] p-3">
+      <summary className="cursor-pointer">{turn.sql.dialect} SQL · 已通过只读、表字段和分区校验</summary>
+      <pre className="mt-2 whitespace-pre-wrap">{turn.sql.text}</pre>
+    </details>}
+    {turn.status==='running' && <p role="status">正在生成…</p>}
+    {turn.status==='failed' && <p role="alert">{failures.get(turn.code ?? '') ?? '本轮生成失败，请稍后重试。'}</p>}
+    {turn.status==='cancelled' && <p role="status">已停止生成</p>}
+    {!!turn.citations.length && <button type="button" className="font-medium text-[var(--accent)] underline" onClick={()=>setOpen(true)}>
+      查看引用（{turn.citations.length}）
+    </button>}
+    <AccessibleModal open={open} title="本轮引用" onClose={()=>setOpen(false)} maxWidthClass="ml-auto max-w-lg">
+      <p className="font-medium">{turn.content}</p>
+      <p className="mt-1 text-[var(--muted)]">发布版本 {turn.release}</p>
+      {turn.citations.map((citation,i)=><section key={i} className="mt-4 border-t border-[var(--line)] pt-4">
+        <p className="text-[var(--accent)]">{citation.zone} 区 · <code>{citation.ref}</code></p>
+        {typeof citation.doc_id==='string' && <p>文档 {citation.doc_id}</p>}
+        {typeof citation.version_id==='string' && <p>原文版本 {citation.version_id}</p>}
+        {[citation.anchor,citation.source].map((value,index)=>
+          typeof value==='string' && <p key={index} className="text-[var(--muted)]">{value}</p>)}
+        <blockquote className="mt-2 whitespace-pre-wrap">{citation.excerpt}</blockquote>
+        {typeof citation.detail==='string' && citation.detail.trim() && <details className="mt-2">
+          <summary tabIndex={0} className="cursor-pointer text-[var(--accent)]">
+            {citation.zone==='A'?'查看原文详情':'查看实体详情'}
+          </summary>
+          <pre className="mt-2 whitespace-pre-wrap">{citation.detail}</pre>
+        </details>}
+      </section>)}
+    </AccessibleModal>
+  </article>;
+}

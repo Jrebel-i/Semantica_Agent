@@ -207,3 +207,242 @@ it('keeps the saved default thinking level and requires a new choice after capab
   await user.selectOptions(screen.getByLabelText('思考档位'), 'high');
   expect(screen.getByRole('button', { name: '保存会话设置' })).toBeEnabled();
 });
+
+function frame(seq:number, event:string, fields = {}) {
+  return {event, data:{session_id:'s1', run_id:'r1', message_id:'m1', seq, ...fields}};
+}
+const evidence = [
+  frame(1,'session.ready',{release_id:'release-old',backend:'pg'}),
+  frame(2,'tool.call',{tool:'search_knowledge',call_id:'tc_01',args:{query:'净销售额'}}),
+  frame(3,'tool.result',{tool:'search_knowledge',call_id:'tc_01',elapsed_ms:164,summary:'联合命中两条证据',
+    citations:[
+      {id:'cite-a',zone:'A',release_id:'release-old',doc_id:'doc-policy',version_id:'version-2',detail:'版本二完整条目',ref:'policy.md#L15',excerpt:'第十五行原文'},
+      {id:'cite-c',zone:'C',release_id:'release-old',ref:'metric:air__net_sales_amt',excerpt:'审定指标'},
+      {id:'wrong',zone:'C',release_id:'release-new',ref:'metric:new',excerpt:'跨版本引用'},
+    ]}),
+  frame(4,'message.delta',{delta:'根据审定指标'}),
+];
+const active = {run_id:'r1', message_id:'m1', content:'净销售额怎么算', status:'running', events:evidence};
+const page = {items:[item],total_pages:1,total:1};
+
+it('restores a collapsed tool trace and opens only the cited release alongside the question', async () => {
+  const completed = {...active,status:'completed',events:[...evidence,frame(5,'run.completed')]};
+  const user = start(url => ok(url.pathname===root ? page : {...item,runs:[completed]}));
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  expect(await screen.findByText('根据审定指标')).toBeVisible();
+  expect(screen.getByText('联合命中两条证据')).not.toBeVisible();
+  await user.click(screen.getByText(/运行过程/));
+  expect(screen.getAllByText(/search_knowledge/)).toHaveLength(1);
+  expect(screen.getByText(/164 ms/)).toBeVisible();
+  expect(screen.getByText('联合命中两条证据')).toBeVisible();
+  await user.click(screen.getByRole('button',{name:/查看引用/}));
+  const drawer = screen.getByRole('dialog');
+  for (const text of ['净销售额怎么算','release-old','doc-policy','version-2','policy.md#L15','第十五行原文','metric:air__net_sales_amt']) {
+    expect(drawer).toHaveTextContent(text);
+  }
+  expect(drawer).not.toHaveTextContent('跨版本引用');
+  expect(screen.getByText('版本二完整条目')).not.toBeVisible();
+  await user.tab();
+  expect(screen.getByText('查看原文详情')).toHaveFocus();
+  await user.click(screen.getByText('查看原文详情'));
+  expect(screen.getByText('版本二完整条目')).toBeVisible();
+  await user.keyboard('{Escape}');
+  expect(screen.getByRole('button',{name:/查看引用/})).toHaveFocus();
+});
+
+function stream(events:ReturnType<typeof frame>[], hold=false) {
+  const bytes = new TextEncoder().encode(events.map(({event,data}) =>
+    'event: '+event+'\r\ndata: '+JSON.stringify(data)+'\r\n\r\n').join(''));
+  return new Response(new ReadableStream({start(controller){
+    for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
+    if (!hold) controller.close();
+  }}),{headers:{'Content-Type':'text/event-stream; charset=utf-8'}});
+}
+
+it('sends once, resumes Chinese after a disconnect, ignores duplicate and late frames', async () => {
+  const writes:unknown[] = [];
+  const cursors:string[] = [];
+  const user = start((url,method,body)=>{
+    if (url.pathname===root) return ok(page);
+    if (url.pathname.endsWith('/messages') && method==='POST') {
+      writes.push(body);
+      return stream(evidence);
+    }
+    if (url.pathname.endsWith('/runs/r1/events')) {
+      cursors.push(url.searchParams.get('after')!);
+      return stream([evidence[3],frame(5,'message.delta',{delta:'计算。'}),frame(6,'run.completed'),
+        frame(7,'message.delta',{delta:'迟到内容'})]);
+    }
+    return ok({...item,runs:[]});
+  });
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await screen.findByRole('heading',{name:'口径'});
+  await user.type(screen.getByLabelText('问数草稿'),active.content);
+  await user.dblClick(screen.getByRole('button',{name:'发送问题'}));
+  expect(await screen.findByText('根据审定指标计算。')).toBeVisible();
+  expect(writes).toEqual([{content:active.content,client_request_id:expect.any(String),agent_runner:'pi',
+    model_id:'vision',thinking_level:'high'}]);
+  expect(cursors).toEqual(['4']);
+  expect(screen.getByLabelText('问数草稿')).toHaveValue('');
+});
+
+it('reloads the persisted cursor at a gap, then stops that run and rejects further deltas', async ()=>{
+  let reads = 0;
+  const cursors:string[] = [];
+  const stops:unknown[] = [];
+  const extra = frame(5,'message.delta',{delta:'继续'});
+  const user = start((url,method,body)=>{
+    if (url.pathname===root) return ok(page);
+    if (url.pathname.endsWith('/stop') && method==='POST') {
+      stops.push(body);
+      return ok({...active,status:'cancelled',events:[...evidence,extra,frame(6,'run.cancelled'),
+        frame(7,'message.delta',{delta:'不应显示'})]});
+    }
+    if (url.pathname.endsWith('/events')) {
+      cursors.push(url.searchParams.get('after')!);
+      return stream(cursors.length===1?[frame(6,'message.delta',{delta:'缺帧内容'})]:[],true);
+    }
+    reads++;
+    return ok({...item,runs:[reads===1 ? active : {...active,events:[...evidence,extra]}]});
+  });
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  expect(await screen.findByText('根据审定指标继续')).toBeVisible();
+  await user.click(screen.getByRole('button',{name:'停止生成'}));
+  expect(await screen.findByText('已停止生成')).toBeVisible();
+  expect(screen.getByText('根据审定指标继续')).toBeVisible();
+  expect(stops).toEqual([{run_id:'r1'}]);
+  expect(cursors).toEqual(['4','5']);
+  expect(reads).toBe(2);
+});
+
+it.each(['http','event'])('clears visible evidence and blocks sending on revocation via %s',async mode=>{
+  let finish!:(response:Response)=>void;
+  const wait = new Promise<Response>(resolve=>{finish=resolve;});
+  const user = start(url=>{
+    if (url.pathname===root) return ok(page);
+    if (url.pathname.endsWith('/events')) return wait;
+    return ok({...item,runs:[active]});
+  });
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await screen.findByRole('button',{name:/查看引用/}));
+  await act(async ()=>finish(mode==='http' ? new Response('',{status:403}) :
+    stream([frame(5,'run.failed',{code:'ACCESS_REVOKED'})])));
+  expect(await screen.findByText('已无权访问此会话。')).toBeVisible();
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(screen.queryByText('根据审定指标')).toBeNull();
+  expect(screen.queryByText(active.content)).toBeNull();
+  expect(screen.getByLabelText('问数草稿')).toBeDisabled();
+});
+
+it('creates the session on send and retries a lost acknowledgement with the same request id',async ()=>{
+  const ids:string[] = [];
+  const user = start((url,method,body)=>{
+    if (url.pathname===root) return ok(method==='POST'?item:page);
+    if (url.pathname.endsWith('/messages')) {
+      ids.push((body as {client_request_id:string}).client_request_id);
+      if (ids.length===1) throw new Error('lost connection');
+      return stream([...evidence,frame(5,'run.completed')]);
+    }
+    return ok(item);
+  });
+  await user.type(await screen.findByLabelText('问数草稿'),active.content);
+  await user.click(screen.getByRole('button',{name:'发送问题'}));
+  expect(await screen.findByText('根据审定指标')).toBeVisible();
+  expect(ids[0]).toBeTruthy();
+  expect(ids).toEqual([ids[0],ids[0]]);
+  expect(screen.getByLabelText('问数草稿')).toHaveValue('');
+});
+
+it('can stop while the pod starts before the first frame',async ()=>{
+  const stops:unknown[] = [];
+  const user = start((url,_,body)=>{
+    if (url.pathname===root) return ok(page);
+    if (url.pathname.endsWith('/messages')) {
+      const response = stream([],true);
+      response.headers.set('X-Chat-Run-Id','r1');
+      response.headers.set('X-Chat-Message-Id','m1');
+      return response;
+    }
+    if (url.pathname.endsWith('/stop')) {
+      stops.push(body);
+      return ok({...active,status:'cancelled',events:[frame(1,'run.cancelled')]});
+    }
+    return ok(item);
+  });
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await screen.findByRole('heading',{name:'口径'});
+  await user.type(screen.getByLabelText('问数草稿'),active.content);
+  await user.click(screen.getByRole('button',{name:'发送问题'}));
+  await user.click(await screen.findByRole('button',{name:'停止生成'}));
+  expect(await screen.findByText('已停止生成')).toBeVisible();
+  expect(stops).toEqual([{run_id:'r1'}]);
+});
+
+it('cancels the subscription on project switch and ignores a delayed replay',async ()=>{
+  let finish!:(response:Response)=>void;
+  const wait = new Promise<Response>(resolve=>{finish=resolve;});
+  const user = start(url=>{
+    if (url.pathname===root) return ok(url.searchParams.get('project_id')===project.project_id?page:{items:[],total:0});
+    if (url.pathname.endsWith('/events')) return wait;
+    return ok({...item,runs:[active]});
+  });
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await screen.findByText('根据审定指标');
+  const replay = vi.mocked(fetch).mock.calls.find(([url])=>String(url).includes('/events?'));
+  expect(replay?.[1]?.signal?.aborted).toBe(false);
+  await user.click(screen.getByTestId('header-project-context'));
+  await user.click(screen.getByTestId('project-option-dw_alpha'));
+  await screen.findByLabelText('问数方言');
+  expect(replay?.[1]?.signal?.aborted).toBe(true);
+  await act(async ()=>finish(stream([frame(5,'message.delta',{delta:'旧项目数据'}),frame(6,'run.completed')])));
+  expect(screen.queryByText(/根据审定指标|旧项目数据/)).toBeNull();
+});
+
+it('reuses the lost request id when the user explicitly retries an unacknowledged send',async ()=>{
+  const ids:string[] = [];
+  const user = start((url,_,body)=>{
+    if (url.pathname===root) return ok(page);
+    if (url.pathname.endsWith('/messages')) {
+      ids.push((body as {client_request_id:string}).client_request_id);
+      if (ids.length<=3) throw new Error('offline');
+      return stream([...evidence,frame(5,'run.completed')]);
+    }
+    return ok(item);
+  });
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await screen.findByRole('heading',{name:'口径'});
+  await user.type(screen.getByLabelText('问数草稿'),active.content);
+  await user.click(screen.getByRole('button',{name:'发送问题'}));
+  await screen.findByText(/连接中断/);
+  await user.click(screen.getByRole('button',{name:'发送问题'}));
+  expect(await screen.findByText('根据审定指标')).toBeVisible();
+  expect(new Set(ids).size).toBe(1);
+});
+
+it('keeps repeated questions tied to their own releases and distinguishes retrieval failures',async ()=>{
+  const first = {...active,status:'completed',events:[...evidence,frame(5,'run.completed')]};
+  const next = {...active,run_id:'r2',message_id:'m2',status:'failed',events:[
+    frame(1,'session.ready',{release_id:'release-new',backend:'pg'}),
+    frame(2,'tool.call',{tool:'search_knowledge',call_id:'tc_01'}),
+    frame(3,'run.failed',{code:'RETRIEVAL_FAILED'}),
+  ].map(e=>({...e,data:{...e.data,run_id:'r2',message_id:'m2'}}))};
+  const user = start(url=>ok(url.pathname===root ? page : {...item,runs:[first,next]}));
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  expect(await screen.findByText('知识检索失败，请稍后重试。')).toBeVisible();
+  expect(screen.getAllByText(active.content)).toHaveLength(2);
+  await user.click(screen.getAllByText(/运行过程/)[1]);
+  expect(screen.getByText(/release-new/)).toBeVisible();
+  await user.click(screen.getByRole('button',{name:/查看引用/}));
+  expect(screen.getByRole('dialog')).toHaveTextContent('release-old');
+  expect(screen.getByRole('dialog')).not.toHaveTextContent('release-new');
+  expect(screen.queryByText(/知识缺口/)).toBeNull();
+});
+
+it('allows another question after reauthorization despite a past revoked run',async ()=>{
+  const prior = {...active,status:'failed',events:[...evidence,frame(5,'run.failed',{code:'ACCESS_REVOKED'})]};
+  const user = start(url=>ok(url.pathname===root ? page : {...item,runs:[prior]}));
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  expect(await screen.findByText('本轮已中断，请重新提问。')).toBeVisible();
+  await user.type(screen.getByLabelText('问数草稿'),'重新提问');
+  expect(screen.getByRole('button',{name:'发送问题'})).toBeEnabled();
+});
