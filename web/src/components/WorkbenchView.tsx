@@ -31,6 +31,8 @@ import {
   type WebBuildMeta,
 } from '../lib/systemApi';
 import type { SessionData } from '../lib/authApi';
+import { AskModelControls, useAskDraft } from './AskModelControls';
+import { usePersonalModels } from './usePersonalModels';
 import { DistillationReviewPanel } from './DistillationReviewPanel';
 import { DtbPullPanel } from './DtbPullPanel';
 import { PersonalSettingsPanel } from './PersonalSettingsPanel';
@@ -101,6 +103,19 @@ export function WorkbenchView({
   const activeProjectType = activeProject?.type ?? null;
   const activeProjectStatus = activeProject?.status ?? null;
   const hasViewAccess = !session || canAccessView(session, route.view, route.projectId);
+
+  const draftScope = JSON.stringify([session?.user.user_id, session?.session_id, route.projectId]);
+  const hasKey = !!session?.credential_status?.litellm_sk_bound;
+  const canLoadModels = hasViewAccess && !route.isUnknownPath &&
+    (route.view === 'settings' || (route.view === 'ask' && hasKey)) &&
+    canAccessView(session, 'settings', route.projectId);
+  const modelScope = canLoadModels ? JSON.stringify([
+    draftScope, hasKey, session?.credential_status?.litellm_sk_masked, session?.credential_status?.litellm_base_url,
+  ]) : null;
+  const models = usePersonalModels(modelScope, onUnauthorized);
+  const composer = useAskDraft(draftScope, models);
+  const bound = hasKey && models.pool?.bound !== false;
+  const canSend = bound && composer.ready && activeProjectStatus !== 'archived';
 
   useEffect(() => {
     if (!canManageProjects && govTab !== 'rbac') {
@@ -398,6 +413,7 @@ export function WorkbenchView({
         </div>
       ) : route.view === 'settings' ? (
         <PersonalSettingsPanel
+          models={models}
           session={session}
           projectId={route.projectId}
           activeProject={activeProject}
@@ -468,13 +484,13 @@ export function WorkbenchView({
               <div className="mt-3 flex flex-wrap items-center gap-2.5 text-[12px]">
                 <span
                   className={`rounded-full px-2.5 py-1 font-medium ${
-                    session?.credential_status?.litellm_sk_bound
+                    bound
                       ? 'bg-[var(--tint)] text-[var(--accent)]'
                       : 'bg-amber-500/15 text-amber-800 dark:text-amber-200'
                   }`}
                 >
-                  {session?.credential_status?.litellm_sk_bound
-                    ? `个人 LiteLLM SK 已绑定 (${session.credential_status.litellm_sk_masked ?? '••••'})`
+                  {bound
+                    ? `个人 LiteLLM SK 已绑定 (${session?.credential_status?.litellm_sk_masked ?? '••••'})`
                     : '未绑定个人 LiteLLM SK（412 拦截在线发送）'}
                 </span>
                 <span
@@ -490,22 +506,23 @@ export function WorkbenchView({
                 </span>
               </div>
 
+              {hasKey && <AskModelControls models={models} composer={composer} projectId={route.projectId} />}
               <div className="mt-4 flex flex-wrap gap-2">
                 <button
                   type="button"
                   data-testid="btn-ask-send"
-                  disabled={!session?.credential_status?.litellm_sk_bound}
-                  aria-disabled={!session?.credential_status?.litellm_sk_bound}
+                  disabled={!canSend}
+                  aria-disabled={!canSend}
                   className="rounded-[9px] bg-[var(--primary)] px-3.5 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:cursor-not-allowed disabled:opacity-50"
                 >
-                  {session?.credential_status?.litellm_sk_bound
+                  {bound
                     ? '发送问数请求（个人 SK）'
                     : '发送问数受限 (412 · 需绑定个人 SK)'}
                 </button>
                 <button
                   type="button"
                   data-testid="btn-ask-sql-validate"
-                  disabled={!session?.credential_status?.litellm_sk_bound || isKnowledgeOnly}
+                  disabled={!canSend || isKnowledgeOnly}
                   className="rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3.5 py-1.5 text-[12px] font-medium hover:bg-[var(--hover)] disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   生成与校验 SQL

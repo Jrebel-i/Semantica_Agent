@@ -1186,6 +1186,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/me/agent-model-bindings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Personal Models */
+        get: operations["get_personal_models_api_v1_me_agent_model_bindings_get"];
+        /** Put Personal Models */
+        put: operations["put_personal_models_api_v1_me_agent_model_bindings_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/me/credentials": {
         parameters: {
             query?: never;
@@ -1272,6 +1290,23 @@ export interface paths {
          */
         put: operations["put_me_env_vars_api_v1_me_env_vars_put"];
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/litellm/sync-models": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Post Personal Models */
+        post: operations["post_personal_models_api_v1_me_litellm_sync_models_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2295,6 +2330,18 @@ export interface components {
             /** Code */
             code: string;
             data?: components["schemas"]["PersonalEnvVarsData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[PersonalModelPool] */
+        ApiEnvelope_PersonalModelPool_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["PersonalModelPool"] | null;
             /** Message */
             message: string;
             /** Request Id */
@@ -4839,6 +4886,46 @@ export interface components {
             /** Total */
             total: number;
         };
+        /** PersonalModel */
+        PersonalModel: {
+            /** Model Id */
+            model_id: string;
+            /** Thinking Levels */
+            thinking_levels: string[];
+            /** Vision Supported */
+            vision_supported: boolean;
+        };
+        /** PersonalModelPool */
+        PersonalModelPool: {
+            /** Bound */
+            bound: boolean;
+            /** Runners */
+            runners: components["schemas"]["PersonalRunnerPool"][];
+            /** Sync Error */
+            sync_error: string | null;
+            /** Synced At Utc */
+            synced_at_utc: string | null;
+        };
+        /** PersonalRunnerPool */
+        PersonalRunnerPool: {
+            /** Agent Id */
+            agent_id: string;
+            /** Display Name */
+            display_name: string;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "inherit" | "empty" | "custom";
+            /** Model Ids */
+            model_ids: string[] | null;
+            /** Models */
+            models: components["schemas"]["PersonalModel"][];
+            /** Protocol Family */
+            protocol_family: string;
+            /** Selected Model Ids */
+            selected_model_ids: string[];
+        };
         /**
          * PersonalSkillItem
          * @description Persisted user-owned Skill returned to Personal Settings.
@@ -5463,6 +5550,13 @@ export interface components {
             user_id: string;
             /** Username */
             username: string;
+        };
+        /** SetModelBinding */
+        SetModelBinding: {
+            /** Agent Id */
+            agent_id: string;
+            /** Model Ids */
+            model_ids: string[] | null;
         };
         /**
          * SkillFileEntryModel
@@ -9490,6 +9584,59 @@ export interface operations {
             };
         };
     };
+    get_personal_models_api_v1_me_agent_model_bindings_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_PersonalModelPool_"];
+                };
+            };
+        };
+    };
+    put_personal_models_api_v1_me_agent_model_bindings_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetModelBinding"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_PersonalModelPool_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_me_credentials_api_v1_me_credentials_get: {
         parameters: {
             query?: never;
@@ -9665,6 +9812,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_personal_models_api_v1_me_litellm_sync_models_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_PersonalModelPool_"];
                 };
             };
         };

@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { AUTH_TOKEN_STORAGE_KEY } from '../lib/apiClient';
+import type { components } from '../api/schema.generated';
 import type { ProjectItem } from '../lib/projectsApi';
 
 function jsonResponse(payload: unknown, status = 200): Response {
@@ -57,8 +58,20 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
     vi.unstubAllGlobals();
   });
 
-  it('opens settings from avatar, binds/replaces without echoing secret, cancels unbind safely, and updates Ask box on unbind', async () => {
-    const user = userEvent.setup();
+  function setup() {
+    const vision = { model_id: 'vision', vision_supported: true, thinking_levels: ['low', 'high'] };
+    const plain = { model_id: 'plain', vision_supported: false, thinking_levels: [] };
+    const pool: components['schemas']['PersonalModelPool'] = {
+      bound: true, synced_at_utc: '2026-12-14T00:00:00Z', sync_error: null,
+      runners: [
+        { agent_id: 'pi', display_name: 'Pi', protocol_family: 'pi_rpc',
+          mode: 'inherit', model_ids: null, selected_model_ids: ['vision', 'plain'], models: [vision, plain] },
+        { agent_id: 'codex', display_name: 'Codex', protocol_family: 'openai_codex',
+          mode: 'custom', model_ids: ['plain'], selected_model_ids: ['plain'], models: [plain] },
+      ],
+    };
+    const writes: unknown[] = [];
+    const failures = { stale: false, read: false, save: false, sync: false };
     const warehouseProj: ProjectItem = {
       project_id: 'proj_dw',
       name: '数仓甲',
@@ -92,6 +105,34 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
       vi.fn().mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
         const method = (init?.method || 'GET').toUpperCase();
+
+        const ok = () => jsonResponse({ code: 'OK', request_id: 'req_pool', message: 'ok', data: pool });
+        const fail = () => jsonResponse({ code: 'FAILED', request_id: 'req_fail', message: 'failed' }, 502);
+        if (url.endsWith('/api/v1/me/agent-model-bindings')) {
+          if (method === 'GET') {
+            pool.bound = llmBound;
+            return failures.read ? Promise.reject(new Error('offline')) : ok();
+          }
+          if (method === 'PUT') {
+            if (failures.stale) {
+              pool.runners = [];
+              return jsonResponse({ code: 'RUNNER_NOT_READY', request_id: 'req_fail', message: 'stale' }, 422);
+            }
+            if (failures.save) return fail();
+            const body = JSON.parse(String(init?.body));
+            const runner = pool.runners.find((item) => item.agent_id === body.agent_id);
+            if (!runner) return fail();
+            writes.push(body);
+            runner.model_ids = body.model_ids;
+            runner.mode = body.model_ids === null ? 'inherit' : body.model_ids.length ? 'custom' : 'empty';
+            runner.selected_model_ids = body.model_ids ?? runner.models.map((item) => item.model_id);
+            return ok();
+          }
+        }
+        if (url.endsWith('/api/v1/me/litellm/sync-models') && method === 'POST') {
+          pool.sync_error = failures.sync ? 'SYNC_FAILED' : null;
+          return failures.sync ? fail() : ok();
+        }
 
         if (url.includes('/api/v1/auth/session')) {
           return Promise.resolve(
@@ -241,13 +282,19 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
       }),
     );
 
+    return { failures, writes, pool };
+  }
+
+  it('opens settings from avatar, binds/replaces without echoing secret, cancels unbind safely, and updates Ask box on unbind', async () => {
+    const user = userEvent.setup();
+    setup();
     render(<App />);
 
     // 1. Both credentials bound -> Ask readiness enables both chat and read-only SQL execution.
     await waitFor(() => {
       expect(screen.getByTestId('btn-ask-sql-execute')).toBeEnabled();
     });
-    expect(screen.getByTestId('btn-ask-send')).toBeEnabled();
+    await waitFor(() => expect(screen.getByTestId('btn-ask-send')).toBeEnabled());
 
     // 2. Click bottom-left avatar to open /settings.
     await user.click(screen.getByTitle('打开个人设置'));
@@ -263,7 +310,7 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
 
     // Switch settings page selector (mobile bar) and return to account.
     await user.selectOptions(screen.getByTestId('settings-mobile-select'), 'models');
-    expect(screen.getByTestId('settings-upcoming-models')).toBeInTheDocument();
+    expect(await screen.findByText('跟随平台默认')).toBeVisible();
     await user.selectOptions(screen.getByTestId('settings-mobile-select'), 'account');
 
     // 3. Manage LiteLLM SK -> password input starts empty (NEVER echoes old secret) -> replace!
@@ -295,7 +342,7 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
     await waitFor(() => {
       expect(screen.getByTestId('ask-credential-readiness')).toBeInTheDocument();
     });
-    expect(screen.getByTestId('btn-ask-send')).toBeEnabled();
+    await waitFor(() => expect(screen.getByTestId('btn-ask-send')).toBeEnabled());
     expect(screen.getByTestId('btn-ask-sql-validate')).toBeEnabled();
     expect(screen.getByTestId('btn-ask-sql-execute')).toBeDisabled();
 
@@ -319,5 +366,118 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
       expect(screen.getByTestId('btn-ask-send')).toBeDisabled();
     });
     expect(screen.getByTestId('btn-ask-send')).toHaveTextContent('412');
+  });
+
+  it('persists per-runner selections and returns to the empty runner without losing the draft', async () => {
+    const { writes } = setup();
+    const user = userEvent.setup();
+    const app = render(<App />);
+    await user.type(await screen.findByLabelText('问数草稿'), '我的问题');
+    await user.selectOptions(await screen.findByLabelText('问数运行器'), 'codex');
+    await user.click(screen.getByRole('link', { name: '模型偏好' }));
+    expect(await screen.findByText('自定义模型')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '清空选择' }));
+    expect(await screen.findByText('已清空选择')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: 'Pi' }));
+    expect(screen.getByText('跟随平台默认')).toBeVisible();
+    await user.type(screen.getByLabelText('搜索模型'), 'PLAI');
+    expect(screen.queryByLabelText('vision')).toBeNull();
+    await user.click(screen.getByLabelText('plain'));
+    await user.clear(screen.getByLabelText('搜索模型'));
+    await user.selectOptions(screen.getByLabelText('筛选模型'), 'selected');
+    expect(screen.queryByLabelText('plain')).toBeNull();
+    expect(screen.getByLabelText('vision')).toBeChecked();
+    await user.click(screen.getByTestId('btn-settings-return-desktop'));
+    expect(await screen.findByText(/Codex.*无法发送/)).toBeVisible();
+    expect(screen.getByTestId('btn-ask-send')).toBeDisabled();
+    expect(screen.getByLabelText('问数草稿')).toHaveValue('我的问题');
+    expect(window.location.pathname).toContain('/p/proj_dw');
+    await user.click(screen.getByRole('link', { name: '模型偏好' }));
+    expect(await screen.findByRole('button', { name: 'Codex', pressed: true })).toBeVisible();
+    app.unmount();
+    render(<App />);
+    expect(await screen.findByText('已清空选择')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '恢复默认' }));
+    expect(await screen.findByText('跟随平台默认')).toBeVisible();
+    expect(writes).toEqual([
+      { agent_id: 'codex', model_ids: [] },
+      { agent_id: 'pi', model_ids: ['vision'] },
+      { agent_id: 'codex', model_ids: null },
+    ]);
+    await user.click(screen.getByTestId('btn-settings-return-workbench'));
+    await user.selectOptions(await screen.findByLabelText('问数运行器'), 'codex');
+    expect(screen.getByLabelText('问数模型')).toHaveValue('plain');
+    expect(screen.getByTestId('btn-ask-send')).toBeEnabled();
+  });
+
+  it('blocks incompatible drafts and limits thinking levels after a model change', async () => {
+    setup();
+    const user = userEvent.setup();
+    render(<App />);
+    await user.selectOptions(await screen.findByLabelText('思考档位'), 'high');
+    await user.upload(screen.getByLabelText('添加图片'), new File([''], 'draft.png', { type: 'image/png' }));
+    await user.selectOptions(screen.getByLabelText('问数模型'), 'plain');
+    expect(screen.getByLabelText('思考档位')).toBeDisabled();
+    expect(screen.queryByRole('option', { name: 'high' })).toBeNull();
+    expect(screen.getByLabelText('添加图片')).toBeDisabled();
+    expect(screen.getByTestId('btn-ask-send')).toBeDisabled();
+    expect(screen.getByText(/不支持图片/)).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '移除图片' }));
+    expect(screen.getByTestId('btn-ask-send')).toBeEnabled();
+  });
+
+  it('rechecks a rejected runner before enabling any model action', async () => {
+    const { failures } = setup();
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole('link', { name: '模型偏好' }));
+    failures.stale = true;
+    await user.click(await screen.findByLabelText('vision'));
+    expect(await screen.findByText(/暂无可用运行器/)).toBeVisible();
+    await user.click(screen.getByTestId('btn-settings-return-desktop'));
+    expect(screen.getByTestId('btn-ask-send')).toBeDisabled();
+    expect(screen.getByTestId('btn-ask-sql-validate')).toBeDisabled();
+  });
+
+  it('retains unavailable custom choices while editing available ones', async () => {
+    const { pool, writes } = setup();
+    Object.assign(pool.runners[0], { mode: 'custom', model_ids: ['hidden', 'plain'], selected_model_ids: ['plain'] });
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole('link', { name: '模型偏好' }));
+    await user.click(await screen.findByLabelText('plain'));
+    expect(writes).toEqual([{ agent_id: 'pi', model_ids: ['hidden'] }]);
+  });
+
+  it('fails closed on read error and preserves selections on save and sync errors', async () => {
+    const { failures, writes } = setup();
+    failures.read = true;
+    const user = userEvent.setup();
+    const app = render(<App />);
+    expect(await screen.findByText(/模型偏好读取失败/)).toBeVisible();
+    expect(screen.getByTestId('btn-ask-send')).toBeDisabled();
+    failures.read = false;
+    await user.click(screen.getByRole('button', { name: '重试' }));
+    await user.click(await screen.findByRole('link', { name: '模型偏好' }));
+    failures.save = true;
+    await user.click(await screen.findByLabelText('vision'));
+    expect(await screen.findByText(/保存失败/)).toBeVisible();
+    expect(screen.getByLabelText('vision')).toBeChecked();
+    expect(writes).toEqual([]);
+    failures.sync = true;
+    await user.click(screen.getByRole('button', { name: '同步模型' }));
+    expect(await screen.findByText(/同步失败/)).toBeVisible();
+    expect(screen.getByLabelText('vision')).toBeChecked();
+    await user.click(screen.getByTestId('btn-settings-return-desktop'));
+    app.unmount();
+    render(<App />);
+    expect(await screen.findByText(/同步失败/)).toBeVisible();
+    expect(screen.getByLabelText('问数模型')).toHaveValue('vision');
+    expect(screen.getByTestId('btn-ask-send')).toBeEnabled();
+    await user.click(screen.getByRole('link', { name: '模型偏好' }));
+    await screen.findByLabelText('vision');
+    failures.sync = false;
+    await user.click(screen.getByRole('button', { name: '同步模型' }));
+    await waitFor(() => expect(screen.queryByText(/同步失败/)).toBeNull());
   });
 });

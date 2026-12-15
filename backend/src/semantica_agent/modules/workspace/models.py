@@ -95,3 +95,30 @@ class McpServiceAccount(Base):
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class PersonalModelCatalog(Base):
+    """Only the latest sync for the current personal key may update this catalog."""
+
+    __tablename__ = "personal_model_catalogs"
+    credential_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("credentials.credential_id", ondelete="CASCADE"), primary_key=True
+    )
+    binding_ref: Mapped[str] = mapped_column(String(64), nullable=False)
+    sync_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    models_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    sync_failed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+
+
+class PersonalModelBinding(Base):
+    """Absence inherits defaults. A stored empty list means an explicit opt-out."""
+
+    __tablename__ = "personal_model_bindings"
+    user_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("iam_users.user_id", ondelete="CASCADE"), primary_key=True
+    )
+    agent_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("agent_runners.agent_id", ondelete="CASCADE"), primary_key=True
+    )
+    model_ids_json: Mapped[str] = mapped_column(Text, nullable=False)

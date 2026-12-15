@@ -10,7 +10,7 @@ import {
   Sun,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { RequestGenerationGuard } from '../lib/apiClient';
 import type { SessionData } from '../lib/authApi';
 import {
@@ -26,6 +26,8 @@ import { buildWorkbenchPath } from '../lib/routes';
 import { AccessibleModal } from './AccessibleModal';
 import { PersonalEnvVarsPanel } from './PersonalEnvVarsPanel';
 import { PersonalMcpSaPanel } from './PersonalMcpSaPanel';
+import { PersonalModelsPanel } from './PersonalModelsPanel';
+import type { PersonalModels } from './usePersonalModels';
 import { PersonalSkillsPanel } from './PersonalSkillsPanel';
 import { RequestStateView } from './RequestStateView';
 import { useTheme } from './ThemeProvider';
@@ -42,6 +44,7 @@ const SETTINGS_NAV_ITEMS: ReadonlyArray<{ id: SettingsSectionId; label: string }
 ];
 
 interface PersonalSettingsPanelProps {
+  models: PersonalModels;
   session: SessionData | null;
   projectId: string | null;
   activeProject: ProjectItem | null;
@@ -51,6 +54,7 @@ interface PersonalSettingsPanelProps {
 }
 
 export function PersonalSettingsPanel({
+  models,
   session,
   projectId,
   activeProject,
@@ -60,7 +64,10 @@ export function PersonalSettingsPanel({
 }: PersonalSettingsPanelProps) {
   const navigate = useNavigate();
   const { theme, setTheme } = useTheme();
-  const [section, setSection] = useState<SettingsSectionId>('account');
+  const initialAgent = useLocation().state?.modelAgent;
+  const [section, setSection] = useState<SettingsSectionId>(
+    typeof initialAgent === 'string' ? 'models' : 'account',
+  );
 
   const [credData, setCredData] = useState<PersonalCredentialsData | null>(null);
   const [loadingCreds, setLoadingCreds] = useState(true);
@@ -178,6 +185,8 @@ export function PersonalSettingsPanel({
       return;
     }
 
+    // A replacement can have the same masked suffix and gateway as the old key.
+    if (modalKind === 'litellm') void models.reload();
     const kindLabel = modalKind === 'litellm' ? '对话模型 LiteLLM SK' : '数仓取数 DTB Dev Key';
     setSecretInput('');
     setModalKind(null);
@@ -214,6 +223,7 @@ export function PersonalSettingsPanel({
       return;
     }
 
+    if (unbindConfirmKind === 'litellm') void models.reload();
     const kindLabel =
       unbindConfirmKind === 'litellm' ? '对话模型 LiteLLM SK' : '数仓取数 DTB Dev Key';
     setUnbindConfirmKind(null);
@@ -324,16 +334,8 @@ export function PersonalSettingsPanel({
           projectId={projectId}
           onUnauthorized={onUnauthorized}
         />
-      ) : section !== 'account' ? (
-        <div
-          data-testid={`settings-upcoming-${section}`}
-          className="rounded-2xl border border-dashed border-[var(--line)] bg-[var(--sheet)] p-6 text-[13px] leading-relaxed text-[var(--muted)]"
-        >
-          <h2 className="text-[16px] font-semibold text-[var(--ink)]">
-            {SETTINGS_NAV_ITEMS.find((i) => i.id === section)?.label}
-          </h2>
-          <p className="mt-1">该能力将在后续 S03 模型偏好子票接入。</p>
-        </div>
+      ) : section === 'models' ? (
+        <PersonalModelsPanel models={models} initialAgent={initialAgent} onBind={() => setSection('account')} />
       ) : (
         <div className="space-y-6">
           {/* Identity Card matching #settings .prefProfile */}

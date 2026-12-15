@@ -148,7 +148,8 @@ function WorkbenchRouterContent() {
       return;
     }
     const controller = new AbortController();
-    setCheckingSession(true);
+    // Only the initial check blocks rendering. Revalidating on navigation must
+    // keep the authenticated workbench mounted so a settings visit retains drafts.
     void fetchCurrentSession(controller.signal).then((res) => {
       if (controller.signal.aborted) {
         return;

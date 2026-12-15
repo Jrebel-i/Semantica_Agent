@@ -150,3 +150,19 @@ export async function revokePersonalServiceAccount(
     },
   );
 }
+
+export type PersonalModelPool = components['schemas']['PersonalModelPool'];
+
+export function fetchModelPool(signal: AbortSignal) {
+  return apiRequest<PersonalModelPool>('/api/v1/me/agent-model-bindings', { signal });
+}
+
+export function saveModelBinding(agent_id: string, model_ids: string[] | null, signal: AbortSignal) {
+  return apiRequest<PersonalModelPool>('/api/v1/me/agent-model-bindings', {
+    method: 'PUT', body: { agent_id, model_ids }, signal,
+  });
+}
+
+export function syncModelPool(signal: AbortSignal) {
+  return apiRequest<PersonalModelPool>('/api/v1/me/litellm/sync-models', { method: 'POST', signal });
+}

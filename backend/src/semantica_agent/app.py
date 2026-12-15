@@ -40,6 +40,7 @@ from semantica_agent.modules.system.router import router as system_router
 from semantica_agent.modules.system.usecases import check_readiness, ensure_bootstrap_state
 from semantica_agent.modules.warehouse.gateway import HttpDtbGatewayClient
 from semantica_agent.modules.warehouse.router import router as warehouse_router
+from semantica_agent.modules.workspace.model_gateway import ModelGateway
 from semantica_agent.modules.workspace.router import router as workspace_router
 
 logger = logging.getLogger("semantica_agent.app")
@@ -174,6 +175,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         verify_url=resolved_settings.runner_verifier_url
     )
     app.state.model_capability_prober = HttpLiteLlmModelProber()
+    app.state.personal_model_gateway = ModelGateway()
     app.state.zone_a_migration_client = HttpPlatformDualModelClient()
 
     register_request_context_middleware(app, resolved_settings.resolved_build_id)

@@ -436,7 +436,7 @@ def upsert_personal_litellm_sk(
             owner_id=actor.user.user_id,
             purpose=PURPOSE_USER_LITELLM_SK,
             plaintext=payload.api_key,
-            metadata={"base_url": base_url},
+            metadata={"base_url": base_url, "binding_ref": uuid4().hex},
             ts=ts,
         )
         _record_audit(

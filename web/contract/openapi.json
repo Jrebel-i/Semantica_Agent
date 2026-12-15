@@ -1924,6 +1924,50 @@
         "title": "ApiEnvelope[PersonalEnvVarsData]",
         "type": "object"
       },
+      "ApiEnvelope_PersonalModelPool_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PersonalModelPool"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[PersonalModelPool]",
+        "type": "object"
+      },
       "ApiEnvelope_PersonalSkillItem_": {
         "properties": {
           "code": {
@@ -9129,6 +9173,141 @@
         "title": "PersonalEnvVarsData",
         "type": "object"
       },
+      "PersonalModel": {
+        "properties": {
+          "model_id": {
+            "title": "Model Id",
+            "type": "string"
+          },
+          "thinking_levels": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Thinking Levels",
+            "type": "array"
+          },
+          "vision_supported": {
+            "title": "Vision Supported",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "model_id",
+          "vision_supported",
+          "thinking_levels"
+        ],
+        "title": "PersonalModel",
+        "type": "object"
+      },
+      "PersonalModelPool": {
+        "properties": {
+          "bound": {
+            "title": "Bound",
+            "type": "boolean"
+          },
+          "runners": {
+            "items": {
+              "$ref": "#/components/schemas/PersonalRunnerPool"
+            },
+            "title": "Runners",
+            "type": "array"
+          },
+          "sync_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sync Error"
+          },
+          "synced_at_utc": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Synced At Utc"
+          }
+        },
+        "required": [
+          "bound",
+          "synced_at_utc",
+          "sync_error",
+          "runners"
+        ],
+        "title": "PersonalModelPool",
+        "type": "object"
+      },
+      "PersonalRunnerPool": {
+        "properties": {
+          "agent_id": {
+            "title": "Agent Id",
+            "type": "string"
+          },
+          "display_name": {
+            "title": "Display Name",
+            "type": "string"
+          },
+          "mode": {
+            "enum": [
+              "inherit",
+              "empty",
+              "custom"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "model_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model Ids"
+          },
+          "models": {
+            "items": {
+              "$ref": "#/components/schemas/PersonalModel"
+            },
+            "title": "Models",
+            "type": "array"
+          },
+          "protocol_family": {
+            "title": "Protocol Family",
+            "type": "string"
+          },
+          "selected_model_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Selected Model Ids",
+            "type": "array"
+          }
+        },
+        "required": [
+          "agent_id",
+          "display_name",
+          "protocol_family",
+          "mode",
+          "model_ids",
+          "selected_model_ids",
+          "models"
+        ],
+        "title": "PersonalRunnerPool",
+        "type": "object"
+      },
       "PersonalSkillItem": {
         "description": "Persisted user-owned Skill returned to Personal Settings.",
         "properties": {
@@ -10593,6 +10772,38 @@
           "permissions"
         ],
         "title": "SessionUser",
+        "type": "object"
+      },
+      "SetModelBinding": {
+        "additionalProperties": false,
+        "properties": {
+          "agent_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Agent Id",
+            "type": "string"
+          },
+          "model_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 1000,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model Ids"
+          }
+        },
+        "required": [
+          "agent_id",
+          "model_ids"
+        ],
+        "title": "SetModelBinding",
         "type": "object"
       },
       "SkillFileEntryModel": {
@@ -19113,6 +19324,66 @@
         ]
       }
     },
+    "/api/v1/me/agent-model-bindings": {
+      "get": {
+        "operationId": "get_personal_models_api_v1_me_agent_model_bindings_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_PersonalModelPool_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Personal Models",
+        "tags": [
+          "personal-workspace"
+        ]
+      },
+      "put": {
+        "operationId": "put_personal_models_api_v1_me_agent_model_bindings_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetModelBinding"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_PersonalModelPool_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put Personal Models",
+        "tags": [
+          "personal-workspace"
+        ]
+      }
+    },
     "/api/v1/me/credentials": {
       "get": {
         "description": "Read caller's masked personal credential statuses without returning plaintext.",
@@ -19316,6 +19587,27 @@
           }
         },
         "summary": "Put Me Env Vars",
+        "tags": [
+          "personal-workspace"
+        ]
+      }
+    },
+    "/api/v1/me/litellm/sync-models": {
+      "post": {
+        "operationId": "post_personal_models_api_v1_me_litellm_sync_models_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_PersonalModelPool_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Post Personal Models",
         "tags": [
           "personal-workspace"
         ]

@@ -11,6 +11,13 @@ from semantica_agent.core.request_context import (
     get_trace_id,
 )
 from semantica_agent.modules.iam.usecases import SessionData, resolve_authenticated_session
+from semantica_agent.modules.workspace.model_pool import (
+    PersonalModelPool,
+    SetModelBinding,
+    personal_models,
+    save_binding,
+    sync_personal_models,
+)
 from semantica_agent.modules.workspace.service_accounts import (
     CreateServiceAccountData,
     CreateServiceAccountInput,
@@ -338,4 +345,54 @@ def post_me_service_account_verify(
         request_id=get_request_id(request),
         trace_id=get_trace_id(request),
         data=data,
+    )
+
+
+def _model_response(request: Request, data: PersonalModelPool) -> ApiEnvelope[PersonalModelPool]:
+    return make_envelope(
+        code="OK",
+        message="success",
+        request_id=get_request_id(request),
+        trace_id=get_trace_id(request),
+        data=data,
+    )
+
+
+@router.get("/api/v1/me/agent-model-bindings")
+def get_personal_models(request: Request) -> ApiEnvelope[PersonalModelPool]:
+    state = request.app.state
+    return _model_response(
+        request, personal_models(state.engine, state.settings, actor=_require_actor(request))
+    )
+
+
+@router.post("/api/v1/me/litellm/sync-models")
+def post_personal_models(request: Request) -> ApiEnvelope[PersonalModelPool]:
+    state = request.app.state
+    return _model_response(
+        request,
+        sync_personal_models(
+            state.engine,
+            state.settings,
+            state.personal_model_gateway,
+            actor=_require_actor(request),
+            request_id=get_request_id(request),
+        ),
+    )
+
+
+@router.put("/api/v1/me/agent-model-bindings")
+def put_personal_models(
+    request: Request, payload: SetModelBinding
+) -> ApiEnvelope[PersonalModelPool]:
+    state = request.app.state
+    return _model_response(
+        request,
+        save_binding(
+            state.engine,
+            state.settings,
+            payload,
+            actor=_require_actor(request),
+            request_id=get_request_id(request),
+        ),
     )
