@@ -1,0 +1,74 @@
+"""Regression cases for the local change-based test runner."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from test_changes import select_tests
+
+
+def test_warehouse_slices_both_sides():
+    plan = select_tests(
+        [
+            "backend/src/semantica_agent/modules/warehouse/scheduler.py",
+            "backend/migrations/versions/0025_zone_b_publication.py",
+            "web/src/lib/warehouseApi.ts",
+            "web/src/api/schema.generated.ts",
+        ]
+    )
+    assert {
+        "tests/test_dtb_schedule.py",
+        "tests/test_migrations.py",
+        "tests/test_zone_b_lineage.py",
+    } <= plan.backend
+    assert "tests/test_auth.py" not in plan.backend
+    assert "src/components/DtbPullFlow.test.tsx" in plan.web
+    assert "src/components/AuthFlow.test.tsx" not in plan.web
+    assert plan.contract and plan.parallel
+
+
+def test_shared_or_unmapped_files_expand_only_their_side():
+    assert select_tests(["web/src/App.tsx"]).all_web
+    assert select_tests(["web/src/components/NewThing.tsx"]).all_web
+    assert select_tests(["backend/src/semantica_agent/db/engine.py"]).all_backend
+    assert not select_tests(["web/src/App.tsx"]).all_backend
+    assert not select_tests(
+        ["backend/src/semantica_agent/app.py", "web/src/App.tsx"]
+    ).parallel
+
+
+def test_docs_and_specific_tests():
+    assert not select_tests(["docs/README.md"]).web
+    assert select_tests(["backend/tests/test_auth.py"]).backend == {
+        "tests/test_auth.py"
+    }
+    assert select_tests(["web/src/lib/routes.test.ts"]).web == {
+        "src/lib/routes.test.ts"
+    }
+
+
+def test_parallel_failure_is_propagated(tmp_path, monkeypatch):
+    from threading import Barrier
+    from types import SimpleNamespace
+
+    import test_changes
+
+    rendezvous = Barrier(2, timeout=10)
+    seen = []
+
+    def fake_run(command, **kwargs):
+        seen.append(command)
+        rendezvous.wait()
+        return SimpleNamespace(returncode=1 if "vitest" in command else 0)
+
+    monkeypatch.setattr(test_changes.subprocess, "run", fake_run)
+    plan = select_tests(["backend/tests/test_auth.py", "web/src/lib/routes.test.ts"])
+    args = SimpleNamespace(native=False, build=False, serial=False)
+    assert test_changes.run(plan, tmp_path, args) == 1
+    assert len(seen) == 2
+    assert any("../tests/test_agents_size.py" in cmd for cmd in seen)
+
+
+def test_only_generated_contract_expands_frontend():
+    plan = select_tests(["web/contract/openapi.json"])
+    assert plan.contract and plan.all_web and not plan.parallel

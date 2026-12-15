@@ -6,6 +6,7 @@
 
 | 用途 | 命令 |
 | --- | --- |
+| [查看改动关联用例](../scripts/README.md) | `python3 scripts/test_changes.py --plan`，去掉 `--plan` 执行 |
 | 运行单个测试文件（后端） | `cd backend && uv run pytest <file> -x` |
 | 运行单个测试文件（前端） | `cd web && pnpm vitest run <file>` |
 | 格式化与 lint（后端） | `cd backend && uv run ruff check . && uv run ruff format .` |
