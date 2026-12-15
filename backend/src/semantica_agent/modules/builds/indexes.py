@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from semantica_agent.config import Settings
 from semantica_agent.modules.credentials.usecases import resolve_credential_secret
+from semantica_agent.modules.operations.embedding import embedding_config
 from semantica_agent.modules.operations.models import InfraService
 from semantica_agent.modules.operations.usecases import (
     PURPOSE_PLATFORM_INFRA_SECRET,
@@ -66,35 +67,7 @@ def _configuration(
     params = json.loads(services["embedding"].params_json)
     if not isinstance(params, dict):
         raise ValueError("Invalid embedding settings")
-    model, dim, batch = (params.get(key) for key in ("model", "dim", "batch_size"))
-    if (
-        not isinstance(model, str)
-        or not model.strip()
-        or type(dim) is not int
-        or not 1 <= dim <= 32768
-        or type(batch) is not int
-        or batch <= 0
-    ):
-        raise ValueError("Invalid embedding settings")
-    extra = {}
-    if pg:
-        revision = params.get("model_version")
-        if not isinstance(revision, str) or not revision.strip() or dim > 16000:
-            raise ValueError("Pinned model version and supported vector dimensions required")
-        extra = dict(
-            model_version=revision.strip(),
-            preprocessing_version="utf8-v1",
-            tokenizer_version="mixed-v2",
-            card_version="card-v1",
-        )
-    return {
-        **extra,
-        "backend": "postgresql" if pg else "remote",
-        "model": model,
-        "dim": dim,
-        "batch_size": min(batch, 64),
-        "services": versions,
-    }, services
+    return embedding_config(params, versions, pg=pg), services
 
 
 def index_config(settings: Settings, engine: Engine, project: Project) -> dict:

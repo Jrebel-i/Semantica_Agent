@@ -208,6 +208,32 @@ def check_readiness(engine: Engine, expected_head: str, database_url: str) -> Re
                     detail="System bootstrap state record is missing",
                     checked_at_utc=checked_at,
                 )
+            if conn.dialect.name == "postgresql":
+                from sqlalchemy.orm import Session
+
+                from semantica_agent.modules.projects.pg_scope import preflight
+
+                with Session(conn) as session:
+                    if session.scalar(
+                        text("""
+                        SELECT 1 FROM knowledge_current k JOIN knowledge_builds b
+                          ON (b.project_id,b.release_id)=(k.project_id,k.release_id)
+                         JOIN projects p ON p.project_id=k.project_id
+                        WHERE p.status='active' AND b.storage_backend='postgresql' LIMIT 1
+                    """)
+                    ):
+                        try:
+                            preflight(session, "semantica_runtime")
+                        except (AppError, SQLAlchemyError):
+                            return ReadinessData(
+                                status="not_ready",
+                                ready=False,
+                                checks=ReadinessChecks(database="error", migrations="ok"),
+                                migration_head=current_head,
+                                expected_migration_head=expected_head,
+                                detail="PostgreSQL search preflight failed",
+                                checked_at_utc=checked_at,
+                            )
     except SQLAlchemyError:
         return ReadinessData(
             status="not_ready",

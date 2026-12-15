@@ -4820,6 +4820,8 @@ export interface components {
         InfraServicesListData: {
             /** Items */
             items?: components["schemas"]["InfraServiceItem"][];
+            /** Search Backends */
+            search_backends?: components["schemas"]["SearchBackend"][];
             /** Stale Threshold Seconds */
             stale_threshold_seconds: number;
         };
@@ -5151,6 +5153,24 @@ export interface components {
              * @enum {string}
              */
             vision_status: "supported" | "unsupported" | "unknown";
+        };
+        /** ModelSnapshot */
+        ModelSnapshot: {
+            /** Dictionary Version */
+            dictionary_version?: string | null;
+            /** Dim */
+            dim?: number | null;
+            /** Model */
+            model?: string | null;
+            /** Model Version */
+            model_version?: string | null;
+            /** Preprocessing Version */
+            preprocessing_version?: string | null;
+            /**
+             * Requires Rebuild
+             * @default false
+             */
+            requires_rebuild: boolean;
         };
         /** OssieIssue */
         OssieIssue: {
@@ -6145,6 +6165,38 @@ export interface components {
             tables: string[];
             /** Unit */
             unit: string | null;
+        };
+        /** SearchBackend */
+        SearchBackend: {
+            /**
+             * Backend
+             * @enum {string}
+             */
+            backend: "legacy" | "postgresql" | "unknown";
+            /** Dictionary Version */
+            dictionary_version?: string | null;
+            /** Dim */
+            dim?: number | null;
+            /** Error */
+            error?: string | null;
+            /** Model */
+            model?: string | null;
+            /** Model Version */
+            model_version?: string | null;
+            /** Preprocessing Version */
+            preprocessing_version?: string | null;
+            /** Project Id */
+            project_id: string;
+            /** Release Id */
+            release_id: string | null;
+            /** Required Services */
+            required_services: string[];
+            /**
+             * Requires Rebuild
+             * @default false
+             */
+            requires_rebuild: boolean;
+            shadow?: components["schemas"]["ModelSnapshot"] | null;
         };
         /** SearchHit */
         SearchHit: {

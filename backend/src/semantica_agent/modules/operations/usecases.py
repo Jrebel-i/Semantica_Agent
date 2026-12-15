@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from datetime import datetime
+from time import monotonic
 from typing import Any, Literal
 from urllib.parse import urlparse
 
@@ -40,9 +41,13 @@ from semantica_agent.modules.iam.usecases import (
 from semantica_agent.modules.operations.healthcheck import (
     InfraHealthChecker,
     InfraHealthStatus,
+    InfraProbeResult,
     scrub_secret_from_text,
 )
 from semantica_agent.modules.operations.models import InfraService, PlatformModelConfig
+from semantica_agent.modules.projects.pg_scope import preflight
+
+from .search import SearchBackend, embedding_error, search_backends
 
 PURPOSE_PLATFORM_INFRA_SECRET = "platform_infra_secret"
 SecretAction = Literal["keep", "replace", "clear"]
@@ -208,6 +213,7 @@ class InfraServicesListData(BaseModel):
 
     items: list[InfraServiceItem] = Field(default_factory=list)
     stale_threshold_seconds: int
+    search_backends: list[SearchBackend] = Field(default_factory=list)
 
 
 def change_admin_password(
@@ -500,17 +506,17 @@ def validate_infra_endpoint(service_id: str, endpoint: str, settings: Settings) 
             code="VALIDATION_ERROR",
             message=(f"Unsupported scheme '{scheme}' for '{service_id}'. Allowed: {allowed}"),
         )
-    if parsed.username or parsed.password:
+    if parsed.query or parsed.fragment or parsed.username or parsed.password:
         raise AppError(
             status_code=422,
             code="VALIDATION_ERROR",
-            message="Endpoint URL must not contain embedded userinfo credentials",
+            message="Endpoint URL must not contain credentials, query or fragment",
         )
     if not parsed.hostname:
         raise AppError(
             status_code=422,
             code="VALIDATION_ERROR",
-            message=f"Endpoint '{cleaned}' must include a valid hostname",
+            message="Endpoint must include a valid hostname",
         )
     patterns = settings.parsed_infra_allowed_host_patterns
     if patterns and not _host_matches_allowlist(parsed.hostname, patterns):
@@ -595,6 +601,44 @@ def _infra_credential_owner_id(service_id: str) -> str:
     return f"infra:{service_id}"
 
 
+def _postgresql_check(session, profiles: list[SearchBackend], ts: datetime) -> InfraServiceItem:
+    start = monotonic()
+    dims = sorted(
+        {
+            snapshot.dim
+            for row in profiles
+            for snapshot in [row if row.backend == "postgresql" else row.shadow]
+            if snapshot and snapshot.dim is not None
+        }
+    )
+    params = {"dimensions": dims}
+    error = next((row.error for row in profiles if row.error), None)
+    try:
+        with session.begin_nested():
+            params.update(preflight(session, "semantica_runtime", dimensions=tuple(dims)))
+    except AppError as exc:
+        error = exc.message
+    except SQLAlchemyError:
+        error = "PostgreSQL 扩展、维度或 RLS 未通过核验"
+    return InfraServiceItem(
+        service_id="postgresql",
+        display_name="PostgreSQL 检索",
+        component="vector · pg_trgm · RLS",
+        endpoint="",
+        params=params,
+        secret_bound=False,
+        version=1,
+        requires_rebuild=False,
+        health_status="unhealthy" if error else "healthy",
+        snapshot_stale=False,
+        last_error=error,
+        last_latency_ms=round((monotonic() - start) * 1000),
+        last_checked_at_utc=_format_utc(ts),
+        last_probe_cleaned=True,
+        updated_at_utc=_format_utc(ts),
+    )
+
+
 def list_infra_services(
     engine: Engine,
     settings: Settings,
@@ -602,7 +646,7 @@ def list_infra_services(
     actor: SessionData,
     now: datetime | None = None,
 ) -> InfraServicesListData:
-    """List the 5 platform infra services with real probe snapshots (`admin:platform`)."""
+    """Report editable services and release-specific database dependencies."""
     require_permission(actor, "admin:platform")
     ts = _utc_now(now)
     session_factory = create_session_factory(engine)
@@ -628,7 +672,11 @@ def list_infra_services(
                 )
                 for r in rows
             ]
+            profiles = search_backends(session, rows)
+            if engine.dialect.name == "postgresql":
+                items.append(_postgresql_check(session, profiles, ts))
             return InfraServicesListData(
+                search_backends=profiles,
                 items=items,
                 stale_threshold_seconds=settings.infra_health_stale_seconds,
             )
@@ -638,6 +686,35 @@ def list_infra_services(
             code="SERVICE_NOT_READY",
             message="Database dependency unavailable while reading infra services",
         ) from exc
+
+
+_INDEX_SERVICES = {"embedding", "neo4j", "milvus"}
+
+
+def _probe_version(
+    engine: Engine,
+    checker: InfraHealthChecker,
+    service_id: str,
+    version: int,
+    *,
+    endpoint: str,
+    params: dict,
+    secret: str | None,
+) -> InfraProbeResult:
+    """Fence credentials resolved outside the original config snapshot before network I/O."""
+    with engine.connect() as connection:
+        current = connection.scalar(
+            select(InfraService.version).where(InfraService.service_id == service_id)
+        )
+    if current != version:
+        raise AppError(
+            status_code=409, code="CONFIG_VERSION_CONFLICT", message="服务配置已变更，请刷新后重试"
+        )
+    if service_id in _INDEX_SERVICES and not secret:
+        return InfraProbeResult(ok=False, status="unhealthy", message="检索服务缺少凭据")
+    return checker.probe_service(
+        service_id=service_id, endpoint=endpoint, params=params, secret=secret
+    )
 
 
 def update_infra_service(
@@ -689,6 +766,31 @@ def update_infra_service(
             )
         old_endpoint = row.endpoint
         old_params = _safe_json_dict(row.params_json)
+        merged_params = payload.params or old_params
+        if service_id == "embedding":
+            merged_params = _INFRA_SPEC_MAP[service_id].default_params | merged_params
+            message = embedding_error(
+                session,
+                merged_params,
+                settings.pg_shadow_project_ids,
+                enabled=bool(validated_endpoint),
+            )
+            if message:
+                _record_audit(
+                    session,
+                    action="infra_service_update_rejected",
+                    outcome="failed",
+                    request_id=request_id,
+                    now=ts,
+                    actor_user_id=actor.user.user_id,
+                    actor_username=actor.user.username,
+                    session_id=actor.session_id,
+                    reason_code="service=embedding;status=invalid",
+                )
+                session.commit()
+                raise AppError(
+                    status_code=422, code="INFRA_CANDIDATE_VALIDATION_FAILED", message=message
+                ) from None
         cred = session.scalar(
             select(Credential).where(
                 Credential.owner_type == "platform",
@@ -711,7 +813,6 @@ def update_infra_service(
             purpose=PURPOSE_PLATFORM_INFRA_SECRET,
         ).secret
 
-    merged_params = payload.params if payload.params else old_params
     probe_status: InfraHealthStatus = "unconfigured"
     probe_latency: int | None = None
     probe_resource: str | None = None
@@ -720,8 +821,11 @@ def update_infra_service(
     probe_error: str | None = None
 
     if validated_endpoint:
-        probe = health_checker.probe_service(
-            service_id=service_id,
+        probe = _probe_version(
+            engine,
+            health_checker,
+            service_id,
+            payload.expected_version,
             endpoint=validated_endpoint,
             params=merged_params,
             secret=candidate_secret,
@@ -748,31 +852,19 @@ def update_infra_service(
             )
         probe_status = probe.status
         probe_latency = probe.latency_ms
-        probe_resource = probe.test_resource_id
+        probe_resource = scrub_secret_from_text(probe.test_resource_id, candidate_secret)
         probe_cleaned = probe.cleaned_up
         probe_checked_at = ts
         probe_error = None
 
-    rebuild_needed = bool(
-        (
-            service_id == "embedding"
-            and old_endpoint
-            and merged_params.get("dim") != old_params.get("dim")
-        )
-        or (
-            service_id in {"neo4j", "milvus"}
-            and old_endpoint
-            and (
-                validated_endpoint != old_endpoint
-                or merged_params.get("database_prefix") != old_params.get("database_prefix")
-                or merged_params.get("collection_prefix") != old_params.get("collection_prefix")
-            )
-        )
-    )
+    # Every save advances the version pinned by _open, including credential-only changes.
+    rebuild_needed = bool(old_endpoint and service_id in _INDEX_SERVICES)
 
     try:
         with session_factory() as session:
-            row = session.scalar(select(InfraService).where(InfraService.service_id == service_id))
+            row = session.scalar(
+                select(InfraService).where(InfraService.service_id == service_id).with_for_update()
+            )
             assert row is not None
             if int(row.version) != payload.expected_version:
                 raise AppError(
@@ -830,7 +922,7 @@ def update_infra_service(
                 session_id=actor.session_id,
                 reason_code=(
                     f"service={service_id};version={row.version};"
-                    f"secret_action={effective_action};requires_rebuild={row.requires_rebuild}"
+                    f"secret={effective_action};rebuild={int(row.requires_rebuild)}"
                 ),
             )
             session.commit()
@@ -855,6 +947,22 @@ def run_infra_service_healthcheck(
 ) -> InfraServiceItem:
     """Execute an isolated health probe for `service_id` and record real check timestamp."""
     require_permission(actor, "admin:platform")
+    if service_id == "postgresql":
+        ts = _utc_now(now)
+        with create_session_factory(engine).begin() as session:
+            result = _postgresql_check(session, search_backends(session), ts)
+            _record_audit(
+                session,
+                action="infra_service_healthcheck",
+                outcome="success" if result.health_status == "healthy" else "failed",
+                request_id=request_id,
+                now=ts,
+                actor_user_id=actor.user.user_id,
+                actor_username=actor.user.username,
+                session_id=actor.session_id,
+                reason_code=f"service=postgresql;status={result.health_status}",
+            )
+            return result
     if service_id not in _INFRA_SPEC_MAP:
         raise AppError(
             status_code=404,
@@ -869,8 +977,14 @@ def run_infra_service_healthcheck(
         _ensure_default_infra_services(session, ts=ts)
         row = session.scalar(select(InfraService).where(InfraService.service_id == service_id))
         assert row is not None
+        version = row.version
         endpoint = row.endpoint
         params = _safe_json_dict(row.params_json)
+        invalid = (
+            embedding_error(session, params, settings.pg_shadow_project_ids, enabled=True)
+            if service_id == "embedding" and endpoint
+            else None
+        )
         cred = session.scalar(
             select(Credential).where(
                 Credential.owner_type == "platform",
@@ -882,7 +996,7 @@ def run_infra_service_healthcheck(
         session.commit()
 
     secret_val: str | None = None
-    if has_secret and endpoint:
+    if has_secret and endpoint and not invalid:
         secret_val = resolve_credential_secret(
             engine,
             settings,
@@ -897,9 +1011,14 @@ def run_infra_service_healthcheck(
         err_msg: str | None = None
         probe_res_id: str | None = None
         cleaned = True
+    elif invalid:
+        status, latency_ms, err_msg, probe_res_id, cleaned = "unhealthy", None, invalid, None, True
     else:
-        probe = health_checker.probe_service(
-            service_id=service_id,
+        probe = _probe_version(
+            engine,
+            health_checker,
+            service_id,
+            version,
             endpoint=endpoint,
             params=params,
             secret=secret_val,
@@ -907,12 +1026,20 @@ def run_infra_service_healthcheck(
         status = probe.status
         latency_ms = probe.latency_ms
         err_msg = None if probe.ok else scrub_secret_from_text(probe.message, secret_val)
-        probe_res_id = probe.test_resource_id
+        probe_res_id = scrub_secret_from_text(probe.test_resource_id, secret_val)
         cleaned = probe.cleaned_up
 
     with session_factory() as session:
-        row = session.scalar(select(InfraService).where(InfraService.service_id == service_id))
+        row = session.scalar(
+            select(InfraService).where(InfraService.service_id == service_id).with_for_update()
+        )
         assert row is not None
+        if row.version != version:
+            raise AppError(
+                status_code=409,
+                code="CONFIG_VERSION_CONFLICT",
+                message="探测期间配置已变更，请刷新",
+            )
         cred = session.scalar(
             select(Credential).where(
                 Credential.owner_type == "platform",

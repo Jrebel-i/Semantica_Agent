@@ -58,31 +58,50 @@ AND r.rolname IN ('semantica_runtime','semantica_builder')
 """)
 
 
-def _failure():
+def _failure(reason: str = "PostgreSQL 角色、RLS 或写入策略未通过核验"):
     return AppError(
         status_code=502,
         code="PROJECT_PG_CHECK_FAILED",
-        message="PostgreSQL 扩展、角色或项目隔离策略核验失败，请检查配置后重试",
+        message=reason,
     )
 
 
-def preflight(session: Session, role: str) -> None:
+def preflight(session: Session, role: str, *, dimensions: tuple[int, ...] = ()) -> dict[str, str]:
+    """Only inspect installed features. Generated search columns require PG 12 or later."""
     if session.get_bind().dialect.name != "postgresql":
-        raise _failure()
-    extensions = session.scalar(
-        text("SELECT count(*) FROM pg_extension WHERE extname IN ('vector','pg_trgm')")
+        raise _failure("当前连接不是 PostgreSQL")
+    version = int(session.scalar(text("SHOW server_version_num")))
+    if version < 120000:
+        raise _failure("PostgreSQL 版本不支持生成列，至少需要 12")
+    installed = dict(
+        session.execute(
+            text("""
+        SELECT extname, extversion FROM pg_extension
+         WHERE extname IN ('vector','pg_trgm') AND extnamespace='public'::regnamespace
+    """)
+        ).all()
     )
+    for name in ("vector", "pg_trgm"):
+        if name not in installed:
+            raise _failure(f"请由数据库管理员在 public 安装 {name} 扩展")
     roles = session.execute(_ROLES).all()
-    if (
-        extensions != 2
-        or len(roles) != 2
-        or not all(r.safe and r.usable and r.connection_role == role for r in roles)
-    ):
-        raise _failure()
-    if not session.scalar(
-        text("SELECT public.similarity('a','a')=1 AND public.vector_dims('[1]'::public.vector)=1")
-    ):
-        raise _failure()
+    if len(roles) != 2 or not all(r.safe and r.usable and r.connection_role == role for r in roles):
+        raise _failure("PostgreSQL 运行或构建角色权限不符合隔离要求")
+    if not session.scalar(text("SELECT public.similarity('a','a')=1")):
+        raise _failure("pg_trgm 不可用")
+    for dim in dimensions or (1,):
+        if type(dim) is not int or not 1 <= dim <= 16000:
+            raise _failure("PostgreSQL 向量维度必须为 1 至 16000 的整数")
+        if (
+            session.scalar(
+                text("""
+            SELECT public.vector_dims(CAST(array_fill(1::real, ARRAY[:dim]) AS public.vector))
+        """),
+                {"dim": dim},
+            )
+            != dim
+        ):
+            raise _failure("vector 不支持指定维度")
     project = (
         "((project_id)::text "
         "= NULLIF(current_setting('semantica.project_id'::text, true), ''::text))"
@@ -161,6 +180,8 @@ def preflight(session: Session, role: str) -> None:
         )
         if not row.safe or row.roles != ["public"] or actual != expected.get(key):
             raise _failure()
+
+    return {"server_version": session.scalar(text("SHOW server_version")), **installed}
 
 
 def _bind(session: Session, pid: str, release: str = ""):

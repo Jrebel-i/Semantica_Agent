@@ -26,6 +26,7 @@ import {
 } from '../lib/operationsApi';
 import { AccessibleModal } from './AccessibleModal';
 import { AgentRunnersModelsSection } from './AgentRunnersModelsSection';
+import { SearchBackendStatus, PostgresDetails, type SearchBackends } from './SearchBackendStatus';
 import { RequestStateView } from './RequestStateView';
 
 type SecretAction = 'keep' | 'replace' | 'clear';
@@ -63,6 +64,7 @@ export function PlatformAdminPanel({
   onPasswordChanged,
 }: PlatformAdminPanelProps) {
   const [platformConfig, setPlatformConfig] = useState<PlatformSkConfigData | null>(null);
+  const [projects, setProjects] = useState<SearchBackends>([]);
   const [infraServices, setInfraServices] = useState<InfraServiceItem[]>([]);
   const [agentRunners, setAgentRunners] = useState<AgentRunnerItem[]>([]);
   const [modelCapabilities, setModelCapabilities] = useState<ModelCapabilityItem[]>([]);
@@ -179,6 +181,7 @@ export function PlatformAdminPanel({
 
     setPlatformConfig(platRes.data);
     syncPlatformForm(platRes.data);
+    setProjects(infraRes.data.search_backends ?? []);
     setInfraServices(infraRes.data.items ?? []);
     setAgentRunners(runnersRes.data.items ?? []);
     setModelCapabilities(capsRes.data.items ?? []);
@@ -336,8 +339,12 @@ export function PlatformAdminPanel({
     const updated = res.data;
     setEditingService(null);
     setEditAccessSecret('');
+    if (updated.service_id === 'embedding') {
+      const refreshed = await fetchInfraServices();
+      if (refreshed.ok && refreshed.data) setProjects(refreshed.data.search_backends ?? []);
+    }
     setInfraServices((prev) =>
-      prev.map((item) => (item.service_id === updated.service_id ? updated : item)),
+      prev.map((item) => (item.service_id === updated.service_id && item.version <= updated.version ? updated : item)),
     );
     setBanner({
       kind: 'ok',
@@ -364,7 +371,7 @@ export function PlatformAdminPanel({
     }
     const updated = res.data;
     setInfraServices((prev) =>
-      prev.map((item) => (item.service_id === updated.service_id ? updated : item)),
+      prev.map((item) => (item.service_id === updated.service_id && item.version <= updated.version ? updated : item)),
     );
     setBanner({
       kind: updated.health_status === 'healthy' || updated.health_status === 'unconfigured' ? 'ok' : 'error',
@@ -594,8 +601,10 @@ export function PlatformAdminPanel({
           </button>
         </div>
 
+        <SearchBackendStatus projects={projects} />
         <div className="space-y-3">
           {infraServices.map((svc) => {
+            const postgres = svc.service_id === 'postgresql';
             const isProbing = probingServiceId === svc.service_id;
             const statusMeta = isProbing
               ? { label: '检测中', cls: 'bg-sky-500/15 text-sky-800 dark:text-sky-200' }
@@ -645,27 +654,33 @@ export function PlatformAdminPanel({
                       <Activity className="h-3.5 w-3.5" />
                       <span>{isProbing ? '探测中…' : '立即探测'}</span>
                     </button>
-                    <button
-                      type="button"
-                      data-testid={`btn-edit-infra-${svc.service_id}`}
-                      onClick={() => openEditInfraModal(svc)}
-                      className="inline-flex items-center gap-1 rounded-[9px] bg-[var(--primary)] px-3 py-1 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)]"
-                    >
-                      <Sliders className="h-3.5 w-3.5" />
-                      <span>编辑配置</span>
-                    </button>
+                    {!postgres && (
+                      <button
+                        type="button"
+                        data-testid={`btn-edit-infra-${svc.service_id}`}
+                        onClick={() => openEditInfraModal(svc)}
+                        className="inline-flex items-center gap-1 rounded-[9px] bg-[var(--primary)] px-3 py-1 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)]"
+                      >
+                        <Sliders className="h-3.5 w-3.5" />
+                        <span>编辑配置</span>
+                      </button>
+                    )}
                   </div>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px] text-[var(--muted)]">
-                  <span className="break-all">
-                    端点：<span className="font-mono text-[var(--ink)]">{svc.endpoint || '未配置'}</span>
-                  </span>
-                  <span>
-                    凭据：{svc.secret_bound ? `已加密 (${svc.secret_masked ?? '••••'})` : '未配置'}
-                  </span>
-                  <span className="font-mono">v{svc.version}</span>
-                </div>
+                {postgres ? (
+                  <PostgresDetails params={svc.params} />
+                ) : (
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px] text-[var(--muted)]">
+                    <span className="break-all">
+                      端点：<span className="font-mono text-[var(--ink)]">{svc.endpoint || '未配置'}</span>
+                    </span>
+                    <span>
+                      凭据：{svc.secret_bound ? `已加密 (${svc.secret_masked ?? '••••'})` : '未配置'}
+                    </span>
+                    <span className="font-mono">v{svc.version}</span>
+                  </div>
+                )}
 
                 <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px] text-[var(--muted)]">
                   <span>
@@ -798,6 +813,12 @@ export function PlatformAdminPanel({
             <label htmlFor="infra-edit-params" className="block text-[12px] font-medium">
               服务参数摘要 (JSON)
             </label>
+            {editingService?.service_id === 'embedding' && (
+              <p className="mb-1 text-[12px] text-[var(--muted)]">
+                PostgreSQL 需填写 model、model_version 和 dim（1 至 16000）。
+                可指定 batch_size、dictionary_version 和 preprocessing_version。版本变更后需重建候选。
+              </p>
+            )}
             <textarea
               id="infra-edit-params"
               data-testid="textarea-infra-params"

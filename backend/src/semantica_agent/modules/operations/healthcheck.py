@@ -7,9 +7,12 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from http.client import HTTPException
 from typing import Any, Literal, Protocol
 from urllib.parse import urlparse
 from uuid import uuid4
+
+from semantica_agent.modules.builds.index_http import probe_embedding
 
 InfraHealthStatus = Literal["unconfigured", "healthy", "degraded", "unhealthy", "unknown"]
 
@@ -61,7 +64,7 @@ class HttpInfraHealthChecker:
         *,
         service_id: str,
         endpoint: str,
-        params: dict[str, Any],  # noqa: ARG002
+        params: dict[str, Any],
         secret: str | None,
     ) -> InfraProbeResult:
         probe_id = f"test_hc_{service_id}_{uuid4().hex[:8]}"
@@ -71,6 +74,21 @@ class HttpInfraHealthChecker:
         cleaned = True
 
         try:
+            if service_id == "embedding" and params.get("model_version"):
+                message = None
+                try:
+                    probe_embedding(endpoint, params, secret, self._timeout)
+                except (HTTPException, OSError):
+                    message = "向量服务连接失败或超时"
+                except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+                    message = "无法核验向量服务返回的模型版本、维度或向量值"
+                return InfraProbeResult(
+                    ok=message is None,
+                    status="healthy" if message is None else "unhealthy",
+                    latency_ms=max(1, int((time.monotonic() - start) * 1000)),
+                    message=message,
+                    test_resource_id=probe_id,
+                )
             if scheme in {"http", "https"}:
                 headers = {
                     "Accept": "application/json",

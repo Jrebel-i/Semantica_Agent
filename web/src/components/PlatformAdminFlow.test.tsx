@@ -162,7 +162,20 @@ describe('PlatformAdminFlow integration', () => {
             code: 'OK',
             message: 'success',
             request_id: 'r',
-            data: { items: [embeddingState], stale_threshold_seconds: 600 },
+            data: {
+              items: [embeddingState, {
+                ...embeddingState, service_id: 'postgresql', display_name: 'PostgreSQL 检索',
+                health_status: 'unhealthy', last_error: '请由数据库管理员在 public 安装 pg_trgm 扩展',
+              }],
+              stale_threshold_seconds: 600,
+              search_backends: [
+                { project_id: 'north', release_id: 'north-3', backend: 'postgresql',
+                  required_services: ['embedding', 'postgresql'], model_version: 'v7', dim: 768,
+                  requires_rebuild: true },
+                { project_id: 'south', release_id: 'south-1', backend: 'legacy',
+                  required_services: ['embedding', 'milvus', 'neo4j'], model: 'old', dim: 384, shadow: {model: 'trial', model_version: 'new-v1', dim: 1024} },
+              ],
+            },
           });
         }
         if (path === '/api/v1/admin/agent-runners' && method === 'GET') {
@@ -260,6 +273,21 @@ describe('PlatformAdminFlow integration', () => {
         expect(screen.getByTestId('platform-admin-banner')).toHaveTextContent('v3');
       });
       expect(screen.getByTestId('platform-sk-bound-badge')).toHaveTextContent('sk-••••8888');
+
+      const north = screen.getByTestId('search-backend-north');
+      expect(north).toHaveTextContent('north-3');
+      expect(north).toHaveTextContent('v7');
+      expect(north).toHaveTextContent('768');
+      expect(north).toHaveTextContent('需重建');
+      expect(north).not.toHaveTextContent('Neo4j');
+      expect(screen.getByTestId('search-backend-south')).toHaveTextContent('Neo4j');
+      expect(screen.getByTestId('search-backend-south')).toHaveTextContent('影子');
+      expect(screen.getByTestId('search-backend-south')).toHaveTextContent('old');
+      expect(screen.getByTestId('search-backend-south')).toHaveTextContent('384');
+      expect(screen.getByTestId('search-backend-south')).toHaveTextContent('trial new-v1');
+      expect(screen.getByTestId('search-backend-south')).toHaveTextContent('1024');
+      expect(screen.queryByTestId('btn-edit-infra-postgresql')).not.toBeInTheDocument();
+      expect(screen.getByTestId('infra-error-postgresql')).toHaveTextContent('pg_trgm');
 
       // Candidate failure keeps modal open & does not change unconfigured endpoint
       await user.click(screen.getByTestId('btn-edit-infra-embedding'));

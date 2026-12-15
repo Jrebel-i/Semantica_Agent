@@ -8806,6 +8806,13 @@
             "title": "Items",
             "type": "array"
           },
+          "search_backends": {
+            "items": {
+              "$ref": "#/components/schemas/SearchBackend"
+            },
+            "title": "Search Backends",
+            "type": "array"
+          },
           "stale_threshold_seconds": {
             "title": "Stale Threshold Seconds",
             "type": "integer"
@@ -9744,6 +9751,72 @@
           "persisted"
         ],
         "title": "ModelCapabilityProbeResultData",
+        "type": "object"
+      },
+      "ModelSnapshot": {
+        "properties": {
+          "dictionary_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dictionary Version"
+          },
+          "dim": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dim"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "model_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model Version"
+          },
+          "preprocessing_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Preprocessing Version"
+          },
+          "requires_rebuild": {
+            "default": false,
+            "title": "Requires Rebuild",
+            "type": "boolean"
+          }
+        },
+        "title": "ModelSnapshot",
         "type": "object"
       },
       "OssieIssue": {
@@ -12386,6 +12459,130 @@
           "tables"
         ],
         "title": "ScenarioTarget",
+        "type": "object"
+      },
+      "SearchBackend": {
+        "properties": {
+          "backend": {
+            "enum": [
+              "legacy",
+              "postgresql",
+              "unknown"
+            ],
+            "title": "Backend",
+            "type": "string"
+          },
+          "dictionary_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dictionary Version"
+          },
+          "dim": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dim"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "model_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model Version"
+          },
+          "preprocessing_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Preprocessing Version"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "release_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Release Id"
+          },
+          "required_services": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Required Services",
+            "type": "array"
+          },
+          "requires_rebuild": {
+            "default": false,
+            "title": "Requires Rebuild",
+            "type": "boolean"
+          },
+          "shadow": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ModelSnapshot"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "project_id",
+          "release_id",
+          "backend",
+          "required_services"
+        ],
+        "title": "SearchBackend",
         "type": "object"
       },
       "SearchHit": {

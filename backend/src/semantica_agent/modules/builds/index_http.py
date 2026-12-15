@@ -1,6 +1,7 @@
 """Direct, non-redirecting clients for pre-provisioned project DBs and TEI."""
 
 import json
+import struct
 from base64 import b64encode
 from contextlib import closing
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
@@ -65,15 +66,7 @@ class RemoteStores:
     def embed(self, texts: list[str]):
         body = {"model": self.config["model"], "input": texts, "encoding_format": "float"}
         response = self._post("embedding", "/v1/embeddings", body)
-        if self.config.get("backend") == "postgresql" and (
-            response.get("model_version", self.config["model_version"])
-            != self.config["model_version"]
-        ):
-            raise ValueError("Embedding model revision changed")
-        data = sorted(response["data"], key=lambda row: row["index"])
-        if "error" in response or [row["index"] for row in data] != list(range(len(texts))):
-            raise ValueError("Embedding batch mismatch")
-        return [row["embedding"] for row in data]
+        return checked_embeddings(self.config, response, len(texts))
 
     def _cypher(self, statement: str, **parameters):
         body = {"statements": [{"statement": statement, "parameters": parameters}]}
@@ -197,3 +190,47 @@ def _post_json(connection, path: str, headers: dict, body: dict) -> dict:
             if len(data) > _MAX_RESPONSE or response.length:
                 raise ValueError("Incomplete index response")
             return json.loads(data)
+
+
+def checked_embeddings(config: dict, response: dict, count: int) -> list:
+    if config.get("model_version") and (
+        response.get("model_version") != config["model_version"]
+        or response.get("model", config["model"]) != config["model"]
+    ):
+        raise ValueError("Embedding model revision changed")
+    data = sorted(response["data"], key=lambda row: row["index"])
+    if "error" in response or [row["index"] for row in data] != list(range(count)):
+        raise ValueError("Embedding batch mismatch")
+    return [row["embedding"] for row in data]
+
+
+def probe_embedding(endpoint: str, params: dict, secret: str | None, timeout: float) -> None:
+    url = urlsplit(endpoint)
+    if (
+        url.scheme not in ("http", "https")
+        or not url.hostname
+        or url.username is not None
+        or url.query
+        or url.fragment
+    ):
+        raise ValueError("Invalid embedding endpoint")
+    connection = HTTPSConnection if url.scheme == "https" else HTTPConnection
+    headers = {"Content-Type": "application/json"}
+    if secret:
+        headers["Authorization"] = "Bearer " + secret.strip()
+    response = _post_json(
+        connection(url.hostname, url.port, timeout=timeout),
+        url.path.rstrip("/") + "/v1/embeddings",
+        headers,
+        {"model": params["model"], "input": ["health check"], "encoding_format": "float"},
+    )
+    vector = checked_embeddings(params, response, 1)[0]
+    if (
+        not isinstance(vector, list)
+        or len(vector) != params["dim"]
+        or not all(type(v) in (int, float) and abs(v) <= 3.4028234663852886e38 for v in vector)
+    ):
+        raise ValueError("Invalid embedding")
+    fmt = f"<{len(vector)}f"
+    if not any(struct.unpack(fmt, struct.pack(fmt, *vector))):
+        raise ValueError("Zero embedding")
