@@ -518,6 +518,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/builds/{project_id}/snapshots/{snapshot_id}/rollback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Preview */
+        get: operations["preview_api_v1_builds__project_id__snapshots__snapshot_id__rollback_get"];
+        put?: never;
+        /** Restore */
+        post: operations["restore_api_v1_builds__project_id__snapshots__snapshot_id__rollback_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/distillation/{project_id}/items": {
         parameters: {
             query?: never;
@@ -2568,6 +2586,18 @@ export interface components {
             /** Code */
             code: string;
             data?: components["schemas"]["RoleListData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[RollbackPreview] */
+        ApiEnvelope_RollbackPreview_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["RollbackPreview"] | null;
             /** Message */
             message: string;
             /** Request Id */
@@ -5618,6 +5648,23 @@ export interface components {
             /** Requeued Expired */
             requeued_expired: number;
         };
+        /** ReleaseSummary */
+        ReleaseSummary: {
+            /** A Version */
+            a_version: string | null;
+            /** B Version */
+            b_version: string | null;
+            /** C Commit */
+            c_commit: string;
+            /** Graph Version */
+            graph_version: string;
+            /** Mapping Sha256 */
+            mapping_sha256: string | null;
+            /** Release Id */
+            release_id: string;
+            /** Vector Version */
+            vector_version: string;
+        };
         /**
          * ReopenProposalRequest
          * @description Reopen an approved or rejected proposal into revision + 1 as pending_review.
@@ -5699,6 +5746,22 @@ export interface components {
             items: components["schemas"]["RoleItem"][];
             /** Permission Catalog */
             permission_catalog: components["schemas"]["PermissionCatalogItem"][];
+        };
+        /** RollbackInput */
+        RollbackInput: {
+            /** Expected Release Id */
+            expected_release_id: string;
+        };
+        /** RollbackPreview */
+        RollbackPreview: {
+            current: components["schemas"]["ReleaseSummary"];
+            /** Dependencies */
+            dependencies: string[];
+            /** Disabled */
+            disabled: string[];
+            /** Pending */
+            pending: boolean;
+            target: components["schemas"]["ReleaseSummary"];
         };
         /**
          * RotateCredentialsInput
@@ -8650,6 +8713,74 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_BuildItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    preview_api_v1_builds__project_id__snapshots__snapshot_id__rollback_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                snapshot_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_RollbackPreview_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    restore_api_v1_builds__project_id__snapshots__snapshot_id__rollback_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                snapshot_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RollbackInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_RollbackPreview_"];
                 };
             };
             /** @description Validation Error */

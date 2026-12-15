@@ -177,6 +177,21 @@ def compile_manifest(
         ) from exc
 
 
+def _missing_history(engine, settings, project, version, inputs):
+    from .indexes import MissingIndex, open_reader
+
+    try:
+        reader = open_reader(settings, engine, project, inputs["index_config"])
+        reader.verify(version, inputs["graph"], inputs["chunks"])
+    except MissingIndex:
+        return True
+    except (ValueError, KeyError, TypeError, OSError, RuntimeError) as exc:
+        raise AppError(
+            status_code=409, code="RELEASE_UNAVAILABLE", message="无法核验历史发布"
+        ) from exc
+    return False
+
+
 def submit_build(
     engine: Engine,
     settings: Settings,
@@ -197,8 +212,18 @@ def submit_build(
                 status_code=409, code="FULL_BUILD_REQUIRED", message="首次请执行全量构建"
             )
         manifest, delta = compile_manifest(session, settings, engine, project, base, payload.mode)
-    fingerprint = digest(manifest)
+        fingerprint = digest(manifest)
+        prior = (
+            session.scalar(
+                select(Build.release_id).where(
+                    Build.project_id == pid, Build.published_digest == fingerprint
+                )
+            )
+            if base and payload.mode == "full"
+            else None
+        )
     inputs = json.loads(manifest)
+    rebuild = prior and prior != base and _missing_history(engine, settings, project, prior, inputs)
     with factory.begin() as session:
         lock_project(session, pid)
         project_for(session, pid, actor, write=True)
@@ -216,6 +241,17 @@ def submit_build(
         )
         if blocked:
             existing = None
+        if existing and rebuild and existing[0].release_id == prior:
+            # Preserve history and never overwrite either store of a previous version.
+            existing[0].stage = "missing_index"
+            existing[0].published_digest = None
+            existing = None
+        if existing and existing[0].release_id != base:
+            raise AppError(
+                status_code=409,
+                code="RELEASE_ALREADY_BUILT",
+                message=f"来源已有完整版本，请对比并回滚至 {existing[0].release_id}",
+            )
         if event_ids:
             from .events import bind
 

@@ -6,7 +6,13 @@ from fastapi import APIRouter, Query, Request
 
 from semantica_agent.core.envelope import ApiEnvelope, make_envelope
 from semantica_agent.core.request_context import extract_bearer_token, get_request_id, get_trace_id
-from semantica_agent.modules.builds.schemas import BuildInput, BuildItem, BuildPage
+from semantica_agent.modules.builds.schemas import (
+    BuildInput,
+    BuildItem,
+    BuildPage,
+    RollbackInput,
+    RollbackPreview,
+)
 from semantica_agent.modules.builds.usecases import list_builds, submit_build
 from semantica_agent.modules.iam.usecases import resolve_authenticated_session
 
@@ -69,5 +75,41 @@ def submit(request: Request, project_id: str, payload: BuildInput) -> ApiEnvelop
             _actor(request),
             payload,
             get_request_id(request),
+        ),
+    )
+
+
+@router.get("/snapshots/{snapshot_id}/rollback")
+def preview(request: Request, project_id: str, snapshot_id: str) -> ApiEnvelope[RollbackPreview]:
+    from .rollback import rollback
+
+    return _reply(
+        request,
+        rollback(
+            request.app.state.engine,
+            request.app.state.settings,
+            project_id,
+            snapshot_id,
+            _actor(request),
+        ),
+    )
+
+
+@router.post("/snapshots/{snapshot_id}/rollback")
+def restore(
+    request: Request, project_id: str, snapshot_id: str, payload: RollbackInput
+) -> ApiEnvelope[RollbackPreview]:
+    from .rollback import rollback
+
+    return _reply(
+        request,
+        rollback(
+            request.app.state.engine,
+            request.app.state.settings,
+            project_id,
+            snapshot_id,
+            _actor(request),
+            expected=payload.expected_release_id,
+            request_id=get_request_id(request),
         ),
     )

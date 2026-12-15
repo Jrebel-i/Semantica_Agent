@@ -289,3 +289,101 @@ it('opens the chosen historical job, retries the same report and clears it after
     Array(3).fill('/api/v1/builds/dw/jobs?job_id=job_a&cursor=0'),
   );
 });
+
+const current = { ...published, job_id: 'job_new', release_id: 'release_new', a_version: 'docs_new',
+  b_version: 'snapshot_new', c_commit: 'commit_new' };
+const previous = { ...published, b_version: 'snapshot_previous' };
+const preview: components['schemas']['RollbackPreview'] = {
+  current: {
+    release_id: current.release_id, a_version: current.a_version, b_version: current.b_version,
+    c_commit: current.c_commit, mapping_sha256: 'mapping_new', graph_version: 'graph_new', vector_version: 'vector_new',
+  },
+  target: {
+    release_id: 'release_previous', a_version: 'docs_a', b_version: 'snapshot_previous', c_commit: 'commit_previous',
+    mapping_sha256: 'mapping_previous', graph_version: 'graph_previous', vector_version: 'vector_previous',
+  },
+  dependencies: ['metric.sales → orders'], disabled: ['metric.cost'], pending: true,
+};
+
+it('compares both complete releases before rollback and refreshes the current release without dropping pending work', async () => {
+  const fetch = vi.fn().mockResolvedValueOnce(page([current, previous], current))
+    .mockResolvedValueOnce(response(preview)).mockResolvedValueOnce(response(preview))
+    .mockResolvedValueOnce(page([current, previous], previous));
+  vi.stubGlobal('fetch', fetch);
+  render(view('dw', 'active', true, 'pipeline', 'warehouse'));
+  await userEvent.click(await screen.findByRole('button', { name: '对比并回滚' }));
+  const dialog = await screen.findByRole('dialog');
+  for (const text of [...Object.values(preview.current), ...Object.values(preview.target),
+    'Mapping', 'metric.sales → orders', 'metric.cost', '草稿', '待发布']) {
+    expect(dialog).toHaveTextContent(text!);
+  }
+  const url = '/api/v1/builds/dw/snapshots/release_previous/rollback';
+  expect(fetch.mock.calls.map(([path, options]) => [path, options.method]).slice(1)).toEqual([[url, 'GET']]);
+  await userEvent.click(screen.getByRole('button', { name: '确认回滚' }));
+  expect(fetch.mock.calls[2]).toEqual([url, expect.objectContaining({
+    method: 'POST', body: JSON.stringify({ expected_release_id: 'release_new' }),
+  })]);
+  expect(await screen.findByText('当前生效版本 · release_previous')).toBeVisible();
+  expect(fetch.mock.calls[3][0]).toBe('/api/v1/builds/dw/jobs?page=1&page_size=20');
+  expect(screen.getByRole('status')).toHaveTextContent('待发布');
+  expect(screen.queryByRole('dialog')).toBeNull();
+});
+
+it('discards a stale rollback preview and reloads the baseline before another comparison', async () => {
+  const fetch = vi.fn().mockResolvedValueOnce(page([previous], current))
+    .mockResolvedValueOnce(response({ ...preview, current: { ...preview.current, release_id: 'release_changed' } }))
+    .mockResolvedValueOnce(page([previous], { ...current, release_id: 'release_changed' }));
+  vi.stubGlobal('fetch', fetch);
+  render(view('dw', 'active', true, 'pipeline', 'warehouse'));
+  await userEvent.click(await screen.findByRole('button', { name: '对比并回滚' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('版本已变化');
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(await screen.findByText('当前生效版本 · release_changed')).toBeVisible();
+  expect(fetch.mock.calls.map(([, options]) => options.method)).toEqual(['GET', 'GET', 'GET']);
+});
+
+it('closes rollback confirmation on a competing build and blocks retries until it finishes', async () => {
+  const fetch = vi.fn().mockResolvedValueOnce(page([previous], current))
+    .mockResolvedValueOnce(response(preview)).mockResolvedValueOnce(response(null, 409, 'BUILD_QUEUE_LOCKED'))
+    .mockResolvedValueOnce(page([running, previous], current));
+  vi.stubGlobal('fetch', fetch);
+  render(view('dw', 'active', true, 'pipeline', 'warehouse'));
+  await userEvent.click(await screen.findByRole('button', { name: '对比并回滚' }));
+  await userEvent.click(await screen.findByRole('button', { name: '确认回滚' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('BUILD_QUEUE_LOCKED');
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(await screen.findByRole('button', { name: /查看进行中的任务/ })).toBeVisible();
+  expect(screen.getByRole('button', { name: '对比并回滚' })).toBeDisabled();
+  expect(screen.getByText('当前生效版本 · release_new')).toBeVisible();
+});
+
+it('ignores late rollback comparisons across projects and clears all versions when permission is revoked', async () => {
+  let resolve!: (value: Response) => void;
+  const fetch = vi.fn().mockResolvedValueOnce(page([previous], current))
+    .mockReturnValueOnce(new Promise<Response>(done => { resolve = done; }))
+    .mockResolvedValueOnce(page([previous], current))
+    .mockResolvedValueOnce(response(null, 403, 'IAM_PERMISSION_DENIED'));
+  vi.stubGlobal('fetch', fetch);
+  const { rerender } = render(view('dw', 'active', true, 'pipeline', 'warehouse'));
+  await userEvent.click(await screen.findByRole('button', { name: '对比并回滚' }));
+  rerender(view('other', 'active', true, 'pipeline', 'warehouse'));
+  await act(async () => resolve(response(preview)));
+  expect(screen.queryByRole('dialog')).toBeNull();
+  await userEvent.click(await screen.findByRole('button', { name: '对比并回滚' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('IAM_PERMISSION_DENIED');
+  expect(screen.queryByText(/release_new/)).toBeNull();
+  expect(fetch).toHaveBeenCalledTimes(4);
+});
+
+it('keeps the confirmed rollback target visible when reloading history fails', async () => {
+  const fetch = vi.fn().mockResolvedValueOnce(page([previous], current))
+    .mockResolvedValueOnce(response(preview)).mockResolvedValueOnce(response(preview))
+    .mockResolvedValueOnce(response(null, 503, 'UNAVAILABLE'));
+  vi.stubGlobal('fetch', fetch);
+  render(view('dw', 'active', true, 'pipeline', 'warehouse'));
+  await userEvent.click(await screen.findByRole('button', { name: '对比并回滚' }));
+  await userEvent.click(await screen.findByRole('button', { name: '确认回滚' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('UNAVAILABLE');
+  expect(screen.getByText(/当前生效版本/)).toHaveTextContent('release_previous');
+  expect(screen.getByRole('button', { name: '全量构建' })).toBeDisabled();
+});

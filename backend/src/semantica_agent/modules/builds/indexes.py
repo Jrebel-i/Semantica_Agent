@@ -127,6 +127,10 @@ def _digest(version: str, config: dict, rows: list[dict]) -> str:
     return digest.hexdigest()
 
 
+class MissingIndex(ValueError):
+    """A successful read found no records at this version."""
+
+
 class IndexReader:
     def __init__(self, stores, config: dict):
         self.stores = stores
@@ -135,6 +139,8 @@ class IndexReader:
     def _records(self, kind: StoreKind, version: str) -> list[dict]:
         _check_version(version)
         payload = self.stores.get(kind, version)
+        if payload is None or payload == {"digest": None, "rows": []}:
+            raise MissingIndex("No index at this version")
         if not payload or payload["digest"] != _digest(version, self.config, payload["rows"]):
             raise ValueError("Missing or corrupt candidate index")
         return payload["rows"]

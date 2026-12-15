@@ -3,8 +3,10 @@ import { buildWorkbenchPath } from '../lib/routes';
 import { BuildImpact } from './BuildDiffPanel';
 import { ArrowRight } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import { RequestGenerationGuard, type ApiRequestOptions } from '../lib/apiClient';
-import { listBuilds, startBuild, type BuildMode, type BuildItem, type BuildPage } from '../lib/buildsApi';
+import { RequestGenerationGuard, type ApiRequestOptions, type ApiResult } from '../lib/apiClient';
+import {
+  listBuilds, rollbackRelease, startBuild, type RollbackPreview, type BuildMode, type BuildItem, type BuildPage,
+} from '../lib/buildsApi';
 import type { ProjectItem } from '../lib/projectsApi';
 import { AccessibleModal } from './AccessibleModal';
 import { RequestStateView, type RequestViewState } from './RequestStateView';
@@ -36,6 +38,31 @@ function BuildDiagram({ job, warehouse }: { job: BuildItem; warehouse: boolean }
   );
 }
 
+function ReleaseComparison({ preview, warehouse }: { preview: RollbackPreview; warehouse: boolean }) {
+  return (
+    <div className="space-y-3">
+      <div className="grid gap-3 sm:grid-cols-2">
+        {[preview.current, preview.target].map(release => (
+          <section key={release.release_id} className="space-y-1 rounded-xl bg-[var(--rail)] p-3">
+            <h3 className="font-semibold text-[var(--accent)]">
+              {release === preview.current ? '当前生效' : '回滚目标'} · {release.release_id}
+            </h3>
+            <p>A 区文档 · {release.a_version ?? '无快照'}</p>
+            {warehouse && <p>B 区快照 · {release.b_version ?? '无快照'}</p>}
+            <p>C 区提交 · {release.c_commit || '无提交'}</p>
+            {warehouse && <p>Mapping 摘要 · {release.mapping_sha256 ?? '无映射'}</p>}
+            <p>图索引 · {release.graph_version}</p>
+            <p>向量索引 · {release.vector_version}</p>
+          </section>
+        ))}
+      </div>
+      <p>依赖变化 · {preview.dependencies.join('、') || '无'}</p>
+      <p>仍然禁用 · {preview.disabled.join('、') || '无'}</p>
+      {preview.pending && <p>回滚后仍有待发布的来源变更。</p>}
+    </div>
+  );
+}
+
 interface Props {
   project: ProjectItem;
   onUnauthorized?: ApiRequestOptions['onUnauthorized'];
@@ -47,6 +74,8 @@ export function BuildPanel({ project, onUnauthorized }: Props) {
   const [checking, setChecking] = useState(false);
   const [notice, setNotice] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [rollbackError, setRollbackError] = useState('');
+  const [preview, setPreview] = useState<RollbackPreview | null>(null);
   const [mode, setMode] = useState<BuildMode>('full');
   const [reason, setReason] = useState<string | null>(null);
   const [validation, setValidation] = useState('');
@@ -96,6 +125,50 @@ export function BuildPanel({ project, onUnauthorized }: Props) {
 
   const locked = project.status !== 'active' || !!history?.active_job_id || submitting || checking || !!problem;
 
+  function accessDenied(result: ApiResult<unknown>) {
+    if (result.kind === 'unauthorized') unauthorized.current?.(result);
+    if (result.kind === 'forbidden' || result.kind === 'unauthorized') {
+      setHistory(null);
+      setProblem({ kind: result.kind, code: result.code, message: result.message });
+      return true;
+    }
+    return false;
+  }
+
+  async function rollback(releaseId: string, confirmation?: RollbackPreview) {
+    if (locked || !history) return;
+    const job = history.items.find(item => item.release_id === releaseId);
+    if (!job) return;
+    setSubmitting(true);
+    setNotice(confirmation ? '' : '正在读取回滚差异…');
+    setRollbackError('');
+    const { generation, signal } = guard.current.next();
+    const result = await rollbackRelease(project.project_id, releaseId, signal,
+      confirmation ? { expected_release_id: confirmation.current.release_id } : undefined);
+    if (!guard.current.isCurrent(generation)) return;
+    setSubmitting(false);
+    setNotice('');
+    if (accessDenied(result)) return;
+    if (!result.ok || !result.data) {
+      const message = result.code === 'BUILD_QUEUE_LOCKED' ? '项目已有构建任务，请等待任务完成。'
+        : confirmation && (result.httpStatus < 400 || result.httpStatus >= 500)
+          ? '未能确认回滚结果，请核对当前生效版本。' : result.message;
+      setRollbackError(result.ok ? '未收到完整的版本信息，请重新核对。' : `${message}（${result.code}）`);
+    } else if (result.data.current?.release_id !== history.current?.release_id ||
+      result.data.target?.release_id !== releaseId) {
+      setRollbackError('版本已变化，请重新对比。');
+    } else if (!confirmation) {
+      setPreview(result.data);
+      return;
+    } else {
+      setHistory({ ...history, current: job });
+      setNotice(result.data.pending ? '已回滚，最新来源仍待发布，草稿已保留。' : '已回滚，草稿已保留。');
+    }
+    setPreview(null);
+    setChecking(true);
+    setRequest({ page: 1 });
+  }
+
   async function submit() {
     if (locked || (mode === 'incremental' && !history?.current) || !reason?.trim()) return;
     setSubmitting(true);
@@ -103,12 +176,7 @@ export function BuildPanel({ project, onUnauthorized }: Props) {
     const result = await startBuild(project.project_id, mode, reason.trim(), signal);
     if (!guard.current.isCurrent(generation)) return;
     setSubmitting(false);
-    if (result.kind === 'unauthorized') unauthorized.current?.(result);
-    if (result.kind === 'forbidden' || result.kind === 'unauthorized') {
-      setHistory(null);
-      setProblem({ kind: result.kind, code: result.code, message: result.message });
-      return;
-    }
+    if (accessDenied(result)) return;
     const conflict = result.code === 'BUILD_QUEUE_LOCKED';
     if (conflict) {
       setNotice('项目已有构建任务，已转到构建记录。');
@@ -128,6 +196,7 @@ export function BuildPanel({ project, onUnauthorized }: Props) {
   }
 
   function openConfirmation(mode: BuildMode, initial = '') {
+    setRollbackError('');
     setMode(mode);
     setValidation('');
     setReason(initial);
@@ -148,6 +217,7 @@ export function BuildPanel({ project, onUnauthorized }: Props) {
             onClick={() => openConfirmation('incremental')}>增量构建</button>
         </div>
       </header>
+      {rollbackError && <p role="alert">{rollbackError}</p>}
       {notice && <p role="status">{notice}</p>}
       {problem && <RequestStateView state={problem} />}
       <div className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-4">
@@ -185,6 +255,13 @@ export function BuildPanel({ project, onUnauthorized }: Props) {
               to={buildWorkbenchPath({ projectId: project.project_id, view: 'builds', subView: 'diff' })
                 + '?job_id=' + encodeURIComponent(job.job_id)}>查看快照差异</Link>
           )}
+          {job.status === 'succeeded' && job.release_id && history.current?.release_id &&
+            job.release_id !== history.current.release_id && (
+              <button className={secondary} disabled={locked || !!preview}
+                onClick={() => void rollback(job.release_id!)}>
+                对比并回滚
+              </button>
+            )}
           {job.status === 'failed' && (
             <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="text-red-700 dark:text-red-300">{job.failure || '未提供失败原因'}</p>
@@ -204,6 +281,19 @@ export function BuildPanel({ project, onUnauthorized }: Props) {
           <button className={secondary} disabled={submitting || history.page >= history.total_pages}
             onClick={() => setRequest({ page: history.page + 1 })}>下一页</button>
         </nav>
+      )}
+      {preview && (
+        <AccessibleModal open title="核对回滚版本" maxWidthClass="max-w-3xl"
+          description="只切换生效版本及同批索引，保留最新来源、Git 历史和草稿。"
+          onClose={() => { if (!submitting) setPreview(null); }}>
+          <ReleaseComparison preview={preview} warehouse={warehouse} />
+          <div className="mt-4 flex justify-end gap-2">
+            <button className={secondary} disabled={submitting} onClick={() => setPreview(null)}>取消</button>
+            <button className={primary} disabled={locked} onClick={() => void rollback(preview.target.release_id, preview)}>
+              {submitting ? '正在回滚…' : '确认回滚'}
+            </button>
+          </div>
+        </AccessibleModal>
       )}
       <AccessibleModal open={reason !== null} title={mode === 'full' ? '全量构建' : '增量构建'}
         description={mode === 'full'

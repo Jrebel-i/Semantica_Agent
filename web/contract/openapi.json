@@ -2584,6 +2584,50 @@
         "title": "ApiEnvelope[RoleListData]",
         "type": "object"
       },
+      "ApiEnvelope_RollbackPreview_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RollbackPreview"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[RollbackPreview]",
+        "type": "object"
+      },
       "ApiEnvelope_ServiceAccountListData_": {
         "properties": {
           "code": {
@@ -11002,6 +11046,70 @@
         "title": "RecoverySummary",
         "type": "object"
       },
+      "ReleaseSummary": {
+        "properties": {
+          "a_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "A Version"
+          },
+          "b_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "B Version"
+          },
+          "c_commit": {
+            "title": "C Commit",
+            "type": "string"
+          },
+          "graph_version": {
+            "title": "Graph Version",
+            "type": "string"
+          },
+          "mapping_sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mapping Sha256"
+          },
+          "release_id": {
+            "title": "Release Id",
+            "type": "string"
+          },
+          "vector_version": {
+            "title": "Vector Version",
+            "type": "string"
+          }
+        },
+        "required": [
+          "release_id",
+          "a_version",
+          "b_version",
+          "c_commit",
+          "mapping_sha256",
+          "graph_version",
+          "vector_version"
+        ],
+        "title": "ReleaseSummary",
+        "type": "object"
+      },
       "ReopenProposalRequest": {
         "description": "Reopen an approved or rejected proposal into revision + 1 as pending_review.",
         "properties": {
@@ -11157,6 +11265,58 @@
           "permission_catalog"
         ],
         "title": "RoleListData",
+        "type": "object"
+      },
+      "RollbackInput": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_release_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "title": "Expected Release Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_release_id"
+        ],
+        "title": "RollbackInput",
+        "type": "object"
+      },
+      "RollbackPreview": {
+        "properties": {
+          "current": {
+            "$ref": "#/components/schemas/ReleaseSummary"
+          },
+          "dependencies": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Dependencies",
+            "type": "array"
+          },
+          "disabled": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Disabled",
+            "type": "array"
+          },
+          "pending": {
+            "title": "Pending",
+            "type": "boolean"
+          },
+          "target": {
+            "$ref": "#/components/schemas/ReleaseSummary"
+          }
+        },
+        "required": [
+          "current",
+          "target",
+          "dependencies",
+          "disabled",
+          "pending"
+        ],
+        "title": "RollbackPreview",
         "type": "object"
       },
       "RotateCredentialsInput": {
@@ -17674,6 +17834,116 @@
           }
         },
         "summary": "Submit",
+        "tags": [
+          "builds"
+        ]
+      }
+    },
+    "/api/v1/builds/{project_id}/snapshots/{snapshot_id}/rollback": {
+      "get": {
+        "operationId": "preview_api_v1_builds__project_id__snapshots__snapshot_id__rollback_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "snapshot_id",
+            "required": true,
+            "schema": {
+              "title": "Snapshot Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_RollbackPreview_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Preview",
+        "tags": [
+          "builds"
+        ]
+      },
+      "post": {
+        "operationId": "restore_api_v1_builds__project_id__snapshots__snapshot_id__rollback_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "snapshot_id",
+            "required": true,
+            "schema": {
+              "title": "Snapshot Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RollbackInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_RollbackPreview_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Restore",
         "tags": [
           "builds"
         ]

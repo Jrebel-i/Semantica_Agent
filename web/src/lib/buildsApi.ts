@@ -27,3 +27,11 @@ export function startBuild(projectId: string, mode: BuildMode, reason: string, s
   const body: components['schemas']['BuildInput'] = { mode, trigger_reason: reason };
   return apiRequest<BuildItem>(jobs(projectId), { method: 'POST', body, signal });
 }
+
+export type RollbackPreview = components['schemas']['RollbackPreview'];
+
+export function rollbackRelease(projectId: string, releaseId: string, signal: AbortSignal,
+  body?: components['schemas']['RollbackInput']) {
+  const path = `/api/v1/builds/${encodeURIComponent(projectId)}/snapshots/${encodeURIComponent(releaseId)}/rollback`;
+  return apiRequest<RollbackPreview>(path, { method: body ? 'POST' : 'GET', body, signal });
+}

@@ -1,6 +1,8 @@
 """A build becomes an immutable release when its attempt is published."""
 
-from sqlalchemy import ForeignKey, String, Text, UniqueConstraint
+from datetime import datetime
+
+from sqlalchemy import DateTime, ForeignKey, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, deferred, mapped_column
 
 from semantica_agent.db.base import Base
@@ -45,3 +47,13 @@ class RuntimeDisable(Base):
     ref: Mapped[str] = mapped_column(Text, primary_key=True)
     reasons: Mapped[str] = mapped_column(Text)
     source_job_id: Mapped[str] = mapped_column(ForeignKey("knowledge_builds.job_id"))
+
+
+class Rollback(Base):
+    __tablename__ = "knowledge_rollbacks"
+    rollback_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.project_id"))
+    previous: Mapped[str] = mapped_column(ForeignKey("knowledge_builds.release_id"))
+    target: Mapped[str] = mapped_column(ForeignKey("knowledge_builds.release_id"))
+    user_id: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

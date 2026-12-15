@@ -68,3 +68,26 @@ class BuildPage(PaginatedData[BuildItem]):
     active_job_id: str | None
     current: BuildItem | None
     report: BuildDiff | None
+
+
+class ReleaseSummary(BaseModel):
+    release_id: str
+    a_version: str | None
+    b_version: str | None
+    c_commit: str
+    mapping_sha256: str | None
+    graph_version: str
+    vector_version: str
+
+
+class RollbackPreview(BaseModel):
+    current: ReleaseSummary
+    target: ReleaseSummary
+    dependencies: list[str]
+    disabled: list[str]
+    pending: bool
+
+
+class RollbackInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_release_id: str = Field(pattern=r"^[0-9a-f]{32}$")
