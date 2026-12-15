@@ -1,0 +1,187 @@
+"""Write isolated candidates outside transactions and publish once under the job lease."""
+
+import json
+from contextlib import contextmanager
+from threading import Event, Thread
+from uuid import uuid4
+
+from sqlalchemy import Engine, select, update
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from semantica_agent.config import Settings
+from semantica_agent.core.errors import AppError
+from semantica_agent.db.engine import create_session_factory
+from semantica_agent.modules.documents.snapshots import current_snapshot_ref
+from semantica_agent.modules.iam.usecases import _record_audit, _utc_now, resolve_job_actor
+from semantica_agent.modules.jobs.models import BackgroundJob
+from semantica_agent.modules.jobs.usecases import ClaimedJob, JobExecutionOutcome, renew_job_lease
+from semantica_agent.modules.operations.models import InfraService
+from semantica_agent.modules.warehouse.publication import latest_success, lock_project
+
+from .indexes import open_indexes
+from .models import Build, CurrentRelease
+from .usecases import check_scope, compile_manifest, current_id, digest, project_for
+
+
+@contextmanager
+def _heartbeat(engine: Engine, job: ClaimedJob, seconds: int):
+    stop = Event()
+
+    def renew():
+        while not stop.wait(seconds / 3):
+            try:
+                if not renew_job_lease(
+                    engine,
+                    job.job_id,
+                    lease_token=job.lease_token,
+                    attempt=job.attempt,
+                    lease_seconds=seconds,
+                ):
+                    return
+            except SQLAlchemyError:
+                # The next conditional write still requires a live lease.
+                return
+
+    thread = Thread(target=renew, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join()
+
+
+def _fence(session: Session, job: ClaimedJob, **values) -> None:
+    now = _utc_now()
+    result = session.execute(
+        update(BackgroundJob)
+        .where(
+            BackgroundJob.job_id == job.job_id,
+            BackgroundJob.project_id == job.project_id,
+            BackgroundJob.state == "running",
+            BackgroundJob.lease_token == job.lease_token,
+            BackgroundJob.attempt == job.attempt,
+            BackgroundJob.lease_until > now,
+            BackgroundJob.input_version == job.input_version,
+        )
+        .values(updated_at=now, **values)
+    )
+    if result.rowcount != 1:
+        raise AppError(status_code=409, code="BUILD_LEASE_LOST", message="构建租约已失效")
+
+
+def _progress(engine: Engine, job: ClaimedJob, stage: str):
+    with create_session_factory(engine).begin() as session:
+        _fence(session, job)
+        build = session.get(Build, job.job_id)
+        build.stage = stage
+        build.graph_count = 0 if stage == "graph" else build.graph_total
+        build.chunk_count = build.chunk_total if stage == "verify" else 0
+
+
+def _publish(engine: Engine, job: ClaimedJob, version: str, inputs: dict, settings: Settings):
+    pid = job.project_id
+    with create_session_factory(engine).begin() as session:
+        lock_project(session, pid)
+        actor = resolve_job_actor(session, user_id=job.user_id, job_id=job.job_id)
+        project = project_for(session, pid, actor, write=True)
+        build = session.get(Build, job.job_id)
+        if (
+            build.project_id != pid
+            or build.stage != "verify"
+            or current_id(session, pid) != build.base_release
+            or (project.git_head or "empty_tree") != build.c_commit
+            or current_snapshot_ref(session, pid) != inputs["a_version"]
+            or project.default_dialect != inputs["policy"]["dialect"]
+        ):
+            raise AppError(status_code=409, code="BUILD_BASE_CHANGED", message="构建基准已变更")
+        if project.project_type == "warehouse":
+            cfg = check_scope(session, settings, pid, inputs)
+            latest = latest_success(session, pid)
+            if (
+                not latest
+                or latest.batch_id != build.b_version
+                or latest.snapshot_status != "imported"
+                or cfg.max_deletions != inputs["policy"]["max_deletions"]
+            ):
+                raise AppError(
+                    status_code=409, code="BUILD_SCOPE_CHANGED", message="数仓范围已变更"
+                )
+        versions = inputs["index_config"]["services"]
+        if versions:
+            services = session.scalars(
+                select(InfraService)
+                .where(InfraService.service_id.in_(versions))
+                .order_by(InfraService.service_id)
+                .with_for_update()
+            )
+            if {row.service_id: row.version for row in services} != versions:
+                raise AppError(
+                    status_code=409, code="BUILD_CONFIG_CHANGED", message="索引配置已变化"
+                )
+        _fence(
+            session,
+            job,
+            state="succeeded",
+            lease_token=None,
+            lease_until=None,
+            result_json=json.dumps({"release_id": version}),
+            error_code=None,
+            error_message=None,
+        )
+        build.release_id = version
+        build.published_digest = job.input_version
+        build.stage = "published"
+        session.flush()
+        session.merge(CurrentRelease(project_id=pid, release_id=version))
+        _record_audit(
+            session,
+            action="build_published",
+            outcome="success",
+            request_id=job.job_id,
+            actor_user_id=actor.user.user_id,
+            actor_username=actor.user.username,
+            now=_utc_now(),
+            reason_code=f"project={pid};release={version}",
+        )
+
+
+def _check_inputs(session, settings, engine, project, job):
+    if digest(compile_manifest(session, settings, engine, project)) != job.input_version:
+        raise AppError(status_code=409, code="BUILD_INPUT_CHANGED", message="构建输入已变更")
+
+
+def execute_build(engine: Engine, settings: Settings, job: ClaimedJob) -> JobExecutionOutcome:
+    # A recovered attempt never shares a write namespace with its predecessor.
+    version = uuid4().hex
+    try:
+        with _heartbeat(engine, job, settings.job_lease_seconds):
+            with create_session_factory(engine)() as session:
+                actor = resolve_job_actor(session, user_id=job.user_id, job_id=job.job_id)
+                project = project_for(session, job.project_id, actor, write=True)
+                build = session.get(Build, job.job_id)
+                if (
+                    not build
+                    or build.project_id != project.project_id
+                    or digest(build.manifest) != job.input_version
+                ):
+                    raise ValueError("Invalid build input")
+                _check_inputs(session, settings, engine, project, job)
+                inputs = json.loads(build.manifest)
+            stores = open_indexes(settings, engine, project, inputs["index_config"])
+            _progress(engine, job, "graph")
+            stores.write_graph(version, inputs["graph"])
+            _progress(engine, job, "vectors")
+            stores.write_vectors(version, inputs["chunks"])
+            _progress(engine, job, "verify")
+            stores.verify(version, inputs["graph"], inputs["chunks"])
+            with create_session_factory(engine)() as session:
+                project = project_for(session, job.project_id, actor, write=True)
+                _check_inputs(session, settings, engine, project, job)
+            _publish(engine, job, version, inputs, settings)
+        return JobExecutionOutcome(status="succeeded", result={"release_id": version})
+    except AppError as exc:
+        return JobExecutionOutcome(status="failed", error_code=exc.code)
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, SQLAlchemyError):
+        return JobExecutionOutcome(status="failed", error_code="BUILD_VERIFICATION_FAILED")

@@ -9,7 +9,7 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import Engine, and_, func, or_, select, true, update
+from sqlalchemy import ColumnElement, Engine, and_, func, or_, select, true, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -598,8 +598,8 @@ def run_claimed_job(
             effect_payload=outcome.effect,
             now=finish_now,
         )
-        # The Git use case atomically finalizes its own outbox row and creates S07.
-        if not committed and claimed.kind == "zone_c_commit":
+        # Git commits and build publications finalize their outbox rows atomically.
+        if not committed and claimed.kind in {"zone_c_commit", "s07_build"}:
             detail = get_job_detail(engine, claimed.job_id)
             committed = detail.state == "succeeded" and detail.attempt == claimed.attempt
         return "succeeded" if committed else "stale_lease_rejected"
@@ -618,6 +618,8 @@ def run_claimed_job(
         )
         return "needs_reconcile"
 
+    if outcome.error_code == "BUILD_LEASE_LOST":
+        return "stale_lease_rejected"
     fail_job(
         engine,
         claimed.job_id,
@@ -637,6 +639,7 @@ def scan_and_recover_jobs(
     *,
     settings: Settings | None = None,
     include_business: bool = True,
+    job_filter: ColumnElement[bool] | None = None,
     now: datetime | None = None,
 ) -> RecoverySummary:
     """Recover pending_dispatch and expired running jobs without re-sending unknown ones."""
@@ -650,6 +653,8 @@ def scan_and_recover_jobs(
     reconcile_ids: list[str] = []
 
     allowed = true() if include_business else BackgroundJob.kind.not_in(BUSINESS_KINDS)
+    if job_filter is not None:
+        allowed = and_(allowed, job_filter)
     with session_factory() as session:
         pending_ids = session.scalars(
             select(BackgroundJob.job_id).where(allowed, BackgroundJob.state == "pending_dispatch")

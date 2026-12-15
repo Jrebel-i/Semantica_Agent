@@ -17,17 +17,19 @@ WEB = ROOT / "web"
 
 # Include consumers with behavior that a direct import graph would miss (HTTP, jobs, etc.).
 BACKEND = {
-    "warehouse": "dtb_* zone_b_* lineage_regressions mapping_* multifile_revision_freeze",
-    "documents": "document* snapshot_* snapshot_store multifile_revision_freeze zone_c_git_commit",
-    "semantics": "semantics mapping_* zone_c_git_commit multifile_revision_freeze snapshot_approval",
-    "distillation": "distillation_* multifile_revision_freeze zone_c_git_commit mapping_ledger",
+    "builds": "build* jobs migrations zone_b_publication zone_c_git_commit snapshot_*",
+    "warehouse": "dtb_* zone_b_* lineage_regressions mapping_* multifile_revision_freeze build*",
+    "documents": "document* snapshot_* snapshot_store multifile_revision_freeze zone_c_git_commit build*",
+    "semantics": "semantics mapping_* zone_c_git_commit multifile_revision_freeze snapshot_approval build*",
+    "distillation": "distillation_* multifile_revision_freeze zone_c_git_commit mapping_ledger build*",
     "workspace": "workspace personal_* model_gateway service_accounts credentials",
-    "operations": "operations_* agent_runners_* personal_model_pool document_migration",
-    "jobs": "jobs document_migration zone_c_git_commit system_events",
+    "operations": "operations_* agent_runners_* personal_model_pool document_migration build*",
+    "jobs": "jobs document_migration zone_c_git_commit system_events build*",
     "system": "system_events probes_and_version spa_deeplinks",
 }
 # Component and API prefixes -> test name prefixes.
 FRONTEND = {
+    "build": "BuildFlow DtbPull WorkbenchShell RbacFlow",
     "dtbpull warehouse zoneb": "DtbPull ZoneB MappingLedger",
     "zonea documents": "ZoneA DistillationMultifile",
     "zonec semantics mapping": "ZoneC MappingLedger DistillationGit",

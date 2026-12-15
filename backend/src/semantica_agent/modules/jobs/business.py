@@ -31,10 +31,15 @@ from semantica_agent.modules.semantics.usecases import (
 
 def ready(engine: Engine, row: BackgroundJob, settings: Settings | None) -> bool:
     """Leave unbound or unconfigured jobs pending without consuming a lease."""
-    if settings is None or row.kind == "s07_build":
+    if settings is None:
         return False
     payload = _safe_json_loads(row.payload_json) or {}
     with create_session_factory(engine)() as session:
+        if row.kind == "s07_build":
+            from semantica_agent.modules.builds.models import Build
+
+            build = session.get(Build, row.job_id)
+            return bool(build and build.project_id == row.project_id and not build.release_id)
         if row.kind == "zone_c_commit":
             proposal_id = payload.get("proposal_id")
             if not isinstance(proposal_id, str):
@@ -96,6 +101,10 @@ def execute(
     migration_client: DualModelMigrationClient | None,
 ) -> JobExecutionOutcome:
     """Use current grants and authoritative business records, never caller-provided identities."""
+    if job.kind == "s07_build":
+        from semantica_agent.modules.builds.worker import execute_build
+
+        return execute_build(engine, settings, job)
     try:
         with create_session_factory(engine)() as session:
             actor = resolve_job_actor(session, user_id=job.user_id, job_id=job.job_id)

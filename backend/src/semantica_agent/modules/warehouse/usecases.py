@@ -1527,6 +1527,7 @@ def _execute_pull(
                 tables,
                 prev_succeeded,
                 min(cfg.max_deletions, scope_obj.get("max_deletions", 0)),
+                session=session,
             )
         except (ValueError, KeyError, TypeError, AppError) as exc:
             deletion = isinstance(exc, AppError)

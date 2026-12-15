@@ -86,12 +86,55 @@ def manifest_for(batch: DtbPullBatch, tables: list[ZoneBTableSnapshot]) -> dict:
     }
 
 
+def _published_baseline(session: Session, batch: DtbPullBatch) -> DtbPullBatch | None:
+    from semantica_agent.modules.builds.models import Build, CurrentRelease
+
+    pointer = session.get(CurrentRelease, batch.project_id)
+    if not pointer:
+        return None
+    build = session.scalar(
+        select(Build).where(
+            Build.project_id == batch.project_id, Build.release_id == pointer.release_id
+        )
+    )
+    if not build or not build.b_version or _sha(build.manifest) != build.published_digest:
+        raise ValueError("Invalid release baseline")
+    baseline = session.get(DtbPullBatch, build.b_version)
+    if (
+        not baseline
+        or baseline.project_id != batch.project_id
+        or not baseline.manifest_json
+        or baseline.snapshot_status != "imported"
+        or baseline.manifest_sha256 != json.loads(build.manifest)["manifest_sha256"]
+    ):
+        raise ValueError("Invalid published warehouse snapshot")
+    if baseline.scope_hash != batch.scope_hash or session.scalar(
+        select(DtbPullBatch.batch_id)
+        .where(
+            DtbPullBatch.project_id == batch.project_id,
+            DtbPullBatch.created_at > baseline.created_at,
+            DtbPullBatch.scope_changed.is_(True),
+            DtbPullBatch.status == "succeeded",
+        )
+        .limit(1)
+    ):
+        return None
+    return baseline
+
+
 def stage(
-    batch: DtbPullBatch, tables: list[ZoneBTableSnapshot], previous: DtbPullBatch | None, limit: int
+    batch: DtbPullBatch,
+    tables: list[ZoneBTableSnapshot],
+    previous: DtbPullBatch | None,
+    limit: int,
+    *,
+    session: Session,
 ) -> None:
     from .snapshot_store import digest
 
     manifest = manifest_for(batch, tables)
+    published = None if batch.scope_changed else _published_baseline(session, batch)
+    previous = published or previous
     prior = {}
     comparable = False
     if (
@@ -111,10 +154,9 @@ def stage(
         if comparable:
             prior = {entry["table_fqn"]: entry for entry in old["tables"]}
     current = {entry["table_fqn"]: entry for entry in manifest["tables"]}
-    # A successful pull is not a release. Carry missing tables forward until
-    # a new approved baseline; a table that reappears is no longer a candidate.
+    # Carry unresolved removals only before the first release of this approved scope.
     missing = prior.keys() - current.keys()
-    outstanding = set(old["deletion_candidates"]) if comparable else set()
+    outstanding = set(old["deletion_candidates"]) if comparable and not published else set()
     removed = sorted(missing | (outstanding - current.keys()))
     changed = sorted(
         [name for name, entry in current.items() if entry != prior.get(name)] + list(missing)

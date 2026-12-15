@@ -1,0 +1,225 @@
+"""Full builds pin the exact verified inputs before competing for the project slot."""
+
+import hashlib
+import json
+from math import ceil
+
+from sqlalchemy import Engine, func, select
+from sqlalchemy.orm import Session
+
+from semantica_agent.config import Settings
+from semantica_agent.core.errors import AppError
+from semantica_agent.db.engine import create_session_factory
+from semantica_agent.modules.builds.models import Build, CurrentRelease
+from semantica_agent.modules.builds.schemas import BuildInput, BuildItem, BuildPage
+from semantica_agent.modules.iam.authz import require_permission
+from semantica_agent.modules.iam.usecases import SessionData, _format_utc, _record_audit, _utc_now
+from semantica_agent.modules.jobs.models import BackgroundJob
+from semantica_agent.modules.jobs.usecases import SubmitJobInput, submit_job_in_session
+from semantica_agent.modules.projects.models import Project
+from semantica_agent.modules.warehouse.models import DtbPullConfig
+from semantica_agent.modules.warehouse.publication import lock_project
+
+
+def project_for(session: Session, pid: str, actor: SessionData, *, write=False) -> Project:
+    require_permission(actor, "builds:manage", project_id=pid)
+    project = session.get(Project, pid)
+    if not project:
+        raise AppError(status_code=404, code="PROJECT_NOT_FOUND", message="项目不存在")
+    if write and project.status != "active":
+        raise AppError(status_code=409, code="PROJECT_INACTIVE", message="项目未启用，无法构建")
+    return project
+
+
+def check_scope(session: Session, settings: Settings, pid: str, inputs: dict) -> DtbPullConfig:
+    from semantica_agent.modules.warehouse.usecases import _scope
+
+    cfg = session.get(DtbPullConfig, pid)
+    if (
+        not cfg
+        or cfg.baseline_pending
+        or cfg.scope_hash != inputs["scope_hash"]
+        or cfg.approved_scope_hash != cfg.scope_hash
+        or _scope(cfg, settings) != (inputs["scope"], True)
+    ):
+        raise AppError(status_code=409, code="BUILD_SCOPE_CHANGED", message="数仓授权范围已变更")
+    return cfg
+
+
+def current_id(session: Session, pid: str) -> str | None:
+    return session.scalar(select(CurrentRelease.release_id).where(CurrentRelease.project_id == pid))
+
+
+def active_job(session: Session, pid: str) -> str | None:
+    return session.scalar(
+        select(Build.job_id)
+        .join(BackgroundJob)
+        .where(Build.project_id == pid, BackgroundJob.state.not_in(["succeeded", "failed"]))
+    )
+
+
+def _item(build: Build, job: BackgroundJob) -> BuildItem:
+    return BuildItem(
+        job_id=build.job_id,
+        mode="full",
+        trigger_reason=build.trigger_reason,
+        status=job.state,
+        stage="failed" if job.state == "failed" else build.stage,
+        created_at=_format_utc(job.created_at),
+        graph_count=build.graph_count,
+        graph_total=build.graph_total,
+        chunk_count=build.chunk_count,
+        chunk_total=build.chunk_total,
+        a_version=build.a_version,
+        b_version=build.b_version,
+        c_commit=build.c_commit,
+        release_id=build.release_id,
+        failure=job.error_code if job.state == "failed" else None,
+    )
+
+
+def _history(pid: str):
+    return select(Build, BackgroundJob).join(BackgroundJob).where(Build.project_id == pid)
+
+
+def list_builds(engine: Engine, pid: str, actor: SessionData, page: int, size: int) -> BuildPage:
+    with create_session_factory(engine)() as session:
+        project_for(session, pid, actor)
+        current = session.execute(
+            _history(pid).join(
+                CurrentRelease,
+                (CurrentRelease.project_id == pid)
+                & (Build.release_id == CurrentRelease.release_id),
+            )
+        ).one_or_none()
+        total = (
+            session.scalar(select(func.count()).select_from(Build).where(Build.project_id == pid))
+            or 0
+        )
+        rows = session.execute(
+            _history(pid)
+            .order_by(BackgroundJob.created_at.desc(), Build.job_id.desc())
+            .offset((page - 1) * size)
+            .limit(size)
+        )
+        return BuildPage(
+            items=[_item(*row) for row in rows],
+            page=page,
+            page_size=size,
+            total=total,
+            total_pages=ceil(total / size),
+            active_job_id=active_job(session, pid),
+            current=_item(*current) if current else None,
+        )
+
+
+def _available(session: Session, pid: str) -> None:
+    if job_id := active_job(session, pid):
+        raise AppError(
+            status_code=409,
+            code="BUILD_QUEUE_LOCKED",
+            message="已有构建作业",
+            data={"job_id": job_id},
+        )
+
+
+def compile_manifest(session: Session, settings: Settings, engine: Engine, project: Project) -> str:
+    from .indexes import index_config
+    from .sources import compile_sources
+
+    try:
+        inputs = compile_sources(session, settings, project)
+        inputs["index_config"] = index_config(settings, engine, project)
+        inputs["project_id"] = project.project_id
+        return json.dumps(
+            inputs, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
+        )
+    except (ValueError, OSError, KeyError, TypeError) as exc:
+        raise AppError(
+            status_code=409,
+            code="BUILD_INPUT_INVALID",
+            message="无法核验构建来源或索引配置，请检查快照与平台设置",
+        ) from exc
+
+
+def digest(manifest: str) -> str:
+    return hashlib.sha256(manifest.encode()).hexdigest()
+
+
+def submit_build(
+    engine: Engine,
+    settings: Settings,
+    pid: str,
+    actor: SessionData,
+    payload: BuildInput,
+    request_id: str,
+) -> BuildItem:
+    factory = create_session_factory(engine)
+    with factory() as session:
+        project = project_for(session, pid, actor, write=True)
+        _available(session, pid)
+        base = current_id(session, pid)
+        if payload.mode != "full":
+            if not base:
+                raise AppError(
+                    status_code=409, code="FULL_BUILD_REQUIRED", message="首次请执行全量构建"
+                )
+            raise AppError(
+                status_code=409, code="INCREMENTAL_UNAVAILABLE", message="暂仅支持全量构建"
+            )
+        manifest = compile_manifest(session, settings, engine, project)
+    fingerprint = digest(manifest)
+    inputs = json.loads(manifest)
+    with factory.begin() as session:
+        lock_project(session, pid)
+        project_for(session, pid, actor, write=True)
+        _available(session, pid)
+        existing = session.execute(
+            _history(pid).where(Build.published_digest == fingerprint)
+        ).one_or_none()
+        if existing:
+            return _item(*existing)
+        if current_id(session, pid) != base:
+            raise AppError(
+                status_code=409, code="BUILD_BASE_CHANGED", message="生效版本已变更，请重试"
+            )
+        now = _utc_now()
+        job = submit_job_in_session(
+            session,
+            SubmitJobInput(
+                project_id=pid,
+                kind="s07_build",
+                dedupe_key=f"full:{fingerprint}",
+                input_version=fingerprint,
+            ),
+            user_id=actor.user.user_id,
+            now=now,
+        )
+        build = Build(
+            job_id=job.job_id,
+            project_id=pid,
+            trigger_reason=payload.trigger_reason,
+            base_release=base,
+            a_version=inputs["a_version"],
+            b_version=inputs["b_version"],
+            c_commit=inputs["c_commit"],
+            manifest=manifest,
+            stage="queued",
+            graph_total=len(inputs["graph"]),
+            chunk_total=len(inputs["chunks"]),
+            graph_count=0,
+            chunk_count=0,
+        )
+        session.add(build)
+        _record_audit(
+            session,
+            action="build_submitted",
+            outcome="success",
+            request_id=request_id,
+            now=now,
+            actor_user_id=actor.user.user_id,
+            actor_username=actor.user.username,
+            session_id=actor.session_id,
+            reason_code=f"project={pid};job={job.job_id}",
+        )
+        return _item(build, session.get(BackgroundJob, job.job_id))

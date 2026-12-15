@@ -34,6 +34,7 @@ import type { SessionData } from '../lib/authApi';
 import { AskModelControls, useAskDraft } from './AskModelControls';
 import { usePersonalModels } from './usePersonalModels';
 import { DistillationReviewPanel } from './DistillationReviewPanel';
+import { BuildPanel } from './BuildPanel';
 import { DtbPullPanel } from './DtbPullPanel';
 import { PersonalSettingsPanel } from './PersonalSettingsPanel';
 import { PlatformAdminPanel } from './PlatformAdminPanel';
@@ -421,6 +422,16 @@ export function WorkbenchView({
           onLogout={onLogout}
           onUnauthorized={onUnauthorized}
         />
+      ) : route.view === 'builds' && (route.subView === 'pipeline' || !route.subView) ? (
+        activeProject && session && activeProject.project_id === route.projectId ? (
+          <BuildPanel
+            key={draftScope}
+            project={activeProject}
+            onUnauthorized={onUnauthorized}
+          />
+        ) : (
+          <RequestStateView state={{ kind: 'empty', title: '请先选择所属项目', description: '选择项目后即可查看构建记录。' }} />
+        )
       ) : route.view === 'knowledge' && (route.subView === 'documents' || route.subView === null) ? (
         activeProject ? (
           <ZoneADocumentsPanel project={activeProject} onUnauthorized={onUnauthorized} />

@@ -500,6 +500,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/builds/{project_id}/jobs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** History */
+        get: operations["history_api_v1_builds__project_id__jobs_get"];
+        put?: never;
+        /** Submit */
+        post: operations["submit_api_v1_builds__project_id__jobs_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/distillation/{project_id}/items": {
         parameters: {
             query?: never;
@@ -1985,6 +2003,30 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[BuildItem] */
+        ApiEnvelope_BuildItem_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["BuildItem"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[BuildPage] */
+        ApiEnvelope_BuildPage_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["BuildPage"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[ChangeAdminPasswordData] */
         ApiEnvelope_ChangeAdminPasswordData_: {
             /** Code */
@@ -2910,6 +2952,65 @@ export interface components {
             preview_only: boolean;
             /** Relative Paths */
             relative_paths?: string[] | null;
+        };
+        /** BuildInput */
+        BuildInput: {
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "full" | "incremental";
+            /** Trigger Reason */
+            trigger_reason: string;
+        };
+        /** BuildItem */
+        BuildItem: {
+            /** A Version */
+            a_version: string | null;
+            /** B Version */
+            b_version: string | null;
+            /** C Commit */
+            c_commit: string | null;
+            /** Chunk Count */
+            chunk_count: number;
+            /** Chunk Total */
+            chunk_total: number;
+            /** Created At */
+            created_at: string;
+            /** Failure */
+            failure: string | null;
+            /** Graph Count */
+            graph_count: number;
+            /** Graph Total */
+            graph_total: number;
+            /** Job Id */
+            job_id: string;
+            /** Mode */
+            mode: string;
+            /** Release Id */
+            release_id: string | null;
+            /** Stage */
+            stage: string;
+            /** Status */
+            status: string;
+            /** Trigger Reason */
+            trigger_reason: string;
+        };
+        /** BuildPage */
+        BuildPage: {
+            /** Active Job Id */
+            active_job_id: string | null;
+            current: components["schemas"]["BuildItem"] | null;
+            /** Items */
+            items: components["schemas"]["BuildItem"][];
+            /** Page */
+            page: number;
+            /** Page Size */
+            page_size: number;
+            /** Total */
+            total: number;
+            /** Total Pages */
+            total_pages: number;
         };
         /**
          * ChangeAdminPasswordData
@@ -8340,6 +8441,75 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_DtbPullBatchItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    history_api_v1_builds__project_id__jobs_get: {
+        parameters: {
+            query?: {
+                page?: number;
+                page_size?: number;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_BuildPage_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    submit_api_v1_builds__project_id__jobs_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BuildInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_BuildItem_"];
                 };
             };
             /** @description Validation Error */

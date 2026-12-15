@@ -72,3 +72,21 @@ def test_parallel_failure_is_propagated(tmp_path, monkeypatch):
 def test_only_generated_contract_expands_frontend():
     plan = select_tests(["web/contract/openapi.json"])
     assert plan.contract and plan.all_web and not plan.parallel
+
+
+def test_builds_include_worker_and_workbench_consumers():
+    plan = select_tests(
+        [
+            "backend/src/semantica_agent/modules/builds/worker.py",
+            "web/src/components/BuildPanel.tsx",
+        ]
+    )
+    assert {"tests/test_jobs.py", "tests/test_builds.py"} <= plan.backend
+    assert "src/components/BuildFlow.test.tsx" in plan.web
+    assert plan.parallel
+    assert (
+        "tests/test_builds.py"
+        in select_tests(
+            ["backend/src/semantica_agent/modules/jobs/business.py"]
+        ).backend
+    )

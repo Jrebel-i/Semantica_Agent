@@ -137,3 +137,11 @@ kubectl --context "<test-cluster-context>" -n semantica-agent-test rollout statu
 2. 从本次发布渲染的 `k8s/zone-b-import-job.yaml` 复制一份，核对命名空间、镜像摘要。将 args 依次替换为成功且处于 `staged_readonly` 的项目编号、批次编号和 `manifest_sha256`。由发布身份执行 `kubectl --context "$CLUSTER_CONTEXT" -n "$APP_NAMESPACE" create -f "$IMPORT_JOB_FILE"`，留存作业输出的批次和摘要。等价独立入口为 `python -m semantica_agent.modules.warehouse.snapshot_store PROJECT_ID BATCH_ID MANIFEST_SHA256`。作业不执行 B3，不持有拉取凭据，也不修改数据库。
 3. 核对作业成功且摘要相同后，具备 `builds:manage` 权限的维护者向 `POST /api/v1/builds/{project_id}/dtb-pull/batches/{batch_id}/confirm-import` 发送空请求。检查只读端核验结果、候选构建状态和任务编号。另在 S07 确认生效版本。旧批次无清单时需重新拉取。
 4. 测试环境从 API、worker 验证无法在子目录写入，跨节点核对 `zone_b/<manifest_sha256>/manifest.json` 和表文件。文件名前缀是完整三段表名 UTF-8 字节的 SHA-256。导入中断后用原参数重放，已交付目录仅复核。确认导入作业均已退出后可清理其未发布的隐藏临时目录。遇到冲突保留现场，核对暂存记录与卷备份，禁止覆盖历史快照。
+
+## 9. 全量构建与发布
+
+1. 升级至 0026，核对 API、worker 的项目 Git 仓库与只读快照根目录一致。原有自动构建请求保留待处理，首次在「构建与同步 → 双轨构建」手动提交全量。数仓项目先完成第 8 节，纯知识项目跳过 B 区。
+2. 在平台基础设施配置中登记受信的 Neo4j、Milvus、embedding 服务根地址和各自的独立平台凭据。Neo4j 使用 Basic 认证，凭据格式为用户名和密码以英文冒号连接。Milvus 与 embedding 使用 Bearer 认证。embedding 须支持 `/v1/embeddings`，参数中填入 `model`、`dim` 和 `batch_size`。仅开发或测试环境的 SQLite 在未配置服务时使用本地替身。
+3. 按项目预置独立图库及已加载的强一致向量集合。图库对 KnowledgeItem 的 (version, ordinal) 和 (version, item_id) 建索引。向量集合使用非自增主键 pk VARCHAR(64)、version VARCHAR(32)、ordinal INT64、payload VARCHAR(65535)、vector FLOAT_VECTOR(dim)。两库的 ordinal = -1 保存完整性标记，业务查询限定版本且 ordinal ≥ 0。启用前核对实例支持项目资源名、Neo4j 事务 HTTP 接口和 Milvus v2 读写接口。
+4. 启动 Celery worker 后，使用 [构建调度模板](k8s/build-dispatch.yaml) 配置命名空间和镜像摘要。模板默认暂停且独立于基础部署。核对数据库及 Redis 连接后解除暂停，每分钟扫描全量构建及过期租约。也可单次运行 `python -m semantica_agent.modules.builds.dispatch`。只向队列传递作业编号。
+5. 在隔离环境记录提交前后生效版本、两库数量、阶段、耗时和资源峰值。首库写完中断 worker 时旧指针应保留，租约过期后接管应使用全新版本。发布事务提交后重启不得重复发布。若输入已变更或核验失败，检查授权、来源交付和平台配置，再提交全量。失败的候选不参与检索，保留现场待排查。

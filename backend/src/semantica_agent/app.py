@@ -19,6 +19,7 @@ from semantica_agent.core.request_context import (
 )
 from semantica_agent.db.engine import create_db_engine
 from semantica_agent.db.migrate import get_expected_migration_head
+from semantica_agent.modules.builds.router import router as builds_router
 from semantica_agent.modules.credentials.router import router as credentials_router
 from semantica_agent.modules.distillation.router import router as distillation_router
 from semantica_agent.modules.documents.migrator import HttpPlatformDualModelClient
@@ -187,6 +188,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(credentials_router)
     app.include_router(documents_router)
     app.include_router(semantics_router)
+    app.include_router(builds_router)
     app.include_router(warehouse_router)
     app.include_router(operations_router)
     app.include_router(distillation_router)

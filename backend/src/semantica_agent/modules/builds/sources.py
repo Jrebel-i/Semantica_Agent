@@ -1,0 +1,427 @@
+"""Compile immutable S04/S05/S06 inputs. Never consult draft or working-tree text."""
+
+import hashlib
+import json
+from collections import defaultdict
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from semantica_agent.config import Settings
+from semantica_agent.modules.distillation.models import DistillationRevision
+from semantica_agent.modules.distillation.usecases import _compute_evidence_sha256, _zone_a_anchors
+from semantica_agent.modules.documents import snapshots
+from semantica_agent.modules.documents.models import ZoneADocument, ZoneASnapshotEvent
+from semantica_agent.modules.documents.parser import PARSER_VERSION
+from semantica_agent.modules.projects.models import Project
+from semantica_agent.modules.semantics.batch_validator import _own_payload
+from semantica_agent.modules.semantics.ledger import _current_files, analyze
+from semantica_agent.modules.semantics.models import ZoneCCommit
+from semantica_agent.modules.semantics.usecases import _resolve_git_adapter
+from semantica_agent.modules.semantics.validator import (
+    LAYER_VERSION_MAP,
+    StrictYamlError,
+    load_strict_yaml,
+    validate_zone_c_document,
+)
+from semantica_agent.modules.warehouse.models import DtbPullConfig, ZoneBTableSnapshot
+from semantica_agent.modules.warehouse.publication import VERSION, check_delivery, latest_success
+from semantica_agent.modules.warehouse.usecases import _scope
+
+_CHUNK_SIZE = 1500
+
+
+def _chunks(view, source, zone, text, **metadata):
+    prefix = f"{source}:{metadata['start_line']}" if zone == "A" else source
+    for offset in range(0, len(text), _CHUNK_SIZE):
+        body = text[offset : offset + _CHUNK_SIZE]
+        if body.strip():
+            view["chunks"].append(
+                dict(id=f"{prefix}:{offset}", zone=zone, source=source, text=body, **metadata)
+            )
+
+
+def _line_groups(lines):
+    """Split between lines when possible. A single long row retains its anchor."""
+    length = start = 0
+    for i, line in enumerate(lines):
+        if i > start and length + len(line["text"]) > _CHUNK_SIZE:
+            yield lines[start:i]
+            start = i
+            length = 0
+        length += len(line["text"]) + 1
+    if lines:
+        yield lines[start:]
+
+
+def _documents(session, project_id, view, nodes):
+    # Require a matching publication event even if a broken FK or missing digest
+    # would otherwise remove a document from S04's active inner join.
+    active = snapshots._active(session, project_id)
+    last = {}
+    for event in session.scalars(
+        select(ZoneASnapshotEvent)
+        .where(ZoneASnapshotEvent.project_id == project_id)
+        .order_by(ZoneASnapshotEvent.event_id)
+    ):
+        last[event.doc_id] = event
+    expected = {
+        k: (v.version_id, v.snapshot_sha256) for k, v in last.items() if v.kind != "withdrawn"
+    }
+    selected = dict(
+        session.execute(
+            select(ZoneADocument.doc_id, ZoneADocument.published_version_id).where(
+                ZoneADocument.project_id == project_id,
+                ZoneADocument.is_deprecated.is_(False),
+                ZoneADocument.published_version_id.is_not(None),
+            )
+        ).all()
+    )
+    if expected != {d: (v, h) for d, v, h in active} or selected != {d: v for d, v, _ in active}:
+        raise ValueError("Incomplete document snapshot")
+    cutoff = max((v.event_id for v in last.values()), default=0)
+    view["a_version"] = snapshots._snapshot_ref(project_id, cutoff, active)
+    for doc, version, digest in active:
+        data = snapshots.verified_payload(session, project_id, doc, version, digest)
+        meta = {
+            key: data[key]
+            for key in (
+                "version_id",
+                "parser_version",
+                "content_sha256",
+                "generate_model",
+                "verify_model",
+            )
+        }
+        view["documents"][doc] = dict(
+            meta, snapshot_sha256=digest, event_id=last[doc].event_id, line_count=len(data["lines"])
+        )
+        nodes[doc] = dict(id=doc, zone="A", kind="document", sources=[], **meta)
+        previous = 0
+        for sec in data["sections"]:
+            key = version + ":" + sec["section_id"]
+            nodes[key] = dict(id=key, zone="A", kind="section", sources=[doc], **sec)
+            # S04 attaches the preamble before the first heading to sec_1 too.
+            end = sec["end_line"]
+            if not previous < sec["start_line"] <= end <= len(data["lines"]):
+                raise ValueError("Invalid section")
+            for lines in _line_groups(data["lines"][previous:end]):
+                _chunks(
+                    view,
+                    key,
+                    "A",
+                    "\n".join(line["text"] for line in lines),
+                    doc_id=doc,
+                    version_id=version,
+                    section_id=sec["section_id"],
+                    start_line=lines[0]["line_no"],
+                    end_line=lines[-1]["line_no"],
+                )
+            previous = end
+        if previous != len(data["lines"]):
+            raise ValueError("Incomplete sections")
+        for mention in data["mentions"]:
+            if (mention["project_id"], mention["doc_id"], mention["version_id"]) != (
+                project_id,
+                doc,
+                version,
+            ):
+                raise ValueError("Invalid mention")
+            # A model's proposed match is not an approved evidence link.
+            mention.pop("matched_entity_ref", None)
+            view["mentions"].append(mention)
+            key = mention["mention_id"]
+            nodes[key] = dict(
+                id=key,
+                zone="A",
+                kind="mention",
+                sources=[version + ":" + mention["section_id"]],
+                **mention,
+            )
+
+
+def _warehouse(session, settings, project_id, view, nodes):
+    batch = latest_success(session, project_id)
+    config = session.get(DtbPullConfig, project_id)
+    if not batch or batch.snapshot_status != "imported" or not config:
+        raise ValueError("Missing verified warehouse snapshot")
+    scope, valid = _scope(config, settings)
+    if not valid or scope != json.loads(batch.scope_snapshot_json)["catalog_whitelist"]:
+        raise ValueError("Invalid warehouse scope")
+    digest = check_delivery(
+        session, settings.resolved_zone_a_snapshot_root / "zone_b", config, batch
+    )
+    view.update(
+        b_version=batch.batch_id, scope_hash=batch.scope_hash, scope=scope, manifest_sha256=digest
+    )
+    view["policy"]["max_deletions"] = config.max_deletions
+    tables = session.scalars(
+        select(ZoneBTableSnapshot)
+        .where(
+            ZoneBTableSnapshot.project_id == project_id,
+            ZoneBTableSnapshot.batch_id == batch.batch_id,
+        )
+        .order_by(ZoneBTableSnapshot.table_fqn)
+    )
+    for table in tables:
+        b1 = load_strict_yaml(table.b1_ossie_yaml)
+        # The ledger checks derived columns. They must describe the delivered B1 exactly.
+        columns = [
+            {
+                "name": c["column_name"],
+                **{
+                    k: c[k]
+                    for k in ("data_type", "partition_status", "seq_no", "is_nullable", "comment")
+                },
+            }
+            for c in json.loads(table.columns_json)
+        ]
+        if (
+            b1["table_fqn"] != table.table_fqn
+            or b1["query_policy"] != table.query_policy
+            or b1["columns"] != columns
+            or b1["partition_columns"] != json.loads(table.partition_columns_json)
+            or b1["grain_candidates"] != json.loads(table.grain_candidates_json)
+        ):
+            raise ValueError("B1 projection mismatch")
+        key = "table:" + table.table_fqn
+        if table.query_policy != "queryable":
+            view["quarantine"][key] = [table.query_policy]
+            continue
+        nodes[key] = dict(
+            id=key,
+            zone="B",
+            kind="table",
+            sources=[],
+            payload=b1,
+            schema_core_hash=table.schema_core_hash,
+            b1_sha256=table.b1_sha256,
+        )
+        _chunks(view, key, "B", table.b1_ossie_yaml, table_ref=table.table_fqn)
+
+
+def _tree(session, settings, project, view):
+    files = _current_files(session, project.project_id)
+    adapter = _resolve_git_adapter(
+        session.get_bind(), project, zone_c_git_root=settings.resolved_zone_c_git_root
+    )
+    if not project.git_head and not files:
+        # A crash after git commit but before S06 recorded it needs reconciliation.
+        # rev-list also distinguishes an unborn branch from a broken repository.
+        if (adapter.repo_dir / ".git").exists():
+            result = adapter._run_git(["rev-list", "-1", "--all"], check=False)
+            if result.returncode or result.stdout.strip():
+                raise ValueError("Unreconciled Git repository")
+        if session.scalar(
+            select(ZoneCCommit.commit_id)
+            .where(ZoneCCommit.project_id == project.project_id)
+            .limit(1)
+        ):
+            raise ValueError("Missing committed files")
+        return {}
+    if not project.git_head or adapter.get_head_sha() != project.git_head:
+        raise ValueError("Unreconciled Git head")
+    raw = adapter.read_tree(project.git_head)
+    if raw.keys() != files.keys() or not raw:
+        raise ValueError("Unreconciled Git files")
+    docs = {k: load_strict_yaml(v) for k, v in raw.items()}
+    mappings = {}
+    for path, doc in docs.items():
+        row = files[path]
+        validation = validate_zone_c_document(
+            file_path=path, structured_doc=doc, project_type=project.project_type, peer_docs=docs
+        )
+        if (
+            not validation.valid
+            or raw[path] != row.yaml_content
+            or hashlib.sha256(raw[path].encode()).hexdigest() != row.content_sha256
+        ):
+            raise ValueError("Invalid committed semantics")
+        if doc["layer"] == "mapping":
+            mappings[path] = row.content_sha256
+    view["mapping_sha256"] = hashlib.sha256(
+        json.dumps(mappings, sort_keys=True).encode()
+    ).hexdigest()
+    return docs
+
+
+def _reviewed_links(session, project_id, view, assets):
+    """Only a committed S11 target and exact anchor can connect a mention to a C asset."""
+    links = defaultdict(set)
+    mentions = defaultdict(list)
+    for mention in view["mentions"]:
+        mentions[mention["doc_id"]].append(mention)
+    files = _current_files(session, project_id)
+    revisions = session.execute(
+        select(ZoneCCommit, DistillationRevision)
+        .outerjoin(
+            DistillationRevision,
+            (DistillationRevision.project_id == ZoneCCommit.project_id)
+            & (DistillationRevision.proposal_id == ZoneCCommit.proposal_id)
+            & (DistillationRevision.revision == ZoneCCommit.revision),
+        )
+        .where(
+            ZoneCCommit.project_id == project_id,
+            ZoneCCommit.commit_sha.in_({f.commit_sha for f in files.values()}),
+        )
+        .order_by(ZoneCCommit.file_path)
+    )
+    seen = set()
+    for commit, rev in revisions:
+        path = commit.file_path
+        if path not in files or files[path].commit_sha != commit.commit_sha:
+            continue
+        if files[path].content_sha256 != commit.content_sha256:
+            raise ValueError("Commit mismatch")
+        seen.add(path)
+        if not rev and commit.proposal_id.startswith("seed_"):
+            continue
+        if not rev or rev.manifest_sha256 != commit.manifest_sha256:
+            raise ValueError("Missing review")
+        items = json.loads(rev.evidence_items_json)
+        refs, conflicts = json.loads(rev.evidence_refs_json), json.loads(rev.conflicts_json)
+        digest = _compute_evidence_sha256(
+            a_snapshot_ref=rev.a_snapshot_ref,
+            b_snapshot_ref=rev.b_snapshot_ref,
+            config_version=rev.config_version,
+            evidence_items=items,
+            evidence_refs=refs,
+            conflicts=conflicts,
+            pending_items=json.loads(rev.pending_items_json),
+            field_pairs=json.loads(rev.field_pairs_json),
+            ambiguous_candidates=json.loads(rev.ambiguous_candidates_json),
+            clarifications=json.loads(rev.clarifications_json),
+            decision_rationale=rev.decision_rationale,
+        )
+        if digest != rev.evidence_sha256:
+            raise ValueError("Damaged review evidence")
+        anchors = _zone_a_anchors(refs, items, conflicts)
+        view["reviews"][path] = dict(
+            commit=commit.commit_sha,
+            evidence_sha256=rev.evidence_sha256,
+            anchors=[list(pair) for pair in sorted(anchors)],
+        )
+        for doc, version in sorted(anchors):
+            if rev.a_snapshot_ref == "a_snap_empty" and not version.startswith("ver_"):
+                continue
+            meta = view["documents"].get(doc)
+            if (
+                not meta
+                or meta["version_id"] != version
+                or meta["event_id"] > int(rev.a_snapshot_ref.split("_")[2])
+            ):
+                raise ValueError("Stale approved evidence")
+        for item in items:
+            ref, doc = item.get("target_ref"), item.get("doc_id")
+            if (
+                not doc
+                or doc not in view["documents"]
+                or ref not in assets
+                or assets[ref].file_path != path
+            ):
+                continue
+            links[ref].add(doc)
+            start, end = item.get("start_line"), item.get("end_line")
+            if start is None and end is None:
+                continue
+            if (
+                not start
+                or not end
+                or not 1 <= start <= end <= view["documents"][doc]["line_count"]
+            ):
+                raise ValueError("Invalid review lines")
+            for mention in mentions[doc]:
+                if (
+                    mention["start_line"] <= end
+                    and mention["end_line"] >= start
+                    and (not item.get("scope") or item["scope"] == mention["applicable_scope"])
+                ):
+                    links[ref].add(mention["mention_id"])
+    if seen != files.keys():
+        raise ValueError("Unknown committed files")
+    return links
+
+
+def _semantics(session, settings, project, view, nodes):
+    docs = _tree(session, settings, project, view)
+    assets = analyze(session, project, docs, view["b_version"], include_yaml=False)
+    links = _reviewed_links(session, project.project_id, view, assets)
+    for ref, asset in sorted(assets.items()):
+        physical = asset.kind not in {"concept", "mapping"}
+        sources = set(asset.sources) | links[ref]
+        if asset.kind == "dataset":
+            sources.add("table:" + asset.table_ref)
+        if physical:
+            view["evidence"][ref] = dict(
+                status=asset.status,
+                sql_eligible=asset.sql_eligible,
+                sources=sorted(sources),
+                table_ref=asset.table_ref,
+                column=asset.column,
+                schema_core_hash=asset.schema_core_hash,
+                batch_id=view["b_version"],
+                payload=_own_payload(asset),
+            )
+            if not asset.sql_eligible:
+                view["quarantine"][ref] = sorted(asset.issues) or [asset.status]
+                continue
+        nodes[ref] = dict(
+            id=ref,
+            zone="C",
+            kind=asset.kind,
+            name=asset.name,
+            file_path=asset.file_path,
+            sources=sorted(sources),
+            sql_eligible=physical and asset.sql_eligible,
+            payload=_own_payload(asset),
+        )
+        _chunks(
+            view, ref, "C", json.dumps(nodes[ref]["payload"], ensure_ascii=False, sort_keys=True)
+        )
+
+
+def compile_sources(session: Session, settings: Settings, project: Project) -> dict:
+    """Return deterministic JSON or fail before any candidate can be written."""
+    view = dict(
+        project_id=project.project_id,
+        a_version=None,
+        b_version=None,
+        c_commit=project.git_head or "empty_tree",
+        templates=dict(LAYER_VERSION_MAP),
+        mapping_sha256=None,
+        scope_hash=None,
+        manifest_sha256=None,
+        policy={
+            "version": 1,
+            "dialect": project.default_dialect,
+            "project_type": project.project_type,
+        },
+        parser_versions={
+            "document": PARSER_VERSION,
+            "warehouse": VERSION,
+            "compiler": 1,
+            "chunk_size": _CHUNK_SIZE,
+        },
+        documents={},
+        mentions=[],
+        reviews={},
+        evidence={},
+        quarantine={},
+        graph=[],
+        chunks=[],
+    )
+    nodes = {}
+    try:
+        _documents(session, project.project_id, view, nodes)
+        if project.project_type == "warehouse":
+            _warehouse(session, settings, project.project_id, view, nodes)
+        _semantics(session, settings, project, view, nodes)
+        for node in nodes.values():
+            node["reverse_refs"] = []
+        for ref in sorted(nodes):
+            for source in nodes[ref]["sources"]:
+                nodes[source]["reverse_refs"].append(ref)
+            view["graph"].append(nodes[ref])
+    except (StrictYamlError, KeyError, TypeError, IndexError, AttributeError) as exc:
+        raise ValueError("Incomplete build input") from exc
+    return view
