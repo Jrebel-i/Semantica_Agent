@@ -68,6 +68,8 @@ def _item(build: Build, job: BackgroundJob) -> BuildItem:
     failed = job.state == "failed" or build.stage == "missing_index"
     return BuildItem(
         storage_backend=build.storage_backend,
+        document_mode=build.document_mode,
+        online_recall=build.online_recall,
         integrity="failed" if failed else "verified" if build.stage == "published" else "pending",
         job_id=build.job_id,
         mode=build.mode,
@@ -159,6 +161,8 @@ def compile_manifest(
     project: Project,
     base: str | None,
     mode: str,
+    change=None,
+    actor_id=None,
 ) -> tuple[str, dict | None]:
     from .indexes import index_config, pg_config
     from .sources import compile_sources
@@ -187,7 +191,12 @@ def compile_manifest(
                     if isinstance(term, str) and term.strip()
                 }
             )
+        from .document_policy import apply_policy, check_coverage
+
+        apply_policy(inputs, previous, change, actor_id)
         delta = assess(session, project, previous, inputs, mode, settings.build_strict_isolation)
+        if change and not change.online_recall:
+            check_coverage(previous, inputs)
         return json.dumps(
             inputs, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
         ), delta
@@ -222,6 +231,7 @@ def submit_build(
     request_id: str,
     *,
     event_ids: list[str] | None = None,
+    change=None,
 ) -> BuildItem:
     factory = create_session_factory(engine)
     with factory() as session:
@@ -232,7 +242,14 @@ def submit_build(
             raise AppError(
                 status_code=409, code="FULL_BUILD_REQUIRED", message="首次请执行全量构建"
             )
-        manifest, delta = compile_manifest(session, settings, engine, project, base, payload.mode)
+        if change:
+            from .document_policy import authorize, validate
+
+            authorize(actor, pid)
+            validate(session, project, change)
+        manifest, delta = compile_manifest(
+            session, settings, engine, project, base, payload.mode, change, actor.user.user_id
+        )
         fingerprint = digest(manifest)
         prior = (
             session.scalar(
@@ -252,6 +269,13 @@ def submit_build(
     with factory.begin() as session:
         lock_project(session, pid)
         live = project_for(session, pid, actor, write=True)
+        if change:
+            from semantica_agent.modules.iam.usecases import resolve_job_actor
+
+            authorize(
+                resolve_job_actor(session, user_id=actor.user.user_id, job_id=request_id), pid
+            )
+            validate(session, live, change)
         if "pg_shadow" in inputs:
             from semantica_agent.modules.projects.pg_scope import register
 
@@ -302,6 +326,8 @@ def submit_build(
                 now=now,
             )
         build = Build(
+            document_mode=inputs.get("a_policy", {}).get("mode", "bootstrap"),
+            online_recall=inputs.get("a_policy", {}).get("online_recall", True),
             storage_backend=project.storage_backend,
             job_id=job.job_id,
             project_id=pid,
@@ -332,13 +358,13 @@ def submit_build(
             session.flush()
         _record_audit(
             session,
-            action="build_submitted",
+            action="zone_a_policy_requested" if change else "build_submitted",
             outcome="success",
             request_id=request_id,
             now=now,
             actor_user_id=actor.user.user_id,
             actor_username=actor.user.username,
             session_id=actor.session_id,
-            reason_code=f"project={pid};job={job.job_id}",
+            reason_code=f"job={job.job_id}",
         )
         return _item(build, session.get(BackgroundJob, job.job_id))

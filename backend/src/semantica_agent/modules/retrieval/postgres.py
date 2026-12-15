@@ -78,7 +78,7 @@ def candidates(engine, settings, release, user_id, permission, query, zones, cha
             '"' + term.replace('"', " ") + '"'
             for term in terms(query, manifest["dictionary"], cfg["tokenizer_version"])
         ),
-        blocked=list(manifest["quarantine"]),
+        blocked=[*manifest["quarantine"], *release.withdrawn_sections],
         lexical="lexical" in channels,
         exact="exact" in channels,
         vector=vector is not None,

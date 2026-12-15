@@ -30,6 +30,8 @@ def _summary(session, version, inputs):
         storage_backend="postgresql"
         if inputs["index_config"]["backend"] == "postgresql"
         else "legacy",
+        document_mode=inputs.get("a_policy", {}).get("mode", "bootstrap"),
+        online_recall=inputs.get("a_policy", {}).get("online_recall", True),
         integrity="pending",
         reused_chunks=session.scalar(
             select(Build.reused_chunks).where(
@@ -107,6 +109,15 @@ def rollback(
     preview.target.integrity = "verified"
     if expected is None:
         return preview
+    if (preview.current.document_mode, preview.current.online_recall) != (
+        preview.target.document_mode,
+        preview.target.online_recall,
+    ):
+        raise AppError(
+            status_code=409,
+            code="ZONE_A_POLICY_CONFLICT",
+            message="回滚不能改变文档治理策略，请先显式申请模式变更",
+        )
     with factory.begin() as session:
         lock_project(session, pid)
         live = resolve_job_actor(session, user_id=actor.user.user_id, job_id=request_id)

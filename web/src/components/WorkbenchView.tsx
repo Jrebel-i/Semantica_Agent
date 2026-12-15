@@ -15,7 +15,7 @@ import {
   type ProjectItem,
   type WarehouseOverviewData,
 } from '../lib/projectsApi';
-import { canAccessView, isPlatformAdmin } from '../lib/rbac';
+import { canAccessView, hasAnyPermission, isPlatformAdmin } from '../lib/rbac';
 import {
   buildWorkbenchPath,
   getViewDefinition,
@@ -445,6 +445,8 @@ export function WorkbenchView({
       ) : route.view === 'builds' && (route.subView === 'pipeline' || !route.subView) ? (
         activeProject && session && activeProject.project_id === route.projectId ? (
           <BuildPanel
+            canGovernDocuments={(['builds:manage', 'knowledge:assets', 'iam:grant_users'] as const)
+              .every(code => hasAnyPermission(session, [code], activeProject.project_id))}
             key={draftScope}
             project={activeProject}
             onUnauthorized={onUnauthorized}

@@ -27,6 +27,16 @@ class Checkpoints:
     def lock(self, session: Session) -> ZoneAMigrationTask:
         if session.get_bind().dialect.name == "sqlite":
             session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        from sqlalchemy import select
+
+        from semantica_agent.modules.builds.document_policy import guard_write
+
+        pid = session.scalar(
+            select(ZoneAMigrationTask.project_id).where(ZoneAMigrationTask.task_id == self.task_id)
+        )
+        if not pid:
+            raise Superseded
+        guard_write(session, pid)
         row = session.get(ZoneAMigrationTask, self.task_id, with_for_update=True)
         if (
             not row

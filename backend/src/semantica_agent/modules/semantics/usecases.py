@@ -1999,7 +1999,7 @@ def _apply_committed_revision_to_db(
         actor_user_id=actor.user.user_id,
         actor_username=actor.user.username,
         session_id=actor.session_id,
-        reason_code=f"{project.project_id}:{proposal.proposal_id}:rev{rev.revision}:{commit_sha}",
+        reason_code=commit_run.commit_run_id,
     )
     return commit_run
 

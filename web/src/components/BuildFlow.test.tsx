@@ -32,7 +32,7 @@ function page(items: BuildItem[] = [], current: BuildItem | null = null,
 }
 
 function view(id = 'kb', status: ProjectItem['status'] = 'active', allowed = true,
-  tab = 'pipeline', type: ProjectItem['type'] = 'knowledge_only') {
+  tab = 'pipeline', type: ProjectItem['type'] = 'knowledge_only', permissions = ['builds:manage']) {
   const project: ProjectItem = {
     storage_backend: 'legacy',
     project_id: id, type, name: id, status, description: '', b_table_count: 0,
@@ -51,7 +51,7 @@ function view(id = 'kb', status: ProjectItem['status'] = 'active', allowed = tru
             user_id: 'user', username: 'user', display_name: '维护者', auth_method: 'sso',
             status: 'active', role_id: 'maintainer', role_name: '维护者', permissions: ['builds:manage'],
           },
-          authorized_projects: [{ project_id: id, effective_permissions: allowed ? ['builds:manage'] : [] }],
+          authorized_projects: [{ project_id: id, effective_permissions: allowed ? permissions : [] }],
         }}
         clientBuild={null} versionState={null} readinessState={null}
         isRefreshingStatus={false} onRefreshStatus={() => {}}
@@ -296,10 +296,12 @@ const current = { ...published, job_id: 'job_new', release_id: 'release_new', a_
 const previous = { ...published, b_version: 'snapshot_previous' };
 const preview = {
   current: {
+    document_mode: 'bootstrap', online_recall: true,
     release_id: current.release_id, a_version: current.a_version, b_version: current.b_version,
     c_commit: current.c_commit, mapping_sha256: 'mapping_new', graph_version: 'graph_new', vector_version: 'vector_new',
   },
   target: {
+    document_mode: 'bootstrap', online_recall: true,
     release_id: 'release_previous', a_version: 'docs_a', b_version: 'snapshot_previous', c_commit: 'commit_previous',
     mapping_sha256: 'mapping_previous', graph_version: 'graph_previous', vector_version: 'vector_previous',
   },
@@ -314,9 +316,14 @@ it('compares both complete releases before rollback and refreshes the current re
   render(view('dw', 'active', true, 'pipeline', 'warehouse'));
   await userEvent.click(await screen.findByRole('button', { name: '对比并回滚' }));
   const dialog = await screen.findByRole('dialog');
-  for (const text of [...Object.values(preview.current), ...Object.values(preview.target),
-    'Mapping', 'metric.sales → orders', 'metric.cost', '草稿', '待发布']) {
-    expect(dialog).toHaveTextContent(text!);
+  for (const release of [preview.current, preview.target]) {
+    for (const value of [release.release_id, release.a_version, release.b_version, release.c_commit,
+      release.mapping_sha256, release.graph_version, release.vector_version]) {
+      expect(dialog).toHaveTextContent(value!);
+    }
+  }
+  for (const text of ['冷启动 · 在线召回开启', 'Mapping', 'metric.sales → orders', 'metric.cost', '草稿', '待发布']) {
+    expect(dialog).toHaveTextContent(text);
   }
   const url = '/api/v1/builds/dw/snapshots/release_previous/rollback';
   expect(fetch.mock.calls.map(([path, options]) => [path, options.method]).slice(1)).toEqual([[url, 'GET']]);
@@ -450,4 +457,146 @@ it('explains an unavailable rollback index and keeps the current release without
   expect(screen.queryByRole('dialog')).toBeNull();
   expect(screen.getByText('当前生效版本 · release_new')).toBeVisible();
   expect(fetch.mock.calls.map(([, options]) => options.method)).toEqual(['GET', 'GET', 'GET']);
+});
+
+const permissions = ['builds:manage', 'knowledge:assets', 'iam:grant_users'];
+const policy: components['schemas']['PolicyPreview'] = {
+  release_id: 'b'.repeat(32), preview_sha256: 'c'.repeat(64),
+  mode: 'bootstrap', online_recall: true, recommended: 'continuous', pending_mode: null,
+  reason: '', regression: '', pending_reviews: 0, pending_tasks: 0, blockers: [],
+  documents: [
+    { filename: '规则.md', version_id: 'rule', terms: ['订单'], evidence_refs: ['metrics/sales.yaml'] },
+    { filename: '背景.md', version_id: 'intro', terms: [], evidence_refs: [] },
+  ],
+};
+const govern = (id = 'dw', rights = permissions) => view(id, 'active', true, 'pipeline', 'warehouse', rights);
+const policyButton = { name: 'A 区治理' };
+const submitCandidate = () => screen.getByRole('button', { name: '提交候选构建' });
+
+async function openPolicy(data = policy) {
+  const job = { ...current, release_id: data.release_id, document_mode: data.mode, online_recall: data.online_recall };
+  const fetch = vi.fn().mockResolvedValueOnce(page([], job)).mockResolvedValueOnce(response(data));
+  vi.stubGlobal('fetch', fetch);
+  const mounted = render(govern());
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole('button', policyButton));
+  const mode = await screen.findByLabelText('目标模式');
+  expect(fetch.mock.calls[1]).toEqual(['/api/v1/builds/dw/zone-a-policy', expect.objectContaining({ method: 'GET' })]);
+  return { user, mode, fetch, mounted, job };
+}
+
+it('queues a freeze only after every version and gold result are checked, keeping the old release live', async () => {
+  const { user, mode, fetch, job } = await openPolicy();
+  const dialog = screen.getByRole('dialog');
+  expect(dialog).toHaveTextContent('订单');
+  expect(dialog).toHaveTextContent('metrics/sales.yaml');
+  await user.selectOptions(mode, 'frozen');
+  expect(dialog).toHaveTextContent('撤权');
+  await user.type(screen.getByLabelText('变更理由'), ' 核验完成 ');
+  await user.selectOptions(screen.getByLabelText('核对 规则.md · rule'), 'covered');
+  await user.type(screen.getByLabelText('人工金标回归记录'), '题集 Q1 无差异');
+  await user.type(screen.getByLabelText('回归差异数'), '0');
+  expect(submitCandidate()).toBeDisabled();
+  const intro = screen.getByLabelText('核对 背景.md · intro');
+  expect(intro.querySelector('[value=covered]')).toBeDisabled();
+  await user.selectOptions(intro, 'background');
+  await user.clear(screen.getByLabelText('回归差异数'));
+  await user.type(screen.getByLabelText('回归差异数'), '1');
+  expect(submitCandidate()).toBeDisabled();
+  await user.clear(screen.getByLabelText('回归差异数'));
+  await user.type(screen.getByLabelText('回归差异数'), '0');
+  const candidate = { ...running, document_mode: 'frozen' as const, online_recall: false };
+  fetch.mockResolvedValueOnce(response(candidate)).mockResolvedValueOnce(page([candidate], job));
+  await user.click(submitCandidate());
+  expect(await screen.findByText(/冻结归档 · 在线召回关闭/)).toBeVisible();
+  expect(screen.getByText(/当前生效版本/)).toHaveTextContent(job.release_id);
+  expect(screen.getByText(/冷启动 · 在线召回开启/)).toBeVisible();
+  expect(fetch.mock.calls[2][0]).toBe('/api/v1/builds/dw/zone-a-policy');
+  expect(fetch.mock.calls[2][1].method).toBe('POST');
+  expect(JSON.parse(fetch.mock.calls[2][1].body)).toEqual({
+    mode: 'frozen', online_recall: false, expected_release: policy.release_id, preview_sha256: policy.preview_sha256,
+    reviews: { rule: 'covered', intro: 'background' }, regression: '题集 Q1 无差异',
+    regression_differences: 0, reason: '核验完成', authorize_unfreeze: false,
+  });
+});
+
+it('requires separate unfreeze authorization, invalidates stale checks and clears protected data on denial', async () => {
+  const frozen = { ...policy, mode: 'frozen' as const, online_recall: false };
+  const { user, mode, fetch } = await openPolicy(frozen);
+  await user.selectOptions(mode, 'continuous');
+  expect(screen.getByLabelText('开启在线召回')).not.toBeChecked();
+  await user.click(screen.getByLabelText('开启在线召回'));
+  await user.type(screen.getByLabelText('变更理由'), '恢复治理');
+  expect(submitCandidate()).toBeDisabled();
+  await user.click(screen.getByLabelText(/授权解除写入冻结/));
+  await user.selectOptions(mode, 'bootstrap');
+  expect(submitCandidate()).toBeDisabled();
+  await user.click(screen.getByLabelText(/授权解除写入冻结/));
+  fetch.mockResolvedValueOnce(response(null, 409, 'ZONE_A_POLICY_CONFLICT'))
+    .mockResolvedValueOnce(response(frozen)).mockResolvedValueOnce(response(null, 403, 'DENIED'));
+  await user.click(submitCandidate());
+  expect(await screen.findByRole('alert')).toHaveTextContent('重新预览');
+  expect(JSON.parse(fetch.mock.calls[2][1].body)).toMatchObject({ authorize_unfreeze: true, reviews: {}, online_recall: true });
+  await user.click(screen.getByRole('button', { name: '重新预览' }));
+  expect(await screen.findByLabelText('变更理由')).toHaveValue('');
+  await user.click(screen.getByRole('button', { name: '重新预览' }));
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  expect(screen.queryByText(/规则.md/)).toBeNull();
+});
+
+it('shows pending risks, blocks recall shutdown and hides previews on permission loss', async () => {
+  const { mode, mounted, user, fetch } = await openPolicy({ ...policy, blockers: ['尚有未发布规则'], documents: [], pending_tasks: 2 });
+  await user.selectOptions(mode, 'continuous');
+  await user.type(screen.getByLabelText('变更理由'), '切换治理');
+  await user.type(screen.getByLabelText('人工金标回归记录'), '通过');
+  await user.type(screen.getByLabelText('回归差异数'), '0');
+  expect(screen.getByRole('dialog')).toHaveTextContent('尚有未发布规则');
+  expect(submitCandidate()).toBeDisabled();
+  await user.click(screen.getByLabelText('开启在线召回'));
+  expect(submitCandidate()).toBeEnabled();
+  for (const missing of ['knowledge:assets', 'iam:grant_users']) {
+    mounted.rerender(govern('dw', permissions.filter(code => code !== missing)));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.queryByRole('button', policyButton)).toBeNull();
+  }
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it('compares document modes and forbids implicit unfreeze via rollback', async () => {
+  const fetch = vi.fn().mockResolvedValueOnce(page([current, previous], current))
+    .mockResolvedValueOnce(response({ ...preview, current: { ...preview.current, document_mode: 'frozen', online_recall: false } }));
+  vi.stubGlobal('fetch', fetch);
+  render(govern());
+  await userEvent.click(await screen.findByRole('button', { name: '对比并回滚' }));
+  expect(await screen.findByRole('dialog')).toHaveTextContent('冻结归档 · 在线召回关闭');
+  expect(screen.getByRole('dialog')).toHaveTextContent('冷启动 · 在线召回开启');
+  expect(screen.getByRole('button', { name: '确认回滚' })).toBeDisabled();
+});
+
+it('can flag unresolved rules after marking a reviewed version as background', async () => {
+  const { user, mode } = await openPolicy({ ...policy, documents: policy.documents.slice(1) });
+  await user.selectOptions(mode, 'continuous');
+  const doc = screen.getByLabelText('核对 背景.md · intro');
+  await user.selectOptions(doc, 'background');
+  await user.type(screen.getByLabelText('变更理由'), '规则核对');
+  await user.type(screen.getByLabelText('人工金标回归记录'), '题集无差异');
+  await user.type(screen.getByLabelText('回归差异数'), '0');
+  expect(submitCandidate()).toBeEnabled();
+  await user.selectOptions(doc, '待处理，仍有规则缺口或争议');
+  expect(submitCandidate()).toBeDisabled();
+});
+
+it('discards a late policy preview after a project change', async () => {
+  let complete!: (value: Response) => void;
+  const late = new Promise<Response>(resolve => { complete = resolve; });
+  const fetch = vi.fn().mockResolvedValueOnce(page([], current)).mockReturnValueOnce(late)
+    .mockResolvedValueOnce(page([], previous));
+  vi.stubGlobal('fetch', fetch);
+  const mounted = render(govern());
+  await userEvent.click(await screen.findByRole('button', policyButton));
+  mounted.rerender(govern('other'));
+  expect(await screen.findByText(/当前生效版本/)).toHaveTextContent('release_previous');
+  await act(async () => complete(response(policy)));
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(screen.queryByText(/规则.md/)).toBeNull();
 });

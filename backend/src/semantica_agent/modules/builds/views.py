@@ -3,7 +3,7 @@
 import json
 from dataclasses import dataclass
 
-from sqlalchemy import Engine, select
+from sqlalchemy import Engine, func, select
 
 from semantica_agent.config import Settings
 from semantica_agent.core.errors import AppError
@@ -28,6 +28,7 @@ class ReleaseView:
     manifest_digest: str = ""
     member_count: int | None = None
     a_recall_enabled: bool = True
+    withdrawn_sections: frozenset[str] = frozenset()
 
 
 def read_release(
@@ -133,15 +134,55 @@ def _read(
         raise AppError(
             status_code=503, code="RELEASE_UNAVAILABLE", message="发布索引无法核验"
         ) from exc
-    if inputs["b_version"]:
+    withdrawn = frozenset()
+    if inputs["b_version"] or (search and inputs.get("documents")):
         with create_session_factory(engine)() as session:
-            check_scope(session, settings, pid, inputs)
-            restrict(inputs, _runtime_blocks(session, settings, project, inputs))
+            if inputs["b_version"]:
+                check_scope(session, settings, pid, inputs)
+                restrict(inputs, _runtime_blocks(session, settings, project, inputs))
+            if search and inputs.get("documents"):
+                withdrawn = _exclude_withdrawn(session, pid, inputs)
     if vectors is not None:
         vectors = {chunk["id"]: vectors[chunk["id"]] for chunk in inputs["chunks"]}
     return ReleaseView(
-        pid, version, inputs, vectors, selected, fingerprint, member_count, a_recall_enabled
+        pid,
+        version,
+        inputs,
+        vectors,
+        selected,
+        fingerprint,
+        member_count,
+        a_recall_enabled,
+        withdrawn,
     )
+
+
+def _exclude_withdrawn(session, pid, inputs):
+    """Filter only search projections. Pinned evidence retains its original anchors."""
+    from semantica_agent.modules.documents.models import ZoneASnapshotEvent
+
+    docs = inputs["documents"]
+    earliest = min(meta.get("event_id", 0) for meta in docs.values())
+    event = ZoneASnapshotEvent
+    withdrawals = session.execute(
+        select(event.doc_id, func.max(event.event_id))
+        .where(event.project_id == pid, event.kind == "withdrawn", event.event_id > earliest)
+        .group_by(event.doc_id)
+    )
+    # Restoring a document only makes it searchable in a newly published snapshot.
+    blocked = {
+        doc for doc, last in withdrawals if doc in docs and last > docs[doc].get("event_id", 0)
+    }
+    if not blocked:
+        return frozenset()
+    sections = frozenset(
+        chunk["source"]
+        for chunk in inputs["chunks"]
+        if chunk["zone"] == "A" and chunk["doc_id"] in blocked
+    )
+    inputs["chunks"] = [c for c in inputs["chunks"] if c["source"] not in sections]
+    inputs["mentions"] = [m for m in inputs["mentions"] if m["doc_id"] not in blocked]
+    return sections
 
 
 def _runtime_blocks(session, settings, project, inputs):

@@ -125,6 +125,13 @@ def test_version_pinned_lines_and_explicit_withdrawal(kb):
     d = client.get(doc, params=params).json()["data"]
     assert "初版" in d["lines"][1]["text"] and d["highlighted_range"]["end_line"] == 2
     assert d["published_version_id"] == latest["version_id"]
+    assert client.get(doc, params={"section_id": d["lines"][1]["section_id"]}).status_code == 422
+    assert (
+        client.get(
+            doc, params={"version_id": first["version_id"], "section_id": "missing"}
+        ).status_code
+        == 422
+    )
     assert client.get(doc, params={**params, "end_line": 999}).status_code == 422
     assert client.get(doc, params={**params, "version_id": "missing"}).status_code == 404
     r = client.post(

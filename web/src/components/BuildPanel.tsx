@@ -8,6 +8,7 @@ import {
   listBuilds, rollbackRelease, startBuild, type RollbackPreview, type BuildMode, type BuildItem, type BuildPage,
 } from '../lib/buildsApi';
 import type { ProjectItem } from '../lib/projectsApi';
+import { DocumentPolicy, policyLabel } from './DocumentPolicy';
 import { AccessibleModal } from './AccessibleModal';
 import { RequestStateView, type RequestViewState } from './RequestStateView';
 
@@ -28,6 +29,7 @@ const backendLabels = { legacy: 'Neo4j + Milvus', postgresql: 'PostgreSQL' };
 function ReleaseChecks({ release }: { release: BuildItem | RollbackPreview['target'] }) {
   return (
     <>
+      <p>A 区 · {policyLabel(release.document_mode, release.online_recall)}</p>
       <p>检索后端 · {release.storage_backend ? backendLabels[release.storage_backend] : '未记录'}</p>
       <p>复用向量 {release.reused_chunks ?? '未记录'}</p>
       <p>完整性 · {release.integrity ? integrityLabels[release.integrity] : '未记录'}</p>
@@ -83,10 +85,11 @@ function ReleaseComparison({ preview, warehouse }: { preview: RollbackPreview; w
 
 interface Props {
   project: ProjectItem;
+  canGovernDocuments: boolean;
   onUnauthorized?: ApiRequestOptions['onUnauthorized'];
 }
 
-export function BuildPanel({ project, onUnauthorized }: Props) {
+export function BuildPanel({ project, canGovernDocuments, onUnauthorized }: Props) {
   const [history, setHistory] = useState<BuildPage | null>(null);
   const [problem, setProblem] = useState<RequestViewState | null>(null);
   const [checking, setChecking] = useState(false);
@@ -144,6 +147,8 @@ export function BuildPanel({ project, onUnauthorized }: Props) {
   // Older legacy previews have no integrity field. Their server still validates at rollback.
   const targetUnavailable = preview && preview.target.integrity !== 'verified' &&
     (preview.target.storage_backend === 'postgresql' || preview.target.integrity != null);
+  const policyMismatch = preview && (preview.current.document_mode !== preview.target.document_mode ||
+    preview.current.online_recall !== preview.target.online_recall);
   const locked = project.status !== 'active' || !!history?.active_job_id || submitting || checking || !!problem;
 
   function accessDenied(result: ApiResult<unknown>) {
@@ -230,6 +235,15 @@ export function BuildPanel({ project, onUnauthorized }: Props) {
       <header className="flex flex-wrap items-center justify-between gap-3">
         <h2 className="text-[17px] font-semibold">双轨构建</h2>
         <div className="flex flex-wrap gap-2">
+          {canGovernDocuments && history.current && project.status === 'active' && (
+            <DocumentPolicy key={history.current.release_id} projectId={project.project_id} locked={locked} accessDenied={accessDenied}
+              onSubmitted={jobId => {
+                setNotice(jobId ? 'A 区候选已提交，发布成功后切换。' : '未能确认提交结果，请先核对构建记录。');
+                setFocusId(jobId ?? null);
+                setChecking(true);
+                setRequest({ page: 1 });
+              }} />
+          )}
           <button className={secondary} disabled={submitting} onClick={() => setRequest({ page: history.page })}>
             刷新构建记录
           </button>
@@ -286,6 +300,7 @@ export function BuildPanel({ project, onUnauthorized }: Props) {
           {job.status === 'failed' && (
             <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="text-red-700 dark:text-red-300">{job.failure || '未提供失败原因'}</p>
+              {job.document_mode && <p>重试沿用当前生效策略。策略变更需重新进入 A 区治理。</p>}
               <button className={secondary} disabled={locked || (job.mode === 'incremental' && !history.current)}
                 onClick={() => openConfirmation(job.mode === 'incremental' ? 'incremental' : 'full', job.trigger_reason)}>
                 {job.mode === 'incremental' ? '重试增量构建' : '重试全量构建'}
@@ -308,6 +323,9 @@ export function BuildPanel({ project, onUnauthorized }: Props) {
           description="只切换生效版本及同批索引，保留最新来源、Git 历史和草稿。"
           onClose={() => { if (!submitting) setPreview(null); }}>
           <ReleaseComparison preview={preview} warehouse={warehouse} />
+          {policyMismatch && <p role="alert" className="mt-3 text-red-700 dark:text-red-300">
+            A 区模式或召回设置不同，无法直接回滚。请先通过 A 区治理核对并发布策略变更。
+          </p>}
           {targetUnavailable && (
             <p role="alert" className="mt-3 text-red-700 dark:text-red-300">
               回滚目标不可用。请在完整性校验通过后重新对比。
@@ -315,7 +333,7 @@ export function BuildPanel({ project, onUnauthorized }: Props) {
           )}
           <div className="mt-4 flex justify-end gap-2">
             <button className={secondary} disabled={submitting} onClick={() => setPreview(null)}>取消</button>
-            <button className={primary} disabled={locked || !!targetUnavailable} onClick={() => void rollback(preview.target.release_id, preview)}>
+            <button className={primary} disabled={locked || !!targetUnavailable || !!policyMismatch} onClick={() => void rollback(preview.target.release_id, preview)}>
               {submitting ? '正在回滚…' : '确认回滚'}
             </button>
           </div>

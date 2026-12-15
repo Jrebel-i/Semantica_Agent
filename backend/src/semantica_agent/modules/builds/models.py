@@ -17,6 +17,8 @@ class Build(Base):
     storage_backend: Mapped[str] = mapped_column(
         String(16), default="legacy", server_default="legacy"
     )
+    document_mode: Mapped[str | None] = mapped_column(String(16))
+    online_recall: Mapped[bool | None]
     trigger_reason: Mapped[str] = mapped_column(String(200))
     base_release: Mapped[str | None] = mapped_column(String(32))
     a_version: Mapped[str | None] = mapped_column(Text)

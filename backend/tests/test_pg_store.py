@@ -490,3 +490,85 @@ def test_join_proof_is_frozen_and_verified_in_the_same_rls_release(stores, sandb
         )
     with pytest.raises(ValueError, match="join proof"):
         verify_release(reader, owner, pid, version, inputs)
+
+
+def test_pg_worker_publishes_authorized_join_and_rechecks_quality(
+    sandbox_pg, tmp_path, monkeypatch
+):
+    import secrets
+
+    from fastapi.testclient import TestClient
+    from test_build_incremental import submit
+    from test_build_sources import prepare_warehouse
+    from test_dtb_pull import TEST_KEK, FakeDtbGatewayClient
+    from test_join_proofs import JOIN, METRIC, PID, approved, report
+    from test_zone_b_publication import BASE as DTB
+    from test_zone_b_publication import CONFIG
+
+    from semantica_agent.app import create_app
+    from semantica_agent.db.engine import create_session_factory
+    from semantica_agent.modules.builds import worker
+    from semantica_agent.modules.builds.views import read_release
+    from semantica_agent.modules.jobs.usecases import run_claimed_job
+    from semantica_agent.modules.operations.models import InfraService
+
+    owner, admin, url, *_ = sandbox_pg
+    settings = owner.app.state.settings.model_copy(
+        update=dict(
+            builder_database_url=url("semantica_builder"),
+            zone_a_snapshot_root=tmp_path / "snapshots",
+            zone_c_git_root=tmp_path / "git",
+            credential_master_keys=TEST_KEK,
+            dtb_pull_max_sync_polls=1,
+        )
+    )
+    now = datetime.now(UTC)
+    with Session(admin) as db, db.begin():
+        db.add(
+            InfraService(
+                service_id="embedding",
+                display_name="fixture",
+                component="test",
+                created_at=now,
+                updated_at=now,
+                version=1,
+                endpoint="https://fixture.invalid",
+                params_json=json.dumps(
+                    dict(model="fixture", model_version="v1", dim=3, batch_size=2)
+                ),
+            )
+        )
+    monkeypatch.setattr(
+        worker, "open_embedder", lambda *args: lambda texts: [[1, 2, 3] for _ in texts]
+    )
+    with TestClient(create_app(settings), headers=owner.headers) as client:
+        gateway = FakeDtbGatewayClient()
+        client.app.state.dtb_gateway_client = gateway
+        engine = client.app.state.engine
+        factory = create_session_factory(engine)
+        create = client.post(
+            BASE, json=dict(PAYLOAD, id=PID, type="warehouse", default_dialect="Doris")
+        )
+        assert create.is_success, create.text
+        assert client.put(
+            f"{BASE}/{PID}/credentials/dtb-pull-key", json=dict(pull_key=secrets.token_urlsafe(30))
+        ).is_success
+        assert client.put(DTB + "/config", json=CONFIG).is_success
+        prepare_warehouse(
+            (client, gateway, factory, settings.resolved_zone_a_snapshot_root / "zone_b")
+        )
+        digest, _ = approved(client)
+        jobs = f"/api/v1/builds/{PID}/jobs"
+        job = submit(client, "full", jobs)
+        result = run_claimed_job(engine, job, settings=settings)
+        with factory() as db:
+            row = db.get(BackgroundJob, job)
+            assert result == "succeeded", row.error_code
+            uid = row.user_id
+        view = read_release(engine, settings, PID, user_id=uid)
+        assert view.storage_backend == "postgresql"
+        assert view.manifest["join_proofs"][JOIN]["report_sha256"] == digest
+        assert view.manifest["evidence"][METRIC]["sql_eligible"]
+        report(client, kind="sample")
+        stale = read_release(engine, settings, PID, user_id=uid)
+        assert not stale.manifest["evidence"][METRIC]["sql_eligible"]

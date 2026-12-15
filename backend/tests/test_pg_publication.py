@@ -198,6 +198,18 @@ concepts:
     assert read() == published
     assert current()["job_id"] == replay
 
+    from test_zone_a_policy import change
+
+    policy = URL.removesuffix("/jobs") + "/zone-a-policy"
+    check = client.get(policy)
+    assert check.is_success, check.text
+    candidate = client.post(policy, json=change(check.json()["data"]))
+    assert candidate.is_success, candidate.text
+    run(candidate.json()["data"]["job_id"])
+    assert current()["document_mode"] == "frozen"
+    assert not read().a_recall_enabled
+    assert not read(published.release_id).a_recall_enabled
+
 
 def test_legacy_shadow_failure_preserves_reader_and_retry_reuses_same_sources(
     pg, tmp_path, monkeypatch

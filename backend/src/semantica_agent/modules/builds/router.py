@@ -6,6 +6,7 @@ from fastapi import APIRouter, Query, Request
 
 from semantica_agent.core.envelope import ApiEnvelope, make_envelope
 from semantica_agent.core.request_context import extract_bearer_token, get_request_id, get_trace_id
+from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.builds.schemas import (
     BuildInput,
     BuildItem,
@@ -15,6 +16,10 @@ from semantica_agent.modules.builds.schemas import (
 )
 from semantica_agent.modules.builds.usecases import list_builds, submit_build
 from semantica_agent.modules.iam.usecases import resolve_authenticated_session
+
+from .document_policy import PolicyChange, PolicyPreview, authorize
+from .document_policy import preview as policy_preview
+from .usecases import project_for
 
 router = APIRouter(prefix="/api/v1/builds/{project_id}", tags=["builds"])
 
@@ -111,5 +116,33 @@ def restore(
             _actor(request),
             expected=payload.expected_release_id,
             request_id=get_request_id(request),
+        ),
+    )
+
+
+@router.get("/zone-a-policy")
+def zone_a_preview(request: Request, project_id: str) -> ApiEnvelope[PolicyPreview]:
+    actor = _actor(request)
+    authorize(actor, project_id)
+    with create_session_factory(request.app.state.engine)() as session:
+        return _reply(request, policy_preview(session, project_for(session, project_id, actor)))
+
+
+@router.post("/zone-a-policy")
+def change_policy(
+    request: Request, project_id: str, payload: PolicyChange
+) -> ApiEnvelope[BuildItem]:
+    state = request.app.state
+    actor = _actor(request)
+    return _reply(
+        request,
+        submit_build(
+            state.engine,
+            state.settings,
+            project_id,
+            actor,
+            BuildInput(mode="full", trigger_reason=payload.reason),
+            get_request_id(request),
+            change=payload,
         ),
     )

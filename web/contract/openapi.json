@@ -2364,6 +2364,50 @@
         "title": "ApiEnvelope[PlatformSkConfigData]",
         "type": "object"
       },
+      "ApiEnvelope_PolicyPreview_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PolicyPreview"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[PolicyPreview]",
+        "type": "object"
+      },
       "ApiEnvelope_ProjectItem_": {
         "properties": {
           "code": {
@@ -4615,6 +4659,22 @@
             "title": "Created At",
             "type": "string"
           },
+          "document_mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "bootstrap",
+                  "continuous",
+                  "frozen"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Document Mode"
+          },
           "failure": {
             "anyOf": [
               {
@@ -4657,6 +4717,17 @@
           "mode": {
             "title": "Mode",
             "type": "string"
+          },
+          "online_recall": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Online Recall"
           },
           "release_id": {
             "anyOf": [
@@ -11210,6 +11281,173 @@
         "title": "PlatformSkConfigData",
         "type": "object"
       },
+      "PolicyChange": {
+        "additionalProperties": false,
+        "properties": {
+          "authorize_unfreeze": {
+            "default": false,
+            "title": "Authorize Unfreeze",
+            "type": "boolean"
+          },
+          "expected_release": {
+            "pattern": "^[0-9a-f]{32}$",
+            "title": "Expected Release",
+            "type": "string"
+          },
+          "mode": {
+            "enum": [
+              "bootstrap",
+              "continuous",
+              "frozen"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "online_recall": {
+            "title": "Online Recall",
+            "type": "boolean"
+          },
+          "preview_sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Preview Sha256",
+            "type": "string"
+          },
+          "reason": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Reason",
+            "type": "string"
+          },
+          "regression": {
+            "default": "",
+            "maxLength": 500,
+            "title": "Regression",
+            "type": "string"
+          },
+          "regression_differences": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Regression Differences",
+            "type": "integer"
+          },
+          "reviews": {
+            "additionalProperties": {
+              "enum": [
+                "covered",
+                "background"
+              ],
+              "type": "string"
+            },
+            "title": "Reviews",
+            "type": "object"
+          }
+        },
+        "required": [
+          "expected_release",
+          "preview_sha256",
+          "mode",
+          "online_recall",
+          "reason"
+        ],
+        "title": "PolicyChange",
+        "type": "object"
+      },
+      "PolicyPreview": {
+        "properties": {
+          "blockers": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Blockers",
+            "type": "array"
+          },
+          "documents": {
+            "items": {
+              "$ref": "#/components/schemas/SourceReview"
+            },
+            "title": "Documents",
+            "type": "array"
+          },
+          "mode": {
+            "enum": [
+              "bootstrap",
+              "continuous",
+              "frozen"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "online_recall": {
+            "title": "Online Recall",
+            "type": "boolean"
+          },
+          "pending_mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "bootstrap",
+                  "continuous",
+                  "frozen"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pending Mode"
+          },
+          "pending_reviews": {
+            "title": "Pending Reviews",
+            "type": "integer"
+          },
+          "pending_tasks": {
+            "title": "Pending Tasks",
+            "type": "integer"
+          },
+          "preview_sha256": {
+            "title": "Preview Sha256",
+            "type": "string"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "recommended": {
+            "enum": [
+              "bootstrap",
+              "continuous",
+              "frozen"
+            ],
+            "title": "Recommended",
+            "type": "string"
+          },
+          "regression": {
+            "title": "Regression",
+            "type": "string"
+          },
+          "release_id": {
+            "title": "Release Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "release_id",
+          "preview_sha256",
+          "mode",
+          "online_recall",
+          "documents",
+          "blockers",
+          "pending_reviews",
+          "pending_tasks",
+          "recommended",
+          "reason",
+          "regression",
+          "pending_mode"
+        ],
+        "title": "PolicyPreview",
+        "type": "object"
+      },
       "ProbeModelCapabilityInput": {
         "additionalProperties": false,
         "description": "Payload for POST /api/v1/admin/litellm/models/{model_id}/probe.",
@@ -12090,6 +12328,11 @@
             "title": "C Commit",
             "type": "string"
           },
+          "document_mode": {
+            "default": "bootstrap",
+            "title": "Document Mode",
+            "type": "string"
+          },
           "graph_version": {
             "title": "Graph Version",
             "type": "string"
@@ -12120,6 +12363,11 @@
               }
             ],
             "title": "Mapping Sha256"
+          },
+          "online_recall": {
+            "default": true,
+            "title": "Online Recall",
+            "type": "boolean"
           },
           "release_id": {
             "title": "Release Id",
@@ -13541,6 +13789,40 @@
           "events"
         ],
         "title": "SnapshotHistory",
+        "type": "object"
+      },
+      "SourceReview": {
+        "properties": {
+          "evidence_refs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Evidence Refs",
+            "type": "array"
+          },
+          "filename": {
+            "title": "Filename",
+            "type": "string"
+          },
+          "terms": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Terms",
+            "type": "array"
+          },
+          "version_id": {
+            "title": "Version Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "filename",
+          "version_id",
+          "evidence_refs",
+          "terms"
+        ],
+        "title": "SourceReview",
         "type": "object"
       },
       "SubmitJobInput": {
@@ -19806,6 +20088,98 @@
           }
         },
         "summary": "Restore",
+        "tags": [
+          "builds"
+        ]
+      }
+    },
+    "/api/v1/builds/{project_id}/zone-a-policy": {
+      "get": {
+        "operationId": "zone_a_preview_api_v1_builds__project_id__zone_a_policy_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_PolicyPreview_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Zone A Preview",
+        "tags": [
+          "builds"
+        ]
+      },
+      "post": {
+        "operationId": "change_policy_api_v1_builds__project_id__zone_a_policy_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PolicyChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_BuildItem_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Change Policy",
         "tags": [
           "builds"
         ]

@@ -1,0 +1,192 @@
+import json
+
+from sqlalchemy import select
+from test_build_incremental import URL, execute, submit
+from test_document_snapshots import kb as kb
+from test_document_snapshots import publish_version
+
+from semantica_agent.db.engine import create_session_factory
+from semantica_agent.modules.builds.models import Build
+
+API = "/api/v1/builds/proj_kb/zone-a-policy"
+DOC = "/api/v1/knowledge/proj_kb/zone-a/documents"
+
+
+def preview(client):
+    result = client.get(API)
+    assert result.status_code == 200, result.text
+    return result.json()["data"]
+
+
+def change(state, mode="frozen", **options):
+    data = dict(
+        expected_release=state["release_id"],
+        preview_sha256=state["preview_sha256"],
+        mode=mode,
+        online_recall=mode == "bootstrap",
+        reason="完成依据复核",
+        reviews={doc["version_id"]: "background" for doc in state["documents"]},
+        regression="gold-01 逐题核对引用无差异",
+    )
+    return {**data, **options}
+
+
+def upload(client):
+    return client.post(DOC, files=[("files", ("more.md", b"# Other\nmore", "text/markdown"))])
+
+
+def test_transition_fences_writes_and_does_not_reenable_via_rollback(kb):
+    client, settings = kb
+    publish_version(client, settings)
+    execute(client, submit(client, "full"))
+    state = preview(client)
+    assert state["mode"] == "bootstrap" and state["online_recall"]
+    assert len(state["documents"]) == 1
+    assert client.post(API, json=change(state, reviews={})).status_code == 409
+    assert client.post(API, json=change(state, online_recall=True)).status_code == 422
+    result = client.post(API, json=change(state))
+    assert result.status_code == 200, result.text
+    assert preview(client)["mode"] == "bootstrap"
+    assert upload(client).status_code == 409
+    execute(client, result.json()["data"]["job_id"])
+    frozen = preview(client)
+    assert frozen["mode"] == "frozen" and not frozen["online_recall"]
+    assert client.post(API, json=change(state)).status_code == 409
+    assert upload(client).status_code == 409
+    with create_session_factory(client.app.state.engine)() as db:
+        manifest = json.loads(
+            db.scalar(select(Build.manifest).where(Build.release_id == frozen["release_id"]))
+        )
+    assert manifest["documents"] and all(c["zone"] != "A" for c in manifest["chunks"])
+    rollback = URL.removesuffix("/jobs") + f"/snapshots/{state['release_id']}/rollback"
+    assert client.get(rollback).json()["data"]["current"]["document_mode"] == "frozen"
+    assert (
+        client.post(rollback, json=dict(expected_release_id=frozen["release_id"])).status_code
+        == 409
+    )
+    assert client.post(API, json=change(frozen, "bootstrap")).status_code == 409
+    result = client.post(API, json=change(frozen, "bootstrap", authorize_unfreeze=True))
+    assert result.status_code == 200, result.text
+    execute(client, result.json()["data"]["job_id"])
+    assert upload(client).status_code == 200
+
+
+def test_failed_candidate_releases_write_fence_and_keeps_previous_mode(kb, monkeypatch):
+    from semantica_agent.modules.builds import worker
+    from semantica_agent.modules.jobs.usecases import run_claimed_job
+
+    client, settings = kb
+    publish_version(client, settings)
+    execute(client, submit(client, "full"))
+    state = preview(client)
+    for options in [
+        dict(regression_differences=1),
+        dict(regression=""),
+        dict(reviews={state["documents"][0]["version_id"]: "covered"}),
+    ]:
+        assert client.post(API, json=change(state, **options)).status_code == 409
+    job = client.post(API, json=change(state)).json()["data"]["job_id"]
+    assert preview(client)["pending_mode"] == "frozen"
+
+    def broken(*args):
+        raise ValueError("fixture")
+
+    monkeypatch.setattr(worker, "_publish", broken)
+    assert run_claimed_job(client.app.state.engine, job, settings=settings) == "failed"
+    assert preview(client)["mode"] == "bootstrap"
+    assert upload(client).status_code == 200
+    assert client.post(API, json=change(state)).status_code == 409
+
+
+def test_continuous_keeps_writes_and_future_builds_exclude_a(kb):
+    client, settings = kb
+    publish_version(client, settings)
+    execute(client, submit(client, "full"))
+    job = client.post(API, json=change(preview(client), "continuous")).json()["data"]["job_id"]
+    execute(client, job)
+    publish_version(client, settings, "新版")
+    execute(client, submit(client, "full"))
+    current = client.get(URL).json()["data"]["current"]
+    assert current["document_mode"] == "continuous" and not current["online_recall"]
+    assert client.get(API, headers={"Authorization": "Bearer invalid"}).status_code == 401
+
+
+def test_upload_parsed_before_freeze_cannot_write_and_reader_cannot_switch(kb, monkeypatch):
+    from test_zone_c_git_commit import _seed_user_headers
+
+    from semantica_agent.modules.documents import usecases
+
+    client, settings = kb
+    publish_version(client, settings)
+    execute(client, submit(client, "full"))
+    payload = change(preview(client))
+    user = _seed_user_headers(settings, user_id="usr_reader", username="reader", role_id="user")
+    assert client.put(
+        "/api/v1/projects/proj_kb/members",
+        json=dict(expected_version=1, members=[dict(user_id="usr_reader", role_id="user")]),
+    ).is_success
+    assert client.get(API, headers=user).status_code == 403
+    assert client.post(API, json=payload, headers=user).status_code == 403
+    from semantica_agent.modules.builds.document_policy import PolicyChange
+    from semantica_agent.modules.builds.schemas import BuildInput
+    from semantica_agent.modules.builds.usecases import submit_build
+    from semantica_agent.modules.iam.usecases import resolve_authenticated_session
+
+    engine = client.app.state.engine
+    actor = resolve_authenticated_session(
+        engine, settings, client.headers["Authorization"].split()[1]
+    )
+    parse = usecases.parse_document_bytes
+
+    def freeze(**kwargs):
+        result = parse(**kwargs)
+        submit_build(
+            engine,
+            settings,
+            "proj_kb",
+            actor,
+            BuildInput(mode="full", trigger_reason="freeze"),
+            "test",
+            change=PolicyChange(**payload),
+        )
+        return result
+
+    monkeypatch.setattr(usecases, "parse_document_bytes", freeze)
+    assert upload(client).status_code == 409
+    assert preview(client)["pending_tasks"] == 0
+
+
+def test_frozen_manifest_cannot_be_overridden_by_projection(kb):
+    client, settings = kb
+    publish_version(client, settings)
+    execute(client, submit(client, "full"))
+    execute(client, client.post(API, json=change(preview(client))).json()["data"]["job_id"])
+    release = preview(client)["release_id"]
+    for value in (None, "continuous"):
+        with create_session_factory(client.app.state.engine).begin() as session:
+            session.scalar(select(Build).where(Build.release_id == release)).document_mode = value
+        assert upload(client).status_code == 409
+
+
+def test_only_reviewed_live_rules_count_for_coverage():
+    import pytest
+
+    from semantica_agent.core.errors import AppError
+    from semantica_agent.modules.builds.document_policy import check_coverage
+
+    node = dict(id="metric:m", zone="C", file_path="metrics.yaml", sources=["doc"])
+    view = dict(
+        graph=[node],
+        evidence={},
+        reviews={"metrics.yaml": dict(anchors=[["doc", "v"]])},
+        quarantine={"table:other": ["lineage_only"], "metric:old": ["已废弃"]},
+        documents={"doc": {"version_id": "v"}},
+    )
+    check_coverage(view, view)
+    candidate = dict(
+        view, graph=[], evidence={"metric:m": node}, quarantine={"metric:m": ["expired"]}
+    )
+    with pytest.raises(AppError):
+        check_coverage(view, candidate)
+    with pytest.raises(AppError):
+        check_coverage(view, dict(view, graph=[]))

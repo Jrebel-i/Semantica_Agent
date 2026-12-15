@@ -117,6 +117,15 @@ def _publish(engine: Engine, job: ClaimedJob, version: str, inputs: dict, settin
                 raise AppError(
                     status_code=409, code="JOIN_REPORT_INVALID", message="关联证明失效，请重新构建"
                 )
+        transition = _transition(session, project, build, job, actor)
+        policy = inputs.get("a_policy", {})
+        if (build.document_mode, build.online_recall) != (
+            policy.get("mode", "bootstrap"),
+            policy.get("online_recall", True),
+        ):
+            raise AppError(
+                status_code=409, code="BUILD_INPUT_CHANGED", message="文档治理策略已变化"
+            )
         versions = inputs["index_config"]["services"]
         if versions:
             services = session.scalars(
@@ -159,7 +168,7 @@ def _publish(engine: Engine, job: ClaimedJob, version: str, inputs: dict, settin
         complete_covered(session, build)
         _record_audit(
             session,
-            action="build_published",
+            action="zone_a_policy_published" if transition else "build_published",
             outcome="success",
             request_id=job.job_id,
             actor_user_id=actor.user.user_id,
@@ -169,12 +178,28 @@ def _publish(engine: Engine, job: ClaimedJob, version: str, inputs: dict, settin
         )
 
 
+def _transition(session, project, build, job, actor):
+    policy = json.loads(build.manifest).get("a_policy", {})
+    if not policy.get("expected_release") or policy["expected_release"] != build.base_release:
+        return None
+    from .document_policy import PolicyChange, authorize, validate
+
+    authorize(actor, project.project_id)
+    if policy.pop("actor") != job.user_id:
+        raise ValueError("Unexpected policy actor")
+    change = PolicyChange.model_validate(policy)
+    validate(session, project, change)
+    return change
+
+
 def _check_inputs(session, settings, engine, project, job):
     build = session.get(Build, job.job_id)
     if current_id(session, job.project_id) != build.base_release:
         raise AppError(status_code=409, code="BUILD_BASE_CHANGED", message="生效基准已变化")
+    actor = resolve_job_actor(session, user_id=job.user_id, job_id=job.job_id)
+    transition = _transition(session, project, build, job, actor)
     manifest, delta = compile_manifest(
-        session, settings, engine, project, build.base_release, build.mode
+        session, settings, engine, project, build.base_release, build.mode, transition, job.user_id
     )
     if (
         (delta and delta["gate"] == "blocked")
@@ -249,6 +274,7 @@ def _execute_pg(engine, settings, job, version, project, inputs, previous, base_
     if previous:
         verify_release(engine, job.user_id, job.project_id, base_release, previous)
     builder = create_db_engine(settings.builder_database_url)
+    builder.update_execution_options(zone_a_root=settings.resolved_zone_a_snapshot_root)
     try:
         if (
             builder.url.host,

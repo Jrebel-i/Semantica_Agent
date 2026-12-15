@@ -220,11 +220,9 @@ def test_rejects_schema_violations_restricted_and_unavailable_tools(kb):
     assert "TOOL_UNAVAILABLE" in str(call(client, headers, "lookup_dim_values", keyword="测试"))
 
 
-def test_archive_switch_blocks_old_sessions_except_previously_issued_anchor(kb, monkeypatch):
+def test_archive_switch_blocks_old_sessions_except_previously_issued_anchor(kb):
     from test_build_incremental import execute, submit
     from test_document_snapshots import publish_version
-
-    from semantica_agent.modules.builds import sources
 
     client, settings = kb
     publish_version(client, settings)
@@ -232,16 +230,11 @@ def test_archive_switch_blocks_old_sessions_except_previously_issued_anchor(kb, 
     h, _ = account(client)
     headers = initialize(client, h)
     row = call(client, headers, query="初版")["structuredContent"]["a_zone_chunks"][0]
-    original = sources.compile_sources
+    from test_zone_a_policy import API, change, preview
 
-    def archived(*args, **kwargs):
-        inputs = original(*args, **kwargs)
-        inputs["a_policy"] = {"mode": "archived", "online_recall": False}
-        return inputs
-
-    # The policy management UI belongs to S04. Use the real builder and immutable release.
-    monkeypatch.setattr(sources, "compile_sources", archived)
-    execute(client, submit(client, "full"))
+    request = client.post(API, json=change(preview(client)))
+    assert request.status_code == 200, request.text
+    execute(client, request.json()["data"]["job_id"])
     for cli in (headers, initialize(client, h)):
         result = call(client, cli, query="初版")
         assert not result["structuredContent"]["a_zone_chunks"]

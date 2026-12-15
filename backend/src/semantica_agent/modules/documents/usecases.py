@@ -306,6 +306,9 @@ def _require_zone_a_project(session, project_id: str, *, require_writable: bool)
             message=f"Project '{project_id}' not found",
         )
     if require_writable:
+        from semantica_agent.modules.builds.document_policy import guard_write
+
+        guard_write(session, project_id)
         if project.status == "archived":
             raise AppError(
                 status_code=409,
@@ -721,6 +724,7 @@ def upload_zone_a_documents(
         sections_json = json.dumps([asdict(sec) for sec in parsed.sections], ensure_ascii=False)
 
         with session_factory() as session:
+            _require_zone_a_project(session, project_id, require_writable=True)
             _ensure_folder_chain(
                 session,
                 project_id=project_id,
@@ -845,6 +849,7 @@ def upload_zone_a_documents(
                 session.commit()
             except IntegrityError:
                 session.rollback()
+                _require_zone_a_project(session, project_id, require_writable=True)
                 dup_ver = session.scalar(
                     select(ZoneADocumentVersion).where(
                         ZoneADocumentVersion.doc_id == doc.doc_id,
@@ -1001,12 +1006,15 @@ def get_zone_a_document_detail(
     highlighted: HighlightedLineRange | None = None
     if section_id:
         sec_match = next((s for s in sections if s.section_id == section_id), None)
-        if sec_match is not None:
-            highlighted = HighlightedLineRange(
-                start_line=sec_match.start_line,
-                end_line=sec_match.end_line,
-                section_id=sec_match.section_id,
+        if sec_match is None or (not version_id and len(versions) > 1):
+            raise AppError(
+                status_code=422, code="DOC_INVALID_RANGE", message="请明确原文版本并核对章节"
             )
+        highlighted = HighlightedLineRange(
+            start_line=sec_match.start_line,
+            end_line=sec_match.end_line,
+            section_id=sec_match.section_id,
+        )
 
     if start_line is not None or end_line is not None:
         anchor = next((line for line in lines if line.line_no == start_line), None)
@@ -1462,6 +1470,7 @@ def execute_zone_a_migration_task(
         platform_sk = resolved_sk.secret
     except AppError as exc:
         with session_factory() as session:
+            _require_zone_a_project(session, project_id, require_writable=True)
             t_fail = session.get(ZoneAMigrationTask, task_id, with_for_update=True)
             if _completed(t_fail) or t_fail.attempt_count != attempt or t_fail.outstanding_call_id:
                 return _serialize_task(t_fail)
@@ -1484,6 +1493,7 @@ def execute_zone_a_migration_task(
 
     if not base_url:
         with session_factory() as session:
+            _require_zone_a_project(session, project_id, require_writable=True)
             t_fail = session.get(ZoneAMigrationTask, task_id, with_for_update=True)
             if _completed(t_fail) or t_fail.attempt_count != attempt or t_fail.outstanding_call_id:
                 return _serialize_task(t_fail)
@@ -1577,6 +1587,7 @@ def execute_zone_a_migration_task(
         generated_payload, raw_verify, warning_batches = batches.combine(results)
     except (DualModelCallError, Superseded) as exc:
         with session_factory() as session:
+            _require_zone_a_project(session, project_id, require_writable=True)
             row = session.get(ZoneAMigrationTask, task_id, with_for_update=True)
             if isinstance(exc, Superseded) or _completed(row) or row.attempt_count != attempt:
                 return _serialize_task(row)
@@ -1617,6 +1628,7 @@ def execute_zone_a_migration_task(
     final_status = str(audited["final_status"])
 
     with session_factory() as session:
+        _require_zone_a_project(session, project_id, require_writable=True)
         t_row = session.get(ZoneAMigrationTask, task_id, with_for_update=True)
         if _completed(t_row):
             return _serialize_task(t_row)
@@ -1735,7 +1747,7 @@ def confirm_zone_a_snapshot(
     require_permission(actor, "knowledge:assets", project_id=project_id)
     factory = create_session_factory(engine)
     with factory() as session:
-        _require_zone_a_project(session, project_id, require_writable=True)
+        _require_zone_a_project(session, project_id, require_writable=False)
         snapshots.verify_delivery(session, project_id, task_id, digest)
     with factory.begin() as session:
         if engine.dialect.name == "sqlite":

@@ -536,6 +536,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/builds/{project_id}/zone-a-policy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Zone A Preview */
+        get: operations["zone_a_preview_api_v1_builds__project_id__zone_a_policy_get"];
+        put?: never;
+        /** Change Policy */
+        post: operations["change_policy_api_v1_builds__project_id__zone_a_policy_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/chat/sessions": {
         parameters: {
             query?: never;
@@ -2641,6 +2659,18 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[PolicyPreview] */
+        ApiEnvelope_PolicyPreview_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["PolicyPreview"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[ProjectItem] */
         ApiEnvelope_ProjectItem_: {
             /** Code */
@@ -3305,6 +3335,8 @@ export interface components {
             chunk_total: number;
             /** Created At */
             created_at: string;
+            /** Document Mode */
+            document_mode?: ("bootstrap" | "continuous" | "frozen") | null;
             /** Failure */
             failure: string | null;
             /** Graph Count */
@@ -3317,6 +3349,8 @@ export interface components {
             job_id: string;
             /** Mode */
             mode: string;
+            /** Online Recall */
+            online_recall?: boolean | null;
             /** Release Id */
             release_id: string | null;
             /** Reused Chunks */
@@ -5689,6 +5723,74 @@ export interface components {
             /** Version */
             version: number;
         };
+        /** PolicyChange */
+        PolicyChange: {
+            /**
+             * Authorize Unfreeze
+             * @default false
+             */
+            authorize_unfreeze: boolean;
+            /** Expected Release */
+            expected_release: string;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "bootstrap" | "continuous" | "frozen";
+            /** Online Recall */
+            online_recall: boolean;
+            /** Preview Sha256 */
+            preview_sha256: string;
+            /** Reason */
+            reason: string;
+            /**
+             * Regression
+             * @default
+             */
+            regression: string;
+            /**
+             * Regression Differences
+             * @default 0
+             */
+            regression_differences: number;
+            /** Reviews */
+            reviews?: {
+                [key: string]: "covered" | "background";
+            };
+        };
+        /** PolicyPreview */
+        PolicyPreview: {
+            /** Blockers */
+            blockers: string[];
+            /** Documents */
+            documents: components["schemas"]["SourceReview"][];
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "bootstrap" | "continuous" | "frozen";
+            /** Online Recall */
+            online_recall: boolean;
+            /** Pending Mode */
+            pending_mode: ("bootstrap" | "continuous" | "frozen") | null;
+            /** Pending Reviews */
+            pending_reviews: number;
+            /** Pending Tasks */
+            pending_tasks: number;
+            /** Preview Sha256 */
+            preview_sha256: string;
+            /** Reason */
+            reason: string;
+            /**
+             * Recommended
+             * @enum {string}
+             */
+            recommended: "bootstrap" | "continuous" | "frozen";
+            /** Regression */
+            regression: string;
+            /** Release Id */
+            release_id: string;
+        };
         /**
          * ProbeModelCapabilityInput
          * @description Payload for POST /api/v1/admin/litellm/models/{model_id}/probe.
@@ -6054,12 +6156,22 @@ export interface components {
             b_version: string | null;
             /** C Commit */
             c_commit: string;
+            /**
+             * Document Mode
+             * @default bootstrap
+             */
+            document_mode: string;
             /** Graph Version */
             graph_version: string;
             /** Integrity */
             integrity?: ("verified" | "pending" | "failed") | null;
             /** Mapping Sha256 */
             mapping_sha256: string | null;
+            /**
+             * Online Recall
+             * @default true
+             */
+            online_recall: boolean;
             /** Release Id */
             release_id: string;
             /** Reused Chunks */
@@ -6590,6 +6702,17 @@ export interface components {
             project_id: string;
             /** Snapshot Ref */
             snapshot_ref: string;
+        };
+        /** SourceReview */
+        SourceReview: {
+            /** Evidence Refs */
+            evidence_refs: string[];
+            /** Filename */
+            filename: string;
+            /** Terms */
+            terms: string[];
+            /** Version Id */
+            version_id: string;
         };
         /**
          * SubmitJobInput
@@ -9437,6 +9560,72 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_RollbackPreview_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    zone_a_preview_api_v1_builds__project_id__zone_a_policy_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_PolicyPreview_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    change_policy_api_v1_builds__project_id__zone_a_policy_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PolicyChange"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_BuildItem_"];
                 };
             };
             /** @description Validation Error */

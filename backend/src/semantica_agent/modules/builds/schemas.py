@@ -14,6 +14,8 @@ class BuildInput(BaseModel):
 
 
 class BuildItem(BaseModel):
+    document_mode: Literal["bootstrap", "continuous", "frozen"] | None = None
+    online_recall: bool | None = None
     storage_backend: Literal["legacy", "postgresql"] | None = None
     integrity: Literal["verified", "pending", "failed"] | None = None
     job_id: str
@@ -73,6 +75,8 @@ class BuildPage(PaginatedData[BuildItem]):
 
 
 class ReleaseSummary(BaseModel):
+    document_mode: str = "bootstrap"
+    online_recall: bool = True
     storage_backend: Literal["legacy", "postgresql"] | None = None
     integrity: Literal["verified", "pending", "failed"] | None = None
     reused_chunks: int | None = None
