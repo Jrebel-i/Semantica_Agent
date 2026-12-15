@@ -1,0 +1,198 @@
+import {CaseImport} from './CaseImport';
+import {GoldForm} from './GoldForm';
+import type {Gold} from '../lib/caseGold';
+import {useEffect,useRef,useState} from 'react';
+import type {components} from '../api/schema.generated';
+import {apiRequest,RequestGenerationGuard,type ApiRequestOptions} from '../lib/apiClient';
+import {AccessibleModal} from './AccessibleModal';
+
+type Item=components['schemas']['CaseItem'];
+type Page=components['schemas']['PaginatedData_CaseItem_'];
+type Props={project:components['schemas']['ProjectItem'];onUnauthorized?:ApiRequestOptions['onUnauthorized']};
+type Action='approve'|'disable'|'enable'|'edit';
+const labels={pending_review:'待审未启用',approved:'已启用',disabled:'已停用'};
+const control='rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 disabled:opacity-50';
+const primary='rounded-lg bg-[var(--primary)] px-3 py-2 text-white disabled:opacity-50';
+
+export function CasePanel(props:Props){
+  return <CaseList key={props.project.project_id} {...props}/>;
+}
+
+function CaseList({project,onUnauthorized}:Props){
+  const base='/api/v1/eval/'+encodeURIComponent(project.project_id)+'/cases';
+  const writable=project.status==='active';
+  const warehouse=project.type==='warehouse';
+  const guard=useRef(new RequestGenerationGuard());
+  const [keyword,setKeyword]=useState('');
+  const [query,setQuery]=useState({page:'1',page_size:'20',keyword:'',status:''});
+  const [page,setPage]=useState<Page|null>(null);
+  const [item,setItem]=useState<Item|null>(null);
+  const [editing,setEditing]=useState(false);
+  const [creating,setCreating]=useState<'single'|'batch'|null>(null);
+  const [notice,setNotice]=useState('');
+  const [writing,setWriting]=useState(false);
+  const [loading,setLoading]=useState(true);
+  const [problem,setProblem]=useState('');
+  const [conflict,setConflict]=useState(false);
+  const missingGold=!item?.gold.expected_answer.trim() && !item?.gold.references?.length;
+  const filter=useRef<HTMLSelectElement>(null);
+
+  useEffect(()=>{
+    const requests=guard.current;
+    const {signal}=requests.next();
+    setPage(null);
+    setLoading(true);
+    setProblem('');
+    const params=new URLSearchParams(query);
+    if(!query.status) params.delete('status');
+    void apiRequest<Page>(base+'?'+params,{signal,onUnauthorized,cache:'no-store'}).then(res=>{
+      if(signal.aborted) return;
+      setLoading(false);
+      if([401,403].includes(res.httpStatus)) return setProblem('无权查看当前项目题库。');
+      if(!res.ok || !res.data || !Array.isArray(res.data.items) ||
+        res.data.items.some(row=>row.project_id!==project.project_id)){
+        return setProblem('题库加载失败，请刷新重试。');
+      }
+      if(!res.data.items.length && Number(query.page)>1 && res.data.total_pages<Number(query.page)){
+        return setQuery({...query,page:String(Math.max(1,res.data.total_pages))});
+      }
+      setPage(res.data);
+    });
+    return ()=>requests.abort();
+  },[query,base,onUnauthorized,project.project_id]);
+
+  useEffect(()=>{
+    // The dialog trigger may disappear when a write changes the filtered list.
+    if(notice) filter.current?.focus();
+  },[notice]);
+
+  function close(){
+    if(writing) return;
+    setItem(null);
+    setEditing(false);
+    setProblem('');
+    if(conflict){
+      setNotice('题库已请求刷新，请核对最新修订。');
+      setQuery({...query});
+    }
+    setConflict(false);
+  }
+
+  async function change(action:Action,gold?:Gold){
+    if(writing || !item || !writable || conflict) return;
+    setWriting(true);
+    setNotice('');
+    setProblem('');
+    const {signal}=guard.current.next();
+    const result=await apiRequest<Item>(base+'/'+encodeURIComponent(item.case_id),{
+      method:'PUT',body:{action,expected_revision:item.revision,gold},signal,onUnauthorized,cache:'no-store',
+    });
+    if(signal.aborted) return;
+    setWriting(false);
+    if([401,403].includes(result.httpStatus)){
+      setPage(null);
+      setItem(null);
+      setEditing(false);
+      return setProblem('无权操作当前项目题库。');
+    }
+    if([404,409].includes(result.httpStatus)){
+      setConflict(true);
+      return setProblem('题目版本已变化，请复制需要保留的内容，关闭后重新核对最新修订。');
+    }
+    if(result.httpStatus===422) return setProblem('请核对金标、引用和项目类型，移除敏感内容后再试。');
+    const row=result.data;
+    if(!result.ok || !row || row.project_id!==project.project_id || row.case_id!==item.case_id || row.revision<=item.revision){
+      return setProblem('操作未确认，请刷新题库核对。');
+    }
+    setEditing(false);
+    // A changed question may leave the search, and updated_at determines page order.
+    if(query.status || query.keyword || (page && page.total_pages>1)){
+      setItem(null);
+      setNotice('题目已更新，已保留原筛选条件。');
+      setQuery({...query});
+      return;
+    }
+    setItem(row);
+    setPage(current=>current && {...current,items:[row,...current.items.filter(old=>old.case_id!==row.case_id)]});
+  }
+
+  return <section className="space-y-3 text-sm [overflow-wrap:anywhere]">
+    <h2 className="text-base font-semibold">题库管理 · {project.name}</h2>
+    <p className="text-[var(--muted)]">新题待审、未运行，审定后启用。题库状态不代表评测结果，停用不影响历史报告。</p>
+    <form onSubmit={e=>{e.preventDefault();setQuery({...query,page:'1',keyword:keyword.trim()});}}>
+      <fieldset className="flex min-w-0 flex-wrap gap-2" disabled={writing}>
+        <input className={control+' min-w-0 grow'} type="search" aria-label="搜索题库" placeholder="搜索问题或题号"
+          value={keyword} maxLength={160} onChange={e=>setKeyword(e.target.value)}/>
+        <select ref={filter} className={control} aria-label="题目状态" value={query.status}
+          onChange={e=>setQuery({...query,page:'1',keyword:keyword.trim(),status:e.target.value})}>
+          <option value="">全部状态</option>
+          {Object.entries(labels).map(([key,label])=><option key={key} value={key}>{label}</option>)}
+        </select>
+        <button className={primary}>搜索</button>
+        <button className={control} type="button" onClick={()=>setQuery({...query})}>刷新题库</button>
+      </fieldset>
+    </form>
+    {notice && <p role="status">{notice}</p>}
+    {page && writable && <div className="flex flex-wrap gap-2">
+      <button className={primary} onClick={()=>{setCreating('single');setNotice('');}}>新增题目</button>
+      <button className={control} onClick={()=>{setCreating('batch');setNotice('');}}>批量导入</button>
+    </div>}
+    {creating && writable && <CaseImport base={base} project={project} batch={creating==='batch'}
+      onUnauthorized={onUnauthorized} onClose={()=>setCreating(null)}
+      onDenied={()=>{setPage(null);setCreating(null);setProblem('无权操作当前项目题库。');}}
+      onSaved={count=>{
+        setCreating(null);
+        setKeyword('');
+        setNotice('已新增 '+count+' 题，待审未启用。');
+        setQuery({...query,page:'1',keyword:'',status:''});
+      }}/>}
+    {loading && <p role="status">正在读取题库…</p>}
+    {!item && problem && <p role="alert">{problem}</p>}
+    {page && <>
+      {!page.items.length && <p role="status">没有符合条件的题目。</p>}
+      {page.items.map(row=><button key={row.case_id} className="flex w-full flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-4 text-left hover:bg-[var(--hover)]"
+        onClick={()=>{setItem(row);setNotice('');}}>
+        <span className="min-w-0">
+          <span className="text-xs text-[var(--muted)]">{row.case_id} · 修订 {row.revision} · {row.ticket_id?'工单 '+row.ticket_id:'人工录入'}</span>
+          <strong className="mt-1 block text-[15px]">{row.gold.question}</strong>
+        </span>
+        <span className="text-[var(--accent)]">{labels[row.status]} ›</span>
+      </button>)}
+      <div className="flex flex-wrap items-center gap-3 text-xs">
+        共 {page.total} 题{page.total_pages>0 && ' · 第 '+page.page+' / '+page.total_pages+' 页'}
+        <button className={control} disabled={page.page<=1} onClick={()=>setQuery({...query,page:String(page.page-1)})}>上一页</button>
+        <button className={control} disabled={page.page>=page.total_pages} onClick={()=>setQuery({...query,page:String(page.page+1)})}>下一页</button>
+      </div>
+    </>}
+    <AccessibleModal open={!!item} title="核对题目金标" maxWidthClass="max-w-2xl" onClose={close}>
+      {item && <section className="space-y-3 [overflow-wrap:anywhere]">
+        <p role="status">{item.case_id} · 修订 {item.revision} · {labels[item.status]} · {item.ticket_id?'来源工单 '+item.ticket_id:'人工录入'}</p>
+        {editing?<GoldForm gold={item.gold} warehouse={warehouse} disabled={writing || conflict} onSave={gold=>void change('edit',gold)}/>:<>
+        <h3 className="font-semibold">{item.gold.question}</h3>
+        <dl className="space-y-2 whitespace-pre-wrap">
+          <dt>期望回答</dt><dd>{item.gold.expected_answer || '未填写'}</dd>
+          <dt>期望引用</dt><dd>{item.gold.references?.join('\n') || '未填写'}</dd>
+          <dt>可接受澄清</dt><dd>{item.gold.clarifications?.join('\n') || '未填写'}</dd>
+          {warehouse && item.gold.gold_sql && <>
+            <dt>{item.gold.dialect} 金标 SQL</dt><dd><code>{item.gold.gold_sql}</code></dd>
+            {item.gold.comparison && <>
+              <dt>结果比较</dt><dd>{item.gold.comparison.columns.join('、')} · {item.gold.comparison.ordered?'按顺序':'忽略顺序'} · 容差 {item.gold.comparison.tolerance}</dd>
+            </>}
+          </>}
+        </dl>
+        <p className="text-xs text-[var(--muted)]">更新于 {item.updated_at}</p>
+        {item.reviewer_id && <p>审定人 {item.reviewer_id} · {item.reviewed_at}</p>}
+
+        {item.status==='pending_review' && missingGold && <p>请先补充期望回答或引用，再审定。</p>}
+        {writable && <fieldset className="flex min-w-0 flex-wrap gap-2" disabled={writing || conflict}>
+          <button className={control} onClick={()=>setEditing(true)}>编辑金标</button>
+          {item.status==='pending_review' && <button className={primary} disabled={missingGold} onClick={()=>void change('approve')}>审定并启用</button>}
+          {item.status==='approved' && <button className={control} onClick={()=>void change('disable')}>停用</button>}
+          {item.status==='disabled' && <button className={primary} onClick={()=>void change('enable')}>重新启用</button>}
+        </fieldset>}
+        </>}
+        {problem && <p role="alert">{problem}</p>}
+      </section>}
+    </AccessibleModal>
+  </section>;
+}

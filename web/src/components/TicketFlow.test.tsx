@@ -18,17 +18,17 @@ function reply(data:unknown,status=200){
 function page(items:unknown[]){
   return reply({items,page:1,page_size:20,total:items.length,total_pages:items.length?1:0});
 }
-function start(handler:(path:string,init:RequestInit)=>Response|Promise<Response>,pid='proj_dw',permissions=['eval:manage','distill:manage']){
+function start(handler:(path:string,init:RequestInit)=>Response|Promise<Response>,pid='proj_dw',permissions=['eval:manage','distill:manage'],view='tickets'){
   const projects=[project,knowledge];
   window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY,'test');
-  window.history.pushState({},'','/p/'+pid+'/tickets');
+  window.history.pushState({},'','/p/'+pid+'/'+view);
   vi.stubGlobal('fetch',vi.fn(async(path:string,init:RequestInit)=>{
     if(path.endsWith('/auth/session')) return reply({
       session_id:'login',user:{user_id:'u1',display_name:'成员',status:'active',permissions},
       authorized_projects:projects.map(p=>({...p,effective_permissions:permissions})),credential_status:{},
     });
     if(path.endsWith('/projects')) return reply({items:projects,total:2});
-    if(path.startsWith('/api/v1/tickets/')) return handler(path,init);
+    if(path.startsWith('/api/v1/tickets/') || path.startsWith('/api/v1/eval/') || path.endsWith('/warehouse-overview')) return handler(path,init);
     return reply({ready:true,build_id:'test'});
   }));
   const user=userEvent.setup();
@@ -66,7 +66,7 @@ it('groups tickets by recorded day and separates approval, pending evaluation an
   expect(await navigator.clipboard.readText()).toBe(ticket.verified_sql);
   await user.dblClick(screen.getByText('审定并允许召回'));
   await user.click(await screen.findByText('转为评测题'));
-  expect(await screen.findByText(/case1 · 待审未启用/)).toBeVisible();
+  expect(await screen.findByText(/case1 · 转入时待审未启用/)).toBeVisible();
   await user.click(screen.getByText('转入演化'));
   expect(await screen.findByText(/evo1 · 待处理/)).toBeVisible();
   expect(screen.queryByText('转为评测题')).toBeNull();
@@ -190,4 +190,12 @@ it('returns focus to the approved filter after removal without promising recall'
   await user.click(screen.getByText('确认移除'));
   expect(await screen.findByText('没有符合条件的工单。')).toBeVisible();
   expect(filter).toHaveFocus();
+});
+
+it.each([true,false])('loads only the case bank for an authorized evaluator %s',async allowed=>{
+  const paths:string[]=[];
+  start(path=>{paths.push(path);return page([]);},'proj_dw',allowed?['eval:manage']:['distill:manage'],'evaluation');
+  if(allowed) expect(await screen.findByText('没有符合条件的题目。')).toBeVisible();
+  else expect(await screen.findByText(/无权访问「效果评估」/)).toBeVisible();
+  expect(paths).toEqual(allowed?['/api/v1/eval/proj_dw/cases?page=1&page_size=20&keyword=']:[]);
 });

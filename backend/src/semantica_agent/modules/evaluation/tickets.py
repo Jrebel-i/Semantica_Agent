@@ -3,7 +3,7 @@
 import re
 from uuid import uuid4
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 
 from semantica_agent.core.errors import AppError
 from semantica_agent.modules.chat.models import ChatEvent, ChatRun, ChatSession
@@ -30,6 +30,8 @@ def invalid():
 
 
 def authorize(db, uid, pid, permission, *, write=True):
+    if write and db.get_bind().dialect.name == "sqlite":
+        db.execute(update(Project).where(Project.project_id == pid).values(status=Project.status))
     project = db.get(Project, pid, with_for_update=write)
     actor = resolve_job_actor(db, user_id=uid, job_id="ticket")
     require_permission(actor, permission, project_id=pid)
@@ -223,4 +225,8 @@ def review(db, uid, pid, key, action):
                 )
             )
             setattr(row, field, ref)
+            if action == "evaluation":
+                from .cases import promote
+
+                promote(db, project, uid, row)
     return row

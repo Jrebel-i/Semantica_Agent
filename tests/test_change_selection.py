@@ -169,3 +169,14 @@ def test_scan_consumers_and_contract():
     assert {"tests/test_distillation_scans.py", "tests/test_conversation_sources.py",
             "tests/test_chat_pg.py", "tests/test_sql_history.py"} <= plan.backend
     assert {"src/components/FeedbackScan.test.tsx", "src/lib/feedbackScan.test.ts"} <= plan.web
+
+
+def test_eval_cases_cover_review_and_promotion():
+    plan = select_tests([
+        "backend/src/semantica_agent/modules/evaluation/case_router.py",
+        "web/src/components/GoldForm.tsx",
+    ])
+    assert plan.contract and plan.parallel
+    assert {"tests/test_eval_cases.py", "tests/test_eval_gold.py",
+            "tests/test_tickets.py", "tests/test_chat_pg.py"} <= plan.backend
+    assert {"src/components/CasePanel.test.tsx", "src/lib/caseGold.test.ts"} <= plan.web

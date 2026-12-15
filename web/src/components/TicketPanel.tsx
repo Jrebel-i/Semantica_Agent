@@ -133,7 +133,7 @@ export function TicketPanel({project,canEvolve,onUnauthorized}:Props){
               </div>
               {project.type==='warehouse' && <TicketSql ticket={row}/>}
               <div role="status" className="text-[var(--muted)]">
-                {row.case_id && <p>评测题 {row.case_id} · 待审未启用</p>}
+                {row.case_id && <p>评测题 {row.case_id} · 转入时待审未启用，当前状态请到题库核对。</p>}
                 {row.evolution_id && <p>演化 {row.evolution_id} · 待处理</p>}
               </div>
               {project.status==='active' && <fieldset disabled={writing} className="flex min-w-0 flex-wrap gap-2">

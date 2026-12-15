@@ -1,3 +1,4 @@
+import {CasePanel} from './CasePanel';
 import {TicketPanel} from './TicketPanel';
 import {
   CheckCircle2,
@@ -131,7 +132,7 @@ export function WorkbenchView({
     }
   }, [canManageProjects, govTab]);
 
-  const skipOverview = route.view === 'tickets' || route.view === 'retrieval' || (route.view === 'builds' && route.subView !== 'dtb-pull');
+  const skipOverview = route.view === 'evaluation' || route.view === 'tickets' || route.view === 'retrieval' || (route.view === 'builds' && route.subView !== 'dtb-pull');
   useEffect(() => {
     // Always clear previous project's warehouse binding detail immediately upon switching.
     setWarehouseOverview(null);
@@ -312,6 +313,10 @@ export function WorkbenchView({
             </div>
           </div>
         </section>
+      ) : route.view === 'evaluation' ? (
+        activeProject && session && activeProject.project_id === route.projectId ? (
+          <CasePanel project={activeProject} key={draftScope} onUnauthorized={onUnauthorized} />
+        ) : <p>请选择项目查看评测题库。</p>
       ) : route.view === 'tickets' ? (
         activeProject && session && activeProject.project_id === route.projectId ? (
           <TicketPanel project={activeProject} key={draftScope} onUnauthorized={onUnauthorized}

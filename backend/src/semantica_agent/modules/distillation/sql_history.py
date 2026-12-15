@@ -4,7 +4,6 @@ import re
 import unicodedata
 from dataclasses import dataclass
 
-import sqlglot
 from sqlglot import exp
 from sqlglot.errors import SqlglotError
 
@@ -12,6 +11,7 @@ from semantica_agent.core.errors import AppError
 from semantica_agent.modules.documents.parser import ParsedLine, scan_sensitive_content
 from semantica_agent.modules.query.grain import check_grain
 from semantica_agent.modules.query.mapping import check_mapping
+from semantica_agent.modules.query.offline import check_tokens
 from semantica_agent.modules.query.syntax import analyze, parse_readonly
 from semantica_agent.modules.warehouse.lineage_parser import redact_sql_and_extract_literals
 
@@ -47,17 +47,6 @@ def _pattern(tree, analysis):
     return digest(sorted(analysis.tables), shape), list(fields)
 
 
-# Some non-query commands trigger a parser warning containing the input. Reject
-# these tokens before S09 parsing, including nested commands and second statements.
-_QUERY_TOKENS = frozenset(
-    """
-SELECT WITH ALIAS DISTINCT VAR IDENTIFIER L_PAREN R_PAREN DOT COMMA STAR
-FROM JOIN LEFT OUTER INNER ON WHERE GROUP_BY HAVING ORDER_BY ASC DESC LIMIT
-STRING NUMBER TRUE FALSE NULL IS BETWEEN IN LIKE AND OR NOT EQ NEQ LT LTE GT GTE
-PLUS DASH SLASH MOD CASE WHEN THEN ELSE END IF CAST AS DATE TIMESTAMP BOOLEAN
-INT BIGINT SMALLINT FLOAT DOUBLE DECIMAL VARCHAR CHAR EXISTS
-""".split()
-)
 _SENSITIVE = re.compile(
     r"(?i)@|https?://|\d{11,}|bearer|token|authorization|credential|secret|passwd|password|"
     r"(?:api|access|private)[_ -]?key|密钥|密码|身份证|手机号|邮箱|凭据|"
@@ -80,15 +69,7 @@ def _parse(sql, dialect):
         or redact_sql_and_extract_literals(text)[1]
     ):
         raise ValueError
-    tokens = sqlglot.tokenize(sql, read=dialect.lower())
-    if tokens and tokens[-1].token_type.name == "SEMICOLON":
-        tokens.pop()
-    if (
-        not tokens
-        or tokens[0].token_type.name not in {"SELECT", "WITH"}
-        or any(t.token_type.name not in _QUERY_TOKENS for t in tokens)
-    ):
-        raise ValueError
+    check_tokens(sql, dialect)
     tree = parse_readonly(sql, dialect)
     for node in tree.find_all(exp.Identifier):
         if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]{0,119}", node.name) or re.search(

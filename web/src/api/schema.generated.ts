@@ -1110,6 +1110,41 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/eval/{project_id}/cases": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Cases */
+        get: operations["list_cases_api_v1_eval__project_id__cases_get"];
+        put?: never;
+        /** Import Cases */
+        post: operations["import_cases_api_v1_eval__project_id__cases_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/eval/{project_id}/cases/{case_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Change Case */
+        put: operations["change_case_api_v1_eval__project_id__cases__case_id__put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/iam/dingtalk-grants": {
         parameters: {
             query?: never;
@@ -2647,6 +2682,18 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[CaseItem] */
+        ApiEnvelope_CaseItem_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["CaseItem"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[ChangeAdminPasswordData] */
         ApiEnvelope_ChangeAdminPasswordData_: {
             /** Code */
@@ -3031,6 +3078,18 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[PaginatedData[CaseItem]] */
+        ApiEnvelope_PaginatedData_CaseItem__: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["PaginatedData_CaseItem_"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[PaginatedData[ChatSessionItem]] */
         ApiEnvelope_PaginatedData_ChatSessionItem__: {
             /** Code */
@@ -3252,6 +3311,18 @@ export interface components {
             /** Code */
             code: string;
             data?: components["schemas"]["RecoverySummary"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[Report] */
+        ApiEnvelope_Report_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["Report"] | null;
             /** Message */
             message: string;
             /** Request Id */
@@ -3765,6 +3836,13 @@ export interface components {
             /** Size Bytes */
             size_bytes: number;
         };
+        /** Batch */
+        Batch: {
+            /** Items */
+            items: unknown[];
+            /** Preview */
+            preview: boolean;
+        };
         /**
          * BatchFileSummaryModel
          * @description Summary of one canonicalized batch entry with per-file baseline.
@@ -4040,6 +4118,48 @@ export interface components {
             /** Total Pages */
             total_pages: number;
         };
+        /** CaseItem */
+        CaseItem: {
+            /** Case Id */
+            case_id: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            gold: components["schemas"]["Gold"];
+            /** Project Id */
+            project_id: string;
+            /** Reviewed At */
+            reviewed_at: string | null;
+            /** Reviewer Id */
+            reviewer_id: string | null;
+            /** Revision */
+            revision: number;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "pending_review" | "approved" | "disabled";
+            /** Ticket Id */
+            ticket_id: string | null;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+        };
+        /** Change */
+        Change: {
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "edit" | "approve" | "enable" | "disable";
+            /** Expected Revision */
+            expected_revision: number;
+            gold?: components["schemas"]["Gold"] | null;
+        };
         /**
          * ChangeAdminPasswordData
          * @description Response payload confirming admin password change and old session revocation.
@@ -4166,6 +4286,15 @@ export interface components {
             proposal_id: string;
             /** Revision */
             revision: number;
+        };
+        /** Comparison */
+        Comparison: {
+            /** Columns */
+            columns: string[];
+            /** Ordered */
+            ordered: boolean;
+            /** Tolerance */
+            tolerance: number;
         };
         /** ConfirmSnapshot */
         ConfirmSnapshot: {
@@ -5568,6 +5697,25 @@ export interface components {
             /** Yaml Content */
             yaml_content?: string | null;
         };
+        /** Gold */
+        Gold: {
+            /** Clarifications */
+            clarifications?: string[];
+            comparison?: components["schemas"]["Comparison"] | null;
+            /** Dialect */
+            dialect?: ("Doris" | "Presto") | null;
+            /**
+             * Expected Answer
+             * @default
+             */
+            expected_answer: string;
+            /** Gold Sql */
+            gold_sql?: string | null;
+            /** Question */
+            question: string;
+            /** References */
+            references?: string[];
+        };
         /**
          * GrantUserAccessInput
          * @description Payload for POST /api/v1/iam/dingtalk-grants.
@@ -6178,6 +6326,19 @@ export interface components {
             target_version: string;
             /** Validator */
             validator: string;
+        };
+        /** PaginatedData[CaseItem] */
+        PaginatedData_CaseItem_: {
+            /** Items */
+            items: components["schemas"]["CaseItem"][];
+            /** Page */
+            page: number;
+            /** Page Size */
+            page_size: number;
+            /** Total */
+            total: number;
+            /** Total Pages */
+            total_pages: number;
         };
         /** PaginatedData[ChatSessionItem] */
         PaginatedData_ChatSessionItem_: {
@@ -7061,6 +7222,15 @@ export interface components {
             /** Expected Revision */
             expected_revision?: number | null;
         };
+        /** Report */
+        Report: {
+            /** Errors */
+            errors: components["schemas"]["RowError"][];
+            /** Items */
+            items: components["schemas"]["CaseItem"][];
+            /** Valid Count */
+            valid_count: number;
+        };
         /**
          * ResumeDtbPullBatchInput
          * @description Payload for POST /api/v1/builds/{project_id}/dtb-pull/batches/{batch_id}/resume.
@@ -7190,6 +7360,13 @@ export interface components {
             run_id?: string | null;
             /** Target Key Version */
             target_key_version?: string | null;
+        };
+        /** RowError */
+        RowError: {
+            /** Message */
+            message: string;
+            /** Row */
+            row: number;
         };
         /** RunEvent */
         RunEvent: {
@@ -12070,6 +12247,113 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_list_ScanReport__"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_cases_api_v1_eval__project_id__cases_get: {
+        parameters: {
+            query?: {
+                page?: number;
+                page_size?: number;
+                keyword?: string;
+                status?: ("pending_review" | "approved" | "disabled") | null;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_PaginatedData_CaseItem__"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    import_cases_api_v1_eval__project_id__cases_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Batch"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_Report_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    change_case_api_v1_eval__project_id__cases__case_id__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                case_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Change"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_CaseItem_"];
                 };
             };
             /** @description Validation Error */

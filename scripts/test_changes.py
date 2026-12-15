@@ -18,7 +18,7 @@ WEB = ROOT / "web"
 # Include consumers with behavior that a direct import graph would miss (HTTP, jobs, etc.).
 BACKEND = {
     "projects": "projects project_pg postgres_projects pg_* migrations auth rbac build* retrieval*",
-    "query": "cli_clarifications chat_clarifications chat_choices sample_* query_* project_mcp pg_mcp join_proofs chat_sessions",
+    "query": "sql_history eval_gold cli_clarifications chat_clarifications chat_choices sample_* query_* project_mcp pg_mcp join_proofs chat_sessions",
     "mcp": (
         "cli_clarifications chat_clarifications chat_choices ticket* feedback* query_* project_mcp mcp_metadata pg_mcp pg_retention service_accounts "
         "retrieval* build_sources spa_deeplinks"
@@ -46,7 +46,7 @@ BACKEND = {
         "mapping_ledger build*"
     ),
     "chat": "cli_clarifications runner_turns claude_cli codex_cli cli_bridge chat* ticket* feedback* personal_* model_gateway migrations",
-    "evaluation": "ticket* chat_runs chat_pg project_mcp pg_mcp query_plans migrations",
+    "evaluation": "eval_* ticket* chat_runs chat_pg project_mcp pg_mcp query_plans migrations",
     "workspace": "chat* workspace personal_* model_gateway service_accounts credentials",
     "operations": "runner_turns operations_* agent_runners_* personal_model_pool document_migration build*",
     "jobs": "jobs feedback* document_migration zone_c_git_commit system_events build*",
@@ -60,7 +60,7 @@ FRONTEND = {
     "zonea documents": "ZoneA DistillationMultifile",
     "zonec semantics mapping": "ZoneC MappingLedger DistillationGit semanticsApi",
     "distillation joinevidence feedback": "FeedbackPanel FeedbackScan feedbackScan Distillation MappingLedger",
-    "ticket": "TicketFlow ChatSessionsFlow chatRun WorkbenchShell",
+    "case goldform ticket": "CasePanel caseGold TicketFlow ChatSessionsFlow chatRun WorkbenchShell",
     "chat usechat useattachments clarification cliclarification": (
         "ChatSessionsFlow Personal WorkbenchShell chatRun sseParser "
         "apiClient"

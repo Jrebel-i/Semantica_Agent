@@ -167,7 +167,21 @@ def _check_ticket_scope(client, reader, pid, release_id, path, message_id):
         assert db.scalar(select(Recall)).ticket_id == first
         with pytest.raises(DBAPIError):
             db.execute(update(Recall).values(project_id="other"))
+    cases = "/api/v1/eval/" + pid + "/cases"
+    with ThreadPoolExecutor(2) as pool:
+        both = [pool.submit(client.post, endpoint + "/promote-to-eval") for _ in range(2)]
+        ids = [data(t.result())["case_id"] for t in both]
+        (item,) = data(client.get(cases))["items"]
+        assert ids == [item["case_id"]] * 2
+        both = [
+            pool.submit(
+                client.put, cases + "/" + ids[0], json=dict(action="approve", expected_revision=1)
+            )
+            for _ in range(2)
+        ]
+        assert sorted(t.result().status_code for t in both) == [200, 409]
     data(client.delete(endpoint))
+    assert data(client.get(cases))["items"][0]["revision"] == 2
     assert not examples()
     assert client.delete(url, headers=h).is_success
 
