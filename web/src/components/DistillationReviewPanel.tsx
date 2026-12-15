@@ -25,7 +25,8 @@ import {
   type EvidenceConflictInput,
   type PendingVerificationItemInput,
 } from '../lib/distillationApi';
-import { commitApprovedRevision, reconcileZoneCCommit } from '../lib/semanticsApi';
+import { JointRevision, ScenarioDelivery } from './ScenarioReview';
+import { commitApprovedRevision, reconcileZoneCCommit, type BatchChange } from '../lib/semanticsApi';
 import { AccessibleModal } from './AccessibleModal';
 import {
   EvidenceConflictsTab,
@@ -146,6 +147,7 @@ export function DistillationReviewPanel({
   const [newNewField, setNewNewField] = useState<string>('');
 
   const queueGuardRef = useRef(new RequestGenerationGuard());
+  const patchGuardRef = useRef(new RequestGenerationGuard());
   const detailGuardRef = useRef(new RequestGenerationGuard());
   const prevProjectRef = useRef<string>(project.project_id);
 
@@ -173,12 +175,47 @@ export function DistillationReviewPanel({
 
   useEffect(() => {
     const qGuard = queueGuardRef.current;
+    const pGuard = patchGuardRef.current;
     const dGuard = detailGuardRef.current;
     return () => {
       qGuard.abort();
+      pGuard.abort();
       dGuard.abort();
     };
   }, []);
+
+  useEffect(() => {
+    patchGuardRef.current.abort();
+    setSubmitting(false);
+  }, [project.project_id, selectedId]);
+
+  const denyReview = useCallback((result: ApiResult<unknown>) => {
+    patchGuardRef.current.abort();
+    detailGuardRef.current.abort();
+    queueGuardRef.current.abort();
+    setSubmitting(false);
+    setListLoading(false);
+    setDetailLoading(false);
+    setDetail(null);
+    setInspectedRevision(null);
+    setSelection(null);
+    setItems([]);
+    setEditedYamls({});
+    setFormBuffers({});
+    setReviewComment('');
+    setSummaryNote('');
+    setConflictsDraft([]);
+    setPendingDraft([]);
+    setRationaleDraft('');
+    setClarificationDraft({});
+    setActionNotice(null);
+    setActionError(null);
+    setListError(toErrorState(result));
+    if (result.httpStatus === 401) {
+      const { code, message, requestId } = result;
+      onUnauthorized?.({ code, message, requestId });
+    }
+  }, [onUnauthorized]);
 
   const syncDraftBuffers = useCallback((loaded: DistillationProposalDetail) => {
     const yamlMap: Record<string, string> = {};
@@ -220,9 +257,7 @@ export function DistillationReviewPanel({
         return;
       }
       if (!res.ok || !res.data) {
-        if (res.httpStatus === 401 && onUnauthorized) {
-          onUnauthorized({ code: res.code, message: res.message, requestId: res.requestId });
-        }
+        if (res.httpStatus === 401 || res.httpStatus === 403) return denyReview(res);
         setListError(toErrorState(res));
         setItems([]);
         setListLoading(false);
@@ -245,7 +280,7 @@ export function DistillationReviewPanel({
         return firstId ? { projectId: project.project_id, proposalId: firstId } : null;
       });
     },
-    [onUnauthorized, project.project_id, sourceFilter, statusFilter],
+    [denyReview, project.project_id, sourceFilter, statusFilter],
   );
 
   const loadDetail = useCallback(
@@ -260,16 +295,14 @@ export function DistillationReviewPanel({
       }
       setDetailLoading(false);
       if (!res.ok || !res.data) {
-        if (res.httpStatus === 401 && onUnauthorized) {
-          onUnauthorized({ code: res.code, message: res.message, requestId: res.requestId });
-        }
+        if (res.httpStatus === 401 || res.httpStatus === 403) return denyReview(res);
         setActionError(toErrorState(res));
         return;
       }
       setDetail(res.data);
       syncDraftBuffers(res.data);
     },
-    [onUnauthorized, project.project_id, syncDraftBuffers],
+    [denyReview, project.project_id, syncDraftBuffers],
   );
 
   useEffect(() => {
@@ -303,7 +336,7 @@ export function DistillationReviewPanel({
     setInspectedRevision(res.data);
   };
 
-  const submitPatchDraft = async (includeFileEdits: boolean) => {
+  const submitPatchDraft = async (includeFileEdits: boolean, joint?:BatchChange[], digest?:string) => {
     if (!detail) return;
     setSubmitting(true);
     setActionError(null);
@@ -312,6 +345,7 @@ export function DistillationReviewPanel({
 
     const filePayloads = includeFileEdits
       ? detail.files.map((f) => {
+          if (f.operation === 'delete') return {file_path:f.file_path,operation:'delete' as const};
           const editedYaml = editedYamls[f.file_path];
           const formBuf = formBuffers[f.file_path];
           if (editMode === 'form' && formBuf) {
@@ -342,6 +376,7 @@ export function DistillationReviewPanel({
       Object.entries(clarificationDraft).filter(([, val]) => val.trim() !== ''),
     );
 
+    const { signal } = patchGuardRef.current.next();
     const res = await patchDistillationDraft(project.project_id, detail.proposal_id, {
       expected_revision: detail.current_revision,
       summary_note:
@@ -351,18 +386,18 @@ export function DistillationReviewPanel({
             ? 'Form revision update'
             : 'YAML revision update'
           : 'Evidence & conflict resolution update'),
-      files: filePayloads,
+      files: joint ?? filePayloads,
+      preview_manifest_sha256:digest,
       conflicts: conflictsDraft as EvidenceConflictInput[],
       pending_items: pendingDraft as PendingVerificationItemInput[],
       clarifications: cleanedClarifications,
       decision_rationale: rationaleDraft,
-    });
+    }, signal);
+    if (signal.aborted) return;
     setSubmitting(false);
 
     if (!res.ok || !res.data) {
-      if (res.httpStatus === 401 && onUnauthorized) {
-        onUnauthorized({ code: res.code, message: res.message, requestId: res.requestId });
-      }
+      if (res.httpStatus === 401 || res.httpStatus === 403) return denyReview(res);
       setActionError(toErrorState(res));
       if (res.httpStatus === 409 && res.code === 'REVISION_CONFLICT') {
         setConflictStale(true);
@@ -814,6 +849,7 @@ export function DistillationReviewPanel({
                   </div>
                 </div>
 
+                {!isHistoricalView && <ScenarioDelivery detail={detail} refresh={()=>void loadDetail(detail.proposal_id)} />}
                 {/* 4 Detail Tabs */}
                 <div
                   role="tablist"
@@ -860,25 +896,15 @@ export function DistillationReviewPanel({
                     onReconcileCommit={() => void handleReconcileCommit()}
                     refreshProofs={() => void loadDetail(detail.proposal_id)}
                     onProofDenied={result => {
-                      detailGuardRef.current.abort();
-                      queueGuardRef.current.abort();
-                      setDetail(null);
-                      setInspectedRevision(null);
-                      setSelection(null);
-                      setItems([]);
-                      setListError(toErrorState(result));
-                      if (result.httpStatus === 401) {
-                        const { code, message, requestId } = result;
-                        onUnauthorized?.({ code, message, requestId });
-                      } else {
-                        void loadQueue();
-                      }
+                      denyReview(result);
+                      if (result.httpStatus === 403) void loadQueue();
                     }}
                     submitting={submitting}
                     onInspectRevision={(rev) => void handleInspectRevision(rev)}
                     onReturnToCurrent={() => setInspectedRevision(null)}
                   />
                 ) : activeTab === 'files' ? (
+                  <>
                   <FilesDiffTab
                     files={activeView.files}
                     selectedFileIndex={selectedFileIndex}
@@ -906,6 +932,10 @@ export function DistillationReviewPanel({
                     submitting={submitting}
                     readOnly={isHistoricalView}
                   />
+                  {!isHistoricalView && detail.source==='manual' && editMode==='yaml' &&
+                    <JointRevision key={detail.project_id+':'+detail.proposal_id+':'+detail.current_revision} detail={detail}
+                      onDenied={denyReview} edits={editedYamls} busy={submitting} submit={(files,digest)=>void submitPatchDraft(true,files,digest)} />}
+                  </>
                 ) : activeTab === 'evidence' ? (
                   <EvidenceConflictsTab
                     evidenceRefs={activeView.evidence_refs ?? []}

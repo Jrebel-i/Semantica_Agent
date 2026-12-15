@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import {
-  createZoneCDraft, fetchScenarioEditor, validateZoneCDraft,
+  createZoneCDraft, fetchScenarioEditor, validateZoneCDraft, previewRevision, type BatchPreview, type BatchChange,
   type ScenarioEditorData, type ScenarioSelection, type ZoneCDraftSummary,
 } from '../lib/semanticsApi';
+import { RevisionPreview } from './ScenarioReview';
 import { AccessibleModal } from './AccessibleModal';
 import { button, field, ScenarioForm, type Entry, type Manifest } from './ScenarioForm';
 
@@ -33,6 +34,7 @@ export function ScenarioEditor(props: Props) {
   const [dirty,setDirty] = useState(false);
   const [formChanged,setFormChanged] = useState(false);
   const [busy,setBusy] = useState(false);
+  const [preview,setPreview] = useState<{deleting:boolean; data:BatchPreview}>();
   const [message,setMessage] = useState('');
   const [error,setError] = useState('');
   const [conflict,setConflict] = useState<Partial<ZoneCDraftSummary>>();
@@ -138,9 +140,9 @@ export function ScenarioEditor(props: Props) {
     return next;
   }
 
-  async function save(deleting = false) {
+  async function save(deleting = false, confirmed = false) {
     if (!data || data.stale || busy) return;
-    if (deleting && !window.confirm('提交删除场景申请？未保存修改将丢弃，引用的指标、概念和文档会保留。')) return;
+    if (deleting && !confirmed && !window.confirm('提交删除场景申请？未保存修改将丢弃，引用的指标、概念和文档会保留。')) return;
     const controller = active.current;
     let ref = data.scenario_ref || entry.ref;
     if (!deleting && source && !locked) {
@@ -152,6 +154,28 @@ export function ScenarioEditor(props: Props) {
     const operation = deleting ? 'delete' : data.operation === 'create' ? 'create' : 'update';
     setBusy(true);
     setMessage('');
+    if (!confirmed) {
+      const file:BatchChange={file_path:path,operation};
+      if (deleting) {
+        const original=data.structured_doc as Manifest;
+        const remaining=original.scenarios.filter(s=>s.ref!==ref);
+        if (remaining.length) {
+          file.operation='update';
+          file.structured_doc={...original,scenarios:remaining};
+        }
+      } else if (source || (!formChanged && yaml)) file.yaml_content=yaml;
+      else file.structured_doc=doc;
+      const checked=await previewRevision(projectId,[file],data.a_snapshot_ref,controller?.signal);
+      if (controller?.signal.aborted) return;
+      setBusy(false);
+      if (checked.kind === 'unauthorized') onUnauthorized?.(checked);
+      if (!checked.ok || !checked.data) return setError(checked.message);
+      if (checked.data.base_c_commit !== data.base_commit) return setError('基准已变化，请刷新目录');
+      setError('');
+      setPreview({data:checked.data,deleting});
+      return;
+    }
+    setPreview(undefined);
     const res = await createZoneCDraft(projectId, {
       filePath:path, baseCommit:data.base_commit, operation,
       scenario:{scenario_ref:ref,proposal_id:data.proposal_id,expected_revision:data.revision,a_snapshot_ref:data.a_snapshot_ref},
@@ -181,7 +205,7 @@ export function ScenarioEditor(props: Props) {
     {data && <p className="my-3 break-all text-xs text-[var(--muted)]">基准 {data.base_commit} · 修订 {data.revision} · 保存不会提交或发布</p>}
     {data?.stale && <p role="alert">基准已变化，此稿仅供查看。请按最新提交重新编辑。</p>}
     {removed && <p>该场景已申请删除，等待人工审校。</p>}
-    {data && !removed && <fieldset disabled={busy || data.stale} className="min-w-0 space-y-4">
+    {data && !removed && <fieldset disabled={busy || data.stale || !!preview} className="min-w-0 space-y-4">
       <label className="block">场景文件
         <input className={field} value={path} disabled={locked} placeholder="scenarios/air/adp.yaml"
           onChange={e => { modify(); setPath(e.target.value); }} />
@@ -198,6 +222,12 @@ export function ScenarioEditor(props: Props) {
         {data.operation === 'update' && <button className={button} onClick={() => void save(true)}>申请删除场景</button>}
       </div>
     </fieldset>}
+    {preview && <div>
+      <RevisionPreview data={preview.data} />
+      <button className={button} disabled={busy} onClick={()=>setPreview(undefined)}>返回修改</button>
+      {preview.data.valid && <button className={button} disabled={busy} onClick={()=>void save(preview.deleting,true)}>确认送审</button>}
+    </div>}
+    {message && <p className="break-all text-xs">在知识审校中选择手工变更，查看 {data?.proposal_id}</p>}
     {busy && <p role="status">处理中…</p>}
     {message && <p role="status" className="mt-3 text-[var(--accent)]">{message}</p>}
     {error && <p role="alert" className="mt-3 whitespace-pre-wrap text-red-700 dark:text-red-300">{error}</p>}

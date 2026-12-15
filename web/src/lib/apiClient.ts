@@ -185,6 +185,8 @@ async function request<T>(
       }
     }
 
+    // A cancelled response must not clear a later session's token.
+    if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
     if (!parsed || typeof parsed.code !== 'string') {
       const outcome: ApiResult<T> = {
         kind: response.status === 401 ? 'unauthorized' : response.status === 403 ? 'forbidden' : 'error',

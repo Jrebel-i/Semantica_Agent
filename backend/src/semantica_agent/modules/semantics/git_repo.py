@@ -209,7 +209,16 @@ class ZoneCGitAdapter:
                 trailers[key.strip()] = val.strip()
 
         diff_res = self._run_git(
-            ["diff-tree", "--no-commit-id", "--name-status", "-r", "-z", "--root", head_sha],
+            [
+                "diff-tree",
+                "--no-renames",
+                "--no-commit-id",
+                "--name-status",
+                "-r",
+                "-z",
+                "--root",
+                head_sha,
+            ],
             check=True,
             binary=True,
         )
@@ -227,10 +236,13 @@ class ZoneCGitAdapter:
             status_tok = tokens[idx]
             path_tok = tokens[idx + 1]
             idx += 2
-            if not path_tok.startswith("c_zone/") or status_tok not in {"A", "M"}:
+            if not path_tok.startswith("c_zone/") or status_tok not in {"A", "M", "D"}:
                 has_non_zone_c = True
                 continue
             rel_path = path_tok.removeprefix("c_zone/")
+            if status_tok == "D":
+                changed_files[rel_path] = hashlib.sha256(b"").hexdigest()
+                continue
             blob_res = self._run_git(["show", f"{head_sha}:{path_tok}"], check=True, binary=True)
             blob_bytes = (
                 blob_res.stdout
@@ -286,7 +298,7 @@ class ZoneCGitAdapter:
     def commit_files_atomically(
         self,
         *,
-        files: list[tuple[str, str]],
+        files: list[tuple[str, str | None]],
         expected_head: str | None = None,
         commit_message: str,
         trailers: dict[str, str],
@@ -319,12 +331,16 @@ class ZoneCGitAdapter:
             staged = []
             for n, (file_path, content) in enumerate(files):
                 target = self._safe_target_path(file_path)
+                path = "c_zone/" + validate_zone_c_path(file_path)
+                paths.append(":(literal)" + path)
+                if content is None:
+                    self._run_git(["update-index", "--force-remove", "--", path], index=index)
+                    staged.append((target, None))
+                    continue
                 source = Path(temp) / str(n)
                 source.write_bytes(content.encode())
                 staged.append((target, source))
                 blob = str(self._run_git(["hash-object", "-w", "--", str(source)]).stdout).strip()
-                path = "c_zone/" + validate_zone_c_path(file_path)
-                paths.append(":(literal)" + path)
                 self._run_git(
                     ["update-index", "--add", "--cacheinfo", f"100644,{blob},{path}"], index=index
                 )
@@ -341,7 +357,10 @@ class ZoneCGitAdapter:
             ).returncode:
                 raise AppError(status_code=409, code="BASE_COMMIT_STALE", message="Git 基准已变化")
             for target, source in staged:
-                source.replace(target)
+                if source is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    source.replace(target)
             self._run_git(["reset", "-q", new_sha, "--", *paths])
         return new_sha, parent_sha
 

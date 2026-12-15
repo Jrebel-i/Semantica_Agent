@@ -3125,6 +3125,8 @@ export interface components {
             base_commit: string | null;
             /** Content Sha256 */
             content_sha256: string;
+            /** Diff Text */
+            diff_text: string;
             /** File Path */
             file_path: string;
             /** Layer */
@@ -4089,6 +4091,7 @@ export interface components {
             decision_rationale: string;
             /** Decisions */
             decisions: components["schemas"]["ProposalDecisionRecord"][];
+            delivery?: components["schemas"]["RevisionDelivery"] | null;
             /** Evidence Items */
             evidence_items?: {
                 [key: string]: unknown;
@@ -5456,6 +5459,8 @@ export interface components {
             files?: components["schemas"]["FileChangeInput"][] | null;
             /** Pending Items */
             pending_items?: components["schemas"]["PendingVerificationItemInput"][] | null;
+            /** Preview Manifest Sha256 */
+            preview_manifest_sha256?: string | null;
             /** Summary */
             summary?: string | null;
             /**
@@ -6205,6 +6210,23 @@ export interface components {
              * @enum {string}
              */
             reconcile_action: "continue_poll" | "mark_failed_to_retry";
+        };
+        /** RevisionDelivery */
+        RevisionDelivery: {
+            /** Build Commit */
+            build_commit?: string | null;
+            /** Current Commit */
+            current_commit?: string | null;
+            /** Current Release */
+            current_release?: string | null;
+            /** Failure */
+            failure?: string | null;
+            /** Job Id */
+            job_id?: string | null;
+            /** Stage */
+            stage?: string | null;
+            /** State */
+            state?: string | null;
         };
         /** RevokeJoinRequest */
         RevokeJoinRequest: {

@@ -220,3 +220,9 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 | POST | `/admin/infra/services/{service_id}/healthcheck` | `admin:platform` |
 | GET | `/admin/audit-logs` | `admin:platform` |
 | GET | `/admin/audit-logs/export` | `admin:platform` |
+
+### #75 手工场景审校与提交
+
+- S06 的 `validate-batch` 返回 `files_summary[].diff_text`，`impact_summary` 包含受影响场景及已核验的 `scenario_document_versions`。S11 手工稿可同时修改场景与指标、概念。联合编辑时 PATCH 草稿传 `preview_manifest_sha256`，与服务器重新校验的摘要不一致返回 409。
+- 整份删除限已有的 `scenarios/` 清单，`operation=delete` 不带正文。存储时用空串及其 SHA-256 表示删除，以文件原提交号为基准。含删除的批次使用清单 v2，摘要为 ASCII 串 `v2:` 拼接 v1 四字段摘要小写十六进制串的 SHA-256。其他修订保持 v1。恢复须核验父提交、批准摘要和删除后的完整树。
+- S11 手工提案详情的 `delivery` 为场景修订提供 S07 当前发布、对应提交和构建状态，包含合并任务或同提交重试任务编号、阶段及失败码。不开放构建载荷。S07 增量允许场景 v1 清单的出现与移除，其他模板变化仍须全量构建。

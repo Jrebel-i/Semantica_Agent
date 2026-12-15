@@ -1,6 +1,7 @@
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { setStoredAccessToken, getStoredAccessToken, clearStoredAccessToken } from '../lib/apiClient';
 import type { DistillationProposalDetail } from '../lib/distillationApi';
 import type { ProjectItem } from '../lib/projectsApi';
 import { DistillationReviewPanel } from './DistillationReviewPanel';
@@ -132,7 +133,128 @@ function makeProposalDetail(opts: {
 describe('DistillationGitCommitFlow (#36)', () => {
   afterEach(() => {
     cleanup();
+    clearStoredAccessToken();
     vi.unstubAllGlobals();
+  });
+
+  it('shows failed scenario delivery independently of the previous active release', async () => {
+    const detail = makeProposalDetail({status:'approved',commitStatus:'committed',committedSha:'new_sha'});
+    const item={...detail,files:[{...detail.files[0],file_path:'scenarios/test.yaml',layer:'scenario'}],
+      delivery:{job_id:'retry_2',state:'failed',failure:'INDEX_FAILED',current_commit:'prior',current_release:'active_1'}};
+    vi.stubGlobal('fetch', async (url:string)=>makeJsonResponse({code:'OK',data:url.endsWith('/items')||url.includes('/items?')?{items:[item]}:item}));
+    render(<DistillationReviewPanel project={WAREHOUSE_PROJECT} subView="all" />);
+    expect(await screen.findByText(/INDEX_FAILED/)).toBeVisible();
+    expect(screen.getByText(/active_1/)).toBeVisible();
+    expect(screen.getByText(/仅交付管理清单/)).toBeVisible();
+  });
+
+  it('blocks a broken joint proposal then submits the exact previewed file set', async () => {
+    const user = userEvent.setup();
+    const detail = makeProposalDetail({status:'pending_review',commitStatus:null});
+    const path = 'scenarios/air/adp.yaml';
+    let submitted:Record<string,unknown>|undefined;
+    vi.stubGlobal('fetch',async (url:string,init:RequestInit)=>{
+      const body=init.body ? JSON.parse(String(init.body)) : null;
+      if (url.includes('/zone-c/files?')) return makeJsonResponse({code:'OK',data:{
+        selected_file:{project_id:detail.project_id,file_path:path,yaml_content:'原稿'},
+      }});
+      if (url.endsWith('/validate-batch')) {
+        const valid=body.files[1].yaml_content==='已解除';
+        return makeJsonResponse({code:'OK',data:{valid,base_c_commit:detail.base_c_commit,
+          issues:valid?[]:[{file_path:path,path:'concept_refs',message:'悬空引用'}],
+          files_summary:body.files.map((f:{file_path:string})=>({...f,diff_text:'+ '+f.file_path})),
+          manifest_sha256:'previewed',impact_summary:{affected_entities:['scenario:air__adp']}}});
+      }
+      if (url.endsWith('/draft')) submitted=body;
+      return makeJsonResponse({code:'OK',data:url.endsWith('/items')||url.includes('/items?')?{items:[detail]}:detail});
+    });
+    render(<DistillationReviewPanel project={WAREHOUSE_PROJECT} subView="all" />);
+    await user.click(await screen.findByTestId('tab-review-files'));
+    await user.type(screen.getByLabelText('关联文件路径'),path);
+    await user.click(screen.getByText('加入现有文件'));
+    await user.click(screen.getByText('预览整份修订'));
+    expect(await screen.findByText(/悬空引用/)).toBeVisible();
+    expect(screen.queryByText('联合送审')).not.toBeInTheDocument();
+    const editor=screen.getByLabelText(path);
+    await user.clear(editor);
+    await user.type(editor,'已解除');
+    await user.click(screen.getByText('预览整份修订'));
+    expect(await screen.findByText('+ '+path)).toBeVisible();
+    await user.click(screen.getByText('联合送审'));
+    expect(submitted).toMatchObject({expected_revision:1,preview_manifest_sha256:'previewed',
+      files:[{file_path:detail.files[0].file_path},{file_path:path,yaml_content:'已解除'}]});
+  });
+
+  async function openJointDraft() {
+    const user = userEvent.setup();
+    const detail = makeProposalDetail({ status: 'pending_review', commitStatus: null });
+    const onUnauthorized = vi.fn();
+    const path = 'scenarios/air/adp.yaml';
+    const preview = () => makeJsonResponse({ code: 'OK', data: {
+      valid: true, base_c_commit: detail.base_c_commit, manifest_sha256: 'previewed',
+      files_summary: [{ file_path: path, diff_text: '审校差异' }],
+    } });
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.endsWith('/validate-batch')) return preview();
+      if (url.includes('/zone-c/files?')) return makeJsonResponse({ code: 'OK', data: {
+        selected_file: { project_id: detail.project_id, file_path: path, yaml_content: '关联原文' },
+      } });
+      const data = url.endsWith(detail.proposal_id) ? detail : { items: [detail] };
+      return makeJsonResponse({ code: 'OK', data });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const view = render(<DistillationReviewPanel project={WAREHOUSE_PROJECT} subView="all" onUnauthorized={onUnauthorized} />);
+    await user.click(await screen.findByTestId('tab-review-files'));
+    await user.type(screen.getByLabelText('关联文件路径'), path);
+    await user.click(screen.getByText('加入现有文件'));
+    await user.click(screen.getByText('预览整份修订'));
+    expect(await screen.findByText('审校差异')).toBeVisible();
+    return { user, fetchMock, onUnauthorized, view, preview };
+  }
+
+  it('invalidates the preview before rechecking and preserves edits after a transient failure', async () => {
+    const { user, fetchMock } = await openJointDraft();
+    let resolve!: (res: Response) => void;
+    fetchMock.mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+    await user.click(screen.getByText('预览整份修订'));
+    expect(screen.queryByText('联合送审')).not.toBeInTheDocument();
+    expect(screen.queryByText('审校差异')).not.toBeInTheDocument();
+    resolve(makeJsonResponse({ code: 'OFFLINE', message: '无法复验' }, 503));
+    expect(await screen.findByText('无法复验')).toBeVisible();
+    expect(screen.getByDisplayValue('关联原文')).toBeVisible();
+    expect(screen.queryByText('联合送审')).not.toBeInTheDocument();
+  });
+
+  it.each([['预览整份修订', 403], ['加入现有文件', 401], ['联合送审', 403]] as const)(
+    'clears inaccessible revision and edits after %s returns %i', async (action, status) => {
+      const { user, fetchMock, onUnauthorized } = await openJointDraft();
+      if (action === '加入现有文件') await user.type(screen.getByLabelText('关联文件路径'), 'ontology/test.yaml');
+      fetchMock.mockResolvedValueOnce(makeJsonResponse({
+        code: 'DENIED', message: '访问已失效', request_id: 'denied',
+      }, status));
+      await user.click(screen.getByText(action));
+      await waitFor(() => expect(screen.queryByText('联合送审')).not.toBeInTheDocument());
+      expect(screen.queryByText('审校差异')).not.toBeInTheDocument();
+      expect(screen.queryByDisplayValue('关联原文')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('textarea-distill-yaml')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('distill-item-prop_git_1')).not.toBeInTheDocument();
+      expect(onUnauthorized).toHaveBeenCalledTimes(status === 401 ? 1 : 0);
+    },
+  );
+
+  it('ignores a late joint submission after switching projects', async () => {
+    const { user, fetchMock, view, onUnauthorized } = await openJointDraft();
+    let resolve!: (res: Response) => void;
+    fetchMock.mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+    await user.click(screen.getByText('联合送审'));
+    fetchMock.mockResolvedValue(makeJsonResponse({ code: 'OK', data: { items: [] } }));
+    view.rerender(<DistillationReviewPanel project={{ ...WAREHOUSE_PROJECT, project_id: 'other' }} subView="all" onUnauthorized={onUnauthorized} />);
+    await screen.findByTestId('distill-queue-empty');
+    setStoredAccessToken('later-session');
+    await act(async () => { resolve(makeJsonResponse({ code: 'DENIED', message: '已失效' }, 401)); });
+    expect(onUnauthorized).not.toHaveBeenCalled();
+    expect(getStoredAccessToken()).toBe('later-session');
+    expect(screen.getByTestId('distill-queue-empty')).toBeVisible();
   });
 
   it('commits approved revision atomically, displays build job, and preserves local edits on 409 BASE_COMMIT_STALE', async () => {

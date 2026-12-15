@@ -1,0 +1,96 @@
+"""S15.4 published outputs and rollback use the approved management manifest."""
+
+from test_build_incremental import execute, submit
+from test_build_sources import compile_project, prepare_warehouse
+from test_document_snapshots import kb as kb
+from test_ossie_export import URL
+from test_scenario_catalog import AIR, DW, PATH, read
+from test_scenario_drafts import zone
+from test_scenario_review import decision, post
+from test_zone_b_publication import warehouse as warehouse
+from test_zone_c_git_commit import _air_docs
+
+
+def test_joint_revision_publishes_without_extra_search_or_sql_and_rolls_back(warehouse):
+    from semantica_agent.modules.builds.events import drain
+
+    client, *_ = warehouse
+    prepare_warehouse(warehouse)
+    jobs = "/api/v1/builds/proj_dw/jobs"
+    execute(client, submit(client, "full", jobs))
+    old = read(client, jobs)["current"]
+    prior = compile_project(client, "proj_dw")
+    target = zone(DW).replace("proj_air", "proj_dw")
+    changes = [dict(file_path=PATH, operation="create", yaml_content=AIR)]
+    metric = "semantic/air.yaml"
+    import yaml
+
+    doc = yaml.safe_load(_air_docs()[metric])
+    doc["metrics"][0]["display_name"] = "净销售额（含税）"
+    changes.append(dict(file_path=metric, operation="update", structured_doc=doc))
+    preview = post(client, target + "/validate-batch", files=changes)
+    assert len(preview["files_summary"]) == 2 and all(
+        f["diff_text"] for f in preview["files_summary"]
+    )
+    url = "/api/v1/distillation/proj_dw"
+    proposal = post(client, url + "/proposals", source="manual", title="联合调整", files=changes)
+    item = url + "/items/" + proposal["proposal_id"]
+    post(client, item + "/decide", **decision(proposal))
+    res = post(client, target + "/commits", proposal_id=proposal["proposal_id"], revision=1)
+    ready = read(client, item)["delivery"]
+    assert ready["current_release"] == old["release_id"] and ready["state"] == "pending_dispatch"
+    drain(client.app.state.engine, client.app.state.settings)
+    execute(client, res["build_job_id"])
+    live = read(client, item)["delivery"]
+    assert live["current_commit"] == res["commit_sha"] and live["stage"] == "published"
+    manifest = compile_project(client, "proj_dw")
+    assert "scenario:" not in str(manifest["graph"] + manifest["chunks"])
+    assert manifest["evidence"].keys() == prior["evidence"].keys()
+    assert "场景清单" in str(read(client, URL, preview=True))
+    post(
+        client,
+        jobs.removesuffix("/jobs") + "/snapshots/" + old["release_id"] + "/rollback",
+        expected_release_id=live["current_release"],
+    )
+    assert "场景清单" not in str(read(client, URL, preview=True))
+    assert read(client, item)["delivery"]["current_commit"] == old["c_commit"]
+
+
+def test_coalesced_scenario_follows_retry_on_actual_build_commit(kb, monkeypatch):
+    from test_scenario_catalog import BASE, KB
+    from test_scenario_drafts import payload
+
+    from semantica_agent.modules.builds import worker
+    from semantica_agent.modules.builds.events import drain
+    from semantica_agent.modules.jobs.usecases import run_claimed_job
+
+    client, settings = kb
+    engine = client.app.state.engine
+    execute(client, submit(client, "full"))
+
+    def commit(operation, source):
+        draft = post(client, zone(KB) + "/drafts", **payload(client, KB, operation, source))
+        item = "/api/v1/distillation/proj_kb/items/" + draft["proposal_id"]
+        post(client, item + "/decide", **decision(read(client, item)))
+        result = post(client, zone(KB) + "/commits", proposal_id=draft["proposal_id"], revision=1)
+        return item, result
+
+    item, first = commit("create", BASE)
+    _, second = commit("update", BASE.replace("机票业务", "新描述"))
+    drain(engine, settings)
+    assert read(client, item)["delivery"]["job_id"] == second["build_job_id"]
+
+    def fail(*args):
+        raise ValueError("test failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, "_publish", fail)
+        assert run_claimed_job(engine, second["build_job_id"], settings=settings) == "failed"
+    failed = read(client, item)["delivery"]
+    assert failed["state"] == "failed" and failed["failure"]
+    assert failed["current_commit"] != first["commit_sha"]
+    retry = submit(client)
+    execute(client, retry)
+    live = read(client, item)["delivery"]
+    assert live["current_commit"] == second["commit_sha"]
+    assert live["job_id"] == retry and live["state"] == "succeeded" and not live["failure"]

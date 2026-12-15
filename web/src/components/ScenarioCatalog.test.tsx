@@ -183,6 +183,10 @@ it('edits one revision by keyboard, preserves invalid YAML and compares a concur
         { valid:false, issues:[{path:'scenarios[0].ref',message:'键无效'}] } :
         {valid:true, structured_doc:body.structured_doc,normalized_yaml:'已调序'}});
     }
+    if (url.endsWith('/validate-batch')) return Response.json({code:'OK',data:{
+      valid:true,base_c_commit:'c1',files_summary:[{file_path:'scenarios/adp.yaml',diff_text:'+ 新场景'}],
+      impact_summary:{affected_entities:['scenario:air__adp']},
+    }});
     if (url.endsWith('/drafts')) {
       saved.push(JSON.parse(String(init.body)));
       current='他人草稿';
@@ -197,6 +201,8 @@ it('edits one revision by keyboard, preserves invalid YAML and compares a concur
   (await screen.findByRole('button',{name:'上移概览第 2 项'})).focus();
   await user.keyboard('{Enter}');
   await user.click(screen.getByRole('button',{name:'保存场景草稿'}));
+  expect(await screen.findByText('+ 新场景')).toBeVisible();
+  await user.click(screen.getByRole('button',{name:'确认送审'}));
   await screen.findByText(/修订冲突/);
   expect(saved[0]).toMatchObject({scenario_ref:row.ref,base_commit:'c1',expected_revision:0,
     structured_doc:{...doc,scenarios:[{...scenario,overview_metrics:[second.ref,metric.ref]}]}});
@@ -232,6 +238,10 @@ it('creates a scene using visible assets, restoring the saved revision after rem
       choices:options,file_path:'',scenario_ref:'',yaml_content:'',
       ...(snapshot && {...created,structured_doc:snapshot}),
     }});
+    if (url.endsWith('/validate-batch')) return Response.json({code:'OK',data:{
+      valid:true,base_c_commit:'c1',files_summary:[{file_path:'scenarios/adp.yaml',diff_text:'+ 新场景'}],
+      impact_summary:{affected_entities:['scenario:air__adp']},
+    }});
     if (url.endsWith('/drafts')) {
       snapshot=JSON.parse(String(init.body)).structured_doc;
       return Response.json({code:'OK',data:created});
@@ -254,6 +264,8 @@ it('creates a scene using visible assets, restoring the saved revision after rem
   await user.selectOptions(screen.getByRole('combobox',{name:'分组 1 指标'}),metric.ref);
   await user.selectOptions(screen.getByRole('combobox',{name:'概览'}),metric.ref);
   await user.click(screen.getByRole('button',{name:'保存场景草稿'}));
+  expect(await screen.findByText('+ 新场景')).toBeVisible();
+  await user.click(screen.getByRole('button',{name:'确认送审'}));
   expect(await screen.findByText(/待人工审校/)).toBeVisible();
   expect(snapshot).toMatchObject({scenarios:[{ref:row.ref,document_refs:[{doc_id:'c1'}],
     concept_refs:['concept:air__adp'],metric_groups:[{name:'经营',metrics:[metric.ref]}],overview_metrics:[metric.ref]}]});

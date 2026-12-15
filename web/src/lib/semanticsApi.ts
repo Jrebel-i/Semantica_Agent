@@ -274,3 +274,12 @@ export function fetchScenarioEditor(projectId: string, selection: ScenarioSelect
     { method: 'GET', signal },
   );
 }
+
+export type BatchChange = components['schemas']['ZoneCBatchFileInput'];
+export type BatchPreview = components['schemas']['ValidateZoneCBatchData'];
+
+export function previewRevision(projectId: string, files: BatchChange[], snapshot?: string | null, signal?: AbortSignal) {
+  return apiRequest<BatchPreview>(`/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-c/validate-batch`, {
+    method: 'POST', body: { files, a_snapshot_ref: snapshot }, signal,
+  });
+}

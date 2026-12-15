@@ -302,7 +302,7 @@ export function OverviewTab({
                 </div>
                 <p className="mt-0.5 text-[11px] text-[var(--muted)]">
                   {detail.commit_status === 'committed'
-                    ? '已原子提交至项目 Git 仓库并登记 S07 构建请求，等待 S07 发布生效。'
+                    ? '已原子提交至项目 Git 仓库并登记 S07 构建请求。'
                     : detail.commit_status === 'conflict'
                       ? '基线已在提交前推进，旧批准已作废并完整保留当前人工草稿。'
                       : detail.commit_status === 'needs_reconcile'
@@ -518,7 +518,7 @@ export function FilesDiffTab({
             <textarea
               data-testid="textarea-distill-yaml"
               rows={9}
-              readOnly={readOnly}
+              readOnly={readOnly || activeFile.operation === 'delete'}
               value={editedYamls[activeFile.file_path] ?? activeFile.yaml_content}
               onChange={(e) => onChangeYaml(activeFile.file_path, e.target.value)}
               className="w-full rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-3 font-mono text-[12px]"
@@ -529,7 +529,7 @@ export function FilesDiffTab({
                 <span className="text-[var(--muted)]">首项显示名称 (display_name)</span>
                 <input
                   data-testid="input-distill-form-display-name"
-                  readOnly={readOnly}
+                  readOnly={readOnly || activeFile.operation === 'delete'}
                   value={activeForm?.displayName ?? fallbackFields.displayName}
                   onChange={(e) =>
                     onChangeFormField(activeFile.file_path, { displayName: e.target.value })
@@ -541,7 +541,7 @@ export function FilesDiffTab({
                 <span className="text-[var(--muted)]">首项业务描述 (description)</span>
                 <input
                   data-testid="input-distill-form-description"
-                  readOnly={readOnly}
+                  readOnly={readOnly || activeFile.operation === 'delete'}
                   value={activeForm?.description ?? fallbackFields.description}
                   onChange={(e) =>
                     onChangeFormField(activeFile.file_path, { description: e.target.value })

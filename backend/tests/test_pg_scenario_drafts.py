@@ -94,3 +94,93 @@ def test_latest_yaml_after_another_writer_advances_the_baseline(pg, tmp_path):
         event.remove(engine, "before_cursor_execute", race)
     assert updates and response.status_code == 409, response.text
     assert "新的基准说明" in response.json()["data"]["current"]["yaml_content"]
+
+
+def test_scenario_review_cannot_replay_after_project_removal(pg, tmp_path, monkeypatch):
+    from test_scenario_catalog import read
+    from test_scenario_review import decision, post
+
+    client, admin, _, member, uid = pg
+    monkeypatch.setitem(
+        client.app.state._state,
+        "settings",
+        client.app.state.settings.model_copy(update={"zone_c_git_root": tmp_path / "repos"}),
+    )
+    pid = "pg_review_long_project_id"
+    with admin.begin() as db:
+        db.execute(text("UPDATE iam_users SET role_id='maintainer' WHERE user_id=:u"), {"u": uid})
+    project = PAYLOAD | dict(id=pid, initial_members=[dict(user_id=uid, role_id="maintainer")])
+    assert client.post(BASE, json=project).status_code == 201
+    url = KB.replace("proj_kb", pid)
+    draft = post(client, zone(url) + "/drafts", **payload(client, url))
+    proposal = draft["proposal_id"]
+    item = f"/api/v1/distillation/{pid}/items/{proposal}"
+    review = decision(read(client, item))
+    from contextlib import contextmanager
+
+    from semantica_agent.modules.semantics.git_repo import ZoneCGitAdapter
+
+    original = ZoneCGitAdapter.project_lock
+
+    @contextmanager
+    def revoke_on_lock(repo):
+        with original(repo):
+            with admin.begin() as db:
+                db.execute(
+                    text("DELETE FROM project_members WHERE project_id=:p AND user_id=:u"),
+                    {"p": pid, "u": uid},
+                )
+            yield
+
+    post(client, item + "/decide", **review)
+    target = dict(proposal_id=proposal, revision=1)
+    with monkeypatch.context() as patch:
+        patch.setattr(ZoneCGitAdapter, "project_lock", revoke_on_lock)
+        assert client.post(zone(url) + "/commits", headers=member, json=target).status_code == 403
+    assert client.post(item + "/decide", headers=member, json=review).status_code == 403
+    result = post(client, zone(url) + "/commits", **target)
+    assert read(client, url)["commit_sha"] == result["commit_sha"]
+    assert client.post(zone(url) + "/commits", headers=member, json=target).status_code == 403
+
+
+def test_opposite_decisions_are_serialized(pg):
+    import time
+
+    from test_scenario_catalog import read
+    from test_scenario_review import decision, post
+
+    client, admin, *_ = pg
+    pid = "pg_decision_race"
+    assert client.post(BASE, json=PAYLOAD | dict(id=pid)).is_success
+    url = KB.replace("proj_kb", pid)
+    draft = post(client, zone(url) + "/drafts", **payload(client, url))
+    item = f"/api/v1/distillation/{pid}/items/{draft['proposal_id']}"
+    approve = decision(read(client, item))
+    reject = dict(action="reject", expected_revision=1, comment="请补证")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        with admin.begin() as db:
+            db.execute(text("SELECT 1 FROM projects WHERE project_id=:p FOR UPDATE"), {"p": pid})
+            db.execute(
+                text("SELECT 1 FROM distillation_proposals WHERE project_id=:p FOR UPDATE"),
+                {"p": pid},
+            )
+            calls = [
+                pool.submit(client.post, item + "/decide", json=data) for data in (approve, reject)
+            ]
+            for _ in range(200):
+                db.execute(text("SELECT pg_stat_clear_snapshot()"))
+                if (
+                    db.scalar(
+                        text(
+                            "SELECT count(*) FROM pg_stat_activity "
+                            "WHERE cardinality(pg_blocking_pids(pid)) > 0"
+                        )
+                    )
+                    >= 2
+                ):
+                    break
+                time.sleep(0.025)
+            else:
+                raise AssertionError("Both decisions must reach the database lock")
+        assert sorted(c.result().status_code for c in calls) == [200, 409]
+    assert len(read(client, item)["decisions"]) == 1

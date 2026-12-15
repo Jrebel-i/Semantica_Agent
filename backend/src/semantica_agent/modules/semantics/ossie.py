@@ -92,6 +92,8 @@ def _losses(manifest: dict, nodes: list[dict]) -> list[OssieIssue]:
     def note(ref, reason):
         issues.append(OssieIssue(ref=ref, reason=reason))
 
+    if "scenario" in manifest.get("templates", {}):
+        note("scenarios/", "业务场景清单仅用于管理，已排除")
     for node in nodes:
         ref = node["id"]
         if node["payload"].get("ai_context"):

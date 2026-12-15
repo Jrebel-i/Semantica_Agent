@@ -4055,6 +4055,10 @@
             "title": "Content Sha256",
             "type": "string"
           },
+          "diff_text": {
+            "title": "Diff Text",
+            "type": "string"
+          },
           "file_path": {
             "title": "File Path",
             "type": "string"
@@ -4078,7 +4082,8 @@
           "layer",
           "template_version",
           "base_commit",
-          "content_sha256"
+          "content_sha256",
+          "diff_text"
         ],
         "title": "BatchFileSummaryModel",
         "type": "object"
@@ -6787,6 +6792,16 @@
             },
             "title": "Decisions",
             "type": "array"
+          },
+          "delivery": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RevisionDelivery"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "evidence_items": {
             "items": {
@@ -10578,6 +10593,18 @@
             ],
             "title": "Pending Items"
           },
+          "preview_manifest_sha256": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Preview Manifest Sha256"
+          },
           "summary": {
             "anyOf": [
               {
@@ -12454,6 +12481,89 @@
           }
         },
         "title": "ResumeDtbPullBatchInput",
+        "type": "object"
+      },
+      "RevisionDelivery": {
+        "properties": {
+          "build_commit": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Build Commit"
+          },
+          "current_commit": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Commit"
+          },
+          "current_release": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Release"
+          },
+          "failure": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failure"
+          },
+          "job_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Id"
+          },
+          "stage": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stage"
+          },
+          "state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "State"
+          }
+        },
+        "title": "RevisionDelivery",
         "type": "object"
       },
       "RevokeJoinRequest": {

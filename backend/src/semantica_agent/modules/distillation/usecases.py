@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -15,6 +16,7 @@ from sqlalchemy.orm import Session
 
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory
+from semantica_agent.modules.builds.delivery import RevisionDelivery, revision_delivery
 from semantica_agent.modules.distillation.models import (
     DistillationDecision,
     DistillationProposal,
@@ -33,8 +35,9 @@ from semantica_agent.modules.semantics.batch_validator import (
     MANIFEST_ALGORITHM_VERSION,
     BaselineFileRecord,
     BatchFileChangeInput,
-    compute_manifest_sha256_v1,
     frozen_manifest_matches,
+    manifest_digest,
+    manifest_version,
     parse_doc_safely,
     validate_zone_c_batch_overlay,
 )
@@ -44,6 +47,11 @@ from semantica_agent.modules.semantics.models import (
     ZoneCCommitRun,
     ZoneCDraft,
     ZoneCFile,
+)
+from semantica_agent.modules.semantics.usecases import (
+    _require_zone_c_project,
+    _resolve_git_adapter,
+    lock_revision_actor,
 )
 from semantica_agent.modules.semantics.validator import require_writable_zone_c_path
 from semantica_agent.modules.warehouse.usecases import _resolve_target_succeeded_batch
@@ -171,6 +179,7 @@ class PatchDraftRequest(BaseModel):
     """Save an edited draft revision (files and/or evidence/conflicts/rationale)."""
 
     expected_revision: int = Field(ge=1)
+    preview_manifest_sha256: str | None = Field(default=None, max_length=64)
     title: str | None = Field(default=None, min_length=1, max_length=256)
     summary: str | None = None
     summary_note: str = ""
@@ -348,6 +357,7 @@ class DistillationProposalDetail(DistillationProposalSummary):
     """Full inspection view for S11 human review workbench."""
 
     join_reports: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    delivery: RevisionDelivery | None = None
 
     evidence_refs: list[str]
     evidence_items: list[dict[str, Any]] = Field(default_factory=list)
@@ -391,7 +401,7 @@ def _parse_json_dict(raw: str | None) -> dict[str, Any]:
 
 
 def _compute_manifest_sha256(files: list[dict[str, Any]]) -> str:
-    return compute_manifest_sha256_v1(files)
+    return manifest_digest(files)
 
 
 def _compute_evidence_sha256(
@@ -441,6 +451,7 @@ def reviewed_files(rev: DistillationRevision):
             and isinstance(bases, dict)
             and len(files) == len(bases)
             and bases == {f["file_path"]: f["base_commit"] for f in files}
+            and manifest_version(files) == rev.manifest_version
             and frozen_manifest_matches(files, rev.manifest_sha256)
         ):
             return files, bases
@@ -667,12 +678,27 @@ def _validate_and_prepare_files(
     session: Session,
     project: Project,
     file_inputs: list[FileChangeInput],
+    manual: bool = False,
+    actor: SessionData,
+    verified_versions: dict[str, str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, str | None], str, dict[str, Any]]:
     """Overlay full change batch onto Zone C baseline and validate changed + unedited files."""
-    for item in file_inputs:
-        require_writable_zone_c_path(item.file_path)
+    from semantica_agent.modules.semantics.usecases import _ScenarioDocuments
+
+    if manual and any(item.file_path.strip().startswith("scenarios/") for item in file_inputs):
+        require_permission(actor, "knowledge:assets", project_id=project.project_id)
+    if not manual:
+        for item in file_inputs:
+            require_writable_zone_c_path(item.file_path)
     baseline = _load_baseline_file_records(session, project.project_id)
+
+    def checked(ids):
+        return {key: value for key, value in (verified_versions or {}).items() if key in ids}
+
     res = validate_zone_c_batch_overlay(
+        resolve_documents=checked
+        if verified_versions is not None
+        else _ScenarioDocuments(session, project.project_id, None),
         baseline_files=baseline,
         project_type=project.project_type,
         changes=[
@@ -750,25 +776,33 @@ def _require_fresh_zone_a_evidence(
     refs: list[str],
     items: list[dict[str, Any]],
     conflicts: list[dict[str, Any]],
-) -> None:
+    scenario_versions: dict[str, str] | None = None,
+) -> dict[str, str]:
     anchors = _zone_a_anchors(refs, items, conflicts)
-    if not anchors:
-        return
+    if not anchors and not scenario_versions:
+        return {}
     published = require_current_evidence(
-        session, project_id, revision.a_snapshot_ref, {doc for doc, _ in anchors}
+        session,
+        project_id,
+        revision.a_snapshot_ref,
+        {doc for doc, _ in anchors} | set(scenario_versions or {}),
     )
     # Before the first import older proposals may contain only symbolic names (doc_air@v2).
     if revision.a_snapshot_ref == "a_snap_empty" and all(
         doc and not re.fullmatch(r"doc_[0-9a-f]{14}", doc) and not version.startswith("ver_")
         for doc, version in anchors
     ):
-        return
-    if not anchors.issubset(published.items()):
+        return {}
+    if (
+        not anchors.issubset(published.items())
+        or not (scenario_versions or {}).items() <= published.items()
+    ):
         raise AppError(
             status_code=409,
             code="A_EVIDENCE_STALE",
             message="A 区证据版本不可用，请重新核对文档后再审批",
         )
+    return published
 
 
 def _revision_field_pairs(
@@ -924,6 +958,11 @@ def _build_proposal_detail(
     return DistillationProposalDetail(
         join_reports=reports,
         **summary.model_dump(),
+        delivery=revision_delivery(
+            session, proposal.project_id, proposal.build_job_id, proposal.committed_sha
+        )
+        if any(f.get("layer") == "scenario" for f in raw_files)
+        else None,
         evidence_refs=_revision_evidence_refs(latest, proposal),
         evidence_items=[
             x for x in _parse_json_list(latest.evidence_items_json) if isinstance(x, dict)
@@ -999,6 +1038,7 @@ def register_manual_zone_c_draft_proposal(
     expected_mapping_batch: str | None = None,
     expected_mapping_head: str | None = None,
     scenario_ref: str | None = None,
+    scenario_versions: dict[str, str] | None = None,
     previous: DistillationProposal | None = None,
 ) -> None:
     """Register an S11 manual review proposal with frozen snapshots inside S06 draft tx."""
@@ -1019,11 +1059,17 @@ def register_manual_zone_c_draft_proposal(
         "content_sha256": content_sha256,
         "diff_text": diff_text,
     }
-    resolver = None
-    if scenario_ref:
-        from semantica_agent.modules.semantics.usecases import _ScenarioDocuments
+    from semantica_agent.modules.semantics.usecases import _ScenarioDocuments
 
-        resolver = _ScenarioDocuments(session, project.project_id, ctx["a_snapshot_ref"])
+    def prechecked(ids):
+        return {key: value for key, value in (scenario_versions or {}).items() if key in ids}
+
+    resolver = (
+        prechecked
+        if scenario_versions is not None
+        else _ScenarioDocuments(session, project.project_id, ctx["a_snapshot_ref"])
+    )
+    if scenario_ref:
         file_entry["scenario_ref"] = scenario_ref
     base_commits = {file_path: base_commit}
     manifest_sha256 = _compute_manifest_sha256([file_entry])
@@ -1041,6 +1087,13 @@ def register_manual_zone_c_draft_proposal(
             )
         ],
     )
+    if scenario_ref and not overlay_res.valid:
+        issue = overlay_res.issues[0]
+        raise AppError(
+            status_code=422,
+            code=issue.code,
+            message=f"{issue.file_path} · {issue.path} · {issue.message}",
+        )
     impact_summary = overlay_res.impact_summary if overlay_res.valid else {}
     affected_metrics = list(impact_summary.get("affected_metrics") or [])
     evidence_sha256 = _compute_evidence_sha256(
@@ -1101,7 +1154,7 @@ def register_manual_zone_c_draft_proposal(
         project_id=project.project_id,
         revision=proposal.current_revision,
         manifest_sha256=manifest_sha256,
-        manifest_version=MANIFEST_ALGORITHM_VERSION,
+        manifest_version=manifest_version([file_entry]),
         base_c_commit=ctx["base_c_commit"],
         a_snapshot_ref=ctx["a_snapshot_ref"],
         b_snapshot_ref=ctx["b_snapshot_ref"],
@@ -1380,7 +1433,7 @@ def _create_frozen_proposal_record(
         project_id=project.project_id,
         revision=1,
         manifest_sha256=manifest_sha256,
-        manifest_version=MANIFEST_ALGORITHM_VERSION,
+        manifest_version=manifest_version(prepared_files),
         base_c_commit=ctx["base_c_commit"],
         a_snapshot_ref=ctx["a_snapshot_ref"],
         b_snapshot_ref=ctx["b_snapshot_ref"],
@@ -1415,7 +1468,7 @@ def _create_frozen_proposal_record(
         actor_user_id=actor.user.user_id,
         actor_username=actor.user.username,
         session_id=actor.session_id,
-        reason_code=f"{project.project_id}:{proposal_id}:{source}",
+        reason_code=f"{proposal_id}:{source}",
     )
     session.commit()
     return _build_proposal_detail(session, proposal)
@@ -1434,7 +1487,7 @@ def create_distillation_proposal(
     require_permission(actor, "distill:manage", project_id=project_id)
     ts = _utc_now(now)
     with create_session_factory(engine)() as session:
-        project = _require_project(session, project_id)
+        project = _require_zone_c_project(session, project_id, require_writable=True)
         if payload.source == "b_zone_alignment" and project.project_type == "knowledge_only":
             raise AppError(
                 status_code=422,
@@ -1445,6 +1498,8 @@ def create_distillation_proposal(
         prepared_files, base_commits, manifest_sha256, impact_summary = _validate_and_prepare_files(
             session=session,
             project=project,
+            manual=payload.source == "manual",
+            actor=actor,
             file_inputs=payload.files,
         )
         field_pairs = [fp.model_dump() for fp in payload.field_pairs]
@@ -1522,6 +1577,7 @@ def convert_legacy_import_to_proposal(
             session=session,
             project=project,
             file_inputs=file_inputs,
+            actor=actor,
         )
         pending_items = [
             {
@@ -1560,6 +1616,18 @@ def convert_legacy_import_to_proposal(
         )
 
 
+def _require_reconciled(engine, project, proposal, git_root):
+    if proposal.status != "approved" or proposal.committed_at:
+        return
+    repo = _resolve_git_adapter(engine, project, zone_c_git_root=git_root)
+    if repo.get_head_sha() != (project.git_head or None):
+        raise AppError(
+            status_code=409,
+            code="COMMIT_RECONCILE_REQUIRED",
+            message="请先核对 Git 提交并完成补记，再重提修订",
+        )
+
+
 def patch_distillation_draft(
     engine: Engine,
     *,
@@ -1568,13 +1636,14 @@ def patch_distillation_draft(
     actor: SessionData,
     payload: PatchDraftRequest,
     request_id: str,
+    zone_c_git_root: Path | None = None,
     now: datetime | None = None,
 ) -> DistillationProposalDetail:
     """Save edited files or frozen evidence/conflicts, bumping revision & invalidating approval."""
     require_permission(actor, "distill:manage", project_id=project_id)
     ts = _utc_now(now)
     with create_session_factory(engine)() as session:
-        project = _require_project(session, project_id)
+        project = _require_zone_c_project(session, project_id, require_writable=True)
         proposal = session.scalar(
             select(DistillationProposal).where(
                 DistillationProposal.proposal_id == proposal_id,
@@ -1621,6 +1690,8 @@ def patch_distillation_draft(
                 _validate_and_prepare_files(
                     session=session,
                     project=project,
+                    manual=proposal.source == "manual",
+                    actor=actor,
                     file_inputs=payload.files,
                 )
             )
@@ -1630,6 +1701,8 @@ def patch_distillation_draft(
                 _validate_and_prepare_files(
                     session=session,
                     project=project,
+                    manual=proposal.source == "manual",
+                    actor=actor,
                     file_inputs=[
                         FileChangeInput(
                             file_path=f["file_path"],
@@ -1642,6 +1715,20 @@ def patch_distillation_draft(
                 )
             )
 
+        if (
+            payload.preview_manifest_sha256 is not None
+            and manifest_sha256 != payload.preview_manifest_sha256
+        ):
+            raise AppError(
+                status_code=409, code="BASE_COMMIT_STALE", message="预览所用文件已变化，请重新核对"
+            )
+        if len(prepared_files) == 1 and prepared_files[0]["layer"] == "scenario":
+            for original in _parse_json_list(current_rev.files_json):
+                if (
+                    original.get("scenario_ref")
+                    and original["file_path"] == prepared_files[0]["file_path"]
+                ):
+                    prepared_files[0]["scenario_ref"] = original["scenario_ref"]
         old_refs = _revision_evidence_refs(current_rev, proposal)
         old_items = [
             x for x in _parse_json_list(current_rev.evidence_items_json) if isinstance(x, dict)
@@ -1686,6 +1773,23 @@ def patch_distillation_draft(
             else _revision_field_pairs(current_rev, proposal)
         )
 
+        # Validate independent edits concurrently. Claim only the state that was reviewed.
+        before = (project.git_head, proposal.status, proposal.committed_at)
+        actor = lock_revision_actor(session, project_id, actor, "distill:manage")
+        session.refresh(project)
+        session.refresh(proposal)
+        if proposal.source == "manual" and any(f["layer"] == "scenario" for f in prepared_files):
+            require_permission(actor, "knowledge:assets", project_id=project_id)
+        _require_zone_c_project(session, project_id, require_writable=True)
+        if proposal.current_revision != payload.expected_revision or before != (
+            project.git_head,
+            proposal.status,
+            proposal.committed_at,
+        ):
+            raise AppError(
+                status_code=409, code="REVISION_CONFLICT", message="审校状态已变化，请刷新修订"
+            )
+        _require_reconciled(engine, project, proposal, zone_c_git_root)
         ctx = _resolve_frozen_project_context(session, project)
         # Editing a rationale or re-sending the same anchors must not refresh their snapshot.
         anchors = _zone_a_anchors(ev_refs, ev_items, conflicts)
@@ -1737,6 +1841,10 @@ def patch_distillation_draft(
         proposal.rejected_by_username = None
         proposal.rejected_reason = None
         proposal.rejected_at = None
+        proposal.committed_sha = None
+        proposal.committed_at = None
+        proposal.committed_revision = None
+        proposal.build_job_id = None
         proposal.commit_status = None
         proposal.commit_job_id = None
         proposal.commit_error_code = None
@@ -1766,7 +1874,7 @@ def patch_distillation_draft(
             project_id=project_id,
             revision=next_revision,
             manifest_sha256=manifest_sha256,
-            manifest_version=MANIFEST_ALGORITHM_VERSION,
+            manifest_version=manifest_version(prepared_files),
             base_c_commit=ctx["base_c_commit"],
             a_snapshot_ref=ctx["a_snapshot_ref"],
             b_snapshot_ref=ctx["b_snapshot_ref"],
@@ -1795,7 +1903,10 @@ def patch_distillation_draft(
             linked_draft = session.get(ZoneCDraft, proposal.linked_draft_id)
             if linked_draft is not None:
                 linked_draft.revision = next_revision
-                if len(prepared_files) == 1:
+                if len(prepared_files) == 1 and (
+                    prepared_files[0]["layer"] != "scenario"
+                    or prepared_files[0].get("scenario_ref")
+                ):
                     f0 = prepared_files[0]
                     linked_draft.file_path = f0["file_path"]
                     linked_draft.operation = f0["operation"]
@@ -1840,7 +1951,8 @@ def decide_distillation_item(
     require_permission(actor, "distill:manage", project_id=project_id)
     ts = _utc_now(now)
     with create_session_factory(engine)() as session:
-        project = _require_project(session, project_id)
+        actor = lock_revision_actor(session, project_id, actor, "distill:manage")
+        project = _require_zone_c_project(session, project_id, require_writable=True)
         proposal = session.scalar(
             select(DistillationProposal).where(
                 DistillationProposal.proposal_id == proposal_id,
@@ -1997,8 +2109,14 @@ def decide_distillation_item(
                     message="Generated proposals require traceable evidence before approval",
                 )
 
-            _require_fresh_zone_a_evidence(
-                session, project_id, current_rev, ev_refs, ev_items, conflicts
+            verified_versions = _require_fresh_zone_a_evidence(
+                session,
+                project_id,
+                current_rev,
+                ev_refs,
+                ev_items,
+                conflicts,
+                reviewed.get("scenario_document_versions"),
             )
 
             # Re-verify full-tree overlay right before recording approval.
@@ -2018,6 +2136,9 @@ def decide_distillation_item(
             _, _, manifest, live_impact = _validate_and_prepare_files(
                 session=session,
                 project=project,
+                manual=proposal.source == "manual",
+                actor=actor,
+                verified_versions=verified_versions,
                 file_inputs=[
                     FileChangeInput(
                         file_path=f["file_path"],
@@ -2207,13 +2328,15 @@ def reopen_distillation_item(
     actor: SessionData,
     payload: ReopenProposalRequest,
     request_id: str,
+    zone_c_git_root: Path | None = None,
     now: datetime | None = None,
 ) -> DistillationProposalDetail:
     """Reopen an approved/rejected proposal as revision + 1 in pending_review, keeping history."""
     require_permission(actor, "distill:manage", project_id=project_id)
     ts = _utc_now(now)
     with create_session_factory(engine)() as session:
-        _require_project(session, project_id)
+        actor = lock_revision_actor(session, project_id, actor, "distill:manage")
+        project = _require_zone_c_project(session, project_id, require_writable=True)
         proposal = session.scalar(
             select(DistillationProposal).where(
                 DistillationProposal.proposal_id == proposal_id,
@@ -2226,6 +2349,7 @@ def reopen_distillation_item(
                 code="DISTILL_PROPOSAL_NOT_FOUND",
                 message="Distillation proposal not found",
             )
+        _require_reconciled(engine, project, proposal, zone_c_git_root)
         if (
             payload.expected_revision is not None
             and payload.expected_revision != proposal.current_revision
@@ -2271,6 +2395,10 @@ def reopen_distillation_item(
         proposal.rejected_by_username = None
         proposal.rejected_reason = None
         proposal.rejected_at = None
+        proposal.committed_sha = None
+        proposal.committed_at = None
+        proposal.committed_revision = None
+        proposal.build_job_id = None
         proposal.commit_status = None
         proposal.commit_job_id = None
         proposal.commit_error_code = None

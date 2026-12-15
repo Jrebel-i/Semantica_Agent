@@ -1,4 +1,4 @@
-"""Full-tree Zone C batch overlay validation, reverse-dependency impact, and v1 manifest."""
+"""Full-tree Zone C batch overlay validation, reverse-dependency impact, and manifest."""
 
 from __future__ import annotations
 
@@ -86,7 +86,7 @@ class BatchValidationIssue:
 
 @dataclass(frozen=True, slots=True)
 class BatchValidationResult:
-    """Outcome of full-tree overlay validation with sorted 4-field v1 manifest & impact."""
+    """Outcome of full-tree overlay validation with sorted manifest & impact."""
 
     valid: bool
     prepared_files: list[PreparedBatchFile] = field(default_factory=list)
@@ -112,15 +112,26 @@ def compute_manifest_sha256_v1(entries: list[dict[str, Any]]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def manifest_version(entries):
+    return "v2" if any(f["operation"] == "delete" for f in entries) else MANIFEST_ALGORITHM_VERSION
+
+
+def manifest_digest(entries):
+    digest = compute_manifest_sha256_v1(entries)
+    if manifest_version(entries) == "v2":
+        return hashlib.sha256(b"v2:" + digest.encode()).hexdigest()
+    return digest
+
+
 def frozen_manifest_matches(entries: list[dict[str, Any]], expected_sha256: str) -> bool:
-    """Verify the stored canonical YAML bytes as well as the hashes covered by manifest v1."""
+    """Verify the stored canonical YAML bytes as well as the hashes covered by the manifest."""
     for item in entries:
         content = item.get("yaml_content")
         if not isinstance(content, str) or (
             hashlib.sha256(content.encode("utf-8")).hexdigest() != item.get("content_sha256")
         ):
             return False
-    return compute_manifest_sha256_v1(entries) == expected_sha256
+    return manifest_digest(entries) == expected_sha256
 
 
 def parse_doc_safely(yaml_content: str) -> dict[str, Any]:
@@ -318,6 +329,7 @@ def validate_zone_c_batch_overlay(
     seen_paths: set[str] = set()
     incoming_docs: dict[str, dict[str, Any]] = {}
 
+    deleted = set()
     for idx, item in enumerate(changes):
         try:
             norm_path = validate_zone_c_path(item.file_path)
@@ -346,17 +358,32 @@ def validate_zone_c_batch_overlay(
 
         op = item.operation
         if op == "delete":
-            issues.append(
-                BatchValidationIssue(
-                    file_path=norm_path,
-                    path=f"files[{idx}].operation",
-                    code="SEMANTIC_DELETE_NOT_ENABLED",
-                    message=(
-                        f"File deletion for '{norm_path}' is not enabled until deletion contract "
-                        "and manifest version are explicitly activated"
-                    ),
+            baseline = baseline_files.get(norm_path)
+            if not norm_path.startswith("scenarios/"):
+                issues.append(
+                    BatchValidationIssue(
+                        norm_path,
+                        f"files[{idx}].operation",
+                        "SEMANTIC_DELETE_NOT_ENABLED",
+                        "仅支持整份删除场景清单",
+                    )
                 )
-            )
+            elif (
+                not baseline
+                or baseline.structured_doc.get("layer") != "scenario"
+                or item.yaml_content
+                or item.structured_doc
+            ):
+                issues.append(
+                    BatchValidationIssue(
+                        norm_path,
+                        f"files[{idx}]",
+                        "SEMANTIC_INVALID_OPERATION",
+                        "删除须指定已有场景文件且不能携带正文",
+                    )
+                )
+            else:
+                deleted.add(norm_path)
             continue
         if op not in {"create", "update"}:
             issues.append(
@@ -442,6 +469,8 @@ def validate_zone_c_batch_overlay(
         path: rec.structured_doc for path, rec in baseline_files.items()
     }
     overlaid_docs.update(incoming_docs)
+    for path in deleted:
+        del overlaid_docs[path]
 
     # S04 locks the project after reading shared storage. Resolve the entire
     # overlay before per-file checks so no later file reads storage under that lock.
@@ -459,6 +488,28 @@ def validate_zone_c_batch_overlay(
         return {key: versions[key] for key in ids if key in versions}
 
     prepared_files: list[PreparedBatchFile] = []
+    for path in sorted(deleted):
+        rec = baseline_files[path]
+        prepared_files.append(
+            PreparedBatchFile(
+                file_path=path,
+                operation="delete",
+                layer="scenario",
+                template_version=1,
+                base_commit=rec.commit_sha,
+                yaml_content="",
+                structured_doc={},
+                content_sha256=hashlib.sha256(b"").hexdigest(),
+                diff_text="".join(
+                    difflib.unified_diff(
+                        rec.yaml_content.splitlines(keepends=True),
+                        [],
+                        fromfile="a/" + path,
+                        tofile="/dev/null",
+                    )
+                ),
+            )
+        )
     for norm_path, op, yaml_content, structured_doc, _raw in parsed_entries:
         val = validate_zone_c_document(
             file_path=norm_path,
@@ -519,7 +570,7 @@ def validate_zone_c_batch_overlay(
         )
 
     # Full-tree guarantee: re-validate every UNEDITED baseline file against the overlaid tree
-    changed_path_set = set(incoming_docs.keys())
+    changed_path_set = set(incoming_docs) | deleted
     for unedited_path, rec in sorted(baseline_files.items()):
         if unedited_path in changed_path_set:
             continue
@@ -583,6 +634,8 @@ def validate_zone_c_batch_overlay(
         baseline_files=baseline_files,
         overlaid_docs=overlaid_docs,
     )
+    if versions:
+        impact_summary["scenario_document_versions"] = versions
     if issues:
         return BatchValidationResult(
             valid=False,
@@ -592,7 +645,7 @@ def validate_zone_c_batch_overlay(
 
     prepared_files.sort(key=lambda item: item.file_path)
     base_commits = {f.file_path: f.base_commit for f in prepared_files}
-    manifest_sha256 = compute_manifest_sha256_v1(
+    manifest_sha256 = manifest_digest(
         [
             {
                 "file_path": f.file_path,
@@ -608,7 +661,7 @@ def validate_zone_c_batch_overlay(
         prepared_files=prepared_files,
         base_commits=base_commits,
         manifest_sha256=manifest_sha256,
-        manifest_version=MANIFEST_ALGORITHM_VERSION,
+        manifest_version="v2" if deleted else MANIFEST_ALGORITHM_VERSION,
         impact_summary=impact_summary,
         issues=[],
     )

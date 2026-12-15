@@ -309,11 +309,13 @@ def validate_zone_c_path(raw_path: str) -> str:
 
 
 def require_writable_zone_c_path(raw_path: str) -> str:
-    """Scenario v1 is validation-only until draft and review support is available."""
+    """Scenario v1 is restricted to the dedicated draft and manual review workflows."""
     path = validate_zone_c_path(raw_path)
     if path.startswith("scenarios/"):
         raise AppError(
-            status_code=422, code="SCENARIO_VALIDATION_ONLY", message="业务场景暂仅支持校验"
+            status_code=422,
+            code="SCENARIO_VALIDATION_ONLY",
+            message="业务场景须使用场景草稿或手工审校入口",
         )
     return path
 

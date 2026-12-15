@@ -76,7 +76,9 @@ def assess(
     if mode == "incremental" and (
         not compatible
         or previous.get("pg_shadow") != inputs.get("pg_shadow")
-        or any(previous[k] != inputs[k] for k in ("parser_versions", "index_config", "templates"))
+        or any(previous[k] != inputs[k] for k in ("parser_versions", "index_config"))
+        # Optional management manifests never contribute graph nodes or embeddings.
+        or ({"scenario": 1} | previous["templates"]) != ({"scenario": 1} | inputs["templates"])
     ):
         raise AppError(
             status_code=409, code="FULL_BUILD_REQUIRED", message="请先按当前范围和配置全量构建"

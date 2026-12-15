@@ -56,10 +56,11 @@ export async function patchDistillationDraft(
   projectId: string,
   proposalId: string,
   payload: PatchDraftRequest,
+  signal?: AbortSignal,
 ): Promise<ApiResult<DistillationProposalDetail>> {
   return apiRequest<DistillationProposalDetail>(
     `/api/v1/distillation/${encodeURIComponent(projectId)}/items/${encodeURIComponent(proposalId)}/draft`,
-    { method: 'PATCH', body: payload },
+    { method: 'PATCH', body: payload, signal },
   );
 }
 

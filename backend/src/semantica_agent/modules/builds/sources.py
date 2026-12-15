@@ -236,7 +236,18 @@ def _tree(session, settings, project, view):
     if not project.git_head or adapter.get_head_sha() != project.git_head:
         raise ValueError("Unreconciled Git head")
     raw = adapter.read_tree(project.git_head)
-    if raw.keys() != files.keys() or not raw:
+    if raw.keys() != files.keys() or (
+        not raw
+        and not session.scalar(
+            select(ZoneCCommit.commit_id)
+            .where(
+                ZoneCCommit.project_id == project.project_id,
+                ZoneCCommit.commit_sha == project.git_head,
+                ZoneCCommit.content_sha256 == hashlib.sha256(b"").hexdigest(),
+            )
+            .limit(1)
+        )
+    ):
         raise ValueError("Unreconciled Git files")
     docs = {k: load_strict_yaml(v) for k, v in raw.items()}
     mappings = {}

@@ -27,6 +27,7 @@ from .usecases import (
 )
 from .validator import (
     load_strict_yaml,
+    scenario_document_ids,
     validate_zone_c_document,
     validate_zone_c_path,
 )
@@ -208,7 +209,20 @@ def save_scenario(engine, pid, payload: CreateZoneCDraftInput, actor, request_id
             payload.operation != "create" and not exists
         ):
             raise _invalid("操作与场景基准不一致")
-        doc, source, canonical, operation = _prepare(session, project, payload, docs, original)
+        peer_ids = {
+            key
+            for name, peer in docs.items()
+            if name != path and peer.get("layer") == "scenario"
+            for key in scenario_document_ids(peer["scenarios"])
+        }
+        resolver = _ScenarioDocuments(session, pid, payload.a_snapshot_ref)
+
+        def resolve(ids):
+            return resolver(ids | peer_ids)
+
+        doc, source, canonical, operation = _prepare(resolve, project, payload, docs, original)
+        if peer_ids and resolver.snapshot is None:
+            resolve(set())
         session.refresh(project, with_for_update=True)
         _require_zone_c_project(session, pid, require_writable=True)
         fresh = resolve_job_actor(session, user_id=actor.user.user_id, job_id=actor.session_id)
@@ -278,6 +292,7 @@ def save_scenario(engine, pid, payload: CreateZoneCDraftInput, actor, request_id
             diff_text=_diff(path, baseline, canonical),
             commit_message=draft.commit_message,
             scenario_ref=ref,
+            scenario_versions=resolver.versions,
             previous=previous,
         )
         return _draft_to_summary(draft)
@@ -294,7 +309,7 @@ def _diff(path: str, baseline: str, source: str) -> str:
     )
 
 
-def _prepare(session, project, payload, docs, original):
+def _prepare(resolve, project, payload, docs, original):
     ref = payload.scenario_ref
     untouched = [s for s in original if s["ref"] != ref]
     operation = payload.operation
@@ -316,7 +331,7 @@ def _prepare(session, project, payload, docs, original):
         structured_doc=structured,
         project_type=project.project_type,
         peer_docs=docs,
-        resolve_documents=_ScenarioDocuments(session, project.project_id, payload.a_snapshot_ref),
+        resolve_documents=resolve,
     )
     if not result.valid:
         first = result.issues[0]

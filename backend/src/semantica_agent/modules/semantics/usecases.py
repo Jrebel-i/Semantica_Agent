@@ -481,6 +481,7 @@ class BatchFileSummaryModel(BaseModel):
     template_version: int
     base_commit: str | None
     content_sha256: str
+    diff_text: str
 
 
 class ValidateZoneCBatchData(BaseModel):
@@ -1082,6 +1083,7 @@ def validate_zone_c_batch(
                 template_version=f.template_version,
                 base_commit=f.base_commit,
                 content_sha256=f.content_sha256,
+                diff_text=f.diff_text,
             )
             for f in res.prepared_files
         ],
@@ -1653,6 +1655,7 @@ def _persist_committed_file(
     parent_commit_sha: str | None = None,
     manifest_sha256: str | None = None,
     reindex: bool = True,
+    remove: bool = False,
 ) -> ZoneCCommit:
     resolved_sha = (
         commit_sha
@@ -1667,7 +1670,11 @@ def _persist_committed_file(
             ZoneCFile.file_path == file_path,
         )
     )
-    if existing is None:
+    if remove:
+        if existing is None:
+            raise AppError(status_code=409, code="BASE_COMMIT_STALE", message="待删除的文件已变化")
+        session.delete(existing)
+    elif existing is None:
         session.add(
             ZoneCFile(
                 file_id=f"zcf_{uuid4().hex[:14]}",
@@ -1895,6 +1902,7 @@ def _apply_committed_revision_to_db(
             parent_commit_sha=parent_commit_sha,
             manifest_sha256=rev.manifest_sha256,
             reindex=False,
+            remove=item.get("operation") == "delete",
         )
     _reindex_project_entities(
         session, project_id=project.project_id, project_type=project.project_type, ts=ts
@@ -2094,6 +2102,17 @@ def put_zone_c_file(
         )
 
 
+def lock_revision_actor(session, project_id, actor, permission):
+    """Serialize review, resubmission and Git commit before reading proposal state."""
+    from semantica_agent.modules.iam.usecases import resolve_job_actor
+    from semantica_agent.modules.warehouse.publication import lock_project
+
+    lock_project(session, project_id)
+    fresh = resolve_job_actor(session, user_id=actor.user.user_id, job_id=actor.session_id)
+    require_permission(fresh, permission, project_id=project_id)
+    return fresh
+
+
 def _execute_reconcile_or_commit(
     engine: Engine,
     project_id: str,
@@ -2119,6 +2138,7 @@ def _execute_reconcile_or_commit(
 
     with git_adapter.project_lock():
         with create_session_factory(engine)() as session:
+            actor = lock_revision_actor(session, project_id, actor, "knowledge:assets")
             project = _require_zone_c_project(session, project_id, require_writable=True)
             from semantica_agent.modules.distillation.models import (
                 DistillationDecision,
@@ -2237,7 +2257,7 @@ def _execute_reconcile_or_commit(
                 )
 
             if (
-                (rev.manifest_version or MANIFEST_ALGORITHM_VERSION) != "v1"
+                approve_decision.manifest_version != rev.manifest_version
                 or not rev.base_c_commit
                 or not rev.evidence_sha256
             ):
@@ -2245,7 +2265,7 @@ def _execute_reconcile_or_commit(
                     status_code=409,
                     code="BASELINE_REAPPROVAL_REQUIRED",
                     message=(
-                        "Approved revision lacks verifiable v1 baseline or frozen evidence; "
+                        "Approved revision lacks verifiable baseline or frozen evidence; "
                         "create a new revision and re-review"
                     ),
                 )
@@ -2256,14 +2276,6 @@ def _execute_reconcile_or_commit(
                     code="DISTILL_EMPTY_FILES",
                     message="Approved revision contains zero files",
                 )
-            for rf in raw_files:
-                if rf.get("operation") == "delete":
-                    raise AppError(
-                        status_code=422,
-                        code="SEMANTIC_DELETE_NOT_ENABLED",
-                        message="File deletion is not enabled for Zone C commits",
-                    )
-
             if (
                 approve_decision.manifest_sha256 != rev.manifest_sha256
                 or approve_decision.base_c_commit != rev.base_c_commit
@@ -2318,7 +2330,23 @@ def _execute_reconcile_or_commit(
 
             frozen = verify_review_evidence(rev)
             baseline_map = _load_baseline_file_records(session, project_id)
+            head_info = git_adapter.inspect_head_commit()
+            recovering = head_info is not None and (
+                head_info.trailers.get("Semantica-Proposal") == proposal_id
+                and head_info.trailers.get("Semantica-Revision") == str(revision)
+            )
+            # A completed write reconciles against the versions reviewed before withdrawal.
+            versions = frozen.get("scenario_document_versions", {})
+            if not recovering:
+                versions = _require_fresh_zone_a_evidence(
+                    session, project_id, rev, ev_refs, ev_items, conflicts, versions
+                )
+
+            def frozen_versions(ids):
+                return {key: versions[key] for key in ids if key in versions}
+
             overlay_res = validate_zone_c_batch_overlay(
+                resolve_documents=frozen_versions,
                 baseline_files=baseline_map,
                 project_type=project.project_type,
                 changes=[
@@ -2344,11 +2372,13 @@ def _execute_reconcile_or_commit(
                 and overlay_res.manifest_sha256 == rev.manifest_sha256
             )
             # 1. Pre-crash Git HEAD inspection & exact trailer/parent/path/digest verification
-            head_info = git_adapter.inspect_head_commit()
-            if head_info is not None and (
-                head_info.trailers.get("Semantica-Proposal") == proposal_id
-                and head_info.trailers.get("Semantica-Revision") == str(revision)
-            ):
+            if recovering and head_info is not None:
+                expected_tree = baseline_tree.copy()
+                for f in raw_files:
+                    if f["operation"] == "delete":
+                        expected_tree.pop(f["file_path"], None)
+                    else:
+                        expected_tree[f["file_path"]] = f["yaml_content"]
 
                 def _head_matches_expected_blobs() -> bool:
                     if not set(head_info.changed_files.keys()).issubset(expected_files_map.keys()):
@@ -2381,8 +2411,7 @@ def _execute_reconcile_or_commit(
                     == (rev.evidence_sha256 or "")
                     and head_info.parent_sha == expected_parent
                     and (safe_overlay or legacy_recovery)
-                    and git_adapter.read_tree(head_info.commit_sha)
-                    == {**baseline_tree, **{f["file_path"]: f["yaml_content"] for f in raw_files}}
+                    and git_adapter.read_tree(head_info.commit_sha) == expected_tree
                     and not head_info.has_non_zone_c_changes
                     and _head_matches_expected_blobs()
                 )
@@ -2458,7 +2487,6 @@ def _execute_reconcile_or_commit(
                 )
 
             # A completed Git write must still reconcile even if A or B1 changed afterwards.
-            _require_fresh_zone_a_evidence(session, project_id, rev, ev_refs, ev_items, conflicts)
             if needs_b_snapshot(frozen) or any(f.get("layer") == "mapping" for f in raw_files):
                 from semantica_agent.modules.warehouse.usecases import (
                     _resolve_target_succeeded_batch,
@@ -2617,7 +2645,10 @@ def _execute_reconcile_or_commit(
 
             new_sha, parent_sha = git_adapter.commit_files_atomically(
                 expected_head=live_git_head,
-                files=[(f.file_path, f.yaml_content) for f in overlay_res.prepared_files],
+                files=[
+                    (f.file_path, None if f.operation == "delete" else f.yaml_content)
+                    for f in overlay_res.prepared_files
+                ],
                 commit_message=resolved_msg,
                 trailers=_build_git_trailers(
                     project_id=project_id,
@@ -2636,6 +2667,7 @@ def _execute_reconcile_or_commit(
             prepared_dicts = [
                 {
                     "file_path": f.file_path,
+                    "operation": f.operation,
                     "layer": f.layer,
                     "template_version": f.template_version,
                     "yaml_content": f.yaml_content,
