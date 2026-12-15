@@ -67,7 +67,22 @@ class FeedbackReceipt(BaseModel):
     auto_draft_triggered: bool
 
 
+class FeedbackBudget(BaseModel):
+    model: str
+    version: str
+    window: int
+    input_limit: int
+    output_reserve: int
+    input_tokens: int
+    output_tokens: int
+    unknown: int
+    rounds: int
+    calls: int
+    elapsed_ms: int
+
+
 class FeedbackItem(BaseModel):
+    budget: FeedbackBudget | None = None
     source_kind: str = ""
     source_refs: list[str] = Field(default_factory=list)
     item_id: str

@@ -28,7 +28,7 @@ from semantica_agent.modules.semantics.batch_validator import parse_doc_safely
 from semantica_agent.modules.semantics.models import ZoneCFile
 from semantica_agent.request_budget import BudgetError, ModelBudget
 
-from . import frozen_sources
+from . import frozen_sources, paged_tools, synthesis
 from .usecases import (
     ConflictSide,
     CreateProposalRequest,
@@ -49,6 +49,7 @@ class InvestigationResult:
     calls: int = 0
     elapsed_ms: int = 0
     remaining: list[str] = field(default_factory=list)
+    budget: dict | None = None
 
 
 @contextmanager
@@ -88,6 +89,9 @@ def _deadline(conn, timeout):
 class HttpInvestigator:
     """Only the configured gateway receives Platform SK. Never follow redirects."""
 
+    def __init__(self, attempt=None):
+        self.attempt = attempt
+
     def complete(self, *, base_url, model, api_key, request, timeout):
         url = urlsplit(base_url)
         if (
@@ -122,6 +126,13 @@ class HttpInvestigator:
                     if len(raw) > 65536:
                         raise BudgetError
                     doc = json.loads(raw)
+                    if self.attempt:
+                        # A rejected completion can still incur a charge.
+                        self.attempt.account(
+                            synthesis.Answer({}, doc.get("usage") or {}),
+                            len(request),
+                            json.loads(request)["max_tokens"],
+                        )
                     choice = doc["choices"][0]
                     if choice.get("finish_reason") == "length":
                         raise BudgetError
@@ -131,7 +142,10 @@ class HttpInvestigator:
                         "max_tokens"
                     ]:
                         raise BudgetError
-                    return _extract_json_object(choice["message"]["content"], stage="generate")
+                    return synthesis.Answer(
+                        _extract_json_object(choice["message"]["content"], stage="generate"),
+                        doc.get("usage") or {},
+                    )
         finally:
             conn.close()
 
@@ -202,31 +216,23 @@ def _platform(engine, settings):
     return _Platform(url, model, version, key, settings.platform_model_budgets[model])
 
 
-def _ask(client, config, budget, data):
+def _ask(client, config, budget, data, attempt):
     _check_data(data, config.key)
     window = config.window
-    request = json.dumps(
-        dict(
-            model=config.model,
-            temperature=0,
-            max_tokens=window.output,
-            messages=[
-                dict(role="system", content=_SYSTEM),
-                dict(role="user", content=json.dumps(data, ensure_ascii=False)),
-            ],
-        ),
-        ensure_ascii=False,
-    ).encode()
-    window.check(request)
+    request = synthesis.serialize(window, config.model, _SYSTEM, data)
     timeout = min(30, budget.left())
-    budget.rounds += 1
-    answer = client.complete(
-        base_url=config.url,
-        model=config.model,
-        api_key=config.key,
-        request=request,
-        timeout=timeout,
-    )
+    with attempt.model(
+        budget.rounds + 1, len(request), window.output_reserve, timeout
+    ) as available:
+        budget.rounds += 1
+        answer = client.complete(
+            base_url=config.url,
+            model=config.model,
+            api_key=config.key,
+            request=request,
+            timeout=min(available, budget.left()),
+        )
+        attempt.account(answer, len(request), window.output_reserve)
     budget.left()
     _check_data(answer, config.key)
     return answer
@@ -254,11 +260,26 @@ def investigate(
     client=None,
     tables=None,
     alternatives=None,
+    job_id=None,
+    require_management=False,
 ):
     """Run serial, deduplicated reads against one verified publication for one attempt."""
     budget = _Budget(monotonic())
+    attempt = synthesis.Attempt(job_id, None)
+    config = None
     evidence = []
     queue = []
+
+    def authorize():
+        if not require_management:
+            return
+        from semantica_agent.modules.iam import authz
+        from semantica_agent.modules.iam.usecases import resolve_job_actor
+
+        with create_session_factory(engine)() as db:
+            actor = resolve_job_actor(db, user_id=user_id, job_id=job_id)
+            for permission in ("distill:manage", "ask:chat"):
+                authz.require_permission(actor, permission, project_id=project_id)
 
     def finish(status, proposal=None, remaining=None):
         return InvestigationResult(
@@ -269,9 +290,11 @@ def investigate(
             budget.calls,
             int(1000 * (monotonic() - budget.start)),
             remaining or [],
+            attempt.summary(config.model, config.window) if config else None,
         )
 
     try:
+        authorize()
         scope = frozen_sources.freeze_sources(
             engine,
             settings,
@@ -289,7 +312,13 @@ def investigate(
             raise ValueError
         zones = ("A", "C") if project_type == "knowledge_only" else ("A", "C", "B")
         config = _platform(engine, settings)
-        client = client or HttpInvestigator()
+        if job_id:
+            from .budget_ledger import Ledger
+
+            attempt = synthesis.Attempt(
+                job_id, Ledger(engine, project_id, source_id, source_id, job_id)
+            )
+        client = client or HttpInvestigator(attempt)
         term = target or (missing or [question])[0]
         data = dict(
             target=term,
@@ -316,6 +345,14 @@ def investigate(
             if budget.rounds >= 4:
                 raise BudgetError
             before = budget.calls
+            try:
+                loaded = len(synthesis.serialize(config.window, config.model, _SYSTEM, data))
+                pool = synthesis.Round(config.window, loaded=loaded)
+            except BudgetError:
+                # Keep one local evidence page for the reviewer. Nothing enters a model request.
+                if evidence:
+                    raise
+                pool = None
             while queue and budget.calls - before < 4:
                 zone, query, offset = queue.pop(0)
                 if (
@@ -330,17 +367,25 @@ def investigate(
                     continue
                 seen.add(token)
                 budget.left()
-                budget.calls += 1
-                page = frozen_sources.load_sources(
-                    engine,
-                    settings,
-                    user_id=user_id,
-                    frozen=scope,
-                    query=query,
-                    zone=zone,
-                    offset=offset,
-                    max_bytes=16384,
-                )
+                key = str(budget.calls + 1)
+                grant = pool.reserve(key, 2000) if pool else 2000
+                authorize()
+                with attempt.tool(budget.calls + 1):
+                    budget.calls += 1
+                    page = paged_tools.search_evidence(
+                        engine,
+                        settings,
+                        reader=frozen_sources,
+                        user_id=user_id,
+                        frozen=scope,
+                        query=query,
+                        zone=zone,
+                        offset=offset,
+                        remaining=grant,
+                        reserved=grant,
+                    )
+                if pool:
+                    pool.consume(key, len(json.dumps(page, ensure_ascii=False).encode()))
                 budget.left()
                 for item in page["items"]:
                     if item["zone"] != zone:
@@ -364,6 +409,8 @@ def investigate(
                             mentions=item.get("mentions", []),
                         )
                     )
+                if pool is None:
+                    raise BudgetError
                 nxt = page["next_offset"]
                 if nxt is not None:
                     if nxt <= offset:
@@ -375,7 +422,8 @@ def investigate(
                 return finish("UNRESOLVED", remaining=["现有范围内缺少可核验定义"])
             if _platform(engine, settings) != config:
                 raise ValueError
-            answer = _ask(client, config, budget, data)
+            authorize()
+            answer = _ask(client, config, budget, data, attempt)
             if not isinstance(answer, dict):
                 raise ValueError
             if "search" in answer:
@@ -403,9 +451,14 @@ def investigate(
                 budget.left()
                 return result
         raise ValueError
-    except (TimeoutError, BudgetError):
+    except (TimeoutError, BudgetError) as failure:
         remaining = [f"{zone} 区未核实，起点 {offset}" for zone, _, offset in queue[:12]]
-        return finish("BUDGET_EXHAUSTED", remaining=remaining or ["补证未完成，请缩小范围重试"])
+        reason = (
+            "补证或模型调用超时"
+            if isinstance(failure, TimeoutError)
+            else "已达到模型窗口或补证用量限制"
+        )
+        return finish("BUDGET_EXHAUSTED", remaining=[reason, *remaining])
     except (
         AppError,
         SQLAlchemyError,

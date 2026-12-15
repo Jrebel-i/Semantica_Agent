@@ -70,7 +70,7 @@ def plan_digest(
         parser,
         digest,
         endpoint,
-        [(model.name, model.budget.model_dump()) for model in models],
+        [(model.name, model.budget.model_dump(exclude={"target_input"})) for model in models],
     ]
     state = hashlib.sha256(json.dumps(identity, sort_keys=True).encode())
     for piece in pieces:

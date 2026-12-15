@@ -61,7 +61,16 @@ def read_for_search(engine, settings, pid, user_id, release_id, *, permission, b
 
 
 def _read(
-    engine, settings, pid, user_id, release_id, *, permission, backend=None, search=False
+    engine,
+    settings,
+    pid,
+    user_id,
+    release_id,
+    *,
+    permission,
+    backend=None,
+    search=False,
+    source_only=False,
 ) -> ReleaseView:
     export = permission == "knowledge:assets"
     with create_session_factory(engine)() as session:
@@ -126,7 +135,7 @@ def _read(
     try:
         # The PG search adapter verifies the seal and authorization in its query transaction.
         vectors = None
-        if not search or selected != "postgresql":
+        if not source_only and (not search or selected != "postgresql"):
             vectors = verify_published(
                 engine, settings, project, user_id, version, inputs, permission, search=search
             )

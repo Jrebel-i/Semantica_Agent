@@ -495,3 +495,59 @@ describe('audit ledger',()=>{
     expect(calls[2]).toEqual({page:'1',page_size:'20'});
   });
 });
+
+describe('deployed background model limits', () => {
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+    localStorage.clear();
+  });
+
+  const generation = {
+    model: 'generator', source: 'deployment', count_method: 'utf8_bytes', version: 'a'.repeat(64),
+    window: 32000, output: 4096, output_reserve: 4096, margin: 1024, target_input: 40000, input_limit: 26880,
+  };
+  async function visit(model_budgets: unknown) {
+    window.history.pushState({}, '', '/governance');
+    localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, 'valid.jwt');
+    vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+      if (path.endsWith('/auth/session')) return sessionForRole('admin');
+      if (path.endsWith('/admin/platform-sk')) return reply({
+        base_url: '', default_distill_model: 'generator', default_verify_model: 'verifier', version: 2, model_budgets,
+      });
+      return reply({items: [], total: 0, permission_catalog: [], page: 1, page_size: 20});
+    }));
+    render(<App />);
+    const user = userEvent.setup();
+    await user.click(await screen.findByTestId('tab-gov-platform'));
+    return screen.findByRole('region', {name: '后台模型预算'});
+  }
+
+  it('shows deployed model limits and blocks a verifier with no trusted window', async () => {
+    const pane = await visit([generation]);
+    expect(pane).toHaveTextContent('生成 · generator');
+    expect(pane).toHaveTextContent('部署配置');
+    expect(pane).toHaveTextContent('utf8_bytes');
+    expect(pane).toHaveTextContent('窗口 32000');
+    expect(pane).toHaveTextContent('输出上限 4096');
+    expect(pane).toHaveTextContent('安全余量 1024');
+    expect(pane).toHaveTextContent('目标输入 40000');
+    expect(pane).toHaveTextContent('有效输入 26880');
+    expect(pane).toHaveTextContent(generation.version);
+    expect(pane).toHaveTextContent('校验 · verifier');
+    expect(pane).toHaveTextContent('缺少可信预算，已阻止调用');
+    expect(pane.querySelector('input,button,select')).toBeNull();
+  });
+
+  it.each([
+    [{...generation, source: 'probe'}, '缺少可信预算'],
+    [{...generation, count_method: 'guess'}, '缺少可信预算'],
+    [{...generation, version: ''}, '缺少可信预算'],
+    [{...generation, input_limit: 0, window: 1024}, '窗口不足，已阻止调用'],
+  ] as const)('does not claim a usable input allowance for invalid limits %#', async (bad, problem) => {
+    const pane = await visit([bad, {...generation, model: 'verifier', input_limit: 15600}]);
+    expect(pane).toHaveTextContent(problem);
+    expect(pane).not.toHaveTextContent('有效输入 26880');
+    expect(pane).toHaveTextContent('有效输入 15600');
+  });
+});

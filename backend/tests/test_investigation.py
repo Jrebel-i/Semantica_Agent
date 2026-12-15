@@ -462,3 +462,71 @@ def test_scan_hints_cannot_replace_verified_definition(worker):
     for channel in ("conversation", "coldstart"):
         result = worker.run(source=channel, expert_hint=CLAIM, expected_definition=CLAIM)
         assert result.status == "UNRESOLVED" and not result.proposal
+
+
+def test_ledger_replay_and_usage_survive_a_worker_restart(worker):
+    from semantica_agent.modules.distillation.synthesis import Answer
+
+    def complete(**kw):
+        worker.requests.append(kw)
+        return Answer(
+            dict(definition=CLAIM, citations=[1]), dict(prompt_tokens=800, completion_tokens=100)
+        )
+
+    worker.complete = complete
+    initial = worker.run(job_id="initial")
+    assert initial.status == "RESOLVED"
+    assert initial.budget["input_tokens"] == 800 and initial.budget["output_tokens"] == 100
+    replay = worker.run(job_id="initial")
+    assert replay.status == "BUDGET_EXHAUSTED"
+    assert replay.budget["rounds"] == 1 and replay.budget["unknown"] == 0
+    assert len(worker.requests) == 1 and len(worker.reads) == 2
+    assert worker.run(job_id="manual").status == "RESOLVED"
+    assert len(worker.requests) == 2
+
+
+def test_gateway_overrun_is_charged_before_rejecting_output(worker, monkeypatch):
+    from unittest.mock import MagicMock
+
+    from semantica_agent.modules.distillation import investigation
+    from semantica_agent.modules.distillation.budget_ledger import Ledger
+
+    gateway = MagicMock()
+    response = gateway.return_value.getresponse.return_value.__enter__.return_value
+    response.status = 200
+    response.read.return_value = json.dumps(
+        dict(
+            usage=dict(prompt_tokens=800, completion_tokens=5000),
+            choices=[dict(finish_reason="length")],
+        )
+    ).encode()
+    monkeypatch.setattr(investigation.http.client, "HTTPSConnection", gateway)
+    monkeypatch.setattr(investigation.http.client, "HTTPConnection", gateway)
+    result = worker.run(job_id="large", client=None)
+    assert result.status == "BUDGET_EXHAUSTED"
+    usage = Ledger(worker.web.app.state.engine, "proj_kb", "g1", "g1", "large").snapshot()["task"]
+    assert usage["overruns"] == 1 and usage["output_tokens"] == 5000
+    assert worker.run(job_id="retry").status == "BUDGET_EXHAUSTED"
+    assert not worker.requests
+
+
+def test_retry_rechecks_management_before_second_round(worker, monkeypatch):
+    from semantica_agent.core.errors import AppError
+    from semantica_agent.modules.iam import authz, usecases
+
+    monkeypatch.setattr(usecases, "resolve_job_actor", lambda *a, **kw: object())
+
+    def check(actor, permission, **kw):
+        if permission == "distill:manage" and worker.requests:
+            raise AppError(status_code=403, code="DENIED", message="denied")
+
+    monkeypatch.setattr(authz, "require_permission", check)
+
+    def complete(**kw):
+        worker.requests.append(kw)
+        return dict(search=[dict(zone="A", query="退款")])
+
+    worker.complete = complete
+    result = worker.run(job_id="retry", require_management=True)
+    assert result.status == "SOURCE_UNAVAILABLE"
+    assert len(worker.requests) == 1 and len(worker.reads) == 2

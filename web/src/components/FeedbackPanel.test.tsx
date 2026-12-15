@@ -9,6 +9,8 @@ const gap:components['schemas']['FeedbackItem'] = {
   channel:'gaps',source_kind:'',item_id:'g1',question:'有效订单如何计算',reason:'信息不全',expected_definition:'',
   target_entity_ref:'',release_id:'v2',expert_hint:'',status:'BUDGET_EXHAUSTED',created_at:'2026-12-14T10:00:00Z',
   missing_concepts:['有效订单'],searched_scope:['订单口径'],candidate_b_tables:['orders'],
+  budget:{model:'local-gen',version:'4'.repeat(64),window:32000,input_limit:26904,output_reserve:4096,
+    input_tokens:9200,output_tokens:4600,unknown:1,rounds:4,calls:10,elapsed_ms:78000},
   evidence_refs:['v2#orders'],remaining:['缺少日期'],proposal_id:null,trigger_count:4,rounds:4,calls:10,elapsed_ms:78000,
 };
 function reply(data:unknown,status=200){
@@ -34,6 +36,9 @@ it('loads gap evidence and retries once with a hint, keeping evidence on failure
   expect(await screen.findByText('有效订单')).toBeVisible();
   await user.click(screen.getByText('查看证据与补证预算'));
   for(const value of ['订单口径','orders','缺少日期','v2#orders']) expect(screen.getByText(value)).toBeVisible();
+  expect(screen.getByText(/local-gen/)).toHaveTextContent('单轮输入上限 26904')
+  expect(screen.getByText(/累计输入 9200/)).toHaveTextContent('累计输出 4600')
+  expect(screen.getByText(/1 次用量待核对/)).toBeVisible()
   const hint=screen.getByLabelText('专家提示');
   await user.type(hint,' 排除退票 ');
   const retry=screen.getByRole('button',{name:'重试生成初稿'});

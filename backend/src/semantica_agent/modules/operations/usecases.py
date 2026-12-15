@@ -154,6 +154,21 @@ class UpdatePlatformSkConfigInput(BaseModel):
         return value
 
 
+class PlatformModelBudgetData(BaseModel):
+    """Deployment-provided background model limits, independent of editable SK settings."""
+
+    model: str
+    source: Literal["deployment"]
+    count_method: Literal["utf8_bytes"]
+    window: int
+    output: int
+    output_reserve: int
+    margin: int
+    target_input: int
+    input_limit: int
+    version: str
+
+
 class PlatformSkConfigData(BaseModel):
     """Masked Platform SK & model config view (never returns plaintext secret)."""
 
@@ -164,6 +179,7 @@ class PlatformSkConfigData(BaseModel):
     approved_base_urls: list[str] = Field(default_factory=list)
     default_distill_model: str
     default_verify_model: str
+    model_budgets: list[PlatformModelBudgetData]
     version: int
     updated_at_utc: str
 
@@ -343,6 +359,21 @@ def _serialize_platform_sk_config(
         approved_base_urls=list(settings.parsed_approved_litellm_base_urls),
         default_distill_model=cfg.default_distill_model,
         default_verify_model=cfg.default_verify_model,
+        model_budgets=[
+            PlatformModelBudgetData(
+                model=model,
+                source="deployment",
+                count_method="utf8_bytes",
+                window=budget.window,
+                output=budget.output,
+                output_reserve=budget.output_reserve,
+                margin=budget.margin,
+                target_input=budget.target_input,
+                input_limit=budget.input_limit,
+                version=budget.version,
+            )
+            for model, budget in sorted(settings.platform_model_budgets.items())
+        ],
         version=int(cfg.version),
         updated_at_utc=_format_utc(cfg.updated_at),
     )

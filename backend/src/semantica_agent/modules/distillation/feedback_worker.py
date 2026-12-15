@@ -27,6 +27,12 @@ def _investigate(engine, settings, job, row):
         frozen=frozen,
         source=row.channel,
         source_id=row.item_id,
+        job_id=job.job_id,
+        require_management=bool(
+            job.payload.get("retry")
+            or row.channel in {"conversation", "coldstart"}
+            or job.kind == "distillation.regenerate"
+        ),
         question=d["question"],
         target=d["target_entity_ref"] or (d["missing_concepts"] or [d["question"]])[0],
         missing=d["missing_concepts"],
@@ -112,6 +118,7 @@ def execute_feedback(engine, settings, job):
             rounds=result.rounds,
             calls=result.calls,
             elapsed_ms=result.elapsed_ms,
+            budget=result.budget,
         )
         row.status = result.status
         if initial.details != row.details:

@@ -145,7 +145,13 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,renderPro
         </dl>
         <details>
           <summary className="cursor-pointer text-[var(--accent)]">查看证据与补证预算</summary>
-          <p>已用 {item.rounds} / 4 轮 · {item.calls} / 12 次调用 · {item.elapsed_ms/1000} / 90 秒</p>
+          <p>已用 {item.budget?.rounds ?? item.rounds} / 4 轮 · {item.budget?.calls ?? item.calls} / 12 次调用 · {(item.budget?.elapsed_ms ?? item.elapsed_ms)/1000} / 90 秒</p>
+          {item.budget && <div className="space-y-1 text-sm [overflow-wrap:anywhere]">
+            <p>{item.budget.model} · 窗口 {item.budget.window} · 单轮输入上限 {item.budget.input_limit} 字节 · 输出预留 {item.budget.output_reserve}</p>
+            <p>本次补证累计输入 {item.budget.input_tokens} · 累计输出 {item.budget.output_tokens} Token</p>
+            {item.budget.unknown>0 && <p>{item.budget.unknown} 次用量待核对，累计值包含预留上限。</p>}
+            <p className="text-xs text-[var(--muted)]">预算版本 {item.budget.version}</p>
+          </div>}
           <dl><Field title="证据来源" value={item.evidence_refs}/></dl>
           {item.evidence_items?.map((anchor,index)=>{
             if(project.type==='knowledge_only' && anchor.source_type==='zone_b') return null;

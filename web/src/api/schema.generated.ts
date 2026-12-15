@@ -6325,10 +6325,36 @@ export interface components {
              */
             target_ref: string;
         };
+        /** FeedbackBudget */
+        FeedbackBudget: {
+            /** Calls */
+            calls: number;
+            /** Elapsed Ms */
+            elapsed_ms: number;
+            /** Input Limit */
+            input_limit: number;
+            /** Input Tokens */
+            input_tokens: number;
+            /** Model */
+            model: string;
+            /** Output Reserve */
+            output_reserve: number;
+            /** Output Tokens */
+            output_tokens: number;
+            /** Rounds */
+            rounds: number;
+            /** Unknown */
+            unknown: number;
+            /** Version */
+            version: string;
+            /** Window */
+            window: number;
+        };
         /** FeedbackItem */
         FeedbackItem: {
             /** Alternatives */
             alternatives?: string[];
+            budget?: components["schemas"]["FeedbackBudget"] | null;
             /** Calls */
             calls: number;
             /** Candidate B Tables */
@@ -7507,6 +7533,38 @@ export interface components {
             total: number;
         };
         /**
+         * PlatformModelBudgetData
+         * @description Deployment-provided background model limits, independent of editable SK settings.
+         */
+        PlatformModelBudgetData: {
+            /**
+             * Count Method
+             * @constant
+             */
+            count_method: "utf8_bytes";
+            /** Input Limit */
+            input_limit: number;
+            /** Margin */
+            margin: number;
+            /** Model */
+            model: string;
+            /** Output */
+            output: number;
+            /** Output Reserve */
+            output_reserve: number;
+            /**
+             * Source
+             * @constant
+             */
+            source: "deployment";
+            /** Target Input */
+            target_input: number;
+            /** Version */
+            version: string;
+            /** Window */
+            window: number;
+        };
+        /**
          * PlatformSkConfigData
          * @description Masked Platform SK & model config view (never returns plaintext secret).
          */
@@ -7525,6 +7583,8 @@ export interface components {
             key_version?: string | null;
             /** Masked Key */
             masked_key?: string | null;
+            /** Model Budgets */
+            model_budgets: components["schemas"]["PlatformModelBudgetData"][];
             /** Updated At Utc */
             updated_at_utc: string;
             /** Version */

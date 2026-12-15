@@ -206,3 +206,30 @@ def test_holder_permissions_and_cross_project_rejection(stores, sandbox_pg):
         pin_release(s, owner, pid, version)
         assert s.scalar(text("SELECT count(*) FROM semantica_search.release_holders")) == 1
     release_hold(reader, member, pid, version, "session", "chat")
+
+
+def test_paged_search_cannot_fall_back_to_retired_pg_release(stores, monkeypatch):
+    from semantica_agent.core.errors import AppError
+    from semantica_agent.modules.distillation import frozen_sources, paged_tools
+
+    pid, owner, reader, builder = stores
+    _, old, _ = _versions(stores)[0]
+    assert retire_release(builder, owner, pid, old, retain_for=timedelta(microseconds=1))
+
+    def missing_index(*args, **kwargs):
+        assert not kwargs.get("source_only"), "retired snapshot must never be reopened"
+        raise AppError(status_code=503, code="RELEASE_UNAVAILABLE", message="retired")
+
+    monkeypatch.setattr(frozen_sources, "_read", missing_index)
+    with pytest.raises(AppError) as exc:
+        paged_tools.read_page(
+            reader,
+            None,
+            user_id=owner,
+            frozen=dict(project_id=pid, release_id=old, backend="postgresql"),
+            execution_id="check",
+            tool=paged_tools.SEARCH,
+            remaining=2000,
+            reserved=2000,
+        )
+    assert exc.value.code == "RELEASE_UNAVAILABLE" and exc.value.status_code == 409

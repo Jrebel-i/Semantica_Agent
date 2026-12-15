@@ -158,6 +158,10 @@ def test_cli_gap_to_review_with_real_release_and_fake_platform(chat, monkeypatch
     assert run_claimed_job(engine, job_id, settings=chat[1]) == "succeeded"
     outcome = data(client.get(ROOT + "/gaps/items/" + key))
     assert seen == [True] and outcome["proposal_id"], outcome
+    assert outcome["budget"]["model"] == "qwen-plus"
+    assert outcome["budget"]["input_tokens"] > 0
+    assert outcome["budget"]["unknown"] == 1
+    assert outcome["budget"]["output_tokens"] == 4096
     proposal = data(client.get(ROOT + "/items/" + outcome["proposal_id"]))
     assert proposal["source"] == "gaps" and proposal["status"] == "pending_review"
 

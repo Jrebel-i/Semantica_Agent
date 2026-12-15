@@ -25,7 +25,7 @@ BACKEND = {
     ),
     "retrieval": "project_mcp pg_* retrieval* build* snapshot_*",
     "builds": (
-        "eval_runs "
+        "eval_runs paged_tools frozen_sources "
         "mcp_metadata join_proofs pg_* postgres_projects retrieval* ossie_export "
         "query_results alignment regeneration review_* build* jobs migrations zone_b_publication zone_c_git_commit snapshot_*"
     ),
@@ -42,14 +42,14 @@ BACKEND = {
         "multifile_revision_freeze snapshot_approval build*"
     ),
     "distillation": (
-        "alignment regeneration review_* jobs scenario_review feedback* conversation_sources sql_history chat_pg frozen_sources investigation join_proofs distillation_* "
+        "synthesis_budget budget_ledger paged_tools alignment regeneration review_* jobs scenario_review feedback* conversation_sources sql_history chat_pg frozen_sources investigation join_proofs distillation_* "
         "multifile_revision_freeze zone_c_git_commit "
         "mapping_ledger build*"
     ),
     "chat": "eval_runs eval_rejection mcp_turn mcp_validation_parity result_analysis analyze_result query_results query_execution* confirmation_scope cli_clarifications runner_turns claude_cli codex_cli cli_bridge chat* ticket* feedback* personal_* model_gateway migrations",
     "evaluation": "eval_* jobs query_execution query_worker pg_retention ticket* chat_runs chat_pg project_mcp pg_mcp query_plans migrations",
     "workspace": "chat* workspace personal_* model_gateway service_accounts credentials",
-    "operations": "traces rbac query_execution query_results runner_turns operations_* agent_runners_* personal_model_pool document_migration build*",
+    "operations": "traces rbac query_execution query_results runner_turns operations_* agent_runners_* personal_model_pool synthesis_budget document_migration build*",
     "jobs": "jobs eval_runs eval_queries review_* regeneration query_worker query_execution* feedback* document_migration zone_c_git_commit system_events build*",
     "system": "system_events probes_and_version spa_deeplinks",
 }
@@ -67,7 +67,7 @@ FRONTEND = {
         "apiClient"
     ),
     "personal usepersonal workspace askmodel credentials": "ChatSessionsFlow Personal AgentRunners",
-    "audit agentrunners platformadmin operations": "audit AgentRunners PlatformAdmin PersonalSettings",
+    "audit agentrunners platformadmin platformmodel operations": "audit AgentRunners PlatformAdmin PersonalSettings",
     "projects": "Projects WorkbenchShell",
     "system jobs": "System",
     "dingtalk login auth iam rbac": "DingTalk Auth Rbac WorkbenchShell",
@@ -94,6 +94,14 @@ def select_tests(paths):
     for name in paths:
         path = Path(name)
         if name in CONTRACT:
+            plan.contract = True
+        elif name == "backend/src/semantica_agent/request_budget.py":
+            plan.reasons.add("后台模型窗口和请求预算")
+            plan.backend.update(f"tests/test_{key}.py" for key in (
+                "synthesis_budget", "budget_ledger", "paged_tools", "investigation", "feedback",
+                "operations_admin", "document_batches", "document_migration",
+            ))
+            plan.web.update({"src/components/PlatformAdminFlow.test.tsx", "src/components/FeedbackPanel.test.tsx"})
             plan.contract = True
         elif name=="backend/tests/mcp_sdk_client.py":
             plan.backend.add("tests/test_mcp_sdk.py")

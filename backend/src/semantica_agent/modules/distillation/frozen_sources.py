@@ -22,10 +22,24 @@ def _unavailable():
     )
 
 
-def _read(engine, settings, project_id, user_id, release_id, backend):
+def _read(engine, settings, project_id, user_id, release_id, backend, *, source_only=False):
     if not release_id or backend not in ("legacy", "postgresql"):
         raise _unavailable()
-    view = read_release(engine, settings, project_id, user_id=user_id, release_id=release_id)
+    if source_only:
+        # Only used to scan the sealed manifest without consulting its search index.
+        from semantica_agent.modules.builds.views import _read as read_manifest
+
+        view = read_manifest(
+            engine,
+            settings,
+            project_id,
+            user_id,
+            release_id,
+            permission="ask:chat",
+            source_only=True,
+        )
+    else:
+        view = read_release(engine, settings, project_id, user_id=user_id, release_id=release_id)
     m = view.manifest
     kind = m["policy"]["project_type"]
     if (

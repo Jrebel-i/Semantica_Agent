@@ -267,3 +267,13 @@ def test_evaluation_runs_cover_dispatch_confirmation_and_report():
     assert {"tests/test_eval_runs.py", "tests/test_eval_queries.py", "tests/test_jobs.py",
             "tests/test_query_worker.py", "tests/test_pg_retention.py"} <= plan.backend
     assert "src/components/EvaluationFlow.test.tsx" in plan.web
+
+
+def test_shared_budget_checks_cross_module_consumers():
+    plan = select_tests(["backend/src/semantica_agent/request_budget.py"])
+    assert plan.parallel and plan.contract
+    assert {"tests/test_document_batches.py", "tests/test_budget_ledger.py",
+            "tests/test_investigation.py", "tests/test_paged_tools.py",
+            "tests/test_operations_admin.py"} <= plan.backend
+    assert {"src/components/FeedbackPanel.test.tsx",
+            "src/components/PlatformAdminFlow.test.tsx"} <= plan.web

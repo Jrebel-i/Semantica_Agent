@@ -27,6 +27,7 @@ from semantica_agent.modules.operations.usecases import (
     PURPOSE_PLATFORM_INFRA_SECRET,
     list_infra_services,
 )
+from semantica_agent.request_budget import ModelBudget
 
 TEST_KEK = "v1:MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
 PLAT_SK_SECRET = "sk-platform-distill-secret-2026"
@@ -542,3 +543,57 @@ def test_http_infra_health_checker_live_probes() -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_admin_sees_deployed_model_limits_and_read_only_budget_versions(
+    migrated_settings_factory: Callable[..., tuple[Settings, Path]],
+) -> None:
+    settings, _ = migrated_settings_factory()
+    admin = _seed_user(settings, user_id="ops", username="ops", role_id="admin")
+    url = "/api/v1/admin/platform-sk"
+    with TestClient(create_app(settings)) as client:
+        response = client.get(url, headers=admin)
+        assert response.status_code == 200
+        budgets = response.json()["data"]["model_budgets"]
+        assert [row["model"] for row in budgets] == ["qwen-max", "qwen-plus"]
+        assert budgets[0] == {
+            "model": "qwen-max",
+            "source": "deployment",
+            "count_method": "utf8_bytes",
+            "window": 32000,
+            "output": 4096,
+            "output_reserve": 4096,
+            "margin": 1024,
+            "target_input": 40000,
+            "input_limit": 26880,
+            "version": settings.platform_model_budgets["qwen-max"].version,
+        }
+        forged = client.put(
+            url,
+            headers=admin,
+            json={"model_budgets": [], "default_verify_model": "unknown"},
+        )
+        assert forged.status_code == 200
+        assert forged.json()["data"]["model_budgets"] == budgets
+        assert client.get(url).status_code == 401
+        maint = _seed_user(settings, user_id="maint", username="maint", role_id="maintainer")
+        denied = client.get(url, headers=maint)
+        assert denied.status_code == 403
+        assert "qwen-max" not in denied.text
+
+    revised = settings.model_copy(
+        update={
+            "platform_model_budgets": {
+                "qwen-max": ModelBudget(
+                    window=128000, output=16000, margin=500, target_input=18000
+                ),
+                "qwen-plus": ModelBudget(window=8000, output=8000, margin=100),
+            }
+        }
+    )
+    with TestClient(create_app(revised)) as client:
+        rows = client.get(url, headers=admin).json()["data"]["model_budgets"]
+        assert rows[0]["version"] != budgets[0]["version"]
+        assert rows[0]["input_limit"] == 18000
+        assert rows[0]["output_reserve"] == 8000
+        assert rows[1]["input_limit"] == 0

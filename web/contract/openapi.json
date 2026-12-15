@@ -11195,6 +11195,69 @@
         "title": "EvidenceConflictInput",
         "type": "object"
       },
+      "FeedbackBudget": {
+        "properties": {
+          "calls": {
+            "title": "Calls",
+            "type": "integer"
+          },
+          "elapsed_ms": {
+            "title": "Elapsed Ms",
+            "type": "integer"
+          },
+          "input_limit": {
+            "title": "Input Limit",
+            "type": "integer"
+          },
+          "input_tokens": {
+            "title": "Input Tokens",
+            "type": "integer"
+          },
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "output_reserve": {
+            "title": "Output Reserve",
+            "type": "integer"
+          },
+          "output_tokens": {
+            "title": "Output Tokens",
+            "type": "integer"
+          },
+          "rounds": {
+            "title": "Rounds",
+            "type": "integer"
+          },
+          "unknown": {
+            "title": "Unknown",
+            "type": "integer"
+          },
+          "version": {
+            "title": "Version",
+            "type": "string"
+          },
+          "window": {
+            "title": "Window",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "model",
+          "version",
+          "window",
+          "input_limit",
+          "output_reserve",
+          "input_tokens",
+          "output_tokens",
+          "unknown",
+          "rounds",
+          "calls",
+          "elapsed_ms"
+        ],
+        "title": "FeedbackBudget",
+        "type": "object"
+      },
       "FeedbackItem": {
         "properties": {
           "alternatives": {
@@ -11203,6 +11266,16 @@
             },
             "title": "Alternatives",
             "type": "array"
+          },
+          "budget": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FeedbackBudget"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "calls": {
             "title": "Calls",
@@ -14463,6 +14536,67 @@
         "title": "PersonalSkillsListData",
         "type": "object"
       },
+      "PlatformModelBudgetData": {
+        "description": "Deployment-provided background model limits, independent of editable SK settings.",
+        "properties": {
+          "count_method": {
+            "const": "utf8_bytes",
+            "title": "Count Method",
+            "type": "string"
+          },
+          "input_limit": {
+            "title": "Input Limit",
+            "type": "integer"
+          },
+          "margin": {
+            "title": "Margin",
+            "type": "integer"
+          },
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "output": {
+            "title": "Output",
+            "type": "integer"
+          },
+          "output_reserve": {
+            "title": "Output Reserve",
+            "type": "integer"
+          },
+          "source": {
+            "const": "deployment",
+            "title": "Source",
+            "type": "string"
+          },
+          "target_input": {
+            "title": "Target Input",
+            "type": "integer"
+          },
+          "version": {
+            "title": "Version",
+            "type": "string"
+          },
+          "window": {
+            "title": "Window",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "model",
+          "source",
+          "count_method",
+          "window",
+          "output",
+          "output_reserve",
+          "margin",
+          "target_input",
+          "input_limit",
+          "version"
+        ],
+        "title": "PlatformModelBudgetData",
+        "type": "object"
+      },
       "PlatformSkConfigData": {
         "description": "Masked Platform SK & model config view (never returns plaintext secret).",
         "properties": {
@@ -14511,6 +14645,13 @@
             ],
             "title": "Masked Key"
           },
+          "model_budgets": {
+            "items": {
+              "$ref": "#/components/schemas/PlatformModelBudgetData"
+            },
+            "title": "Model Budgets",
+            "type": "array"
+          },
           "updated_at_utc": {
             "title": "Updated At Utc",
             "type": "string"
@@ -14525,6 +14666,7 @@
           "base_url",
           "default_distill_model",
           "default_verify_model",
+          "model_budgets",
           "version",
           "updated_at_utc"
         ],

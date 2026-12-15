@@ -1,3 +1,4 @@
+import { PlatformModelBudgets } from './PlatformModelBudgets';
 import {
   Activity,
   AlertTriangle,
@@ -548,6 +549,8 @@ export function PlatformAdminPanel({
           </button>
         </div>
       </form>
+
+      {platformConfig && <PlatformModelBudgets config={platformConfig} />}
 
       {/* 2. Agent Runners Registry & LiteLLM Model Capability Probes (S13.2) */}
       <AgentRunnersModelsSection
