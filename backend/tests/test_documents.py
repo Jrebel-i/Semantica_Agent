@@ -4,10 +4,12 @@ import io
 import sqlite3
 import zipfile
 import zlib
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 from semantica_agent.app import create_app
@@ -437,3 +439,131 @@ def test_zone_a_batch_import_formats_dedupe_rejections_and_versioned_reader(
         )
         assert arch_up.status_code == 409
         assert arch_up.json()["code"] == "PROJECT_ARCHIVED_READ_ONLY"
+
+
+_ZONE_A = "/api/v1/knowledge/proj_jobs/zone-a"
+
+
+@pytest.fixture
+def zone_a_client(
+    migrated_settings_factory: Callable[..., tuple[Settings, Path]],
+) -> Iterator[tuple[TestClient, sqlite3.Connection]]:
+    settings, db_path = migrated_settings_factory()
+    headers = _seed_user_headers(settings, user_id="usr_jobs", username="jobs", role_id="admin")
+    with TestClient(create_app(settings), raise_server_exceptions=False) as client:
+        client.headers.update(headers)
+        response = client.post(
+            "/api/v1/projects",
+            json={
+                "id": "proj_jobs",
+                "name": "迁移任务",
+                "type": "knowledge_only",
+                "initial_members": [{"user_id": "usr_jobs", "role_id": "admin"}],
+            },
+        )
+        assert response.status_code == 201, response.text
+        conn = sqlite3.connect(db_path, isolation_level=None)
+        try:
+            yield client, conn
+        finally:
+            conn.close()
+
+
+def _upload_rules(client: TestClient) -> httpx.Response:
+    return client.post(
+        f"{_ZONE_A}/documents",
+        files={
+            "files": ("rules.md", "# 出票口径规范\n出票口径按净额统计。".encode(), "text/markdown")
+        },
+    )
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_document_job_link_is_atomic(
+    zone_a_client: tuple[TestClient, sqlite3.Connection], retry: bool
+) -> None:
+    client, conn = zone_a_client
+    if retry:
+        item = _upload_rules(client).json()["data"]["items"][0]
+        conn.execute("UPDATE zone_a_migration_tasks SET status='failed', error_code='TIMEOUT'")
+        conn.execute("UPDATE zone_a_documents SET migration_status='failed'")
+    conn.execute("""
+        CREATE TRIGGER fail_link BEFORE UPDATE OF job_id ON zone_a_migration_tasks
+        WHEN NEW.job_id IS NOT NULL BEGIN SELECT RAISE(ABORT, 'link failed'); END
+    """)
+    if retry:
+        response = client.post(f"{_ZONE_A}/migration-tasks/{item['task_id']}/retry")
+    else:
+        response = _upload_rules(client)
+    assert response.is_error
+    assert conn.execute("SELECT count(*) FROM background_jobs").fetchone() == (int(retry),)
+    if retry:
+        assert conn.execute(
+            "SELECT status, attempt_count, job_id, error_code FROM zone_a_migration_tasks"
+        ).fetchall() == [("failed", 1, item["job_id"], "TIMEOUT")]
+        assert conn.execute("SELECT migration_status FROM zone_a_documents").fetchall() == [
+            ("failed",)
+        ]
+    else:
+        assert conn.execute("SELECT count(*) FROM zone_a_documents").fetchone() == (0,)
+        assert conn.execute("SELECT count(*) FROM zone_a_document_versions").fetchone() == (0,)
+        assert conn.execute("SELECT count(*) FROM zone_a_migration_tasks").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("job_exists", [False, True])
+def test_duplicate_repairs_pending_job_link(
+    zone_a_client: tuple[TestClient, sqlite3.Connection], job_exists: bool
+) -> None:
+    client, conn = zone_a_client
+    item = _upload_rules(client).json()["data"]["items"][0]
+    conn.execute("UPDATE zone_a_migration_tasks SET job_id=NULL")
+    if not job_exists:
+        conn.execute("DELETE FROM background_jobs")
+    duplicate = _upload_rules(client).json()["data"]["items"][0]
+    assert duplicate["outcome"] == "duplicate"
+    assert duplicate["task_id"] == item["task_id"]
+    assert duplicate["job_id"]
+    if job_exists:
+        assert duplicate["job_id"] == item["job_id"]
+    assert conn.execute("SELECT job_id FROM background_jobs").fetchall() == [(duplicate["job_id"],)]
+    assert conn.execute("SELECT job_id FROM zone_a_migration_tasks").fetchall() == [
+        (duplicate["job_id"],)
+    ]
+
+
+def test_retry_repairs_previous_attempt_link_without_incrementing_again(
+    zone_a_client: tuple[TestClient, sqlite3.Connection],
+) -> None:
+    client, conn = zone_a_client
+    item = _upload_rules(client).json()["data"]["items"][0]
+    conn.execute("UPDATE zone_a_migration_tasks SET attempt_count=2")
+    url = f"{_ZONE_A}/migration-tasks/{item['task_id']}/retry"
+    response = client.post(url)
+    assert response.status_code == 200
+    task = response.json()["data"]
+    assert task["attempt_count"] == 2
+    assert task["job_id"] != item["job_id"]
+    assert conn.execute(
+        "SELECT job_id FROM background_jobs WHERE input_version='retry-2'"
+    ).fetchall() == [(task["job_id"],)]
+    assert client.post(url).status_code == 409
+
+
+@pytest.mark.parametrize("error_code", ["UNKNOWN_JOB_KIND", "MIGRATION_FAILED"])
+def test_duplicate_repairs_only_unhandled_migration_jobs(
+    zone_a_client: tuple[TestClient, sqlite3.Connection], error_code: str
+) -> None:
+    client, conn = zone_a_client
+    item = _upload_rules(client).json()["data"]["items"][0]
+    conn.execute("UPDATE background_jobs SET state='failed', error_code=?", (error_code,))
+    duplicate = _upload_rules(client).json()["data"]["items"][0]
+    assert duplicate["task_id"] == item["task_id"]
+    pending = conn.execute(
+        "SELECT job_id FROM background_jobs WHERE state='pending_dispatch'"
+    ).fetchall()
+    if error_code == "UNKNOWN_JOB_KIND":
+        assert duplicate["job_id"] != item["job_id"]
+        assert pending == [(duplicate["job_id"],)]
+    else:
+        assert duplicate["job_id"] == item["job_id"]
+        assert pending == []

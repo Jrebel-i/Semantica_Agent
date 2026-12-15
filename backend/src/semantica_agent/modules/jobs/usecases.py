@@ -9,12 +9,15 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import Engine, and_, func, or_, select, update
+from sqlalchemy import Engine, and_, func, or_, select, true, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.orm import Session
 
+from semantica_agent.config import Settings
 from semantica_agent.core.envelope import PaginatedData
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory
+from semantica_agent.modules.documents.migrator import DualModelMigrationClient
 from semantica_agent.modules.jobs.models import BackgroundJob, JobBusinessEffect
 
 JobState = Literal[
@@ -134,6 +137,7 @@ class ClaimedJob:
     project_id: str
     kind: str
     dedupe_key: str
+    user_id: str
     attempt: int
     max_attempts: int
     idempotent: bool
@@ -155,7 +159,8 @@ class JobExecutionOutcome:
     retryable: bool = False
 
 
-JobDispatcher = Callable[[str], None]
+JobDispatcher = Callable[[str], bool | None]
+BUSINESS_KINDS = {"zone_a.migrate", "zone_c_commit", "s07_build"}
 JobHandler = Callable[[ClaimedJob], JobExecutionOutcome]
 
 
@@ -213,6 +218,25 @@ def submit_job(
     now: datetime | None = None,
 ) -> JobItem:
     """Persist a new background job in pending_dispatch state, enforcing active dedupe."""
+    try:
+        with create_session_factory(engine).begin() as session:
+            return submit_job_in_session(session, payload, user_id=user_id, now=now)
+    except SQLAlchemyError as exc:
+        raise AppError(
+            status_code=503,
+            code="SERVICE_NOT_READY",
+            message="Database dependency unavailable while submitting background job",
+        ) from exc
+
+
+def submit_job_in_session(
+    session: Session,
+    payload: SubmitJobInput,
+    *,
+    user_id: str = "system",
+    now: datetime | None = None,
+) -> JobItem:
+    """Flush the job in the caller's transaction alongside its business record."""
     ts = _utc_now(now)
     record = BackgroundJob(
         job_id=f"job_{uuid4().hex[:12]}",
@@ -235,33 +259,31 @@ def submit_job(
         created_at=ts,
         updated_at=ts,
     )
-    session_factory = create_session_factory(engine)
+    conn = session.connection()
+    # SQLite legacy mode otherwise releases a first SAVEPOINT as a standalone commit.
+    if conn.dialect.name == "sqlite" and not conn.connection.driver_connection.in_transaction:
+        conn.exec_driver_sql("BEGIN")
+    session.flush()
     try:
-        with session_factory() as session:
+        with session.begin_nested():
             session.add(record)
-            try:
-                session.commit()
-            except IntegrityError as exc:
-                session.rollback()
-                existing_id = session.scalar(
-                    select(BackgroundJob.job_id).where(
-                        BackgroundJob.project_id == payload.project_id,
-                        BackgroundJob.kind == payload.kind,
-                        BackgroundJob.dedupe_key == payload.dedupe_key,
-                        BackgroundJob.state.in_(ACTIVE_STATES),
-                    )
-                )
-                raise AppError(
-                    status_code=409,
-                    code="JOB_ALREADY_ACTIVE",
-                    message=(f"Active job already exists for dedupe_key '{payload.dedupe_key}'"),
-                    data={"existing_job_id": existing_id} if existing_id else None,
-                ) from exc
-    except SQLAlchemyError as exc:
+            session.flush()
+    except IntegrityError as exc:
+        existing_id = session.scalar(
+            select(BackgroundJob.job_id).where(
+                BackgroundJob.project_id == payload.project_id,
+                BackgroundJob.kind == payload.kind,
+                BackgroundJob.dedupe_key == payload.dedupe_key,
+                BackgroundJob.state.in_(ACTIVE_STATES),
+            )
+        )
+        if not existing_id:
+            raise
         raise AppError(
-            status_code=503,
-            code="SERVICE_NOT_READY",
-            message="Database dependency unavailable while submitting background job",
+            status_code=409,
+            code="JOB_ALREADY_ACTIVE",
+            message=f"Active job already exists for dedupe_key '{payload.dedupe_key}'",
+            data={"existing_job_id": existing_id},
         ) from exc
     return _to_job_item(record, 0)
 
@@ -271,31 +293,38 @@ def dispatch_pending_job(
     job_id: str,
     dispatcher: JobDispatcher,
     *,
+    settings: Settings | None = None,
     now: datetime | None = None,
 ) -> bool:
     """Dispatch only the job_id to broker and conditionally mark pending_dispatch -> queued."""
     ts = _utc_now(now)
     session_factory = create_session_factory(engine)
     with session_factory() as session:
-        current_state = session.scalar(
-            select(BackgroundJob.state).where(BackgroundJob.job_id == job_id)
-        )
-        if current_state != "pending_dispatch":
+        row = session.get(BackgroundJob, job_id)
+        if not row or row.state != "pending_dispatch":
+            return False
+    if row.kind in BUSINESS_KINDS:
+        from semantica_agent.modules.jobs.business import ready
+
+        if not ready(engine, row, settings):
             return False
 
-    dispatcher(job_id)
+    # Inline workers claim directly from pending; a process crash cannot lose a queued list.
+    if dispatcher(job_id) is False:
+        return False
 
     with session_factory() as session:
-        res = session.execute(
+        session.execute(
             update(BackgroundJob)
             .where(
                 BackgroundJob.job_id == job_id,
                 BackgroundJob.state == "pending_dispatch",
+                BackgroundJob.attempt == row.attempt,
             )
             .values(state="queued", dispatched_at=ts, updated_at=ts)
         )
         session.commit()
-        return res.rowcount == 1
+        return True
 
 
 def claim_job(
@@ -351,6 +380,7 @@ def claim_job(
             project_id=row.project_id,
             kind=row.kind,
             dedupe_key=row.dedupe_key,
+            user_id=row.user_id,
             attempt=row.attempt,
             max_attempts=row.max_attempts,
             idempotent=row.idempotent,
@@ -508,15 +538,41 @@ def run_claimed_job(
     job_id: str,
     *,
     handlers: dict[str, JobHandler] | None = None,
+    settings: Settings | None = None,
+    migration_client: DualModelMigrationClient | None = None,
     lease_seconds: int = 30,
     now_fn: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> str:
     """Claim a job, execute its handler, and record outcome without stale overwrite."""
+    from semantica_agent.modules.jobs import business
+
+    registry = {**DEFAULT_HANDLERS, **(handlers or {})}
+    factory = create_session_factory(engine)
+    with factory() as session:
+        row = session.get(BackgroundJob, job_id)
+    if not row or row.state not in {"pending_dispatch", "queued", "running"}:
+        return "not_claimed"
+    if row.kind in BUSINESS_KINDS and row.kind not in registry:
+        if not business.ready(engine, row, settings):
+            if row.state == "queued":
+                with factory.begin() as session:
+                    session.execute(
+                        update(BackgroundJob)
+                        .where(
+                            BackgroundJob.job_id == job_id,
+                            BackgroundJob.state == "queued",
+                            BackgroundJob.attempt == row.attempt,
+                        )
+                        .values(state="pending_dispatch", dispatched_at=None, updated_at=now_fn())
+                    )
+            return "not_claimed"
+        assert settings is not None
+        registry[row.kind] = lambda job: business.execute(engine, settings, job, migration_client)
+
     claimed = claim_job(engine, job_id, lease_seconds=lease_seconds, now=now_fn())
     if claimed is None:
         return "not_claimed"
 
-    registry = {**DEFAULT_HANDLERS, **(handlers or {})}
     handler = registry.get(claimed.kind)
     if handler is None:
         fail_job(
@@ -542,6 +598,10 @@ def run_claimed_job(
             effect_payload=outcome.effect,
             now=finish_now,
         )
+        # The Git use case atomically finalizes its own outbox row and creates S07.
+        if not committed and claimed.kind == "zone_c_commit":
+            detail = get_job_detail(engine, claimed.job_id)
+            committed = detail.state == "succeeded" and detail.attempt == claimed.attempt
         return "succeeded" if committed else "stale_lease_rejected"
 
     if outcome.status == "unknown_external":
@@ -575,6 +635,8 @@ def scan_and_recover_jobs(
     engine: Engine,
     dispatcher: JobDispatcher,
     *,
+    settings: Settings | None = None,
+    include_business: bool = True,
     now: datetime | None = None,
 ) -> RecoverySummary:
     """Recover pending_dispatch and expired running jobs without re-sending unknown ones."""
@@ -587,19 +649,21 @@ def scan_and_recover_jobs(
     recovered_ids: list[str] = []
     reconcile_ids: list[str] = []
 
+    allowed = true() if include_business else BackgroundJob.kind.not_in(BUSINESS_KINDS)
     with session_factory() as session:
         pending_ids = session.scalars(
-            select(BackgroundJob.job_id).where(BackgroundJob.state == "pending_dispatch")
+            select(BackgroundJob.job_id).where(allowed, BackgroundJob.state == "pending_dispatch")
         ).all()
         expired_rows = session.scalars(
             select(BackgroundJob).where(
+                allowed,
                 BackgroundJob.state == "running",
                 BackgroundJob.lease_until <= ts,
             )
         ).all()
 
     for job_id in pending_ids:
-        if dispatch_pending_job(engine, job_id, dispatcher, now=ts):
+        if dispatch_pending_job(engine, job_id, dispatcher, now=ts, settings=settings):
             dispatched_pending += 1
             recovered_ids.append(job_id)
 
@@ -642,7 +706,8 @@ def scan_and_recover_jobs(
                         BackgroundJob.lease_until <= ts,
                     )
                     .values(
-                        state="queued",
+                        state="pending_dispatch",
+                        dispatched_at=None,
                         lease_token=None,
                         lease_until=None,
                         updated_at=ts,
@@ -651,9 +716,9 @@ def scan_and_recover_jobs(
                 session.commit()
                 if res.rowcount != 1:
                     continue
-            dispatcher(row.job_id)
-            requeued_expired += 1
-            recovered_ids.append(row.job_id)
+            if dispatch_pending_job(engine, row.job_id, dispatcher, now=ts, settings=settings):
+                requeued_expired += 1
+                recovered_ids.append(row.job_id)
             continue
 
         with session_factory() as session:

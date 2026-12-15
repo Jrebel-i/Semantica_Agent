@@ -8,6 +8,7 @@ from uuid import uuid4
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import Engine, select, update
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
 from semantica_agent.config import Settings
 from semantica_agent.core.errors import AppError
@@ -469,92 +470,7 @@ def resolve_authenticated_session(
                     message="Session has expired or been revoked",
                 )
 
-            user = session.scalar(select(IamUser).where(IamUser.user_id == auth_sess.user_id))
-            if user is None or user.status == "disabled":
-                raise AppError(
-                    status_code=401,
-                    code="AUTH_TOKEN_EXPIRED",
-                    message="User account is unavailable",
-                )
-            if user.status == "pending":
-                raise AppError(
-                    status_code=403,
-                    code="IAM_USER_PENDING_GRANT",
-                    message="User account is pending administrator approval",
-                )
-
-            role = session.scalar(select(IamRole).where(IamRole.role_id == user.role_id))
-            if role is None or not role.enabled:
-                raise AppError(
-                    status_code=403,
-                    code="IAM_PERMISSION_DENIED",
-                    message="Assigned role is disabled or missing",
-                )
-
-            from semantica_agent.modules.iam.authz import compute_effective_project_permissions
-            from semantica_agent.modules.projects.models import Project, ProjectMember
-
-            session_user = _build_session_user(user, role)
-            authorized_projects: list[dict[str, object]] = []
-            if "admin:platform" in session_user.permissions:
-                proj_rows = list(
-                    session.scalars(select(Project).order_by(Project.project_id.asc())).all()
-                )
-                for proj in proj_rows:
-                    authorized_projects.append(
-                        {
-                            "project_id": proj.project_id,
-                            "name": proj.name,
-                            "type": proj.project_type,
-                            "status": proj.status,
-                            "default_dialect": proj.default_dialect,
-                            "neo4j_db": proj.neo4j_db,
-                            "milvus_collection": proj.milvus_collection,
-                            "project_role_id": user.role_id,
-                            "effective_permissions": list(session_user.permissions),
-                        }
-                    )
-            else:
-                memberships = list(
-                    session.scalars(
-                        select(ProjectMember).where(ProjectMember.user_id == user.user_id)
-                    ).all()
-                )
-                if memberships:
-                    role_map = {r.role_id: r for r in session.scalars(select(IamRole)).all()}
-                    proj_map = {
-                        p.project_id: p
-                        for p in session.scalars(
-                            select(Project)
-                            .where(Project.project_id.in_([m.project_id for m in memberships]))
-                            .order_by(Project.project_id.asc())
-                        ).all()
-                    }
-                    for m in sorted(memberships, key=lambda item: item.project_id):
-                        proj = proj_map.get(m.project_id)
-                        proj_role = role_map.get(m.role_id)
-                        if proj is None or proj_role is None or not proj_role.enabled:
-                            continue
-                        effective_perms = compute_effective_project_permissions(
-                            session_user.permissions,
-                            _parse_permissions(proj_role.permissions_json),
-                        )
-                        if not effective_perms:
-                            continue
-                        authorized_projects.append(
-                            {
-                                "project_id": proj.project_id,
-                                "name": proj.name,
-                                "type": proj.project_type,
-                                "status": proj.status,
-                                "default_dialect": proj.default_dialect,
-                                "neo4j_db": proj.neo4j_db,
-                                "milvus_collection": proj.milvus_collection,
-                                "project_role_id": proj_role.role_id,
-                                "effective_permissions": effective_perms,
-                            }
-                        )
-
+            session_user, authorized_projects = _resolve_principal(session, auth_sess.user_id)
             from semantica_agent.modules.credentials.usecases import (
                 build_credential_binding_status,
             )
@@ -565,7 +481,7 @@ def resolve_authenticated_session(
                 user=session_user,
                 authorized_projects=authorized_projects,
                 credential_status=build_credential_binding_status(
-                    session, settings, user_id=user.user_id
+                    session, settings, user_id=session_user.user_id
                 ),
             )
     except SQLAlchemyError as exc:
@@ -574,6 +490,107 @@ def resolve_authenticated_session(
             code="SERVICE_NOT_READY",
             message="Database dependency unavailable while verifying session",
         ) from exc
+
+
+def resolve_job_actor(session: Session, *, user_id: str, job_id: str) -> SessionData:
+    """Recheck the submitter's current grants without issuing a login session."""
+    user, projects = _resolve_principal(session, user_id)
+    return SessionData(
+        session_id=job_id,
+        expires_at_utc="",
+        user=user,
+        authorized_projects=projects,
+    )
+
+
+def _resolve_principal(
+    session: Session, user_id: str
+) -> tuple[SessionUser, list[dict[str, object]]]:
+    user = session.scalar(select(IamUser).where(IamUser.user_id == user_id))
+    if user is None or user.status == "disabled":
+        raise AppError(
+            status_code=401,
+            code="AUTH_TOKEN_EXPIRED",
+            message="User account is unavailable",
+        )
+    if user.status == "pending":
+        raise AppError(
+            status_code=403,
+            code="IAM_USER_PENDING_GRANT",
+            message="User account is pending administrator approval",
+        )
+
+    role = session.scalar(select(IamRole).where(IamRole.role_id == user.role_id))
+    if role is None or not role.enabled:
+        raise AppError(
+            status_code=403,
+            code="IAM_PERMISSION_DENIED",
+            message="Assigned role is disabled or missing",
+        )
+
+    from semantica_agent.modules.iam.authz import compute_effective_project_permissions
+    from semantica_agent.modules.projects.models import Project, ProjectMember
+
+    session_user = _build_session_user(user, role)
+    authorized_projects: list[dict[str, object]] = []
+    if "admin:platform" in session_user.permissions:
+        proj_rows = list(session.scalars(select(Project).order_by(Project.project_id.asc())).all())
+        for proj in proj_rows:
+            authorized_projects.append(
+                {
+                    "project_id": proj.project_id,
+                    "name": proj.name,
+                    "type": proj.project_type,
+                    "status": proj.status,
+                    "default_dialect": proj.default_dialect,
+                    "neo4j_db": proj.neo4j_db,
+                    "milvus_collection": proj.milvus_collection,
+                    "project_role_id": user.role_id,
+                    "effective_permissions": list(session_user.permissions),
+                }
+            )
+    else:
+        memberships = list(
+            session.scalars(
+                select(ProjectMember).where(ProjectMember.user_id == user.user_id)
+            ).all()
+        )
+        if memberships:
+            role_map = {r.role_id: r for r in session.scalars(select(IamRole)).all()}
+            proj_map = {
+                p.project_id: p
+                for p in session.scalars(
+                    select(Project)
+                    .where(Project.project_id.in_([m.project_id for m in memberships]))
+                    .order_by(Project.project_id.asc())
+                ).all()
+            }
+            for m in sorted(memberships, key=lambda item: item.project_id):
+                proj = proj_map.get(m.project_id)
+                proj_role = role_map.get(m.role_id)
+                if proj is None or proj_role is None or not proj_role.enabled:
+                    continue
+                effective_perms = compute_effective_project_permissions(
+                    session_user.permissions,
+                    _parse_permissions(proj_role.permissions_json),
+                )
+                if not effective_perms:
+                    continue
+                authorized_projects.append(
+                    {
+                        "project_id": proj.project_id,
+                        "name": proj.name,
+                        "type": proj.project_type,
+                        "status": proj.status,
+                        "default_dialect": proj.default_dialect,
+                        "neo4j_db": proj.neo4j_db,
+                        "milvus_collection": proj.milvus_collection,
+                        "project_role_id": proj_role.role_id,
+                        "effective_permissions": effective_perms,
+                    }
+                )
+
+    return session_user, authorized_projects
 
 
 def logout_session(

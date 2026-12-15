@@ -5,14 +5,19 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Query, Request
 
 from semantica_agent.core.envelope import ApiEnvelope, PaginatedData, make_envelope
+from semantica_agent.core.errors import AppError
 from semantica_agent.core.request_context import (
     check_optional_bearer_header,
+    extract_bearer_token,
     get_request_id,
     get_trace_id,
     resolve_project_scope,
 )
+from semantica_agent.modules.iam.authz import require_permission
+from semantica_agent.modules.iam.usecases import resolve_authenticated_session
 from semantica_agent.modules.jobs.celery_app import dispatch_job_via_celery
 from semantica_agent.modules.jobs.usecases import (
+    BUSINESS_KINDS,
     JobDetailItem,
     JobItem,
     JobState,
@@ -109,18 +114,28 @@ def post_job(
         allow_unregistered=True,
     )
     settings = request.app.state.settings
+    if payload.kind in BUSINESS_KINDS:
+        raise AppError(
+            status_code=403,
+            code="IAM_PERMISSION_DENIED",
+            message="Business jobs must be submitted through their owning workflow",
+        )
     created = submit_job(engine, payload)
 
     if payload.dispatch_mode == "inline_smoke":
-        enqueued: list[str] = []
-        dispatch_pending_job(engine, created.job_id, enqueued.append)
-        for job_id in enqueued:
-            run_claimed_job(engine, job_id, lease_seconds=settings.job_lease_seconds)
+        run_claimed_job(
+            engine,
+            created.job_id,
+            lease_seconds=settings.job_lease_seconds,
+            settings=settings,
+            migration_client=request.app.state.zone_a_migration_client,
+        )
     elif payload.dispatch_mode == "broker":
         dispatch_pending_job(
             engine,
             created.job_id,
             lambda jid: dispatch_job_via_celery(settings, jid),
+            settings=settings,
         )
 
     detail = get_job_detail(engine, created.job_id, project_id=payload.project_id)
@@ -146,24 +161,38 @@ def post_recover_jobs(
     engine = request.app.state.engine
     settings = request.app.state.settings
     opts = payload or RecoverJobsInput()
-    inline_queue: list[str] = []
+    # Anonymous smoke recovery must never trigger a migration, build or Git write.
+    include_business = bool(request.headers.get("Authorization"))
+    if include_business:
+        actor = resolve_authenticated_session(engine, settings, extract_bearer_token(request))
+        require_permission(actor, "admin:platform")
 
     if opts.execute_inline:
-        summary = scan_and_recover_jobs(engine, inline_queue.append)
         executed = 0
-        for job_id in inline_queue:
+
+        def run_inline(job_id: str) -> bool:
+            nonlocal executed
             outcome = run_claimed_job(
                 engine,
                 job_id,
                 lease_seconds=settings.job_lease_seconds,
+                settings=settings,
+                migration_client=request.app.state.zone_a_migration_client,
             )
             if outcome == "succeeded":
                 executed += 1
+            return outcome != "not_claimed"
+
+        summary = scan_and_recover_jobs(
+            engine, run_inline, settings=settings, include_business=include_business
+        )
         summary = summary.model_copy(update={"executed_inline": executed})
     else:
         summary = scan_and_recover_jobs(
             engine,
             lambda jid: dispatch_job_via_celery(settings, jid),
+            settings=settings,
+            include_business=include_business,
         )
 
     return make_envelope(

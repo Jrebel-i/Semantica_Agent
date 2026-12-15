@@ -392,3 +392,255 @@ def test_celery_app_config_and_execute_task(
 
     task_result = celery.tasks["semantica.execute_job"].run(submitted.job_id)
     assert task_result == "succeeded"
+
+
+def test_recovery_defers_unbound_business_jobs_and_rejects_unknown_kind(
+    migrated_settings_factory: Callable[..., tuple[Settings, Path]],
+) -> None:
+    settings, _ = migrated_settings_factory()
+    with TestClient(create_app(settings)) as client:
+        url = "/api/v1/system/jobs"
+        ids = []
+        for kind in ("zone_a.migrate", "zone_c_commit", "s07_build"):
+            created = client.post(url, json={"kind": kind, "dedupe_key": kind})
+            assert created.status_code == 403
+            ids.append(
+                submit_job(
+                    client.app.state.engine, SubmitJobInput(kind=kind, dedupe_key=kind)
+                ).job_id
+            )
+        client.post(url + "/recover", json={"execute_inline": True})
+        worker = create_celery_app(settings).tasks["semantica.execute_job"]
+        for job_id in ids:
+            assert worker.run(job_id) == "not_claimed"
+            detail = client.get(f"{url}/{job_id}").json()["data"]
+            assert (detail["state"], detail["attempt"]) == ("pending_dispatch", 0)
+            assert detail["error_code"] is None
+        unknown = client.post(
+            url,
+            json={
+                "kind": "unknown.kind",
+                "dedupe_key": "unknown",
+                "dispatch_mode": "inline_smoke",
+            },
+        )
+        assert unknown.json()["data"]["error_code"] == "UNKNOWN_JOB_KIND"
+
+
+@pytest.mark.parametrize("expired", [True, False])
+def test_recovery_keeps_unsent_job_recoverable_after_broker_failure(
+    migrated_settings_factory: Callable[..., tuple[Settings, Path]], expired: bool
+) -> None:
+    settings, _ = migrated_settings_factory()
+    engine = create_db_engine(settings.database_url)
+    try:
+        job = submit_job(engine, SubmitJobInput(kind="system.noop", dedupe_key="interrupted"))
+        now = datetime.now(UTC)
+        if expired:
+            assert claim_job(engine, job.job_id, now=now - timedelta(minutes=5))
+
+        def unavailable(job_id: str) -> None:
+            assert get_job_detail(engine, job_id).state == "pending_dispatch"
+            raise ConnectionError("broker unavailable")
+
+        with pytest.raises(ConnectionError):
+            scan_and_recover_jobs(engine, unavailable, now=now)
+        assert get_job_detail(engine, job.job_id).state == "pending_dispatch"
+        sent: list[str] = []
+        assert scan_and_recover_jobs(engine, sent.append).dispatched_pending == 1
+        assert sent == [job.job_id]
+        assert run_claimed_job(engine, job.job_id) == "succeeded"
+        assert get_job_detail(engine, job.job_id).business_effect_count == 1
+    finally:
+        engine.dispose()
+
+
+def test_inline_document_job_waits_for_config_and_rechecks_permissions(
+    migrated_settings_factory: Callable[..., tuple[Settings, Path]],
+) -> None:
+    from test_document_migration import TEST_KEK, _FakeDualModelClient, _seed_user
+    from test_zone_c_git_commit import _bootstrap_admin_headers, _create_project
+
+    settings, db_path = migrated_settings_factory()
+    settings = settings.model_copy(
+        update={
+            "credential_master_keys": TEST_KEK,
+            "credential_active_key_version": "v1",
+        }
+    )
+    app = create_app(settings)
+    fake = _FakeDualModelClient()
+    app.state.zone_a_migration_client = fake
+    with TestClient(app) as client:
+        uid, headers = _bootstrap_admin_headers(client, settings)
+        _create_project(client, headers, project_id="proj_air", admin_user_id=uid)
+        operator = _seed_user(settings, user_id="usr_op", username="operator", role_id="admin")
+        jobs = "/api/v1/system/jobs"
+        for name, actor in [("first", headers), ("second", operator)]:
+            upload = client.post(
+                "/api/v1/knowledge/proj_air/zone-a/documents",
+                headers=actor,
+                data={"folder_path": "core"},
+                files=[
+                    (
+                        "files",
+                        (name + ".md", f"# {name}\n有效订单\n已出票且非测试单", "text/markdown"),
+                    )
+                ],
+            )
+            assert upload.status_code == 200, upload.text
+        assert (
+            client.post(jobs + "/recover", headers=headers, json={"execute_inline": True}).json()[
+                "data"
+            ]["executed_inline"]
+            == 0
+        )
+        assert all(
+            job["state"] == "pending_dispatch" for job in client.get(jobs).json()["data"]["items"]
+        )
+        assert (
+            client.put(
+                "/api/v1/admin/platform-sk",
+                headers=headers,
+                json={
+                    "base_url": settings.default_litellm_base_url,
+                    "api_key": "sk-" + "a" * 32,
+                    "secret_action": "replace",
+                    "default_distill_model": "qwen-plus",
+                    "default_verify_model": "qwen-max",
+                    "expected_version": 1,
+                },
+            ).status_code
+            == 200
+        )
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("UPDATE iam_users SET role_id='user' WHERE user_id='usr_op'")
+        assert (
+            client.post(jobs + "/recover", json={"execute_inline": True}).json()["data"][
+                "executed_inline"
+            ]
+            == 0
+        )
+        assert (
+            client.post(
+                jobs + "/recover", headers=operator, json={"execute_inline": True}
+            ).status_code
+            == 403
+        )
+        assert not fake.generate_calls
+        assert (
+            client.post(jobs + "/recover", headers=headers, json={"execute_inline": True}).json()[
+                "data"
+            ]["executed_inline"]
+            == 1
+        )
+        details = {job["user_id"]: job for job in client.get(jobs).json()["data"]["items"]}
+        assert details[uid]["state"] == "succeeded"
+        assert details["usr_op"]["error_code"] == "IAM_PERMISSION_DENIED"
+        assert len(fake.generate_calls) == len(fake.verify_calls) == 1
+
+        fake.fail_verify = True
+        failed_upload = client.post(
+            "/api/v1/knowledge/proj_air/zone-a/documents",
+            headers=headers,
+            data={"folder_path": "core"},
+            files=[("files", ("third.md", "# third\n有效订单\n已出票且非测试单", "text/markdown"))],
+        )
+        failed_id = failed_upload.json()["data"]["items"][0]["job_id"]
+        client.post(jobs + "/recover", headers=headers, json={"execute_inline": True})
+        failed = client.get(f"{jobs}/{failed_id}").json()["data"]
+        assert failed["state"] == "failed"
+        assert failed["error_code"] == "MIGRATION_VERIFY_502"
+
+
+def test_celery_commits_approved_revision_and_defers_build(
+    migrated_settings_factory: Callable[..., tuple[Settings, Path]],
+) -> None:
+    from test_zone_c_git_commit import _air_docs, _bootstrap_admin_headers, _create_project
+
+    settings, _ = migrated_settings_factory()
+    with TestClient(create_app(settings)) as client:
+        uid, headers = _bootstrap_admin_headers(client, settings)
+        _create_project(client, headers, project_id="proj_air", admin_user_id=uid)
+        url = "/api/v1/distillation/proj_air"
+        proposal = client.post(
+            url + "/proposals",
+            headers=headers,
+            json={
+                "source": "manual",
+                "title": "Air ontology",
+                "files": [
+                    {"file_path": path, "operation": "create", "yaml_content": content}
+                    for path, content in _air_docs().items()
+                ],
+                "evidence_refs": ["doc_air@v2#L1-L5"],
+            },
+        )
+        assert proposal.status_code == 200, proposal.text
+        prop = proposal.json()["data"]
+        approved = client.post(
+            url + f"/items/{prop['proposal_id']}/decide",
+            headers=headers,
+            json={
+                "action": "approve",
+                "expected_revision": 1,
+                "expected_manifest_sha256": prop["manifest_sha256"],
+            },
+        )
+        assert approved.status_code == 200, approved.text
+        job_id = approved.json()["data"]["commit_job_id"]
+        worker = create_celery_app(settings).tasks["semantica.execute_job"]
+        assert worker.run(job_id) == "succeeded"
+        assert worker.run(job_id) == "not_claimed"
+        jobs = "/api/v1/system/jobs"
+        detail = client.get(f"{jobs}/{job_id}").json()["data"]
+        assert detail["result"]["commit_sha"]
+        build = detail["result"]["build_job_id"]
+        assert worker.run(build) == "not_claimed"
+        assert client.get(f"{jobs}/{build}").json()["data"]["state"] == "pending_dispatch"
+
+
+def test_first_write_job_rolls_back_with_caller_transaction(
+    migrated_settings_factory: Callable[..., tuple[Settings, Path]],
+) -> None:
+    from semantica_agent.db.engine import create_session_factory
+    from semantica_agent.modules.jobs.usecases import submit_job_in_session
+
+    settings, _ = migrated_settings_factory()
+    engine = create_db_engine(settings.database_url)
+    try:
+        with create_session_factory(engine)() as session:
+            job = submit_job_in_session(
+                session, SubmitJobInput(kind="system.noop", dedupe_key="rollback")
+            )
+            session.rollback()
+        with pytest.raises(AppError) as error:
+            get_job_detail(engine, job.job_id)
+        assert error.value.code == "NOT_FOUND"
+    finally:
+        engine.dispose()
+
+
+def test_fast_worker_retry_is_not_overwritten_by_late_dispatch_ack(
+    migrated_settings_factory: Callable[..., tuple[Settings, Path]],
+) -> None:
+    settings, _ = migrated_settings_factory()
+    engine = create_db_engine(settings.database_url)
+    try:
+        job = submit_job(engine, SubmitJobInput(kind="system.noop", dedupe_key="late-ack"))
+
+        def deliver(job_id: str) -> None:
+            run_claimed_job(
+                engine,
+                job_id,
+                handlers={
+                    "system.noop": lambda _: JobExecutionOutcome(status="failed", retryable=True),
+                },
+            )
+
+        scan_and_recover_jobs(engine, deliver)
+        assert get_job_detail(engine, job.job_id).state == "pending_dispatch"
+        assert scan_and_recover_jobs(engine, lambda _: None).dispatched_pending == 1
+        assert run_claimed_job(engine, job.job_id) == "succeeded"
+    finally:
+        engine.dispose()

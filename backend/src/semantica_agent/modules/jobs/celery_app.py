@@ -22,13 +22,14 @@ def create_celery_app(settings: Settings | None = None) -> Celery:
         enable_utc=True,
     )
 
-    @celery.task(name="semantica.execute_job")
+    @celery.task(name="semantica.execute_job", shared=False)
     def execute_job_task(job_id: str) -> str:
         engine = create_db_engine(resolved.database_url)
         try:
             return run_claimed_job(
                 engine,
                 job_id,
+                settings=resolved,
                 lease_seconds=resolved.job_lease_seconds,
             )
         finally:

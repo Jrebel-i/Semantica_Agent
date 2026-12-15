@@ -13,6 +13,7 @@ from uuid import uuid4
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import Engine, delete, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.orm import Session
 
 from semantica_agent.config import Settings
 from semantica_agent.core.envelope import PaginatedData
@@ -46,7 +47,8 @@ from semantica_agent.modules.iam.usecases import (
     _record_audit,
     _utc_now,
 )
-from semantica_agent.modules.jobs.usecases import SubmitJobInput, submit_job
+from semantica_agent.modules.jobs.models import BackgroundJob
+from semantica_agent.modules.jobs.usecases import SubmitJobInput, submit_job_in_session
 from semantica_agent.modules.operations.models import PlatformModelConfig
 from semantica_agent.modules.projects.models import Project
 
@@ -537,6 +539,106 @@ def get_zone_a_tree(
     )
 
 
+def _ensure_migration_job(
+    session: Session,
+    task: ZoneAMigrationTask,
+    version: ZoneADocumentVersion,
+    *,
+    user_id: str,
+    now: datetime,
+    repair: bool = False,
+) -> bool:
+    """Link the current attempt in the caller's transaction, including pre-fix orphans."""
+    attempt = task.attempt_count
+    key = task.dedupe_key if attempt == 1 else f"{task.dedupe_key}:r{attempt}"
+    payload = {"doc_id": task.doc_id, "version_id": task.version_id, "task_id": task.task_id}
+    if attempt == 1:
+        payload["content_sha256"] = version.content_sha256
+    if repair:
+        # Interrupted retries may still reference an earlier attempt. Only a missing
+        # job or a rejected kind is known to have had no migration side effects.
+        matching = select(BackgroundJob).where(
+            BackgroundJob.project_id == task.project_id,
+            BackgroundJob.kind == "zone_a.migrate",
+            BackgroundJob.dedupe_key == key,
+        )
+        existing = (
+            session.scalar(matching.where(BackgroundJob.job_id == task.job_id))
+            if task.job_id
+            else None
+        )
+        if existing is None:
+            existing = session.scalar(matching.order_by(BackgroundJob.created_at.desc()).limit(1))
+        if existing is not None and not (
+            existing.state == "failed" and existing.error_code == "UNKNOWN_JOB_KIND"
+        ):
+            if existing.job_id == task.job_id:
+                return False
+            if _safe_json_obj(existing.payload_json, None) != payload:
+                raise AppError(
+                    status_code=409,
+                    code="JOB_ALREADY_ACTIVE",
+                    message="Migration job belongs to a different task",
+                )
+            task.job_id = existing.job_id
+            return True
+
+    try:
+        job = submit_job_in_session(
+            session,
+            SubmitJobInput(
+                project_id=task.project_id,
+                kind="zone_a.migrate",
+                dedupe_key=key,
+                input_version=f"v{version.version_number}" if attempt == 1 else f"retry-{attempt}",
+                payload=payload,
+            ),
+            user_id=user_id,
+            now=now,
+        )
+        task.job_id = job.job_id
+    except AppError as exc:
+        # Another request may have repaired this attempt concurrently.
+        if exc.code != "JOB_ALREADY_ACTIVE" or not exc.data:
+            raise
+        existing = session.get(BackgroundJob, exc.data["existing_job_id"])
+        if existing is None or _safe_json_obj(existing.payload_json, None) != payload:
+            raise
+        task.job_id = existing.job_id
+    return True
+
+
+def _duplicate_upload(
+    session: Session,
+    version: ZoneADocumentVersion,
+    *,
+    filename: str,
+    folder_path: str,
+    user_id: str,
+    now: datetime,
+) -> ZoneABatchUploadItemResult:
+    task = session.scalar(
+        select(ZoneAMigrationTask)
+        .where(ZoneAMigrationTask.version_id == version.version_id)
+        .with_for_update()
+    )
+    if task is not None and task.status == "pending":
+        _ensure_migration_job(session, task, version, user_id=user_id, now=now, repair=True)
+    session.commit()
+    return ZoneABatchUploadItemResult(
+        filename=filename,
+        folder_path=folder_path,
+        outcome="duplicate",
+        doc_id=version.doc_id,
+        version_id=version.version_id,
+        version_number=version.version_number,
+        task_id=task.task_id if task else None,
+        job_id=task.job_id if task else None,
+        content_sha256=version.content_sha256,
+        message="Duplicate content detected; reused existing version",
+    )
+
+
 def upload_zone_a_documents(
     engine: Engine,
     settings: Settings,
@@ -618,29 +720,17 @@ def upload_zone_a_documents(
                     )
                 )
                 if existing_ver is not None:
-                    existing_task = session.scalar(
-                        select(ZoneAMigrationTask).where(
-                            ZoneAMigrationTask.version_id == existing_ver.version_id
-                        )
-                    )
-                    session.commit()
-                    duplicate_count += 1
                     results.append(
-                        ZoneABatchUploadItemResult(
+                        _duplicate_upload(
+                            session,
+                            existing_ver,
                             filename=display_name,
                             folder_path=normalized_folder,
-                            outcome="duplicate",
-                            doc_id=doc.doc_id,
-                            version_id=existing_ver.version_id,
-                            version_number=int(existing_ver.version_number),
-                            task_id=existing_task.task_id if existing_task else None,
-                            job_id=existing_task.job_id if existing_task else None,
-                            content_sha256=content_sha256,
-                            message=(
-                                "Duplicate content detected; skipped creating new version or job"
-                            ),
+                            user_id=actor.user.user_id,
+                            now=ts,
                         )
                     )
+                    duplicate_count += 1
                     continue
             else:
                 doc = ZoneADocument(
@@ -724,6 +814,10 @@ def upload_zone_a_documents(
                     session_id=actor.session_id,
                     reason_code=f"{project_id}:{doc.doc_id}:v{next_ver_no}",
                 )
+                session.flush()
+                _ensure_migration_job(
+                    session, task_row, version_row, user_id=actor.user.user_id, now=ts
+                )
                 session.commit()
             except IntegrityError:
                 session.rollback()
@@ -735,62 +829,19 @@ def upload_zone_a_documents(
                     )
                 )
                 if dup_ver is not None:
-                    dup_task = session.scalar(
-                        select(ZoneAMigrationTask).where(
-                            ZoneAMigrationTask.version_id == dup_ver.version_id
+                    results.append(
+                        _duplicate_upload(
+                            session,
+                            dup_ver,
+                            filename=display_name,
+                            folder_path=normalized_folder,
+                            user_id=actor.user.user_id,
+                            now=ts,
                         )
                     )
                     duplicate_count += 1
-                    results.append(
-                        ZoneABatchUploadItemResult(
-                            filename=display_name,
-                            folder_path=normalized_folder,
-                            outcome="duplicate",
-                            doc_id=doc.doc_id,
-                            version_id=dup_ver.version_id,
-                            version_number=int(dup_ver.version_number),
-                            task_id=dup_task.task_id if dup_task else None,
-                            job_id=dup_task.job_id if dup_task else None,
-                            content_sha256=content_sha256,
-                            message="Concurrent duplicate version skipped cleanly",
-                        )
-                    )
                     continue
                 raise
-
-        job_id: str | None = None
-        try:
-            job = submit_job(
-                engine,
-                SubmitJobInput(
-                    project_id=project_id,
-                    kind="zone_a.migrate",
-                    dedupe_key=dedupe_key,
-                    input_version=f"v{next_ver_no}",
-                    idempotent=True,
-                    payload={
-                        "doc_id": doc.doc_id,
-                        "version_id": ver_id,
-                        "task_id": task_id,
-                        "content_sha256": content_sha256,
-                    },
-                ),
-                user_id=actor.user.user_id,
-                now=ts,
-            )
-            job_id = job.job_id
-        except AppError as exc:
-            if exc.code == "JOB_ALREADY_ACTIVE" and exc.data:
-                job_id = str(exc.data.get("existing_job_id") or "")
-            else:
-                raise
-
-        if job_id:
-            with session_factory() as session:
-                t_row = session.get(ZoneAMigrationTask, task_id)
-                if t_row is not None:
-                    t_row.job_id = job_id
-                    session.commit()
 
         accepted_count += 1
         results.append(
@@ -802,7 +853,7 @@ def upload_zone_a_documents(
                 version_id=ver_id,
                 version_number=next_ver_no,
                 task_id=task_id,
-                job_id=job_id,
+                job_id=task_row.job_id,
                 content_sha256=content_sha256,
                 message=f"Imported version v{next_ver_no} and queued migration task",
             )
@@ -1080,13 +1131,25 @@ def retry_zone_a_migration_task(
     session_factory = create_session_factory(engine)
     with session_factory() as session:
         _require_zone_a_project(session, project_id, require_writable=True)
-        task = session.get(ZoneAMigrationTask, task_id)
+        task = session.get(ZoneAMigrationTask, task_id, with_for_update=True)
         if task is None or task.project_id != project_id:
             raise AppError(
                 status_code=404,
                 code="NOT_FOUND",
                 message=f"Migration task '{task_id}' not found in project '{project_id}'",
             )
+        version = session.get(ZoneADocumentVersion, task.version_id)
+        if version is None:
+            raise AppError(
+                status_code=404,
+                code="DOC_VERSION_NOT_FOUND",
+                message="Document version for migration task is missing",
+            )
+        if task.status == "pending" and _ensure_migration_job(
+            session, task, version, user_id=actor.user.user_id, now=ts, repair=True
+        ):
+            session.commit()
+            return _serialize_task(task)
         if task.status not in {"failed", "verify_warning"}:
             raise AppError(
                 status_code=409,
@@ -1103,38 +1166,12 @@ def retry_zone_a_migration_task(
         task.error_detail = None
         task.updated_at = ts
         doc = session.get(ZoneADocument, task.doc_id)
-        if doc is not None and int(doc.latest_version_number) == (
-            int(version.version_number)
-            if (version := session.get(ZoneADocumentVersion, task.version_id)) is not None
-            else 0
-        ):
+        if doc is not None and doc.latest_version_id == version.version_id:
             doc.migration_status = "pending"
             doc.updated_at = ts
-        retry_dedupe = f"{task.dedupe_key}:r{task.attempt_count}"
-        ver_id = task.version_id
-        doc_id = task.doc_id
-        attempt = int(task.attempt_count)
+        _ensure_migration_job(session, task, version, user_id=actor.user.user_id, now=ts)
         session.commit()
-
-    job = submit_job(
-        engine,
-        SubmitJobInput(
-            project_id=project_id,
-            kind="zone_a.migrate",
-            dedupe_key=retry_dedupe,
-            input_version=f"retry-{attempt}",
-            idempotent=True,
-            payload={"doc_id": doc_id, "version_id": ver_id, "task_id": task_id},
-        ),
-        user_id=actor.user.user_id,
-        now=ts,
-    )
-    with session_factory() as session:
-        refreshed = session.get(ZoneAMigrationTask, task_id)
-        assert refreshed is not None
-        refreshed.job_id = job.job_id
-        session.commit()
-        return _serialize_task(refreshed)
+        return _serialize_task(task)
 
 
 def update_zone_a_document_flags(
