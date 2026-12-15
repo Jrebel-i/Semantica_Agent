@@ -1,0 +1,338 @@
+"""Resolve competing meanings against one authorized search."""
+
+from collections import defaultdict
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+
+from semantica_agent.modules.mcp import evidence
+from semantica_agent.modules.query.mapping import Mapping
+from semantica_agent.modules.retrieval.catalog import _active
+from semantica_agent.modules.semantics.validator import validate_zone_c_path
+
+
+@dataclass
+class Decision:
+    reason: str | None = None
+    options: list[dict] = field(default_factory=list)
+    question: str = ""
+    selected_refs: list[str] | None = None
+    can_generate_sql: bool = True
+
+
+def _cite(ctx, result, ref, node):
+    if any(hit["entity_ref"] == ref for hit in result["c_zone_hits"]):
+        return
+    path = "c_zone/" + validate_zone_c_path(node["file_path"])
+    data = node["payload"]
+    result["c_zone_hits"].append(
+        dict(
+            entity_ref=ref,
+            entity_kind=node["kind"],
+            display_name=data.get("display_name") or ref,
+            description=data.get("description") or ref,
+            yaml_file=path,
+            rerank_score=0.0,
+        )
+    )
+    ctx.evidence[ref] = dict(zone="C", file_path=path)
+
+
+def _document_choices(ctx, result, view, query):
+    """A zone definitions can distinguish business scopes, never authorize SQL."""
+    groups = defaultdict(dict)
+    today = datetime.now(UTC).date()
+    for mention in view["mentions"]:
+        term = mention["normalized_term"]
+        scope = (mention["business_domain"], mention["applicable_scope"])
+        if (
+            term
+            and term.casefold() in query.casefold()
+            and all(scope)
+            and mention["mention_role"] == "primary_def"
+            and _active(mention, today)
+        ):
+            groups[term].setdefault(scope, mention)
+    conflicts = [(term, rows) for term, rows in groups.items() if len(rows) > 1]
+    if not conflicts:
+        return Decision(can_generate_sql=False)
+    if len(conflicts) > 1:
+        return Decision(reason="同名定义过多，请先限定业务范围。", can_generate_sql=False)
+    term, rows = conflicts[0]
+    for i in (0, 1):
+        explicit = {
+            scope: m for scope, m in rows.items() if scope[i].casefold() in query.casefold()
+        }
+        rows = explicit or rows
+    if len(rows) > 5:
+        return Decision(reason="同名定义过多，请先限定业务范围。", can_generate_sql=False)
+    if len(rows) == 1:
+        result["a_zone_chunks"] = []
+    options = []
+    for scope, mention in sorted(rows.items()):
+        anchor = mention["version_id"] + ":" + mention["section_id"]
+        chunk = next(
+            (
+                c
+                for c in view["chunks"]
+                if c["zone"] == "A"
+                and c["source"] == anchor
+                and c["start_line"] <= mention["start_line"] <= mention["end_line"] <= c["end_line"]
+            ),
+            None,
+        )
+        if not chunk:
+            return Decision(reason="无法核对完整定义的行号。", can_generate_sql=False)
+        doc = chunk["doc_id"]
+        path = view["documents"][doc]["file_path"]
+        lines = f"L{chunk['start_line']}-L{chunk['end_line']}"
+        item = dict(doc_id=doc, file_path=path, anchor=anchor, line_range=lines)
+        ctx.evidence[chunk["id"]] = dict(item, zone="A", version_id=chunk["version_id"])
+        if not any(
+            h["anchor"] == anchor and h["line_range"] == lines for h in result["a_zone_chunks"]
+        ):
+            result["a_zone_chunks"].append(
+                dict(item, snippet=chunk["text"][:512], rerank_score=0.0)
+            )
+        options.append(
+            dict(
+                key=mention["mention_id"],
+                title=" · ".join(scope),
+                description=mention["summary_claim"],
+                evidence_ref=path + "#" + lines,
+                selected_refs=[],
+                can_generate_sql=False,
+            )
+        )
+    if len(options) == 1:
+        return Decision(can_generate_sql=False)
+    return Decision(
+        question=f"请选择“{term}”适用的业务范围", options=options, can_generate_sql=False
+    )
+
+
+def _unbound(ctx, result, release, query):
+    # Only the gap message depends on intent. An unrecognized request cannot enable SQL.
+    requests = (
+        "sql",
+        "取数",
+        "查询",
+        "统计",
+        "计算",
+        "汇总",
+        "多少",
+        "几张",
+        "几笔",
+        "排名",
+        "明细",
+    )
+    if any(word in query.casefold() for word in requests):
+        return Decision(
+            reason="当前发布缺少可验证的取数口径绑定，不能生成 SQL。", can_generate_sql=False
+        )
+    if release.a_recall_enabled and result["a_zone_chunks"]:
+        return _document_choices(ctx, result, release.manifest, query)
+    return Decision(can_generate_sql=False)
+
+
+def assess(state, ctx, result, kind, question):
+    if not any(
+        result[k] for k in ("a_zone_chunks", "c_zone_hits", "b_zone_tables", "ambiguity_candidates")
+    ):
+        return Decision(reason="当前发布缺少可核验证据，不能生成 SQL。", can_generate_sql=False)
+    if not hasattr(ctx, "_choice_search"):
+        return Decision(reason="没有可核验的发布依据，已停止生成 SQL。", can_generate_sql=False)
+    release, zones, query = ctx._choice_search
+    evidence.bind(ctx, release)
+    view = release.manifest
+    if query != question.strip() or view["policy"]["project_type"] != kind:
+        raise evidence.unavailable()
+    if "C" in zones and (blocked := _quarantine(result, view, query)):
+        return blocked
+    groups = result["ambiguity_candidates"]
+    if len(groups) > 1 or any(not 2 <= len(g["candidates"]) <= 5 for g in groups):
+        return Decision(reason="存在多组或过多同名口径，请先限定业务范围。", can_generate_sql=False)
+    if kind != "warehouse" or not view["b_version"] or "C" not in zones:
+        if groups:
+            group = groups[0]
+            options = []
+            nodes = {node["id"]: node for node in view["graph"] if node["zone"] == "C"}
+            for row in group["candidates"]:
+                ref = row["entity_ref"]
+                _cite(ctx, result, ref, nodes[ref])
+                options.append(
+                    dict(
+                        key=ref,
+                        title=row["display_name"],
+                        description=nodes[ref]["payload"]["description"],
+                        evidence_ref=ref,
+                        selected_refs=[],
+                        can_generate_sql=False,
+                    )
+                )
+            return Decision(
+                question=f"请选择本次的{group['term']}口径", options=options, can_generate_sql=False
+            )
+        if kind == "warehouse":
+            return _unbound(ctx, result, release, query)
+        if release.a_recall_enabled and result["a_zone_chunks"] and not result["c_zone_hits"]:
+            return _document_choices(ctx, result, view, query)
+        return Decision(can_generate_sql=False)
+    mapping = Mapping(view)
+    nodes = mapping.nodes
+    matched = evidence.matched_entities(query, nodes)
+    if not matched:
+        # A bare, visible physical table has its own S09 plan path. A table mentioned
+        # inside a business question cannot supply the missing business definition.
+        for table in result["b_zone_tables"]:
+            name = table["table_fqn"]
+            if query == name and mapping.datasets.get(name):
+                return Decision()
+        return _unbound(ctx, result, release, query)
+    # A valid dimension does not establish the requested business definition.
+    if "A" in zones and release.a_recall_enabled:
+        today = datetime.now(UTC).date()
+        for mention in view["mentions"]:
+            term = mention["normalized_term"].casefold()
+            if (
+                term
+                and term in query.casefold()
+                and mention["mention_role"] == "primary_def"
+                and _active(mention, today)
+                and not any(
+                    term in label.casefold() or mention["mention_id"] in nodes[ref]["sources"]
+                    for ref, label in matched.items()
+                )
+            ):
+                return _unbound(ctx, result, release, query)
+    if any(nodes[ref]["payload"].get("metric_variants") for ref in matched):
+        return Decision(
+            reason="该指标包含未明确的版本，尚无唯一可核验公式。", can_generate_sql=False
+        )
+    bindings = _bindings(mapping, view, query, matched)
+    disputed = {c["entity_ref"] for group in groups for c in group["candidates"]}
+    selected = set()
+    for ref in matched:
+        _cite(ctx, result, ref, nodes[ref])
+        if ref in disputed:
+            continue
+        if ref.startswith("concept:"):
+            if len(bindings.get(ref, [])) != 1:
+                return Decision(
+                    reason="当前数据集缺少唯一有效的口径绑定，不能生成 SQL。",
+                    can_generate_sql=False,
+                )
+            selected.add(bindings[ref][0])
+        else:
+            selected.add(ref)
+    _include_physical(ctx, result, mapping, selected, zones)
+    if not groups:
+        return Decision(selected_refs=sorted(selected) or None)
+    group = groups[0]
+    options = []
+    for row in group["candidates"]:
+        ref = row["entity_ref"]
+        payload = nodes[ref]["payload"]
+        if ref.startswith("metric:"):
+            bound = ref
+        else:
+            matches = [
+                b for b in bindings.get(ref, []) if mapping.items[b]["column"] == row.get("column")
+            ]
+            if len(matches) != 1:
+                return Decision(reason="缺少可验证的口径绑定。", can_generate_sql=False)
+            bound = matches[0]
+        _include_physical(ctx, result, mapping, {bound}, zones)
+        options.append(
+            dict(
+                key=row.get("column") or ref,
+                title=row["display_name"],
+                description=payload["description"],
+                evidence_ref=ref,
+                selected_refs=sorted(selected | {bound}),
+                can_generate_sql=True,
+            )
+        )
+    if len({o["key"] for o in options}) != len(options):
+        return Decision(reason="口径标识不唯一，请限定数据集。", can_generate_sql=False)
+    return Decision(
+        question=f"请选择本次的{group['term']}口径", options=options, can_generate_sql=False
+    )
+
+
+def _bindings(mapping, view, query, matched):
+    nodes = mapping.nodes
+    candidates = evidence.matching_bindings(query, nodes, view["evidence"], matched)
+    bindings = {}
+    for ref, rows in candidates.items():
+        bindings[ref] = []
+        for node in rows:
+            key = node["id"]
+            if key not in mapping.items:
+                continue
+            item = mapping.items[key]
+            payload = item["payload"]
+            dataset = payload["dataset"]
+            table = item["table_ref"]
+            field = f"field:{dataset}.{payload['field']}"
+            if (
+                "dataset:" + dataset in mapping.datasets[table]
+                and field in mapping.fields[table, item["column"]]
+            ):
+                bindings[ref].append(key)
+    return bindings
+
+
+def _include_physical(ctx, result, mapping, selected, zones):
+    nodes = mapping.nodes
+    for ref in sorted(selected):
+        _cite(ctx, result, ref, nodes[ref])
+        if "B" not in zones:
+            continue
+        item = mapping.items[ref]
+        tables = set()
+        if item["table_ref"]:
+            tables.add(item["table_ref"])
+        if ref.startswith("metric:"):
+            fields = evidence.metric_fields(nodes[ref], nodes, None)
+            tables.update(fields.get("base_table_refs", []))
+        for table in sorted(tables):
+            if not mapping.datasets.get(table) or any(
+                t["table_fqn"] == table for t in result["b_zone_tables"]
+            ):
+                continue
+            b = nodes["table:" + table]["payload"]
+            result["b_zone_tables"].append(
+                dict(
+                    table_fqn=table,
+                    layer=b["table_layer"],
+                    grain="、".join(b.get("grain_candidates", [])),
+                    partition_columns=b["partition_columns"],
+                    score=0.0,
+                )
+            )
+
+
+def _quarantine(result, view, query):
+    for ref, reasons in view["quarantine"].items():
+        item = view["evidence"].get(ref)
+        if not item or not ref.startswith(("metric:", "segment:")):
+            continue
+        payload = item["payload"]
+        name = payload.get("display_name") or ref
+        if ref not in query and not evidence.matching_term(query, name, payload):
+            continue
+        if not any(hit["entity_ref"] == ref for hit in result["c_zone_hits"]):
+            result["c_zone_hits"].append(
+                dict(
+                    entity_ref=ref,
+                    entity_kind=ref.split(":")[0],
+                    display_name=name,
+                    description=payload.get("description") or name,
+                    yaml_file=None,
+                    rerank_score=0.0,
+                )
+            )
+        reason = (
+            "依赖字段缺失" if any("缺列" in r for r in reasons) else "依赖映射未通过当前发布校验"
+        )
+        return Decision(reason=f"“{name}”因{reason}已隔离，不能生成 SQL。", can_generate_sql=False)

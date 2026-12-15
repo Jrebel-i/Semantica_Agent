@@ -4,6 +4,9 @@ type RunEvent = components['schemas']['RunEvent'];
 export type StoredRun = components['schemas']['RunItem'];
 type Citation = {id:string; zone:string; ref:string; release_id:string; excerpt:string; anchor?:unknown; source?:unknown; doc_id?:unknown; version_id?:unknown; detail?:unknown};
 type Tool = {name:string; summary?:string; elapsed?:number};
+export type Clarification = Omit<components['schemas']['CliCard'],'selected_option_key'> & {
+  selected_option_key?:string|null;
+};
 export type Turn = Omit<StoredRun, 'events'> & {
   seq:number;
   answer:string;
@@ -14,6 +17,9 @@ export type Turn = Omit<StoredRun, 'events'> & {
   citations:Citation[];
   code?:string;
   gapId?:string;
+  gapReason?:string;
+  clarification?:Clarification;
+  plan?:{summary:string;canGenerateSql:boolean};
   awaitingClarification?:boolean;
   sql?:{text:string; dialect:string};
 };
@@ -25,12 +31,35 @@ export function isCitation(value:unknown, release?:string): value is Citation {
     ['id','zone','ref','excerpt'].every(key=>typeof row[key]==='string' && row[key].trim());
 }
 
+export function isClarification(value:unknown):value is Clarification {
+  if(!value || typeof value!=='object') return false;
+  const row=value as Record<string,unknown>;
+  const options=row.options;
+  return typeof row.clarification_id==='string' && !!row.clarification_id.trim() &&
+    typeof row.question==='string' && !!row.question.trim() &&
+    typeof row.revision==='number' && Number.isSafeInteger(row.revision) && row.revision>=0 &&
+    Array.isArray(options) && options.length>=2 && options.length<=5 &&
+    options.every(option=>['key','title','description','evidence_ref'].every(key=>
+      typeof option?.[key]==='string' && option[key].trim()) &&
+      (option.badge==null || typeof option.badge==='string')) &&
+    new Set(options.map(option=>option.key)).size===options.length &&
+    (row.selected_option_key==null || options.some(option=>option.key===row.selected_option_key));
+}
+
+export function choiceEvidence(turn:Turn, ref?:string){
+  return turn.citations.find(c=>c.ref===ref && (c.zone==='A' || c.zone==='C'));
+}
+
+export function isPaused(turn:Turn){
+  return turn.status==='clarifying' || turn.status==='planned';
+}
+
 export function startTurn(content:string):Turn {
   return {content, is_evaluation:false, run_id:'', message_id:'', seq:0, status:'running', answer:'', tools:new Map(), citations:[]};
 }
 
 export function append(turn:Turn, sessionId:string, {event,data}:RunEvent):Turn {
-  if (turn.status !== 'running') return turn;
+  if (turn.status !== 'running' && !isPaused(turn)) return turn;
   const {seq, run_id, message_id, session_id, call_id} = data;
   if (session_id !== sessionId || typeof run_id !== 'string' || !run_id ||
       typeof message_id !== 'string' || !message_id ||
@@ -68,11 +97,35 @@ export function append(turn:Turn, sessionId:string, {event,data}:RunEvent):Turn 
     }
     next.tools = new Map(turn.tools).set(call_id,tool);
   } else if (event==='hitl.clarification') {
+    next.status='clarifying';
+    next.clarification=isClarification(data)?data:undefined;
     next.awaitingClarification=true;
+    next.plan=undefined;
+    next.sql=undefined;
+  } else if(event==='plan.proposed'){
+    const choice=turn.clarification;
+    if(!isPaused(turn) || !choice || choice.clarification_id!==data.clarification_id ||
+       typeof data.revision!=='number' || !Number.isSafeInteger(data.revision) || data.revision<=choice.revision ||
+       typeof data.summary!=='string' || typeof data.can_generate_sql!=='boolean' ||
+       typeof data.selected_option_key!=='string' || !choice.options.some(option=>option.key===data.selected_option_key)){
+      throw new Error('Invalid clarification plan');
+    }
+    next.status='planned';
+    next.clarification={...choice,revision:data.revision,selected_option_key:data.selected_option_key};
+    next.plan={summary:data.summary,canGenerateSql:data.can_generate_sql};
+    next.sql=undefined;
+  } else if(event==='clarification.resumed'){
+    const choice=turn.clarification;
+    if(turn.status!=='planned' || !choice || choice.clarification_id!==data.clarification_id ||
+       choice.revision!==data.revision) throw new Error('Unconfirmed clarification revision');
+    next.status='running';
+    next.awaitingClarification=false;
+    next.resolved_clarification=choice.options.find(option=>option.key===choice.selected_option_key)?.title;
   } else if (event==='gap.reported' && typeof data.gap_id==='string') {
     next.gapId = data.gap_id;
+    if(typeof data.reason==='string') next.gapReason=data.reason;
     next.sql = undefined;
-  } else if (event==='sql.validated' && !turn.gapId && data.ready_to_execute===true &&
+  } else if (event==='sql.validated' && !turn.gapId && !turn.awaitingClarification && turn.plan?.canGenerateSql!==false && data.ready_to_execute===true &&
       typeof data.sql==='string' && (data.dialect==='Presto' || data.dialect==='Doris')) {
     const checks = data.checks as Record<string,{passed?:boolean}> | undefined;
     if (['syntax_readonly','catalog_schema','partition_filter'].every(key=>checks?.[key]?.passed===true)) {

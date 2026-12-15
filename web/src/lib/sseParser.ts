@@ -3,6 +3,8 @@ export const CONTRACT_SSE_EVENTS = [
   'tool.call',
   'tool.result',
   'hitl.clarification',
+  'plan.proposed',
+  'clarification.resumed',
   'sql.validated',
   'gap.reported',
   'message.delta',

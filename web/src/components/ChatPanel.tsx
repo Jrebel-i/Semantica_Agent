@@ -1,3 +1,4 @@
+import {CliClarifications} from './CliClarifications';
 import {OwnerShares, SharedConversation, SummaryText} from './ChatShares';
 import {ChatTranscript} from './ChatTranscript';
 import { useEffect, useRef, useState } from 'react';
@@ -104,6 +105,7 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
     className="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-4 text-[13px] sm:p-5">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h2 ref={title} tabIndex={-1} className="min-w-0 break-all text-[17px] font-semibold">{current?.title ?? '新会话'}</h2>
+      {project.status==='active' && <CliClarifications key={projectId} projectId={projectId}/>}
       {canConfigure && <Link className={control} to={buildWorkbenchPath({projectId, view:'settings'})}>问数设置</Link>}
     </div>
     {current && project.status === 'active' && (

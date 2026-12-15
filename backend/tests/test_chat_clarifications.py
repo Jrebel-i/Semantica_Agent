@@ -1,0 +1,283 @@
+import pytest
+from sqlalchemy import select
+from test_chat_runs import BODY, events, setup
+from test_chat_sessions import chat as chat
+from test_chat_sessions import data
+from test_zone_b_publication import warehouse as warehouse
+
+from semantica_agent.db.engine import create_session_factory
+from semantica_agent.modules.distillation.feedback import Feedback, Mention
+
+
+def test_missing_evidence_reports_exactly_once(chat, monkeypatch):
+    client, pi, path = setup(chat)
+    from semantica_agent.modules.mcp import evidence
+
+    def empty(state, actor, ctx, args):
+        return dict(a_zone_chunks=[], b_zone_tables=[], c_zone_hits=[], ambiguity_candidates=[]), ""
+
+    from semantica_agent.modules.chat import choices
+
+    monkeypatch.setattr(choices, "assess", lambda *args: choices.Decision())
+    monkeypatch.setattr(evidence, "search", empty)
+    response = client.post(path + "/messages", json=BODY)
+    frames = events(response)
+    assert "gap.reported" in response.text and "run.completed" in response.text
+    assert "sql.validated" not in response.text and "message.delta" not in response.text
+    assert events(client.post(path + "/messages", json=BODY)) == frames
+    with create_session_factory(client.app.state.engine)() as db:
+        row = db.scalars(select(Feedback)).one()
+        assert row.item_id == frames[-2]["gap_id"] and row.trigger_count == 1
+        assert db.scalars(select(Mention)).one()
+
+
+@pytest.fixture
+def paused(chat, monkeypatch):
+    client, pi, path = setup(chat)
+    from semantica_agent.modules.chat import choices
+
+    def decide(state, ctx, result, kind, question):
+        a = result["a_zone_chunks"][0]
+        ref = a["file_path"] + "#" + a["line_range"]
+        return choices.Decision(
+            reason=None,
+            question="口径？",
+            options=[
+                dict(
+                    key=key,
+                    title=title,
+                    description=title + "的口径",
+                    evidence_ref=ref,
+                    selected_refs=[],
+                    can_generate_sql=False,
+                )
+                for key, title in (("ticket", "出票"), ("main", "主飞"))
+            ],
+        )
+
+    def stream(req):
+        pi.requests.append(req)
+        yield dict(type="ready")
+        answer = yield dict(type="search")
+        assert len(answer["a_zone_chunks"]) == 1
+        assert not answer["similar_tickets"]
+        yield dict(type="text", text="选定答复")
+        yield dict(type="completed")
+
+    pi.stream = stream
+    monkeypatch.setattr(choices, "assess", decide)
+    response = client.post(path + "/messages", json=BODY)
+    frames = events(response)
+    assert "hitl.clarification" in response.text
+    cid = frames[-1]["clarification_id"]
+    url = path + "/clarifications/" + cid
+    return client, pi, path, url, frames
+
+
+def test_plan_before_resume_and_idempotent_delivery(paused):
+    client, pi, path, url, frames = paused
+    assert data(client.get(path))["runs"][0]["status"] == "clarifying"
+    assert (
+        client.post(path + "/messages", json=dict(BODY, client_request_id="new")).status_code == 409
+    )
+
+    def resolve(key, rev):
+        return client.post(
+            url + "/resolve", json=dict(selected_option_key=key, expected_revision=rev)
+        )
+
+    assert resolve("unknown", 0).status_code == 422
+    one = events(resolve("ticket", 0))
+    assert events(resolve("ticket", 0)) == one and one[-1]["revision"] == 1
+    assert resolve("main", 0).status_code == 409
+    two = events(resolve("main", 1))
+    assert two[-1]["revision"] == 2 and "主飞" in two[-1]["summary"]
+    assert client.post(url + "/continue", json=dict(expected_revision=1)).status_code == 409
+    assert len(pi.requests) == 1
+    response = client.post(url + "/continue", json=dict(expected_revision=2))
+    assert "run.completed" in response.text and "sql.validated" not in response.text
+    assert events(response) == events(
+        client.post(url + "/continue", json=dict(expected_revision=2))
+    )
+    row = data(client.get(path))["runs"][0]
+    assert row["resolved_clarification"] and row["status"] == "completed"
+    assert [e["data"] for e in row["events"]] == events(response)
+    assert events(response)[: len(frames)] == frames
+    assert len(pi.requests) == 2 and pi.requests[0].model_token != pi.requests[1].model_token
+
+
+def test_cannot_resume_cancelled_or_wrong_scope(paused):
+    client, pi, path, url, frames = paused
+    body = dict(selected_option_key="ticket", expected_revision=0)
+    assert client.post(url + "/resolve?project_id=dw_alpha", json=body).status_code == 404
+    data(client.post(path + "/stop", json=dict(run_id=frames[0]["run_id"])))
+    assert client.post(url + "/resolve", json=body).status_code == 409
+    assert data(client.get(path))["runs"][0]["status"] == "cancelled"
+
+
+def test_published_choices_limit_sql_and_quarantine_wins(warehouse):
+    from test_agent_runners_and_probes import DIGEST_PI_V1, FakeRunnerVerifier, runner_catalog
+    from test_build_diff import _next
+    from test_build_sources import prepare_warehouse
+    from test_chat_runs import API, KB, Pi
+    from test_join_proofs import release
+    from test_personal_model_pool import RUNNERS, SYNC, PersonalGateway, bind
+    from test_query_mapping import PERIOD, SALES
+
+    from semantica_agent.modules.query.plans import QueryPlan
+
+    client, gateway, factory, _ = warehouse
+    state = client.app.state
+    state.settings.chat_sandbox = runner_catalog()
+    state.agent_runner_verifier = FakeRunnerVerifier()
+    state.personal_model_gateway = PersonalGateway()
+    data(client.get(RUNNERS))
+    data(client.post(RUNNERS + "/pi/verify", json={"candidate_image_digest": DIGEST_PI_V1}))
+    bind(client)
+    data(client.post(SYNC))
+    prepare_warehouse(warehouse)
+    release(warehouse)
+    state.chat_sandbox = Pi()
+    fields = ["plating_carrier", "main_carrier"]
+    seen = []
+
+    def stream(req):
+        yield {"type": "ready"}
+        context = yield {"type": "search"}
+        seen.append(context)
+        field = fields[len(seen) - 1]
+        assert context["selected_meaning"]["evidence_ref"] == "concept:air__" + field
+        assert not context["ambiguity_candidates"]
+        yield {
+            "type": "sql",
+            "sql": f"SELECT {field},ROUND(SUM(net_sales_amt),2) FROM {SALES} "
+            f"WHERE {PERIOD} AND os_type='android' GROUP BY {field}",
+        }
+        yield {"type": "completed"}
+
+    state.chat_sandbox.stream = stream
+    path = API + "/" + data(client.post(API, json=dict(KB, project_id="proj_dw")))["session_id"]
+    for index, field in enumerate(fields):
+        response = client.post(
+            path + "/messages",
+            json=dict(
+                BODY,
+                client_request_id=str(index),
+                content="按承运人统计上月安卓端净销售额",
+                dialect="Doris",
+            ),
+        )
+        frame = events(response)[-1]
+        assert "hitl.clarification" in response.text, response.text[-800:]
+        assert {o["key"] for o in frame["options"]} == set(fields)
+        url = path + "/clarifications/" + frame["clarification_id"]
+        plan = events(
+            client.post(url + "/resolve", json=dict(expected_revision=0, selected_option_key=field))
+        )
+        assert plan[-1]["can_generate_sql"] and field == plan[-1]["selected_option_key"]
+        response = client.post(url + "/continue", json=dict(expected_revision=1))
+        assert "sql.validated" in response.text and "run.completed" in response.text, response.text[
+            -500:
+        ]
+        both = "plating_carrier,main_carrier"
+        mixed = (
+            f"SELECT {both},ROUND(SUM(net_sales_amt),2) FROM {SALES} "
+            f"WHERE {PERIOD} AND os_type='android' GROUP BY {both}"
+        )
+        edit = path + "/messages/" + frame["message_id"] + "/revalidate-sql"
+        assert client.post(edit, json=dict(dialect="Doris", sql=mixed)).status_code == 422
+        assert (
+            client.post(
+                url + "/resolve",
+                json=dict(expected_revision=1, selected_option_key=fields[1 - index]),
+            ).status_code
+            == 409
+        )
+    with factory() as db:
+        plans = db.scalars(select(QueryPlan)).all()
+        assert len(plans) == 2 and plans[0].selected_refs != plans[1].selected_refs
+    rows = data(client.get(path))["runs"]
+    assert (
+        "出票" in rows[0]["resolved_clarification"] and "主飞" in rows[1]["resolved_clarification"]
+    )
+    next(row for row in gateway.tables_rows if row["column_name"] == "refund_ticket_cnt")[
+        "column_name"
+    ] = "refund_new"
+    _next(warehouse)
+    response = client.post(
+        path + "/messages",
+        json=dict(
+            BODY, client_request_id="isolation", content="按承运人统计上月净出票量", dialect="Doris"
+        ),
+    )
+    assert "gap.reported" in response.text and "隔离" in events(response)[-2]["reason"], (
+        response.text[-600:]
+    )
+    assert (
+        "sql.validated" not in response.text
+        and "hitl.clarification" not in response.text
+        and len(seen) == 2
+    )
+
+
+def test_expiry_frees_slot_and_abandoned_plan_cannot_restart(paused):
+    from datetime import timedelta
+
+    from semantica_agent.modules.chat.models import ChatRun
+    from semantica_agent.modules.iam.usecases import _utc_now
+
+    client, pi, path, url, frames = paused
+    events(
+        client.post(url + "/resolve", json=dict(expected_revision=0, selected_option_key="main"))
+    )
+    with create_session_factory(client.app.state.engine).begin() as db:
+        db.get(ChatRun, frames[0]["run_id"]).expires_at = _utc_now() - timedelta(seconds=1)
+    assert client.post(url + "/continue", json=dict(expected_revision=1)).status_code == 409
+    assert data(client.get(path))["runs"][0]["status"] == "failed"
+    assert len(pi.requests) == 1
+    events(client.post(path + "/messages", json=dict(BODY, client_request_id="replacement")))
+    assert len(pi.requests) == 2
+
+
+def test_changed_release_requires_new_question(paused):
+    from test_chat_runs import publish
+
+    client, pi, path, url, _ = paused
+    events(
+        client.post(url + "/resolve", json=dict(expected_revision=0, selected_option_key="main"))
+    )
+    publish(client, client.app.state.settings, "修订口径")
+    assert client.post(url + "/continue", json=dict(expected_revision=1)).status_code == 409
+    assert len(pi.requests) == 1
+    assert data(client.get(path))["runs"][0]["events"][-1]["event"] == "plan.proposed"
+
+
+def test_scoped_document_prompt_excludes_rejected_source_and_examples():
+    from semantica_agent.modules.chat import choices, clarifications
+
+    result = dict(
+        a_zone_chunks=[
+            dict(file_path=f"quick_base/{key}.md", line_range="L1-L4") for key in ("air", "hotel")
+        ],
+        c_zone_hits=[],
+        b_zone_tables=[],
+        similar_tickets=[dict(answer="过期回答")],
+    )
+    options = [
+        dict(
+            key=key,
+            title=key,
+            description="定义",
+            evidence_ref=f"quick_base/{key}.md#L1-L4",
+            selected_refs=[],
+            can_generate_sql=False,
+        )
+        for key in ("air", "hotel")
+    ]
+    decision = choices.Decision(options=options)
+    clarifications.scope_answer(result, decision, dict(selected="air", options=options))
+    assert (
+        len(result["a_zone_chunks"]) == 1
+        and result["a_zone_chunks"][0]["file_path"] == "quick_base/air.md"
+    )
+    assert not result["similar_tickets"] and not decision.can_generate_sql

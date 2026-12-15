@@ -36,7 +36,7 @@ from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.query.web import EditSQL, ValidationResult, revalidate
 from semantica_agent.modules.workspace.model_pool import PersonalModelPool, personal_models
 
-from . import attachments, grants, journal, shares
+from . import attachments, clarifications, grants, journal, shares
 from .attachments import AttachmentItem, Draft, Drafts
 from .models import (
     ChatConfiguration,
@@ -263,6 +263,8 @@ def update_chat_session(
         elif payload.configuration is not None and pool is not None:
             if row.lifecycle == "archived":
                 raise AppError(status_code=409, code="CHAT_ARCHIVED", message="请先恢复会话")
+            if db.scalar(select(ChatRun.run_id).where(ChatRun.active_slot == session_id)):
+                raise _busy()
             changes = _configuration(pool, project, payload.configuration)
             for field, value in changes.items():
                 setattr(row, field, value)
@@ -353,7 +355,7 @@ def _start(request, sid, pid, payload):
             active = db.scalar(select(ChatRun).where(ChatRun.active_slot == sid).with_for_update())
             if active:
                 journal.expire(db, active)
-                if active.status == "running":
+                if active.active_slot:
                     raise _busy()
             if view.storage_backend == "postgresql":
                 pin_release(db, uid, pid, view.release_id, permission="ask:chat")
@@ -429,6 +431,36 @@ def replay(
     after: int = Query(0, ge=0),
 ):
     return journal.subscribe(request, session_id, run_id, project_id, after, _reader)
+
+
+@router.post(
+    "/{session_id}/clarifications/{clarification_id}/resolve",
+    response_class=StreamingResponse,
+    responses=_SSE,
+)
+def resolve_meaning(
+    request: Request,
+    session_id: str,
+    clarification_id: str,
+    payload: clarifications.SelectMeaning,
+    project_id: str | None = None,
+):
+    return clarifications.handle(request, session_id, clarification_id, project_id, payload)
+
+
+@router.post(
+    "/{session_id}/clarifications/{clarification_id}/continue",
+    response_class=StreamingResponse,
+    responses=_SSE,
+)
+def continue_answer(
+    request: Request,
+    session_id: str,
+    clarification_id: str,
+    payload: clarifications.ContinueAnswer,
+    project_id: str | None = None,
+):
+    return clarifications.handle(request, session_id, clarification_id, project_id, payload)
 
 
 @router.post("/{session_id}/stop")

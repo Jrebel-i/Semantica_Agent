@@ -26,7 +26,7 @@
 
 ## 工具范围与部署
 
-十项工具沿用[契约 §3](../init/Semantica%20Api%20And%20Mcp%20Contracts.md)。#48 开放检索与原文阅读，#49 开放表描述、维值查找和加工血缘，#50 开放只读 SQL 校验，#52 开放个人取样。历史工单尚未接通。其他工具返回 `TOOL_UNAVAILABLE`，纯知识项目的五项物理工具返回 `PROJECT_NO_WAREHOUSE_ZONE`。会话工具错误在 `result.isError` 及其文本中说明。来源不可用时应检查授权、发布保留与快照完整性。
+十项工具沿用[契约 §3](../init/Semantica%20Api%20And%20Mcp%20Contracts.md)。#48 开放检索与原文阅读，#49 开放表描述、维值查找和加工血缘，#50 开放只读 SQL 校验，#52 开放个人取样。已审工单可随检索返回。支持 `report_knowledge_gap` 与 `request_clarification`。未开放的工具返回 `TOOL_UNAVAILABLE`，纯知识项目的五项物理工具返回 `PROJECT_NO_WAREHOUSE_ZONE`。会话工具错误在 `result.isError` 及其文本中说明。来源不可用时应检查授权、发布保留与快照完整性。
 
 先应用 0033 迁移，再按[权限脚本](../deploy/postgres/search-grants.sql)配置 PostgreSQL 运行和维护角色。会话表只保存会话标识摘要、主体与项目、协商版本、发布和已返回引用，不保存密钥与文档正文。维护任务在回收前检查活跃 SA 的会话。关闭会话会删除相应记录。
 
@@ -60,3 +60,10 @@
 数仓项目需先绑定本人的 DTB Dev Key，再签发「知识检索与只读取数」范围的 SA。仅知识检索的 SA 无法取样。主动调用 `sample_table_data` 并指定 `table_fqn`，可选 `columns` 和 `limit`。默认返回前 15 个已映射可见列中的最多 5 行。调用者最多选择 15 列和 20 行。结果的 `columns` 给出 `rows` 各值的顺序，空值保留为 null，其他值按文本展示。
 
 取样只读当前授权发布。检查返回的 `batch_id`、`release_id`、`partitions` 和 `sampled_at`。分区表先通过本人凭据读取分区元数据，仅接受按字段顺序排列的定宽数字或 ISO 日期分区。无法确认最新完整分区时停止。非分区表返回空分区对象。样本不写入知识库、检索索引或共享引用，不能作为关联或指标的审批依据。
+
+
+## 本人选择与重放
+
+遇到互斥口径，按 `search_knowledge` 返回的候选键和依据在当前 MCP 会话发起 `request_clarification`。每项提供 key、title、description 和 evidence_ref，可附 badge。只有本轮检索可核验的 A 区原文或 C 区定义可用，服务端复核依据。请勿把凭据、查询结果或账号数据写入问题。
+
+本人登录工作台，进入同一项目处理 CLI 澄清。在终端原会话重发同一问法和选项，核对返回的选择和修订。挂起期间禁止 SQL 校验。改选后旧校验失效，应按所选口径重写并重新校验。已登记缺口时停止生成 SQL。更换用户、项目、已撤销身份或失效会话均不能沿用原选择。

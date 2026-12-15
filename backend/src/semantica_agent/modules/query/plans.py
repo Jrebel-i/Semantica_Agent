@@ -4,7 +4,7 @@ import json
 from datetime import timedelta
 from uuid import uuid4
 
-from sqlalchemy import JSON, ForeignKey, String
+from sqlalchemy import JSON, ForeignKey, String, select
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from semantica_agent.core.errors import AppError
@@ -12,10 +12,10 @@ from semantica_agent.db.base import Base
 from semantica_agent.modules.builds.policy import digest
 from semantica_agent.modules.builds.usecases import current_id
 from semantica_agent.modules.builds.views import read_release
-from semantica_agent.modules.chat.models import ChatSession
+from semantica_agent.modules.chat.models import ChatRun, ChatSession
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import _as_utc, _utc_now, resolve_job_actor
-from semantica_agent.modules.mcp.models import McpSession
+from semantica_agent.modules.mcp.models import CliClarification, McpSession
 from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.workspace.models import McpServiceAccount
 
@@ -80,6 +80,7 @@ def require_active(db, plan):
         sa = db.get(McpServiceAccount, ctx.sa_id) if ctx else None
         if (
             not sa
+            or _cli_refs(db, ctx) != plan.selected_refs
             or sa.revoked_at
             or _as_utc(sa.expires_at) <= _utc_now()
             or (sa.owner_user_id, sa.project_id) != (plan.user_id, plan.project_id)
@@ -97,6 +98,46 @@ def require_active(db, plan):
             raise stale()
 
 
+def _mixes_alternatives(state, plan, manifest, used):
+    """Mapping proves required fields. Also exclude rejected physical roles in the same card."""
+    if not any(ref.startswith("binding:") for ref in plan.selected_refs):
+        return False
+    with Session(state.engine) as db:
+        if plan.mcp_session:
+            card = db.scalar(
+                select(CliClarification)
+                .join(
+                    McpSession, McpSession.active_clarification == CliClarification.clarification_id
+                )
+                .where(
+                    McpSession.session_hash == plan.mcp_session,
+                    CliClarification.session_hash == plan.mcp_session,
+                )
+            )
+            options = card.options if card else []
+        else:
+            card = db.scalar(
+                select(ChatRun.clarification).where(
+                    ChatRun.session_id == plan.chat_session, ChatRun.message_id == plan.message_id
+                )
+            )
+            options = card["options"] if card else []
+    if not options:
+        return False
+
+    def origins(refs, prefix):
+        items = manifest["evidence"]
+        return {
+            (items[ref]["table_ref"], items[ref]["column"])
+            for ref in refs
+            if ref.startswith(prefix) and ref in items
+        }
+
+    candidates = {ref for option in options for ref in option["selected_refs"]}
+    excluded = origins(candidates, "binding:") - origins(plan.selected_refs, "binding:")
+    return bool(excluded & origins(used, "field:"))
+
+
 def evaluate(state, plan, sql, dialect, context=None):
     release = read_release(
         state.engine,
@@ -111,6 +152,10 @@ def evaluate(state, plan, sql, dialect, context=None):
         bind(context, release)
     result, refs = validate(release.manifest, sql, dialect, set(plan.selected_refs))
     plan.validation = None
+    if result["valid"] and _mixes_alternatives(state, plan, release.manifest, refs):
+        reason = "本次查询混用了未选择的互斥口径"
+        result.update(valid=False, normalized_sql=None, errors=[reason])
+        result["checks"]["catalog_schema"].update(passed=False, detail=reason)
     if result["valid"]:
         normalized = result["normalized_sql"]
         plan.validation = dict(
@@ -130,9 +175,44 @@ def evaluate(state, plan, sql, dialect, context=None):
     return result
 
 
+def invalidate_cli(db, ctx):
+    plan = db.get(QueryPlan, digest("mcp:" + ctx.session_hash), with_for_update=True)
+    if plan:
+        plan.validation = None
+        plan.revision += 1
+
+
+def _cli_refs(db, ctx):
+    decision = ctx.decision or {}
+    if decision.get("gap_id") or decision.get("blocked"):
+        raise stale()
+    if ctx.active_clarification:
+        card = db.get(CliClarification, ctx.active_clarification)
+        if not card or card.session_hash != ctx.session_hash:
+            raise stale()
+        if not card.selected_option_key:
+            raise AppError(
+                status_code=409, code="CLARIFICATION_PENDING", message="请本人处理挂起的澄清"
+            )
+        selected = next(
+            (item for item in card.options if item["key"] == card.selected_option_key), None
+        )
+        if not selected or not selected["can_generate_sql"] or not selected["selected_refs"]:
+            raise stale()
+        if decision.get("options") and selected not in decision["options"]:
+            raise stale()
+        return selected["selected_refs"]
+    if decision.get("options"):
+        raise AppError(status_code=409, code="CLARIFICATION_REQUIRED", message="请先发起口径澄清")
+    if decision.get("can_generate_sql") is False:
+        raise stale()
+    return decision.get("selected_refs", [])
+
+
 def cli_validation(state, context, args):
     slot = digest("mcp:" + context.session_hash)
     with Session(state.engine, expire_on_commit=False) as db, db.begin():
+        refs = _cli_refs(db, context)
         version = context.release_id or current_id(db, context.project_id)
         if not version:
             raise stale()
@@ -161,6 +241,7 @@ def cli_validation(state, context, args):
         version,
     ):
         raise stale()
+    plan.selected_refs = refs
     result = evaluate(state, plan, args["sql"], args["dialect"], context)
     return result, plan
 

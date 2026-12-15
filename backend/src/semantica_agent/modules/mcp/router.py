@@ -231,13 +231,25 @@ def call_tool(request, session, context, actor, rid, params):
         or (name == "lookup_dim_values" and ("table_fqn" in args or "column_name" in args))
     ):
         return tool_result(rid, "PROJECT_NO_WAREHOUSE_ZONE", True)
+    if name == "request_clarification":
+        from .clarifications import submit
+
+        try:
+            data = submit(request.app.state, session, context, args)
+            session.commit()
+            return tool_result(rid, data, notice="请本人登录工作台处理，再于同一会话重放请求。")
+        except AppError as exc:
+            session.rollback()
+            return tool_result(rid, exc.code + " · 请核对本会话已检索的口径与出处", True)
     if name == "report_knowledge_gap":
         from semantica_agent.modules.distillation.feedback import gap
+        from semantica_agent.modules.query.plans import invalidate_cli
 
         try:
             # Replays do not mutate search state. Keep the session live through registration.
             active = session.scalar(
-                select(McpSession.session_hash)
+                select(McpSession)
+                .execution_options(populate_existing=True)
                 .where(
                     McpSession.session_hash == context.session_hash,
                     McpSession.release_id == context.release_id,
@@ -256,6 +268,10 @@ def call_tool(request, session, context, actor, rid, params):
                     permission="ask:chat",
                 )
             data = gap(session, context, args)
+            if not (context.decision or {}).get("gap_id"):
+                invalidate_cli(session, context)
+                context.decision = {"gap_id": data["gap_id"]}
+                context.active_clarification = None
             session.commit()
             return tool_result(rid, data, notice=data["user_facing_notice"])
         except AppError as exc:
@@ -271,7 +287,13 @@ def call_tool(request, session, context, actor, rid, params):
     try:
         if name == "search_knowledge":
             data, notice = evidence.search(request.app.state, actor, context, args)
+            from .clarifications import remember
+
             context.searched_release = context.release_id
+            previous = context.decision
+            extra = remember(request.app.state, context, data, actor.project_type, args["query"])
+            if extra:
+                notice += " " + extra
         elif name == "sample_table_data":
             from semantica_agent.core.request_context import get_request_id
             from semantica_agent.modules.query.sample import SampleOptions, sample
@@ -314,6 +336,11 @@ def call_tool(request, session, context, actor, rid, params):
     # Optimistic lock rejects a concurrent close or an incompatible first-search winner.
     context.revision += 1
     session.add(context)
+    if name == "search_knowledge" and previous != context.decision:
+        from semantica_agent.modules.query.plans import invalidate_cli
+
+        session.flush()
+        invalidate_cli(session, context)
     if name == "validate_sql":
         session.flush()
         require_active(session, plan)

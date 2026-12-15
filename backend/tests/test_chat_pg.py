@@ -93,6 +93,7 @@ def test_archived_answer_pins_release_until_deletion(stores, sandbox_pg, monkeyp
             assert frames[2]["citations"][0]["ref"].startswith("concept:")
             assert frames[-2]["delta"] == "安卓原生客户端"
             _check_ticket_scope(client, reader, pid, old, path, frames[0]["message_id"])
+            _concurrent_selection(client, path, monkeypatch)
             snapshot = dict(
                 message_id=frames[0]["message_id"],
                 question_summary="客户端口径",
@@ -184,3 +185,63 @@ def test_ticket_policy_drift_fails_closed(stores, sandbox_pg):
             db.exec_driver_sql(
                 f"ALTER POLICY ticket_scope ON public.ticket_recall WITH CHECK ({old})"
             )
+
+
+def _concurrent_selection(client, path, monkeypatch):
+    from semantica_agent.modules.chat import choices
+
+    state = client.app.state
+    calls = []
+
+    def decide(state, ctx, result, kind, question):
+        ref = result["c_zone_hits"][0]["entity_ref"]
+        return choices.Decision(
+            question="终端口径",
+            options=[
+                dict(
+                    key=key,
+                    title=key,
+                    description="口径说明",
+                    evidence_ref=ref,
+                    selected_refs=[ref],
+                    can_generate_sql=False,
+                )
+                for key in ("终端", "渠道")
+            ],
+        )
+
+    def stream(req):
+        calls.append(req)
+        yield {"type": "ready"}
+        answer = yield {"type": "search"}
+        assert answer["selected_meaning"]["title"] == "终端"
+        yield {"type": "text", "text": "终端定义"}
+        yield {"type": "completed"}
+
+    with monkeypatch.context() as patch:
+        patch.setattr(choices, "assess", decide)
+        patch.setattr(state.chat_sandbox, "stream", stream)
+        draft = data(client.post(path + "/attachments", files={"file": ("note.md", b"original")}))
+        body = dict(
+            BODY, content="安卓端", attachments=[draft["attachment_id"]], client_request_id="pause"
+        )
+        frames = events(client.post(path + "/messages", json=body))
+        url = path + "/clarifications/" + frames[-1]["clarification_id"]
+        from semantica_agent.modules.chat.models import ChatRun
+
+        with Session(state.engine) as db:
+            saved = db.get(ChatRun, frames[-1]["run_id"]).clarification
+            assert calls[0].attachments[0]["content_b64"] not in str(saved)
+        for suffix, body in [
+            ("/resolve", dict(selected_option_key="终端", expected_revision=0)),
+            ("/continue", dict(expected_revision=1)),
+        ]:
+            with ThreadPoolExecutor(2) as workers:
+                both = [workers.submit(client.post, url + suffix, json=body) for _ in range(2)]
+                first, second = [events(f.result()) for f in both]
+                assert first == second
+        assert first[-2]["delta"] == "终端定义"
+        with Session(state.engine) as db:
+            assert "files" not in db.get(ChatRun, frames[-1]["run_id"]).clarification
+        assert len(calls) == 2 and calls[0].attachments == calls[1].attachments
+        assert len([f for f in first if f.get("selected_option_key")]) == 1

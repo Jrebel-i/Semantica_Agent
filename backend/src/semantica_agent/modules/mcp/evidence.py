@@ -53,6 +53,8 @@ def search(state, actor, context, args):
     else:
         release = read_release(*shared, user_id=context.user_id, release_id=context.release_id)
     bind(context, release)
+    # Ephemeral, authorized input for this search only. Never add the view to MCP data.
+    context._choice_search = (release, tuple(zones), query)
     view = release.manifest
     data = dict(
         project_id=context.project_id,
@@ -136,28 +138,94 @@ def search(state, actor, context, args):
     return data, " ".join(notices)
 
 
+def matching_term(query, name, payload):
+    """Keep the longest term, including a shared noun in a longer question."""
+    text = query.casefold()
+    labels = [name, *(payload.get("ai_context") or {}).get("synonyms", [])]
+    matches = []
+    for label in labels:
+        if label and label.casefold() in text:
+            matches.append(label)
+        elif label and text in label.casefold():
+            matches.append(query)
+        elif label and not label.isascii():
+            # For example 按承运人统计净销售额 matches two carrier names and 机票净销售额.
+            for size in range(min(len(text), len(label) - 1, 32), 2, -1):
+                if label[-size:].casefold() in text:
+                    matches.append(label[-size:])
+                    break
+    return max(matches, key=len, default="")
+
+
+def matched_entities(query, nodes):
+    matches = {}
+    for ref, node in nodes.items():
+        if node["zone"] != "C" or node["kind"] not in {"metric", "concept", "segment"}:
+            continue
+        payload = node["payload"]
+        name = payload.get("display_name") or node.get("name") or ref
+        term = ref if ref in query else matching_term(query, name, payload)
+        if term:
+            matches[ref] = term
+    # A specified name (e.g. 出票承运人) takes precedence over a shared suffix.
+    terms = set(matches.values())
+    matches = {
+        ref: term
+        for ref, term in matches.items()
+        if not any(term != other and term in other for other in terms)
+    }
+    for ref in matches:
+        for relation in nodes[ref]["payload"].get("relations", []):
+            target = relation["target"]
+            if (
+                relation["type"] == "mutually-exclusive"
+                and target in matches
+                and matches[ref] != matches[target]
+            ):
+                matches[ref] = matches[target] = matches[ref] + "或" + matches[target]
+    return matches
+
+
+def matching_bindings(query, nodes, evidence, matched):
+    """Fix an explicit role before narrowing by the metric's approved dependencies."""
+    metrics = [nodes[ref] for ref in matched if nodes[ref]["kind"] == "metric"]
+    possible = defaultdict(list)
+    for node in nodes.values():
+        if node["kind"] == "binding" and node.get("sql_eligible"):
+            possible[node["payload"]["concept_ref"]].append(node)
+    bindings = defaultdict(list)
+    for ref in matched:
+        rows = possible[ref]
+        specified = [
+            node
+            for node in rows
+            if any(
+                label and label.casefold() in query.casefold()
+                for label in (
+                    node["payload"].get("role_alias"),
+                    evidence.get(node["id"], {}).get("column"),
+                )
+            )
+        ]
+        for node in specified or rows:
+            if all(node["id"] in metric["sources"] for metric in metrics):
+                bindings[ref].append(node)
+    return bindings
+
+
 def ambiguities(query, nodes, evidence, warehouse):
     """Check visible meanings before top_k can suppress a competing role."""
-    bindings = defaultdict(list)
-    if warehouse:
-        for node in nodes.values():
-            if node["kind"] == "binding" and node.get("sql_eligible"):
-                bindings[node["payload"]["concept_ref"]].append(node)
+    matched = matched_entities(query, nodes)
+    bindings = (
+        matching_bindings(query, nodes, evidence, matched) if warehouse else defaultdict(list)
+    )
     choices = defaultdict(list)
     for ref, node in nodes.items():
         if node["zone"] != "C" or node["kind"] not in {"concept", "metric"}:
             continue
         payload = node["payload"]
         name = payload.get("display_name") or node.get("name") or ref
-        labels = [name, *(payload.get("ai_context") or {}).get("synonyms", [])]
-        for term in sorted(
-            {
-                query if query.casefold() in label.casefold() else label
-                for label in labels
-                if label
-                and (query.casefold() in label.casefold() or label.casefold() in query.casefold())
-            }
-        ):
+        if term := matched.get(ref):
             for binding in bindings[ref] or [None]:
                 item = dict(entity_ref=ref, display_name=name)
                 if binding:

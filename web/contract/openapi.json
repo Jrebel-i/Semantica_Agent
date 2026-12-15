@@ -780,6 +780,50 @@
         "title": "ApiEnvelope[ChatSessionItem]",
         "type": "object"
       },
+      "ApiEnvelope_CliCard_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CliCard"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[CliCard]",
+        "type": "object"
+      },
       "ApiEnvelope_CreateServiceAccountData_": {
         "properties": {
           "code": {
@@ -4565,6 +4609,54 @@
         "title": "ApiEnvelope[bool]",
         "type": "object"
       },
+      "ApiEnvelope_list_CliCard__": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/CliCard"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Data"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[list[CliCard]]",
+        "type": "object"
+      },
       "AttachmentItem": {
         "properties": {
           "attachment_id": {
@@ -5661,6 +5753,110 @@
         "title": "ChatSessionItem",
         "type": "object"
       },
+      "CliCard": {
+        "properties": {
+          "clarification_id": {
+            "title": "Clarification Id",
+            "type": "string"
+          },
+          "options": {
+            "items": {
+              "$ref": "#/components/schemas/CliOption"
+            },
+            "title": "Options",
+            "type": "array"
+          },
+          "question": {
+            "title": "Question",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "selected_option_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Selected Option Key"
+          }
+        },
+        "required": [
+          "clarification_id",
+          "question",
+          "options",
+          "selected_option_key",
+          "revision"
+        ],
+        "title": "CliCard",
+        "type": "object"
+      },
+      "CliOption": {
+        "properties": {
+          "badge": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Badge"
+          },
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "evidence_ref": {
+            "title": "Evidence Ref",
+            "type": "string"
+          },
+          "key": {
+            "title": "Key",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "title",
+          "description",
+          "evidence_ref"
+        ],
+        "title": "CliOption",
+        "type": "object"
+      },
+      "CliResolution": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0.0,
+            "title": "Expected Revision",
+            "type": "integer"
+          },
+          "selected_option_key": {
+            "maxLength": 160,
+            "minLength": 1,
+            "title": "Selected Option Key",
+            "type": "string"
+          }
+        },
+        "required": [
+          "selected_option_key",
+          "expected_revision"
+        ],
+        "title": "CliResolution",
+        "type": "object"
+      },
       "CommitApprovedRevisionInput": {
         "description": "Payload for POST /api/v1/knowledge/{project_id}/zone-c/commits.",
         "properties": {
@@ -5785,6 +5981,21 @@
           "claim"
         ],
         "title": "ConflictSide",
+        "type": "object"
+      },
+      "ContinueAnswer": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0.0,
+            "title": "Expected Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "expected_revision"
+        ],
+        "title": "ContinueAnswer",
         "type": "object"
       },
       "ConvertLegacyImportRequest": {
@@ -13822,6 +14033,8 @@
           "status": {
             "enum": [
               "running",
+              "clarifying",
+              "planned",
               "completed",
               "cancelled",
               "failed"
@@ -14510,6 +14723,28 @@
           "evidence"
         ],
         "title": "SearchHit",
+        "type": "object"
+      },
+      "SelectMeaning": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0.0,
+            "title": "Expected Revision",
+            "type": "integer"
+          },
+          "selected_option_key": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Selected Option Key",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "selected_option_key"
+        ],
+        "title": "SelectMeaning",
         "type": "object"
       },
       "SendMessage": {
@@ -21851,6 +22086,109 @@
         ]
       }
     },
+    "/api/v1/chat/clarifications": {
+      "get": {
+        "operationId": "cards_api_v1_chat_clarifications_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_list_CliCard__"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Cards",
+        "tags": [
+          "chat"
+        ]
+      }
+    },
+    "/api/v1/chat/clarifications/{clarification_id}/resolve": {
+      "post": {
+        "operationId": "resolve_api_v1_chat_clarifications__clarification_id__resolve_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "clarification_id",
+            "required": true,
+            "schema": {
+              "title": "Clarification Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CliResolution"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_CliCard_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Resolve",
+        "tags": [
+          "chat"
+        ]
+      }
+    },
     "/api/v1/chat/sessions": {
       "get": {
         "operationId": "list_chat_sessions_api_v1_chat_sessions_get",
@@ -22349,6 +22687,160 @@
           }
         },
         "summary": "Delete Attachment",
+        "tags": [
+          "chat"
+        ]
+      }
+    },
+    "/api/v1/chat/sessions/{session_id}/clarifications/{clarification_id}/continue": {
+      "post": {
+        "operationId": "continue_answer_api_v1_chat_sessions__session_id__clarifications__clarification_id__continue_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "clarification_id",
+            "required": true,
+            "schema": {
+              "title": "Clarification Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ContinueAnswer"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Continue Answer",
+        "tags": [
+          "chat"
+        ]
+      }
+    },
+    "/api/v1/chat/sessions/{session_id}/clarifications/{clarification_id}/resolve": {
+      "post": {
+        "operationId": "resolve_meaning_api_v1_chat_sessions__session_id__clarifications__clarification_id__resolve_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "clarification_id",
+            "required": true,
+            "schema": {
+              "title": "Clarification Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SelectMeaning"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Resolve Meaning",
         "tags": [
           "chat"
         ]

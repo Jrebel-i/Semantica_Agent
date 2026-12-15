@@ -1,3 +1,4 @@
+import {ClarificationCard} from './ClarificationCard';
 import {TicketVote} from './TicketVote';
 import {ChatCorrection} from './ChatCorrection';
 import {ShareMessage} from './ChatShares';
@@ -21,6 +22,7 @@ function ChatTurn({turn,warehouse}: {turn:Turn; warehouse:boolean}) {
   const [open,setOpen] = useState(false);
   return <article className="space-y-3 border-t border-[var(--line)] pt-4 [overflow-wrap:anywhere]">
     <p className="ml-auto w-fit max-w-[90%] whitespace-pre-wrap rounded-2xl bg-[var(--tint)] px-4 py-2 text-[15px]">{turn.content}</p>
+    <ClarificationCard turn={turn}/>
     {!!turn.mounted?.length && <p className="text-[var(--muted)]">本轮已挂载 · {turn.mounted.join('、')}</p>}
     <details className="text-[var(--muted)]">
       <summary className="w-fit cursor-pointer rounded-full border border-[var(--line)] px-3 py-1">
@@ -36,6 +38,7 @@ function ChatTurn({turn,warehouse}: {turn:Turn; warehouse:boolean}) {
     </details>
     <p className="whitespace-pre-wrap text-[15px] leading-7">{turn.answer}</p>
     {turn.gapId && <p role="status">已登记知识缺口 {turn.gapId}</p>}
+    {turn.gapReason && <p>{turn.gapReason}</p>}
     {warehouse && turn.status==='completed' && turn.sql && <details className="rounded-xl border border-[var(--line)] p-3">
       <summary className="cursor-pointer">{turn.sql.dialect} SQL · 已通过只读、表字段和分区校验</summary>
       <pre className="mt-2 whitespace-pre-wrap">{turn.sql.text}</pre>

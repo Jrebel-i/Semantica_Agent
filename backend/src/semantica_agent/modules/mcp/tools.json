@@ -194,7 +194,7 @@
   },
   {
     "name": "request_clarification",
-    "description": "多口径歧义挂起与结构化澄清卡片（当前不可用）",
+    "description": "按本会话检索出处发起澄清，本人登录工作台选择后重放原请求读取结果",
     "inputSchema": {
       "type": "object",
       "required": [

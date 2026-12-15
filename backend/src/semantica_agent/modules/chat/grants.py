@@ -62,6 +62,8 @@ def _digest(run: ChatRun, token: str, audience: str) -> str:
         _as_utc(run.expires_at).isoformat(),
     )
     # Preserve outstanding pre-attachment grants, but freeze any supplied manifest.
+    if run.clarification:
+        scope += (run.clarification,)
     if run.runner_build:
         scope += (run.runner_build,)
     if run.context_manifest:

@@ -12,7 +12,7 @@ from semantica_agent.modules.iam.usecases import _as_utc, _utc_now
 from semantica_agent.modules.mcp import evidence
 from semantica_agent.modules.query.plans import evaluate, message_plan, require_active
 
-from . import grants
+from . import choices, clarifications, grants
 from .journal import append, find
 from .models import ChatRun, ChatSession
 
@@ -83,24 +83,30 @@ def produce(state, req, kind):
     error = "RUN_INTERRUPTED"
     try:
         with factory.begin() as db:
-            is_evaluation = authorized(db).is_evaluation
+            run = authorized(db)
+            is_evaluation = run.is_evaluation
+            card = run.clarification
             shared_summary = db.get(ChatSession, req.session_id).shared_summary
         with closing(state.chat_sandbox.stream(req)) as stream:
             if next(stream)["type"] != "ready":
                 raise ValueError
-            emit(
-                "session.ready",
-                pod_status="ready",
-                release_id=req.release_id,
-                backend=req.backend,
-                attachments=[
-                    {k: item[k] for k in ("attachment_id", "filename", "media_type", "size_bytes")}
-                    for item in req.attachments
-                ],
-                skills=[
-                    {k: item[k] for k in ("skill_id", "name", "version")} for item in req.skills
-                ],
-            )
+            if not card:
+                emit(
+                    "session.ready",
+                    pod_status="ready",
+                    release_id=req.release_id,
+                    backend=req.backend,
+                    attachments=[
+                        {
+                            k: item[k]
+                            for k in ("attachment_id", "filename", "media_type", "size_bytes")
+                        }
+                        for item in req.attachments
+                    ],
+                    skills=[
+                        {k: item[k] for k in ("skill_id", "name", "version")} for item in req.skills
+                    ],
+                )
             if next(stream)["type"] != "search":
                 raise ValueError
             call = dict(tool="search_knowledge", call_id=uuid4().hex)
@@ -118,8 +124,9 @@ def produce(state, req, kind):
             result, notice = evidence.search(
                 state, SimpleNamespace(project_type=kind), ctx, dict(query=req.question)
             )
+            decision = choices.assess(state, ctx, result, kind, req.question)
             refs = [
-                dict(c, id=f"cite-{n}", release_id=req.release_id)
+                dict(c, id=f"resume-{n}" if card else f"cite-{n}", release_id=req.release_id)
                 for n, c in enumerate(citations(state, ctx, result), 1)
             ]
             emit(
@@ -129,9 +136,34 @@ def produce(state, req, kind):
                 citations=refs,
                 **call,
             )
-            if not refs or result["ambiguity_candidates"]:
-                error = "EVIDENCE_INSUFFICIENT" if not refs else "CLARIFICATION_REQUIRED"
-                raise ValueError
+            if (
+                not refs
+                or decision.reason
+                or (result["ambiguity_candidates"] and not decision.options)
+            ):
+                if is_evaluation:
+                    error = "EVIDENCE_INSUFFICIENT"
+                    raise ValueError
+                stream.close()
+                from semantica_agent.modules.distillation.feedback import project_lock
+
+                with factory.begin() as db:
+                    project = project_lock(db, req.project_id, req.user_id, "ask:chat")
+                    clarifications.report_gap(
+                        db,
+                        authorized(db),
+                        project,
+                        decision.reason or "当前发布中缺少足够的可核验证据，已停止生成 SQL。",
+                    )
+                return
+            if decision.options and not card:
+                stream.close()
+                with factory.begin() as db:
+                    clarifications.pause(
+                        db, authorized(db), decision, refs, req.attachments, state.settings
+                    )
+                return
+            clarifications.scope_answer(result, decision, card)
             error = "RUN_INTERRUPTED"
             context = dict(result, notice=notice)
             if shared_summary:
@@ -158,7 +190,12 @@ def produce(state, req, kind):
                     if end:
                         emit("message.delta", delta=pending[:end])
                         pending = pending[end:]
-                elif frame["type"] == "sql" and kind == "warehouse" and not has_plan:
+                elif (
+                    frame["type"] == "sql"
+                    and kind == "warehouse"
+                    and decision.can_generate_sql
+                    and not has_plan
+                ):
                     with factory() as db:
                         run = authorized(db)
                         dialect = run.dialect
@@ -166,7 +203,9 @@ def produce(state, req, kind):
                             db.get(ChatSession, req.session_id),
                             run.message_id,
                             req.release_id,
-                            {
+                            decision.selected_refs
+                            if decision.selected_refs is not None
+                            else {
                                 h["entity_ref"]
                                 for h in result["c_zone_hits"]
                                 if h["yaml_file"]
@@ -196,7 +235,11 @@ def produce(state, req, kind):
                 elif frame["type"] == "completed" and (length or has_plan):
                     if pending:
                         emit("message.delta", delta=pending)
-                    emit("run.completed")
+                    with factory.begin() as db:
+                        run = authorized(db)
+                        if card:
+                            run.resolved_clarification = clarifications.selected(card)["title"]
+                        append(db, run, "run.completed")
                     return
                 else:
                     raise ValueError

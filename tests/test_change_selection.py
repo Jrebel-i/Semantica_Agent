@@ -149,3 +149,12 @@ def test_runner_bridges_follow_chat_changes():
     plan = select_tests(["backend/src/semantica_agent/modules/chat/sandbox.py"])
     for name in ("runner_turns", "cli_bridge", "codex_cli", "claude_cli"):
         assert f"tests/test_{name}.py" in plan.backend
+
+
+def test_clarification_flows_cover_cli_and_chat():
+    for path in ("mcp/evidence.py", "chat/choices.py", "query/plans.py"):
+        plan = select_tests(["backend/src/semantica_agent/modules/" + path])
+        assert {"tests/test_cli_clarifications.py", "tests/test_chat_clarifications.py",
+                "tests/test_chat_choices.py"} <= plan.backend
+    plan = select_tests(["web/src/components/ClarificationCard.tsx"])
+    assert "src/components/ChatSessionsFlow.test.tsx" in plan.web

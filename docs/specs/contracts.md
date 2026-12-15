@@ -1,6 +1,6 @@
 # 路由与验收归属
 
-基于[契约 §2–3](../../init/Semantica%20Api%20And%20Mcp%20Contracts.md)的分工快照。REST 路径均省略 `/api/v1`，基线 88 条，含本表扩展共 99 条，含流式与文件响应。每条只指定一个对外入口负责人，跨模块业务写入交数据所有者。建议新增的操作见[总览](README.md)，不计入本表。S01 和 S14 负责工程与部署，不新增业务路由。
+基于[契约 §2–3](../../init/Semantica%20Api%20And%20Mcp%20Contracts.md)的分工快照。REST 路径均省略 `/api/v1`，基线 88 条，含本表扩展共 102 条，含流式与文件响应。每条只指定一个对外入口负责人，跨模块业务写入交数据所有者。建议新增的操作见[总览](README.md)，不计入本表。S01 和 S14 负责工程与部署，不新增业务路由。
 
 [快照差异](../snapshot-alignment.md)沿用 S05 的批次信息、S07 的构建读视图和 S11 的修订记录。BZoneDiffReport 是内部协作契约，S08 和 S09 共享查询准入与禁用判定。
 
@@ -33,9 +33,9 @@ S08 持有项目 MCP 传输及工具注册，以下模块提供用例。工具�
 | `execute_query` | S09 | S09-A3 / S09-A4 |
 | `report_knowledge_gap` | S11 | S11-A3 / S11-A4 |
 
-S10 负责按轮次持久化、推送和恢复下列 10 种事件。S08 关联工具调用，S09 产生校验明细，S11 提供缺口编号。验收见 S10-A1 至 S10-A4。
+S10 负责按轮次持久化、推送和恢复下列 12 种事件。S08 关联工具调用，S09 产生校验明细，S11 提供缺口编号。验收见 S10-A1 至 S10-A4。
 
-`session.ready`、`tool.call`、`tool.result`、`hitl.clarification`、`sql.validated`、`gap.reported`、`message.delta`、`run.completed`、`run.failed`、`run.cancelled`。
+`session.ready`、`tool.call`、`tool.result`、`hitl.clarification`、`plan.proposed`、`clarification.resumed`、`sql.validated`、`gap.reported`、`message.delta`、`run.completed`、`run.failed`、`run.cancelled`。
 
 ## [S02](02-identity-projects.md) · 13 项
 
@@ -143,7 +143,7 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 | POST | `/chat/sessions/{session_id}/messages/{message_id}/execute-query` | `ask:chat` |
 | GET | `/chat/queries/{query_exec_id}/export` | `ask:chat` |
 
-## [S10](10-chat.md) · 15 项
+## [S10](10-chat.md) · 18 项
 
 | 方法 | 路径 | 入口权限 |
 | --- | --- | --- |
@@ -162,6 +162,11 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 | GET | `/chat/sessions/{session_id}/runs/{run_id}/events?after={seq}` | `ask:chat` |
 | POST | `/chat/sessions/{session_id}/stop` | `ask:chat` |
 | POST | `/chat/sessions/{session_id}/clarifications/{clarification_id}/resolve` | `ask:chat` |
+| POST | `/chat/sessions/{session_id}/clarifications/{clarification_id}/continue` | `ask:chat` |
+| GET | `/chat/clarifications?project_id={project_id}` | `ask:chat`，仅本人 CLI 会话 |
+| POST | `/chat/clarifications/{clarification_id}/resolve?project_id={project_id}` | `ask:chat`，仅本人 CLI 会话 |
+
+#58 澄清时，Web 和 CLI 本人选择都提交 `selected_option_key` 和 `expected_revision`。Web 返回同轮 SSE，`plan.proposed` 带出所选用途、引用、能否生成 SQL 和新修订号。改选后使用旧修订号继续会返回 409。向 `continue` 提交所见的 `expected_revision` 即可恢复回答。该操作不授权执行 SQL。两个 POST 从首帧回放，按轮次和序号去重。CLI 的选择返回本人的卡片，终端以原会话和原请求重读。
 
 发送正文和配置时携带会话内唯一的 `client_request_id`，同编号同内容重发只回放。响应头 `X-Chat-Run-Id` 和 `X-Chat-Message-Id` 可在首帧前识别轮次。停止请求指定 `run_id`。详情的 `runs` 按时间排列，事件为 `{event,data}`，每帧数据携带会话、轮次、消息编号及从 1 开始的 `seq`。续读只返回大于游标的事件。归档保留历史引用，删除时级联移除轮次。运行器不可用时不在 API 进程执行模型。首轮授权有效期五分钟。
 

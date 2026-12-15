@@ -1,5 +1,5 @@
 import {expect, it} from 'vitest';
-import {append, isCitation, startTurn} from './chatRun';
+import {append, choiceEvidence, isCitation, startTurn} from './chatRun';
 
 const source = {id:'cite-a',zone:'A',release_id:'v1',ref:'policy.md#L15',excerpt:'原文'};
 it.each([
@@ -36,4 +36,38 @@ it('removes previously validated SQL on a reported gap and ignores any later SQL
   const gap=append(query,'s1',{event:'gap.reported',data:{...data,seq:3,gap_id:'g1'}});
   expect(gap.sql).toBeUndefined();
   expect(append(gap,'s1',validated(4)).sql).toBeUndefined();
+});
+
+const option=(key:string)=>({key,title:key,description:'用途',evidence_ref:'metric:'+key});
+const options=['a','b','c','d','e'].map(option);
+const clarify=(items:unknown[])=>append(ready,'s1',{event:'hitl.clarification',data:{
+  ...data,seq:2,question:'选择口径',clarification_id:'c',revision:0,options:items,
+}});
+it.each([
+  [options,true],[options.slice(0,2),true],[options.slice(0,1),false],
+  [[...options,option('f')],false],[[option('a'),option('a')],false],
+  [[option('a'),{...option('b'),evidence_ref:' '}],false],
+] as const)('checks clarification options %j',(items,valid)=>{
+  expect(Boolean(clarify([...items]).clarification)).toBe(valid);
+});
+
+it.each([true,false])('requires the latest plan revision and respects SQL eligibility %s',allowed=>{
+  const paused=clarify(options);
+  const plan=append(paused,'s1',{event:'plan.proposed',data:{...data,seq:3,clarification_id:'c',revision:1,
+    selected_option_key:'a',summary:'方案',can_generate_sql:allowed}});
+  const resume=(revision:number)=>append(plan,'s1',{event:'clarification.resumed',data:{...data,seq:4,clarification_id:'c',revision}});
+  expect(()=>resume(0)).toThrow();
+  const query=(seq:number)=>({event:'sql.validated',data:{...data,seq,sql:'SELECT 1',dialect:'Doris',
+    ready_to_execute:true,checks:{syntax_readonly:pass,catalog_schema:pass,partition_filter:pass}}});
+  expect(append(plan,'s1',query(4)).sql).toBeUndefined();
+  expect(Boolean(append(resume(1),'s1',query(5)).sql)).toBe(allowed);
+});
+
+it.each([
+  ['A',source.ref,true],['C',source.ref,true],['B',source.ref,false],
+  ['A','missing',false],['C',undefined,false],
+] as const)('matches clarification evidence by zone %s and exact reference %s',(zone,ref,valid)=>{
+  const citation={...source,zone};
+  const result=choiceEvidence({...ready,citations:[citation]},ref);
+  expect(result).toEqual(valid?citation:undefined);
 });

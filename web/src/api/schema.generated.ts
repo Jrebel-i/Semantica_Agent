@@ -554,6 +554,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/chat/clarifications": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Cards */
+        get: operations["cards_api_v1_chat_clarifications_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/chat/clarifications/{clarification_id}/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Resolve */
+        post: operations["resolve_api_v1_chat_clarifications__clarification_id__resolve_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/chat/sessions": {
         parameters: {
             query?: never;
@@ -621,6 +655,40 @@ export interface paths {
         post?: never;
         /** Delete Attachment */
         delete: operations["delete_attachment_api_v1_chat_sessions__session_id__attachments__attachment_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/chat/sessions/{session_id}/clarifications/{clarification_id}/continue": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Continue Answer */
+        post: operations["continue_answer_api_v1_chat_sessions__session_id__clarifications__clarification_id__continue_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/chat/sessions/{session_id}/clarifications/{clarification_id}/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Resolve Meaning */
+        post: operations["resolve_meaning_api_v1_chat_sessions__session_id__clarifications__clarification_id__resolve_post"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -2552,6 +2620,18 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[CliCard] */
+        ApiEnvelope_CliCard_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["CliCard"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[CreateServiceAccountData] */
         ApiEnvelope_CreateServiceAccountData_: {
             /** Code */
@@ -3585,6 +3665,19 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[list[CliCard]] */
+        ApiEnvelope_list_CliCard__: {
+            /** Code */
+            code: string;
+            /** Data */
+            data?: components["schemas"]["CliCard"][] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** AttachmentItem */
         AttachmentItem: {
             /** Attachment Id */
@@ -3951,6 +4044,39 @@ export interface components {
              */
             updated_at: string;
         };
+        /** CliCard */
+        CliCard: {
+            /** Clarification Id */
+            clarification_id: string;
+            /** Options */
+            options: components["schemas"]["CliOption"][];
+            /** Question */
+            question: string;
+            /** Revision */
+            revision: number;
+            /** Selected Option Key */
+            selected_option_key: string | null;
+        };
+        /** CliOption */
+        CliOption: {
+            /** Badge */
+            badge?: string | null;
+            /** Description */
+            description: string;
+            /** Evidence Ref */
+            evidence_ref: string;
+            /** Key */
+            key: string;
+            /** Title */
+            title: string;
+        };
+        /** CliResolution */
+        CliResolution: {
+            /** Expected Revision */
+            expected_revision: number;
+            /** Selected Option Key */
+            selected_option_key: string;
+        };
         /**
          * CommitApprovedRevisionInput
          * @description Payload for POST /api/v1/knowledge/{project_id}/zone-c/commits.
@@ -3995,6 +4121,11 @@ export interface components {
             source_ref: string;
             /** Version Id */
             version_id?: string | null;
+        };
+        /** ContinueAnswer */
+        ContinueAnswer: {
+            /** Expected Revision */
+            expected_revision: number;
         };
         /**
          * ConvertLegacyImportRequest
@@ -6971,7 +7102,7 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "running" | "completed" | "cancelled" | "failed";
+            status: "running" | "clarifying" | "planned" | "completed" | "cancelled" | "failed";
             ticket?: components["schemas"]["TicketReceipt"] | null;
         };
         /** SampleInput */
@@ -7203,6 +7334,13 @@ export interface components {
              * @enum {string}
              */
             zone: "A" | "B" | "C";
+        };
+        /** SelectMeaning */
+        SelectMeaning: {
+            /** Expected Revision */
+            expected_revision: number;
+            /** Selected Option Key */
+            selected_option_key: string;
         };
         /** SendMessage */
         SendMessage: {
@@ -10488,6 +10626,74 @@ export interface operations {
             };
         };
     };
+    cards_api_v1_chat_clarifications_get: {
+        parameters: {
+            query: {
+                project_id: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_list_CliCard__"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    resolve_api_v1_chat_clarifications__clarification_id__resolve_post: {
+        parameters: {
+            query: {
+                project_id: string;
+            };
+            header?: never;
+            path: {
+                clarification_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CliResolution"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_CliCard_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_chat_sessions_api_v1_chat_sessions_get: {
         parameters: {
             query: {
@@ -10750,6 +10956,82 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_AttachmentItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    continue_answer_api_v1_chat_sessions__session_id__clarifications__clarification_id__continue_post: {
+        parameters: {
+            query?: {
+                project_id?: string | null;
+            };
+            header?: never;
+            path: {
+                session_id: string;
+                clarification_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ContinueAnswer"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": string;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    resolve_meaning_api_v1_chat_sessions__session_id__clarifications__clarification_id__resolve_post: {
+        parameters: {
+            query?: {
+                project_id?: string | null;
+            };
+            header?: never;
+            path: {
+                session_id: string;
+                clarification_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SelectMeaning"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": string;
                 };
             };
             /** @description Validation Error */

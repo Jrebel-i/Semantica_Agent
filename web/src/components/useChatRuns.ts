@@ -1,7 +1,7 @@
 import {useEffect, useRef, useState} from 'react';
 import type {components} from '../api/schema.generated';
 import {apiRequest, requestEventStream, RequestGenerationGuard, type ApiRequestOptions} from '../lib/apiClient';
-import {append, restoreTurn, startTurn, type Turn, type StoredRun} from '../lib/chatRun';
+import {append, choiceEvidence, isPaused, restoreTurn, startTurn, type Turn, type StoredRun} from '../lib/chatRun';
 import {readSse} from '../lib/sseParser';
 
 type Question = components['schemas']['SendMessage'];
@@ -82,7 +82,7 @@ export function useChatRuns(projectId:string|null, onUnauthorized:ApiRequestOpti
       try {
         const final = restoreTurn(run,id);
         if (final.code==='ACCESS_REVOKED') return revoke();
-        if (final.status!=='running') {
+        if (final.status!=='running' && !isPaused(final)) {
           setTurns(turns.map(t=>t===active?final:t));
           setProblem('');
           return;
@@ -144,15 +144,19 @@ export function useChatRuns(projectId:string|null, onUnauthorized:ApiRequestOpti
           for (const frame of frames) {
             turn = append(turn,id,frame);
             if (turn.code==='ACCESS_REVOKED') return revoke();
-            if (turn.status!=='running') break;
           }
           display();
-          if (turn.status!=='running') {
+          if (turn.status!=='running' && !isPaused(turn)) {
             setBusy(false);
             return;
           }
         }
         if (signal.aborted) return;
+        // A replay may include several old pauses before the current plan.
+        if (isPaused(turn)) {
+          setBusy(false);
+          return;
+        }
       } catch {
         if (signal.aborted) return;
         // Sequence gaps or malformed frames require a fresh authorized snapshot.
@@ -183,6 +187,65 @@ export function useChatRuns(projectId:string|null, onUnauthorized:ApiRequestOpti
     setBusy(false);
   }
 
+  async function clarify(id:string, selectedKey?:string) {
+    const choice=active?.clarification;
+    if(!active || !choice || !isPaused(active) || busy || stopping || blocked) return;
+    const key=selectedKey ?? choice.selected_option_key;
+    const option=choice.options.find(row=>row.key===key);
+    if(!option || !choiceEvidence(active,option.evidence_ref) ||
+       (!selectedKey && active.status!=='planned')) return;
+    const {signal}=guard.current.next();
+    setBusy(true);
+    setProblem('');
+    const endpoint='/clarifications/'+encodeURIComponent(choice.clarification_id)+(selectedKey?'/resolve':'/continue');
+    const response=await requestEventStream(sessionPath(id,endpoint),{
+      method:'POST',signal,onUnauthorized,body:{expected_revision:choice.revision,...(selectedKey && {selected_option_key:selectedKey})},
+    });
+    if(signal.aborted) return;
+    if([401,403,404].includes(response.httpStatus)) return revoke();
+    if(response.ok && response.data?.body){
+      // Both endpoints replay from seq 1. Only newly committed events move the paused turn.
+      let next=active;
+      try{
+        for await(const frames of readSse(response.data.body,signal)){
+          if(signal.aborted) return;
+          for(const frame of frames){
+            next=append(next,id,frame);
+            if(next.code==='ACCESS_REVOKED') return revoke();
+          }
+          if(next.seq===active.seq) continue;
+          setTurns(turns.map(turn=>turn===active?next:turn));
+          if(next.status!=='running' && !isPaused(next)){
+            setBusy(false);
+            return;
+          }
+        }
+        if(!signal.aborted && next.seq>active.seq && isPaused(next)){
+          setBusy(false);
+          return;
+        }
+      } catch {
+        // A lost or malformed response may already have committed. Reconcile without reposting.
+      }
+    }
+    if(signal.aborted) return;
+    const snapshot=await apiRequest<components['schemas']['ChatSessionItem']>(sessionPath(id),{
+      signal,onUnauthorized,cache:'no-store',
+    });
+    if(signal.aborted) return;
+    if([401,403,404].includes(snapshot.httpStatus)) return revoke();
+    const row=snapshot.data;
+    if(snapshot.ok && row?.project_id===projectId && row?.session_id===id &&
+       row.runs?.some(run=>run.run_id===active.run_id && run.message_id===active.message_id)){
+      load(id,row.runs);
+      if(!response.ok) setProblem('口径操作未确认，已重新读取会话，请核对最新方案。');
+      return;
+    }
+    setBusy(false);
+    setBlocked(true);
+    setProblem('无法确认口径，请重新打开会话。');
+  }
+
   function retry(id:string, accepted:()=>void) {
     const question = unacknowledged.current.get(id)?.question;
     if (!question || busy || active || blocked) return;
@@ -205,6 +268,6 @@ export function useChatRuns(projectId:string|null, onUnauthorized:ApiRequestOpti
 
   const forget = (id:string)=>unacknowledged.current.delete(id);
   const pendingQuestion = (id:string)=>unacknowledged.current.get(id)?.question;
-  const active = turns.find(t=>t.status==='running');
-  return {turns,skillRevision,load,send,retry,forget,pendingQuestion,stop,revoke,blocked,busy:blocked || busy || !!active,problem,active,stopping};
+  const active = turns.find(t=>t.status==='running' || isPaused(t));
+  return {turns,clarify,clarifying:busy && !!active && isPaused(active),skillRevision,load,send,retry,forget,pendingQuestion,stop,revoke,blocked,busy:blocked || busy || !!active,problem,active,stopping};
 }

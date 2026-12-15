@@ -998,7 +998,7 @@ it('submits only the correction and a cited target against its own completed mes
 
 it('restores a reported gap without creating a second record or exposing tool payloads',async ()=>{
   const writes:string[] = [];
-  const gap = frame(4,'gap.reported',{gap_id:'GAP-24',missing_terms:['联运分摊毛利'],message:'private tool payload'});
+  const gap = frame(4,'gap.reported',{gap_id:'GAP-24',reason:'净出票量因依赖字段缺失已隔离',missing_terms:['联运分摊毛利'],message:'private tool payload'});
   const run = {...active,status:'completed',events:[...evidence.slice(0,3),gap,frame(5,'run.completed')]};
   const user = start((url,method)=>{
     if (method!=='GET') writes.push(method);
@@ -1006,6 +1006,8 @@ it('restores a reported gap without creating a second record or exposing tool pa
   });
   await user.click(await screen.findByRole('button',{name:'口径'}));
   expect(await screen.findByText(/知识缺口 GAP-24/)).toBeVisible();
+  expect(screen.getByText('净出票量因依赖字段缺失已隔离')).toBeVisible();
+  expect(screen.queryByText(/原始出票张数/)).toBeNull();
   expect(screen.queryByText('private tool payload')).toBeNull();
   expect(writes).toEqual([]);
 });
@@ -1178,4 +1180,250 @@ it.each(['','?share=share-1'])('disallows new sessions when no runner is availab
   }
   expect(screen.queryByText('克隆到我的会话')).toBeNull();
   expect(writes).toEqual([]);
+});
+
+const clarification={
+  clarification_id:'clar1',question:'请选择承运人口径',revision:0,
+  options:[
+    {key:'ticket',title:'出票承运人',description:'按销售归属统计',evidence_ref:'policy.md#L15',badge:'财务口径'},
+    {key:'flight',title:'主飞承运人',description:'按实际执飞统计',evidence_ref:'metric:air__net_sales_amt'},
+  ],
+};
+const paused=[...evidence.slice(0,3),frame(4,'hitl.clarification',clarification)];
+const proposal=(revision:number,key:string,summary:string)=>frame(4+revision,'plan.proposed',{
+  clarification_id:'clar1',revision,selected_option_key:key,summary,can_generate_sql:false,
+});
+const resolvePath=root+'/s1/clarifications/clar1/resolve';
+const continuePath=root+'/s1/clarifications/clar1/continue';
+
+it('previews and replaces clarification plans before resuming once, preserving pinned evidence',async()=>{
+  const writes:unknown[]=[];
+  const plans=[proposal(1,'ticket','按出票生成的方案'),proposal(2,'flight','按主飞生成的方案')];
+  const user=start((url,method,body)=>{
+    if(method==='GET') return ok(url.pathname===root?page:{...item,runs:[]});
+    writes.push([url.pathname+url.search,body]);
+    if(url.pathname.endsWith('/messages')) return stream(paused);
+    if(url.pathname===resolvePath) return stream([...paused,...plans.slice(0,writes.length-1)]);
+    if(url.pathname===continuePath) return stream([...paused,...plans,
+      frame(7,'clarification.resumed',{clarification_id:'clar1',revision:2}),
+      frame(8,'message.delta',{delta:'根据主飞口径回答'}),frame(9,'run.completed')]);
+    return new Response('',{status:404});
+  });
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.type(await screen.findByLabelText('问数草稿'),'承运人');
+  await user.click(screen.getByText('发送问题'));
+  expect(await screen.findByText('请选择承运人口径')).toBeVisible();
+  expect(screen.getByText('按销售归属统计')).toBeVisible();
+  expect(screen.getByText('按实际执飞统计')).toBeVisible();
+  expect(screen.getByText('发送问题')).toBeDisabled();
+  await user.click(screen.getByText('查看出票承运人依据'));
+  expect(screen.getByText('第十五行原文')).toBeVisible();
+  await user.dblClick(screen.getByText('出票承运人'));
+  expect(await screen.findByText('按出票生成的方案')).toBeVisible();
+  expect(screen.getByText('本轮方案 · 出票承运人')).toHaveFocus();
+  expect(writes).toHaveLength(2);
+  await user.click(screen.getByText('主飞承运人'));
+  expect(await screen.findByText('按主飞生成的方案')).toBeVisible();
+  expect(screen.queryByText('按出票生成的方案')).toBeNull();
+  await user.dblClick(screen.getByText('继续回答'));
+  expect(await screen.findByText('根据主飞口径回答')).toBeVisible();
+  expect(screen.queryByText('继续回答')).toBeNull();
+  expect(screen.getByText('查看引用（2）')).toBeVisible();
+  expect(writes.slice(1)).toEqual([
+    [resolvePath+'?project_id=kb_gamma',{selected_option_key:'ticket',expected_revision:0}],
+    [resolvePath+'?project_id=kb_gamma',{selected_option_key:'flight',expected_revision:1}],
+    [continuePath+'?project_id=kb_gamma',{expected_revision:2}],
+  ]);
+});
+
+it('loads only personal CLI clarifications on demand and resolves a version once',async()=>{
+  const requests:unknown[]=[];
+  let finish!:(response:Response)=>void;
+  const pending=new Promise<Response>(resolve=>{finish=resolve;});
+  const user=start((url,method,body)=>{
+    if(url.pathname===root) return ok(page);
+    requests.push([url.pathname+url.search,method,body]);
+    if(method==='GET') return ok([{...clarification,selected_option_key:null}]);
+    return pending;
+  });
+  const trigger=await screen.findByText('处理 CLI 澄清');
+  expect(requests).toEqual([]);
+  await user.click(trigger);
+  expect(await screen.findByText(clarification.question)).toBeVisible();
+  expect(screen.getByText('policy.md#L15')).toBeVisible();
+  await user.dblClick(screen.getByText('出票承运人'));
+  await act(async()=>finish(ok({...clarification,selected_option_key:'ticket',revision:1})));
+  expect(await screen.findByText('已确认 · 出票承运人')).toBeVisible();
+  expect(screen.getByText('已确认 · 出票承运人')).toHaveFocus();
+  await user.keyboard('{Escape}');
+  expect(trigger).toHaveFocus();
+  expect(requests).toEqual([
+    ['/api/v1/chat/clarifications?project_id=kb_gamma','GET',null],
+    ['/api/v1/chat/clarifications/clar1/resolve?project_id=kb_gamma','POST',{selected_option_key:'ticket',expected_revision:0}],
+  ]);
+});
+
+it('removes stale CLI choices on conflict and retries against a fresh snapshot',async()=>{
+  let conflict=false;
+  const user=start((url,method)=>{
+    if(url.pathname===root) return ok(page);
+    if(method==='GET') return ok(conflict?[]:[clarification]);
+    conflict=true;
+    return new Response('',{status:409});
+  });
+  await user.click(await screen.findByText('处理 CLI 澄清'));
+  await user.click(await screen.findByText('主飞承运人'));
+  expect(await screen.findByText(/澄清状态已变化/)).toBeVisible();
+  expect(screen.queryByText('主飞承运人')).toBeNull();
+  await user.click(screen.getByText('重新加载'));
+  expect(await screen.findByText('暂无待处理的 CLI 澄清。')).toBeVisible();
+});
+
+it.each(['planned','clarifying'])('reopens and stops a %s turn without reposting or following the stream',async status=>{
+  const requests:string[]=[];
+  const events=status==='planned'?[...paused,proposal(1,'ticket','仅按出票解释')]:paused;
+  const user=start((url,method)=>{
+    if(url.pathname===root) return ok(page);
+    requests.push(method+' '+url.pathname);
+    if(method==='POST') return ok({...active,status:'cancelled',events:[...events,frame(events.length+1,'run.cancelled')]});
+    return ok({...item,runs:[{...active,status,events}]});
+  });
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  expect(await screen.findByText(clarification.question)).toBeVisible();
+  expect(screen.getByText('查看引用（2）')).toBeVisible();
+  if(status==='planned'){
+    expect(screen.getByText('仅按出票解释')).toBeVisible();
+    expect(screen.getByRole('button',{name:/出票承运人/})).toHaveAttribute('aria-pressed','true');
+    expect(screen.getByText('仅解释口径，不生成 SQL。')).toBeVisible();
+  }
+  await user.click(screen.getByText('停止生成'));
+  expect(await screen.findByText('已停止生成')).toBeVisible();
+  expect(screen.queryByText('继续回答')).toBeNull();
+  expect(screen.getByRole('button',{name:/主飞承运人/})).toBeDisabled();
+  expect(requests).toEqual(['GET '+root+'/s1','POST '+root+'/s1/stop']);
+});
+
+it('discards stale confirmation on conflict and waits for explicit confirmation of the new plan',async()=>{
+  const writes:unknown[]=[];
+  const plans=[proposal(1,'ticket','旧方案'),proposal(2,'flight','新方案')];
+  const user=start((url,method,body)=>{
+    if(url.pathname===root) return ok(page);
+    if(method==='POST'){
+      writes.push([url.pathname,body]);
+      return new Response('',{status:409});
+    }
+    const events=[...paused,...plans.slice(0,writes.length+1)];
+    return ok({...item,runs:[{...active,status:'planned',events}]});
+  });
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await screen.findByText('继续回答'));
+  expect(await screen.findByText('新方案')).toBeVisible();
+  expect(screen.queryByText('旧方案')).toBeNull();
+  expect(screen.getByText(/请核对最新方案/)).toBeVisible();
+  expect(writes).toEqual([[continuePath,{expected_revision:1}]]);
+});
+
+it('blocks options without A or C evidence in the pinned release',async()=>{
+  const options=clarification.options.map((option,i)=>({...option,evidence_ref:i?'metric:new':'table:b'}));
+  const events=[...evidence.slice(0,3),
+    frame(4,'tool.result',{call_id:'b',citations:[{id:'cite-b',zone:'B',ref:'table:b',release_id:'release-old',excerpt:'表'}]}),
+    frame(5,'hitl.clarification',{...clarification,options})];
+  const user=start(url=>ok(url.pathname===root?page:{...item,runs:[{...active,status:'clarifying',events}]}));
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  expect(await screen.findByRole('button',{name:/出票承运人/})).toBeDisabled();
+  expect(screen.getByRole('button',{name:/主飞承运人/})).toBeDisabled();
+});
+
+it('replays an already resumed clarification without reusing the confirmation for another turn',async()=>{
+  const writes:string[]=[];
+  const user=start((url,method)=>{
+    if(url.pathname===root) return ok(page);
+    if(method==='GET') return ok({...item,runs:[]});
+    writes.push(url.pathname);
+    return stream([...paused,proposal(1,'flight','按主飞回答'),frame(6,'clarification.resumed',{clarification_id:'clar1',revision:1}),
+      frame(7,'message.delta',{delta:'已恢复的回答'}),frame(8,'run.completed')]);
+  });
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.type(await screen.findByLabelText('问数草稿'),'恢复请求');
+  await user.click(screen.getByText('发送问题'));
+  expect(await screen.findByText('已恢复的回答')).toBeVisible();
+  expect(screen.queryByText('继续回答')).toBeNull();
+  expect(screen.getByRole('button',{name:/出票承运人/})).toBeDisabled();
+  expect(screen.getByLabelText('问数草稿')).toBeEnabled();
+  expect(writes).toEqual([root+'/s1/messages']);
+});
+
+it('drops a delayed clarification response after entering a new session',async()=>{
+  let finish!:(response:Response)=>void;
+  const waiting=new Promise<Response>(resolve=>{finish=resolve;});
+  const user=start((url,method)=>{
+    if(method==='POST') return waiting;
+    return ok(url.pathname===root?page:{...item,runs:[{...active,status:'clarifying',events:paused}]});
+  });
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await screen.findByText('主飞承运人'));
+  await user.click(screen.getByRole('link',{name:'新建问数'}));
+  await act(async()=>finish(stream([...paused,proposal(1,'flight','属于旧会话的方案')])));
+  expect(screen.queryByText('属于旧会话的方案')).toBeNull();
+  expect(screen.queryByText('继续回答')).toBeNull();
+  expect(screen.getByLabelText('问数草稿')).toBeEnabled();
+});
+
+it('restores independent choices and evidence for identical questions without re-confirming',async()=>{
+  const writes:string[]=[];
+  const runs=['ticket','flight'].map((key,index)=>{
+    const run_id='r'+index;
+    const message_id='m'+index;
+    const events=[...paused,proposal(1,key,key+'方案'),frame(6,'clarification.resumed',{clarification_id:'clar1',revision:1}),
+      frame(7,'run.completed')].map(event=>({
+        ...event,data:{...event.data,run_id,message_id,clarification_id:run_id},
+      }));
+    return {...active,run_id,message_id,status:'completed',events};
+  });
+  const user=start((url,method)=>{
+    if(method!=='GET') writes.push(method);
+    return ok(url.pathname===root?page:{...item,runs});
+  });
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  const turns=await screen.findAllByRole('article');
+  expect(turns).toHaveLength(2);
+  expect(turns[0]).toHaveTextContent('本轮方案 · 出票承运人');
+  expect(turns[1]).toHaveTextContent('本轮方案 · 主飞承运人');
+  expect(screen.getAllByText('查看引用（2）')).toHaveLength(2);
+  expect(screen.queryByText('继续回答')).toBeNull();
+  expect(writes).toEqual([]);
+});
+
+it('clears CLI options when access is revoked on submission',async()=>{
+  const user=start((url,method)=>{
+    if(url.pathname===root) return ok(page);
+    return method==='GET'?ok([clarification]):new Response('',{status:403});
+  });
+  await user.click(await screen.findByText('处理 CLI 澄清'));
+  await user.click(await screen.findByText('主飞承运人'));
+  expect(await screen.findByText('当前无法访问该澄清。')).toBeVisible();
+  expect(screen.queryByText(clarification.question)).toBeNull();
+  expect(screen.queryByText('policy.md#L15')).toBeNull();
+});
+
+it('keeps CLI evidence visible after selection and replaces only the current revision',async()=>{
+  const writes:unknown[]=[];
+  const user=start((url,method,body)=>{
+    if(url.pathname===root) return ok(page);
+    if(method==='GET') return ok([{...clarification,revision:3,selected_option_key:'ticket'}]);
+    writes.push(body);
+    return ok({...clarification,revision:4,selected_option_key:'flight'});
+  });
+  await user.click(await screen.findByText('处理 CLI 澄清'));
+  expect(await screen.findByText('已确认 · 出票承运人')).toBeVisible();
+  expect(screen.getByText('policy.md#L15')).toBeVisible();
+  expect(screen.getByText('按销售归属统计')).toBeVisible();
+  expect(screen.getByRole('button',{name:/出票承运人/,pressed:true})).toBeDisabled();
+  expect(screen.getByText(/旧的 SQL 校验将失效/)).toBeVisible();
+  await user.click(screen.getByRole('button',{name:/主飞承运人/,pressed:false}));
+  expect(await screen.findByText('已确认 · 主飞承运人')).toHaveFocus();
+  expect(screen.getByText('metric:air__net_sales_amt')).toBeVisible();
+  expect(screen.getByRole('button',{name:/主飞承运人/,pressed:true})).toBeDisabled();
+  expect(screen.getByRole('button',{name:/出票承运人/,pressed:false})).toBeEnabled();
+  expect(writes).toEqual([{selected_option_key:'flight',expected_revision:3}]);
 });

@@ -161,3 +161,48 @@ def test_pg_metadata_reads_one_approved_record_and_loses_source_access(
     assert denied["isError"] and "华南" not in str(denied)
     denied_detail = client.get(detail)
     assert denied_detail.status_code == 403 and "华南" not in denied_detail.text
+
+
+def test_parallel_clarification_replay_uses_one_revision(stores, sandbox_pg, monkeypatch, tmp_path):
+
+    from test_build_sources import compile_project
+    from test_cli_clarifications import check_parallel_replay
+    from test_zone_c_git_commit import _air_docs
+
+    from semantica_agent.modules.semantics.usecases import commit_zone_c_file_baseline
+
+    pid, owner, reader, builder = stores
+    client = sandbox_pg[0]
+    settings = client.app.state.settings
+    monkeypatch.setattr(settings, "zone_c_git_root", tmp_path / "git")
+    monkeypatch.setattr(
+        indexes, "open_embedder", lambda *args: lambda texts: [[1, 0] for _ in texts]
+    )
+    path = "ontology/air.yaml"
+    commit_zone_c_file_baseline(
+        reader,
+        pid,
+        file_path=path,
+        yaml_content=_air_docs()[path],
+        actor_user_id=owner,
+        zone_c_git_root=settings.resolved_zone_c_git_root,
+    )
+    data = store._build(stores, overlay=compile_project(client, pid))
+    write_candidate(builder, *data, lambda texts: [[1, 0] for _ in texts])
+    store._publish(stores, *data)
+    with Session(reader) as db, db.begin():
+        db.merge(CurrentRelease(project_id=pid, release_id=data[1]))
+
+    url = "/mcp/" + pid
+    h = initialize(client, account(client, project=pid)[0], url)
+    hit = call(client, h, url=url, query="承运人")["structuredContent"]
+    options = [
+        dict(
+            key=c["entity_ref"],
+            title=c["display_name"],
+            description="定义",
+            evidence_ref=c["entity_ref"],
+        )
+        for c in hit["ambiguity_candidates"][0]["candidates"]
+    ]
+    check_parallel_replay(client, pid, h, options)

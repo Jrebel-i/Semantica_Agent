@@ -78,7 +78,7 @@ class RunItem(BaseModel):
     run_id: str
     message_id: str
     content: str
-    status: Literal["running", "completed", "cancelled", "failed"]
+    status: Literal["running", "clarifying", "planned", "completed", "cancelled", "failed"]
     events: list[RunEvent]
 
 
@@ -151,6 +151,7 @@ class ChatRun(Base):
     dialect: Mapped[str | None] = mapped_column(String(16))
     mcp_hash: Mapped[str] = mapped_column(String(64))
     model_hash: Mapped[str] = mapped_column(String(64))
+    clarification: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     runner_build: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     context_manifest: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     search_done: Mapped[bool] = mapped_column(default=False)

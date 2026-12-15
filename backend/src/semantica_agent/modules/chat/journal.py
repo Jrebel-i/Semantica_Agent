@@ -15,11 +15,23 @@ from .models import ChatEvent, ChatRun, RunEvent, RunItem
 
 
 def append(db, run, event, **payload):
-    if run.status != "running":
+    transitions = {
+        "clarifying": {"plan.proposed", "run.cancelled", "run.failed"},
+        "planned": {"plan.proposed", "clarification.resumed", "run.cancelled", "run.failed"},
+    }
+    if run.status != "running" and event not in transitions.get(run.status, ()):
         raise AppError(status_code=409, code="CHAT_FINISHED", message="本轮已结束")
     if event.startswith("run."):
         run.status = event.split(".")[1]
         run.active_slot = None
+        if run.clarification:
+            run.clarification = {k: v for k, v in run.clarification.items() if k != "files"}
+    elif event == "hitl.clarification":
+        run.status = "clarifying"
+    elif event == "plan.proposed":
+        run.status = "planned"
+    elif event == "clarification.resumed":
+        run.status = "running"
     if event == "tool.result":
         run.search_done = True
     run.seq += 1
@@ -41,7 +53,7 @@ def append(db, run, event, **payload):
 
 
 def expire(db, run):
-    if run.status == "running" and _as_utc(run.expires_at) <= _utc_now():
+    if run.active_slot and _as_utc(run.expires_at) <= _utc_now():
         append(db, run, "run.failed", code="RUN_INTERRUPTED")
 
 
@@ -58,7 +70,7 @@ def cancel(db, sid, rid=None):
         if rid
         else db.scalar(select(ChatRun).where(ChatRun.active_slot == sid).with_for_update())
     )
-    if run and run.status == "running":
+    if run and run.active_slot:
         append(db, run, "run.cancelled")
         return run.run_id
     return None
