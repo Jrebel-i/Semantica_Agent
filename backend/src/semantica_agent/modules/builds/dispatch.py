@@ -21,7 +21,9 @@ def dispatch(engine: Engine, settings: Settings):
         job_filter=(
             (BackgroundJob.kind == "s07_build") & BackgroundJob.job_id.in_(select(Build.job_id))
         )
-        | (BackgroundJob.kind == "query.execute"),
+        | BackgroundJob.kind.in_(
+            ("query.execute", "feedback.draft", "distillation.regenerate", "zone_c_commit")
+        ),
     )
 
 

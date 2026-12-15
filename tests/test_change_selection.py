@@ -192,3 +192,15 @@ def test_query_confirmation_uses_jobs_and_message_card():
             "tests/test_jobs.py", "tests/test_query_worker.py",
             "tests/test_confirmation_scope.py"} <= plan.backend
     assert {"src/components/QueryCard.test.tsx", "src/lib/queryPlan.test.ts"} <= plan.web
+
+
+def test_batch_review_covers_regeneration_and_delivery():
+    plan = select_tests([
+        "backend/src/semantica_agent/modules/distillation/batch.py",
+        "web/src/components/ReviewBatch.tsx",
+    ])
+    assert plan.parallel
+    assert {"tests/test_review_batch.py", "tests/test_review_preview.py",
+            "tests/test_regeneration.py", "tests/test_alignment.py",
+            "tests/test_zone_c_git_commit.py", "tests/test_jobs.py"} <= plan.backend
+    assert "src/components/ReviewBatch.test.tsx" in plan.web

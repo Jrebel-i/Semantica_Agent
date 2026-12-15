@@ -25,6 +25,7 @@ from semantica_agent.modules.chat.grants import router as grant_router
 from semantica_agent.modules.chat.router import router as chat_router
 from semantica_agent.modules.chat.router import share_router
 from semantica_agent.modules.credentials.router import router as credentials_router
+from semantica_agent.modules.distillation import alignment, batch, regeneration
 from semantica_agent.modules.distillation.feedback_router import router as feedback_router
 from semantica_agent.modules.distillation.router import router as distillation_router
 from semantica_agent.modules.distillation.scans import router as scan_router
@@ -224,6 +225,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(warehouse_router)
     app.include_router(operations_router)
     app.include_router(distillation_router)
+    app.include_router(alignment.router)
+    app.include_router(batch.router)
+    app.include_router(regeneration.router)
     app.include_router(feedback_router)
     app.include_router(scan_router)
     app.include_router(ticket_router)

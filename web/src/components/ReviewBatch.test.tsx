@@ -1,0 +1,329 @@
+import {render,screen,within,waitFor} from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import {afterEach,expect,it,vi} from 'vitest';
+import type {components} from '../api/schema.generated';
+import {DistillationReviewPanel} from './DistillationReviewPanel';
+
+const project={project_id:'dw',type:'warehouse',status:'active',name:'甲'} as components['schemas']['ProjectItem'];
+const root='/api/v1/distillation/dw/';
+function proposal(id:string,source='manual',rev=1){
+  return {project_id:'dw',source,proposal_id:id,title:'定义 '+id,status:'pending_review',
+    current_revision:rev,manifest_sha256:id+'manifest'+rev,evidence_sha256:id+'anchors'+rev,base_commits:{},file_count:1,
+    files:[{file_path:'ontology/'+id+'.yaml',operation:'update',content_sha256:'sha',yaml_content:'name: '+id+rev,
+      structured_doc:{},diff_text:'+ name: '+id+rev}],file_paths:['ontology/'+id+'.yaml'],
+    revisions:[],decisions:[],field_pairs:[],evidence_refs:['doc:1'],affected_metrics:[],ambiguous_candidates:[]};
+}
+function reply(data:unknown,status=200){
+  return new Response(JSON.stringify({code:status===200?'OK':'ERROR',data,message:'test',request_id:'r'}),{status});
+}
+function start(handler:(path:string,body:unknown)=>Response|Promise<Response>,channel='review',props={}){
+  vi.stubGlobal('fetch',vi.fn(async(path:string,init?:RequestInit)=>handler(path.slice(root.length),init?.body?JSON.parse(String(init.body)):null)));
+  const view=(subView:string)=><DistillationReviewPanel project={project} subView={subView} canRetryFeedback {...props}/>;
+  const app=render(view(channel));
+  return {user:userEvent.setup(),visit:(subView:string)=>app.rerender(view(subView))};
+}
+afterEach(()=>{vi.unstubAllGlobals();});
+
+it('batch approves reviewed snapshots across pages, retaining the conflicting revision and comment',async()=>{
+  const writes:unknown[]=[];
+  const {user}=start((path,body)=>{
+    if(path.startsWith('items?')) return reply({items:[proposal(path.includes('page=2')?'b':'a')],total:21});
+    if(path==='batch-decision'){
+      writes.push(body);
+      return reply({items:[{proposal_id:'a',ok:true,code:'OK',message:'成功'},
+        {proposal_id:'b',ok:false,code:'REVISION_CONFLICT',message:'修订已变化'}]});
+    }
+    return reply(proposal(path.slice(6)));
+  });
+  await user.click(await screen.findByLabelText('已审阅整份修订，加入批量'));
+  await user.click(screen.getByText('下一页'));
+  await screen.findByTestId('distill-item-b');
+  await user.type(await screen.findByTestId('distill-review-comment'),'已核对字段');
+  await user.click(screen.getByLabelText('已审阅整份修订，加入批量'));
+  await user.click(screen.getByText('批量批准'));
+  const dialog=within(screen.getByRole('dialog'));
+  expect(dialog.getByText('name: a1')).toBeVisible();
+  expect(dialog.getByText('name: b1')).toBeVisible();
+  expect(writes).toEqual([]);
+  await user.click(dialog.getByText('确认批准 2 项'));
+  expect(await screen.findByText(/REVISION_CONFLICT/)).toBeVisible();
+  expect(screen.getByTestId('distill-review-comment')).toHaveValue('已核对字段');
+  expect(screen.getByLabelText('已审阅整份修订，加入批量')).toBeChecked();
+  expect(screen.getByText('批量批准')).toBeDisabled();
+  expect(writes).toEqual([{items:['a','b'].map(id=>({proposal_id:id,action:'approve',expected_revision:1,
+    expected_manifest_sha256:id+'manifest1',expected_evidence_sha256:id+'anchors1',comment:id==='a'?'':'已核对字段'}))}]);
+});
+it('restores unsaved edits and filters across channel changes and blocks stale approval',async()=>{
+  let rev=1;
+  const paths:string[]=[];
+  const {user,visit}=start(path=>{
+    paths.push(path);
+    if(path.startsWith('items?')) return reply({items:[proposal('a')],total:1});
+    if(path==='items/a') return reply(proposal('a','manual',rev));
+    return reply({items:[],total:0});
+  },'all');
+  await screen.findByTestId('tab-review-files');
+  await user.selectOptions(screen.getByLabelText('提案层级'),'ontology');
+  await user.type(screen.getByLabelText('提案关键词'),'订单{Enter}');
+  await user.click(screen.getByLabelText('已审阅整份修订，加入批量'));
+  await user.click(screen.getByTestId('tab-review-files'));
+  await user.type(screen.getByTestId('textarea-distill-yaml'),' changed');
+  expect(screen.queryByText('批量批准')).toBeNull();
+  expect(screen.getByTestId('btn-distill-approve')).toBeDisabled();
+  visit('gaps');
+  await screen.findByText('没有符合条件的问题。');
+  visit('all');
+  await user.click(await screen.findByTestId('tab-review-files'));
+  expect(screen.getByLabelText('提案层级')).toHaveValue('ontology');
+  expect(screen.getByTestId('textarea-distill-yaml')).toHaveValue('name: a1 changed');
+  expect(paths.some(path=>path.includes('layer=ontology') && path.includes('keyword='+encodeURIComponent('订单')))).toBe(true);
+  rev=2;
+  visit('gaps');
+  visit('all');
+  expect(await screen.findByText(/已保留旧版人工稿/)).toBeVisible();
+  expect(screen.getByTestId('btn-distill-approve')).toBeDisabled();
+  await user.click(screen.getByText('核对旧版人工稿'));
+  expect(screen.getByText(/name: a1 changed/)).toBeVisible();
+});
+it('compares regeneration before adoption, never approves and can reset the initial draft',async()=>{
+  const writes:unknown[]=[];
+  let rev=1;
+  const {user}=start((path,body)=>{
+    if(path.startsWith('items?')) return reply({items:[proposal('a','correction',rev)],total:1});
+    if(path==='items/a') return reply(proposal('a','correction',rev));
+    if(!body) return reply(null);
+    writes.push([path,body]);
+    if(path.endsWith('re-reason')) return reply({revision:1,status:'ready',preview_id:'prev',
+      draft:{expected_revision:1,files:[{file_path:'ontology/a.yaml',operation:'update',yaml_content:'name: revised'}],evidence_refs:['doc:2']}});
+    return reply(proposal('a','correction',++rev));
+  });
+  await user.type(await screen.findByLabelText('重生成提示'),'核对口径');
+  await user.click(screen.getByText('重生成预览'));
+  expect(await screen.findByText('name: revised')).toBeVisible();
+  expect(screen.getByText('doc:2')).toBeVisible();
+  expect(writes).toHaveLength(1);
+  await user.click(screen.getByText('采纳为新修订'));
+  await waitFor(()=>expect(screen.getByTestId('detail-current-revision')).toHaveTextContent('rev 2'));
+  expect(screen.getByTestId('detail-status')).toHaveTextContent('pending_review');
+  await user.click(screen.getByText('恢复初稿'));
+  expect(writes).toHaveLength(2);
+  await user.click(screen.getByText('确认恢复为新修订'));
+  await waitFor(()=>expect(screen.getByTestId('detail-current-revision')).toHaveTextContent('rev 3'));
+  expect(writes).toEqual([
+    ['items/a/re-reason',{expected_revision:1,expert_hint:'核对口径'}],
+    ['items/a/draft',{preview_id:'prev',expected_revision:1}],
+    ['items/a/reset-draft',{expected_revision:2}],
+  ]);
+});
+it('resumes bounded alignment scans and opens both directions without replacing the queue',async()=>{
+  const writes:unknown[]=[];
+  const {user}=start((path,body)=>{
+    if(path==='alignment') return reply({processed:2,remaining:7,failed:1,items:[]});
+    if(path==='alignment/scan'){
+      writes.push(body);
+      return reply({processed:2,remaining:5,failed:0,items:[
+        {direction:'term_to_b',target:'概念订单',evidence:['B1 表列'],proposal_id:'a',previous_proposal_id:'x',reason:'字段缺失'},
+        {direction:'b_to_c',target:'指标票量',evidence:['B2 投影','B3 过滤'],proposal_id:null,reason:'待澄清'}]});
+    }
+    if(path.startsWith('items?')) return reply({items:[],total:0});
+    return reply(proposal(path.slice(6),'b_zone_alignment'));
+  },'alignment',{canAlign:true});
+  const limit=await screen.findByLabelText('本批目标上限');
+  await user.clear(limit);
+  await user.type(limit,'2');
+  await user.click(screen.getByText('继续扫描'));
+  expect(await screen.findByText('B1 表列')).toBeVisible();
+  expect(screen.getByText('B2 投影')).toBeVisible();
+  expect(screen.getByText('B3 过滤')).toBeVisible();
+  expect(screen.getByText(/剩余 5/)).toBeVisible();
+  expect(writes).toEqual([{limit:2}]);
+  await user.click(screen.getByText('核对提案 a'));
+  expect(await screen.findByText('定义 a')).toBeVisible();
+  await user.click(screen.getByText('返回对齐结果'));
+  expect(screen.getByLabelText('本批目标上限')).toHaveValue(2);
+});
+it.each([
+  ['running','old','构建中',false],['succeeded','old','已提交',false],['succeeded','new','已生效',true],
+  ['succeeded','new','已提交',false],['succeeded','new','已提交',undefined],
+] as const)('shows delivery based on %s and the current release %s · %s · %s',async(state,current,label,effective)=>{
+  const item={...proposal('a'),status:'approved',committed_sha:'new',commit_status:'committed',
+    delivery:{current_commit:current,current_release:'rel',effective,state,build_commit:'new',job_id:'j1'}};
+  start(path=>reply(path.startsWith('items?')?{items:[item],total:1}:item));
+  expect(await screen.findByText('交付进度 · '+label)).toBeVisible();
+  expect(screen.queryByText(/仅交付管理清单/)).toBeNull();
+  expect(screen.queryByLabelText('已审阅整份修订，加入批量')).toBeNull();
+});
+it('opens a gap under the question and keeps the same draft through wide and compact views',async()=>{
+  const gap={channel:'gaps',item_id:'g1',proposal_id:'a',question:'如何计算订单',status:'RESOLVED',trigger_count:2,elapsed_ms:0};
+  const {user,visit}=start(path=>{
+    if(path==='items/a') return reply(proposal('a','gaps'));
+    if(path==='gaps/items/g1') return reply(gap);
+    return reply({items:[gap],total:1});
+  },'gaps');
+  await user.type(screen.getByLabelText('问题或编号'),'订单{Enter}');
+  await user.click(await screen.findByRole('button',{name:/如何计算订单/}));
+  await user.click(await screen.findByText('查看候选定义与修订'));
+  await user.click(await screen.findByTestId('tab-review-files'));
+  await user.type(screen.getByTestId('textarea-distill-yaml'),' amended');
+  await user.click(screen.getByText('宽屏编辑'));
+  expect(screen.getByText('返回问题详情')).toHaveFocus();
+  expect(screen.getByTestId('textarea-distill-yaml')).toHaveValue('name: a1 amended');
+  await user.click(screen.getByText('返回问题详情'));
+  expect(screen.getByText('宽屏编辑')).toHaveFocus();
+  visit('all');
+  visit('gaps');
+  await screen.findByRole('button',{name:/如何计算订单/});
+  expect(screen.getByLabelText('问题或编号')).toHaveValue('订单');
+});
+it('limits automated alignment approval and scans to assets managers',async()=>{
+  const item={...proposal('a','b_zone_alignment'),alignment_generated:true};
+  const paths:string[]=[];
+  const {user}=start(path=>{
+    paths.push(path);
+    return reply(path.startsWith('items?')?{items:[item],total:1}:item);
+  },'alignment');
+  expect(await screen.findByTestId('btn-distill-approve')).toBeDisabled();
+  expect(screen.queryByText('扫描对齐目标')).toBeNull();
+  expect(paths.some(p=>p.startsWith('alignment'))).toBe(false);
+  await user.click(screen.getByLabelText('已审阅整份修订，加入批量'));
+  expect(screen.getByText('批量批准')).toBeDisabled();
+});
+it('keeps local YAML and feedback when regeneration fails and disables acceptance while dirty',async()=>{
+  const item=proposal('a','conversation');
+  const {user}=start((path,body)=>{
+    if(path==='items/a/re-reason')return reply(body?{revision:1,status:'failed',error_code:'TIMEOUT'}:null);
+    return reply(path.startsWith('items?')?{items:[item],total:1}:item);
+  });
+  await user.click(await screen.findByTestId('tab-review-files'));
+  await user.type(screen.getByTestId('textarea-distill-yaml'),' 类型未确认');
+  await user.click(screen.getByText('重生成预览'));
+  expect(await screen.findByText(/重生成失败/)).toBeVisible();
+  expect(screen.getByTestId('textarea-distill-yaml')).toHaveValue('name: a1 类型未确认');
+  expect(screen.getByText('恢复初稿')).toBeDisabled();
+  expect(screen.queryByText('采纳为新修订')).toBeNull();
+});
+it('returns focus to the same row and ignores a late decision for a previous proposal',async()=>{
+  let finish!:(r:Response)=>void;
+  const wait=new Promise<Response>(resolve=>{finish=resolve;});
+  const {user}=start(path=>{
+    if(path.startsWith('items?')) return reply({items:[proposal('a'),proposal('b')],total:2});
+    if(path.endsWith('decide')) return wait;
+    return reply(proposal(path.slice(6)));
+  });
+  await user.click(await screen.findByTestId('btn-distill-approve'));
+  const trigger=screen.getByTestId('distill-item-b');
+  await user.click(trigger);
+  await screen.findByRole('heading',{name:'定义 b'});
+  await user.click(screen.getByTestId('btn-mobile-back-to-list'));
+  expect(trigger).toHaveFocus();
+  finish(reply({...proposal('a'),status:'approved'}));
+  await user.click(trigger);
+  expect(screen.getByRole('heading',{name:'定义 b'})).toBeVisible();
+  expect(screen.getByTestId('detail-status')).toHaveTextContent('pending_review');
+});
+
+it('prevents approval when a required check is unresolved but allows a reasoned batch rejection',async()=>{
+  const writes:unknown[]=[];
+  const item={...proposal('a'),pending_items:[{item_id:'verify',required:true,status:'UNRESOLVED'}]};
+  const {user}=start((path,body)=>{
+    if(path.startsWith('items?'))return reply({items:[item],total:1});
+    if(path==='batch-decision'){
+      writes.push(body);
+      return reply({items:[{proposal_id:'a',ok:true,code:'OK',message:'已驳回'}]});
+    }
+    return reply(item);
+  });
+  await user.type(await screen.findByTestId('distill-review-comment'),'待核对');
+  await user.click(screen.getByLabelText('已审阅整份修订，加入批量'));
+  expect(screen.getByText('批量批准')).toBeDisabled();
+  await user.click(screen.getByText('批量驳回'));
+  await user.click(screen.getByText('确认驳回 1 项'));
+  expect(await screen.findByText(/本批成功 1 项/)).toBeVisible();
+  expect(writes).toEqual([{items:[expect.objectContaining({action:'reject',proposal_id:'a',comment:'待核对'})]}]);
+});
+it('approves eligible rows without sending or clearing blocked selections',async()=>{
+  const writes:unknown[]=[];
+  const rows=[proposal('a'),{...proposal('b'),blocking_count:1}];
+  const {user}=start((path,body)=>{
+    if(path.startsWith('items?')) return reply({items:rows,total:2});
+    if(path==='batch-decision'){
+      writes.push(body);
+      return reply({items:[{proposal_id:'a',ok:true,code:'OK',message:'已批准'}]});
+    }
+    return reply(rows.find(row=>path==='items/'+row.proposal_id));
+  });
+  await user.click(await screen.findByLabelText('已审阅整份修订，加入批量'));
+  await user.click(screen.getByTestId('distill-item-b'));
+  await screen.findByRole('heading',{name:'定义 b'});
+  await user.click(screen.getByLabelText('已审阅整份修订，加入批量'));
+  expect(screen.getByText('批量批准')).toBeEnabled();
+  await user.click(screen.getByText('批量批准'));
+  const modal=within(screen.getByRole('dialog'));
+  expect(modal.getByText(/跳过 1 项/)).toBeVisible();
+  expect(modal.queryByText('name: b1')).toBeNull();
+  await user.click(modal.getByText('确认批准 1 项'));
+  expect(await screen.findByText(/本批成功 1 项，待核对 1 项/)).toBeVisible();
+  expect(screen.getByText(/b · 存在未决事项/)).toBeVisible();
+  expect(screen.getByLabelText('已审阅整份修订，加入批量')).toBeChecked();
+  expect(writes).toEqual([{items:[expect.objectContaining({proposal_id:'a'})]}]);
+});
+it('saves edited YAML and evidence together when saving from evidence',async()=>{
+  const writes:unknown[]=[];
+  const item=proposal('a');
+  const {user}=start((path,body)=>{
+    if(path.startsWith('items?'))return reply({items:[item],total:1});
+    if(path.endsWith('/draft')){
+      writes.push(body);
+      return reply({...item,current_revision:2,files:[{...item.files[0],yaml_content:'name: a1 changed'}]});
+    }
+    return reply(item);
+  });
+  await user.click(await screen.findByTestId('tab-review-files'));
+  await user.type(screen.getByTestId('textarea-distill-yaml'),' changed');
+  await user.click(screen.getByTestId('tab-review-evidence'));
+  await user.type(screen.getByTestId('input-evidence-rationale'),'已核对');
+  await user.click(screen.getByTestId('btn-save-evidence-revision'));
+  expect(writes).toEqual([expect.objectContaining({expected_revision:1,decision_rationale:'已核对',
+    files:[{operation:'update',file_path:'ontology/a.yaml',yaml_content:'name: a1 changed'}]})]);
+  await user.click(screen.getByTestId('tab-review-files'));
+  expect(screen.getByTestId('textarea-distill-yaml')).toHaveValue('name: a1 changed');
+});
+it('requires a nonblank alignment reason for individual and batch rejection',async()=>{
+  const item=proposal('a','b_zone_alignment');
+  const {user}=start(path=>reply(path.startsWith('items?')?{items:[item],total:1}:item));
+  await user.click(await screen.findByLabelText('已审阅整份修订，加入批量'));
+  const comment=screen.getByTestId('distill-review-comment');
+  await user.type(comment,'   ');
+  expect(screen.getByTestId('btn-distill-reject')).toBeDisabled();
+  expect(screen.getByText('批量驳回')).toBeDisabled();
+  await user.type(comment,'字段无法证明');
+  expect(screen.getByTestId('btn-distill-reject')).toBeEnabled();
+  await user.click(screen.getByText('批量驳回'));
+  expect(within(screen.getByRole('dialog')).getByText(/字段无法证明/)).toBeVisible();
+});
+it('reads the frozen file in both modes for a historical revision with the same path',async()=>{
+  function revision(rev:number){
+    const item=proposal('a','manual',rev);
+    return {...item,revision_id:'r'+rev,revision:rev,
+      files:[{...item.files[0],structured_doc:{concepts:[{display_name:'名称'+rev}]}}]};
+  }
+  const current={...revision(2),revisions:[revision(1),revision(2)]};
+  const {user}=start(path=>{
+    if(path.startsWith('items?')) return reply({items:[current],total:1});
+    if(path.endsWith('/revisions/1')) return reply(revision(1));
+    const {revision_id,revision:rev,...detail}=current;
+    return reply(detail);
+  });
+  await user.click(await screen.findByTestId('btn-inspect-rev-1'));
+  await screen.findByTestId('historical-revision-banner');
+  await user.click(screen.getByTestId('tab-review-files'));
+  expect(screen.getByTestId('textarea-distill-yaml')).toHaveValue('name: a1');
+  await user.click(screen.getByTestId('btn-mode-form'));
+  expect(screen.getByTestId('input-distill-form-display-name')).toHaveValue('名称1');
+  await user.click(screen.getByTestId('tab-review-overview'));
+  await user.click(screen.getByTestId('btn-return-current-revision'));
+  await user.click(screen.getByTestId('tab-review-files'));
+  expect(screen.getByTestId('textarea-distill-yaml')).toHaveValue('name: a2');
+  await user.click(screen.getByTestId('btn-mode-form'));
+  expect(screen.getByTestId('input-distill-form-display-name')).toHaveValue('名称2');
+});

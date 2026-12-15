@@ -26,7 +26,7 @@ BACKEND = {
     "retrieval": "project_mcp pg_* retrieval* build* snapshot_*",
     "builds": (
         "mcp_metadata join_proofs pg_* postgres_projects retrieval* ossie_export "
-        "build* jobs migrations zone_b_publication zone_c_git_commit snapshot_*"
+        "alignment regeneration review_* build* jobs migrations zone_b_publication zone_c_git_commit snapshot_*"
     ),
     "warehouse": (
         "sample_* query_sample mcp_metadata pg_mcp dtb_* zone_b_* "
@@ -37,11 +37,11 @@ BACKEND = {
         "zone_c_git_commit build*"
     ),
     "semantics": (
-        "join_proofs ossie_export semantics mapping_* zone_c_git_commit "
+        "review_* alignment join_proofs ossie_export semantics mapping_* zone_c_git_commit "
         "multifile_revision_freeze snapshot_approval build*"
     ),
     "distillation": (
-        "feedback* conversation_sources sql_history chat_pg frozen_sources investigation join_proofs distillation_* "
+        "alignment regeneration review_* jobs scenario_review feedback* conversation_sources sql_history chat_pg frozen_sources investigation join_proofs distillation_* "
         "multifile_revision_freeze zone_c_git_commit "
         "mapping_ledger build*"
     ),
@@ -49,7 +49,7 @@ BACKEND = {
     "evaluation": "eval_* ticket* chat_runs chat_pg project_mcp pg_mcp query_plans migrations",
     "workspace": "chat* workspace personal_* model_gateway service_accounts credentials",
     "operations": "runner_turns operations_* agent_runners_* personal_model_pool document_migration build*",
-    "jobs": "jobs query_worker query_execution* feedback* document_migration zone_c_git_commit system_events build*",
+    "jobs": "jobs review_* regeneration query_worker query_execution* feedback* document_migration zone_c_git_commit system_events build*",
     "system": "system_events probes_and_version spa_deeplinks",
 }
 # Component and API prefixes -> test name prefixes.
@@ -59,7 +59,7 @@ FRONTEND = {
     "dtbpull warehouse zoneb": "DtbPull ZoneB MappingLedger",
     "zonea documents": "ZoneA DistillationMultifile",
     "zonec semantics mapping": "ZoneC MappingLedger DistillationGit semanticsApi",
-    "distillation joinevidence feedback": "FeedbackPanel FeedbackScan feedbackScan Distillation MappingLedger",
+    "distillation joinevidence feedback reviewbatch reviewregenerate alignmentreview": "ReviewBatch FeedbackPanel FeedbackScan feedbackScan Distillation MappingLedger",
     "case goldform ticket": "CasePanel caseGold TicketFlow ChatSessionsFlow chatRun WorkbenchShell",
     "query usemessagequery chat usechat useattachments clarification cliclarification": (
         "QueryCard queryPlan ChatSessionsFlow Personal WorkbenchShell chatRun sseParser "

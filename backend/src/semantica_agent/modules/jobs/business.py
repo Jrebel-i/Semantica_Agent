@@ -35,6 +35,10 @@ def ready(engine: Engine, row: BackgroundJob, settings: Settings | None) -> bool
         return False
     payload = _safe_json_loads(row.payload_json) or {}
     with create_session_factory(engine)() as session:
+        if row.kind == "distillation.regenerate":
+            from semantica_agent.modules.distillation import regeneration
+
+            return regeneration.ready(session, row, payload)
         if row.kind == "query.execute":
             from semantica_agent.modules.query.execution import Execution
 
@@ -118,6 +122,10 @@ def execute(
     migration_client: DualModelMigrationClient | None,
 ) -> JobExecutionOutcome:
     """Use current grants and authoritative business records, never caller-provided identities."""
+    if job.kind == "distillation.regenerate":
+        from semantica_agent.modules.distillation import regeneration
+
+        return regeneration.execute(engine, settings, job)
     if job.kind == "query.execute":
         from semantica_agent.modules.query.worker import execute as execute_query
 

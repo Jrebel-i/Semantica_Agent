@@ -1,3 +1,6 @@
+import {AlignmentReview} from './AlignmentReview';
+import {ReviewRegenerate} from './ReviewRegenerate';
+import {ReviewWorkspace,ReviewChoice,useReview,field,type Draft} from './ReviewBatch';
 import {FeedbackPanel} from './FeedbackPanel';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
@@ -67,6 +70,7 @@ interface DistillationReviewPanelProps {
   project: ProjectItem;
   subView: string | null;
   canRetryFeedback?: boolean;
+  canAlign?: boolean;
   onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
 }
 
@@ -91,7 +95,19 @@ function defaultSourceForSubView(subView: string | null): string {
 }
 
 export function DistillationReviewPanel(props: DistillationReviewPanelProps) {
+  return <ReviewWorkspace key={[props.project.project_id,props.project.status,props.canRetryFeedback,props.canAlign].join(':')}
+    canAlign={!!props.canAlign} projectId={props.project.project_id} onUnauthorized={props.onUnauthorized}>
+    <Channel key={props.subView} {...props}/>
+  </ReviewWorkspace>;
+}
+
+function Channel(props:DistillationReviewPanelProps){
   const channel = props.subView;
+  if(channel==='alignment'){
+    if(props.project.type!=='warehouse') return <p role="alert">纯知识项目不支持 B-C 对齐。</p>;
+    if(props.canAlign) return <AlignmentReview projectId={props.project.project_id} readOnly={props.project.status!=='active'}
+      onUnauthorized={props.onUnauthorized} render={id=><ProposalReviewPanel {...props} fixedId={id}/>}/>;
+  }
   if (channel === 'coldstart' && props.project.type !== 'warehouse') return <p role="alert">纯知识项目不支持历史 SQL 扫描。</p>;
   if (channel !== 'gaps' && channel !== 'correction' && channel !== 'conversation' && channel !== 'coldstart') return <ProposalReviewPanel {...props} />;
   return <FeedbackPanel key={props.project.project_id + ':' + channel} project={props.project}
@@ -101,13 +117,26 @@ export function DistillationReviewPanel(props: DistillationReviewPanelProps) {
 
 function ProposalReviewPanel({
   fixedId,
+  canRetryFeedback,
+  canAlign,
   onDenied,
   project,
   subView,
   onUnauthorized,
 }: DistillationReviewPanelProps & { fixedId?: string; onDenied?: () => void }) {
-  const [sourceFilter, setSourceFilter] = useState<string>(() => defaultSourceForSubView(subView));
-  const [statusFilter, setStatusFilter] = useState<string>('');
+  const {refreshed,selected,choose,drafts,queues,deny}=useReview();
+  const key=subView || 'all';
+  const cached=queues.get(key);
+  const [older,setOlder]=useState<Draft|null>(null);
+  const selectedRef=useRef(selected);
+  selectedRef.current=selected;
+  const [page,setPage]=useState(cached?.page ?? 1);
+  const [total,setTotal]=useState(0);
+  const [keyword,setKeyword]=useState(cached?.search ?? '');
+  const [search,setSearch]=useState(cached?.search ?? '');
+  const [layer,setLayer]=useState(cached?.layer ?? '');
+  const [sourceFilter, setSourceFilter] = useState<string>(() => cached?.sourceFilter ?? defaultSourceForSubView(subView));
+  const [statusFilter, setStatusFilter] = useState(cached?.statusFilter ?? '');
   const [items, setItems] = useState<DistillationProposalSummary[]>([]);
   const [listLoading, setListLoading] = useState<boolean>(true);
   const [listError, setListError] = useState<ErrorBannerState | null>(null);
@@ -117,6 +146,16 @@ function ProposalReviewPanel({
   );
   const selectedId = fixedId ?? (selection?.projectId === project.project_id ? selection.proposalId : null);
   const [mobileShowDetail, setMobileShowDetail] = useState<boolean>(false);
+  const rowButton=useRef<HTMLButtonElement>(null);
+  const backButton=useRef<HTMLButtonElement>(null);
+  const returning=useRef(false);
+  useEffect(()=>{
+    if(mobileShowDetail) backButton.current?.focus();
+    else if(returning.current){
+      rowButton.current?.focus();
+      returning.current=false;
+    }
+  },[mobileShowDetail]);
   const [activeTab, setActiveTab] = useState<ReviewTabKey>('overview');
   const [detail, setDetail] = useState<DistillationProposalDetail | null>(null);
   const [inspectedRevision, setInspectedRevision] = useState<DistillationRevisionDetail | null>(null);
@@ -127,6 +166,7 @@ function ProposalReviewPanel({
   const [submitting, setSubmitting] = useState<boolean>(false);
 
   const [selectedFileIndex, setSelectedFileIndex] = useState<number>(0);
+  const [historyMode,setHistoryMode]=useState<'yaml'|'form'>('yaml');
   const [editMode, setEditMode] = useState<'yaml' | 'form'>('yaml');
   const [editedYamls, setEditedYamls] = useState<Record<string, string>>({});
   const [formBuffers, setFormBuffers] = useState<Record<string, FormEditBuffer>>({});
@@ -162,29 +202,9 @@ function ProposalReviewPanel({
   const queueGuardRef = useRef(new RequestGenerationGuard());
   const patchGuardRef = useRef(new RequestGenerationGuard());
   const detailGuardRef = useRef(new RequestGenerationGuard());
-  const prevProjectRef = useRef<string>(project.project_id);
-
-  useEffect(() => {
-    setSourceFilter(defaultSourceForSubView(subView));
-  }, [subView]);
-
-  useEffect(() => {
-    if (prevProjectRef.current !== project.project_id) {
-      prevProjectRef.current = project.project_id;
-      queueGuardRef.current.abort();
-      detailGuardRef.current.abort();
-      setSelection(null);
-      setMobileShowDetail(false);
-      setDetail(null);
-      setInspectedRevision(null);
-      setEditedYamls({});
-      setFormBuffers({});
-      setActionError(null);
-      setActionNotice(null);
-      setConflictStale(false);
-      setActiveTab('overview');
-    }
-  }, [project.project_id]);
+  useEffect(()=>{
+    if(!fixedId && !listLoading) queues.set(key,{page,search,layer,sourceFilter,statusFilter,id:selectedId ?? undefined});
+  },[fixedId,listLoading,queues,key,page,search,layer,sourceFilter,statusFilter,selectedId]);
 
   useEffect(() => {
     const qGuard = queueGuardRef.current;
@@ -224,14 +244,17 @@ function ProposalReviewPanel({
     setActionNotice(null);
     setActionError(null);
     setListError(toErrorState(result));
+    drafts.clear();
+    deny();
     onDenied?.();
     if (result.httpStatus === 401) {
       const { code, message, requestId } = result;
       onUnauthorized?.({ code, message, requestId });
     }
-  }, [onUnauthorized, onDenied]);
+  }, [onUnauthorized, onDenied,drafts,deny]);
 
   const syncDraftBuffers = useCallback((loaded: DistillationProposalDetail) => {
+    setOlder(null);
     const yamlMap: Record<string, string> = {};
     const formMap: Record<string, FormEditBuffer> = {};
     for (const f of loaded.files ?? []) {
@@ -264,7 +287,7 @@ function ProposalReviewPanel({
         project.project_id,
         {
           source: sourceFilter || undefined,
-          status: statusFilter || undefined,
+          status: statusFilter || undefined,layer,page,keyword:search,
         },
         signal,
       );
@@ -278,7 +301,13 @@ function ProposalReviewPanel({
         setListLoading(false);
         return;
       }
-      const nextItems = res.data.items ?? [];
+      const nextItems = (res.data.items ?? []).filter(row=>row.project_id===project.project_id);
+      const count=res.data.total ?? nextItems.length;
+      setTotal(count);
+      if(page>1 && !nextItems.length && count<=(page-1)*20){
+        setPage(Math.max(1,Math.ceil(count/20)));
+        return;
+      }
       setItems(nextItems);
       setListLoading(false);
 
@@ -291,17 +320,21 @@ function ProposalReviewPanel({
         if (prevSelected && nextItems.some((item) => item.proposal_id === prevSelected)) {
           return { projectId: project.project_id, proposalId: prevSelected };
         }
-        const firstId = nextItems[0]?.proposal_id ?? null;
+        const prior=queues.get(key)?.id;
+        const firstId = nextItems.find(i=>i.proposal_id===prior)?.proposal_id ?? nextItems[0]?.proposal_id ?? null;
         return firstId ? { projectId: project.project_id, proposalId: firstId } : null;
       });
     },
-    [denyReview, fixedId, project.project_id, sourceFilter, statusFilter],
+    [denyReview, fixedId, project.project_id, sourceFilter, statusFilter, layer,page,search],
   );
 
   const loadDetail = useCallback(
     async (proposalId: string) => {
       const { generation, signal } = detailGuardRef.current.next();
       setDetailLoading(true);
+      setDetail(null);
+      setActionNotice(null);
+      setReviewComment('');
       setActionError(null);
       setConflictStale(false);
       const res = await getDistillationItem(project.project_id, proposalId, signal);
@@ -314,30 +347,55 @@ function ProposalReviewPanel({
         setActionError(toErrorState(res));
         return;
       }
-      if (fixedId && (res.data.proposal_id !== fixedId || res.data.project_id !== project.project_id ||
-          res.data.source !== subView)) {
+      if (res.data.proposal_id !== proposalId || res.data.project_id !== project.project_id ||
+          (fixedId && res.data.source !== (subView==='alignment'?'b_zone_alignment':subView))) {
         setDetail(null);
         setActionError(toErrorState({...res, code:'PROPOSAL_MISMATCH', message:'关联提案与当前来源不符'}));
         return;
       }
       setDetail(res.data);
       syncDraftBuffers(res.data);
+      const cache=drafts.get(proposalId);
+      setReviewComment(cache?.reviewComment ?? selectedRef.current.get(proposalId)?.comment ?? '');
+      if(!cache) return;
+      const old=cache.detail;
+      if(old.current_revision!==res.data.current_revision || old.status!==res.data.status ||
+        old.manifest_sha256!==res.data.manifest_sha256 || old.evidence_sha256!==res.data.evidence_sha256){
+        setOlder(cache);
+        return;
+      }
+      setEditMode(cache.editMode);
+      setEditedYamls(cache.editedYamls);
+      setFormBuffers(cache.formBuffers);
+      setConflictsDraft(cache.conflictsDraft);
+      setPendingDraft(cache.pendingDraft);
+      setRationaleDraft(cache.rationaleDraft);
+      setSummaryNote(cache.summaryNote);
+      setClarificationDraft(cache.clarificationDraft);
     },
     [denyReview, fixedId, project.project_id, subView, syncDraftBuffers],
   );
 
   useEffect(() => {
     void loadQueue();
-  }, [loadQueue]);
+  }, [loadQueue,refreshed]);
 
   useEffect(() => {
     if (selectedId) {
+      setActiveTab('overview');
       void loadDetail(selectedId);
     } else {
+      detailGuardRef.current.abort();
+      setDetailLoading(false);
+      setMobileShowDetail(false);
       setDetail(null);
       setInspectedRevision(null);
     }
   }, [selectedId, loadDetail]);
+
+  useEffect(()=>{
+    if(selectedId && refreshed.includes(selectedId)) void loadDetail(selectedId);
+  },[refreshed]);
 
   const handleInspectRevision = async (rev: number) => {
     if (!detail) return;
@@ -351,9 +409,12 @@ function ProposalReviewPanel({
     );
     if (!detailGuardRef.current.isCurrent(generation) || res.aborted) return;
     if (!res.ok || !res.data) {
+      if([401,403].includes(res.httpStatus)) return denyReview(res);
       setActionError(toErrorState(res));
       return;
     }
+    if(res.data.project_id!==project.project_id || res.data.proposal_id!==detail.proposal_id || res.data.revision!==rev) return;
+    setHistoryMode('yaml');
     setInspectedRevision(res.data);
   };
 
@@ -449,21 +510,23 @@ function ProposalReviewPanel({
     setSubmitting(true);
     setActionError(null);
     setActionNotice(null);
+    const {signal}=patchGuardRef.current.next();
     const res = await decideDistillationItem(project.project_id, detail.proposal_id, {
       action,
       expected_revision: detail.current_revision,
       expected_manifest_sha256: detail.manifest_sha256,
       expected_evidence_sha256: detail.evidence_sha256 ?? null,
       comment: reviewComment.trim(),
-    });
+    },signal);
+    if(signal.aborted) return;
     setSubmitting(false);
     if (!res.ok || !res.data) {
-      if (res.httpStatus === 401 && onUnauthorized) {
-        onUnauthorized({ code: res.code, message: res.message, requestId: res.requestId });
-      }
+      if ([401,403].includes(res.httpStatus)) return denyReview(res);
       setActionError(toErrorState(res));
+      if(res.httpStatus===409) setConflictStale(true);
       return;
     }
+    choose(detail.proposal_id);
     setDetail(res.data);
     setReviewComment('');
     setActionNotice(
@@ -479,27 +542,31 @@ function ProposalReviewPanel({
     setSubmitting(true);
     setActionError(null);
     setActionNotice(null);
+    const {signal}=patchGuardRef.current.next();
     const res = await commitApprovedRevision(project.project_id, {
       proposal_id: detail.proposal_id,
       revision: detail.current_revision,
       expected_manifest_sha256: detail.manifest_sha256,
       commit_message: reviewComment.trim() || detail.title,
-    });
+    },signal);
+    if(signal.aborted) return;
     setSubmitting(false);
     if (!res.ok || !res.data) {
-      if (res.httpStatus === 401 && onUnauthorized) {
-        onUnauthorized({ code: res.code, message: res.message, requestId: res.requestId });
-      }
+      if ([401,403].includes(res.httpStatus)) return denyReview(res);
       setActionError(toErrorState(res));
       // Refresh proposal conflict/status WITHOUT resetting local editedYamls/formBuffers
-      const latest = await getDistillationItem(project.project_id, detail.proposal_id);
+      const latest = await getDistillationItem(project.project_id, detail.proposal_id,signal);
+      if(signal.aborted) return;
+      if([401,403].includes(latest.httpStatus)) return denyReview(latest);
       if (latest.ok && latest.data) {
         setDetail(latest.data);
       }
       await loadQueue(detail.proposal_id);
       return;
     }
-    const latest = await getDistillationItem(project.project_id, detail.proposal_id);
+    const latest = await getDistillationItem(project.project_id, detail.proposal_id,signal);
+    if(signal.aborted) return;
+    if([401,403].includes(latest.httpStatus)) return denyReview(latest);
     if (latest.ok && latest.data) {
       setDetail(latest.data);
     }
@@ -516,20 +583,27 @@ function ProposalReviewPanel({
     setSubmitting(true);
     setActionError(null);
     setActionNotice(null);
+    const {signal}=patchGuardRef.current.next();
     const res = await reconcileZoneCCommit(project.project_id, {
       proposal_id: detail.proposal_id,
       revision: detail.current_revision,
-    });
+    },signal);
+    if(signal.aborted) return;
     setSubmitting(false);
     if (!res.ok || !res.data) {
+      if([401,403].includes(res.httpStatus)) return denyReview(res);
       setActionError(toErrorState(res));
-      const latest = await getDistillationItem(project.project_id, detail.proposal_id);
+      const latest = await getDistillationItem(project.project_id, detail.proposal_id,signal);
+      if(signal.aborted) return;
+      if([401,403].includes(latest.httpStatus)) return denyReview(latest);
       if (latest.ok && latest.data) {
         setDetail(latest.data);
       }
       return;
     }
-    const latest = await getDistillationItem(project.project_id, detail.proposal_id);
+    const latest = await getDistillationItem(project.project_id, detail.proposal_id,signal);
+    if(signal.aborted) return;
+    if([401,403].includes(latest.httpStatus)) return denyReview(latest);
     if (latest.ok && latest.data) {
       setDetail(latest.data);
     }
@@ -544,15 +618,15 @@ function ProposalReviewPanel({
     setSubmitting(true);
     setActionError(null);
     setActionNotice(null);
+    const {signal}=patchGuardRef.current.next();
     const res = await reopenDistillationItem(project.project_id, detail.proposal_id, {
       expected_revision: detail.current_revision,
       comment: reviewComment.trim() || '重开审校',
-    });
+    },signal);
+    if(signal.aborted) return;
     setSubmitting(false);
     if (!res.ok || !res.data) {
-      if (res.httpStatus === 401 && onUnauthorized) {
-        onUnauthorized({ code: res.code, message: res.message, requestId: res.requestId });
-      }
+      if ([401,403].includes(res.httpStatus)) return denyReview(res);
       setActionError(toErrorState(res));
       return;
     }
@@ -577,6 +651,7 @@ function ProposalReviewPanel({
             },
           ]
         : [];
+    const {signal}=patchGuardRef.current.next();
     const res = await createDistillationProposal(project.project_id, {
       source: newSource,
       title: newTitle.trim() || newFilePath.trim(),
@@ -590,12 +665,11 @@ function ProposalReviewPanel({
       ],
       field_pairs: fieldPairs,
       decision_rationale: '',
-    });
+    },signal);
+    if(signal.aborted) return;
     setSubmitting(false);
     if (!res.ok || !res.data) {
-      if (res.httpStatus === 401 && onUnauthorized) {
-        onUnauthorized({ code: res.code, message: res.message, requestId: res.requestId });
-      }
+      if ([401,403].includes(res.httpStatus)) return denyReview(res);
       setActionError(toErrorState(res));
       return;
     }
@@ -611,6 +685,21 @@ function ProposalReviewPanel({
     await loadQueue(res.data.proposal_id);
   };
 
+  const fileDirty=!!detail && detail.files.some(f=>{
+    const original=getStructuredPrimaryFields(f.structured_doc);
+    const form=formBuffers[f.file_path];
+    return f.yaml_content!==editedYamls[f.file_path] || original.displayName!==form?.displayName || original.description!==form?.description;
+  });
+  const dirty=!!detail && (!!summaryNote || fileDirty || rationaleDraft!==(detail.decision_rationale ?? '') ||
+    JSON.stringify([conflictsDraft,pendingDraft,clarificationDraft])!==JSON.stringify([detail.conflicts ?? [],detail.pending_items ?? [],detail.clarifications ?? {}]));
+  useEffect(()=>{
+    if(!detail || detail.proposal_id!==selectedId || older) return;
+    if(dirty || reviewComment) drafts.set(detail.proposal_id,{detail,editedYamls,formBuffers,conflictsDraft,pendingDraft,
+      rationaleDraft,summaryNote,clarificationDraft,reviewComment,editMode});
+    else drafts.delete(detail.proposal_id);
+  },[detail,selectedId,older,dirty,drafts,editedYamls,formBuffers,conflictsDraft,pendingDraft,
+    rationaleDraft,summaryNote,clarificationDraft,reviewComment,editMode]);
+  const assetsRequired=detail?.alignment_generated && !canAlign;
   const scopedDetail = detail?.project_id === project.project_id ? detail : null;
   const scopedInspected =
     inspectedRevision?.project_id === project.project_id ? inspectedRevision : null;
@@ -639,6 +728,7 @@ function ProposalReviewPanel({
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
+            disabled={project.status!=='active'}
             data-testid="btn-open-new-proposal"
             onClick={() => setCreateOpen(true)}
             className="inline-flex items-center gap-1.5 rounded-[9px] bg-[var(--primary)] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)]"
@@ -662,9 +752,10 @@ function ProposalReviewPanel({
         <label className="flex items-center gap-1.5">
           <span className="text-[var(--muted)]">渠道</span>
           <select
+            disabled={subView==='alignment'}
             data-testid="select-distill-source-filter"
             value={sourceFilter}
-            onChange={(e) => setSourceFilter(e.target.value)}
+            onChange={(e) => {setPage(1);setSourceFilter(e.target.value);}}
             className="rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2 py-1 text-[12px]"
           >
             <option value="">全部渠道</option>
@@ -684,7 +775,7 @@ function ProposalReviewPanel({
           <select
             data-testid="select-distill-status-filter"
             value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value)}
+            onChange={(e) => {setPage(1);setStatusFilter(e.target.value);}}
             className="rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2 py-1 text-[12px]"
           >
             <option value="">全部状态</option>
@@ -693,6 +784,16 @@ function ProposalReviewPanel({
             <option value="rejected">已驳回</option>
           </select>
         </label>
+        <select aria-label="提案层级" className={field} value={layer} onChange={e=>{setPage(1);setLayer(e.target.value);}}>
+          <option value="">全部层级</option>
+          <option value="ontology">本体</option>
+          {project.type==='warehouse' && <option value="mappings">映射</option>}
+          <option value="semantic">指标</option><option value="scenarios">场景</option>
+        </select>
+        <form className="flex min-w-0 flex-wrap gap-2" onSubmit={e=>{e.preventDefault();setPage(1);setSearch(keyword.trim());}}>
+          <input maxLength={200} aria-label="提案关键词" placeholder="搜索提案" className={field} value={keyword} onChange={e=>setKeyword(e.target.value)}/>
+          <button className={field}>搜索提案</button>
+        </form>
       </div>
 
       </>}
@@ -705,11 +806,16 @@ function ProposalReviewPanel({
           }
         />
       ) : (
-        <div className="grid gap-4 lg:grid-cols-12">
+        <div className="grid min-w-0 gap-4 [overflow-wrap:anywhere] lg:grid-cols-12">
           {!fixedId && <div
-            className={`space-y-2 lg:col-span-4 ${mobileShowDetail ? 'hidden lg:block' : 'block'}`}
+            className={`min-w-0 space-y-2 lg:col-span-4 ${mobileShowDetail ? 'hidden lg:block' : 'block'}`}
             data-testid="distill-queue-list"
           >
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <button className={field} disabled={listLoading || page===1} onClick={()=>setPage(page-1)}>上一页</button>
+              第 {page} 页 · 共 {total} 项
+              <button className={field} disabled={listLoading || page*20>=total} onClick={()=>setPage(page+1)}>下一页</button>
+            </div>
             {listLoading ? (
               <div className="rounded-xl border border-[var(--line)] bg-[var(--paper)] p-4 text-[13px] text-[var(--muted)]">
                 正在加载审校队列…
@@ -728,6 +834,7 @@ function ProposalReviewPanel({
                 return (
                   <button
                     key={item.proposal_id}
+                    ref={active?rowButton:null}
                     type="button"
                     data-testid={`distill-item-${item.proposal_id}`}
                     onClick={() => {
@@ -756,7 +863,7 @@ function ProposalReviewPanel({
                         {SOURCE_LABELS[item.source] ?? item.source}
                       </span>
                       <span className="font-mono">rev {item.current_revision}</span>
-                      <span>{item.file_count} 文件</span>
+                      <span>{item.file_count} 文件{selected.has(item.proposal_id) && " · 已选"}</span>
                       {item.commit_status && (
                         <span
                           data-testid={`distill-commit-badge-${item.proposal_id}`}
@@ -788,14 +895,15 @@ function ProposalReviewPanel({
           </div>}
 
           <div
-            className={fixedId ? 'lg:col-span-12 min-w-0' : `lg:col-span-8 ${mobileShowDetail ? 'block' : 'hidden lg:block'}`}
+            className={fixedId ? 'lg:col-span-12 min-w-0' : `min-w-0 lg:col-span-8 ${mobileShowDetail ? 'block' : 'hidden lg:block'}`}
             data-testid="distill-detail-panel"
           >
             {mobileShowDetail && (
               <button
                 type="button"
                 data-testid="btn-mobile-back-to-list"
-                onClick={() => setMobileShowDetail(false)}
+                ref={backButton}
+                onClick={() => {returning.current=true;setMobileShowDetail(false);}}
                 className="mb-2 inline-flex items-center gap-1.5 rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1 text-[12px] font-medium lg:hidden"
               >
                 <ArrowLeft className="h-3.5 w-3.5" />
@@ -833,7 +941,7 @@ function ProposalReviewPanel({
                     onClick={() => void loadDetail(detail.proposal_id)}
                     className="rounded-lg border border-red-500/40 bg-[var(--sheet)] px-2.5 py-1 text-[11px] font-medium hover:bg-[var(--hover)]"
                   >
-                    重载最新修订（注意会覆盖本地未保存内容）
+                    重载最新修订并核对本地输入
                   </button>
                 )}
               </div>
@@ -872,7 +980,47 @@ function ProposalReviewPanel({
                   </div>
                 </div>
 
+                {detail.source==='b_zone_alignment' && <div className="grid gap-3 text-xs lg:grid-cols-2">
+                  <div><h4 className="font-semibold">B 区证据</h4>
+                    {activeView.evidence_items?.filter(item=>item.source_type==='zone_b').map((item,i)=>
+                      <p key={i}>{String(item.version_id ?? '')} · {String(item.target_ref ?? '')} · {String(item.excerpt ?? '')}</p>)}
+                  </div>
+                  <div><h4 className="font-semibold">C 区修订差异</h4>
+                    {activeView.files.map(f=><div key={f.file_path}>{f.file_path}
+                      <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all">{f.diff_text}</pre>
+                    </div>)}
+                  </div>
+                </div>}
                 {!isHistoricalView && <ScenarioDelivery detail={detail} refresh={()=>void loadDetail(detail.proposal_id)} />}
+                {!isHistoricalView && detail.status!=='pending_review' && dirty && <p role="status">存在未保存修改，请核对后再重开。</p>}
+                {older && <div role="alert">
+                  <p>服务器修订已变化，已保留旧版人工稿（rev {older.detail.current_revision}）。请核对差异并复制需要保留的内容。</p>
+                  <details><summary className="cursor-pointer">核对旧版人工稿</summary>
+                    <pre className="max-h-80 overflow-auto whitespace-pre-wrap break-all">
+                      {JSON.stringify({...older,detail:undefined},null,2)}
+                    </pre>
+                  </details>
+                  <button className={field} onClick={()=>{drafts.delete(detail.proposal_id);setOlder(null);}}>舍弃旧版人工稿，使用当前修订</button>
+                </div>}
+                {selected.get(detail.proposal_id)?.error && <button className={field} disabled={submitting}
+                  onClick={()=>void loadDetail(detail.proposal_id)}>核对最新修订</button>}
+                {assetsRequired && <p>批准自动对齐提案还需要知识资产权限。</p>}
+                {!isHistoricalView && project.status==='active' && !older &&
+                  <ReviewChoice detail={detail} dirty={dirty || conflictStale} comment={reviewComment}/>}
+                {dirty && !older && !isHistoricalView && <button className={field} disabled={submitting}
+                  onClick={()=>syncDraftBuffers(detail)}>撤销未保存修改</button>}
+                {!isHistoricalView && detail.status==='pending_review' && project.status==='active' &&
+                  <ReviewRegenerate key={detail.proposal_id+':'+detail.current_revision} detail={detail}
+                    canGenerate={!!canRetryFeedback} blocked={dirty || !!older} busy={submitting}
+                    onDenied={denyReview} onBusy={setSubmitting} onSave={row=>{
+                      choose(row.proposal_id);
+                      setDetail(row);
+                      syncDraftBuffers(row);
+                      setActionNotice('已保存待审修订 rev '+row.current_revision+'，请重新核对。');
+                      void loadQueue(row.proposal_id);
+                    }}/>}
+                {activeTab==='evidence' && fileDirty && !isHistoricalView &&
+                  <p role="status">保存证据时将同时保存本次文件修改，生成一份完整修订。</p>}
                 {/* 4 Detail Tabs */}
                 <div
                   role="tablist"
@@ -922,23 +1070,27 @@ function ProposalReviewPanel({
                       denyReview(result);
                       if (result.httpStatus === 403) void loadQueue();
                     }}
-                    submitting={submitting}
+                    submitting={submitting || project.status!=='active'}
                     onInspectRevision={(rev) => void handleInspectRevision(rev)}
                     onReturnToCurrent={() => setInspectedRevision(null)}
                   />
                 ) : activeTab === 'files' ? (
                   <>
+                  {fileDirty && !isHistoricalView && <p role="status">请保存或撤销文件修改后再切换 YAML 与表单。</p>}
                   <FilesDiffTab
                     files={activeView.files}
                     selectedFileIndex={selectedFileIndex}
                     onSelectFileIndex={setSelectedFileIndex}
-                    editMode={editMode}
-                    onChangeEditMode={setEditMode}
-                    editedYamls={editedYamls}
+                    editMode={isHistoricalView?historyMode:editMode}
+                    onChangeEditMode={mode=>{
+                      if(isHistoricalView) setHistoryMode(mode);
+                      else if(!fileDirty) setEditMode(mode);
+                    }}
+                    editedYamls={isHistoricalView?{}:editedYamls}
                     onChangeYaml={(path, val) =>
                       setEditedYamls((prev) => ({ ...prev, [path]: val }))
                     }
-                    formBuffers={formBuffers}
+                    formBuffers={isHistoricalView?{}:formBuffers}
                     onChangeFormField={(path, patch) =>
                       setFormBuffers((prev) => ({
                         ...prev,
@@ -953,9 +1105,9 @@ function ProposalReviewPanel({
                     onSaveDraft={() => void submitPatchDraft(true)}
                     nextRevision={detail.current_revision + 1}
                     submitting={submitting}
-                    readOnly={isHistoricalView}
+                    readOnly={isHistoricalView || !!older || project.status!=='active'}
                   />
-                  {!isHistoricalView && detail.source==='manual' && editMode==='yaml' &&
+                  {!isHistoricalView && !older && project.status==='active' && detail.source==='manual' && editMode==='yaml' &&
                     <JointRevision key={detail.project_id+':'+detail.proposal_id+':'+detail.current_revision} detail={detail}
                       onDenied={denyReview} edits={editedYamls} busy={submitting} submit={(files,digest)=>void submitPatchDraft(true,files,digest)} />}
                   </>
@@ -1003,30 +1155,31 @@ function ProposalReviewPanel({
                         : rationaleDraft
                     }
                     onChangeRationale={setRationaleDraft}
-                    onSaveEvidenceRevision={() => void submitPatchDraft(false)}
+                    onSaveEvidenceRevision={() => void submitPatchDraft(fileDirty)}
                     nextRevision={detail.current_revision + 1}
                     submitting={submitting}
-                    readOnly={isHistoricalView}
+                    readOnly={isHistoricalView || !!older || project.status!=='active'}
                   />
                 ) : (
                   <ImpactHistoryTab detail={detail} activeView={activeView} />
                 )}
 
-                {!isHistoricalView && (
+                {!isHistoricalView && project.status==='active' && (
                   <div className="space-y-2 border-t border-[var(--line)] pt-3">
                     <div className="flex flex-wrap items-center gap-2">
                       <input
+                        maxLength={2000}
                         data-testid="distill-review-comment"
                         value={reviewComment}
                         onChange={(e) => setReviewComment(e.target.value)}
-                        placeholder="审校意见 / 驳回理由 / 重开说明"
-                        className="min-w-[240px] flex-1 rounded-lg border border-[var(--line)] bg-[var(--sheet)] px-2.5 py-1.5 text-[12px]"
+                        placeholder={detail.source==='b_zone_alignment'?'审校意见（驳回对齐提案时必填）':'审校意见 / 驳回理由 / 重开说明'}
+                        className="min-w-0 flex-1 rounded-lg border border-[var(--line)] bg-[var(--sheet)] px-2.5 py-1.5 text-[12px]"
                       />
                       {detail.status === 'pending_review' ? (
                         <>
                           <button
                             type="button"
-                            disabled={submitting}
+                            disabled={submitting || dirty || !!older || assetsRequired || conflictStale}
                             data-testid="btn-distill-approve"
                             onClick={() => void handleDecide('approve')}
                             className="inline-flex items-center gap-1 rounded-[9px] bg-[var(--primary)] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-50"
@@ -1036,7 +1189,8 @@ function ProposalReviewPanel({
                           </button>
                           <button
                             type="button"
-                            disabled={submitting}
+                            disabled={submitting || dirty || !!older || conflictStale ||
+                              (detail.source==='b_zone_alignment' && !reviewComment.trim())}
                             data-testid="btn-distill-reject"
                             onClick={() => void handleDecide('reject')}
                             className="inline-flex items-center gap-1 rounded-[9px] border border-red-500/40 bg-red-500/10 px-3 py-1.5 text-[12px] font-medium text-red-700 hover:bg-red-500/20 disabled:opacity-50 dark:text-red-300"
@@ -1048,7 +1202,7 @@ function ProposalReviewPanel({
                       ) : (
                         <button
                           type="button"
-                          disabled={submitting}
+                          disabled={submitting || !!older || dirty}
                           data-testid="btn-distill-reopen"
                           onClick={() => void handleReopen()}
                           className="inline-flex items-center gap-1 rounded-[9px] border border-[var(--line)] bg-[var(--sheet)] px-3 py-1.5 text-[12px] font-medium hover:bg-[var(--hover)] disabled:opacity-50"

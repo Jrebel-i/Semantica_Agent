@@ -185,20 +185,22 @@ export async function commitApprovedRevision(
     expected_manifest_sha256?: string | null;
     commit_message?: string | null;
   },
+  signal?: AbortSignal,
 ): Promise<ApiResult<ZoneCCommitRunDetail>> {
   return apiRequest<ZoneCCommitRunDetail>(
     `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-c/commits`,
-    { method: 'POST', body: payload },
+    { method: 'POST', body: payload, signal },
   );
 }
 
 export async function reconcileZoneCCommit(
   projectId: string,
   payload: { proposal_id: string; revision: number },
+  signal?: AbortSignal,
 ): Promise<ApiResult<ZoneCCommitRunDetail>> {
   return apiRequest<ZoneCCommitRunDetail>(
     `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-c/commits/reconcile`,
-    { method: 'POST', body: payload },
+    { method: 'POST', body: payload, signal },
   );
 }
 

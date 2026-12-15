@@ -41,6 +41,7 @@ function makeProposalDetail(opts: {
   commitErrorMessage?: string | null;
 }): DistillationProposalDetail {
   return {
+    alignment_generated: false,
     proposal_id: 'prop_git_1',
     project_id: 'proj_air',
     source: 'manual',
@@ -430,7 +431,10 @@ describe('DistillationGitCommitFlow (#36)', () => {
       '# manual note preserved',
     );
 
-    // Re-approve conflicted proposal through S11 UI and commit cleanly
+    // The saved revision may only be approved after explicitly dropping local changes.
+    expect(screen.getByTestId('btn-distill-approve')).toBeDisabled();
+    await user.click(screen.getByText('撤销未保存修改'));
+    expect((screen.getByTestId('textarea-distill-yaml') as HTMLTextAreaElement).value).not.toContain('# manual note preserved');
     await user.click(screen.getByTestId('tab-review-overview'));
     await waitFor(() => {
       expect(screen.getByTestId('btn-distill-approve')).toBeInTheDocument();

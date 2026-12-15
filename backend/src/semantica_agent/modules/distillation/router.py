@@ -1,6 +1,8 @@
 """FastAPI routes for S11 human review queue, draft revisions, and decisions."""
 
-from fastapi import APIRouter, Request
+from typing import Literal
+
+from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel
 
 from semantica_agent.core.envelope import ApiEnvelope, make_envelope
@@ -38,6 +40,10 @@ class DistillationItemsListData(BaseModel):
     """Envelope payload for listing review queue items in a project."""
 
     items: list[DistillationProposalSummary]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
 
 
 def _require_actor(request: Request) -> SessionData:
@@ -56,16 +62,24 @@ def _require_actor(request: Request) -> SessionData:
 def get_distillation_queue_items(
     request: Request,
     project_id: str,
+    page: int = Query(1, ge=1, le=1000000),
+    page_size: int = Query(20, ge=1, le=100),
+    keyword: str = Query("", max_length=200),
+    layer: Literal["ontology", "mappings", "semantic", "scenarios"] | None = None,
     source: str | None = None,
     status: str | None = None,
 ) -> ApiEnvelope[DistillationItemsListData]:
     """List review queue items for a project with optional source/status filters."""
     actor = _require_actor(request)
-    items = list_distillation_items(
+    items, total = list_distillation_items(
         request.app.state.engine,
         project_id=project_id,
         actor=actor,
         source=source,
+        page=page,
+        page_size=page_size,
+        keyword=keyword,
+        layer=layer,
         status=status,
     )
     return make_envelope(
@@ -73,7 +87,13 @@ def get_distillation_queue_items(
         message="success",
         request_id=get_request_id(request),
         trace_id=get_trace_id(request),
-        data=DistillationItemsListData(items=items),
+        data=DistillationItemsListData(
+            items=items,
+            total=total,
+            page=page,
+            page_size=page_size,
+            total_pages=(total + page_size - 1) // page_size,
+        ),
     )
 
 

@@ -160,7 +160,14 @@ class JobExecutionOutcome:
 
 
 JobDispatcher = Callable[[str], bool | None]
-BUSINESS_KINDS = {"query.execute", "feedback.draft", "zone_a.migrate", "zone_c_commit", "s07_build"}
+BUSINESS_KINDS = {
+    "distillation.regenerate",
+    "query.execute",
+    "feedback.draft",
+    "zone_a.migrate",
+    "zone_c_commit",
+    "s07_build",
+}
 JobHandler = Callable[[ClaimedJob], JobExecutionOutcome]
 
 
@@ -575,7 +582,7 @@ def run_claimed_job(
         assert settings is not None
         registry[row.kind] = lambda job: business.execute(engine, settings, job, migration_client)
 
-    if row.kind in ("query.execute", "feedback.draft"):
+    if row.kind in ("distillation.regenerate", "query.execute", "feedback.draft"):
         lease_seconds = max(lease_seconds, 120)
     claimed = claim_job(engine, job_id, lease_seconds=lease_seconds, now=now_fn())
     if claimed is None:
@@ -607,7 +614,12 @@ def run_claimed_job(
             now=finish_now,
         )
         # Git commits and build publications finalize their outbox rows atomically.
-        if not committed and claimed.kind in {"zone_c_commit", "s07_build", "feedback.draft"}:
+        if not committed and claimed.kind in {
+            "distillation.regenerate",
+            "zone_c_commit",
+            "s07_build",
+            "feedback.draft",
+        }:
             detail = get_job_detail(engine, claimed.job_id)
             committed = detail.state == "succeeded" and detail.attempt == claimed.attempt
         return "succeeded" if committed else "stale_lease_rejected"
@@ -626,7 +638,7 @@ def run_claimed_job(
         )
         return "needs_reconcile"
 
-    if outcome.error_code in ("QUERY_LEASE_LOST", "BUILD_LEASE_LOST"):
+    if outcome.error_code in ("REGENERATION_LEASE_LOST", "QUERY_LEASE_LOST", "BUILD_LEASE_LOST"):
         return "stale_lease_rejected"
     fail_job(
         engine,

@@ -17,12 +17,15 @@ export type EvidenceConflictInput = components['schemas']['EvidenceConflictInput
 
 export async function listDistillationItems(
   projectId: string,
-  params?: { source?: string; status?: string },
+  params?: { source?: string; status?: string; layer?:string; keyword?:string; page?:number },
   signal?: AbortSignal,
 ): Promise<ApiResult<DistillationItemsListData>> {
   const qs = new URLSearchParams();
   if (params?.source) qs.set('source', params.source);
   if (params?.status) qs.set('status', params.status);
+  if(params?.page){qs.set('page',String(params.page));qs.set('page_size','20');}
+  if(params?.layer) qs.set('layer',params.layer);
+  if(params?.keyword) qs.set('keyword',params.keyword);
   const query = qs.toString();
   const suffix = query ? `?${query}` : '';
   return apiRequest<DistillationItemsListData>(
@@ -45,10 +48,11 @@ export async function getDistillationItem(
 export async function createDistillationProposal(
   projectId: string,
   payload: CreateProposalRequest,
+  signal?: AbortSignal,
 ): Promise<ApiResult<DistillationProposalDetail>> {
   return apiRequest<DistillationProposalDetail>(
     `/api/v1/distillation/${encodeURIComponent(projectId)}/proposals`,
-    { method: 'POST', body: payload },
+    { method: 'POST', body: payload, signal },
   );
 }
 
@@ -68,10 +72,11 @@ export async function decideDistillationItem(
   projectId: string,
   proposalId: string,
   payload: DecideProposalRequest,
+  signal?: AbortSignal,
 ): Promise<ApiResult<DistillationProposalDetail>> {
   return apiRequest<DistillationProposalDetail>(
     `/api/v1/distillation/${encodeURIComponent(projectId)}/items/${encodeURIComponent(proposalId)}/decide`,
-    { method: 'POST', body: payload },
+    { method: 'POST', body: payload, signal },
   );
 }
 
@@ -79,10 +84,11 @@ export async function reopenDistillationItem(
   projectId: string,
   proposalId: string,
   payload: ReopenProposalRequest,
+  signal?: AbortSignal,
 ): Promise<ApiResult<DistillationProposalDetail>> {
   return apiRequest<DistillationProposalDetail>(
     `/api/v1/distillation/${encodeURIComponent(projectId)}/items/${encodeURIComponent(proposalId)}/reopen`,
-    { method: 'POST', body: payload },
+    { method: 'POST', body: payload, signal },
   );
 }
 

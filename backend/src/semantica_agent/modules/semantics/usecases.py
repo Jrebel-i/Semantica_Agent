@@ -2338,6 +2338,9 @@ def _execute_reconcile_or_commit(
             # A completed write reconciles against the versions reviewed before withdrawal.
             versions = frozen.get("scenario_document_versions", {})
             if not recovering:
+                from semantica_agent.modules.distillation.usecases import check_origin
+
+                check_origin(session, project, proposal, actor)
                 versions = _require_fresh_zone_a_evidence(
                     session, project_id, rev, ev_refs, ev_items, conflicts, versions
                 )

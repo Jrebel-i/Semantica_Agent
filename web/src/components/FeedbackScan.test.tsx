@@ -244,6 +244,8 @@ it('does not reuse consent when scan permissions are restored in place',async()=
   view.rerender(<DistillationReviewPanel project={project} subView="coldstart"/>);
   expect(screen.queryByRole('checkbox')).toBeNull();
   view.rerender(editable);
+  expect(await screen.findByText('暂无扫描记录。')).toBeVisible();
+  expect(await screen.findByText('没有符合条件的问题。')).toBeVisible();
   expect(screen.getByLabelText(/我已获授权/)).not.toBeChecked();
 });
 

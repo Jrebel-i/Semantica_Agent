@@ -11,7 +11,7 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
-from sqlalchemy import Engine, select, update
+from sqlalchemy import Engine, func, select, update
 from sqlalchemy.orm import Session
 
 from semantica_agent.core.errors import AppError
@@ -179,6 +179,7 @@ class PatchDraftRequest(BaseModel):
     """Save an edited draft revision (files and/or evidence/conflicts/rationale)."""
 
     expected_revision: int = Field(ge=1)
+    preview_id: str | None = Field(default=None, min_length=1, max_length=64)
     preview_manifest_sha256: str | None = Field(default=None, max_length=64)
     title: str | None = Field(default=None, min_length=1, max_length=256)
     summary: str | None = None
@@ -356,6 +357,7 @@ class DistillationProposalSummary(BaseModel):
 class DistillationProposalDetail(DistillationProposalSummary):
     """Full inspection view for S11 human review workbench."""
 
+    alignment_generated: bool = False
     join_reports: dict[str, dict[str, Any]] = Field(default_factory=dict)
     delivery: RevisionDelivery | None = None
 
@@ -955,14 +957,36 @@ def _build_proposal_detail(
             raw_files,
             latest.b_snapshot_ref,
         )
+    from semantica_agent.modules.semantics.batch_validator import needs_b_snapshot
+
+    from .alignment import Target
+
+    impact = json.loads(latest.impact_summary_json)
+    generated = (
+        proposal.source == "b_zone_alignment"
+        and session.scalar(
+            select(Target.fingerprint).where(
+                Target.project_id == proposal.project_id, Target.proposal_id == proposal.proposal_id
+            )
+        )
+        is not None
+    )
     return DistillationProposalDetail(
+        alignment_generated=generated,
         join_reports=reports,
         **summary.model_dump(),
         delivery=revision_delivery(
-            session, proposal.project_id, proposal.build_job_id, proposal.committed_sha
-        )
-        if any(f.get("layer") == "scenario" for f in raw_files)
-        else None,
+            session,
+            proposal.project_id,
+            proposal.build_job_id,
+            proposal.committed_sha,
+            b_version=latest.b_snapshot_ref
+            if generated
+            or needs_b_snapshot(impact)
+            or any(f.get("layer") == "mapping" for f in raw_files)
+            else None,
+            affected=impact.get("affected_entities", []) + impact.get("affected_metrics", []),
+        ),
         evidence_refs=_revision_evidence_refs(latest, proposal),
         evidence_items=[
             x for x in _parse_json_list(latest.evidence_items_json) if isinstance(x, dict)
@@ -1201,8 +1225,12 @@ def list_distillation_items(
     actor: SessionData,
     source: str | None = None,
     status: str | None = None,
+    page: int = 1,
+    page_size: int | None = None,
+    keyword: str = "",
+    layer: str | None = None,
     now: datetime | None = None,
-) -> list[DistillationProposalSummary]:
+) -> tuple[list[DistillationProposalSummary], int]:
     """List review queue proposals in a project filtered optionally by source and status."""
     require_permission(actor, "distill:manage", project_id=project_id)
     _ = _utc_now(now)
@@ -1219,26 +1247,26 @@ def list_distillation_items(
             stmt = stmt.where(DistillationProposal.source == source)
         if status is not None:
             stmt = stmt.where(DistillationProposal.status == status)
-        stmt = stmt.order_by(DistillationProposal.updated_at.desc())
-        proposals = list(session.scalars(stmt).all())
-        if not proposals:
-            return []
-
-        revs = list(
-            session.scalars(
-                select(DistillationRevision).where(
-                    DistillationRevision.project_id == project_id,
-                    DistillationRevision.proposal_id.in_([p.proposal_id for p in proposals]),
-                )
-            ).all()
+        p, r = DistillationProposal, DistillationRevision
+        stmt = stmt.join(
+            r,
+            (r.proposal_id == p.proposal_id)
+            & (r.project_id == p.project_id)
+            & (r.revision == p.current_revision),
         )
-        rev_map = {(r.proposal_id, r.revision): r for r in revs}
-        result: list[DistillationProposalSummary] = []
-        for p in proposals:
-            rev = rev_map.get((p.proposal_id, p.current_revision))
-            if rev is not None:
-                result.append(_build_proposal_summary(p, rev))
-        return result
+        if term := keyword.strip():
+            stmt = stmt.where(
+                p.title.contains(term, autoescape=True)
+                | p.proposal_id.contains(term, autoescape=True)
+                | p.summary.contains(term, autoescape=True)
+            )
+        if layer:
+            stmt = stmt.where(r.files_json.contains('"file_path": "' + layer + "/"))
+        total = session.scalar(select(func.count()).select_from(stmt.subquery()))
+        stmt = stmt.add_columns(r).order_by(p.updated_at.desc(), p.proposal_id)
+        if page_size is not None:
+            stmt = stmt.offset((page - 1) * page_size).limit(page_size)
+        return [_build_proposal_summary(item, rev) for item, rev in session.execute(stmt)], total
 
 
 def get_distillation_item(
@@ -1633,6 +1661,42 @@ def _require_reconciled(engine, project, proposal, git_root):
         )
 
 
+def _supersede_commit(session, project_id, proposal_id, prior_rev_num, ts):
+    prior_run = session.scalar(
+        select(ZoneCCommitRun).where(
+            ZoneCCommitRun.project_id == project_id,
+            ZoneCCommitRun.proposal_id == proposal_id,
+            ZoneCCommitRun.revision == prior_rev_num,
+        )
+    )
+    if prior_run is not None and prior_run.status != "committed":
+        prior_run.status = "superseded"
+        prior_run.error_code = "PROPOSAL_REOPENED"
+        prior_run.error_message = "Revision superseded before commit execution"
+        prior_run.updated_at = ts
+
+    reopen_dedupe = f"zone_c_commit:{proposal_id}:rev{prior_rev_num}"
+    pending_commit_jobs = list(
+        session.scalars(
+            select(BackgroundJob).where(
+                BackgroundJob.project_id == project_id,
+                BackgroundJob.kind == "zone_c_commit",
+                BackgroundJob.dedupe_key == reopen_dedupe,
+                BackgroundJob.state.in_(
+                    ("pending_dispatch", "queued", "running", "needs_reconcile")
+                ),
+            )
+        ).all()
+    )
+    for pjob in pending_commit_jobs:
+        pjob.state = "failed"
+        pjob.lease_token = None
+        pjob.lease_until = None
+        pjob.error_code = "PROPOSAL_REOPENED"
+        pjob.error_message = "Revision superseded before commit execution"
+        pjob.updated_at = ts
+
+
 def patch_distillation_draft(
     engine: Engine,
     *,
@@ -1640,6 +1704,7 @@ def patch_distillation_draft(
     proposal_id: str,
     actor: SessionData,
     payload: PatchDraftRequest,
+    reset: bool = False,
     request_id: str,
     zone_c_git_root: Path | None = None,
     now: datetime | None = None,
@@ -1683,6 +1748,28 @@ def patch_distillation_draft(
                 code="DISTILL_REVISION_NOT_FOUND",
                 message="Current proposal revision not found",
             )
+
+        verify_review_evidence(current_rev)
+        reviewed_files(current_rev)
+        preview_id = payload.preview_id
+        if preview_id or reset:
+            if proposal.status != "pending_review":
+                raise AppError(
+                    status_code=409, code="DISTILL_PROPOSAL_NOT_PENDING", message="仅可修改待审稿"
+                )
+            if preview_id:
+                from .regeneration import validate_preview
+
+                if payload.model_fields_set - {"preview_id", "expected_revision"}:
+                    raise AppError(
+                        status_code=422, code="INVALID_PREVIEW", message="采纳时不能另附改动"
+                    )
+                require_permission(actor, "ask:chat", project_id=project_id)
+                payload = validate_preview(session, project, proposal, current_rev, preview_id)
+            else:
+                from .batch import initial_draft
+
+                payload = initial_draft(session, proposal, current_rev)
 
         if payload.files is not None:
             if not payload.files:
@@ -1759,13 +1846,16 @@ def patch_distillation_draft(
             if payload.conflicts is not None
             else old_conflicts
         )
+        from .batch import preserve_requirements
+
+        preserve_requirements(current_rev, pending_items, conflicts)
         rationale = (
             payload.decision_rationale.strip()
             if payload.decision_rationale is not None
             else (current_rev.decision_rationale or "")
         )
 
-        merged_clarifications = _revision_clarifications(current_rev, proposal)
+        merged_clarifications = {} if reset else _revision_clarifications(current_rev, proposal)
         if payload.clarifications is not None:
             merged_clarifications = {**merged_clarifications, **payload.clarifications}
         ambiguities, clean_clarifications, _unresolved = _normalize_ambiguities_and_clarifications(
@@ -1794,6 +1884,10 @@ def patch_distillation_draft(
             raise AppError(
                 status_code=409, code="REVISION_CONFLICT", message="审校状态已变化，请刷新修订"
             )
+        if preview_id:
+            require_permission(actor, "ask:chat", project_id=project_id)
+            if payload != validate_preview(session, project, proposal, current_rev, preview_id):
+                raise AppError(status_code=409, code="INVALID_PREVIEW", message="预览来源已变化")
         _require_reconciled(engine, project, proposal, zone_c_git_root)
         ctx = _resolve_frozen_project_context(session, project)
         # Editing a rationale or re-sending the same anchors must not refresh their snapshot.
@@ -1836,6 +1930,8 @@ def patch_distillation_draft(
                 message=f"Revision {payload.expected_revision} was superseded while saving",
             )
 
+        if proposal.commit_job_id:
+            _supersede_commit(session, project_id, proposal_id, payload.expected_revision, ts)
         proposal.status = "pending_review"
         proposal.approved_revision = None
         proposal.approved_by_user_id = None
@@ -1942,6 +2038,109 @@ def patch_distillation_draft(
         return _build_proposal_detail(session, proposal)
 
 
+def check_origin(session, project, proposal, actor):
+    project_id = project.project_id
+    proposal_id = proposal.proposal_id
+    if proposal.source == "b_zone_alignment":
+        from .alignment import check_alignment
+
+        check_alignment(session, project, proposal_id, actor)
+    if proposal.source in {"correction", "gaps", "conversation", "coldstart"}:
+        from .feedback import PREFIXES, Feedback, check_scan_sources
+
+        initial_refs = session.scalar(
+            select(DistillationRevision.evidence_refs_json).where(
+                DistillationRevision.proposal_id == proposal_id,
+                DistillationRevision.revision == 1,
+            )
+        )
+        refs = _parse_json_list(initial_refs)
+        if proposal.source in {"conversation", "coldstart"}:
+            if (
+                len(refs) != 1
+                or not isinstance(refs[0], str)
+                or not refs[0].startswith(PREFIXES[proposal.source])
+                or not (origin := session.get(Feedback, refs[0]))
+                or origin.channel != proposal.source
+                or origin.project_id != project_id
+            ):
+                raise AppError(
+                    status_code=409,
+                    code="FEEDBACK_CHANGED",
+                    message="无法确认扫描来源，请重新核对",
+                )
+        for ref in refs:
+            if isinstance(ref, str) and ref.startswith(tuple(PREFIXES.values())):
+                source = session.get(Feedback, ref)
+                if source:
+                    check_scan_sources(session, source)
+                if source and (
+                    source.project_id != project_id or source.details["proposal_id"] != proposal_id
+                ):
+                    raise AppError(
+                        status_code=409,
+                        code="FEEDBACK_CHANGED",
+                        message="已收到新反馈，请审阅最新候选",
+                    )
+
+
+def _recheck_dependencies(session, project, proposal, actor, current_rev, reviewed, raw_files):
+    project_id = project.project_id
+    live_ctx = _resolve_frozen_project_context(session, project)
+    ev_refs = _revision_evidence_refs(current_rev, proposal)
+    ev_items = json.loads(current_rev.evidence_items_json)
+    conflicts = json.loads(current_rev.conflicts_json)
+    verified_versions = _require_fresh_zone_a_evidence(
+        session,
+        project_id,
+        current_rev,
+        ev_refs,
+        ev_items,
+        conflicts,
+        reviewed.get("scenario_document_versions"),
+    )
+
+    # Re-verify full-tree overlay right before recording approval.
+    from semantica_agent.modules.semantics.batch_validator import (
+        matches_review,
+        needs_b_snapshot,
+    )
+
+    if (
+        needs_b_snapshot(reviewed) or any(f.get("layer") == "mapping" for f in raw_files)
+    ) and live_ctx["b_snapshot_ref"] != current_rev.b_snapshot_ref:
+        raise AppError(
+            status_code=409,
+            code="MAPPING_VERSION_STALE",
+            message="B1 快照已变化，请更新关联依据后再审批",
+        )
+    _, _, manifest, live_impact = _validate_and_prepare_files(
+        session=session,
+        project=project,
+        manual=proposal.source == "manual",
+        actor=actor,
+        verified_versions=verified_versions,
+        file_inputs=[
+            FileChangeInput(
+                file_path=f["file_path"],
+                operation=f.get("operation", "update"),
+                yaml_content=f["yaml_content"],
+            )
+            for f in raw_files
+        ],
+    )
+
+    if manifest != current_rev.manifest_sha256 or not matches_review(reviewed, live_impact):
+        raise AppError(
+            status_code=409,
+            code="BASE_COMMIT_STALE",
+            message="文件、关联依赖或影响范围已变化，请重新审校",
+        )
+    from semantica_agent.modules.semantics.join_proofs import require_join_reports
+
+    require_join_reports(session, project, raw_files, current_rev.b_snapshot_ref)
+
+
 def decide_distillation_item(
     engine: Engine,
     *,
@@ -2019,50 +2218,6 @@ def decide_distillation_item(
             )
 
         if payload.action == "approve":
-            if proposal.source in {"correction", "gaps", "conversation", "coldstart"}:
-                from .feedback import PREFIXES, Feedback, check_scan_sources
-
-                initial_refs = session.scalar(
-                    select(DistillationRevision.evidence_refs_json).where(
-                        DistillationRevision.proposal_id == proposal_id,
-                        DistillationRevision.revision == 1,
-                    )
-                )
-                refs = _parse_json_list(initial_refs)
-                if proposal.source in {"conversation", "coldstart"}:
-                    if (
-                        len(refs) != 1
-                        or not isinstance(refs[0], str)
-                        or not refs[0].startswith(PREFIXES[proposal.source])
-                        or not (origin := session.get(Feedback, refs[0]))
-                        or origin.channel != proposal.source
-                        or origin.project_id != project_id
-                    ):
-                        raise AppError(
-                            status_code=409,
-                            code="FEEDBACK_CHANGED",
-                            message="无法确认扫描来源，请重新核对",
-                        )
-                for ref in refs:
-                    if isinstance(ref, str) and ref.startswith(tuple(PREFIXES.values())):
-                        source = session.get(Feedback, ref)
-                        if source:
-                            check_scan_sources(session, source)
-                        if source and (
-                            source.project_id != project_id
-                            or source.details["proposal_id"] != proposal_id
-                        ):
-                            raise AppError(
-                                status_code=409,
-                                code="FEEDBACK_CHANGED",
-                                message="已收到新反馈，请审阅最新候选",
-                            )
-            if payload.expected_manifest_sha256 is None:
-                raise AppError(
-                    status_code=422,
-                    code="DISTILL_MANIFEST_REQUIRED",
-                    message="Approval requires expected_manifest_sha256",
-                )
             if not current_rev.base_c_commit or not current_rev.evidence_sha256:
                 raise AppError(
                     status_code=409,
@@ -2073,8 +2228,12 @@ def decide_distillation_item(
                     ),
                 )
 
-            live_ctx = _resolve_frozen_project_context(session, project)
-            reviewed = verify_review_evidence(current_rev)
+            try:
+                reviewed = verify_review_evidence(current_rev)
+            except AppError:
+                # A missing scan binding is more specific than a stale evidence digest.
+                check_origin(session, project, proposal, actor)
+                raise
             raw_files, recorded_base_commits = reviewed_files(current_rev)
             if recorded_base_commits:
                 current_files = {
@@ -2152,56 +2311,16 @@ def decide_distillation_item(
                     message="Generated proposals require traceable evidence before approval",
                 )
 
-            verified_versions = _require_fresh_zone_a_evidence(
-                session,
-                project_id,
-                current_rev,
-                ev_refs,
-                ev_items,
-                conflicts,
-                reviewed.get("scenario_document_versions"),
-            )
-
-            # Re-verify full-tree overlay right before recording approval.
-            from semantica_agent.modules.semantics.batch_validator import (
-                matches_review,
-                needs_b_snapshot,
-            )
-
-            if (
-                needs_b_snapshot(reviewed) or any(f.get("layer") == "mapping" for f in raw_files)
-            ) and live_ctx["b_snapshot_ref"] != current_rev.b_snapshot_ref:
+            check_origin(session, project, proposal, actor)
+            if payload.expected_manifest_sha256 is None:
                 raise AppError(
-                    status_code=409,
-                    code="MAPPING_VERSION_STALE",
-                    message="B1 快照已变化，请更新关联依据后再审批",
+                    status_code=422,
+                    code="DISTILL_MANIFEST_REQUIRED",
+                    message="Approval requires expected_manifest_sha256",
                 )
-            _, _, manifest, live_impact = _validate_and_prepare_files(
-                session=session,
-                project=project,
-                manual=proposal.source == "manual",
-                actor=actor,
-                verified_versions=verified_versions,
-                file_inputs=[
-                    FileChangeInput(
-                        file_path=f["file_path"],
-                        operation=f.get("operation", "update"),
-                        yaml_content=f["yaml_content"],
-                    )
-                    for f in raw_files
-                ],
+            _recheck_dependencies(
+                session, project, proposal, actor, current_rev, reviewed, raw_files
             )
-
-            if manifest != current_rev.manifest_sha256 or not matches_review(reviewed, live_impact):
-                raise AppError(
-                    status_code=409,
-                    code="BASE_COMMIT_STALE",
-                    message="文件、关联依赖或影响范围已变化，请重新审校",
-                )
-            from semantica_agent.modules.semantics.join_proofs import require_join_reports
-
-            require_join_reports(session, project, raw_files, current_rev.b_snapshot_ref)
-
             proposal.status = "approved"
             proposal.approved_revision = proposal.current_revision
             proposal.approved_by_user_id = actor.user.user_id
@@ -2315,6 +2434,10 @@ def decide_distillation_item(
             proposal.commit_conflict_json = None
             audit_action = "distillation_proposal_approved"
         else:
+            if proposal.source == "b_zone_alignment" and not payload.comment.strip():
+                raise AppError(
+                    status_code=422, code="REJECTION_REASON_REQUIRED", message="请填写对齐驳回理由"
+                )
             proposal.status = "rejected"
             proposal.rejected_revision = proposal.current_revision
             proposal.rejected_by_user_id = actor.user.user_id
@@ -2425,6 +2548,10 @@ def reopen_distillation_item(
                 message="Current proposal revision not found",
             )
 
+        reviewed = verify_review_evidence(current_rev)
+        raw_files, _ = reviewed_files(current_rev)
+        check_origin(session, project, proposal, actor)
+        _recheck_dependencies(session, project, proposal, actor, current_rev, reviewed, raw_files)
         prior_rev_num = proposal.current_revision
         next_revision = prior_rev_num + 1
         proposal.current_revision = next_revision
@@ -2449,40 +2576,7 @@ def reopen_distillation_item(
         proposal.commit_conflict_json = None
         proposal.updated_at = ts
 
-        prior_run = session.scalar(
-            select(ZoneCCommitRun).where(
-                ZoneCCommitRun.project_id == project_id,
-                ZoneCCommitRun.proposal_id == proposal_id,
-                ZoneCCommitRun.revision == prior_rev_num,
-            )
-        )
-        if prior_run is not None and prior_run.status != "committed":
-            prior_run.status = "superseded"
-            prior_run.error_code = "PROPOSAL_REOPENED"
-            prior_run.error_message = "Proposal reopened before commit execution"
-            prior_run.updated_at = ts
-
-        reopen_dedupe = f"zone_c_commit:{proposal_id}:rev{prior_rev_num}"
-        pending_commit_jobs = list(
-            session.scalars(
-                select(BackgroundJob).where(
-                    BackgroundJob.project_id == project_id,
-                    BackgroundJob.kind == "zone_c_commit",
-                    BackgroundJob.dedupe_key == reopen_dedupe,
-                    BackgroundJob.state.in_(
-                        ("pending_dispatch", "queued", "running", "needs_reconcile")
-                    ),
-                )
-            ).all()
-        )
-        for pjob in pending_commit_jobs:
-            pjob.state = "failed"
-            pjob.lease_token = None
-            pjob.lease_until = None
-            pjob.error_code = "PROPOSAL_REOPENED"
-            pjob.error_message = "Proposal reopened before commit execution"
-            pjob.updated_at = ts
-
+        _supersede_commit(session, project_id, proposal_id, prior_rev_num, ts)
         new_rev = DistillationRevision(
             revision_id=f"drev_{uuid4().hex[:12]}",
             proposal_id=proposal_id,

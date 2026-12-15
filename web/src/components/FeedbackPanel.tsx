@@ -1,3 +1,4 @@
+import {useReview} from './ReviewBatch';
 import {FeedbackScan} from './FeedbackScan';
 import {useCallback, useEffect, useRef, useState, type ReactNode} from 'react';
 import type {components} from '../api/schema.generated';
@@ -27,8 +28,11 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,renderPro
   const root='/api/v1/distillation/'+encodeURIComponent(project.project_id)+'/'+channel+'/items';
   const [stale,setStale]=useState(false);
   const [denied,setDenied]=useState(false);
-  const [keyword,setKeyword]=useState('');
-  const [query,setQuery]=useState({keyword:'',status:'',offset:0});
+  const {filters,deny:denyReview}=useReview();
+  const [wide,setWide]=useState(false);
+  const expand=useRef<HTMLButtonElement>(null);
+  const [keyword,setKeyword]=useState(filters.get(channel)?.keyword ?? '');
+  const [query,setQuery]=useState(filters.get(channel) ?? {keyword:'',status:'',offset:0});
   const [page,setPage]=useState<Page|null>(null);
   const [selected,setSelected]=useState('');
   const hasSelection=useRef(false);
@@ -48,6 +52,7 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,renderPro
   const guard=useRef(new RequestGenerationGuard());
   const deny=useCallback(()=>{
     guard.current.abort();
+    denyReview();
     setDenied(true);
     setLoading(false);
     setMobileDetail(false);
@@ -57,8 +62,13 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,renderPro
     setSelected('');
     setHint('');
     setError('当前无权访问此来源，请检查项目权限。');
-  },[]);
+  },[denyReview]);
   useEffect(()=>{
+    expand.current?.focus();
+  },[wide]);
+  useEffect(()=>{
+    filters.set(channel,query);
+    setWide(false);
     const requests=guard.current;
     const {signal}=requests.next();
     setLoading(true);
@@ -114,50 +124,8 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,renderPro
     setHint(row.expert_hint);
   }
 
-  const offset=query.offset;
-  return <section className="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-4 text-[14px] [overflow-wrap:anywhere]">
-    <h2 className="text-base font-semibold">{channelLabels[channel]} · {project.name}</h2>
-    {!denied && (channel==='conversation' || channel==='coldstart') &&
-      <FeedbackScan key={project.status+String(canRetry)} channel={channel} project={project} canScan={canRetry} onUnauthorized={onUnauthorized}
-        onDenied={deny} onScanned={()=>{
-          if(hasSelection.current) setStale(true);
-          else setQuery(prev=>({...prev,offset:0}));
-        }}/>}
-    {stale && <p role="status">扫描完成，已保留当前详情。请先保存修改，再刷新候选列表。</p>}
-    <form className="flex flex-wrap gap-2" onSubmit={e=>{
-      e.preventDefault();
-      setQuery({...query,keyword:keyword.trim(),offset:0});
-    }}>
-      <input className={control+' min-w-0 grow'} aria-label="问题或编号" placeholder="搜索问题或编号"
-        maxLength={120} value={keyword} onChange={e=>setKeyword(e.target.value)}/>
-      <select className={control} aria-label="验证状态" value={query.status}
-        onChange={e=>setQuery({keyword:keyword.trim(),status:e.target.value,offset:0})}>
-        <option value="">全部验证状态</option>
-        {Object.entries(labels).map(([code,label])=><option key={code} value={code}>{label}</option>)}
-      </select>
-      <button className={action}>搜索</button>
-      <button type="button" className={control} onClick={()=>setQuery({...query})}>刷新</button>
-    </form>
-    {error && <p role="alert">{error}</p>}
-    {loading && <p role="status">请求处理中…</p>}
-    {page && <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]">
-      <div className={mobileDetail && item ? 'hidden space-y-2 lg:block' : 'space-y-2'}>
-        {!page.items.length && <p role="status">没有符合条件的问题。</p>}
-        <div className="max-h-60 space-y-2 overflow-y-auto lg:max-h-[65vh]">
-          {page.items.map(row=><button key={row.item_id} ref={selected===row.item_id?activeButton:null} aria-pressed={selected===row.item_id}
-            className={control+' block w-full text-left aria-pressed:border-[var(--accent)]'}
-            onClick={()=>void inspect(row.item_id)}>
-            <span className="block font-medium">{row.question}</span>
-            <span className="text-xs text-[var(--muted)]">{labels[row.status]} · <span>触发 {row.trigger_count} 次</span></span>
-          </button>)}
-        </div>
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          共 {page.total} 项{page.total_pages>1 && ` · 第 ${page.page} / ${page.total_pages} 页`}
-          <button className={control} disabled={!offset} onClick={()=>setQuery({...query,offset:offset-limit})}>上一页</button>
-          <button className={control} disabled={offset+limit>=page.total} onClick={()=>setQuery({...query,offset:offset+limit})}>下一页</button>
-        </div>
-      </div>
-      {item && <article className={'min-w-0 space-y-3 '+(mobileDetail?'':'hidden lg:block')}>
+  const inline=channel==='gaps';
+  const detail=item && <article hidden={wide} className={'min-w-0 space-y-3 '+(mobileDetail?'':'hidden lg:block')}>
         <button ref={backButton} type="button" className={control+' lg:hidden'}
           onClick={()=>setMobileDetail(false)}>返回问题列表</button>
         <h3 className="font-semibold">{item.question}</h3>
@@ -204,9 +172,61 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,renderPro
             disabled={loading} onChange={e=>setHint(e.target.value)}/></label>
           <button className={action} disabled={loading}>重试生成初稿</button>
         </form>}
-      </article>}
+      </article>;
+  const proposal=item?.proposal_id && expanded!==null && <div hidden={!expanded}
+      className={!mobileDetail?'hidden lg:block':wide?'':'lg:ml-6 lg:border-l-2 lg:border-[var(--line)] lg:pl-3'}>
+      <button className={control} ref={expand} onClick={()=>setWide(!wide)}>{wide?'返回问题详情':'宽屏编辑'}</button>
+      {renderProposal(item.proposal_id,deny)}
+    </div>;
+  const offset=query.offset;
+  return <section className="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-4 text-[14px] [overflow-wrap:anywhere]">
+    <h2 className="text-base font-semibold">{channelLabels[channel]} · {project.name}</h2>
+    {!denied && (channel==='conversation' || channel==='coldstart') &&
+      <FeedbackScan key={project.status+String(canRetry)} channel={channel} project={project} canScan={canRetry} onUnauthorized={onUnauthorized}
+        onDenied={deny} onScanned={()=>{
+          if(hasSelection.current) setStale(true);
+          else setQuery(prev=>({...prev,offset:0}));
+        }}/>}
+    {stale && <p role="status">扫描完成，已保留当前详情。请先保存修改，再刷新候选列表。</p>}
+    <form className={wide?'hidden':'flex flex-wrap gap-2'} onSubmit={e=>{
+      e.preventDefault();
+      setQuery({...query,keyword:keyword.trim(),offset:0});
+    }}>
+      <input className={control+' min-w-0 grow'} aria-label="问题或编号" placeholder="搜索问题或编号"
+        maxLength={120} value={keyword} onChange={e=>setKeyword(e.target.value)}/>
+      <select className={control} aria-label="验证状态" value={query.status}
+        onChange={e=>setQuery({keyword:keyword.trim(),status:e.target.value,offset:0})}>
+        <option value="">全部验证状态</option>
+        {Object.entries(labels).map(([code,label])=><option key={code} value={code}>{label}</option>)}
+      </select>
+      <button className={action}>搜索</button>
+      <button type="button" className={control} onClick={()=>setQuery({...query})}>刷新</button>
+    </form>
+    {error && <p role="alert">{error}</p>}
+    {loading && <p role="status">请求处理中…</p>}
+    {page && <div className={inline?'space-y-3':wide?'hidden':'grid gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]'}>
+      <div className={!inline && mobileDetail && item ? 'hidden space-y-2 lg:block' : 'space-y-2'}>
+        {!page.items.length && <p role="status">没有符合条件的问题。</p>}
+        <div className={inline?"space-y-3":"max-h-60 space-y-2 overflow-y-auto lg:max-h-[65vh]"}>
+          {page.items.map(row=><div key={row.item_id} className="space-y-2">
+          <button hidden={wide} ref={selected===row.item_id?activeButton:null} aria-pressed={selected===row.item_id}
+            className={control+' w-full text-left aria-pressed:border-[var(--accent)] '+(inline && mobileDetail?'hidden lg:block':'block')}
+            onClick={()=>void inspect(row.item_id)}>
+            <span className="block font-medium">{row.question}</span>
+            <span className="text-xs text-[var(--muted)]">{labels[row.status]} · <span>触发 {row.trigger_count} 次</span></span>
+          </button>
+          {inline && item?.item_id===row.item_id && <>{detail}{proposal}</>}
+          </div>)}
+        </div>
+        <div hidden={wide} className={'flex-wrap items-center gap-2 text-xs '+(inline && mobileDetail?'hidden lg:flex':'flex')}>
+          共 {page.total} 项{page.total_pages>1 && ` · 第 ${page.page} / ${page.total_pages} 页`}
+          <button className={control} disabled={!offset} onClick={()=>setQuery({...query,offset:offset-limit})}>上一页</button>
+          <button className={control} disabled={offset+limit>=page.total} onClick={()=>setQuery({...query,offset:offset+limit})}>下一页</button>
+        </div>
+      </div>
+      {!inline && detail}
     </div>}
-    {item?.proposal_id && expanded!==null && <div hidden={!expanded} className={expanded && !mobileDetail?'hidden lg:block':undefined}>{renderProposal(item.proposal_id,deny)}</div>}
+    {!inline && proposal}
   </section>;
 }
 

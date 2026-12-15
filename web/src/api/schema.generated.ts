@@ -865,6 +865,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/distillation/{project_id}/alignment": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Latest */
+        get: operations["latest_api_v1_distillation__project_id__alignment_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/distillation/{project_id}/alignment/scan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Scan */
+        post: operations["scan_api_v1_distillation__project_id__alignment_scan_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/distillation/{project_id}/batch-decision": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Decide Batch */
+        post: operations["decide_batch_api_v1_distillation__project_id__batch_decision_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/distillation/{project_id}/coldstart/scan": {
         parameters: {
             query?: never;
@@ -979,6 +1030,24 @@ export interface paths {
         patch: operations["patch_distillation_queue_item_draft_api_v1_distillation__project_id__items__proposal_id__draft_patch"];
         trace?: never;
     };
+    "/api/v1/distillation/{project_id}/items/{proposal_id}/re-reason": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get */
+        get: operations["get_api_v1_distillation__project_id__items__proposal_id__re_reason_get"];
+        put?: never;
+        /** Start */
+        post: operations["start_api_v1_distillation__project_id__items__proposal_id__re_reason_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/distillation/{project_id}/items/{proposal_id}/reopen": {
         parameters: {
             query?: never;
@@ -993,6 +1062,23 @@ export interface paths {
          * @description Reopen a decided proposal into revision + 1 as pending_review.
          */
         post: operations["post_distillation_queue_item_reopen_api_v1_distillation__project_id__items__proposal_id__reopen_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/distillation/{project_id}/items/{proposal_id}/reset-draft": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Reset Draft */
+        post: operations["reset_draft_api_v1_distillation__project_id__items__proposal_id__reset_draft_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2618,6 +2704,52 @@ export interface components {
             /** Selectable Count */
             selectable_count: number;
         };
+        /** AlignmentItem */
+        AlignmentItem: {
+            /**
+             * Direction
+             * @enum {string}
+             */
+            direction: "term_to_b" | "b_to_c";
+            /** Evidence */
+            evidence: string[];
+            /** Previous Proposal Id */
+            previous_proposal_id: string | null;
+            /** Proposal Id */
+            proposal_id: string | null;
+            /** Reason */
+            reason: string;
+            /** Target */
+            target: string;
+        };
+        /** AlignmentReport */
+        AlignmentReport: {
+            /**
+             * Failed
+             * @default 0
+             */
+            failed: number;
+            /** Items */
+            items?: components["schemas"]["AlignmentItem"][];
+            /**
+             * Processed
+             * @default 0
+             */
+            processed: number;
+            /**
+             * Remaining
+             * @default 0
+             */
+            remaining: number;
+        };
+        /** AlignmentScan */
+        AlignmentScan: {
+            /**
+             * Limit
+             * @default 60
+             */
+            limit: number;
+        };
         /**
          * AmbiguousCandidateInput
          * @description Alignment ambiguity item requiring explicit operator clarification before approval.
@@ -2680,11 +2812,35 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[AlignmentReport] */
+        ApiEnvelope_AlignmentReport_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["AlignmentReport"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[AttachmentItem] */
         ApiEnvelope_AttachmentItem_: {
             /** Code */
             code: string;
             data?: components["schemas"]["AttachmentItem"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[BatchResult] */
+        ApiEnvelope_BatchResult_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["BatchResult"] | null;
             /** Message */
             message: string;
             /** Request Id */
@@ -3292,6 +3448,18 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[Preview] */
+        ApiEnvelope_Preview_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["Preview"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[ProjectItem] */
         ApiEnvelope_ProjectItem_: {
             /** Code */
@@ -3573,6 +3741,18 @@ export interface components {
             /** Code */
             code: string;
             data?: components["schemas"]["TicketReceipt"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[Union[Preview, NoneType]] */
+        ApiEnvelope_Union_Preview__NoneType__: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["Preview"] | null;
             /** Message */
             message: string;
             /** Request Id */
@@ -3964,6 +4144,16 @@ export interface components {
             start_line: number;
             /** Start Offset */
             start_offset?: number | null;
+        };
+        /** BatchRequest */
+        BatchRequest: {
+            /** Items */
+            items: components["schemas"]["Reviewed"][];
+        };
+        /** BatchResult */
+        BatchResult: {
+            /** Items */
+            items: components["schemas"]["Outcome"][];
         };
         /**
          * BindDtbDevKeyInput
@@ -4918,6 +5108,14 @@ export interface components {
         DistillationItemsListData: {
             /** Items */
             items: components["schemas"]["DistillationProposalSummary"][];
+            /** Page */
+            page: number;
+            /** Page Size */
+            page_size: number;
+            /** Total */
+            total: number;
+            /** Total Pages */
+            total_pages: number;
         };
         /**
          * DistillationProposalDetail
@@ -4928,6 +5126,11 @@ export interface components {
             a_snapshot_ref?: string | null;
             /** Affected Metrics */
             affected_metrics: string[];
+            /**
+             * Alignment Generated
+             * @default false
+             */
+            alignment_generated: boolean;
             /** Ambiguous Candidates */
             ambiguous_candidates: {
                 [key: string]: unknown;
@@ -6392,6 +6595,17 @@ export interface components {
             /** Validator */
             validator: string;
         };
+        /** Outcome */
+        Outcome: {
+            /** Code */
+            code: string;
+            /** Message */
+            message: string;
+            /** Ok */
+            ok: boolean;
+            /** Proposal Id */
+            proposal_id: string;
+        };
         /** PaginatedData[CaseItem] */
         PaginatedData_CaseItem_: {
             /** Items */
@@ -6547,6 +6761,8 @@ export interface components {
             files?: components["schemas"]["FileChangeInput"][] | null;
             /** Pending Items */
             pending_items?: components["schemas"]["PendingVerificationItemInput"][] | null;
+            /** Preview Id */
+            preview_id?: string | null;
             /** Preview Manifest Sha256 */
             preview_manifest_sha256?: string | null;
             /** Summary */
@@ -6883,6 +7099,21 @@ export interface components {
             regression: string;
             /** Release Id */
             release_id: string;
+        };
+        /** Preview */
+        Preview: {
+            draft: components["schemas"]["PatchDraftRequest"] | null;
+            /** Error Code */
+            error_code: string | null;
+            /** Preview Id */
+            preview_id: string;
+            /** Revision */
+            revision: number;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "queued" | "ready" | "failed";
         };
         /**
          * ProbeModelCapabilityInput
@@ -7274,6 +7505,16 @@ export interface components {
             /** Requeued Expired */
             requeued_expired: number;
         };
+        /** Regenerate */
+        Regenerate: {
+            /** Expected Revision */
+            expected_revision: number;
+            /**
+             * Expert Hint
+             * @default
+             */
+            expert_hint: string;
+        };
         /** ReleaseSummary */
         ReleaseSummary: {
             /** A Version */
@@ -7329,6 +7570,11 @@ export interface components {
             /** Valid Count */
             valid_count: number;
         };
+        /** Reset */
+        Reset: {
+            /** Expected Revision */
+            expected_revision: number;
+        };
         /**
          * ResumeDtbPullBatchInput
          * @description Payload for POST /api/v1/builds/{project_id}/dtb-pull/batches/{batch_id}/resume.
@@ -7346,6 +7592,27 @@ export interface components {
             /** Expert Hint */
             expert_hint: string;
         };
+        /** Reviewed */
+        Reviewed: {
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "approve" | "reject";
+            /**
+             * Comment
+             * @default
+             */
+            comment: string;
+            /** Expected Evidence Sha256 */
+            expected_evidence_sha256: string;
+            /** Expected Manifest Sha256 */
+            expected_manifest_sha256: string;
+            /** Expected Revision */
+            expected_revision: number;
+            /** Proposal Id */
+            proposal_id: string;
+        };
         /** RevisionDelivery */
         RevisionDelivery: {
             /** Build Commit */
@@ -7354,6 +7621,11 @@ export interface components {
             current_commit?: string | null;
             /** Current Release */
             current_release?: string | null;
+            /**
+             * Effective
+             * @default false
+             */
+            effective: boolean;
             /** Failure */
             failure?: string | null;
             /** Job Id */
@@ -11910,6 +12182,107 @@ export interface operations {
             };
         };
     };
+    latest_api_v1_distillation__project_id__alignment_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_AlignmentReport_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    scan_api_v1_distillation__project_id__alignment_scan_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AlignmentScan"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_AlignmentReport_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    decide_batch_api_v1_distillation__project_id__batch_decision_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BatchRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_BatchResult_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     coldstart_api_v1_distillation__project_id__coldstart_scan_post: {
         parameters: {
             query?: never;
@@ -11983,6 +12356,10 @@ export interface operations {
     get_distillation_queue_items_api_v1_distillation__project_id__items_get: {
         parameters: {
             query?: {
+                page?: number;
+                page_size?: number;
+                keyword?: string;
+                layer?: ("ontology" | "mappings" | "semantic" | "scenarios") | null;
                 source?: string | null;
                 status?: string | null;
             };
@@ -12118,6 +12495,74 @@ export interface operations {
             };
         };
     };
+    get_api_v1_distillation__project_id__items__proposal_id__re_reason_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                proposal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_Union_Preview__NoneType__"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    start_api_v1_distillation__project_id__items__proposal_id__re_reason_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                proposal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Regenerate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_Preview_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     post_distillation_queue_item_reopen_api_v1_distillation__project_id__items__proposal_id__reopen_post: {
         parameters: {
             query?: never;
@@ -12131,6 +12576,42 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["ReopenProposalRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_DistillationProposalDetail_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    reset_draft_api_v1_distillation__project_id__items__proposal_id__reset_draft_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                proposal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Reset"];
             };
         };
         responses: {

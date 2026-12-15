@@ -30,7 +30,13 @@ export function RevisionPreview({data}: {data: BatchPreview}) {
 export function ScenarioDelivery({detail, refresh}: {detail:DistillationProposalDetail; refresh:()=>void}) {
   const row = detail.delivery;
   if (!row) return null;
-  return <section aria-label="场景交付进度" className="space-y-2 break-all rounded-xl bg-[var(--tint)] p-3 text-xs">
+  const active=row.effective===true && detail.committed_sha && row.current_release && row.state==='succeeded' &&
+    row.current_commit===(row.build_commit || detail.committed_sha);
+  const progress=active?'已生效':row.state==='failed'?'构建失败':
+    row.state==='running'?'构建中':detail.committed_sha?'已提交':
+    detail.status==='approved'?'已批准':detail.status==='rejected'?'已驳回':'待审校';
+  return <section aria-label="交付进度" className="space-y-2 break-all rounded-xl bg-[var(--tint)] p-3 text-xs">
+    <h4 className="font-semibold">交付进度 · {progress}</h4>
     <div className="grid gap-2 sm:grid-cols-2">
       <p>审批 · {detail.status === 'approved' ? '已批准' : detail.status === 'rejected' ? '已驳回' : '待审校'} {detail.approved_by_username}</p>
       <p>提交 · {detail.committed_sha || detail.commit_status || '未提交'}</p>
@@ -38,8 +44,10 @@ export function ScenarioDelivery({detail, refresh}: {detail:DistillationProposal
       <p>当前发布 · {row.current_release || '暂无'} {row.current_commit}</p>
     </div>
     {row.build_commit && row.build_commit !== detail.committed_sha && <p>合并构建的提交 {row.build_commit}</p>}
-    <p>场景仅交付管理清单，不生成 SQL 或在线检索条目。</p>
-    <ScenarioImpact impact={detail.impact_summary} />
+    {detail.files.some(f=>f.file_path.startsWith('scenarios/')) && <>
+      <p>场景仅交付管理清单，不生成 SQL 或在线检索条目。</p>
+      <ScenarioImpact impact={detail.impact_summary} />
+    </>}
     <button className={button} onClick={refresh}>刷新交付状态</button>
   </section>;
 }

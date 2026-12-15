@@ -123,8 +123,31 @@ def test_only_file_create_then_remove_is_still_a_buildable_tree(kb):
         assert view["c_commit"] == result["commit_sha"]
         assert ("scenario" in view["templates"]) == (operation == "create")
         assert "scenario:" not in str(view["graph"] + view["chunks"])
+        assert not read(client, url)["delivery"]["effective"]
         execute(client, submit(client))
-        assert read(client, url)["delivery"]["current_commit"] == result["commit_sha"]
+        after = read(client, url)
+        delivery = after["delivery"]
+        assert delivery["current_commit"] == result["commit_sha"] and delivery["effective"]
+
+        from sqlalchemy.orm import Session
+
+        from semantica_agent.modules.builds.delivery import revision_delivery
+        from semantica_agent.modules.builds.models import RuntimeDisable
+
+        with Session(client.app.state.engine) as db:
+            args = (db, "proj_kb", after["build_job_id"], result["commit_sha"])
+            assert not revision_delivery(*args, b_version="unrelated", affected=[]).effective
+            ref = "metric:blocked"
+            db.add(
+                RuntimeDisable(
+                    project_id="proj_kb", ref=ref, reasons="[]", source_job_id=delivery["job_id"]
+                )
+            )
+            db.flush()
+            assert not revision_delivery(*args, b_version=None, affected=[ref]).effective
+            assert revision_delivery(
+                *args, b_version=None, affected=["metric:independent"]
+            ).effective
 
 
 def test_joint_patch_rechecks_the_preview_and_supersedes_single_approval(kb):

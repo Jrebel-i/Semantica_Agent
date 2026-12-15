@@ -505,6 +505,7 @@ export function WorkbenchView({
           {route.view === 'distillation' && activeProject && activeProject.project_id === route.projectId && (
             <DistillationReviewPanel
               key={draftScope}
+              canAlign={hasAnyPermission(session,['knowledge:assets'],activeProject.project_id)}
               canRetryFeedback={(['ask:chat', 'distill:manage'] as const)
                 .every(code => hasAnyPermission(session, [code], activeProject.project_id))}
               project={activeProject}

@@ -341,6 +341,107 @@
         "title": "AgentRunnersListData",
         "type": "object"
       },
+      "AlignmentItem": {
+        "properties": {
+          "direction": {
+            "enum": [
+              "term_to_b",
+              "b_to_c"
+            ],
+            "title": "Direction",
+            "type": "string"
+          },
+          "evidence": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Evidence",
+            "type": "array"
+          },
+          "previous_proposal_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Previous Proposal Id"
+          },
+          "proposal_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proposal Id"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "target": {
+            "title": "Target",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target",
+          "direction",
+          "evidence",
+          "proposal_id",
+          "previous_proposal_id",
+          "reason"
+        ],
+        "title": "AlignmentItem",
+        "type": "object"
+      },
+      "AlignmentReport": {
+        "properties": {
+          "failed": {
+            "default": 0,
+            "title": "Failed",
+            "type": "integer"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/AlignmentItem"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "processed": {
+            "default": 0,
+            "title": "Processed",
+            "type": "integer"
+          },
+          "remaining": {
+            "default": 0,
+            "title": "Remaining",
+            "type": "integer"
+          }
+        },
+        "title": "AlignmentReport",
+        "type": "object"
+      },
+      "AlignmentScan": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 60,
+            "maximum": 100.0,
+            "minimum": 1.0,
+            "title": "Limit",
+            "type": "integer"
+          }
+        },
+        "title": "AlignmentScan",
+        "type": "object"
+      },
       "AmbiguousCandidateInput": {
         "description": "Alignment ambiguity item requiring explicit operator clarification before approval.",
         "properties": {
@@ -560,6 +661,50 @@
         "title": "ApiEnvelope[AgentRunnersListData]",
         "type": "object"
       },
+      "ApiEnvelope_AlignmentReport_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AlignmentReport"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[AlignmentReport]",
+        "type": "object"
+      },
       "ApiEnvelope_AttachmentItem_": {
         "properties": {
           "code": {
@@ -602,6 +747,50 @@
           "request_id"
         ],
         "title": "ApiEnvelope[AttachmentItem]",
+        "type": "object"
+      },
+      "ApiEnvelope_BatchResult_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BatchResult"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[BatchResult]",
         "type": "object"
       },
       "ApiEnvelope_BuildItem_": {
@@ -2804,6 +2993,50 @@
         "title": "ApiEnvelope[PolicyPreview]",
         "type": "object"
       },
+      "ApiEnvelope_Preview_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Preview"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[Preview]",
+        "type": "object"
+      },
       "ApiEnvelope_ProjectItem_": {
         "properties": {
           "code": {
@@ -3858,6 +4091,50 @@
           "request_id"
         ],
         "title": "ApiEnvelope[TicketReceipt]",
+        "type": "object"
+      },
+      "ApiEnvelope_Union_Preview__NoneType__": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Preview"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[Union[Preview, NoneType]]",
         "type": "object"
       },
       "ApiEnvelope_UploadPersonalSkillData_": {
@@ -5194,6 +5471,40 @@
           "context"
         ],
         "title": "BatchProgress",
+        "type": "object"
+      },
+      "BatchRequest": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/Reviewed"
+            },
+            "maxItems": 50,
+            "minItems": 1,
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "BatchRequest",
+        "type": "object"
+      },
+      "BatchResult": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/Outcome"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "BatchResult",
         "type": "object"
       },
       "BindDtbDevKeyInput": {
@@ -7887,10 +8198,30 @@
             },
             "title": "Items",
             "type": "array"
+          },
+          "page": {
+            "title": "Page",
+            "type": "integer"
+          },
+          "page_size": {
+            "title": "Page Size",
+            "type": "integer"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          },
+          "total_pages": {
+            "title": "Total Pages",
+            "type": "integer"
           }
         },
         "required": [
-          "items"
+          "items",
+          "total",
+          "page",
+          "page_size",
+          "total_pages"
         ],
         "title": "DistillationItemsListData",
         "type": "object"
@@ -7915,6 +8246,11 @@
             },
             "title": "Affected Metrics",
             "type": "array"
+          },
+          "alignment_generated": {
+            "default": false,
+            "title": "Alignment Generated",
+            "type": "boolean"
           },
           "ambiguous_candidates": {
             "items": {
@@ -11983,6 +12319,34 @@
         "title": "OssieReport",
         "type": "object"
       },
+      "Outcome": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "ok": {
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "proposal_id": {
+            "title": "Proposal Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "proposal_id",
+          "ok",
+          "code",
+          "message"
+        ],
+        "title": "Outcome",
+        "type": "object"
+      },
       "PaginatedData_CaseItem_": {
         "properties": {
           "items": {
@@ -12459,6 +12823,19 @@
               }
             ],
             "title": "Pending Items"
+          },
+          "preview_id": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Preview Id"
           },
           "preview_manifest_sha256": {
             "anyOf": [
@@ -13340,6 +13717,57 @@
           "pending_mode"
         ],
         "title": "PolicyPreview",
+        "type": "object"
+      },
+      "Preview": {
+        "properties": {
+          "draft": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PatchDraftRequest"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code"
+          },
+          "preview_id": {
+            "title": "Preview Id",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "status": {
+            "enum": [
+              "queued",
+              "ready",
+              "failed"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "preview_id",
+          "status",
+          "revision",
+          "draft",
+          "error_code"
+        ],
+        "title": "Preview",
         "type": "object"
       },
       "ProbeModelCapabilityInput": {
@@ -14297,6 +14725,27 @@
         "title": "RecoverySummary",
         "type": "object"
       },
+      "Regenerate": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 1.0,
+            "title": "Expected Revision",
+            "type": "integer"
+          },
+          "expert_hint": {
+            "default": "",
+            "maxLength": 400,
+            "title": "Expert Hint",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_revision"
+        ],
+        "title": "Regenerate",
+        "type": "object"
+      },
       "ReleaseSummary": {
         "properties": {
           "a_version": {
@@ -14466,6 +14915,20 @@
         "title": "Report",
         "type": "object"
       },
+      "Reset": {
+        "properties": {
+          "expected_revision": {
+            "minimum": 1.0,
+            "title": "Expected Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "expected_revision"
+        ],
+        "title": "Reset",
+        "type": "object"
+      },
       "ResumeDtbPullBatchInput": {
         "description": "Payload for POST /api/v1/builds/{project_id}/dtb-pull/batches/{batch_id}/resume.",
         "properties": {
@@ -14495,6 +14958,54 @@
           "expert_hint"
         ],
         "title": "Retry",
+        "type": "object"
+      },
+      "Reviewed": {
+        "properties": {
+          "action": {
+            "enum": [
+              "approve",
+              "reject"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "comment": {
+            "default": "",
+            "maxLength": 2000,
+            "title": "Comment",
+            "type": "string"
+          },
+          "expected_evidence_sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Expected Evidence Sha256",
+            "type": "string"
+          },
+          "expected_manifest_sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Expected Manifest Sha256",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 1.0,
+            "title": "Expected Revision",
+            "type": "integer"
+          },
+          "proposal_id": {
+            "maxLength": 40,
+            "minLength": 1,
+            "title": "Proposal Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action",
+          "expected_revision",
+          "expected_manifest_sha256",
+          "expected_evidence_sha256",
+          "proposal_id"
+        ],
+        "title": "Reviewed",
         "type": "object"
       },
       "RevisionDelivery": {
@@ -14531,6 +15042,11 @@
               }
             ],
             "title": "Current Release"
+          },
+          "effective": {
+            "default": false,
+            "title": "Effective",
+            "type": "boolean"
           },
           "failure": {
             "anyOf": [
@@ -24595,6 +25111,152 @@
         ]
       }
     },
+    "/api/v1/distillation/{project_id}/alignment": {
+      "get": {
+        "operationId": "latest_api_v1_distillation__project_id__alignment_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_AlignmentReport_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Latest",
+        "tags": [
+          "distillation"
+        ]
+      }
+    },
+    "/api/v1/distillation/{project_id}/alignment/scan": {
+      "post": {
+        "operationId": "scan_api_v1_distillation__project_id__alignment_scan_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AlignmentScan"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_AlignmentReport_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Scan",
+        "tags": [
+          "distillation"
+        ]
+      }
+    },
+    "/api/v1/distillation/{project_id}/batch-decision": {
+      "post": {
+        "operationId": "decide_batch_api_v1_distillation__project_id__batch_decision_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BatchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_BatchResult_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Decide Batch",
+        "tags": [
+          "distillation"
+        ]
+      }
+    },
     "/api/v1/distillation/{project_id}/coldstart/scan": {
       "post": {
         "operationId": "coldstart_api_v1_distillation__project_id__coldstart_scan_post",
@@ -24711,6 +25373,63 @@
             "schema": {
               "title": "Project Id",
               "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "default": 1,
+              "maximum": 1000000,
+              "minimum": 1,
+              "title": "Page",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Page Size",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "keyword",
+            "required": false,
+            "schema": {
+              "default": "",
+              "maxLength": 200,
+              "title": "Keyword",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "layer",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "ontology",
+                    "mappings",
+                    "semantic",
+                    "scenarios"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Layer"
             }
           },
           {
@@ -24950,6 +25669,116 @@
         ]
       }
     },
+    "/api/v1/distillation/{project_id}/items/{proposal_id}/re-reason": {
+      "get": {
+        "operationId": "get_api_v1_distillation__project_id__items__proposal_id__re_reason_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "proposal_id",
+            "required": true,
+            "schema": {
+              "title": "Proposal Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_Union_Preview__NoneType__"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get",
+        "tags": [
+          "distillation"
+        ]
+      },
+      "post": {
+        "operationId": "start_api_v1_distillation__project_id__items__proposal_id__re_reason_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "proposal_id",
+            "required": true,
+            "schema": {
+              "title": "Proposal Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Regenerate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_Preview_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Start",
+        "tags": [
+          "distillation"
+        ]
+      }
+    },
     "/api/v1/distillation/{project_id}/items/{proposal_id}/reopen": {
       "post": {
         "description": "Reopen a decided proposal into revision + 1 as pending_review.",
@@ -25007,6 +25836,67 @@
           }
         },
         "summary": "Post Distillation Queue Item Reopen",
+        "tags": [
+          "distillation"
+        ]
+      }
+    },
+    "/api/v1/distillation/{project_id}/items/{proposal_id}/reset-draft": {
+      "post": {
+        "operationId": "reset_draft_api_v1_distillation__project_id__items__proposal_id__reset_draft_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "proposal_id",
+            "required": true,
+            "schema": {
+              "title": "Proposal Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Reset"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_DistillationProposalDetail_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Reset Draft",
         "tags": [
           "distillation"
         ]
