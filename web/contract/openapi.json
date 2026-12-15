@@ -3948,6 +3948,51 @@
         "title": "ApiEnvelope[ZoneCFilesData]",
         "type": "object"
       },
+      "ApiEnvelope_bool_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Data"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[bool]",
+        "type": "object"
+      },
       "BatchFileSummaryModel": {
         "description": "Summary of one canonicalized batch entry with per-file baseline.",
         "properties": {
@@ -6723,6 +6768,14 @@
             "title": "Impact Summary",
             "type": "object"
           },
+          "join_reports": {
+            "additionalProperties": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Join Reports",
+            "type": "object"
+          },
           "legacy_source_manifest_sha256": {
             "anyOf": [
               {
@@ -9328,6 +9381,30 @@
             },
             "title": "Issues",
             "type": "array"
+          },
+          "join_proof": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Join Proof"
+          },
+          "join_scope": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Join Scope"
           },
           "kind": {
             "title": "Kind",
@@ -12129,6 +12206,40 @@
           }
         },
         "title": "ResumeDtbPullBatchInput",
+        "type": "object"
+      },
+      "RevokeJoinRequest": {
+        "properties": {
+          "reason": {
+            "maxLength": 400,
+            "pattern": "\\S",
+            "title": "Reason",
+            "type": "string"
+          },
+          "ref": {
+            "maxLength": 192,
+            "pattern": "^join:[a-z][a-z0-9_]*__[a-z][a-z0-9_]*$",
+            "title": "Ref",
+            "type": "string"
+          },
+          "report_sha256": {
+            "pattern": "^[a-f0-9]{64}$",
+            "title": "Report Sha256",
+            "type": "string"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision",
+          "ref",
+          "report_sha256",
+          "reason"
+        ],
+        "title": "RevokeJoinRequest",
         "type": "object"
       },
       "RevokeServiceAccountData": {
@@ -20381,6 +20492,67 @@
           }
         },
         "summary": "Get Distillation Queue Item Revision",
+        "tags": [
+          "distillation"
+        ]
+      }
+    },
+    "/api/v1/distillation/{project_id}/items/{proposal_id}/revoke-join": {
+      "post": {
+        "operationId": "revoke_join_proof_api_v1_distillation__project_id__items__proposal_id__revoke_join_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "proposal_id",
+            "required": true,
+            "schema": {
+              "title": "Proposal Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RevokeJoinRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_bool_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Revoke Join Proof",
         "tags": [
           "distillation"
         ]

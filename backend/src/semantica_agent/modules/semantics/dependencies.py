@@ -2,6 +2,7 @@
 
 from collections.abc import Iterable
 
+from .extensions import DimensionPaths
 from .mapping_types import MappingAsset
 from .validator import logical_fields
 
@@ -34,7 +35,7 @@ def impact_refs(items: dict[str, MappingAsset], entity_ref: str) -> list[str]:
 def _sources(
     item: MappingAsset,
     mappings: dict[str, str],
-    bindings: dict[tuple[str | None, str], dict[str, str]],
+    paths: DimensionPaths,
 ) -> Iterable[str]:
     data = item.payload
     ds = item.dataset
@@ -79,13 +80,11 @@ def _sources(
         yield from data.get("unsupported_dimensions", [])
         for dimension in data.get("supported_dimensions", []):
             yield dimension
-            options = bindings.get((ds, dimension), {})
             role = data.get("dimension_roles", {}).get(dimension)
-            if not role and len(options) == 1:
-                role = next(iter(options))
-            if role in options:
-                yield options[role]
-            elif ds and (role or options):
+            choices = paths.choices(ds, dimension, role)
+            if len(choices) == 1:
+                yield from choices[0][1]
+            elif ds:
                 yield f"unresolved:{ds}.{dimension}"
         if ds:
             yield f"dataset:{ds}"
@@ -103,13 +102,12 @@ def _sources(
 
 def index_dependencies(items: dict[str, MappingAsset]) -> None:
     mappings = {a.file_path: a.ref for a in items.values() if a.kind == "mapping"}
-    bindings = {}
-    for a in items.values():
-        if a.kind == "binding" and "deprecated" not in a.payload:
-            options = bindings.setdefault((a.dataset, a.payload["concept_ref"]), {})
-            options[a.payload.get("role_alias", "default")] = a.ref
+    paths = DimensionPaths(
+        (a.payload for a in items.values() if a.kind == "binding"),
+        (a.payload for a in items.values() if a.kind == "join"),
+    )
     for item in items.values():
-        item.sources = sorted(set(_sources(item, mappings, bindings)))
+        item.sources = sorted(set(_sources(item, mappings, paths)))
         item.reverse_refs.clear()
     for ref in sorted(items):
         for source in items[ref].sources:
@@ -162,7 +160,7 @@ def link_dependencies(items: dict[str, MappingAsset], *, include_impact: bool = 
             )
     metrics = [a for a in items.values() if a.kind == "metric" and "deprecated" not in a.payload]
     for item in sorted(metrics, key=lambda a: a.payload.get("scope") == "derived"):
-        # A concept may have several bindings. Only the metric's local binding matters.
+        # A concept may have several bindings. Only the selected path matters.
         dependencies = []
         for ref in item.sources:
             if ref not in items:

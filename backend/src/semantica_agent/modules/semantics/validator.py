@@ -14,7 +14,7 @@ from jsonschema import Draft202012Validator, ValidationError
 
 from semantica_agent.core.errors import AppError
 
-from .extensions import check_extensions
+from .extensions import DimensionPaths, check_extensions
 from .lifecycle import check_retirements, effective_tree, entries
 
 ALLOWED_TOP_DIRS = frozenset(
@@ -1807,7 +1807,11 @@ def validate_zone_c_document(
         )
 
     if not issues:
-        check_extensions(doc, concepts, datasets, metrics, bindings, issues)
+        paths = DimensionPaths(
+            bindings.values(),
+            (entry for _, kind, _, entry in entries(effective) if kind == "joins"),
+        )
+        check_extensions(doc, concepts, datasets, metrics, paths, issues)
         # A single binding edit can invalidate a grouping in an unchanged metric file.
         if layer == "mapping" and standalone:
             for path, peer in all_peers.items():
@@ -1815,7 +1819,7 @@ def validate_zone_c_document(
                     peer
                 ):
                     downstream = []
-                    check_extensions(peer, concepts, datasets, metrics, bindings, downstream)
+                    check_extensions(peer, concepts, datasets, metrics, paths, downstream)
                     for issue in downstream:
                         issues.append(
                             ValidationIssue(path + "." + issue.path, issue.code, issue.message)

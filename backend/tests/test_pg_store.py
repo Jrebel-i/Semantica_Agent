@@ -433,3 +433,60 @@ def test_sealed_candidate_rejects_second_writer_before_pointer_switch(stores):
         _publish(stores, *data)
     finally:
         other.dispose()
+
+
+def test_join_proof_is_frozen_and_verified_in_the_same_rls_release(stores, sandbox_pg):
+    from semantica_agent.modules.builds.pg_retention import pin_release
+    from semantica_agent.modules.builds.pg_store import verify_release, write_candidate
+
+    pid, owner, reader, builder = stores
+    _, admin, *_ = sandbox_pg
+    ref = "join:air__ticket_terminal"
+    proof = dict(
+        scope=dict(project_id=pid, ref=ref),
+        revision=3,
+        proposal_id="prop_example",
+        decision_id="ddec_example",
+        report_sha256="1" * 64,
+    )
+    node = dict(
+        id=ref,
+        zone="C",
+        kind="join",
+        payload=dict(quality_report_sha256="1" * 64),
+        sql_eligible=True,
+    )
+    data = _build(stores, overlay=dict(graph=[node], chunks=[], join_proofs={ref: proof}))
+    write_candidate(builder, *data, lambda _: [])
+    _publish(stores, *data)
+    _, version, inputs = data
+    verify_release(reader, owner, pid, version, inputs)
+    with Session(reader) as s, s.begin():
+        query = text("SELECT proof FROM semantica_search.zone_c_approved_join_proofs")
+        assert not s.scalar(query)
+        pin_release(s, owner, pid, version)
+        assert s.scalar(query) == proof
+    with admin.begin() as conn:
+        # Simulate a lost proof in the disposable DB. Return ownership protections
+        # in this transaction before the runtime reconnects.
+        conn.execute(
+            text(
+                "ALTER TABLE semantica_search.zone_c_approved_join_proofs "
+                "NO FORCE ROW LEVEL SECURITY"
+            )
+        )
+        assert (
+            conn.execute(
+                text("""DELETE FROM semantica_search.zone_c_approved_join_proofs
+          WHERE project_id=:pid AND release_id=:rid"""),
+                dict(pid=pid, rid=version),
+            ).rowcount
+            == 1
+        )
+        conn.execute(
+            text(
+                "ALTER TABLE semantica_search.zone_c_approved_join_proofs FORCE ROW LEVEL SECURITY"
+            )
+        )
+    with pytest.raises(ValueError, match="join proof"):
+        verify_release(reader, owner, pid, version, inputs)

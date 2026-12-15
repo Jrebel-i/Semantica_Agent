@@ -2611,6 +2611,10 @@ def _execute_reconcile_or_commit(
                     },
                 )
 
+            from semantica_agent.modules.semantics.join_proofs import require_join_reports
+
+            require_join_reports(session, project, raw_files, rev.b_snapshot_ref)
+
             new_sha, parent_sha = git_adapter.commit_files_atomically(
                 expected_head=live_git_head,
                 files=[(f.file_path, f.yaml_content) for f in overlay_res.prepared_files],

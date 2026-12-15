@@ -1,6 +1,6 @@
 # C 区结构化资产设计
 
-[ADR 0002](../../docs/adr/0002-pg-hybrid-retrieval.md) 的 S06.5 扩展沿用原三层模板版本。原样例保留，独立的[角色模板](templates/roles/)演示新字段。JOIN 证明另由 #105 交付。
+[ADR 0002](../../docs/adr/0002-pg-hybrid-retrieval.md) 的 S06.5 扩展沿用原三层模板版本。原样例保留，独立的[角色模板](templates/roles/)演示新字段。关联质量报告的授权、核验和撤销见[关联质量证明](../../docs/join-proofs.md)。
 
 本目录是 [S06](../../docs/specs/06-semantics.md) 的设计样例。以[讨论稿](../semantica_ontology_semantic_spec_and_optimization.md)为输入，以 [ADR 0001](../../docs/adr/0001-modular-monolith.md) 的隔离、审批及凭据边界为前提。样例引用原型 B1，`example:` 是演示锚点。没有真实审批、数仓验证或发布效力。
 

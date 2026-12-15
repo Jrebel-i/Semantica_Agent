@@ -858,6 +858,22 @@ export function DistillationReviewPanel({
                     onJumpToFiles={() => setActiveTab('files')}
                     onCommitApproved={() => void handleCommitApproved()}
                     onReconcileCommit={() => void handleReconcileCommit()}
+                    refreshProofs={() => void loadDetail(detail.proposal_id)}
+                    onProofDenied={result => {
+                      detailGuardRef.current.abort();
+                      queueGuardRef.current.abort();
+                      setDetail(null);
+                      setInspectedRevision(null);
+                      setSelection(null);
+                      setItems([]);
+                      setListError(toErrorState(result));
+                      if (result.httpStatus === 401) {
+                        const { code, message, requestId } = result;
+                        onUnauthorized?.({ code, message, requestId });
+                      } else {
+                        void loadQueue();
+                      }
+                    }}
                     submitting={submitting}
                     onInspectRevision={(rev) => void handleInspectRevision(rev)}
                     onReturnToCurrent={() => setInspectedRevision(null)}

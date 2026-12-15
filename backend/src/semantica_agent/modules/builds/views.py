@@ -150,6 +150,7 @@ def _runtime_blocks(session, settings, project, inputs):
     from semantica_agent.modules.warehouse.models import DtbPullBatch
 
     from .diff import compare
+    from .join_guard import join_blocks
     from .sources import compile_sources
 
     pid = project.project_id
@@ -165,6 +166,7 @@ def _runtime_blocks(session, settings, project, inputs):
         .limit(1)
     )
     try:
+        blocked.update(join_blocks(session, project, inputs))
         if (
             latest == inputs["b_version"]
             and current_snapshot_ref(session, pid) == inputs["a_version"]

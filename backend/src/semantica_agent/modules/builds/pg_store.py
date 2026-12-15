@@ -117,6 +117,16 @@ def _project(inputs: dict) -> _Projection:
         preprocessing_version=str(cfg["preprocessing_version"]),
     )
     result = _Projection()
+    joins = {node["id"]: node for node in inputs["graph"] if node["kind"] == "join"}
+    proofs = inputs.get("join_proofs", {})
+    if joins.keys() != proofs.keys() or any(
+        not joins[key]["sql_eligible"]
+        or proof["scope"]["project_id"] != inputs["project_id"]
+        or proof["scope"]["ref"] != key
+        or proof["report_sha256"] != joins[key]["payload"].get("quality_report_sha256")
+        for key, proof in proofs.items()
+    ):
+        raise ValueError("Missing or mismatched join proof")
     names = {}
     for node in inputs["graph"]:
         ref = node["id"]
@@ -255,6 +265,20 @@ def write_candidate(
                     for (p, i), (row, c, e) in data.members.items()
                 ],
             )
+        if proofs := inputs.get("join_proofs"):
+            s.execute(
+                text("""
+                INSERT INTO semantica_search.zone_c_approved_join_proofs
+                  (project_id,release_id,item_id,revision,proof)
+                VALUES (:pid,:rid,:item,:rev,CAST(:proof AS jsonb))
+            """),
+                [
+                    dict(
+                        pid=pid, rid=version, item=key, rev=value["decision_id"], proof=_json(value)
+                    )
+                    for key, value in proofs.items()
+                ],
+            )
         if data.dimensions:
             s.execute(
                 text("""
@@ -324,15 +348,26 @@ def _verify(session, version, inputs, job=None):
     )
     if data.members or _hash(hashes) != candidate.content_sha256 or data.dimensions != dims:
         raise ValueError("Incomplete PostgreSQL release")
-    # Until S06 supplies approved proof revisions, no declaration can authorize a join.
-    if session.scalar(
-        text("""
-        SELECT 1 FROM semantica_search.zone_c_approved_join_proofs
-         WHERE project_id=:pid AND release_id=:rid LIMIT 1
+    verify_proofs(session, scope, inputs)
+
+
+def verify_proofs(session, scope, inputs, *, visible_only=False):
+    """Check the sealed proof rows in the same authorized transaction as the index."""
+    proofs = inputs.get("join_proofs", {})
+    expected = {(ref, value["decision_id"]): value for ref, value in proofs.items()}
+    actual = {
+        (ref, rev): value
+        for ref, rev, value in session.execute(
+            text("""
+        SELECT item_id,revision,proof FROM semantica_search.zone_c_approved_join_proofs
+         WHERE project_id=:pid AND release_id=:rid
     """),
-        scope,
-    ):
-        raise ValueError("Unexpected join proof")
+            scope,
+        )
+        if not visible_only or ref in proofs
+    }
+    if actual != expected:
+        raise ValueError("Missing or mismatched join proof")
 
 
 def verify_candidate(builder: Engine, job: ClaimedJob, version: str, inputs: dict) -> None:

@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from semantica_agent.modules.builds import indexes
 from semantica_agent.modules.builds.lexicon import terms
 from semantica_agent.modules.builds.pg_retention import pin_release
+from semantica_agent.modules.builds.pg_store import verify_proofs
 from semantica_agent.modules.projects.models import Project
 
 CHANNEL_LIMIT = 25
@@ -101,6 +102,13 @@ def candidates(engine, settings, release, user_id, permission, query, zones, cha
             {**params, "digest": release.manifest_digest},
         ):
             raise ValueError("Unverified release")
+        if manifest.get("join_proofs"):
+            verify_proofs(
+                session,
+                dict(pid=release.project_id, rid=release.release_id),
+                manifest,
+                visible_only=True,
+            )
         if "lexical" in channels and not session.scalar(
             text("""
             SELECT indisvalid AND indisready FROM pg_catalog.pg_index

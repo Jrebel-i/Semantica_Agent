@@ -400,6 +400,8 @@ def _semantics(session, settings, project, view, nodes, allow_stale):
             if not asset.sql_eligible:
                 view["quarantine"][ref] = sorted(asset.issues) or [asset.status]
                 continue
+        if asset.join_proof:
+            view.setdefault("join_proofs", {})[ref] = asset.join_proof
         nodes[ref] = dict(
             id=ref,
             zone="C",

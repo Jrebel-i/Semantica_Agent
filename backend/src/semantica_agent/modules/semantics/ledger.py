@@ -18,6 +18,7 @@ from semantica_agent.modules.warehouse.models import DtbPullBatch, ZoneBTableSna
 from semantica_agent.modules.warehouse.usecases import _resolve_target_succeeded_batch
 
 from .dependencies import impact_refs, link_dependencies
+from .join_proofs import approved_proof, report_for, scope
 from .mapping_types import MappingAsset, MappingChange, MappingLedger, MappingPreview, build_assets
 from .models import ZoneCCommit, ZoneCFile
 from .physical import check_physical
@@ -124,6 +125,7 @@ def analyze(
     *,
     include_yaml: bool = True,
     current_tree: bool = True,
+    reviewing: set[str] | None = None,
 ) -> dict[str, MappingAsset]:
     items = build_assets(docs, include_yaml=include_yaml)
     tables = {}
@@ -141,7 +143,26 @@ def analyze(
         )
     if project.project_type == "warehouse":
         if batch_id:
-            check_physical(items, tables, previous)
+            batch = session.get(DtbPullBatch, batch_id)
+
+            def verify_join(item):
+                item.join_scope = scope(batch, item, items)
+                try:
+                    digest = item.payload.get("quality_report_sha256")
+                    if not digest:
+                        side = "两侧" if item.payload["cardinality"] == "OneToOne" else "右侧"
+                        raise ValueError(f"B1 缺少{side}关联键唯一性证明，待核验")
+                    report = report_for(session, item.join_scope, digest)
+                    if reviewing and item.ref in reviewing:
+                        item.join_proof = dict(report, report_sha256=digest)
+                    else:
+                        item.join_proof = approved_proof(session, item, report)
+                    item.sql_eligible = True
+                except ValueError as exc:
+                    item.status = "unverified"
+                    item.issues.append(str(exc))
+
+            check_physical(items, tables, previous, verify_join=verify_join if batch else None)
         else:
             for item in items.values():
                 if item.kind == "rule":

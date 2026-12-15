@@ -58,6 +58,7 @@ def restrict(inputs: dict, disabled: dict[str, list[str]]) -> None:
     blocked = set(disabled)
     for ref, reasons in disabled.items():
         inputs["quarantine"][ref] = reasons
+        inputs.get("join_proofs", {}).pop(ref, None)
         if ref in evidence:
             evidence[ref]["sql_eligible"] = False
     inputs["graph"] = [n for n in inputs["graph"] if n["id"] not in blocked]

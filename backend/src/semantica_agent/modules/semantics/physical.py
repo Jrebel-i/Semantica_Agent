@@ -2,6 +2,7 @@
 
 import json
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from semantica_agent.modules.warehouse.models import ZoneBTableSnapshot
@@ -242,10 +243,6 @@ def _check_join(
         right = types.get(f"field:{data['to']}.{pair['to']}")
         if left and right and left != right:
             _block(join, "incompatible", "关联键对的 B1 列类型不一致")
-    # S05 emits only grain candidates. Neither those nor ETL edges prove uniqueness.
-    if join.status == "valid":
-        side = "两侧" if data["cardinality"] == "OneToOne" else "右侧"
-        _block(join, "unverified", f"B1 缺少{side}关联键唯一性证明，待核验")
 
 
 def _check_aggregates(metric: MappingAsset, types: dict[str, str]) -> None:
@@ -263,7 +260,11 @@ def _check_aggregates(metric: MappingAsset, types: dict[str, str]) -> None:
 
 
 def check_physical(
-    items: Assets, tables: dict[str, ZoneBTableSnapshot], previous: dict[str, ZoneBTableSnapshot]
+    items: Assets,
+    tables: dict[str, ZoneBTableSnapshot],
+    previous: dict[str, ZoneBTableSnapshot],
+    *,
+    verify_join: Callable[[MappingAsset], None] | None = None,
 ) -> None:
     """Populate physical statuses before propagating failures through logical dependencies."""
     schemas = {}
@@ -291,5 +292,10 @@ def check_physical(
             _check_binding(item, items, types, bindings)
         elif item.kind == "join":
             _check_join(item, items, types, schemas, defaults)
+            if item.status == "valid":
+                if verify_join:
+                    verify_join(item)
+                else:
+                    _block(item, "unverified", "未提供关联键唯一性证明，待核验")
         elif item.kind == "metric" and item.dataset:
             _check_aggregates(item, types)

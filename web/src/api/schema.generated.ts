@@ -693,6 +693,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/distillation/{project_id}/items/{proposal_id}/revoke-join": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Revoke Join Proof */
+        post: operations["revoke_join_proof_api_v1_distillation__project_id__items__proposal_id__revoke_join_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/distillation/{project_id}/proposals": {
         parameters: {
             query?: never;
@@ -3056,6 +3073,19 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[bool] */
+        ApiEnvelope_bool_: {
+            /** Code */
+            code: string;
+            /** Data */
+            data?: boolean | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /**
          * BatchFileSummaryModel
          * @description Summary of one canonicalized batch entry with per-file baseline.
@@ -4050,6 +4080,12 @@ export interface components {
             impact_summary?: {
                 [key: string]: unknown;
             };
+            /** Join Reports */
+            join_reports?: {
+                [key: string]: {
+                    [key: string]: unknown;
+                };
+            };
             /** Legacy Source Manifest Sha256 */
             legacy_source_manifest_sha256?: string | null;
             /** Linked Draft Id */
@@ -5016,6 +5052,14 @@ export interface components {
             file_path: string;
             /** Issues */
             issues?: string[];
+            /** Join Proof */
+            join_proof?: {
+                [key: string]: unknown;
+            } | null;
+            /** Join Scope */
+            join_scope?: {
+                [key: string]: unknown;
+            } | null;
             /** Kind */
             kind: string;
             /** Name */
@@ -6049,6 +6093,17 @@ export interface components {
              * @enum {string}
              */
             reconcile_action: "continue_poll" | "mark_failed_to_retry";
+        };
+        /** RevokeJoinRequest */
+        RevokeJoinRequest: {
+            /** Reason */
+            reason: string;
+            /** Ref */
+            ref: string;
+            /** Report Sha256 */
+            report_sha256: string;
+            /** Revision */
+            revision: number;
         };
         /**
          * RevokeServiceAccountData
@@ -9760,6 +9815,42 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_DistillationRevisionDetail_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    revoke_join_proof_api_v1_distillation__project_id__items__proposal_id__revoke_join_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                proposal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RevokeJoinRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_bool_"];
                 };
             };
             /** @description Validation Error */

@@ -111,6 +111,12 @@ def _publish(engine: Engine, job: ClaimedJob, version: str, inputs: dict, settin
                 raise AppError(
                     status_code=409, code="BUILD_SCOPE_CHANGED", message="数仓范围已变更"
                 )
+            from .join_guard import join_blocks
+
+            if join_blocks(session, project, inputs):
+                raise AppError(
+                    status_code=409, code="JOIN_REPORT_INVALID", message="关联证明失效，请重新构建"
+                )
         versions = inputs["index_config"]["services"]
         if versions:
             services = session.scalars(

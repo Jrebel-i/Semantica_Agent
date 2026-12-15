@@ -18,6 +18,7 @@ from semantica_agent.modules.distillation.usecases import (
     DistillationRevisionDetail,
     PatchDraftRequest,
     ReopenProposalRequest,
+    RevokeJoinRequest,
     convert_legacy_import_to_proposal,
     create_distillation_proposal,
     decide_distillation_item,
@@ -26,6 +27,7 @@ from semantica_agent.modules.distillation.usecases import (
     list_distillation_items,
     patch_distillation_draft,
     reopen_distillation_item,
+    revoke_join,
 )
 from semantica_agent.modules.iam.usecases import SessionData, resolve_authenticated_session
 
@@ -267,4 +269,25 @@ def post_distillation_convert_legacy_import(
         request_id=get_request_id(request),
         trace_id=get_trace_id(request),
         data=data,
+    )
+
+
+@router.post("/api/v1/distillation/{project_id}/items/{proposal_id}/revoke-join")
+def revoke_join_proof(
+    request: Request, project_id: str, proposal_id: str, payload: RevokeJoinRequest
+) -> ApiEnvelope[bool]:
+    revoke_join(
+        request.app.state.engine,
+        project_id,
+        proposal_id,
+        _require_actor(request),
+        payload,
+        get_request_id(request),
+    )
+    return make_envelope(
+        code="OK",
+        message="关联证明已撤销",
+        request_id=get_request_id(request),
+        trace_id=get_trace_id(request),
+        data=True,
     )

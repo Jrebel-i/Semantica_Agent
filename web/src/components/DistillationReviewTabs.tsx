@@ -1,3 +1,5 @@
+import type { ApiResult } from '../lib/apiClient';
+import { ReviewJoin } from './JoinEvidence';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -79,6 +81,8 @@ export function detectBlockingGate(detail: DistillationProposalDetail): {
   code: string;
   message: string;
 } {
+  const issue = Object.values(detail.join_reports ?? {}).find(report => report.error);
+  if (issue) return {blocked: true, code: 'JOIN_REPORT_INVALID', message: String(issue.error)};
   const conflicts = (detail.conflicts ?? []) as ConflictRecord[];
   const pendingItems = (detail.pending_items ?? []) as PendingItemRecord[];
   const openConflict = conflicts.some(
@@ -159,6 +163,8 @@ export function OverviewTab({
   onJumpToFiles,
   onCommitApproved,
   onReconcileCommit,
+  refreshProofs,
+  onProofDenied,
   submitting = false,
   onInspectRevision,
   onReturnToCurrent,
@@ -170,6 +176,8 @@ export function OverviewTab({
   onJumpToFiles?: () => void;
   onCommitApproved?: () => void;
   onReconcileCommit?: () => void;
+  refreshProofs?: () => void;
+  onProofDenied: (result: ApiResult<boolean>) => void;
   submitting?: boolean;
   onInspectRevision: (rev: number) => void;
   onReturnToCurrent: () => void;
@@ -199,6 +207,10 @@ export function OverviewTab({
         </div>
       )}
 
+      {!isHistorical && Object.entries(detail.join_reports ?? {}).map(([name, proof]) => (
+        <ReviewJoin key={JSON.stringify([detail.project_id, detail.proposal_id, displayRevision, name])}
+          detail={detail} name={name} proof={proof} refresh={refreshProofs} onDenied={onProofDenied} />
+      ))}
       {gate.blocked && !isHistorical && (
         <div
           data-testid="overview-blocking-alert"

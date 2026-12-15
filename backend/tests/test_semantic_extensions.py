@@ -427,3 +427,45 @@ def test_rule_allows_slash_dates_in_business_text():
     assert validate_zone_c_document(
         file_path=ONT, structured_doc=doc, project_type="knowledge_only"
     ).valid
+
+
+def test_derived_grouping_resolves_roles_across_two_default_joins():
+    docs = tree()
+    mapping = docs[MAP]
+    sales, _, terminals = mapping["datasets"]
+    sales["fields"]["terminal_id"] = dict(column="terminal_id")
+    mapping["datasets"].append(
+        dict(terminals, name="stations", table_ref="hive.air_dw.dim_station")
+    )
+    mapping["joins"].append(
+        dict(
+            mapping["joins"][0],
+            **{"from": "sales", "to": "stations", "ref": "join:air__sales_station"},
+        )
+    )
+    departure, arrival = mapping["concept_mappings"][-2:]
+    departure.update(dataset="stations", field="os")
+    arrival.update(dataset="terminals", field="os")
+    _, issued, refunded, ratio, _ = docs[SEM]["metrics"]
+    docs[SEM]["metrics"] = [issued, refunded, ratio]
+    for metric in docs[SEM]["metrics"]:
+        metric["supported_dimensions"] = [AIRPORT]
+    refunded.update(dataset="tickets", expression=dict(sql="COUNT(ticket_no)"))
+    ratio["expression"]["sql"] = ratio["expression"]["sql"].replace(
+        "sales.refund_ticket_cnt", "tickets.refund_ticket_cnt"
+    )
+    result = validate(docs)
+    assert [(i.path, i.code) for i in result.issues] == [
+        ("metrics[2].supported_dimensions[0]", "SEMANTIC_ROLE_REQUIRED")
+    ]
+    arrival["role_alias"] = "departure"
+    assert validate(docs).valid
+    for metric in docs[SEM]["metrics"]:
+        metric["dimension_roles"] = {AIRPORT: "departure"}
+    assert validate(docs).valid
+    assets = build_assets(docs)
+    link_dependencies(assets)
+    assert {departure["ref"], mapping["joins"][1]["ref"]} <= set(assets[issued["ref"]].sources)
+    assert {arrival["ref"], mapping["joins"][0]["ref"]} <= set(assets[refunded["ref"]].sources)
+    refunded["dimension_roles"] = {AIRPORT: "arrival"}
+    assert "SEMANTIC_INVALID_ROLE" in {i.code for i in validate(docs).issues}

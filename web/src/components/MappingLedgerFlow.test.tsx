@@ -186,3 +186,22 @@ it('follows an asset source using the tree commit instead of the individual file
   expect(await screen.findByTestId('mapping-detail')).toHaveTextContent('refund_ticket_cnt');
   expect(requests.map(q => Object.fromEntries(q))).toEqual([version]);
 });
+
+it('binds a quality report to the directed JOIN, reviewer and expiry', async () => {
+  const copy = structuredClone(ledger);
+  const join = copy.items.find(item => item.kind === 'join')!;
+  const scope = { tables: ['hive.air_dw.dwd_air_order_issue_di','hive.air_dw.dim_client_terminal'],
+    batch_id: copy.batch_id, mapping_sha256: 'f'.repeat(64), source_sha256: 'd'.repeat(64) };
+  Object.assign(join, {
+    status: 'valid', issues: [], sql_eligible: true, join_scope: scope,
+    join_proof: {scope,verified_by:'quality-team', expires_at:'2030-01-10T00:00:00+00:00',
+      reviewer_user_id:'user_approved', revision:2, proposal_id:'proposal_1',
+      report_sha256:'c'.repeat(64),right:{rows:120,distinct_keys:120,null_keys:0,overlapping_intervals:0}},
+  });
+  const {user}=openLedger(copy);
+  await user.click(await screen.findByTestId('tab-mapping-joins'));
+  const detail=screen.getByTestId('mapping-detail');
+  for (const label of ['quality-team','user_approved','2030-01-10','右侧','120','c'.repeat(64)]) {
+    expect(detail).toHaveTextContent(label);
+  }
+});

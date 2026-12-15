@@ -1,3 +1,4 @@
+import { JoinEvidence } from './JoinEvidence';
 import { ArrowLeft, ChevronRight, Plus, Search } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { RequestGenerationGuard, type ApiResult } from '../lib/apiClient';
@@ -257,6 +258,13 @@ function AssetDetail({ asset, ledger, byRef, title, onSelect, onDenied, onRemap 
           <dl>
             {kind === 'join' && (
               <>
+                {asset.join_proof && <Fact label="已审证明"><JoinEvidence proof={asset.join_proof} /></Fact>}
+                {!asset.join_proof && asset.join_scope && <Fact label="待核验范围">
+                  <details>
+                    <summary className={link}>查看质量报告所需范围</summary>
+                    <pre className={codeBlock}>{JSON.stringify(asset.join_scope, null, 2)}</pre>
+                  </details>
+                </Fact>}
                 <Fact label="关联方向">{title(asset)}</Fact>
                 <Fact label="声明基数">{String(payload.cardinality)} · {payload.is_default_join ? '默认路径' : '备选路径'}</Fact>
                 <Fact label="关联键">{Array.isArray(payload.join_keys) && payload.join_keys.map(pair).join(' AND ')}</Fact>

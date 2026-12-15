@@ -505,3 +505,49 @@ describe('DistillationMultifileFreezeFlow (#77)', () => {
     expect(calledCrossProjectDetail).toBe(false);
   });
 });
+
+describe('JOIN review permissions', () => {
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it.each([401, 403])('removes inaccessible proof after HTTP %s', async status => {
+    const detail = makeMultifileDetail({
+      revision: 1, conflictStatus: 'resolved', conflictRationale: '已确认',
+      pendingStatus: 'RESOLVED', rationale: '已确认',
+    });
+    detail.status = 'approved';
+    detail.join_reports = { 'join:air__demo': {
+      report_sha256: 'a'.repeat(64), scope: {}, verified_by: 'quality-team',
+    } };
+    const onUnauthorized = vi.fn();
+    let denied = false;
+    const reload = vi.fn();
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/revoke-join')) denied = true;
+      else if (denied) reload();
+      if (denied) return makeJsonResponse({
+        code: 'DENIED', message: '访问已失效', request_id: 'req_denied',
+      }, status);
+      const data = url.endsWith(detail.proposal_id) ? detail : { items: [detail] };
+      return makeJsonResponse({ code: 'OK', data, request_id: 'req_detail' });
+    }));
+    const user = userEvent.setup();
+    render(<DistillationReviewPanel project={WAREHOUSE_PROJECT} subView="all" onUnauthorized={onUnauthorized} />);
+    await user.click(await screen.findByText('撤销关联证明'));
+    await user.type(screen.getByLabelText('撤销原因'), '重复键');
+    await user.click(screen.getByText('确认撤销此证明'));
+    if (status === 401) {
+      await waitFor(() => expect(onUnauthorized).toHaveBeenCalledWith({
+        code: 'DENIED', message: '访问已失效', requestId: 'req_denied',
+      }));
+    } else {
+      await waitFor(() => expect(reload).toHaveBeenCalled());
+      expect(onUnauthorized).not.toHaveBeenCalled();
+    }
+    expect(screen.queryByText(/quality-team/)).not.toBeInTheDocument();
+    expect(screen.queryByText('确认撤销此证明')).not.toBeInTheDocument();
+  });
+});

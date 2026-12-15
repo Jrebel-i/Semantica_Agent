@@ -20,14 +20,14 @@ BACKEND = {
     "projects": "projects project_pg postgres_projects pg_* migrations auth rbac build* retrieval*",
     "mcp": "project_mcp pg_mcp pg_retention service_accounts retrieval* build_sources spa_deeplinks",
     "retrieval": "project_mcp pg_* retrieval* build* snapshot_*",
-    "builds": "pg_* postgres_projects retrieval* ossie_export build* jobs migrations zone_b_publication zone_c_git_commit snapshot_*",
+    "builds": "join_proofs pg_* postgres_projects retrieval* ossie_export build* jobs migrations zone_b_publication zone_c_git_commit snapshot_*",
     "warehouse": "dtb_* zone_b_* lineage_regressions mapping_* multifile_revision_freeze build*",
     "documents": "document* snapshot_* snapshot_store multifile_revision_freeze zone_c_git_commit build*",
     "semantics": (
-        "ossie_export semantics mapping_* zone_c_git_commit "
+        "join_proofs ossie_export semantics mapping_* zone_c_git_commit "
         "multifile_revision_freeze snapshot_approval build*"
     ),
-    "distillation": "distillation_* multifile_revision_freeze zone_c_git_commit mapping_ledger build*",
+    "distillation": "join_proofs distillation_* multifile_revision_freeze zone_c_git_commit mapping_ledger build*",
     "chat": "chat* personal_* model_gateway migrations",
     "workspace": "chat* workspace personal_* model_gateway service_accounts credentials",
     "operations": "operations_* agent_runners_* personal_model_pool document_migration build*",
@@ -41,7 +41,7 @@ FRONTEND = {
     "dtbpull warehouse zoneb": "DtbPull ZoneB MappingLedger",
     "zonea documents": "ZoneA DistillationMultifile",
     "zonec semantics mapping": "ZoneC MappingLedger DistillationGit semanticsApi",
-    "distillation": "Distillation MappingLedger",
+    "distillation joinevidence": "Distillation MappingLedger",
     "chat": "ChatSessionsFlow Personal WorkbenchShell",
     "personal usepersonal workspace askmodel credentials": "ChatSessionsFlow Personal AgentRunners",
     "agentrunners platformadmin operations": "AgentRunners PlatformAdmin PersonalSettings",

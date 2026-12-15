@@ -264,6 +264,7 @@ $defs:
       cardinality:
         enum: [OneToOne, ManyToOne]
       is_default_join: {type: boolean}
+      quality_report_sha256: {type: string, pattern: "^[a-f0-9]{64}$"}
   expression:
     type: object
     additionalProperties: false

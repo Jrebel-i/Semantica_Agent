@@ -24,6 +24,8 @@ class MappingAsset(BaseModel):
     reverse_refs: list[str] = Field(default_factory=list)
     affected_metrics: list[str] = Field(default_factory=list)
     schema_core_hash: str | None = None
+    join_proof: dict[str, Any] | None = None
+    join_scope: dict[str, Any] | None = None
 
 
 class MappingLedger(BaseModel):

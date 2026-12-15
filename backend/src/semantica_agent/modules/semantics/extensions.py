@@ -27,7 +27,42 @@ def _text_values(value, path):
             yield from _text_values(item, f"{path}.{key}")
 
 
-def check_extensions(doc, concepts, datasets, metrics, bindings, issues):
+class DimensionPaths:
+    """Resolve local bindings first, then one directed default hop, before proof filtering."""
+
+    def __init__(self, bindings, joins):
+        self.local = {}
+        self.retired = set()
+        self.edges = {}
+        for binding in bindings:
+            if not all(isinstance(binding.get(k), str) for k in ("dataset", "concept_ref")):
+                continue
+            key = (binding["dataset"], binding["concept_ref"])
+            if "deprecated" in binding:
+                self.retired.add(key)
+                continue
+            alias = str(binding.get("role_alias", "default"))
+            self.local.setdefault(key, []).append((alias, (binding["ref"],)))
+        for join in joins:
+            if (
+                join.get("is_default_join") is True
+                and "deprecated" not in join
+                and all(isinstance(join.get(k), str) for k in ("from", "to"))
+            ):
+                self.edges.setdefault(join["from"], []).append((join["ref"], join["to"]))
+
+    def choices(self, dataset, dimension, role):
+        if not isinstance(dataset, str):
+            return []
+        paths = self.local.get((dataset, dimension)) or [
+            (alias, (edge, *refs))
+            for edge, target in self.edges.get(dataset, ())
+            for alias, refs in self.local.get((target, dimension), ())
+        ]
+        return [(alias, refs) for alias, refs in paths if role is None or alias == role]
+
+
+def check_extensions(doc, concepts, datasets, metrics, paths, issues):
     from .validator import _UNSAFE_SQL_RE, ValidationIssue, _valid_predicate, logical_fields
 
     def error(path, code, message):
@@ -71,16 +106,6 @@ def check_extensions(doc, concepts, datasets, metrics, bindings, issues):
                 "请用本数据集的逻辑字段编写筛选条件",
             )
 
-    roles = {}
-    retired = set()
-    for b in bindings.values():
-        if all(isinstance(b.get(k), str) for k in ("dataset", "concept_ref")):
-            if "deprecated" in b:
-                retired.add((b["dataset"], b["concept_ref"]))
-                continue
-            roles.setdefault((b["dataset"], b["concept_ref"]), set()).add(
-                str(b.get("role_alias", "default"))
-            )
     for i, metric in enumerate(doc.get("metrics", [])):
         path = f"metrics[{i}]"
         if "deprecated" in metric:
@@ -102,28 +127,23 @@ def check_extensions(doc, concepts, datasets, metrics, bindings, issues):
             role = selected.get(dim)
             if metric["scope"] == "derived":
                 used = {
-                    _effective_role(metrics.get(ref, {}), dim, roles)
+                    _effective_role(metrics.get(ref, {}), dim, paths)
                     for ref in metric["depends_on_metrics"]
                 }
                 if len(used) != 1 or (role is not None and role not in used):
                     error(fld, "ROLE_REQUIRED", "派生指标与各依赖须选择一致的维度角色")
                 continue
-            choices = roles.get((metric["dataset"], dim), set())
-            if not choices and (metric["dataset"], dim) in retired:
+            choices = paths.choices(metric["dataset"], dim, role)
+            if not choices and (metric["dataset"], dim) in paths.retired:
                 error(fld, "DEPRECATED_REF", "分组维度没有有效绑定")
-            if not role and len(choices) > 1:
-                error(fld, "ROLE_REQUIRED", "该维度有多个角色，请在 dimension_roles 中明确选择")
-            elif role and role not in choices:
+            if len(choices) > 1:
+                error(fld, "ROLE_REQUIRED", "该维度存在多条匹配路径，请明确角色并保留唯一路径")
+            elif role and not choices:
                 error(fld, "INVALID_ROLE", "该数据集未绑定所选维度角色")
 
 
-def _effective_role(metric, dimension, roles):
-    """Resolve the same local binding selected by the dependency graph."""
+def _effective_role(metric, dimension, paths):
     selection = metric.get("dimension_roles")
-    if isinstance(selection, dict) and dimension in selection:
-        return str(selection[dimension])
-    dataset = metric.get("dataset")
-    if not isinstance(dataset, str):
-        return None
-    choices = roles.get((dataset, dimension), set())
-    return next(iter(choices)) if len(choices) == 1 else None
+    role = selection.get(dimension) if isinstance(selection, dict) else None
+    choices = paths.choices(metric.get("dataset"), dimension, role)
+    return choices[0][0] if len(choices) == 1 else None

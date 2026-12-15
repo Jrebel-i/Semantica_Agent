@@ -347,6 +347,8 @@ class DistillationProposalSummary(BaseModel):
 class DistillationProposalDetail(DistillationProposalSummary):
     """Full inspection view for S11 human review workbench."""
 
+    join_reports: dict[str, dict[str, Any]] = Field(default_factory=dict)
+
     evidence_refs: list[str]
     evidence_items: list[dict[str, Any]] = Field(default_factory=list)
     pending_items: list[dict[str, Any]] = Field(default_factory=list)
@@ -909,7 +911,18 @@ def _build_proposal_detail(
         ).all()
     )
     raw_files = _parse_json_list(latest.files_json)
+    reports = {}
+    if "quality_report_sha256" in latest.files_json:
+        from semantica_agent.modules.semantics.join_proofs import review_reports
+
+        reports = review_reports(
+            session,
+            _require_project(session, proposal.project_id),
+            raw_files,
+            latest.b_snapshot_ref,
+        )
     return DistillationProposalDetail(
+        join_reports=reports,
         **summary.model_dump(),
         evidence_refs=_revision_evidence_refs(latest, proposal),
         evidence_items=[
@@ -2021,6 +2034,10 @@ def decide_distillation_item(
                     code="BASE_COMMIT_STALE",
                     message="文件、关联依赖或影响范围已变化，请重新审校",
                 )
+            from semantica_agent.modules.semantics.join_proofs import require_join_reports
+
+            require_join_reports(session, project, raw_files, current_rev.b_snapshot_ref)
+
             proposal.status = "approved"
             proposal.approved_revision = proposal.current_revision
             proposal.approved_by_user_id = actor.user.user_id
@@ -2363,3 +2380,98 @@ def reopen_distillation_item(
         )
         session.commit()
         return _build_proposal_detail(session, proposal)
+
+
+class RevokeJoinRequest(BaseModel):
+    revision: int = Field(ge=1)
+    ref: str = Field(pattern=r"^join:[a-z][a-z0-9_]*__[a-z][a-z0-9_]*$", max_length=192)
+    report_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    reason: str = Field(pattern=r"\S", max_length=400)
+
+
+def revoke_join(engine, project_id, proposal_id, actor, payload: RevokeJoinRequest, request_id):
+    """Revocation is a terminal decision for this report, including on historical releases."""
+    from semantica_agent.modules.iam.usecases import resolve_job_actor
+    from semantica_agent.modules.warehouse.publication import lock_project
+
+    require_permission(actor, "distill:manage", project_id=project_id)
+    with create_session_factory(engine).begin() as session:
+        lock_project(session, project_id)
+        actor = resolve_job_actor(session, user_id=actor.user.user_id, job_id=actor.session_id)
+        require_permission(actor, "distill:manage", project_id=project_id)
+        if _require_project(session, project_id).status != "active":
+            raise AppError(
+                status_code=409, code="PROJECT_INACTIVE", message="仅活跃项目可撤销关联证明"
+            )
+        row = session.scalar(
+            select(DistillationRevision).where(
+                DistillationRevision.project_id == project_id,
+                DistillationRevision.proposal_id == proposal_id,
+                DistillationRevision.revision == payload.revision,
+            )
+        )
+        if not row:
+            raise AppError(
+                status_code=404, code="DISTILL_REVISION_NOT_FOUND", message="审批修订不可用"
+            )
+        files = json.loads(row.files_json)
+        decision = DistillationDecision
+        if (
+            not frozen_manifest_matches(files, row.manifest_sha256)
+            or not any(
+                j.get("ref") == payload.ref
+                and j.get("quality_report_sha256") == payload.report_sha256
+                for f in files
+                if f.get("layer") == "mapping"
+                for j in parse_doc_safely(f["yaml_content"]).get("joins", [])
+            )
+            or not session.scalar(
+                select(decision.decision_id).where(
+                    decision.project_id == project_id,
+                    decision.proposal_id == proposal_id,
+                    decision.revision == payload.revision,
+                    decision.manifest_sha256 == row.manifest_sha256,
+                    decision.action == "approve",
+                )
+            )
+        ):
+            raise AppError(
+                status_code=409, code="JOIN_REPORT_MISMATCH", message="与已批关联证明不符"
+            )
+        if session.scalar(
+            select(decision.decision_id).where(
+                decision.project_id == project_id,
+                decision.action == "revoke_join",
+                decision.evidence_sha256 == payload.report_sha256,
+            )
+        ):
+            return
+        ts = _utc_now()
+        session.add(
+            decision(
+                decision_id=f"ddec_{uuid4().hex[:12]}",
+                proposal_id=proposal_id,
+                project_id=project_id,
+                revision=row.revision,
+                action="revoke_join",
+                reviewer_user_id=actor.user.user_id,
+                reviewer_username=actor.user.username,
+                comment=f"{payload.ref} · {payload.reason}",
+                manifest_sha256=row.manifest_sha256,
+                evidence_sha256=payload.report_sha256,
+                base_c_commit=row.base_c_commit,
+                base_commits_json=row.base_commits_json,
+                created_at=ts,
+            )
+        )
+        _record_audit(
+            session,
+            action="join_proof_revoked",
+            outcome="success",
+            request_id=request_id,
+            now=ts,
+            actor_user_id=actor.user.user_id,
+            actor_username=actor.user.username,
+            session_id=actor.session_id,
+            reason_code=payload.report_sha256,
+        )
