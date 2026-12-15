@@ -28,11 +28,35 @@ def read_release(
     engine: Engine, settings: Settings, pid: str, *, user_id: str, release_id: str | None = None
 ) -> ReleaseView:
     """Pin once per request. Callers must also enforce their tool and evidence scopes."""
+    return _read(engine, settings, pid, user_id, release_id, export=False)
+
+
+def current_for_export(
+    engine: Engine, settings: Settings, pid: str, *, user_id: str, expected: str | None
+) -> ReleaseView:
+    """An expected release guards a preview, never selects history."""
+    return _read(engine, settings, pid, user_id, expected, export=True)
+
+
+def _read(engine, settings, pid, user_id, release_id, *, export) -> ReleaseView:
     with create_session_factory(engine)() as session:
         actor = resolve_job_actor(session, user_id=user_id, job_id="release_read")
-        require_permission(actor, "ask:chat", project_id=pid)
+        require_permission(actor, "knowledge:assets" if export else "ask:chat", project_id=pid)
         project = session.get(Project, pid)
-        version = current_id(session, pid) if release_id is None else release_id
+        version = current_id(session, pid) if export or release_id is None else release_id
+        if export:
+            if project and project.status != "active":
+                raise AppError(status_code=409, code="PROJECT_INACTIVE", message="归档项目暂停导出")
+            if project and project.project_type != "warehouse":
+                raise AppError(
+                    status_code=409,
+                    code="WAREHOUSE_REQUIRED",
+                    message="纯知识项目不支持物理模型导出",
+                )
+            if release_id is not None and release_id != version:
+                raise AppError(
+                    status_code=409, code="RELEASE_CHANGED", message="生效版本已变更，请重新预览"
+                )
         build = (
             session.scalar(
                 select(Build).where(

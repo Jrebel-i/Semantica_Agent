@@ -1704,6 +1704,50 @@
         "title": "ApiEnvelope[ModelCapabilityProbeResultData]",
         "type": "object"
       },
+      "ApiEnvelope_OssieReport_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OssieReport"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[OssieReport]",
+        "type": "object"
+      },
       "ApiEnvelope_PaginatedData_IamUserItem__": {
         "properties": {
           "code": {
@@ -8773,6 +8817,120 @@
           "persisted"
         ],
         "title": "ModelCapabilityProbeResultData",
+        "type": "object"
+      },
+      "OssieIssue": {
+        "properties": {
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "ref": {
+            "title": "Ref",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ref",
+          "reason"
+        ],
+        "title": "OssieIssue",
+        "type": "object"
+      },
+      "OssieReport": {
+        "properties": {
+          "b_version": {
+            "title": "B Version",
+            "type": "string"
+          },
+          "c_commit": {
+            "title": "C Commit",
+            "type": "string"
+          },
+          "compatible": {
+            "title": "Compatible",
+            "type": "boolean"
+          },
+          "datasets": {
+            "title": "Datasets",
+            "type": "integer"
+          },
+          "fields": {
+            "title": "Fields",
+            "type": "integer"
+          },
+          "issues": {
+            "items": {
+              "$ref": "#/components/schemas/OssieIssue"
+            },
+            "title": "Issues",
+            "type": "array"
+          },
+          "metrics": {
+            "title": "Metrics",
+            "type": "integer"
+          },
+          "model_sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model Sha256"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "relationships": {
+            "title": "Relationships",
+            "type": "integer"
+          },
+          "release_id": {
+            "title": "Release Id",
+            "type": "string"
+          },
+          "scope": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Scope",
+            "type": "array"
+          },
+          "scope_hash": {
+            "title": "Scope Hash",
+            "type": "string"
+          },
+          "target_version": {
+            "title": "Target Version",
+            "type": "string"
+          },
+          "validator": {
+            "title": "Validator",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "release_id",
+          "c_commit",
+          "b_version",
+          "scope_hash",
+          "scope",
+          "model_sha256",
+          "target_version",
+          "validator",
+          "datasets",
+          "fields",
+          "metrics",
+          "relationships",
+          "issues",
+          "compatible"
+        ],
+        "title": "OssieReport",
         "type": "object"
       },
       "PaginatedData_IamUserItem_": {
@@ -18015,6 +18173,82 @@
         "summary": "Get Iam Users",
         "tags": [
           "auth"
+        ]
+      }
+    },
+    "/api/v1/knowledge/{project_id}/export/ossie": {
+      "get": {
+        "description": "Preview the current release or download its validated model and conversion report.",
+        "operationId": "export_ossie_api_v1_knowledge__project_id__export_ossie_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "preview",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Preview",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "release_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Release Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_OssieReport_"
+                }
+              },
+              "application/zip": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Export Ossie",
+        "tags": [
+          "zone-c-semantics"
         ]
       }
     },

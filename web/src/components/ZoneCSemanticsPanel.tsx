@@ -36,6 +36,7 @@ import {
   type ZoneCFolderNode,
 } from '../lib/semanticsApi';
 import { MappingLedgerPanel, mappingStatuses } from './MappingLedgerPanel';
+import { ZoneCOssieExport } from './ZoneCOssieExport';
 import { AccessibleModal } from './AccessibleModal';
 import { RequestStateView } from './RequestStateView';
 
@@ -932,34 +933,39 @@ function ProjectSemantics({
           </p>
         </div>
 
-        {activeTab !== 'mapping' && (
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              disabled={isArchived}
-              data-testid="btn-open-legacy-import"
-              onClick={() => {
-                setLegacyError(null);
-                setLegacyOpen(true);
-              }}
-              className="inline-flex items-center gap-1.5 rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-[13px] font-medium hover:bg-[var(--hover)] disabled:opacity-50"
-            >
-              <UploadCloud className="h-3.5 w-3.5" />
-              <span>旧双模板导入</span>
-            </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {!isKnowledgeOnly && (
+            <ZoneCOssieExport key={project.status} projectId={projectId} disabled={isArchived} onUnauthorized={onUnauthorized} />
+          )}
+          {activeTab !== 'mapping' && (
+            <>
+              <button
+                type="button"
+                disabled={isArchived}
+                data-testid="btn-open-legacy-import"
+                onClick={() => {
+                  setLegacyError(null);
+                  setLegacyOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-[13px] font-medium hover:bg-[var(--hover)] disabled:opacity-50"
+              >
+                <UploadCloud className="h-3.5 w-3.5" />
+                <span>旧双模板导入</span>
+              </button>
 
-            <button
-              type="button"
-              disabled={isArchived}
-              data-testid="btn-open-zone-c-editor"
-              onClick={() => openEditorFromEntity(selectedEntity)}
-              className="inline-flex items-center gap-1.5 rounded-[9px] bg-[var(--primary)] px-3.5 py-1.5 text-[13px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-50"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              <span>{selectedEntity ? '编辑实体草稿' : '新建语义草稿'}</span>
-            </button>
-          </div>
-        )}
+              <button
+                type="button"
+                disabled={isArchived}
+                data-testid="btn-open-zone-c-editor"
+                onClick={() => openEditorFromEntity(selectedEntity)}
+                className="inline-flex items-center gap-1.5 rounded-[9px] bg-[var(--primary)] px-3.5 py-1.5 text-[13px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-50"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>{selectedEntity ? '编辑实体草稿' : '新建语义草稿'}</span>
+              </button>
+            </>
+          )}
+        </div>
       </div>
 
       {/* 4 Views matching Prototype #6 */}

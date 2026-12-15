@@ -1,5 +1,5 @@
 import type { components } from '../api/schema.generated';
-import { apiRequest, type ApiResult } from './apiClient';
+import { apiRequest, requestZip, type ApiResult } from './apiClient';
 
 export type ZoneCFilesData = components['schemas']['ZoneCFilesData'];
 export type ZoneCFolderNode = components['schemas']['ZoneCFolderNode'];
@@ -224,4 +224,18 @@ export function previewMappingChange(projectId: string, change: MappingChange, s
     `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-c/mapping-ledger/preview`,
     { method: 'POST', body: change, signal },
   );
+}
+
+export type OssieReport = components['schemas']['OssieReport'];
+
+function ossiePath(projectId: string) {
+  return `/api/v1/knowledge/${encodeURIComponent(projectId)}/export/ossie`;
+}
+
+export function previewOssie(projectId: string, signal: AbortSignal) {
+  return apiRequest<OssieReport>(`${ossiePath(projectId)}?preview=true`, { signal });
+}
+
+export function downloadOssie(projectId: string, releaseId: string, signal: AbortSignal) {
+  return requestZip(`${ossiePath(projectId)}?release_id=${encodeURIComponent(releaseId)}`, signal);
 }

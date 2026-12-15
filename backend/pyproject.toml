@@ -20,6 +20,7 @@ dependencies = [
     "pyyaml>=6.0.2",
     "redis>=5.2.0",
     "sqlalchemy>=2.0.36",
+    "sqlglot==30.30.0",
     "uvicorn[standard]>=0.32.0",
 ]
 
@@ -45,6 +46,7 @@ testpaths = ["tests", "../tests"]
 pythonpath = ["src"]
 
 [tool.ruff]
+extend-exclude = ["src/semantica_agent/_vendor"]
 target-version = "py312"
 line-length = 100
 

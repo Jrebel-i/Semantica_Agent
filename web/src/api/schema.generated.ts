@@ -762,6 +762,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/knowledge/{project_id}/export/ossie": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Export Ossie
+         * @description Preview the current release or download its validated model and conversion report.
+         */
+        get: operations["export_ossie_api_v1_knowledge__project_id__export_ossie_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/knowledge/{project_id}/zone-a/documents": {
         parameters: {
             query?: never;
@@ -2308,6 +2328,18 @@ export interface components {
             /** Code */
             code: string;
             data?: components["schemas"]["ModelCapabilityProbeResultData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[OssieReport] */
+        ApiEnvelope_OssieReport_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["OssieReport"] | null;
             /** Message */
             message: string;
             /** Request Id */
@@ -4760,6 +4792,46 @@ export interface components {
              * @enum {string}
              */
             vision_status: "supported" | "unsupported" | "unknown";
+        };
+        /** OssieIssue */
+        OssieIssue: {
+            /** Reason */
+            reason: string;
+            /** Ref */
+            ref: string;
+        };
+        /** OssieReport */
+        OssieReport: {
+            /** B Version */
+            b_version: string;
+            /** C Commit */
+            c_commit: string;
+            /** Compatible */
+            compatible: boolean;
+            /** Datasets */
+            datasets: number;
+            /** Fields */
+            fields: number;
+            /** Issues */
+            issues: components["schemas"]["OssieIssue"][];
+            /** Metrics */
+            metrics: number;
+            /** Model Sha256 */
+            model_sha256: string | null;
+            /** Project Id */
+            project_id: string;
+            /** Relationships */
+            relationships: number;
+            /** Release Id */
+            release_id: string;
+            /** Scope */
+            scope: string[];
+            /** Scope Hash */
+            scope_hash: string;
+            /** Target Version */
+            target_version: string;
+            /** Validator */
+            validator: string;
         };
         /** PaginatedData[IamUserItem] */
         PaginatedData_IamUserItem_: {
@@ -8944,6 +9016,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_PaginatedData_IamUserItem__"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    export_ossie_api_v1_knowledge__project_id__export_ossie_get: {
+        parameters: {
+            query?: {
+                preview?: boolean;
+                release_id?: string | null;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_OssieReport_"];
+                    "application/zip": string;
                 };
             };
             /** @description Validation Error */

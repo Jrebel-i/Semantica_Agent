@@ -1,0 +1,184 @@
+{
+  "project_id": "proj_dw",
+  "release_id": "75fd9dccbe3c43d7a09285ce00988d1a",
+  "c_commit": "9064c38eff30243c9e84c4ed45a52c2cf5d9f10b",
+  "b_version": "dtb_34a0cd7b97d8",
+  "scope_hash": "44951e87bf0c7c6586faedcddf07e19a1a062affe56b20ec8d9af46d04de2dfe",
+  "scope": [
+    "hive"
+  ],
+  "model_sha256": "76dea552ea7dbe9e727c5d6942091354feeb88d080251d23fd7487c151f95784",
+  "target_version": "0.3.0.dev0",
+  "validator": "apache/ossie@f215e7758e62353d44f76c88f92343f33fbce4eb validation/validate.py",
+  "datasets": 3,
+  "fields": 14,
+  "metrics": 0,
+  "relationships": 0,
+  "issues": [
+    {
+      "ref": "concept:air__carrier_code",
+      "reason": "核心模型不包含本体概念及其关系"
+    },
+    {
+      "ref": "concept:air__main_carrier",
+      "reason": "核心模型不包含本体概念及其关系"
+    },
+    {
+      "ref": "concept:air__plating_carrier",
+      "reason": "未导出 AI 上下文及示例"
+    },
+    {
+      "ref": "concept:air__plating_carrier",
+      "reason": "核心模型不包含本体概念及其关系"
+    },
+    {
+      "ref": "concept:channel__android_native_client",
+      "reason": "未导出 AI 上下文及示例"
+    },
+    {
+      "ref": "concept:channel__android_native_client",
+      "reason": "核心模型不包含本体概念及其关系"
+    },
+    {
+      "ref": "dataset:sales",
+      "reason": "粒度 grain 不等同于已证明的主键，未声明主键"
+    },
+    {
+      "ref": "dataset:terminals",
+      "reason": "粒度 grain 不等同于已证明的主键，未声明主键"
+    },
+    {
+      "ref": "dataset:tickets",
+      "reason": "粒度 grain 不等同于已证明的主键，未声明主键"
+    },
+    {
+      "ref": "metric:air__net_sales_amt",
+      "reason": "未导出 AI 上下文及示例"
+    },
+    {
+      "ref": "binding:air__sales_android",
+      "reason": "核心模型不包含概念绑定"
+    },
+    {
+      "ref": "binding:air__sales_android",
+      "reason": "绑定约束 filter_predicate 无法无损表示，已排除"
+    },
+    {
+      "ref": "binding:air__sales_main",
+      "reason": "核心模型不包含概念绑定"
+    },
+    {
+      "ref": "binding:air__sales_main",
+      "reason": "绑定约束 composite_keys 无法无损表示，已排除"
+    },
+    {
+      "ref": "binding:air__sales_plating",
+      "reason": "核心模型不包含概念绑定"
+    },
+    {
+      "ref": "binding:air__sales_plating",
+      "reason": "绑定约束 composite_keys 无法无损表示，已排除"
+    },
+    {
+      "ref": "binding:air__terminal_android",
+      "reason": "核心模型不包含概念绑定"
+    },
+    {
+      "ref": "binding:air__terminal_android",
+      "reason": "绑定约束 filter_predicate 无法无损表示，已排除"
+    },
+    {
+      "ref": "join:air__ticket_terminal",
+      "reason": "绑定或关联证明不足，已隔离"
+    },
+    {
+      "ref": "join:air__ticket_terminal",
+      "reason": "关联约束 join_keys 未导出"
+    },
+    {
+      "ref": "join:air__ticket_terminal",
+      "reason": "关联约束 partition_alignment 未导出"
+    },
+    {
+      "ref": "join:air__ticket_terminal",
+      "reason": "关联约束 cardinality 未导出"
+    },
+    {
+      "ref": "join:air__ticket_terminal",
+      "reason": "关联约束 is_default_join 未导出"
+    },
+    {
+      "ref": "metric:air__net_sales_amt",
+      "reason": "必选过滤条件 required_filters[0] 无法无损表示，已排除"
+    },
+    {
+      "ref": "metric:air__net_sales_amt",
+      "reason": "允许维度 supported_dimensions[0] 无法无损表示，已排除"
+    },
+    {
+      "ref": "metric:air__net_sales_amt",
+      "reason": "允许维度 supported_dimensions[1] 无法无损表示，已排除"
+    },
+    {
+      "ref": "metric:air__net_sales_amt",
+      "reason": "允许维度 supported_dimensions[2] 无法无损表示，已排除"
+    },
+    {
+      "ref": "metric:air__net_ticket_cnt",
+      "reason": "必选过滤条件 required_filters[0] 无法无损表示，已排除"
+    },
+    {
+      "ref": "metric:air__net_ticket_cnt",
+      "reason": "允许维度 supported_dimensions[0] 无法无损表示，已排除"
+    },
+    {
+      "ref": "metric:air__net_ticket_cnt",
+      "reason": "允许维度 supported_dimensions[1] 无法无损表示，已排除"
+    },
+    {
+      "ref": "metric:air__net_ticket_cnt",
+      "reason": "允许维度 supported_dimensions[2] 无法无损表示，已排除"
+    },
+    {
+      "ref": "metric:air__net_ticket_cnt",
+      "reason": "口径变体 metric_variants[0] 无法无损表示，已排除"
+    },
+    {
+      "ref": "metric:air__net_ticket_cnt",
+      "reason": "口径变体 metric_variants[1] 无法无损表示，已排除"
+    },
+    {
+      "ref": "metric:air__raw_issue_ticket_cnt",
+      "reason": "必选过滤条件 required_filters[0] 无法无损表示，已排除"
+    },
+    {
+      "ref": "metric:air__raw_issue_ticket_cnt",
+      "reason": "允许维度 supported_dimensions[0] 无法无损表示，已排除"
+    },
+    {
+      "ref": "metric:air__raw_issue_ticket_cnt",
+      "reason": "允许维度 supported_dimensions[1] 无法无损表示，已排除"
+    },
+    {
+      "ref": "metric:air__refund_ticket_cnt",
+      "reason": "必选过滤条件 required_filters[0] 无法无损表示，已排除"
+    },
+    {
+      "ref": "metric:air__refund_ticket_cnt",
+      "reason": "允许维度 supported_dimensions[0] 无法无损表示，已排除"
+    },
+    {
+      "ref": "metric:air__refund_ticket_cnt",
+      "reason": "允许维度 supported_dimensions[1] 无法无损表示，已排除"
+    },
+    {
+      "ref": "metric:air__refund_ticket_ratio",
+      "reason": "允许维度 supported_dimensions[0] 无法无损表示，已排除"
+    },
+    {
+      "ref": "metric:air__refund_ticket_ratio",
+      "reason": "允许维度 supported_dimensions[1] 无法无损表示，已排除"
+    }
+  ],
+  "compatible": true
+}

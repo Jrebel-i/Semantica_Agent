@@ -1,0 +1,24 @@
+{
+  "project_id": "proj_other",
+  "release_id": "6512350f61834f82a3bcbe46aa040ba5",
+  "c_commit": "empty_tree",
+  "b_version": "dtb_53d5c8fedf8d",
+  "scope_hash": "44951e87bf0c7c6586faedcddf07e19a1a062affe56b20ec8d9af46d04de2dfe",
+  "scope": [
+    "hive"
+  ],
+  "model_sha256": null,
+  "target_version": "0.3.0.dev0",
+  "validator": "apache/ossie@f215e7758e62353d44f76c88f92343f33fbce4eb validation/validate.py",
+  "datasets": 0,
+  "fields": 0,
+  "metrics": 0,
+  "relationships": 0,
+  "issues": [
+    {
+      "ref": "model",
+      "reason": "当前发布没有可导出的数据集"
+    }
+  ],
+  "compatible": false
+}

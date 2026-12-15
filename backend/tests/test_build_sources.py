@@ -93,7 +93,7 @@ def test_inaccessible_active_snapshot_is_not_an_empty_project(kb):
         compile_project(client)
 
 
-def test_physical_proofs_are_bound_to_delivery_and_unverified_join_is_absent(warehouse):
+def prepare_warehouse(warehouse):
     client, gateway, factory, root = warehouse
     docs = _air_docs()
     template = gateway.tables_rows[0]
@@ -131,6 +131,12 @@ def test_physical_proofs_are_bound_to_delivery_and_unverified_join_is_absent(war
             zone_c_git_root=client.app.state.settings.resolved_zone_c_git_root,
         )
     assert client.post(BASE + "/batches/" + batch["batch_id"] + "/confirm-import").is_success
+    return batch
+
+
+def test_physical_proofs_are_bound_to_delivery_and_unverified_join_is_absent(warehouse):
+    client, _, _, root = warehouse
+    batch = prepare_warehouse(warehouse)
     view = compile_project(client, "proj_dw")
     assert view["b_version"] == batch["batch_id"]
     assert view["templates"] == {"ontology": 3, "mapping": 1, "semantic": 2}

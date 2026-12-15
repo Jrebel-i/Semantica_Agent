@@ -115,9 +115,25 @@ function extractFieldErrors(data: unknown): ValidationFieldError[] {
     }));
 }
 
-export async function apiRequest<T>(
+export function apiRequest<T>(
   path: string,
   options: ApiRequestOptions = {},
+): Promise<ApiResult<T>> {
+  return request<T>(path, options);
+}
+
+export function requestZip(path: string, signal: AbortSignal): Promise<ApiResult<Blob>> {
+  const options = { headers: { Accept: 'application/zip, application/json' }, signal };
+  return request(path, options, async (response) => {
+    if (response.headers.get('Content-Type')?.split(';')[0] !== 'application/zip') return null;
+    return response.blob();
+  });
+}
+
+async function request<T>(
+  path: string,
+  options: ApiRequestOptions,
+  decode?: (response: Response) => Promise<T | null>,
 ): Promise<ApiResult<T>> {
   const {
     method = 'GET',
@@ -155,10 +171,18 @@ export async function apiRequest<T>(
     });
     const headerRequestId = response.headers.get('X-Request-Id');
     let parsed: ApiEnvelopeLike<T> | null = null;
-    try {
-      parsed = (await response.json()) as ApiEnvelopeLike<T>;
-    } catch {
-      parsed = null;
+    if (response.ok && decode) {
+      const data = await decode(response);
+      if (data !== null) {
+        return { kind: 'ok', ok: true, httpStatus: response.status, code: 'OK', message: '',
+          requestId: headerRequestId, data, fieldErrors: [] };
+      }
+    } else {
+      try {
+        parsed = (await response.json()) as ApiEnvelopeLike<T>;
+      } catch {
+        parsed = null;
+      }
     }
 
     if (!parsed || typeof parsed.code !== 'string') {

@@ -2,7 +2,7 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Query, Request, Response
 
 from semantica_agent.core.envelope import ApiEnvelope, make_envelope
 from semantica_agent.core.request_context import (
@@ -10,6 +10,7 @@ from semantica_agent.core.request_context import (
     get_request_id,
     get_trace_id,
 )
+from semantica_agent.modules.builds.views import current_for_export
 from semantica_agent.modules.iam.usecases import SessionData, resolve_authenticated_session
 from semantica_agent.modules.semantics.usecases import (
     CommitApprovedRevisionInput,
@@ -40,6 +41,7 @@ from semantica_agent.modules.semantics.usecases import (
     validate_zone_c_payload,
 )
 
+from . import ossie
 from .mapping_types import MappingChange, MappingLedger, MappingPreview
 
 router = APIRouter(tags=["zone-c-semantics"])
@@ -388,4 +390,45 @@ def preview_mapping_change(
         request_id=get_request_id(request),
         trace_id=get_trace_id(request),
         data=data,
+    )
+
+
+@router.get(
+    "/api/v1/knowledge/{project_id}/export/ossie",
+    response_model=ApiEnvelope[ossie.OssieReport],
+    responses={
+        200: {"content": {"application/zip": {"schema": {"type": "string", "format": "binary"}}}}
+    },
+)
+def export_ossie(
+    request: Request,
+    response: Response,
+    project_id: str,
+    preview: bool = False,
+    release_id: Annotated[str | None, Query(max_length=64)] = None,
+):
+    """Preview the current release or download its validated model and conversion report."""
+    actor = _require_actor(request)
+    state = request.app.state
+    view = current_for_export(
+        state.engine, state.settings, project_id, user_id=actor.user.user_id, expected=release_id
+    )
+    report, model = ossie.convert(view)
+    if preview:
+        response.headers["Cache-Control"] = "no-store"
+        return make_envelope(
+            code="OK",
+            message="success",
+            request_id=get_request_id(request),
+            trace_id=get_trace_id(request),
+            data=report,
+        )
+    filename = f"ossie-{project_id}-{view.release_id}.zip"
+    return Response(
+        ossie.archive(report, model),
+        media_type="application/zip",
+        headers={
+            "Cache-Control": "no-store",
+            "Content-Disposition": f'attachment; filename="{filename}"',
+        },
     )

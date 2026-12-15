@@ -17,10 +17,13 @@ WEB = ROOT / "web"
 
 # Include consumers with behavior that a direct import graph would miss (HTTP, jobs, etc.).
 BACKEND = {
-    "builds": "build* jobs migrations zone_b_publication zone_c_git_commit snapshot_*",
+    "builds": "ossie_export build* jobs migrations zone_b_publication zone_c_git_commit snapshot_*",
     "warehouse": "dtb_* zone_b_* lineage_regressions mapping_* multifile_revision_freeze build*",
     "documents": "document* snapshot_* snapshot_store multifile_revision_freeze zone_c_git_commit build*",
-    "semantics": "semantics mapping_* zone_c_git_commit multifile_revision_freeze snapshot_approval build*",
+    "semantics": (
+        "ossie_export semantics mapping_* zone_c_git_commit "
+        "multifile_revision_freeze snapshot_approval build*"
+    ),
     "distillation": "distillation_* multifile_revision_freeze zone_c_git_commit mapping_ledger build*",
     "workspace": "workspace personal_* model_gateway service_accounts credentials",
     "operations": "operations_* agent_runners_* personal_model_pool document_migration build*",
@@ -32,7 +35,7 @@ FRONTEND = {
     "build": "BuildFlow DtbPull WorkbenchShell RbacFlow",
     "dtbpull warehouse zoneb": "DtbPull ZoneB MappingLedger",
     "zonea documents": "ZoneA DistillationMultifile",
-    "zonec semantics mapping": "ZoneC MappingLedger DistillationGit",
+    "zonec semantics mapping": "ZoneC MappingLedger DistillationGit semanticsApi",
     "distillation": "Distillation MappingLedger",
     "personal usepersonal workspace askmodel credentials": "Personal AgentRunners",
     "agentrunners platformadmin operations": "AgentRunners PlatformAdmin PersonalSettings",
