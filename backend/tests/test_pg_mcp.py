@@ -85,7 +85,7 @@ def test_pg_metadata_reads_one_approved_record_and_loses_source_access(
 
     from test_build_diff import _next
     from test_dtb_pull import TEST_KEK, FakeDtbGatewayClient
-    from test_mcp_metadata import SALES, cli, task
+    from test_mcp_metadata import SALES, URL, task
     from test_zone_b_publication import BASE, CONFIG
 
     from semantica_agent.db.engine import create_session_factory
@@ -135,11 +135,20 @@ def test_pg_metadata_reads_one_approved_record_and_loses_source_access(
     inputs = _next((client, gateway, factory, settings.resolved_zone_a_snapshot_root / "zone_b"))
     data = store._build(project, overlay=inputs)
     write_candidate(builder, *data, lambda texts: [[1, 0] for _ in texts])
-    ask = cli(client)
-    assert ask("lookup_dim_values", keyword="华南")["isError"]
+    monkeypatch.setattr(
+        indexes, "open_embedder", lambda *args: lambda texts: [[1, 0] for _ in texts]
+    )
+    headers = initialize(client, account(client, project=pid)[0], URL)
+
+    def ask(tool, **args):
+        return call(client, headers, tool, URL, **args)
+
+    assert ask("search_knowledge", query=SALES, zones=["B"])["isError"]
+    assert "SEARCH_REQUIRED" in str(ask("lookup_dim_values", keyword="华南"))
     store._publish(project, *data)
     with Session(reader) as db, db.begin():
         db.merge(CurrentRelease(project_id=pid, release_id=data[1]))
+    assert not ask("search_knowledge", query=SALES, zones=["B"])["isError"]
     matches = ask("lookup_dim_values", keyword="华南")["structuredContent"]["matches"]
     assert matches == [
         dict(

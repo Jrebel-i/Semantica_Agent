@@ -15,6 +15,7 @@ from semantica_agent.modules.iam.models import AuthAuditLog
 from semantica_agent.modules.iam.usecases import _as_utc, _utc_now
 from semantica_agent.modules.jobs.usecases import run_claimed_job
 from semantica_agent.modules.mcp.router import authenticate
+from semantica_agent.modules.mcp.turn import HEADER as TURN_HEADER
 from semantica_agent.modules.projects.models import Project
 
 from . import execution, plans, result_store
@@ -30,7 +31,7 @@ def missing():
 
 def _session(request, pid):
     headers = request.headers
-    if "origin" in headers or len(headers.getlist("mcp-session-id")) != 1:
+    if TURN_HEADER in headers or "origin" in headers or len(headers.getlist("mcp-session-id")) != 1:
         raise AppError(status_code=403, code="CLI_SESSION_REQUIRED", message="需要原始 CLI 会话")
     actor = authenticate(request, pid, "knowledge_and_query")
     return actor, hashlib.sha256(headers["mcp-session-id"].encode()).hexdigest()

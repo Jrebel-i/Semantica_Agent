@@ -110,12 +110,16 @@ def _cell(value):
 
 
 def sample(state, pid, uid, table, options, request_id, authorize_actor, context=None):
+    from semantica_agent.modules.mcp.models import TurnSession
+
     from .sample_gateway import latest_partition_sql, resolve_latest, run_query
 
     engine = state.engine
     settings = state.settings
     deadline = time.monotonic() + min(settings.dtb_pull_deadline_seconds, 60)
-    actor_key = context.sa_id if context else None
+
+    web = isinstance(context, TurnSession)
+    actor_key = context.run_id if web else context.sa_id if context else None
     target = hashlib.sha256(f"{pid}:{table}".encode()).hexdigest()
 
     release = None
@@ -140,7 +144,7 @@ def sample(state, pid, uid, table, options, request_id, authorize_actor, context
     def access():
         actor = authorize_actor()
         if context:
-            if actor.owner_user_id != uid or actor.sa_id != actor_key:
+            if actor.owner_user_id != uid or (actor.run_id if web else actor.sa_id) != actor_key:
                 raise _denied()
         else:
             if actor.user.user_id != uid:
@@ -183,9 +187,7 @@ def sample(state, pid, uid, table, options, request_id, authorize_actor, context
             access()
             with Session(engine) as db:
                 if context:
-                    from semantica_agent.modules.mcp.models import McpSession
-
-                    active = db.get(McpSession, context.session_hash)
+                    active = db.get(type(context), context.session_hash)
                     if not active or active.revision != context.revision:
                         raise _denied()
                 project = db.get(Project, pid)

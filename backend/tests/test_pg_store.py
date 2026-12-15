@@ -553,7 +553,7 @@ def pg_warehouse(sandbox_pg, tmp_path, monkeypatch):
         yield client, gateway, factory, settings.resolved_zone_a_snapshot_root / "zone_b"
 
 
-def test_pg_worker_publishes_authorized_join_and_rechecks_quality(pg_warehouse):
+def test_pg_worker_publishes_authorized_join_and_rechecks_quality(pg_warehouse, monkeypatch):
     from test_build_incremental import submit
     from test_build_sources import prepare_warehouse
     from test_join_proofs import JOIN, METRIC, PID, approved, report
@@ -580,8 +580,13 @@ def test_pg_worker_publishes_authorized_join_and_rechecks_quality(pg_warehouse):
     from test_mcp_metadata import cli
     from test_query_grain import SQL
 
-    ask = cli(client)
-    args = dict(sql=SQL, dialect="Doris")
+    from semantica_agent.modules.builds import indexes
+
+    monkeypatch.setattr(
+        indexes, "open_embedder", lambda *args: lambda texts: [[1, 2, 3] for _ in texts]
+    )
+    ask = cli(client, query="安卓端 os_platform_code")
+    args = dict(sql=SQL + " AND d.os_platform_code = 'android'", dialect="Doris")
     assert ask("validate_sql", **args)["structuredContent"]["valid"]
     report(client, kind="sample")
     assert not ask("validate_sql", **args)["structuredContent"]["valid"]

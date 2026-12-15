@@ -6,8 +6,8 @@ from sqlalchemy import select
 from test_build_sources import prepare_warehouse
 from test_chat_sessions import data
 from test_join_proofs import approved, release, report
-from test_mcp_metadata import URL
-from test_project_mcp import ACCOUNTS, call, initialize
+from test_mcp_metadata import URL, search_warehouse
+from test_project_mcp import ACCOUNTS, call
 from test_query_grain import SQL
 from test_query_sample import KEY
 from test_zone_b_publication import warehouse as warehouse
@@ -17,7 +17,8 @@ from semantica_agent.modules.warehouse.gateway import PollQueryResult, SubmitQue
 
 PLANS = "/api/v1/chat/plans"
 PID = "?project_id=proj_dw"
-ARGS = dict(sql=SQL, dialect="Presto")
+QUESTION = "安卓端 os_platform_code"
+ARGS = dict(sql=SQL + " AND d.os_platform_code = 'android'", dialect="Presto")
 
 
 @pytest.fixture
@@ -48,7 +49,7 @@ def setup(warehouse, monkeypatch):
         "Authorization": "Bearer " + issued["client_secret"],
         "Accept": "application/json, text/event-stream",
     }
-    headers = initialize(client, token, URL)
+    headers = search_warehouse(client, token, QUESTION)
     monkeypatch.setattr(worker, "HttpDtbGatewayClient", lambda settings: gateway)
     calls = []
 
@@ -65,7 +66,9 @@ def setup(warehouse, monkeypatch):
     def invoke(name="execute_query", h=headers, **changes):
         return call(client, h, name, url=URL, **{**ARGS, **changes})
 
-    assert invoke("validate_sql")["structuredContent"]["valid"]
+    validated = invoke("validate_sql")
+    assert not validated["isError"], validated
+    assert validated["structuredContent"]["valid"]
     return client, headers, token, invoke, calls, factory
 
 
@@ -86,8 +89,8 @@ def test_owner_must_confirm_exact_session_and_plan_before_download(ready):
     client, h, token, ask, calls, factory = ready
     assert ask()["isError"] and not calls
     plan = confirm(client)
-    assert ask(sql=SQL + " LIMIT 1")["isError"] and ask(dialect="Doris")["isError"]
-    other = initialize(client, token, URL)
+    assert ask(sql=ARGS["sql"] + " LIMIT 1")["isError"] and ask(dialect="Doris")["isError"]
+    other = search_warehouse(client, token, QUESTION)
     assert ask(h=other)["isError"] and not calls
     result = ask()
     assert not result["isError"], result
@@ -199,7 +202,7 @@ def test_ambiguous_plan_id_never_grants_authority(ready):
     from semantica_agent.modules.query.plans import QueryPlan
 
     client, h, token, ask, calls, factory = ready
-    second = initialize(client, token, URL)
+    second = search_warehouse(client, token, QUESTION)
     assert ask("validate_sql", h=second)["structuredContent"]["valid"]
     with factory.begin() as db:
         one, two = db.scalars(select(QueryPlan)).all()

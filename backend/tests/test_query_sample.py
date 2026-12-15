@@ -5,8 +5,8 @@ import secrets
 from sqlalchemy import select
 from test_build_sources import prepare_warehouse
 from test_join_proofs import release
-from test_mcp_metadata import SALES, URL, cli
-from test_project_mcp import ACCOUNTS, call, initialize
+from test_mcp_metadata import SALES, URL, cli, search_warehouse
+from test_project_mcp import ACCOUNTS, call
 from test_zone_b_publication import warehouse as warehouse
 
 from semantica_agent.modules.iam.models import AuthAuditLog
@@ -95,13 +95,12 @@ def test_cli_personal_sample_needs_query_scope_and_disappears_after_unbinding(wa
         ),
     )
     assert issued.is_success, issued.text
-    headers = initialize(
+    headers = search_warehouse(
         client,
         {
             "Authorization": "Bearer " + issued.json()["data"]["client_secret"],
             "Accept": "application/json, text/event-stream",
         },
-        URL,
     )
 
     def sample():

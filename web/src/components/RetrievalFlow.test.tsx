@@ -308,3 +308,62 @@ it('retries an expired comparison on the current release while keeping the chose
   });
   expect(await screen.findByText('发布版本 · abcdef1234567890abcdef1234567890')).toBeVisible();
 });
+
+it('distinguishes three same-title documents by version and original lines when reading evidence', async () => {
+  const documents = [
+    ['doc_b49c8c4bd79146@ver_5c39bb3e2fb542 · sec_1 · L1–3', 'ver_5c39bb3e2fb542:sec_1:1:0', '初版'],
+    ['doc_bae80818554245@ver_873f9f7b047e4b · sec_1 · L1–5', 'ver_873f9f7b047e4b:sec_1:1:0', '例外\n例外条款。\n排除改签。'],
+    ['doc_10bc2fa98fb941@ver_fc57ff8777da44 · sec_1 · L1–4', 'ver_fc57ff8777da44:sec_1:1:0', '补充\n补充条款。'],
+  ];
+  const hits = documents.map(([source, ref, rule], index) => ({
+    ...doc, title: '# 订单口径', source, ref, supplemental: index > 0,
+    paths: index ? [documents[0][1] + ' → 有效订单 · 机票 · 运营订单 → ' + ref] : [],
+    snippet: '# 订单口径\n有效订单需已出票且非测试单。' + rule + '\n详见规则。',
+  }));
+  const fetch = vi.fn().mockResolvedValueOnce(results(hits, [], undefined, legacy));
+  for (const hit of hits) {
+    fetch.mockResolvedValueOnce(results([{ ...hit, evidence: hit.snippet }], [], undefined, legacy));
+  }
+  vi.stubGlobal('fetch', fetch);
+  const user = userEvent.setup();
+  render(view());
+  await user.type(screen.getByLabelText('检索内容'), '初版{Enter}');
+  const cards = await screen.findAllByRole('article');
+  expect(cards).toHaveLength(3);
+  for (const [index, [source, ref]] of documents.entries()) {
+    const card = within(cards[index]);
+    expect(card.getByText('document · ' + source)).toBeVisible();
+    expect(card.getByText(index ? /补充出处/ : /直接命中/)).toBeVisible();
+    await user.click(screen.getByRole('button', { name: '查看来源 · # 订单口径 · ' + source }));
+    expect((await card.findByRole('status')).textContent).toBe(hits[index].snippet);
+    expect(screen.getAllByRole('status')).toHaveLength(1);
+    expect(JSON.parse(fetch.mock.calls[index + 1][1].body)).toMatchObject({
+      query: '初版', backend: 'legacy', release_id: '1234567890abcdef1234567890abcdef', evidence_ref: ref,
+    });
+  }
+});
+
+it('keeps a newly opened source when the previous project returns the same anchor late', async () => {
+  let finish!: (response: Response) => void;
+  const late = new Promise<Response>(resolve => { finish = resolve; });
+  const release = 'abcdef1234567890abcdef1234567890';
+  const fetch = vi.fn().mockResolvedValueOnce(results([doc])).mockReturnValueOnce(late)
+    .mockResolvedValueOnce(results([doc], [], release))
+    .mockResolvedValueOnce(results([{ ...doc, evidence: '乙项目的退款规则' }], [], release));
+  vi.stubGlobal('fetch', fetch);
+  const user = userEvent.setup();
+  const { rerender } = render(view());
+  await submit(user);
+  await user.click(screen.getByRole('button', { name: /查看来源/ }));
+  expect(screen.getByText('正在读取原文…')).toBeVisible();
+  rerender(view('other'));
+  expect(fetch.mock.calls[1][1].signal.aborted).toBe(true);
+  await submit(user);
+  await user.click(screen.getByRole('button', { name: /查看来源/ }));
+  expect(await screen.findByText('乙项目的退款规则')).toBeVisible();
+  await act(async () => finish(results([{ ...doc, evidence: '甲项目的退款规则' }])));
+  expect(screen.getByText('乙项目的退款规则')).toBeVisible();
+  expect(screen.queryByText('甲项目的退款规则')).toBeNull();
+  expect(fetch.mock.calls[3][0]).toBe('/api/v1/retrieval/other/debug-search');
+  expect(JSON.parse(fetch.mock.calls[3][1].body)).toMatchObject({ release_id: release, evidence_ref: doc.ref });
+});

@@ -247,3 +247,13 @@ def test_audit_filters_cover_their_writers_and_settings():
             "tests/test_query_execution.py", "tests/test_query_results.py"} <= plan.backend
     assert "src/components/PlatformAdminFlow.test.tsx" in plan.web
     assert plan.contract and not plan.all_web
+
+
+def test_turn_tool_parity_and_sdk():
+    plan = select_tests(["backend/src/semantica_agent/modules/mcp/turn.py"])
+    assert {
+        "tests/test_mcp_sdk.py",
+        "tests/test_mcp_turn.py",
+        "tests/test_mcp_validation_parity.py",
+    } <= plan.backend
+    assert "tests/test_mcp_sdk.py" in select_tests(["backend/tests/mcp_sdk_client.py"]).backend

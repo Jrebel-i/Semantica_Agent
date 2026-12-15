@@ -11,9 +11,16 @@ TERMINALS = "hive.air_dw.dim_client_terminal"
 URL = "/mcp/proj_dw"
 
 
-def cli(client, suffix="cli"):
-    token, _ = account(client, suffix=suffix, project="proj_dw")
+def search_warehouse(client, token, query=SALES):
     headers = initialize(client, token, URL)
+    result = call(client, headers, url=URL, query=query, zones=["B", "C"])
+    assert not result["isError"], result
+    return headers
+
+
+def cli(client, suffix="cli", *, query=SALES):
+    token, _ = account(client, suffix=suffix, project="proj_dw")
+    headers = search_warehouse(client, token, query)
     return lambda tool, **params: call(client, headers, tool, url=URL, **params)
 
 
@@ -55,7 +62,7 @@ def test_dimension_binding_is_dataset_specific_and_sa_revocation_invalidates_it(
     release(warehouse)
     calls = len(gateway.submit_calls)
     h, sa = account(client, project="proj_dw")
-    headers = initialize(client, h, URL)
+    headers = search_warehouse(client, h)
 
     def lookup(**args):
         return call(client, headers, "lookup_dim_values", url=URL, **args)

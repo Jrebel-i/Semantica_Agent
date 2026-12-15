@@ -100,6 +100,8 @@ def test_warehouse_requires_the_selected_binding_and_invalidates_the_old_plan(wa
     url = "/mcp/proj_dw"
     h = initialize(client, account(client, project="proj_dw")[0], url)
 
+    assert not call(client, h, url=url, query=SALES, zones=["B", "C"])["isError"]
+
     def validate(field):
         sql = f"SELECT {field} FROM {SALES} WHERE {PERIOD}"
         return call(client, h, "validate_sql", url, sql=sql, dialect="Doris")

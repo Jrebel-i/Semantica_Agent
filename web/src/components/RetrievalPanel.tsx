@@ -192,7 +192,9 @@ export function RetrievalPanel({ project, onUnauthorized }: {
               <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line)] pt-2 text-[13px]">
                 <span>得分 {formatScore(hit.score)} · 重排分 {formatScore(hit.rerank_score)}</span>
                 <button className="font-semibold text-[var(--accent)] hover:underline"
-                  aria-label={'查看来源 · ' + hit.title}
+                  aria-label={results.hits.some(other => other !== hit && other.title === hit.title)
+                    ? '查看来源 · ' + hit.title + ' · ' + hit.source
+                    : '查看来源 · ' + hit.title}
                   onClick={() => void request({
                     ...results.request, release_id: results.release_id,
                     backend: results.storage_backend, evidence_ref: hit.ref,

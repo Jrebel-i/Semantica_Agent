@@ -321,3 +321,47 @@ def test_multiple_roles_need_clarification_but_knowledge_only_never_exposes_colu
     assert not ambiguities("机场", nodes, evidence, False)
     nodes["出发"]["sql_eligible"] = False
     assert not ambiguities("机场", nodes, evidence, True)
+
+
+def test_every_followup_needs_a_successful_search_in_this_session(warehouse):
+    from test_build_sources import prepare_warehouse
+    from test_join_proofs import release
+    from test_mcp_metadata import SALES, URL
+
+    client = warehouse[0]
+    prepare_warehouse(warehouse)
+    release(warehouse)
+    token, _ = account(client, project="proj_dw")
+    h = initialize(client, token, URL)
+
+    def ask(name, **args):
+        return call(client, h, name, URL, **args)
+
+    options = [dict(key=k, title=k, description=k, evidence_ref=k) for k in ("甲", "乙")]
+    query = dict(sql="SELECT 1", dialect="Doris")
+    gap = dict(user_question="订单", missing_concepts=["订单"], searched_scope="A")
+    followups = {
+        "read_knowledge_doc": dict(zone="A", path="quick_base/orders.md"),
+        "describe_tables": dict(table_fqns=[SALES]),
+        "trace_lineage": dict(table_fqn=SALES),
+        "lookup_dim_values": dict(keyword="安卓"),
+        "sample_table_data": dict(table_fqn=SALES),
+        "request_clarification": dict(question="口径", options=options),
+        "validate_sql": query,
+        "execute_query": query,
+        "report_knowledge_gap": gap,
+    }
+    unknown = rpc(client, h, "tools/call", dict(name="unknown"), url=URL)
+    assert unknown.json()["error"]["code"] == -32602
+    assert "INVALID_TOOL_ARGUMENTS" in str(ask("describe_tables", table_fqns=[]))
+    assert "INVALID_QUERY" in str(ask("search_knowledge", query=" "))
+    for tool, args in followups.items():
+        blocked = ask(tool, **args)
+        assert blocked["isError"] and "SEARCH_REQUIRED" in blocked["content"][0]["text"], tool
+
+    empty = ask("search_knowledge", query="尚无已审工单", zones=["TICKETS"])
+    assert empty["structuredContent"]["similar_tickets"] == []
+    assert "QUERY_PLAN_STALE" in str(ask("validate_sql", **query))
+    assert not ask("describe_tables", table_fqns=[SALES])["isError"]
+    fresh = initialize(client, token, URL)
+    assert "SEARCH_REQUIRED" in str(call(client, fresh, "validate_sql", URL, **query))

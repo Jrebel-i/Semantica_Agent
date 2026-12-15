@@ -9,6 +9,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm.exc import StaleDataError
 
 from semantica_agent.core.errors import AppError
@@ -16,7 +17,8 @@ from semantica_agent.core.request_context import extract_bearer_token
 from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.workspace.service_accounts import verify_mcp_service_account_token
 
-from .models import McpSession
+from . import turn
+from .models import McpSession, TurnSession
 
 router = APIRouter(include_in_schema=False)
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")
@@ -39,6 +41,8 @@ def result(rid, data, headers=None):
 def authenticate(request, project_id, scope="knowledge_read"):
     if project_id != project_id.strip() or len(request.headers.getlist("authorization")) != 1:
         raise AppError(status_code=401, code="MCP_SA_INVALID", message="需要项目凭据")
+    if turn.HEADER in request.headers:
+        return turn.authorize(request, project_id, scope)
     return verify_mcp_service_account_token(
         request.app.state.engine,
         project_id=project_id,
@@ -67,7 +71,7 @@ def unique_object(pairs):
     return obj
 
 
-def initialize(session, actor, params, rid):
+def initialize(session, actor, params, rid, request):
     requested = params.get("protocolVersion")
     client = params.get("clientInfo")
     if (
@@ -79,18 +83,38 @@ def initialize(session, actor, params, rid):
         return error(-32602, "Invalid initialize params", 200, rid)
     version = requested if requested in VERSIONS else VERSIONS[0]
     token = secrets.token_urlsafe(32)
-    session.add(
-        McpSession(
-            session_hash=hashlib.sha256(token.encode()).hexdigest(),
-            sa_id=actor.sa_id,
-            user_id=actor.owner_user_id,
-            project_id=actor.project_id,
-            initialized=False,
-            protocol=version,
-            evidence={},
-        )
+    common = dict(
+        session_hash=hashlib.sha256(token.encode()).hexdigest(),
+        user_id=actor.owner_user_id,
+        project_id=actor.project_id,
+        initialized=False,
+        protocol=version,
+        evidence={},
     )
-    session.commit()
+    if isinstance(actor, turn.TurnActor):
+        ctx = TurnSession(
+            **common,
+            run_id=actor.run_id,
+            grant_hash=actor.grant_hash,
+            release_id=actor.release_id,
+            backend=actor.backend,
+        )
+        turn.check(session, request, ctx)
+        if session.scalar(
+            select(TurnSession.session_hash).where(
+                TurnSession.run_id == actor.run_id, TurnSession.grant_hash == actor.grant_hash
+            )
+        ):
+            return error(-32002, "Session already initialized", 409, rid)
+    else:
+        ctx = McpSession(**common, sa_id=actor.sa_id)
+    session.add(ctx)
+    try:
+        session.commit()
+    except IntegrityError:
+        if isinstance(ctx, TurnSession):
+            return error(-32002, "Session changed", 409, rid)
+        raise
     return result(
         rid,
         dict(
@@ -104,7 +128,7 @@ def initialize(session, actor, params, rid):
 
 @router.api_route("/mcp/{project_id}", methods=["POST", "GET", "DELETE"])
 def mcp(project_id: str, request: Request, raw: Annotated[bytes | None, Depends(body)]):
-    # This CLI-only endpoint never accepts browser origins or cookies for authentication.
+    # Both CLI and Web runner requests are server-side.
     if "origin" in request.headers:
         return error(-32600, "Origin denied", 403)
     try:
@@ -159,15 +183,21 @@ def dispatch(request, raw, actor):
     sid = request.headers.get("mcp-session-id")
     with create_session_factory(request.app.state.engine)() as session:
         if method == "initialize" and sid is None:
-            return initialize(session, actor, params, rid)
+            return initialize(session, actor, params, rid, request)
         if not sid or len(request.headers.getlist("mcp-session-id")) != 1:
             return error(-32600, "Session required")
+        model = TurnSession if isinstance(actor, turn.TurnActor) else McpSession
+        identity = (
+            (TurnSession.run_id == actor.run_id, TurnSession.grant_hash == actor.grant_hash)
+            if model is TurnSession
+            else (McpSession.sa_id == actor.sa_id,)
+        )
         context = session.scalar(
-            select(McpSession).where(
-                McpSession.session_hash == hashlib.sha256(sid.encode()).hexdigest(),
-                McpSession.sa_id == actor.sa_id,
-                McpSession.project_id == actor.project_id,
-                McpSession.user_id == actor.owner_user_id,
+            select(model).where(
+                model.session_hash == hashlib.sha256(sid.encode()).hexdigest(),
+                *identity,
+                model.project_id == actor.project_id,
+                model.user_id == actor.owner_user_id,
             )
         )
         if not context:
@@ -186,11 +216,15 @@ def dispatch(request, raw, actor):
 
             # Match search and clarification writes: session precedes the plan slot.
             context = session.get(
-                McpSession, context.session_hash, with_for_update=True, populate_existing=True
+                model, context.session_hash, with_for_update=True, populate_existing=True
             )
             if not context:
                 return error(-32001, "Session not found", 404, rid)
-            files = check_session_deletion(session, context.session_hash, cli=True)
+            files = (
+                check_session_deletion(session, context.session_hash, cli=True)
+                if model is McpSession
+                else []
+            )
             session.delete(context)
             session.commit()
             if files:
@@ -237,6 +271,7 @@ def call_tool(request, session, context, actor, rid, params, tool):
 
     from . import evidence, metadata
 
+    web = isinstance(context, TurnSession)
     name = tool["name"]
     args = params.get("arguments", {})
     schema = tool["inputSchema"]
@@ -254,7 +289,16 @@ def call_tool(request, session, context, actor, rid, params, tool):
         or (name == "lookup_dim_values" and ("table_fqn" in args or "column_name" in args))
     ):
         return tool_result(rid, "PROJECT_NO_WAREHOUSE_ZONE", True)
+    if name != "search_knowledge" and (
+        not context.searched_release or context.searched_release != context.release_id
+    ):
+        return tool_result(rid, "SEARCH_REQUIRED · 请先在本会话调用 search_knowledge", True)
     if name == "execute_query":
+        # A live turn cannot also be a completed, user-confirmed Web message.
+        if web:
+            return tool_result(
+                rid, "QUERY_CONFIRMATION_REQUIRED · 请在工作台核对本轮 SQL 后本人确认", True
+            )
         from semantica_agent.modules.query.cli_execution import execute
 
         session.rollback()
@@ -271,9 +315,19 @@ def call_tool(request, session, context, actor, rid, params, tool):
         from .clarifications import submit
 
         try:
-            data = submit(request.app.state, session, context, args)
+            data = (
+                turn.clarify(request, session, context, args)
+                if web
+                else submit(request.app.state, session, context, args)
+            )
             session.commit()
-            return tool_result(rid, data, notice="请本人登录工作台处理，再于同一会话重放请求。")
+            return tool_result(
+                rid,
+                data,
+                notice="请本人在工作台选择后继续。"
+                if web
+                else "请本人登录工作台处理，再于同一会话重放请求。",
+            )
         except AppError as exc:
             session.rollback()
             return tool_result(rid, exc.code + " · 请核对本会话已检索的口径与出处", True)
@@ -283,13 +337,20 @@ def call_tool(request, session, context, actor, rid, params, tool):
 
         try:
             # Replays do not mutate search state. Keep the session live through registration.
+            if web:
+                run = turn.check(session, request, context)
+                from semantica_agent.modules.query.plans import QueryPlan, web_slot
+
+                if session.get(QueryPlan, web_slot(run.session_id, run.message_id)):
+                    return tool_result(rid, "QUERY_ALREADY_VALIDATED", True)
+            model = type(context)
             active = session.scalar(
-                select(McpSession)
+                select(model)
                 .execution_options(populate_existing=True)
                 .where(
-                    McpSession.session_hash == context.session_hash,
-                    McpSession.release_id == context.release_id,
-                    McpSession.searched_release == context.searched_release,
+                    model.session_hash == context.session_hash,
+                    model.release_id == context.release_id,
+                    model.searched_release == context.searched_release,
                 )
                 .with_for_update()
             )
@@ -304,7 +365,9 @@ def call_tool(request, session, context, actor, rid, params, tool):
                     permission="ask:chat",
                 )
             data = gap(session, context, args)
-            if not (context.decision or {}).get("gap_id"):
+            if web:
+                turn.finish_gap(session, run, data)
+            elif not (context.decision or {}).get("gap_id"):
                 invalidate_cli(session, context)
                 context.decision = {"gap_id": data["gap_id"]}
                 context.active_clarification = None
@@ -349,7 +412,8 @@ def call_tool(request, session, context, actor, rid, params, tool):
         elif name == "validate_sql":
             from semantica_agent.modules.query.plans import cli_validation, require_active
 
-            data, plan = cli_validation(request.app.state, context, args)
+            validate = turn.validation if web else cli_validation
+            data, plan = validate(request.app.state, context, args)
             notice = "仅静态校验，未执行查询。计划绑定当前会话与发布。"
         elif name in metadata.TOOLS:
             data, notice = metadata.query(
@@ -364,7 +428,10 @@ def call_tool(request, session, context, actor, rid, params, tool):
         return tool_result(rid, exc.code + " · 证据不可用，请核对条件或重新检索", True)
     except (ValueError, KeyError, TypeError, OSError, IndexError):
         return tool_result(rid, "EVIDENCE_UNAVAILABLE", True)
-    authenticate(request, actor.project_id)
+    if web:
+        turn.check(session, request, context)
+    else:
+        authenticate(request, actor.project_id)
     if context.backend == "postgresql":
         pin_release(
             session, context.user_id, context.project_id, context.release_id, permission="ask:chat"
@@ -372,7 +439,7 @@ def call_tool(request, session, context, actor, rid, params, tool):
     # Optimistic lock rejects a concurrent close or an incompatible first-search winner.
     context.revision += 1
     session.add(context)
-    if name == "search_knowledge" and previous != context.decision:
+    if not web and name == "search_knowledge" and previous != context.decision:
         from semantica_agent.modules.query.plans import invalidate_cli
 
         session.flush()
@@ -380,7 +447,8 @@ def call_tool(request, session, context, actor, rid, params, tool):
     if name == "validate_sql":
         session.flush()
         require_active(session, plan)
-        session.add(plan)
+        if not web:
+            session.add(plan)
     session.commit()
     response = tool_result(rid, data, notice=notice)
     if name == "sample_table_data":

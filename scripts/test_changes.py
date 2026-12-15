@@ -18,9 +18,9 @@ WEB = ROOT / "web"
 # Include consumers with behavior that a direct import graph would miss (HTTP, jobs, etc.).
 BACKEND = {
     "projects": "operations_audit* projects project_pg postgres_projects pg_* migrations auth rbac build* retrieval*",
-    "query": "operations_audit result_analysis analyze_result cli_execution* result_input confirmation_scope jobs sql_history eval_gold cli_clarifications chat_clarifications chat_choices sample_* query_* project_mcp pg_mcp join_proofs chat_sessions",
+    "query": "mcp_validation_parity operations_audit result_analysis analyze_result cli_execution* result_input confirmation_scope jobs sql_history eval_gold cli_clarifications chat_clarifications chat_choices sample_* query_* project_mcp pg_mcp join_proofs chat_sessions",
     "mcp": (
-        "cli_execution* cli_clarifications chat_clarifications chat_choices ticket* feedback* query_* project_mcp mcp_metadata pg_mcp pg_retention service_accounts "
+        "mcp_* cli_execution* cli_clarifications chat_clarifications chat_choices ticket* feedback* query_* project_mcp mcp_metadata pg_mcp pg_retention service_accounts "
         "retrieval* build_sources spa_deeplinks"
     ),
     "retrieval": "project_mcp pg_* retrieval* build* snapshot_*",
@@ -45,7 +45,7 @@ BACKEND = {
         "multifile_revision_freeze zone_c_git_commit "
         "mapping_ledger build*"
     ),
-    "chat": "result_analysis analyze_result query_results query_execution* confirmation_scope cli_clarifications runner_turns claude_cli codex_cli cli_bridge chat* ticket* feedback* personal_* model_gateway migrations",
+    "chat": "mcp_turn mcp_validation_parity result_analysis analyze_result query_results query_execution* confirmation_scope cli_clarifications runner_turns claude_cli codex_cli cli_bridge chat* ticket* feedback* personal_* model_gateway migrations",
     "evaluation": "eval_* ticket* chat_runs chat_pg project_mcp pg_mcp query_plans migrations",
     "workspace": "chat* workspace personal_* model_gateway service_accounts credentials",
     "operations": "traces rbac query_execution query_results runner_turns operations_* agent_runners_* personal_model_pool document_migration build*",
@@ -94,6 +94,8 @@ def select_tests(paths):
         path = Path(name)
         if name in CONTRACT:
             plan.contract = True
+        elif name=="backend/tests/mcp_sdk_client.py":
+            plan.backend.add("tests/test_mcp_sdk.py")
         elif name.startswith("backend/tests/test_") and (ROOT / path).is_file():
             plan.reasons.add("改动的后端用例")
             plan.backend.add(str(path.relative_to("backend")))
