@@ -258,6 +258,9 @@ def test_gateway_checks_active_build_and_turn_on_each_admission(monkeypatch):
         enabled=True,
         readiness_status="ready",
         handshake_verified=True,
+        protocol_capabilities_json=json.dumps(
+            dict(streaming=True, mcp_http=True, tool_cancel=True)
+        ),
         active_version="0.52.3",
         npm_package="@mariozechner/pi-coding-agent",
         protocol_family="pi_rpc",

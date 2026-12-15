@@ -4,7 +4,7 @@ import { useChatSessions } from './ChatSessions';
 import { Link } from 'react-router-dom';
 import { buildWorkbenchPath } from '../lib/routes';
 import { ModelFeedback } from './PersonalModelsPanel';
-import type { PersonalModels } from './usePersonalModels';
+import { resolvePersonalModel, type PersonalModels } from './usePersonalModels';
 
 const control = 'min-w-0 max-w-full rounded-lg border border-[var(--line)] bg-[var(--sheet)] px-2 py-1.5 disabled:opacity-60';
 
@@ -31,13 +31,7 @@ export function useAskDraft(models: PersonalModels) {
   },[onUnauthorized,runs.skillRevision]);
   const selected = draft.skills ?? [];
   const staleSkills = selected.some(s=>!skills.some(row=>row.skill_id===s.skill_id && row.version===s.version));
-  const runners = models.pool?.bound ? models.pool.runners : [];
-  const runner = draft.agent ? runners.find((item) => item.agent_id === draft.agent) : runners[0];
-  const options = runner?.models.filter((item) => runner.selected_model_ids.includes(item.model_id)) ?? [];
-  const model = draft.model ? options.find((item) => item.model_id === draft.model) : options[0];
-  const levels = model?.thinking_levels ?? [];
-  const staleLevel = !!model && !!draft.level && !levels.includes(draft.level);
-  const level = staleLevel ? undefined : draft.level ?? levels[0];
+  const { runners, runner, options, model, levels, staleLevel, level } = resolvePersonalModel(models, draft);
   const blockedImage = attachments.items.some(a=>a.media_type==='image/png') && !model?.vision_supported;
   const ready = !!model && !staleLevel && !blockedImage && !models.pending;
 

@@ -61,6 +61,57 @@ describe('AgentRunnersModelsFlow integration (S13.2 & S13-A2)', () => {
     vi.unstubAllGlobals();
   });
 
+  it('registers only package metadata and distinguishes enabled, verified, and disabled runners',async()=>{
+    const user=userEvent.setup();
+    const calls:unknown[]=[];
+    const row={agent_id:'claude',display_name:'Claude Code',npm_package:'@anthropic-ai/claude-code',
+      protocol_family:'anthropic_claude',enabled:false,builtin:true,version:1,
+      pinned_version:'1.0.0',default_models:['sonnet#claude'],candidate_status:'unverified',
+      readiness_status:'unverified',selectable:false,handshake_verified:false};
+    vi.stubGlobal('fetch',vi.fn(async(path:string,init:RequestInit)=>{
+      const ok=(data:unknown)=>jsonResponse({code:'OK',message:'ok',request_id:'r',data});
+      if(path.endsWith('/auth/session')) return adminSessionResponse();
+      if(path.endsWith('/platform-sk')) return ok({bound:false,version:1,approved_base_urls:[],base_url:''});
+      if(path.endsWith('/agent-runners') && init.method==='GET') return ok({items:[
+        row,{...row,agent_id:'codex',display_name:'Codex',npm_package:'@openai/codex',protocol_family:'openai_codex'},
+      ],selectable_count:0,platform_config_version:1});
+      if(path.endsWith('/agent-runners/claude/verify')){
+        return ok({runner:{...row,version:2,candidate_status:'ready',readiness_status:'ready',
+          active_version:'1.0.0',handshake_verified:true},verification_status:'ready',startup_ok:true,handshake_ok:true});
+      }
+      if(path.endsWith('/agent-runners') && init.method==='POST'){
+        const data=JSON.parse(String(init.body));
+        calls.push(data);
+        return ok({...row,...data,builtin:false});
+      }
+      return ok({items:[],total:0});
+    }));
+    render(<App/>);
+    await user.click(await screen.findByTestId('tab-gov-platform'));
+    expect(await screen.findByTestId('runner-card-claude')).toHaveTextContent('anthropic_claude');
+    expect(screen.getByTestId('runner-card-codex')).toHaveTextContent('openai_codex');
+    await user.click(screen.getByTestId('btn-open-verify-claude'));
+    await user.click(screen.getByTestId('btn-submit-verify-runner'));
+    expect(await screen.findByText(/已通过启动与协议握手，仍处于禁用状态/)).toBeVisible();
+    expect(screen.getByTestId('runner-selectable-claude')).toHaveTextContent('已禁用');
+    await user.click(screen.getByTestId('btn-open-register-runner'));
+    await user.type(screen.getByTestId('input-reg-runner-id'),'team');
+    await user.type(screen.getByTestId('input-reg-runner-name'),'Team');
+    await user.selectOptions(screen.getByTestId('select-reg-runner-proto'),'openai_codex');
+    const pkg=screen.getByTestId('input-reg-runner-pkg');
+    await user.type(pkg,'npm run team');
+    await user.click(screen.getByTestId('btn-submit-register-runner'));
+    expect(screen.getByTestId('reg-runner-error')).toHaveTextContent('NPM 包名');
+    expect(calls).toEqual([]);
+    await user.clear(pkg);
+    await user.type(pkg,'@acme/team');
+    await user.type(screen.getByTestId('input-reg-runner-models'),'team#codex');
+    await user.click(screen.getByTestId('btn-submit-register-runner'));
+    expect(await screen.findByTestId('runner-card-team')).toHaveTextContent('未就绪不可选');
+    expect(calls).toEqual([{agent_id:'team',display_name:'Team',npm_package:'@acme/team',
+      protocol_family:'openai_codex',default_models:['team#codex'],pinned_version:'0.1.0',candidate_image_digest:null,enabled:true}]);
+  });
+
   it('verifies pi runner readiness, shows unknown on probe timeout, and keeps user model selection isolated from late probe responses', async () => {
     const user = userEvent.setup();
     const validDigest = 'sha256:' + 'a'.repeat(64);
@@ -287,6 +338,9 @@ describe('AgentRunnersModelsFlow integration (S13.2 & S13-A2)', () => {
       expect(screen.getByTestId('runner-diagnostic-pi')).toHaveTextContent('Candidate handshake failed');
     });
     expect(screen.getByTestId('runner-active-version-pi')).toHaveTextContent('0.52.3');
+
+    expect(screen.getByTestId('runner-card-pi')).toHaveTextContent('候选版本 0.53.0 · 验证失败');
+    expect(screen.getByTestId('runner-card-pi')).toHaveTextContent('仍使用 0.52.3');
 
     // S13-A2: Start probing model-slow, immediately switch input to model-fast, probe timeout model-fast,
     // then resolve model-slow late -> selection MUST remain model-fast while both measurements are recorded accurately!

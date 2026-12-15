@@ -143,3 +143,9 @@ def test_ticket_changes_cover_recall_and_chat():
     assert not plan.all_web and not plan.all_backend and plan.parallel
     assert {"tests/test_tickets.py", "tests/test_ticket_recall.py", "tests/test_chat_pg.py"} <= plan.backend
     assert "src/components/TicketFlow.test.tsx" in plan.web
+
+
+def test_runner_bridges_follow_chat_changes():
+    plan = select_tests(["backend/src/semantica_agent/modules/chat/sandbox.py"])
+    for name in ("runner_turns", "cli_bridge", "codex_cli", "claude_cli"):
+        assert f"tests/test_{name}.py" in plan.backend

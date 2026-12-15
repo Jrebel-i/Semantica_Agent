@@ -71,3 +71,17 @@ export function usePersonalModels(
 }
 
 export type PersonalModels = ReturnType<typeof usePersonalModels>;
+
+export function resolvePersonalModel(
+  models: PersonalModels,
+  draft: { agent?: string; model?: string; level?: string },
+) {
+  const runners = models.pool?.bound ? models.pool.runners : [];
+  const runner = draft.agent ? runners.find((item) => item.agent_id === draft.agent) : runners[0];
+  const options = runner?.models.filter((item) => runner.selected_model_ids.includes(item.model_id)) ?? [];
+  const model = draft.model ? options.find((item) => item.model_id === draft.model) : options[0];
+  const levels = model?.thinking_levels ?? [];
+  const staleLevel = !!model && !!draft.level && !levels.includes(draft.level);
+  const level = staleLevel ? undefined : draft.level ?? levels[0];
+  return { runners, runner, options, model, levels, staleLevel, level };
+}

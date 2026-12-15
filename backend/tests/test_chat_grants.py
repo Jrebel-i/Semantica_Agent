@@ -110,6 +110,7 @@ def test_rechecks_login_owner_project_permission_and_run_state(chat):
             (ChatSession, "agent_runner", "codex"),
             (ChatSession, "thinking_level", "high"),
             (ChatRun, "release_id", "new"),
+            (ChatRun, "runner_build", {"image_digest": "changed"}),
             (Project, "status", "archived"),
             (IamRole, "enabled", False),
             (AuthSession, "revoked_at", datetime.now(UTC)),

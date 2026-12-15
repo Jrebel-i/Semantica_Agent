@@ -177,6 +177,40 @@ def _seed_user(
     return {"Authorization": f"Bearer {tok}"}
 
 
+def runner_catalog():
+    from semantica_agent.config import ChatSandboxSettings, RunnerImage
+
+    def build(agent, package, version, family, digest):
+        return RunnerImage(
+            agent_id=agent,
+            npm_package=package,
+            pinned_version=version,
+            protocol_family=family,
+            image="test/" + agent + "@" + digest,
+        )
+
+    return ChatSandboxSettings(
+        context="fixture",
+        namespace="sessions",
+        app_namespace="app",
+        image="test/pi@" + DIGEST_PI_V1,
+        runner_images=[
+            build("pi", "@mariozechner/pi-coding-agent", "0.53.0", "pi_rpc", DIGEST_PI_V2_BAD),
+            build("pi", "@mariozechner/pi-coding-agent", "0.53.1", "pi_rpc", DIGEST_PI_V2_GOOD),
+            build("pi", "@mariozechner/pi-coding-agent", "0.54.0", "pi_rpc", DIGEST_CUSTOM_V1),
+            build("team", "@team/agent", "1.0.0", "pi_rpc", "sha256:" + "3" * 64),
+            build(
+                "claude",
+                "@anthropic-ai/claude-code",
+                "1.0.24",
+                "anthropic_claude",
+                "sha256:" + "1" * 64,
+            ),
+            build("codex", "@openai/codex", "0.19.0", "openai_codex", "sha256:" + "2" * 64),
+        ],
+    )
+
+
 def _setup_app(
     migrated_settings_factory: Callable[..., tuple[Settings, Path]],
     *,
@@ -188,6 +222,7 @@ def _setup_app(
             "credential_master_keys": TEST_KEK,
             "credential_active_key_version": "v1",
             "model_capability_stale_seconds": stale_seconds,
+            "chat_sandbox": runner_catalog(),
         }
     )
     engine = create_db_engine(settings.database_url)

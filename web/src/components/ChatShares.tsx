@@ -1,5 +1,5 @@
 import {Link, useNavigate} from 'react-router-dom';
-import type {PersonalModels} from './usePersonalModels';
+import {resolvePersonalModel, type PersonalModels} from './usePersonalModels';
 import type {ProjectItem} from '../lib/projectsApi';
 import {apiRequest, RequestGenerationGuard} from '../lib/apiClient';
 import {useEffect, useState, useRef} from 'react';
@@ -220,8 +220,7 @@ function CloneForm({project,models,share,invalidate}:CloneProps & {share:Share; 
   const navigate = useNavigate();
   const {remember,onUnauthorized} = useChatSessions();
   const guard = useRef(new RequestGenerationGuard());
-  const [selected,setSelected] = useState('');
-  const [level,setLevel] = useState('');
+  const [choice,setChoice] = useState<{agent?:string;model?:string;level?:string}>({});
   const [dialect,setDialect] = useState(project.default_dialect ?? 'Doris');
   const [cloning,setCloning] = useState(false);
   const [error,setError] = useState('');
@@ -229,21 +228,18 @@ function CloneForm({project,models,share,invalidate}:CloneProps & {share:Share; 
     const requests = guard.current;
     return ()=>requests.abort();
   },[]);
-  const pi = models.pool?.bound && models.pool.runners.find(r=>r.agent_id==='pi');
-  const options = pi ? pi.models.filter(m=>pi.selected_model_ids.includes(m.model_id)) : [];
-  const model = selected ? options.find(m=>m.model_id===selected) : options[0];
-  const levels = model?.thinking_levels ?? [];
+  const {runners,runner,options,model,levels,level,staleLevel} = resolvePersonalModel(models,choice);
   const projectId = project.project_id;
   const warehouse = project.type==='warehouse';
 
   async function clone() {
-    if (!model || cloning || models.pending) return;
+    if (!runner || !model || staleLevel || cloning || models.pending) return;
     if (Date.parse(share.expires_at)<=Date.now()) return invalidate();
     const {signal} = guard.current.next();
     setCloning(true);
     setError('');
     const body:components['schemas']['ChatConfiguration'] = {
-      agent_runner:'pi',model_id:model.model_id,thinking_level:level || levels[0],...(warehouse && {dialect}),
+      agent_runner:runner.agent_id,model_id:model.model_id,thinking_level:level,...(warehouse && {dialect}),
     };
     const result = await apiRequest<components['schemas']['ChatSessionItem']>(sharePath(projectId,share.share_id,true),{
       method:'POST',body,signal,onUnauthorized,cache:'no-store',
@@ -263,19 +259,30 @@ function CloneForm({project,models,share,invalidate}:CloneProps & {share:Share; 
 
   return <div className="space-y-3 border-t border-[var(--line)] pt-4">
     <p>克隆后可在自己的会话中继续追问。仅复制摘要，使用本人的模型与权限。</p>
-    {!options.length ? <p>{models.pending?'正在读取个人配置…':'请先绑定个人模型密钥并为 pi 选择模型。'}
+    {!runners.length ? <p>{models.pending?'正在读取个人配置…':'暂无可用运行器，请检查个人模型配置。'}
       <Link className="ml-2 text-[var(--accent)] underline" to={buildWorkbenchPath({projectId,view:'settings'})}>问数设置</Link>
     </p> : <fieldset disabled={cloning || !!models.pending} className="flex min-w-0 flex-wrap items-center gap-2">
-      <span>pi</span>
-      <select className={control} aria-label="克隆问数模型" value={model?.model_id ?? ''}
-        onChange={event=>{setSelected(event.target.value);setLevel('');}}>
+      <select className={control} aria-label="克隆运行器" value={runner?.agent_id ?? ''}
+        onChange={e=>setChoice({agent:e.target.value})}>
+        {!runner && <option value="" disabled>运行器已停用，请重选</option>}
+        {runners.map(r=><option key={r.agent_id} value={r.agent_id}>{r.display_name}</option>)}
+      </select>
+      <select className={control} aria-label="克隆问数模型" value={model?.model_id ?? ''} disabled={!options.length}
+        onChange={e=>setChoice({agent:runner?.agent_id,model:e.target.value})}>
+        {!model && <option value="" disabled>{options.length?'模型已不可用，请重选':'未选模型'}</option>}
         {options.map(option=><option key={option.model_id}>{option.model_id}</option>)}
       </select>
-      {!!levels.length && <select className={control} aria-label="克隆思考档位" value={level||levels[0]}
-        onChange={e=>setLevel(e.target.value)}>{levels.map(value=><option key={value}>{value}</option>)}</select>}
+      {!options.length && <Link className="text-[var(--accent)] underline"
+        to={buildWorkbenchPath({projectId,view:'settings'})} state={{modelAgent:runner?.agent_id}}>模型偏好</Link>}
+      {!!levels.length && <select className={control} aria-label="克隆思考档位" value={level ?? ''}
+        onChange={e=>setChoice({agent:runner?.agent_id,model:model?.model_id,level:e.target.value})}>
+        {staleLevel && <option value="" disabled>原档位已不可用，请重选</option>}
+        {levels.map(value=><option key={value}>{value}</option>)}
+      </select>}
+      {staleLevel && !levels.length && <button className={control} onClick={()=>setChoice({...choice,level:undefined})}>改用标准推理</button>}
       {warehouse && <select aria-label="克隆问数方言" className={control} value={dialect}
         onChange={e=>setDialect(e.target.value==='Doris'?'Doris':'Presto')}><option>Doris</option><option>Presto</option></select>}
-      <button className={action} disabled={!model || project.status!=='active'} onClick={()=>void clone()}>
+      <button className={action} disabled={!model || staleLevel || project.status!=='active'} onClick={()=>void clone()}>
         {cloning?'正在克隆…':'克隆到我的会话'}
       </button>
     </fieldset>}

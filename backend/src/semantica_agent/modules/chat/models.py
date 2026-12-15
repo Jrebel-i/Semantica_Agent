@@ -151,6 +151,7 @@ class ChatRun(Base):
     dialect: Mapped[str | None] = mapped_column(String(16))
     mcp_hash: Mapped[str] = mapped_column(String(64))
     model_hash: Mapped[str] = mapped_column(String(64))
+    runner_build: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     context_manifest: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     search_done: Mapped[bool] = mapped_column(default=False)
     status: Mapped[str] = mapped_column(String(16))

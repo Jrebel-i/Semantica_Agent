@@ -19,7 +19,7 @@ function ok(data: unknown) {
 
 type Handler = (url: URL, method: string, body: unknown) => Response | Promise<Response>;
 
-function start(chat:Handler, context?:Handler, bound=true, search='') {
+function start(chat:Handler, context?:Handler, bound=true, search='', pool?:unknown[]) {
   let pendingImage = false;
   let selected = ['text', 'vision'];
   window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, 'test.jwt.token');
@@ -47,7 +47,7 @@ function start(chat:Handler, context?:Handler, bound=true, search='') {
     }
     if (path.endsWith('/me/agent-model-bindings') || path.endsWith('/me/litellm/sync-models')) {
       const levels = path.endsWith('/sync-models') ? ['high'] : ['low', 'high'];
-      return ok({ bound: true, runners: [
+      return ok({ bound: true, runners: pool ?? [
         { agent_id: 'pi', display_name: 'Pi', selected_model_ids: selected, models: [
           { model_id: 'text', vision_supported: false, thinking_levels: [] },
           { model_id: 'vision', vision_supported: true, thinking_levels: levels },
@@ -1076,4 +1076,106 @@ it.each([true,false])('only offers collection for resolved non-evaluation turns 
     expect(await screen.findByText(/未通过收录检查/)).toBeVisible();
     expect(screen.queryByText(/已点赞 ·/)).toBeNull();
   }
+});
+
+const multiRunnerPool=[
+  ['pi','Pi','pi_rpc','pi-model'],
+  ['claude','Claude Code','anthropic_claude','sonnet#claude'],
+  ['codex','Codex','openai_codex','gpt#codex'],
+  ['team','受控运行器','openai_codex','team#codex'],
+].map(([agent_id,display_name,protocol_family,model])=>({
+  agent_id,display_name,protocol_family,mode:'custom',model_ids:[model],selected_model_ids:[model],
+  models:[{model_id:'excluded',thinking_levels:[]},{model_id:model,thinking_levels:agent_id==='pi'?['high']:['low']}],
+}));
+
+it.each(multiRunnerPool)('creates and asks with the selected $agent_id runner, resetting stale model and level',async runner=>{
+  const writes:unknown[]=[];
+  const model_id=runner.selected_model_ids[0];
+  const config={agent_runner:runner.agent_id,model_id,thinking_level:runner.agent_id==='pi'?'high':'low'};
+  const user=start((url,method,body)=>{
+    if(method==='GET') return ok(page);
+    writes.push(body);
+    if(url.pathname===root) return ok({...item,...config});
+    return stream([...evidence,frame(5,'run.completed')]);
+  },undefined,true,'',multiRunnerPool);
+  await user.selectOptions(await screen.findByLabelText('问数运行器'),runner.agent_id);
+  expect(screen.getByLabelText('问数模型')).toHaveValue(model_id);
+  expect(screen.queryByRole('option',{name:'excluded'})).toBeNull();
+  await user.type(screen.getByLabelText('问数草稿'),'销售额');
+  expect(screen.getByText('发送问题')).toBeEnabled();
+  await user.click(screen.getByText('发送问题'));
+  expect(await screen.findByText('根据审定指标')).toBeVisible();
+  expect(writes).toEqual([
+    {...config,project_id:'kb_gamma',title:'新会话'},
+    {...config,content:'销售额',client_request_id:expect.any(String)},
+  ]);
+});
+
+it('clones with the chosen personal runner even without pi and ignores unavailable models',async()=>{
+  const writes:unknown[]=[];
+  const user=start((url,method,body)=>{
+    if(url.pathname===sharedPath) return ok({...shared,agent_runner:'pi'});
+    if(method==='POST') writes.push(body);
+    if(url.pathname===root) return ok(page);
+    return ok({...item,agent_runner:'team',model_id:'team#codex',thinking_level:'low',shared_summary:shared});
+  },undefined,true,'?share=share-1',multiRunnerPool.slice(1));
+  await user.selectOptions(await screen.findByLabelText('克隆运行器'),'team');
+  expect(screen.getByLabelText('克隆问数模型')).toHaveValue('team#codex');
+  expect(screen.queryByRole('option',{name:'excluded'})).toBeNull();
+  await user.click(screen.getByText('克隆到我的会话'));
+  expect(await screen.findByText('已克隆的问答摘要')).toBeVisible();
+  expect(writes).toEqual([{agent_runner:'team',model_id:'team#codex',thinking_level:'low'}]);
+});
+
+it('blocks creation and sending while the previously saved runner is absent from the pool',async()=>{
+  const writes:unknown[]=[];
+  const user=start((url,method,body)=>{
+    if(method!=='GET') writes.push(body);
+    return ok(url.pathname===root?page:item);
+  },undefined,true,'',multiRunnerPool.slice(1));
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  expect(await screen.findByText('运行器已停用，请重选')).toBeInTheDocument();
+  await user.type(screen.getByLabelText('问数草稿'),'销售额');
+  expect(screen.getByText('发送问题')).toBeDisabled();
+  expect(screen.getByText('保存会话设置')).toBeDisabled();
+  await user.selectOptions(screen.getByLabelText('问数运行器'),'codex');
+  expect(screen.getByText('发送问题')).toBeEnabled();
+  expect(writes).toEqual([]);
+});
+
+it.each(multiRunnerPool)('stops the active tool-using run for $agent_id without a command payload',async runner=>{
+  const writes:unknown[]=[];
+  const config={agent_runner:runner.agent_id,model_id:runner.selected_model_ids[0],
+    thinking_level:runner.agent_id==='pi'?'high':'low'};
+  const user=start((url,method,body)=>{
+    if(method==='GET') return ok(page);
+    if(url.pathname===root) return ok({...item,...config});
+    if(url.pathname.endsWith('/messages')) return stream(evidence,true);
+    writes.push([url.pathname+url.search,body]);
+    return ok({...active,status:'cancelled',events:[...evidence,frame(5,'run.cancelled')]});
+  },undefined,true,'',multiRunnerPool);
+  await user.selectOptions(await screen.findByLabelText('问数运行器'),runner.agent_id);
+  await user.type(screen.getByLabelText('问数草稿'),active.content);
+  await user.click(screen.getByText('发送问题'));
+  expect(await screen.findByText('根据审定指标')).toBeVisible();
+  expect(screen.getByText('search_knowledge')).toBeInTheDocument();
+  await user.click(screen.getByText('停止生成'));
+  expect(await screen.findByText('已停止生成')).toBeVisible();
+  expect(writes).toEqual([[root+'/s1/stop?project_id=kb_gamma',{run_id:'r1'}]]);
+});
+
+it.each(['','?share=share-1'])('disallows new sessions when no runner is available %s',async search=>{
+  const writes:unknown[]=[];
+  const user=start((url,method,body)=>{
+    if(method!=='GET') writes.push(body);
+    return ok(url.pathname===sharedPath?shared:page);
+  },undefined,true,search,[]);
+  expect(await screen.findByText(/暂无可用运行器/)).toBeVisible();
+  if(!search){
+    await user.type(screen.getByLabelText('问数草稿'),'销售额');
+    expect(screen.getByText('发送问题')).toBeDisabled();
+    expect(screen.getByText('创建会话')).toBeDisabled();
+  }
+  expect(screen.queryByText('克隆到我的会话')).toBeNull();
+  expect(writes).toEqual([]);
 });

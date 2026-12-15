@@ -29,6 +29,8 @@ class SandboxRequest:
     model_token: str = field(repr=False)
     attachments: tuple[dict, ...] = field(default=(), repr=False)
     skills: tuple[dict, ...] = field(default=(), repr=False)
+    agent_runner: str = "pi"
+    runner_build: dict | None = None
 
 
 def network_policy(app_namespace: str) -> dict:
@@ -157,6 +159,7 @@ class PodSandbox:
         namespace: str,
         app_namespace: str,
         image: str,
+        runner_images=(),
         admit: Callable[[SandboxRequest], bool],
     ):
         if (
@@ -171,6 +174,15 @@ class PodSandbox:
             raise ValueError("Invalid sandbox configuration")
         self.command = ["kubectl", "--context", context, "--namespace", namespace]
         self.app_namespace = app_namespace
+        from semantica_agent.config import ChatSandboxSettings
+
+        self.settings = ChatSandboxSettings(
+            context=context,
+            namespace=namespace,
+            app_namespace=app_namespace,
+            image=image,
+            runner_images=runner_images,
+        )
         self.image = image
         self.admit = admit
         self._active: dict[str, Event] = {}
@@ -278,7 +290,12 @@ class PodSandbox:
             (policy,) = self._call("get", "networkpolicies", "-o", "json")["items"]
             if policy["spec"] != network_policy(self.app_namespace)["spec"] or stopped.is_set():
                 raise RuntimeError
-            manifest = _manifest(name, self.image)
+            image = self.settings.resolve(request.agent_runner, request.runner_build)
+            if request.agent_runner == "pi" and request.runner_build is None:
+                image = self.image
+            if not image:
+                raise RuntimeError
+            manifest = _manifest(name, image)
             digest = None
             if request.attachments or request.skills:
                 files = turn_files(request.attachments, request.skills)
@@ -325,6 +342,7 @@ class PodSandbox:
                 f"/internal/chat/projects/{request.project_id}/runs/{request.run_id}/model/v1",
                 "token": request.model_token,
                 "model": request.model_id,
+                "protocol_family": (request.runner_build or {}).get("protocol_family", "pi_rpc"),
                 "question": request.question,
                 "evidence": evidence,
             }
@@ -354,11 +372,11 @@ class PodSandbox:
 
 
 def for_gateway(
-    engine, *, context: str, namespace: str, app_namespace: str, image: str
+    engine, *, context: str, namespace: str, app_namespace: str, image: str, runner_images=()
 ) -> PodSandbox:
     from semantica_agent.db.engine import create_session_factory
     from semantica_agent.modules.operations.models import AgentRunner
-    from semantica_agent.modules.operations.runners import _is_runner_selectable
+    from semantica_agent.modules.operations.runners import _is_runner_selectable, active_build
 
     from .grants import verify
 
@@ -373,14 +391,19 @@ def for_gateway(
                     request.attachments, request.skills
                 ):
                     return False
-            runner = db.get(AgentRunner, "pi")
+            runner = db.get(AgentRunner, request.agent_runner)
+            if not runner or not _is_runner_selectable(runner):
+                return False
+            build = active_build(runner)
+            resolved = runtime.settings.resolve(request.agent_runner, build)
             return (
-                runner is not None
-                and _is_runner_selectable(runner)
-                and runner.protocol_family == "pi_rpc"
-                and runner.npm_package == "@mariozechner/pi-coding-agent"
-                and runner.active_version == "0.52.3"
-                and runner.active_image_digest == image.partition("@")[2]
+                run.agent_runner == request.agent_runner
+                and run.runner_build == request.runner_build
+                and bool(resolved)
+                and (
+                    build == request.runner_build
+                    or (request.runner_build is None and resolved == image)
+                )
                 and run.content == request.question
                 and all(
                     getattr(run, key) == getattr(request, key)
@@ -395,9 +418,15 @@ def for_gateway(
                 )
             )
 
-    return PodSandbox(
-        context=context, namespace=namespace, app_namespace=app_namespace, image=image, admit=admit
+    runtime = PodSandbox(
+        runner_images=runner_images,
+        context=context,
+        namespace=namespace,
+        app_namespace=app_namespace,
+        image=image,
+        admit=admit,
     )
+    return runtime
 
 
 def _frames(parts: Iterator[dict], request: SandboxRequest, physical: bool) -> Iterator[dict]:

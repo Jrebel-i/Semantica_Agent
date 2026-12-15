@@ -47,7 +47,7 @@ from semantica_agent.modules.operations.usecases import (
 )
 
 AGENT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
-NPM_PACKAGE_RE = re.compile(r"^(@[a-z0-9-~][a-z0-9-._~]*/)?[a-z0-9-~][a-z0-9-._~]*$")
+NPM_PACKAGE_RE = re.compile(r"^(@[a-z0-9~][a-z0-9._~-]*/)?[a-z0-9~][a-z0-9._~-]*$")
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$")
 IMAGE_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/#@+-]{0,159}$")
@@ -413,17 +413,35 @@ def _ensure_builtin_agent_runners(
     )
 
 
+def _complete_capabilities(caps):
+    return all(caps.get(key) is True for key in ("streaming", "mcp_http", "tool_cancel"))
+
+
 def _is_runner_selectable(row: AgentRunner) -> bool:
     return bool(
         row.enabled
         and row.readiness_status == "ready"
         and row.handshake_verified
+        and _complete_capabilities(_safe_json_dict(row.protocol_capabilities_json))
         and row.active_version
         and row.active_image_digest
     )
 
 
-def _serialize_runner(row: AgentRunner) -> AgentRunnerItem:
+def active_build(row: AgentRunner):
+    return dict(
+        npm_package=row.npm_package,
+        pinned_version=row.active_version,
+        protocol_family=row.protocol_family,
+        image_digest=row.active_image_digest,
+    )
+
+
+def allowed(settings, agent_id, build):
+    return bool(settings.chat_sandbox and settings.chat_sandbox.resolve(agent_id, build))
+
+
+def _serialize_runner(row: AgentRunner, settings: Settings) -> AgentRunnerItem:
     return AgentRunnerItem(
         agent_id=row.agent_id,
         display_name=row.display_name,
@@ -443,7 +461,8 @@ def _serialize_runner(row: AgentRunner) -> AgentRunnerItem:
         rollback_version=row.rollback_version,
         rollback_image_digest=row.rollback_image_digest,
         readiness_status=row.readiness_status,  # type: ignore[arg-type]
-        selectable=_is_runner_selectable(row),
+        selectable=_is_runner_selectable(row)
+        and allowed(settings, row.agent_id, active_build(row)),
         last_verified_at_utc=(
             _format_utc(row.last_verified_at) if row.last_verified_at is not None else None
         ),
@@ -515,7 +534,7 @@ def list_agent_runners(
             rows = _ensure_builtin_agent_runners(session, ts=ts)
             cfg = _ensure_platform_model_config(session, settings, ts=ts)
             session.commit()
-            items = [_serialize_runner(r) for r in rows]
+            items = [_serialize_runner(r, settings) for r in rows]
             return AgentRunnersListData(
                 items=items,
                 selectable_count=sum(1 for item in items if item.selectable),
@@ -601,7 +620,7 @@ def create_agent_runner(
                 reason_code=f"agent={agent_id};version={pinned_version}",
             )
             session.commit()
-            return _serialize_runner(row)
+            return _serialize_runner(row, settings)
     except SQLAlchemyError as exc:
         raise AppError(
             status_code=503,
@@ -640,7 +659,7 @@ def update_agent_runner(
     try:
         with session_factory() as session:
             _ensure_builtin_agent_runners(session, ts=ts)
-            row = session.scalar(select(AgentRunner).where(AgentRunner.agent_id == cleaned_id))
+            row = session.get(AgentRunner, cleaned_id, populate_existing=True, with_for_update=True)
             if row is None:
                 raise AppError(
                     status_code=404,
@@ -664,29 +683,19 @@ def update_agent_runner(
             if payload.enabled is not None:
                 row.enabled = payload.enabled
 
-            staged_candidate = False
             if new_pinned is not None and new_pinned != row.pinned_version:
                 row.pinned_version = new_pinned
                 row.candidate_version = new_pinned
                 row.candidate_status = "pending_verification"
-                staged_candidate = True
                 if row.active_version is None:
                     row.readiness_status = "unverified"
                     row.handshake_verified = False
 
-            if new_digest is not None:
+            if new_digest is not None and new_digest != row.candidate_image_digest:
                 row.candidate_image_digest = new_digest
                 if row.candidate_version is None:
                     row.candidate_version = row.pinned_version
                 row.candidate_status = "pending_verification"
-                staged_candidate = True
-
-            if (
-                not staged_candidate
-                and row.active_version is None
-                and row.candidate_status == "failed"
-            ):
-                row.candidate_status = "unverified"
 
             row.version = int(row.version) + 1
             row.updated_by_user_id = actor.user.user_id
@@ -704,7 +713,7 @@ def update_agent_runner(
                 reason_code=f"agent={cleaned_id};version={row.version};enabled={row.enabled}",
             )
             session.commit()
-            return _serialize_runner(row)
+            return _serialize_runner(row, settings)
     except SQLAlchemyError as exc:
         raise AppError(
             status_code=503,
@@ -738,7 +747,7 @@ def verify_agent_runner(
     session_factory = create_session_factory(engine)
     with session_factory() as session:
         _ensure_builtin_agent_runners(session, ts=ts)
-        row = session.scalar(select(AgentRunner).where(AgentRunner.agent_id == cleaned_id))
+        row = session.get(AgentRunner, cleaned_id, populate_existing=True, with_for_update=True)
         if row is None:
             raise AppError(
                 status_code=404,
@@ -766,6 +775,21 @@ def verify_agent_runner(
                 ),
             )
 
+        if not allowed(
+            settings,
+            cleaned_id,
+            dict(
+                npm_package=row.npm_package,
+                pinned_version=target_version,
+                protocol_family=row.protocol_family,
+                image_digest=target_digest,
+            ),
+        ):
+            raise AppError(
+                status_code=422,
+                code="RUNNER_IMAGE_UNAPPROVED",
+                message="运行器版本与已批准镜像不匹配",
+            )
         if target_version != row.candidate_version or target_digest != row.candidate_image_digest:
             row.candidate_version = target_version
             row.candidate_image_digest = target_digest
@@ -788,10 +812,13 @@ def verify_agent_runner(
     )
     measured_at = _utc_now(now)
     clean_diag = scrub_secrets_from_text(verify_res.diagnostic)
+    capabilities_ok = _complete_capabilities(verify_res.protocol_capabilities)
+    if verify_res.ok and not capabilities_ok:
+        clean_diag = "未通过流式对话、MCP 调用和取消能力验证"
 
     try:
         with session_factory() as session:
-            row = session.scalar(select(AgentRunner).where(AgentRunner.agent_id == cleaned_id))
+            row = session.get(AgentRunner, cleaned_id, with_for_update=True)
             assert row is not None
             if int(row.version) != started_version:
                 _record_audit(
@@ -807,7 +834,7 @@ def verify_agent_runner(
                 )
                 session.commit()
                 return AgentRunnerVerifyData(
-                    runner=_serialize_runner(row),
+                    runner=_serialize_runner(row, settings),
                     verification_status=verify_res.status,
                     startup_ok=verify_res.startup_ok,
                     handshake_ok=verify_res.handshake_ok,
@@ -815,7 +842,13 @@ def verify_agent_runner(
                     diagnostic=clean_diag,
                 )
 
-            if verify_res.ok and verify_res.startup_ok and verify_res.handshake_ok:
+            if (
+                capabilities_ok
+                and verify_res.ok is True
+                and verify_res.status == "ready"
+                and verify_res.startup_ok is True
+                and verify_res.handshake_ok is True
+            ):
                 if (
                     row.active_version
                     and row.active_image_digest
@@ -859,7 +892,7 @@ def verify_agent_runner(
                 )
                 session.commit()
                 return AgentRunnerVerifyData(
-                    runner=_serialize_runner(row),
+                    runner=_serialize_runner(row, settings),
                     verification_status="ready",
                     startup_ok=True,
                     handshake_ok=True,
@@ -897,7 +930,7 @@ def verify_agent_runner(
             )
             session.commit()
             return AgentRunnerVerifyData(
-                runner=_serialize_runner(row),
+                runner=_serialize_runner(row, settings),
                 verification_status=fail_status,
                 startup_ok=verify_res.startup_ok,
                 handshake_ok=verify_res.handshake_ok,
@@ -1162,7 +1195,11 @@ def list_ready_runners_and_capabilities(
             select(ModelCapabilitySnapshot).order_by(ModelCapabilitySnapshot.model_id.asc())
         ).all()
         session.commit()
-        ready_runners = [_serialize_runner(r) for r in runners if _is_runner_selectable(r)]
+        ready_runners = [
+            _serialize_runner(r, settings)
+            for r in runners
+            if _is_runner_selectable(r) and allowed(settings, r.agent_id, active_build(r))
+        ]
         cap_items = [
             _serialize_capability(
                 c,

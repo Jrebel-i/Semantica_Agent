@@ -1,14 +1,30 @@
 # syntax=docker/dockerfile:1.7
 
-FROM node:22.16.0-bookworm-slim AS pi
-RUN npm install --prefix /opt/pi --omit=dev @mariozechner/pi-coding-agent@0.52.3
+FROM node:22.16.0-bookworm-slim AS package
+ARG RUNNER_KIND=pi
+RUN <<'EOF'
+set -eu
+case "$RUNNER_KIND" in
+  pi) package=@mariozechner/pi-coding-agent@0.52.3 ;;
+  claude) package=@anthropic-ai/claude-code@1.0.24 ;;
+  codex) package=@openai/codex@0.19.0 ;;
+  *) exit 1 ;;
+esac
+npm install --prefix /opt/agent --omit=dev --ignore-scripts --no-audit --no-fund "$package"
+cd /opt/agent
+mkdir bin
+ln -s "../node_modules/.bin/$RUNNER_KIND" "bin/$RUNNER_KIND"
+test -x "bin/$RUNNER_KIND"
+echo "$RUNNER_KIND" > kind
+EOF
 
 FROM python:3.12.9-slim AS runtime
 
-COPY --from=pi /usr/local/bin/node /usr/local/bin/node
-COPY --from=pi /opt/pi /opt/pi
+COPY --from=package /usr/local/bin/node /usr/local/bin/node
+COPY --from=package /opt/agent /opt/agent
 COPY backend/src/semantica_agent/modules/chat/pi_runner.py /opt/pi_runner.py
-ENV PATH=/opt/pi/node_modules/.bin:$PATH
+COPY backend/src/semantica_agent/modules/chat/cli_bridge.py backend/src/semantica_agent/modules/chat/claude_cli.py backend/src/semantica_agent/modules/chat/codex_cli.py /opt/
+ENV PATH=/opt/agent/bin:$PATH
 
 ARG SEMANTICA_APP_VERSION
 ARG SEMANTICA_GIT_SHA
@@ -36,7 +52,9 @@ if [ "${uid}" -eq 0 ]; then
   exit 1
 fi
 test -d /workspace && test -w /workspace
-test -x /opt/pi/node_modules/.bin/pi && test -r /opt/pi_runner.py
+test -x "/opt/agent/bin/$(cat /opt/agent/kind)"
+test -r /opt/pi_runner.py
+test -r /opt/cli_bridge.py
 cat /etc/semantica-runner-build.json
 EOF
 RUN chmod 0755 /usr/local/bin/semantica-runner-health

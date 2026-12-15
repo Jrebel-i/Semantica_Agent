@@ -14,8 +14,17 @@ from semantica_agent.modules.system.usecases import ensure_bootstrap_state
 
 
 @pytest.fixture
-def migrated_settings_factory(tmp_path: Path) -> Callable[..., tuple[Settings, Path]]:
+def migrated_settings_factory(tmp_path: Path, monkeypatch) -> Callable[..., tuple[Settings, Path]]:
     """Return a factory creating a migrated SQLite database and Settings."""
+
+    # Tests that configure a runner catalog must never reach kubectl.
+    from semantica_agent.modules.chat.sandbox import PodSandbox
+
+    def no_cluster(*args, **kwargs):
+        raise AssertionError("Use a simulated cluster")
+
+    monkeypatch.setattr(PodSandbox, "_call", no_cluster)
+    monkeypatch.setattr(PodSandbox, "reap", lambda self: None)
 
     def _factory(
         *,

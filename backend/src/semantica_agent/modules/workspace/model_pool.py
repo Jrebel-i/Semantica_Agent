@@ -22,6 +22,8 @@ from semantica_agent.modules.iam.usecases import SessionData, _format_utc, _reco
 from semantica_agent.modules.operations.models import AgentRunner
 from semantica_agent.modules.operations.runners import (
     _is_runner_selectable,
+    active_build,
+    allowed,
     list_ready_runners_and_capabilities,
 )
 
@@ -245,7 +247,11 @@ def save_binding(
     with create_session_factory(engine).begin() as session:
         cred = _credential(session, uid, lock=True)
         runner = session.get(AgentRunner, change.agent_id, with_for_update=True)
-        if not runner or not _is_runner_selectable(runner):
+        if (
+            not runner
+            or not _is_runner_selectable(runner)
+            or not allowed(settings, runner.agent_id, active_build(runner))
+        ):
             raise AppError(
                 status_code=422, code="RUNNER_NOT_READY", message="运行器尚未就绪或已停用"
             )

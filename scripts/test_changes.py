@@ -45,10 +45,10 @@ BACKEND = {
         "multifile_revision_freeze zone_c_git_commit "
         "mapping_ledger build*"
     ),
-    "chat": "chat* ticket* feedback* personal_* model_gateway migrations",
+    "chat": "runner_turns claude_cli codex_cli cli_bridge chat* ticket* feedback* personal_* model_gateway migrations",
     "evaluation": "ticket* chat_runs chat_pg project_mcp pg_mcp query_plans migrations",
     "workspace": "chat* workspace personal_* model_gateway service_accounts credentials",
-    "operations": "operations_* agent_runners_* personal_model_pool document_migration build*",
+    "operations": "runner_turns operations_* agent_runners_* personal_model_pool document_migration build*",
     "jobs": "jobs feedback* document_migration zone_c_git_commit system_events build*",
     "system": "system_events probes_and_version spa_deeplinks",
 }

@@ -198,24 +198,6 @@ def _relay(lines):
 
 def run(payload: dict):
     context, images = _context(payload)
-    home = Path.cwd()
-    config = home / ".pi" / "agent"
-    config.mkdir(mode=0o700, parents=True)
-    provider = {
-        "baseUrl": payload["base_url"],
-        "api": "openai-completions",
-        "apiKey": "SEMANTICA_MODEL_TOKEN",
-        "models": [{"id": payload["model"], "input": ["text", "image"] if images else ["text"]}],
-        "compat": {
-            "supportsStore": False,
-            "supportsDeveloperRole": False,
-            "supportsReasoningEffort": False,
-            "maxTokensField": "max_tokens",
-        },
-    }
-    (config / "models.json").write_text(json.dumps({"providers": {"semantica": provider}}))
-    (config / "settings.json").write_text(json.dumps({"images": {"autoResize": False}}))
-    (home / "results").mkdir(mode=0o700)
     rule = (
         "需要 SQL 时只在末尾使用 <sql>候选语句</sql>，交由网关校验。"
         if payload["evidence"].get("b_zone_tables")
@@ -235,6 +217,32 @@ def run(payload: dict):
     }
     if images:
         prompt["images"] = images
+    if payload.get("protocol_family", "pi_rpc") != "pi_rpc":
+        if __package__:
+            from . import cli_bridge
+        else:
+            # -I excludes the script directory. Only allow root-owned image code.
+            sys.path.insert(0, "/opt")
+            import cli_bridge
+        return cli_bridge.run(payload, prompt)
+    home = Path.cwd()
+    config = home / ".pi" / "agent"
+    config.mkdir(mode=0o700, parents=True)
+    provider = {
+        "baseUrl": payload["base_url"],
+        "api": "openai-completions",
+        "apiKey": "SEMANTICA_MODEL_TOKEN",
+        "models": [{"id": payload["model"], "input": ["text", "image"] if images else ["text"]}],
+        "compat": {
+            "supportsStore": False,
+            "supportsDeveloperRole": False,
+            "supportsReasoningEffort": False,
+            "maxTokensField": "max_tokens",
+        },
+    }
+    (config / "models.json").write_text(json.dumps({"providers": {"semantica": provider}}))
+    (config / "settings.json").write_text(json.dumps({"images": {"autoResize": False}}))
+    (home / "results").mkdir(mode=0o700)
     with subprocess.Popen(
         [
             "pi",

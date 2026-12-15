@@ -148,8 +148,8 @@ class HttpAgentRunnerVerifier:
                 decoded = json.loads(raw)
                 if isinstance(decoded, dict):
                     parsed = decoded
-            startup_ok = bool(parsed.get("startup_ok", False))
-            handshake_ok = bool(parsed.get("handshake_ok", False))
+            startup_ok = parsed.get("startup_ok") is True
+            handshake_ok = parsed.get("handshake_ok") is True
             raw_caps = parsed.get("protocol_capabilities")
             caps = raw_caps if isinstance(raw_caps, dict) else {}
             diag = scrub_secrets_from_text(

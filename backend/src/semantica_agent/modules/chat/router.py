@@ -30,6 +30,8 @@ from semantica_agent.modules.iam.usecases import (
     _utc_now,
     resolve_authenticated_session,
 )
+from semantica_agent.modules.operations.models import AgentRunner
+from semantica_agent.modules.operations.runners import _is_runner_selectable, active_build, allowed
 from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.query.web import EditSQL, ValidationResult, revalidate
 from semantica_agent.modules.workspace.model_pool import PersonalModelPool, personal_models
@@ -51,6 +53,18 @@ from .models import (
 )
 from .producer import cancel_runtime, produce
 from .sandbox import SandboxRequest
+
+
+def _build(db, settings, agent_id):
+    runner = db.get(AgentRunner, agent_id, with_for_update=True)
+    if (
+        not runner
+        or not _is_runner_selectable(runner)
+        or not allowed(settings, agent_id, active_build(runner))
+    ):
+        raise AppError(status_code=422, code="CHAT_RUNNER_UNAVAILABLE", message="运行器未就绪")
+    return active_build(runner)
+
 
 router = APIRouter(prefix="/api/v1/chat/sessions", tags=["chat"])
 
@@ -159,6 +173,7 @@ def create_chat_session(
             title=payload.title,
             **_configuration(pool, project, payload),
         )
+        _build(db, state.settings, payload.agent_runner)
         db.add(row)
         _audit(db, actor, request, "chat_created", row)
         return _reply(request, ChatSessionItem.model_validate(row))
@@ -322,7 +337,7 @@ def _start(request, sid, pid, payload):
     with factory() as db:
         chat, project = _owned(db, actor, sid, pid)
         _configuration(pool, project, payload)
-    if not getattr(state, "chat_sandbox", None) or payload.agent_runner != "pi":
+    if not getattr(state, "chat_sandbox", None):
         raise AppError(
             status_code=503, code="CHAT_SANDBOX_UNAVAILABLE", message="隔离运行环境未就绪"
         )
@@ -349,6 +364,7 @@ def _start(request, sid, pid, payload):
                 setattr(chat, k, v)
             files, skills, manifest = attachments.consume(db, chat, actor, pool, payload)
             run = ChatRun(
+                runner_build=_build(db, state.settings, payload.agent_runner),
                 context_manifest=manifest,
                 run_id=uuid4().hex,
                 session_id=sid,
@@ -379,6 +395,8 @@ def _start(request, sid, pid, payload):
                 run.content,
                 grants.issue(run, "mcp"),
                 grants.issue(run, "model"),
+                agent_runner=run.agent_runner,
+                runner_build=run.runner_build,
                 attachments=files,
                 skills=skills,
             )
@@ -521,10 +539,7 @@ def clone_share(
         project = _project(db, actor, snapshot.project_id, write=True)
         item, _ = shares.access(db, actor, share_id, project.project_id, operation="clone")
         config = _configuration(pool, project, payload)
-        if payload.agent_runner != "pi":
-            raise AppError(
-                status_code=422, code="CHAT_RUNNER_UNAVAILABLE", message="请使用 pi 运行器"
-            )
+        _build(db, state.settings, payload.agent_runner)
         row = ChatSession(
             session_id=uuid4().hex,
             owner_user_id=actor.user.user_id,

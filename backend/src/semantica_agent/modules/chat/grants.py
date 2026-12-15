@@ -62,6 +62,8 @@ def _digest(run: ChatRun, token: str, audience: str) -> str:
         _as_utc(run.expires_at).isoformat(),
     )
     # Preserve outstanding pre-attachment grants, but freeze any supplied manifest.
+    if run.runner_build:
+        scope += (run.runner_build,)
     if run.context_manifest:
         scope += (run.context_manifest,)
     return hashlib.sha256(json.dumps([scope, token], sort_keys=True).encode()).hexdigest()
@@ -98,7 +100,7 @@ def _authorize(
         run.status != "running"
         or run.active_slot != run.session_id
         or _as_utc(run.expires_at) <= now
-        or run.agent_runner != "pi"
+        or (not run.runner_build and run.agent_runner != "pi")
         or (audience == "model" and not run.search_done)
     ):
         raise _denied()

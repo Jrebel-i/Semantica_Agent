@@ -32,6 +32,7 @@ interface AgentRunnersModelsSectionProps {
 }
 
 const READINESS_META: Record<string, { label: string; cls: string }> = {
+  pending_verification: { label: '待验证', cls: 'bg-[var(--rail)] text-[var(--muted)]' },
   unverified: { label: '未验证', cls: 'bg-[var(--rail)] text-[var(--muted)]' },
   ready: { label: '已就绪', cls: 'bg-[var(--tint)] text-[var(--accent)]' },
   failed: { label: '验证失败', cls: 'bg-red-500/15 text-red-800 dark:text-red-200' },
@@ -136,6 +137,14 @@ export function AgentRunnersModelsSection({
 
   const handleRegisterSubmit = async (event: FormEvent) => {
     event.preventDefault();
+    if (!/^(@[a-z0-9~-][a-z0-9._~-]*\/)?[a-z0-9~-][a-z0-9._~-]*$/.test(regPackage.trim())) {
+      setRegError('请填写受控的 NPM 包名，不支持命令行、路径或安装参数。');
+      return;
+    }
+    if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(regVersion.trim())) {
+      setRegError('请填写固定 SemVer 版本号。');
+      return;
+    }
     setSavingRegister(true);
     setRegError(null);
     const res = await createAgentRunner({
@@ -252,12 +261,14 @@ export function AgentRunnersModelsSection({
       });
       return;
     }
+    const {runner, verification_status} = res.data;
+    const verified = verification_status === 'ready';
+    const availability = !runner.enabled ? '仍处于禁用状态' : !runner.selectable
+      ? '当前不可选' : verified ? '当前可选' : `仍使用 ${runner.active_version}`;
+    const result = verified ? '已通过启动与协议握手' : READINESS_META[verification_status].label;
     onBanner({
-      kind: res.data.verification_status === 'ready' ? 'ok' : 'error',
-      text:
-        res.data.verification_status === 'ready'
-          ? `运行器 ${res.data.runner.display_name} 已通过启动与协议握手，当前可选。`
-          : `运行器 ${res.data.runner.display_name} 校验未通过（状态：${READINESS_META[res.data.verification_status]?.label ?? res.data.verification_status}），已保留原可用版本。`,
+      kind: verified ? 'ok' : 'error',
+      text: `运行器 ${runner.display_name} ${result}，${availability}。`,
     });
   };
 
@@ -350,7 +361,7 @@ export function AgentRunnersModelsSection({
               <article
                 key={runner.agent_id}
                 data-testid={`runner-card-${runner.agent_id}`}
-                className="min-w-0 space-y-2.5 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-4"
+                className="min-w-0 space-y-2.5 [overflow-wrap:anywhere] rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-4"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2">
@@ -417,6 +428,13 @@ export function AgentRunnersModelsSection({
                       {runner.active_version ?? '未发布'}
                     </span>
                   </span>
+                  {runner.candidate_version && (
+                    <span>
+                      候选版本 {runner.candidate_version} · {READINESS_META[runner.candidate_status].label}
+                      {runner.selectable && runner.active_version &&
+                        ['unknown', 'failed'].includes(runner.candidate_status) && ` · 仍使用 ${runner.active_version}`}
+                    </span>
+                  )}
                   {runner.rollback_version && (
                     <span>
                       回滚目标：<span className="font-mono text-[var(--ink)]">{runner.rollback_version}</span>
@@ -432,11 +450,14 @@ export function AgentRunnersModelsSection({
                       {runner.active_image_digest ?? '尚未通过验证'}
                     </span>
                   </span>
+                  {runner.candidate_image_digest && runner.candidate_image_digest !== runner.active_image_digest && (
+                    <span className="break-all">候选镜像摘要：<code>{runner.candidate_image_digest}</code></span>
+                  )}
                   <span>
                     协议能力：
                     <span className="text-[var(--ink)]">
                       {summarizeProtocolCapabilities(
-                        runner.protocol_capabilities as Record<string, unknown> | undefined,
+                        runner.handshake_verified ? runner.protocol_capabilities : undefined,
                       )}
                     </span>
                   </span>
@@ -630,7 +651,7 @@ export function AgentRunnersModelsSection({
       <AccessibleModal
         open={registerOpen}
         title="注册自定义 Agent 运行器"
-        description="仅登记受控 NPM 包、固定 SemVer 版本与协议族，拒绝自由命令行；需通过启动和握手验证后才可选。"
+        description="只接受受控 NPM 包、固定版本与协议族。服务端核验镜像并验证启动与握手后，已启用的版本才可选。"
         testId="register-runner-modal"
         onClose={() => !savingRegister && setRegisterOpen(false)}
       >
@@ -878,7 +899,7 @@ export function AgentRunnersModelsSection({
       <AccessibleModal
         open={verifyingRunner !== null}
         title={verifyingRunner ? `验证 ${verifyingRunner.display_name} 启动与握手` : '验证运行器'}
-        description="执行受控启动与协议握手实测；仅验证通过后才将该版本切换为可选。"
+        description="执行启动和协议握手验证。验证成功后切换生效版本，禁用状态保持不变。"
         testId="verify-runner-modal"
         onClose={() => !runningVerify && setVerifyingRunner(null)}
       >

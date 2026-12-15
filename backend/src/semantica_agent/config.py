@@ -20,12 +20,50 @@ DEV_DEFAULT_REDIS_URL = "redis://127.0.0.1:6379/0"
 DEV_DEFAULT_AUTH_SECRET = "dev-only-change-before-staging-or-prod-32bytes"
 
 
+class RunnerImage(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    agent_id: str
+    npm_package: str
+    pinned_version: str
+    protocol_family: Literal["pi_rpc", "anthropic_claude", "openai_codex"]
+    image: str = Field(pattern=r"^[a-z0-9][a-z0-9./:_-]*@sha256:[0-9a-f]{64}$")
+
+    def build(self):
+        return dict(
+            npm_package=self.npm_package,
+            pinned_version=self.pinned_version,
+            protocol_family=self.protocol_family,
+            image_digest=self.image.partition("@")[2],
+        )
+
+
 class ChatSandboxSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
     context: str
     namespace: str
     app_namespace: str
-    image: str
+    image: str = Field(pattern=r"^[a-z0-9][a-z0-9./:_-]*@sha256:[0-9a-f]{64}$")
+    runner_images: tuple[RunnerImage, ...] = ()
+
+    @model_validator(mode="after")
+    def distinct_images(self):
+        images = (self.image, *(i.image for i in self.runner_images))
+        if len({i.partition("@")[2] for i in images}) != len(images):
+            raise ValueError("Runner image digests must be unique")
+        return self
+
+    def resolve(self, agent_id, build):
+        default = RunnerImage(
+            agent_id="pi",
+            npm_package="@mariozechner/pi-coding-agent",
+            pinned_version="0.52.3",
+            protocol_family="pi_rpc",
+            image=self.image,
+        )
+        for entry in (default, *self.runner_images):
+            if entry.agent_id == agent_id and entry.build() == build:
+                return entry.image
+        return None
 
 
 class Settings(BaseSettings):

@@ -62,9 +62,12 @@ def setup(client):
         if agent != "pi":
             res = client.patch(RUNNERS + "/" + agent, json=dict(enabled=True, expected_version=1))
             assert res.status_code == 200, res.text
-        r = client.post(
-            RUNNERS + "/" + agent + "/verify", json={"candidate_image_digest": DIGEST_PI_V1}
-        )
+        digest = {
+            "pi": DIGEST_PI_V1,
+            "claude": "sha256:" + "1" * 64,
+            "codex": "sha256:" + "2" * 64,
+        }[agent]
+        r = client.post(RUNNERS + "/" + agent + "/verify", json={"candidate_image_digest": digest})
         assert r.status_code == 200 and r.json()["data"]["runner"]["selectable"], r.text
     return client.app.state.personal_model_gateway
 

@@ -181,6 +181,7 @@ def test_never_stream_split_sql_or_unretrieved_output(chat):
 
 def test_default_runtime_unavailable_no_local_fallback(chat):
     client, _ = chat
+    client.app.state.chat_sandbox = None
     path = API + "/" + data(client.post(API, json=KB))["session_id"]
     assert client.post(path + "/messages", json=BODY).status_code == 503
     assert not data(client.get(path))["runs"]
@@ -230,6 +231,9 @@ def test_validated_sql_uses_persisted_answer_slot(warehouse):
     client = warehouse[0]
     state = client.app.state
     state.personal_model_gateway = PersonalGateway()
+    from test_agent_runners_and_probes import runner_catalog
+
+    state.settings.chat_sandbox = runner_catalog()
     state.agent_runner_verifier = FakeRunnerVerifier()
     data(client.get(RUNNERS))
     data(client.post(RUNNERS + "/pi/verify", json={"candidate_image_digest": DIGEST_PI_V1}))

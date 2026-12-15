@@ -158,13 +158,12 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
       {bound && canConfigure && <AskModelControls upload={file=>void save(false,file)} models={models} composer={composer} projectId={projectId} />}
       <DraftAttachments />
       {tooLong && <p role="alert">问题最多 512 个字符。</p>}
-      {runner && runner.agent_id!=='pi' && <p>请选择 pi 运行器发送问题。</p>}
       <div className="mt-4 flex flex-wrap items-center gap-2">
         {warehouse && <select aria-label="问数方言" value={dialect} className={control}
           onChange={event=>setDraft({...draft,dialect:event.target.value==='Doris'?'Doris':'Presto'})}>
           <option>Doris</option><option>Presto</option>
         </select>}
-        {bound && canConfigure && <button type="button" disabled={!canSave || !question || tooLong || composer.staleSkills || attachments.unknown || runner?.agent_id!=='pi'}
+        {bound && canConfigure && <button type="button" disabled={!canSave || !question || tooLong || composer.staleSkills || attachments.unknown}
           className="rounded-lg bg-[var(--primary)] px-3 py-2 text-white disabled:opacity-50"
           onClick={()=>void save(true)}>
           {retrySkills?'重试上次发送（含原选技能）':'发送问题'}

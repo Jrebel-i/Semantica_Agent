@@ -29,6 +29,9 @@ def test_archived_answer_pins_release_until_deletion(stores, sandbox_pg, monkeyp
     monkeypatch.setattr(state.settings, "zone_c_git_root", tmp_path / "git")
     monkeypatch.setattr(state.settings, "credential_master_keys", TEST_KEK)
     monkeypatch.setattr(state.settings, "credential_active_key_version", "v1")
+    from test_agent_runners_and_probes import runner_catalog
+
+    state.settings.chat_sandbox = runner_catalog()
     state.agent_runner_verifier = FakeRunnerVerifier()
     state.personal_model_gateway = PersonalGateway()
     data(client.get(RUNNERS))
