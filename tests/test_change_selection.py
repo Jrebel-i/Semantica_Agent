@@ -277,3 +277,11 @@ def test_shared_budget_checks_cross_module_consumers():
             "tests/test_operations_admin.py"} <= plan.backend
     assert {"src/components/FeedbackPanel.test.tsx",
             "src/components/PlatformAdminFlow.test.tsx"} <= plan.web
+
+
+def test_synthesis_evidence_includes_approval_and_source_authorization():
+    plan = select_tests(["backend/src/semantica_agent/modules/distillation/synthesis_router.py"])
+    assert plan.contract
+    assert {"tests/test_evidence_ledger.py", "tests/test_evidence_sources.py",
+            "tests/test_synthesis_router.py", "tests/test_synthesis_pg.py",
+            "tests/test_review_batch.py"} <= plan.backend

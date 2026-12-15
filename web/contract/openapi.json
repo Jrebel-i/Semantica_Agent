@@ -4307,6 +4307,94 @@
         "title": "ApiEnvelope[SnapshotHistory]",
         "type": "object"
       },
+      "ApiEnvelope_SynthesisEvidencePage_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SynthesisEvidencePage"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[SynthesisEvidencePage]",
+        "type": "object"
+      },
+      "ApiEnvelope_SynthesisRunDetail_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SynthesisRunDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[SynthesisRunDetail]",
+        "type": "object"
+      },
       "ApiEnvelope_SystemEventItem_": {
         "properties": {
           "code": {
@@ -18347,6 +18435,393 @@
         "title": "SubmitJobInput",
         "type": "object"
       },
+      "SynthesisAnchor": {
+        "properties": {
+          "doc_id": {
+            "title": "Doc Id",
+            "type": "string"
+          },
+          "end_line": {
+            "title": "End Line",
+            "type": "integer"
+          },
+          "end_offset": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "End Offset"
+          },
+          "parser_version": {
+            "title": "Parser Version",
+            "type": "string"
+          },
+          "section_id": {
+            "title": "Section Id",
+            "type": "string"
+          },
+          "start_line": {
+            "title": "Start Line",
+            "type": "integer"
+          },
+          "start_offset": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Start Offset"
+          },
+          "version_id": {
+            "title": "Version Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "doc_id",
+          "version_id",
+          "parser_version",
+          "section_id",
+          "start_line",
+          "end_line",
+          "start_offset",
+          "end_offset"
+        ],
+        "title": "SynthesisAnchor",
+        "type": "object"
+      },
+      "SynthesisCoverage": {
+        "properties": {
+          "blocked": {
+            "title": "Blocked",
+            "type": "boolean"
+          },
+          "by_status": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "By Status",
+            "type": "object"
+          },
+          "denominator": {
+            "title": "Denominator",
+            "type": "integer"
+          },
+          "excluded": {
+            "title": "Excluded",
+            "type": "integer"
+          },
+          "merge_rate": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Merge Rate"
+          },
+          "merged": {
+            "title": "Merged",
+            "type": "integer"
+          },
+          "raw_mentions": {
+            "title": "Raw Mentions",
+            "type": "integer"
+          },
+          "unique_rules": {
+            "title": "Unique Rules",
+            "type": "integer"
+          },
+          "unique_sources": {
+            "title": "Unique Sources",
+            "type": "integer"
+          },
+          "verification_rate": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Verification Rate"
+          },
+          "verified": {
+            "title": "Verified",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "raw_mentions",
+          "unique_sources",
+          "unique_rules",
+          "excluded",
+          "denominator",
+          "verified",
+          "merged",
+          "verification_rate",
+          "merge_rate",
+          "by_status",
+          "blocked"
+        ],
+        "title": "SynthesisCoverage",
+        "type": "object"
+      },
+      "SynthesisEvidenceItem": {
+        "properties": {
+          "anchor": {
+            "$ref": "#/components/schemas/SynthesisAnchor"
+          },
+          "fingerprint": {
+            "title": "Fingerprint",
+            "type": "string"
+          },
+          "mention_count": {
+            "title": "Mention Count",
+            "type": "integer"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "required": {
+            "title": "Required",
+            "type": "boolean"
+          },
+          "rules": {
+            "items": {
+              "$ref": "#/components/schemas/SynthesisRuleLink"
+            },
+            "title": "Rules",
+            "type": "array"
+          },
+          "status": {
+            "enum": [
+              "PENDING",
+              "EXTRACTED",
+              "VERIFIED",
+              "MERGED",
+              "CONFLICTED",
+              "EXCLUDED",
+              "FAILED"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "fingerprint",
+          "anchor",
+          "status",
+          "required",
+          "reason",
+          "mention_count",
+          "rules"
+        ],
+        "title": "SynthesisEvidenceItem",
+        "type": "object"
+      },
+      "SynthesisEvidencePage": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/SynthesisEvidenceItem"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "page": {
+            "title": "Page",
+            "type": "integer"
+          },
+          "page_size": {
+            "title": "Page Size",
+            "type": "integer"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          },
+          "total_pages": {
+            "title": "Total Pages",
+            "type": "integer"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "page",
+          "page_size",
+          "total",
+          "total_pages",
+          "version"
+        ],
+        "title": "SynthesisEvidencePage",
+        "type": "object"
+      },
+      "SynthesisRuleLink": {
+        "properties": {
+          "fingerprint": {
+            "title": "Fingerprint",
+            "type": "string"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "PENDING",
+              "EXTRACTED",
+              "VERIFIED",
+              "MERGED",
+              "CONFLICTED",
+              "EXCLUDED",
+              "FAILED"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "fingerprint",
+          "status",
+          "reason"
+        ],
+        "title": "SynthesisRuleLink",
+        "type": "object"
+      },
+      "SynthesisRunDetail": {
+        "properties": {
+          "available_actions": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Available Actions",
+            "type": "array"
+          },
+          "backend": {
+            "title": "Backend",
+            "type": "string"
+          },
+          "blocker": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Blocker"
+          },
+          "coverage": {
+            "$ref": "#/components/schemas/SynthesisCoverage"
+          },
+          "manifest_digest": {
+            "title": "Manifest Digest",
+            "type": "string"
+          },
+          "phase": {
+            "title": "Phase",
+            "type": "string"
+          },
+          "previous_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Previous Id"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "proposal_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proposal Id"
+          },
+          "release_id": {
+            "title": "Release Id",
+            "type": "string"
+          },
+          "revision": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Revision"
+          },
+          "source": {
+            "title": "Source",
+            "type": "string"
+          },
+          "synthesis_run_id": {
+            "title": "Synthesis Run Id",
+            "type": "string"
+          },
+          "target": {
+            "title": "Target",
+            "type": "string"
+          },
+          "task_id": {
+            "title": "Task Id",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "synthesis_run_id",
+          "task_id",
+          "project_id",
+          "source",
+          "target",
+          "version",
+          "release_id",
+          "backend",
+          "manifest_digest",
+          "phase",
+          "coverage",
+          "available_actions",
+          "proposal_id",
+          "revision",
+          "previous_id",
+          "blocker"
+        ],
+        "title": "SynthesisRunDetail",
+        "type": "object"
+      },
       "SystemEventItem": {
         "description": "Serialized operational system event record.",
         "properties": {
@@ -28106,6 +28581,174 @@
           }
         },
         "summary": "Post Distillation Convert Legacy Import",
+        "tags": [
+          "distillation"
+        ]
+      }
+    },
+    "/api/v1/distillation/{project_id}/synthesis-runs/{synthesis_run_id}": {
+      "get": {
+        "operationId": "get_synthesis_run_detail_api_v1_distillation__project_id__synthesis_runs__synthesis_run_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "synthesis_run_id",
+            "required": true,
+            "schema": {
+              "title": "Synthesis Run Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_SynthesisRunDetail_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Synthesis Run Detail",
+        "tags": [
+          "distillation"
+        ]
+      }
+    },
+    "/api/v1/distillation/{project_id}/synthesis-runs/{synthesis_run_id}/evidence": {
+      "get": {
+        "operationId": "list_synthesis_evidence_api_v1_distillation__project_id__synthesis_runs__synthesis_run_id__evidence_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "synthesis_run_id",
+            "required": true,
+            "schema": {
+              "title": "Synthesis Run Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "PENDING",
+                    "EXTRACTED",
+                    "VERIFIED",
+                    "MERGED",
+                    "CONFLICTED",
+                    "EXCLUDED",
+                    "FAILED"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "default": 1,
+              "maximum": 1000000,
+              "minimum": 1,
+              "title": "Page",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Page Size",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "expected_version",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Expected Version"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_SynthesisEvidencePage_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Synthesis Evidence",
         "tags": [
           "distillation"
         ]

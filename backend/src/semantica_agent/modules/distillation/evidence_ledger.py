@@ -1,0 +1,359 @@
+"""S16 frozen runs, one row per location, independently checked rule links."""
+
+from collections import Counter
+from datetime import datetime
+from uuid import uuid4
+
+from sqlalchemy import JSON, DateTime, ForeignKey, ForeignKeyConstraint, Index, String, select
+from sqlalchemy.orm import Mapped, mapped_column
+
+from semantica_agent.core.errors import AppError
+from semantica_agent.db.base import Base
+from semantica_agent.db.engine import create_session_factory
+from semantica_agent.modules.iam.usecases import _utc_now
+
+STATES = ("CONFLICTED", "FAILED", "PENDING", "EXTRACTED", "VERIFIED", "MERGED", "EXCLUDED")
+
+
+class Run(Base):
+    __tablename__ = "distillation_synthesis_runs"
+    __table_args__ = (
+        Index("ix_synthesis_task", "project_id", "task_id"),
+        Index("ix_synthesis_proposal", "project_id", "proposal_id"),
+    )
+    run_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    project_id: Mapped[str] = mapped_column(String(64))
+    task_id: Mapped[str] = mapped_column(String(128))
+    user_id: Mapped[str] = mapped_column(String(64))
+    source: Mapped[str] = mapped_column(String(32))
+    target: Mapped[str] = mapped_column(String(256))
+    frozen: Mapped[dict] = mapped_column(JSON)
+    config: Mapped[dict] = mapped_column(JSON, default=dict)
+    version: Mapped[int] = mapped_column(default=1)
+    phase: Mapped[str] = mapped_column(String(32), default="discovered")
+    usage: Mapped[dict] = mapped_column(JSON, default=dict)
+    blocker: Mapped[str | None] = mapped_column(String(256))
+    proposal_id: Mapped[str | None] = mapped_column(String(40))
+    revision: Mapped[int | None]
+    previous_id: Mapped[str | None] = mapped_column(String(32))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utc_now)
+
+
+class Evidence(Base):
+    __tablename__ = "distillation_synthesis_evidence"
+    __table_args__ = (Index("ix_synthesis_state", "run_id", "status", "fingerprint"),)
+    run_id: Mapped[str] = mapped_column(
+        ForeignKey("distillation_synthesis_runs.run_id"), primary_key=True
+    )
+    fingerprint: Mapped[str] = mapped_column(String(64), primary_key=True)
+    anchor: Mapped[dict] = mapped_column(JSON)
+    mentions: Mapped[list] = mapped_column(JSON)
+    rules: Mapped[list] = mapped_column(JSON)
+    status: Mapped[str] = mapped_column(String(24))
+    required: Mapped[bool]
+    reason: Mapped[str] = mapped_column(String(512))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utc_now)
+
+
+class Decision(Base):
+    __tablename__ = "distillation_evidence_decisions"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["run_id", "fingerprint"],
+            [
+                "distillation_synthesis_evidence.run_id",
+                "distillation_synthesis_evidence.fingerprint",
+            ],
+        ),
+    )
+    run_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    fingerprint: Mapped[str] = mapped_column(String(64), primary_key=True)
+    version: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(24))
+    reason: Mapped[str] = mapped_column(String(512))
+    rules: Mapped[list] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utc_now)
+
+
+def invalid():
+    return AppError(
+        status_code=409, code="SYNTHESIS_UNRESOLVED", message="来源、规则或执行版本尚未核实"
+    )
+
+
+def create(db, *, user_id, task_id, frozen, target, source):
+    if not target.strip() or len(target) > 256 or not task_id or len(task_id) > 128:
+        raise invalid()
+    run = Run(
+        run_id=uuid4().hex,
+        project_id=frozen["project_id"],
+        task_id=task_id,
+        user_id=user_id,
+        frozen=frozen,
+        target=target.strip(),
+        source=source,
+    )
+    db.add(run)
+    db.flush()
+    return run
+
+
+def coverage(db, run_id):
+    db.flush()
+    counts = Counter(dict.fromkeys(STATES, 0))
+    raw = 0
+    distinct = set()
+    blocked = False
+    rows = db.execute(
+        select(Evidence.status, Evidence.mentions, Evidence.rules, Evidence.required)
+        .where(Evidence.run_id == run_id)
+        .execution_options(yield_per=128)
+    )
+    for status, mentions, rules, required in rows:
+        counts[status] += 1
+        raw += len(mentions)
+        distinct.update(r["fingerprint"] for r in rules)
+        if status != "EXCLUDED" and (
+            status != "MERGED" or not rules or any(r["status"] != "MERGED" for r in rules)
+        ):
+            blocked = True
+        if required and status == "EXCLUDED":
+            blocked = True
+    total = counts.total()
+    n = total - counts["EXCLUDED"]
+    merged = counts["MERGED"]
+    verified = merged + counts["VERIFIED"]
+    return dict(
+        raw_mentions=raw,
+        unique_sources=total,
+        unique_rules=len(distinct),
+        excluded=counts["EXCLUDED"],
+        denominator=n,
+        verified=verified,
+        merged=merged,
+        verification_rate=verified / n if n else None,
+        merge_rate=merged / n if n else None,
+        by_status=dict(counts),
+        blocked=blocked or not n,
+    )
+
+
+def _record(db, run, item, user_id):
+    item.updated_at = _utc_now()
+    db.add(
+        Decision(
+            run_id=run.run_id,
+            fingerprint=item.fingerprint,
+            version=run.version,
+            status=item.status,
+            reason=item.reason,
+            rules=item.rules,
+            user_id=user_id,
+        )
+    )
+
+
+def discover(engine, settings, *, user_id, frozen, target, task_id, source="migration"):
+    from .evidence_identity import classify, evidence_fingerprint
+    from .evidence_sources import iter_sources, reauthorize
+
+    gathered = {}
+    for mention, anchor, text in iter_sources(
+        engine, settings, user_id=user_id, frozen=frozen, target=target
+    ):
+        key = evidence_fingerprint(anchor, text)
+        status, reason = classify(mention, text)
+        item = gathered.setdefault(
+            key,
+            Evidence(
+                fingerprint=key,
+                anchor=anchor,
+                status=status,
+                reason=reason,
+                required=status != "EXCLUDED",
+                mentions=[],
+                rules=[],
+            ),
+        )
+        if item.status != status:
+            item.status, item.reason, item.required = "CONFLICTED", "同一出处的提及分类不一致", True
+        item.mentions.append(
+            {
+                k: mention.get(k)
+                for k in (
+                    "mention_id",
+                    "triage_category",
+                    "mention_role",
+                    "business_domain",
+                    "applicable_scope",
+                    "effective_from",
+                    "effective_to",
+                    "statement_type",
+                    "source_authority",
+                )
+            }
+        )
+    with create_session_factory(engine).begin() as db:
+        reauthorize(db, user_id=user_id, settings=settings, frozen=frozen)
+        run = create(
+            db, user_id=user_id, task_id=task_id, frozen=frozen, target=target, source=source
+        )
+        for item in gathered.values():
+            item.run_id = run.run_id
+            db.add(item)
+        db.flush()
+        for item in gathered.values():
+            _record(db, run, item, user_id)
+        if not any(i.required for i in gathered.values()):
+            run.blocker = "无适用证据"
+    return run
+
+
+def require_reviewed(db, proposal, user_id, settings=None):
+    """Both individual and batch decisions pass through this fence."""
+    from .evidence_sources import reauthorize
+
+    runs = list(
+        db.scalars(
+            select(Run)
+            .where(Run.project_id == proposal.project_id, Run.proposal_id == proposal.proposal_id)
+            .with_for_update()
+        )
+    )
+    if proposal.source == "migration" and not runs:
+        raise invalid()
+    for run in runs:
+        if (
+            run.revision != proposal.current_revision
+            or run.blocker
+            or coverage(db, run.run_id)["blocked"]
+        ):
+            raise invalid()
+        reauthorize(db, user_id=user_id, settings=settings, frozen=run.frozen)
+
+
+def change(db, run, updates, *, user_id, expected_version, settings=None):
+    """Apply a complete extraction or advance known rule links under the owning run lock."""
+    from .evidence_sources import reauthorize
+
+    live = db.get(Run, run.run_id, with_for_update=True, populate_existing=True)
+    if not live or live.version != expected_version or live.proposal_id or not updates:
+        raise invalid()
+    reauthorize(db, user_id=user_id, settings=settings, frozen=live.frozen)
+    touched = {}
+    additions = set()
+    for fingerprint, links in updates.items():
+        item = db.get(Evidence, (live.run_id, fingerprint))
+        if not item or not item.required or item.status in ("CONFLICTED", "MERGED"):
+            raise invalid()
+        prior = {r["fingerprint"] for r in item.rules}
+        item.rules = _advance(live.target, item, links)
+        additions.update(r["fingerprint"] for r in item.rules if r["fingerprint"] not in prior)
+        item.status = min((r["status"] for r in item.rules), key=STATES.index)
+        item.reason = next(r["reason"] for r in item.rules if r["status"] == item.status)
+        if item.status not in ("CONFLICTED", "FAILED") and _missing_mentions(item):
+            item.status, item.reason = "PENDING", "尚有同一出处的提及未关联规则"
+        touched[fingerprint] = item
+    db.flush()
+    if additions:
+        _check_conflicts(db, live, touched, additions)
+    live.version += 1
+    live.updated_at = _utc_now()
+    for item in touched.values():
+        _record(db, live, item, user_id)
+    db.flush()
+
+
+def _missing_mentions(item):
+    assigned = {key for link in item.rules for key in link["mention_ids"]}
+    return any(m.get("mention_id") not in assigned for m in item.mentions)
+
+
+def _advance(target, item, links):
+    from .evidence_identity import Rule, semantic_fingerprint
+
+    if not links:
+        raise invalid()
+    by_id = {link["fingerprint"]: link for link in item.rules}
+    allowed = {
+        None: {"EXTRACTED"},
+        "EXTRACTED": {"VERIFIED", "FAILED", "CONFLICTED"},
+        "VERIFIED": {"MERGED", "FAILED", "CONFLICTED"},
+        "FAILED": {"EXTRACTED"},
+    }
+    seen = set()
+    for entry in links:
+        rule = Rule.model_validate(entry["rule"])
+        key = semantic_fingerprint(rule)
+        status = entry["status"]
+        reason = entry["reason"].strip()
+        old = by_id.get(key, {}).get("status")
+        matching = [
+            m.get("mention_id")
+            for m in item.mentions
+            if all(
+                not m.get(k) or m[k].strip() == getattr(rule, k)
+                for k in ("business_domain", "applicable_scope")
+            )
+        ]
+        ids = entry.get(
+            "mention_ids",
+            by_id.get(key, {}).get("mention_ids", matching if len(matching) == 1 else []),
+        )
+        if (
+            not ids
+            or not isinstance(ids, list)
+            or not set(ids) <= set(matching)
+            or old
+            and set(ids) != set(by_id[key]["mention_ids"])
+        ):
+            raise invalid()
+        if (
+            key in seen
+            or rule.target != target
+            or not 0 < len(reason) <= 512
+            or status not in allowed.get(old, set())
+        ):
+            raise invalid()
+        seen.add(key)
+        by_id[key] = dict(
+            fingerprint=key,
+            mention_ids=ids,
+            status=status,
+            reason=reason,
+            rule=rule.model_dump(mode="json"),
+        )
+    return list(by_id.values())
+
+
+def _check_conflicts(db, run, touched, active):
+    from .evidence_identity import Rule, conflicts, subject
+
+    # Compare distinct rules once. Every location keeps its own verification state.
+    rules = {}
+    sources = {}
+    groups = {}
+    for row in db.scalars(select(Evidence).where(Evidence.run_id == run.run_id)):
+        for entry in row.rules:
+            key = entry["fingerprint"]
+            if key not in rules:
+                rules[key] = Rule.model_validate(entry["rule"])
+                groups.setdefault(subject(rules[key]), []).append(key)
+            sources.setdefault(key, []).append(row)
+    disputed = set()
+    for key in active:
+        for other in groups[subject(rules[key])]:
+            if key != other and conflicts(rules[key], rules[other]):
+                disputed.update((key, other))
+    reason = "相同语境的规则在相交有效期内存在分歧"
+    for key in disputed:
+        for item in sources[key]:
+            item.status = "CONFLICTED"
+            item.reason = reason
+            item.rules = [
+                dict(r, status="CONFLICTED", reason=reason) if r["fingerprint"] in disputed else r
+                for r in item.rules
+            ]
+            touched[item.fingerprint] = item

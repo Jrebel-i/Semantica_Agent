@@ -1281,6 +1281,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/distillation/{project_id}/synthesis-runs/{synthesis_run_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Synthesis Run Detail */
+        get: operations["get_synthesis_run_detail_api_v1_distillation__project_id__synthesis_runs__synthesis_run_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/distillation/{project_id}/synthesis-runs/{synthesis_run_id}/evidence": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Synthesis Evidence */
+        get: operations["list_synthesis_evidence_api_v1_distillation__project_id__synthesis_runs__synthesis_run_id__evidence_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/distillation/{project_id}/{channel}/items": {
         parameters: {
             query?: never;
@@ -3982,6 +4016,30 @@ export interface components {
             /** Code */
             code: string;
             data?: components["schemas"]["SnapshotHistory"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[SynthesisEvidencePage] */
+        ApiEnvelope_SynthesisEvidencePage_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["SynthesisEvidencePage"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[SynthesisRunDetail] */
+        ApiEnvelope_SynthesisRunDetail_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["SynthesisRunDetail"] | null;
             /** Message */
             message: string;
             /** Request Id */
@@ -9000,6 +9058,132 @@ export interface components {
              */
             project_id: string;
         };
+        /** SynthesisAnchor */
+        SynthesisAnchor: {
+            /** Doc Id */
+            doc_id: string;
+            /** End Line */
+            end_line: number;
+            /** End Offset */
+            end_offset: number | null;
+            /** Parser Version */
+            parser_version: string;
+            /** Section Id */
+            section_id: string;
+            /** Start Line */
+            start_line: number;
+            /** Start Offset */
+            start_offset: number | null;
+            /** Version Id */
+            version_id: string;
+        };
+        /** SynthesisCoverage */
+        SynthesisCoverage: {
+            /** Blocked */
+            blocked: boolean;
+            /** By Status */
+            by_status: {
+                [key: string]: number;
+            };
+            /** Denominator */
+            denominator: number;
+            /** Excluded */
+            excluded: number;
+            /** Merge Rate */
+            merge_rate: number | null;
+            /** Merged */
+            merged: number;
+            /** Raw Mentions */
+            raw_mentions: number;
+            /** Unique Rules */
+            unique_rules: number;
+            /** Unique Sources */
+            unique_sources: number;
+            /** Verification Rate */
+            verification_rate: number | null;
+            /** Verified */
+            verified: number;
+        };
+        /** SynthesisEvidenceItem */
+        SynthesisEvidenceItem: {
+            anchor: components["schemas"]["SynthesisAnchor"];
+            /** Fingerprint */
+            fingerprint: string;
+            /** Mention Count */
+            mention_count: number;
+            /** Reason */
+            reason: string;
+            /** Required */
+            required: boolean;
+            /** Rules */
+            rules: components["schemas"]["SynthesisRuleLink"][];
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "PENDING" | "EXTRACTED" | "VERIFIED" | "MERGED" | "CONFLICTED" | "EXCLUDED" | "FAILED";
+        };
+        /** SynthesisEvidencePage */
+        SynthesisEvidencePage: {
+            /** Items */
+            items: components["schemas"]["SynthesisEvidenceItem"][];
+            /** Page */
+            page: number;
+            /** Page Size */
+            page_size: number;
+            /** Total */
+            total: number;
+            /** Total Pages */
+            total_pages: number;
+            /** Version */
+            version: number;
+        };
+        /** SynthesisRuleLink */
+        SynthesisRuleLink: {
+            /** Fingerprint */
+            fingerprint: string;
+            /** Reason */
+            reason: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "PENDING" | "EXTRACTED" | "VERIFIED" | "MERGED" | "CONFLICTED" | "EXCLUDED" | "FAILED";
+        };
+        /** SynthesisRunDetail */
+        SynthesisRunDetail: {
+            /** Available Actions */
+            available_actions: string[];
+            /** Backend */
+            backend: string;
+            /** Blocker */
+            blocker: string | null;
+            coverage: components["schemas"]["SynthesisCoverage"];
+            /** Manifest Digest */
+            manifest_digest: string;
+            /** Phase */
+            phase: string;
+            /** Previous Id */
+            previous_id: string | null;
+            /** Project Id */
+            project_id: string;
+            /** Proposal Id */
+            proposal_id: string | null;
+            /** Release Id */
+            release_id: string;
+            /** Revision */
+            revision: number | null;
+            /** Source */
+            source: string;
+            /** Synthesis Run Id */
+            synthesis_run_id: string;
+            /** Target */
+            target: string;
+            /** Task Id */
+            task_id: string;
+            /** Version */
+            version: number;
+        };
         /**
          * SystemEventItem
          * @description Serialized operational system event record.
@@ -13611,6 +13795,75 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_DistillationProposalDetail_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_synthesis_run_detail_api_v1_distillation__project_id__synthesis_runs__synthesis_run_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                synthesis_run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_SynthesisRunDetail_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_synthesis_evidence_api_v1_distillation__project_id__synthesis_runs__synthesis_run_id__evidence_get: {
+        parameters: {
+            query?: {
+                status?: ("PENDING" | "EXTRACTED" | "VERIFIED" | "MERGED" | "CONFLICTED" | "EXCLUDED" | "FAILED") | null;
+                page?: number;
+                page_size?: number;
+                expected_version?: number | null;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+                synthesis_run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_SynthesisEvidencePage_"];
                 };
             };
             /** @description Validation Error */

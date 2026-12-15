@@ -1,0 +1,226 @@
+"""S16 identities for authorized source spans and separately verified business rules."""
+
+import hashlib
+import json
+import re
+from datetime import date
+from typing import Annotated, Literal, Self
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+_SOURCE = ("project_id", "doc_id", "version_id", "parser_version", "section_id")
+
+
+def _fingerprint(version: str, fields: dict) -> str:
+    payload = json.dumps(
+        [version, fields], ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def evidence_fingerprint(anchor: dict, text: str) -> str:
+    """The caller verifies the frozen source and supplies its exact original span."""
+    source = {k: anchor.get(k) for k in _SOURCE}
+    if any(not isinstance(v, str) or not v.strip() for v in (*source.values(), text)):
+        raise ValueError("缺少证据来源或原文")
+    first, last = anchor.get("start_line"), anchor.get("end_line")
+    if type(first) is not int or type(last) is not int or not 1 <= first <= last:
+        raise ValueError("证据行范围无效")
+    start, end = anchor.get("start_offset"), anchor.get("end_offset")
+    if (start, end) != (None, None) and not (
+        first == last
+        and type(start) is int
+        and type(end) is int
+        and 0 <= start < end
+        and end - start == len(text)
+    ):
+        raise ValueError("证据偏移无效")
+    source.update(
+        start_line=first,
+        end_line=last,
+        start_offset=start,
+        end_offset=end,
+        text_sha256=hashlib.sha256(text.encode()).hexdigest(),
+    )
+    return _fingerprint("evidence-v1", source)
+
+
+_UNKNOWN = {
+    "?",
+    "？",
+    "-",
+    "未知",
+    "不明",
+    "不详",
+    "未定",
+    "待定",
+    "待核实",
+    "待确认",
+    "未明确",
+    "未知范围",
+    "范围未知",
+    "范围不明",
+    "未提供",
+    "未说明",
+    "未指定",
+    "未核实",
+    "待核对",
+    "n/a",
+    "unknown",
+    "null",
+    "tbd",
+    "unspecified",
+}
+_CAVEAT = re.compile(
+    r"大于|小于|等于|计入|方可|至多|至少|高于|低于|超过|须|免单|以内|以上|以下|满足|满|每|[0-9%％]|"
+    r"不|非|否|勿|无|未|除|禁|仅|只|但|限|例外|特殊|豁免|排|必须|若|条件|否则|另有|其他|其它|"
+    r"见|参照|参考|依据|按照|同上|同下|如上|如下|引用|附表|附件|详述|第.{1,16}[条节章]|《|https?://|\]\(|"
+    r"有效|生效|失效|废止|适用|截至|截止|开始|起算|期间|临时|暂|草案|试行|历史|讨论|变更|更新|"
+    r"定义|公式|口径|枚举|边界|[=<>≤≥≠]|[0-9]{4}[-年/.]|"
+    r"\b(?:no|not|never|except\w*|exclud\w*|unless|without|excluding|only|if|but|until|"
+    r"enum|boundary|temporal|discussion|filter|before|after|since|effective|valid|draft|see|refer\w*|per|definition|formula|must)\b|n't\b",
+    re.IGNORECASE,
+)
+
+
+def _known(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and any(c.isprintable() and not c.isspace() for c in value)
+        and value.strip().casefold() not in _UNKNOWN
+    )
+
+
+def _specific(value: object) -> bool:
+    return _known(value) and value.strip() != "不适用"
+
+
+def classify(mention: dict, text: str) -> tuple[str, str]:
+    """Only an unambiguous S04 background/skip pair can leave the denominator."""
+    kind, role = mention.get("triage_category"), mention.get("mention_role")
+    background = kind in ("SCENARIO_CONTEXT", "SKIP_DISTILL")
+    substantive = role in ("primary_def", "boundary_patch", "enum_dict", "formula")
+    if (background and substantive) or (kind == "DEFINITIONAL" and role in ("context", "note")):
+        return "CONFLICTED", "提及分类与角色不一致，需回读原文"
+    if not all(_specific(mention.get(k)) for k in ("business_domain", "applicable_scope")):
+        return "PENDING", "业务域或适用范围待核实"
+    if (
+        kind == "DISCUSSION_OR_TEMPORAL"
+        or mention.get("effective_from")
+        or mention.get("effective_to")
+    ):
+        return "PENDING", "需核实讨论结论和生效区间"
+    if kind == "DEFINITIONAL" or substantive:
+        return "PENDING", "定义、公式、枚举或边界需核实"
+    if not background or role not in ("context", "note"):
+        return "PENDING", "提及分类或角色待核实"
+    if not _known(text) or mention.get("unresolved_terms"):
+        return "PENDING", "原文或子概念待核实"
+    context = (
+        text,
+        mention["applicable_scope"],
+        mention.get("summary_claim", ""),
+        mention.get("statement_type", ""),
+    )
+    if (
+        mention.get("conditions")
+        or mention.get("exceptions")
+        or any(not isinstance(value, str) or _CAVEAT.search(value) for value in context)
+    ):
+        return "PENDING", "可能含限制、时效或引用，需核实"
+    if kind == "SKIP_DISTILL":
+        return "EXCLUDED", "来源标注跳过蒸馏，未发现需复核的限定"
+    return "EXCLUDED", "仅为场景背景，未发现需复核的限定"
+
+
+_Label = Annotated[str, Field(min_length=1, max_length=256)]
+_Clause = Annotated[str, Field(min_length=1, max_length=2000)]
+_Date = Annotated[str, Field(pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")]
+
+
+class Rule(BaseModel):
+    """Verified context. Null endpoints explicitly denote unbounded inclusive dates."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True, frozen=True)
+
+    target: _Label
+    business_domain: _Label
+    object: _Label
+    applicable_scope: _Label
+    effective_from: _Date | None
+    effective_to: _Date | None
+    statement_type: Literal["definition", "formula", "enum", "filter", "boundary", "exception"]
+    assertion: _Clause
+    formula: _Clause | None
+    unit: _Label
+    precision: _Label
+    grain: _Label
+    conditions: list[_Clause] = Field(max_length=64)
+    exceptions: list[_Clause] = Field(max_length=64)
+
+    @field_validator("target", "business_domain", "object", "applicable_scope")
+    @classmethod
+    def trim_subject(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator("conditions")
+    @classmethod
+    def trim_conditions(cls, values: list[str]) -> list[str]:
+        return [v.strip() for v in values]
+
+    @model_validator(mode="after")
+    def verify_context(self) -> Self:
+        context = (self.target, self.business_domain, self.object, self.applicable_scope)
+        if not all(_specific(v) for v in context):
+            raise ValueError("规则缺少目标、业务域、对象或适用范围")
+        clauses = (
+            self.assertion,
+            self.unit,
+            self.precision,
+            self.grain,
+            *self.conditions,
+            *self.exceptions,
+        )
+        if not all(_known(v) for v in clauses):
+            raise ValueError("规则含未核实内容")
+        if (self.statement_type == "formula" or self.formula is not None) and not _specific(
+            self.formula
+        ):
+            raise ValueError("公式未核实")
+        start = date.fromisoformat(self.effective_from) if self.effective_from else date.min
+        end = date.fromisoformat(self.effective_to) if self.effective_to else date.max
+        if start > end:
+            raise ValueError("规则有效期倒置")
+        return self
+
+
+def semantic_fingerprint(rule: Rule) -> str:
+    return _fingerprint("semantic-v1", rule.model_dump())
+
+
+_SUBJECT = (
+    "target",
+    "business_domain",
+    "object",
+    "applicable_scope",
+    "statement_type",
+    "conditions",
+)
+_ASSERTION = ("assertion", "formula", "unit", "precision", "grain", "exceptions")
+
+
+def subject(rule: Rule) -> tuple:
+    return tuple(getattr(rule, k) for k in _SUBJECT[:-1]) + (tuple(rule.conditions),)
+
+
+def conflicts(left: Rule, right: Rule) -> bool:
+    """Flag divergent assertions for review. ISO day strings compare chronologically."""
+    if subject(left) != subject(right):
+        return False
+    for end, start in (
+        (left.effective_to, right.effective_from),
+        (right.effective_to, left.effective_from),
+    ):
+        if end and start and end < start:
+            return False
+    return any(getattr(left, k) != getattr(right, k) for k in _ASSERTION)

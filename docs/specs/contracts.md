@@ -1,6 +1,6 @@
 # 路由与验收归属
 
-基于[契约 §2–3](../../init/Semantica%20Api%20And%20Mcp%20Contracts.md)的分工快照。REST 路径均省略 `/api/v1`，基线 88 条，含本表扩展共 114 条，含流式与文件响应。每条只指定一个对外入口负责人，跨模块业务写入交数据所有者。建议新增的操作见[总览](README.md)，不计入本表。S01 和 S14 负责工程与部署，不新增业务路由。
+基于[契约 §2–3](../../init/Semantica%20Api%20And%20Mcp%20Contracts.md)的分工快照。REST 路径均省略 `/api/v1`，基线 88 条，含本表扩展共 116 条，含流式与文件响应。每条只指定一个对外入口负责人，跨模块业务写入交数据所有者。建议新增的操作见[总览](README.md)，不计入本表。S01 和 S14 负责工程与部署，不新增业务路由。
 
 [快照差异](../snapshot-alignment.md)沿用 S05 的批次信息、S07 的构建读视图和 S11 的修订记录。BZoneDiffReport 是内部协作契约，S08 和 S09 共享查询准入与禁用判定。
 
@@ -179,11 +179,13 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 
 发送时使用 `attachments` 传附件编号、`active_personal_skill_ids` 传本人启用的技能编号。Web 同时提交编号到版本号的映射 `active_personal_skill_versions`，版本变化时返回 409 `CHAT_SKILL_CHANGED`，保留未发送附件。会话详情中的 `client_request_id` 可核对断线前提交的轮次。技能另需 `personal:workspace`，最多 5 个，限合计 256 KiB 的 UTF-8 文本包。旧技能包的附属文件若只留有截断预览，需要重新上传。受理时一次性消费所选附件并固定技能版本，失败重发同一请求号只回放已受理的轮次。文件只读挂载到本轮 Pod，历史仅保留挂载元数据和回答。
 
-## [S11](11-distillation.md) · 16 项
+## [S11](11-distillation.md) · 18 项
 
 | 方法 | 路径 | 入口权限 |
 | --- | --- | --- |
 | POST | `/chat/sessions/{session_id}/corrections` | `ask:chat` |
+| GET | `/distillation/{project_id}/synthesis-runs/{synthesis_run_id}` | `distill:manage` + `knowledge:assets` + `ask:chat` |
+| GET | `/distillation/{project_id}/synthesis-runs/{synthesis_run_id}/evidence` | 同上 |
 | GET | `/distillation/{project_id}/{channel}/items` | `distill:manage` |
 | GET | `/distillation/{project_id}/{channel}/items/{item_id}` | `distill:manage` |
 | POST | `/distillation/{project_id}/{channel}/items/{item_id}/retry` | `distill:manage` |
@@ -214,13 +216,13 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 
 ### [S16](16-scalable-knowledge-synthesis.md) · 主动迁移与续扫
 
-以下为候选 REST 扩展，单独评审 OpenAPI 和前端类型，不改变 88 条基线及十项 MCP。相对路径以 `/distillation/{project_id}` 为根。S11 负责业务执行，S01 调度，S04 负责授权原文，S13 管理后台模型能力。
+执行详情和出处分页已列入上表，其余为候选 REST 扩展，单独评审 OpenAPI 和前端类型，不改变 88 条基线及十项 MCP。相对路径以 `/distillation/{project_id}` 为根。S11 负责业务执行，S01 调度，S04 负责授权原文，S13 管理后台模型能力。
 
 | 候选操作 | 输入与结果 |
 | --- | --- |
 | `POST /synthesis-tasks/preview`、`POST /synthesis-tasks` | 模式 full、incremental 或 selected，目标文件夹、文档或概念，增量基准和预算。服务端解析目标与取证范围，返回版本、预计规模或未知。发起核对预览版本及幂等键，返回任务 ID |
 | `GET /synthesis-tasks`、`GET /synthesis-tasks/{task_id}` | 按项目分页查看任务、概念执行、部分失败、累计消耗和剩余额度。无变更时明确显示零目标 |
-| `GET /synthesis-runs/{synthesis_run_id}`、同路径下 `GET /evidence` | 返回执行版本、阶段、统计、可用操作、可空提案及修订。按状态分页获取授权锚点、覆盖关系和阻塞原因 |
+| `GET /synthesis-runs/{synthesis_run_id}`、同路径下 `GET /evidence` | 返回执行版本、阶段、统计、可用操作、可空提案及修订。按 status、page、page_size 分页获取授权锚点、规则指纹及阻塞原因。可带 expected_version，版本不符返回 409 |
 | `POST /synthesis-runs/{synthesis_run_id}/pause`、同级 `continue-scan`、`reanalyze`、`cancel` | 预期执行版本和幂等键。暂停或继续原执行，按最新版重分析返回新执行 ID，取消停止调度。没有提案也能操作。重复请求幂等，并发冲突返回 409 |
 | 采纳与裁决 | 复用 S11 修订入口。核验执行、提案、预期修订和清单，拒绝过期、未核实与未解决冲突。采纳预览不表示批准 |
 

@@ -1,0 +1,210 @@
+"""S16 evidence locations and verified business rules have different identities."""
+
+import pytest
+
+from semantica_agent.modules.distillation.evidence_identity import (
+    Rule,
+    classify,
+    conflicts,
+    evidence_fingerprint,
+    semantic_fingerprint,
+)
+
+ANCHOR = dict(
+    project_id="p",
+    doc_id="d",
+    version_id="v",
+    parser_version="parser",
+    section_id="s",
+    start_line=1,
+    end_line=1,
+)
+TEXT = "净额=实付-退款"
+
+
+def test_evidence_identifies_source_independent_of_transient_mentions():
+    key = evidence_fingerprint(ANCHOR, TEXT)
+    assert len(key) == 64
+    assert (
+        evidence_fingerprint(
+            dict(
+                ANCHOR, start_offset=None, end_offset=None, claim_sha256="old", mention_id="another"
+            ),
+            TEXT,
+        )
+        == key
+    )
+    assert evidence_fingerprint(ANCHOR, TEXT + " ") != key
+    for changes in (
+        dict(project_id="other"),
+        dict(doc_id="other"),
+        dict(version_id="v2"),
+        dict(section_id="new"),
+        dict(parser_version="parser2"),
+        dict(start_line=20, end_line=20),
+        dict(start_offset=4, end_offset=4 + len(TEXT)),
+    ):
+        assert evidence_fingerprint(dict(ANCHOR, **changes), TEXT) != key
+    for changes in (
+        dict(section_id=""),
+        dict(start_line=True),
+        dict(start_line=2),
+        dict(end_offset=1),
+        dict(start_offset=-1, end_offset=1),
+    ):
+        with pytest.raises(ValueError):
+            evidence_fingerprint(dict(ANCHOR, **changes), TEXT)
+
+
+def test_exclusion_needs_consistent_background_and_context_without_caveats():
+    background = dict(
+        triage_category="SCENARIO_CONTEXT",
+        mention_role="context",
+        business_domain="财务",
+        applicable_scope="境内",
+        summary_claim="报表展示",
+        normalized_term="净额",
+    )
+    for kind in ("SKIP_DISTILL", "SCENARIO_CONTEXT"):
+        item = dict(background, triage_category=kind)
+        status, reason = classify(item, "报表展示")
+        assert status == "EXCLUDED" and reason
+        for text in (
+            "不包括赠票",
+            "订单金额大于100元方可使用",
+            "满100元可用，儿童票免单",
+            "每位客户至多三单",
+            "须满18岁",
+            "仅限会员",
+            "上限三个月",
+            "详见附表",
+            "除儿童外",
+            "参照《规则》",
+            "适用至明年",
+            "见第六章",
+            "unless approved",
+            "x <= 0",
+            "[补充](#notes)",
+        ):
+            status, reason = classify(item, text)
+            assert status == "PENDING" and reason and text not in reason
+        for fields in (
+            dict(applicable_scope=""),
+            dict(business_domain="待核实"),
+            dict(unresolved_terms=["代订"]),
+            dict(effective_to="明年"),
+            dict(effective_from="2000-01-01"),
+            dict(summary_claim="退款除外"),
+            dict(statement_type="草案"),
+            dict(statement_type="boundary"),
+            dict(applicable_scope="境内，港澳台除外"),
+            dict(applicable_scope="范围未知"),
+            dict(summary_claim=["不包括赠票"]),
+            dict(exceptions=["儿童"]),
+            dict(conditions=["年龄大于12岁"]),
+        ):
+            assert classify(dict(item, **fields), "报表展示")[0] == "PENDING"
+        for role in ("primary_def", "formula", "enum_dict", "boundary_patch"):
+            assert classify(dict(item, mention_role=role), "报表展示")[0] == "CONFLICTED"
+    for kind in ("DISCUSSION_OR_TEMPORAL", "DEFINITIONAL"):
+        assert (
+            classify(dict(background, triage_category=kind, mention_role="formula"), TEXT)[0]
+            == "PENDING"
+        )
+    status, reason = classify(
+        dict(background, triage_category="private-identifier"), "private-source"
+    )
+    assert status != "EXCLUDED" and "private" not in reason
+
+
+RULE = dict(
+    target="净额",
+    business_domain="财务",
+    object="订单",
+    applicable_scope="境内",
+    effective_from="2026-01-01",
+    effective_to="2026-06-30",
+    statement_type="formula",
+    assertion="实付扣减退款",
+    formula="实付-退款",
+    unit="元",
+    precision="0.01",
+    grain="订单日",
+    conditions=["金额>=0"],
+    exceptions=["不含赠票"],
+)
+
+
+def test_rule_identity_requires_verified_context_and_preserves_expression_details():
+    source = Rule(**RULE)
+    key = semantic_fingerprint(source)
+    assert semantic_fingerprint(Rule(**dict(reversed(list(RULE.items()))))) == key
+    for change in (
+        dict(target="实付"),
+        dict(business_domain="运营"),
+        dict(object="客票"),
+        dict(applicable_scope="境外"),
+        dict(effective_from=None),
+        dict(effective_to=None),
+        dict(statement_type="definition"),
+        dict(assertion="不扣减退款"),
+        dict(formula="退款-实付"),
+        dict(unit="分"),
+        dict(precision="0.010"),
+        dict(grain="订单月"),
+        dict(conditions=["金额>0"]),
+        dict(exceptions=["含赠票"]),
+    ):
+        assert semantic_fingerprint(Rule(**(RULE | change))) != key
+    for field in RULE:
+        with pytest.raises(ValueError):
+            Rule(**{k: v for k, v in RULE.items() if k != field})
+    for change in (
+        dict(object="未知"),
+        dict(applicable_scope="N/A"),
+        dict(object="未提供"),
+        dict(formula="不适用"),
+        dict(conditions=["\u200b"]),
+        dict(business_domain=" "),
+        dict(applicable_scope="待定"),
+        dict(statement_type="unknown"),
+        dict(conditions=["   "]),
+        dict(exceptions=["待核实"]),
+        dict(effective_from="2026-02-29"),
+        dict(effective_to="2025-01-01"),
+        dict(effective_to="20260101"),
+        dict(precision=0.01),
+        dict(formula=None),
+        dict(claim_sha256="hidden"),
+    ):
+        with pytest.raises(ValueError):
+            Rule(**(RULE | change))
+
+
+def test_only_incompatible_assertions_sharing_a_window_and_subject_conflict():
+    left = Rule(**RULE)
+    for change in (
+        dict(effective_from="2026-06-30", effective_to=None, formula="实付"),
+        dict(effective_from=None, effective_to="2026-01-01", formula="实付"),
+        dict(effective_from=None, effective_to=None, exceptions=[]),
+        dict(unit="美元"),
+        dict(precision="1"),
+        dict(grain="人次"),
+        dict(assertion="改用应付金额"),
+        dict(applicable_scope=RULE["applicable_scope"] + " ", formula="实付"),
+    ):
+        right = Rule(**(RULE | change))
+        assert conflicts(left, right) and conflicts(right, left)
+    for change in (
+        dict(),
+        dict(effective_from=None, effective_to=None),
+        dict(effective_from="2026-07-01", effective_to=None, formula="实付"),
+        dict(statement_type="filter", formula=None, assertion="仅限已出票"),
+        dict(conditions=["金额<0"], formula="实付"),
+        dict(object="客票", formula="实付"),
+        dict(business_domain="运营", formula="实付"),
+        dict(applicable_scope="境外", formula="实付"),
+        dict(target="实收", formula="实付"),
+    ):
+        right = Rule(**(RULE | change))
+        assert not conflicts(left, right) and not conflicts(right, left)

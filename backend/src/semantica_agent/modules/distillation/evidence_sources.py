@@ -1,0 +1,189 @@
+"""Read each S04 mention in a pinned S07 release before S11 classification."""
+
+import json
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from semantica_agent.core.errors import AppError
+from semantica_agent.modules.builds.models import Build, CurrentRelease
+from semantica_agent.modules.documents.parser import ParsedLine, scan_sensitive_content
+from semantica_agent.modules.documents.snapshots import (
+    _last_event,
+    current_snapshot_ref,
+    verified_payload,
+)
+from semantica_agent.modules.iam.authz import require_permission
+from semantica_agent.modules.iam.usecases import resolve_job_actor
+from semantica_agent.modules.projects.models import Project
+from semantica_agent.modules.warehouse.models import DtbPullConfig
+from semantica_agent.modules.warehouse.publication import latest_success
+from semantica_agent.modules.warehouse.usecases import _scope
+
+from . import frozen_sources
+
+_FIELDS = (
+    "project_id",
+    "doc_id",
+    "version_id",
+    "parser_version",
+    "section_id",
+    "start_line",
+    "end_line",
+    "start_offset",
+    "end_offset",
+)
+
+
+def _stale():
+    return AppError(status_code=409, code="A_EVIDENCE_STALE", message="冻结版本已过期，请重新取证")
+
+
+def _authorized_project(db, user_id, frozen, settings):
+    pid = frozen["project_id"]
+    actor = resolve_job_actor(db, user_id=user_id, job_id="synthesis_evidence")
+    for permission in ("distill:manage", "knowledge:assets", "ask:chat"):
+        require_permission(actor, permission, project_id=pid)
+    project = db.get(Project, pid, populate_existing=True)
+    seal = db.execute(
+        select(Build.published_digest, Build.storage_backend, Build.online_recall)
+        .join(CurrentRelease, CurrentRelease.release_id == Build.release_id)
+        .where(
+            Build.project_id == pid,
+            CurrentRelease.project_id == pid,
+            Build.release_id == frozen["release_id"],
+            Build.stage == "published",
+            Build.a_version == frozen["a_snapshot_ref"],
+            Build.b_version == frozen["b_snapshot_ref"],
+            Build.c_commit == frozen["base_c_commit"],
+        )
+    ).one_or_none()
+    if (
+        not project
+        or project.status != "active"
+        or project.project_type != frozen["project_type"]
+        or (project.git_head or "empty_tree") != frozen["base_c_commit"]
+        or not seal
+        or seal.published_digest != frozen["manifest_digest"]
+        or seal.storage_backend != frozen["backend"]
+        or seal.online_recall is False
+    ):
+        raise _stale()
+    if project.project_type == "warehouse":
+        if settings is None:
+            raise _stale()
+        batch = latest_success(db, pid)
+        cfg = db.get(DtbPullConfig, pid, populate_existing=True)
+        if (
+            not batch
+            or batch.batch_id != frozen["b_snapshot_ref"]
+            or batch.snapshot_status != "imported"
+            or not cfg
+            or cfg.baseline_pending
+            or cfg.scope_hash != batch.scope_hash
+            or cfg.approved_scope_hash != cfg.scope_hash
+            or not _scope(cfg, settings)[1]
+        ):
+            raise _stale()
+    elif frozen["b_snapshot_ref"] is not None:
+        raise _stale()
+
+
+def reauthorize(db, *, user_id, frozen, settings=None):
+    """Check live grants, publication and all source versions before returning ledger detail."""
+    _authorized_project(db, user_id, frozen, settings)
+    if current_snapshot_ref(db, frozen["project_id"]) != frozen["a_snapshot_ref"]:
+        raise _stale()
+
+
+def _original(mention, meta, data):
+    anchor = {key: mention.get(key) for key in _FIELDS}
+    first, last = anchor["start_line"], anchor["end_line"]
+    if (
+        type(first) is not int
+        or type(last) is not int
+        or not 1 <= first <= last <= len(data["lines"])
+        or anchor["parser_version"] != meta["parser_version"]
+        or data["parser_version"] != meta["parser_version"]
+        or data["content_sha256"] != meta["content_sha256"]
+    ):
+        raise frozen_sources._unavailable()
+    lines = data["lines"][first - 1 : last]
+    if any(
+        line["line_no"] != index or line["section_id"] != anchor["section_id"]
+        for index, line in enumerate(lines, first)
+    ):
+        raise frozen_sources._unavailable()
+    text = "\n".join(line["text"] for line in lines)
+    left, right = anchor["start_offset"], anchor["end_offset"]
+    if left is not None or right is not None:
+        if (
+            first != last
+            or type(left) is not int
+            or type(right) is not int
+            or not 0 <= left < right <= len(text)
+        ):
+            raise frozen_sources._unavailable()
+        text = text[left:right]
+    if scan_sensitive_content(
+        [
+            ParsedLine(first, text, "evidence"),
+            ParsedLine(first, json.dumps(mention, ensure_ascii=False), "evidence"),
+        ]
+    ):
+        raise frozen_sources._unavailable()
+    return anchor, text
+
+
+def iter_sources(engine, settings, *, user_id, frozen, target):
+    """Keep repeated anchors and all triage categories. Never hold a session over a yield."""
+    pid = frozen["project_id"]
+    with Session(engine) as db:
+        cutoff = _last_event(db, pid)
+        reauthorize(db, user_id=user_id, frozen=frozen, settings=settings)
+    actual, view = frozen_sources._read(
+        engine, settings, pid, user_id, frozen["release_id"], frozen["backend"]
+    )
+    if actual != frozen or not view.a_recall_enabled or not target.strip():
+        raise frozen_sources._unavailable()
+    term = target.strip().casefold()
+    items = (
+        m for m in view.manifest["mentions"] if m["normalized_term"].strip().casefold() == term
+    )
+    originals = {}
+    data = None
+    for mention in sorted(
+        items,
+        key=lambda m: (
+            m["doc_id"],
+            m["start_line"],
+            m.get("start_offset") or 0,
+            m["end_line"],
+            m["mention_id"],
+        ),
+    ):
+        doc_id = mention["doc_id"]
+        meta = view.manifest["documents"].get(doc_id)
+        if mention["project_id"] != pid or not meta or meta["version_id"] != mention["version_id"]:
+            raise frozen_sources._unavailable()
+        with Session(engine) as db:
+            # Every S04 change appends an event, including withdraw then restore.
+            # Compare its watermark per row without rebuilding the full A snapshot.
+            _authorized_project(db, user_id, frozen, settings)
+            if _last_event(db, pid) != cutoff:
+                raise _stale()
+            if data is None or data["doc_id"] != doc_id:
+                data = verified_payload(
+                    db, pid, doc_id, meta["version_id"], meta["snapshot_sha256"]
+                )
+                originals = {m["mention_id"]: m for m in data["mentions"]}
+        original = originals.get(mention["mention_id"])
+        if (
+            not original
+            or {k: v for k, v in original.items() if k != "matched_entity_ref"} != mention
+        ):
+            raise frozen_sources._unavailable()
+        anchor, text = _original(mention, meta, data)
+        yield mention, anchor, text
+    with Session(engine) as db:
+        reauthorize(db, user_id=user_id, frozen=frozen, settings=settings)

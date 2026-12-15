@@ -2150,6 +2150,7 @@ def decide_distillation_item(
     payload: DecideProposalRequest,
     request_id: str,
     now: datetime | None = None,
+    settings=None,
 ) -> DistillationProposalDetail:
     """Record approval or rejection on the current revision (never mutating Zone C repo files)."""
     require_permission(actor, "distill:manage", project_id=project_id)
@@ -2218,6 +2219,9 @@ def decide_distillation_item(
             )
 
         if payload.action == "approve":
+            from .evidence_ledger import require_reviewed
+
+            require_reviewed(session, proposal, actor.user.user_id, settings)
             if not current_rev.base_c_commit or not current_rev.evidence_sha256:
                 raise AppError(
                     status_code=409,

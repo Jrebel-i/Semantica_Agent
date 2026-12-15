@@ -198,6 +198,7 @@ def post_distillation_queue_item_decide(
         proposal_id=proposal_id,
         actor=actor,
         payload=payload,
+        settings=request.app.state.settings,
         request_id=get_request_id(request),
     )
     return make_envelope(

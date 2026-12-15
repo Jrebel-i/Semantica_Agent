@@ -25,7 +25,7 @@ BACKEND = {
     ),
     "retrieval": "project_mcp pg_* retrieval* build* snapshot_*",
     "builds": (
-        "eval_runs paged_tools frozen_sources "
+        "eval_runs paged_tools frozen_sources evidence_sources synthesis_router "
         "mcp_metadata join_proofs pg_* postgres_projects retrieval* ossie_export "
         "query_results alignment regeneration review_* build* jobs migrations zone_b_publication zone_c_git_commit snapshot_*"
     ),
@@ -34,7 +34,7 @@ BACKEND = {
         "lineage_regressions mapping_* multifile_revision_freeze build*"
     ),
     "documents": (
-        "document* snapshot_* snapshot_store multifile_revision_freeze "
+        "evidence_sources synthesis_router document* snapshot_* snapshot_store multifile_revision_freeze "
         "zone_c_git_commit build*"
     ),
     "semantics": (
@@ -42,7 +42,7 @@ BACKEND = {
         "multifile_revision_freeze snapshot_approval build*"
     ),
     "distillation": (
-        "synthesis_budget budget_ledger paged_tools alignment regeneration review_* jobs scenario_review feedback* conversation_sources sql_history chat_pg frozen_sources investigation join_proofs distillation_* "
+        "synthesis_* evidence_* budget_ledger paged_tools alignment regeneration review_* jobs scenario_review feedback* conversation_sources sql_history chat_pg frozen_sources investigation join_proofs distillation_* "
         "multifile_revision_freeze zone_c_git_commit "
         "mapping_ledger build*"
     ),

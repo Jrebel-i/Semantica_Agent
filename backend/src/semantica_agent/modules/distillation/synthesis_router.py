@@ -1,0 +1,214 @@
+"""S16 project-scoped inspection of a frozen evidence ledger."""
+
+from contextlib import contextmanager
+from typing import Literal
+
+from fastapi import APIRouter, Query, Request, Response
+from pydantic import BaseModel
+from sqlalchemy import func, select
+
+from semantica_agent.core.envelope import ApiEnvelope, PaginatedData, make_envelope
+from semantica_agent.core.errors import AppError
+from semantica_agent.core.request_context import get_request_id, get_trace_id, resolve_project_scope
+from semantica_agent.db.engine import create_session_factory
+from semantica_agent.modules.iam.authz import require_permission
+
+from .evidence_ledger import Evidence, Run, coverage
+from .evidence_sources import reauthorize
+from .router import _require_actor
+
+router = APIRouter(tags=["distillation"])
+ROOT = "/api/v1/distillation/{project_id}/synthesis-runs/{synthesis_run_id}"
+
+
+def _version_changed():
+    return AppError(
+        status_code=409,
+        code="SYNTHESIS_VERSION_CHANGED",
+        message="执行版本已更新，请重新核对统计",
+    )
+
+
+@contextmanager
+def _read_run(request, project_id, run_id):
+    actor = _require_actor(request)
+    resolve_project_scope(request, project_id)
+    if any(value != project_id for value in request.query_params.getlist("project_id")):
+        raise AppError(status_code=400, code="PROJECT_CONTEXT_CONFLICT", message="项目上下文不一致")
+    for permission in ("distill:manage", "knowledge:assets", "ask:chat"):
+        require_permission(actor, permission, project_id=project_id)
+    with create_session_factory(request.app.state.engine).begin() as db:
+        run = db.scalar(
+            select(Run)
+            .where(Run.project_id == project_id, Run.run_id == run_id)
+            .with_for_update(read=True)
+        )
+        if not run or run.frozen.get("project_id") != project_id:
+            raise AppError(status_code=404, code="SYNTHESIS_RUN_NOT_FOUND", message="未找到该执行")
+        reauthorize(
+            db, settings=request.app.state.settings, user_id=actor.user.user_id, frozen=run.frozen
+        )
+        yield db, run
+        # SQLite ignores FOR SHARE. Check the version again after scanning the ledger.
+        if db.scalar(select(Run.version).where(Run.run_id == run_id)) != run.version:
+            raise _version_changed()
+        reauthorize(
+            db, settings=request.app.state.settings, user_id=actor.user.user_id, frozen=run.frozen
+        )
+
+
+class SynthesisCoverage(BaseModel):
+    raw_mentions: int
+    unique_sources: int
+    unique_rules: int
+    excluded: int
+    denominator: int
+    verified: int
+    merged: int
+    verification_rate: float | None
+    merge_rate: float | None
+    by_status: dict[str, int]
+    blocked: bool
+
+
+class SynthesisRunDetail(BaseModel):
+    synthesis_run_id: str
+    task_id: str
+    project_id: str
+    source: str
+    target: str
+    version: int
+    release_id: str
+    backend: str
+    manifest_digest: str
+    phase: str
+    coverage: SynthesisCoverage
+    available_actions: list[str]
+    proposal_id: str | None
+    revision: int | None
+    previous_id: str | None
+    blocker: str | None
+
+
+def _reply(request, response, data):
+    response.headers["Cache-Control"] = "no-store"
+    return make_envelope(
+        code="OK",
+        message="success",
+        request_id=get_request_id(request),
+        trace_id=get_trace_id(request),
+        data=data,
+    )
+
+
+@router.get(ROOT)
+def get_synthesis_run_detail(
+    request: Request, response: Response, project_id: str, synthesis_run_id: str
+) -> ApiEnvelope[SynthesisRunDetail]:
+    with _read_run(request, project_id, synthesis_run_id) as (db, run):
+        detail = SynthesisRunDetail(
+            synthesis_run_id=run.run_id,
+            task_id=run.task_id,
+            project_id=run.project_id,
+            source=run.source,
+            target=run.target,
+            version=run.version,
+            release_id=run.frozen["release_id"],
+            backend=run.frozen["backend"],
+            manifest_digest=run.frozen["manifest_digest"],
+            phase=run.phase,
+            coverage=coverage(db, run.run_id),
+            available_actions=[],
+            proposal_id=run.proposal_id,
+            revision=run.revision,
+            previous_id=run.previous_id,
+            blocker=run.blocker,
+        )
+        return _reply(request, response, detail)
+
+
+EvidenceStatus = Literal[
+    "PENDING", "EXTRACTED", "VERIFIED", "MERGED", "CONFLICTED", "EXCLUDED", "FAILED"
+]
+
+
+class SynthesisAnchor(BaseModel):
+    doc_id: str
+    version_id: str
+    parser_version: str
+    section_id: str
+    start_line: int
+    end_line: int
+    start_offset: int | None
+    end_offset: int | None
+
+
+class SynthesisRuleLink(BaseModel):
+    fingerprint: str
+    status: EvidenceStatus
+    reason: str
+
+
+class SynthesisEvidenceItem(BaseModel):
+    fingerprint: str
+    anchor: SynthesisAnchor
+    status: EvidenceStatus
+    required: bool
+    reason: str
+    mention_count: int
+    rules: list[SynthesisRuleLink]
+
+
+class SynthesisEvidencePage(PaginatedData[SynthesisEvidenceItem]):
+    version: int
+
+
+@router.get(ROOT + "/evidence")
+def list_synthesis_evidence(
+    request: Request,
+    response: Response,
+    project_id: str,
+    synthesis_run_id: str,
+    status: EvidenceStatus | None = None,
+    page: int = Query(1, ge=1, le=1000000),
+    page_size: int = Query(20, ge=1, le=100),
+    expected_version: int | None = Query(None, ge=1),
+) -> ApiEnvelope[SynthesisEvidencePage]:
+    with _read_run(request, project_id, synthesis_run_id) as (db, run):
+        if expected_version is not None and run.version != expected_version:
+            raise _version_changed()
+        filters = [Evidence.run_id == run.run_id]
+        if status:
+            filters.append(Evidence.status == status)
+        total = db.scalar(select(func.count()).select_from(Evidence).where(*filters))
+        rows = db.scalars(
+            select(Evidence)
+            .where(*filters)
+            .order_by(Evidence.fingerprint)
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+        items = []
+        for row in rows:
+            if row.anchor.get("project_id") != project_id:
+                raise AppError(status_code=409, code="A_EVIDENCE_STALE", message="请重新核对来源")
+            items.append(
+                SynthesisEvidenceItem(
+                    fingerprint=row.fingerprint,
+                    anchor=row.anchor,
+                    status=row.status,
+                    required=row.required,
+                    reason=row.reason,
+                    mention_count=len(row.mentions),
+                    rules=row.rules,
+                )
+            )
+        data = SynthesisEvidencePage(
+            version=run.version,
+            items=items,
+            page=page,
+            page_size=page_size,
+            total=total,
+            total_pages=(total + page_size - 1) // page_size,
+        )
+        return _reply(request, response, data)

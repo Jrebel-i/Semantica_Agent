@@ -30,6 +30,7 @@ from semantica_agent.modules.distillation import alignment, batch, regeneration
 from semantica_agent.modules.distillation.feedback_router import router as feedback_router
 from semantica_agent.modules.distillation.router import router as distillation_router
 from semantica_agent.modules.distillation.scans import router as scan_router
+from semantica_agent.modules.distillation.synthesis_router import router as synthesis_router
 from semantica_agent.modules.documents.migrator import HttpPlatformDualModelClient
 from semantica_agent.modules.documents.router import router as documents_router
 from semantica_agent.modules.evaluation.case_router import router as case_router
@@ -238,6 +239,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(warehouse_router)
     app.include_router(operations_router)
     app.include_router(distillation_router)
+    app.include_router(synthesis_router)
     app.include_router(alignment.router)
     app.include_router(batch.router)
     app.include_router(regeneration.router)

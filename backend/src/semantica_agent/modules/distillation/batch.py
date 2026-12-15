@@ -74,7 +74,11 @@ def decide_batch(
                         message="本批另有获批稿修改同一文件，请重新核对",
                     )
             result = decide_distillation_item(
-                engine, **args, payload=item, request_id=get_request_id(request)
+                engine,
+                **args,
+                payload=item,
+                settings=request.app.state.settings,
+                request_id=get_request_id(request),
             )
             if item.action == "approve":
                 accepted.update(result.file_paths)
