@@ -59,13 +59,7 @@ def _error_response(
         headers[HEADER_TRACE_ID] = trace_id
     if build_id:
         headers[HEADER_BUILD_ID] = str(build_id)
-    log_http_event(
-        request_id=request_id,
-        method=request.method,
-        path=request.url.path,
-        status_code=status_code,
-        error_code=code,
-    )
+    log_http_event(request, status_code)
     return JSONResponse(
         status_code=status_code,
         content=envelope.model_dump(mode="json"),

@@ -46,6 +46,7 @@ from semantica_agent.modules.operations.probing import (
     HttpLiteLlmModelProber,
 )
 from semantica_agent.modules.operations.router import router as operations_router
+from semantica_agent.modules.operations.traces import TraceQueue
 from semantica_agent.modules.projects.provisioner import DatabaseBackedStorageProvisioner
 from semantica_agent.modules.projects.router import router as projects_router
 from semantica_agent.modules.query.cli_execution import router as cli_plan_router
@@ -183,9 +184,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         cleanup = None
         if resolved_settings.chat_sandbox:
             cleanup = asyncio.create_task(app_instance.state.chat_sandbox.maintain())
+        app_instance.state.traces = TraceQueue(app_instance.state)
+        app_instance.state.traces.start()
         try:
             yield
         finally:
+            await asyncio.to_thread(app_instance.state.traces.close)
             if cleanup:
                 cleanup.cancel()
                 with suppress(asyncio.CancelledError):
@@ -201,7 +205,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.expected_migration_head = expected_head
     app.state.dingtalk_client = HttpDingTalkClient(resolved_settings)
     app.state.dtb_gateway_client = HttpDtbGatewayClient(resolved_settings)
-    app.state.infra_health_checker = HttpInfraHealthChecker()
+    app.state.infra_health_checker = HttpInfraHealthChecker(
+        test_mode=resolved_settings.app_env == "test"
+    )
     app.state.agent_runner_verifier = HttpAgentRunnerVerifier(
         verify_url=resolved_settings.runner_verifier_url
     )

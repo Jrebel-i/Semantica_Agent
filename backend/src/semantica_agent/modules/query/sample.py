@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
 from semantica_agent.core.errors import AppError
+from semantica_agent.core.request_context import current_request_id
 from semantica_agent.modules.builds.usecases import current_id
 from semantica_agent.modules.builds.views import read_release
 from semantica_agent.modules.credentials.usecases import (
@@ -117,6 +118,8 @@ def sample(state, pid, uid, table, options, request_id, authorize_actor, context
     actor_key = context.sa_id if context else None
     target = hashlib.sha256(f"{pid}:{table}".encode()).hexdigest()
 
+    release = None
+
     def audit(stage, outcome):
         with Session(engine) as db, db.begin():
             _record_audit(
@@ -125,9 +128,13 @@ def sample(state, pid, uid, table, options, request_id, authorize_actor, context
                 actor_user_id=uid,
                 session_id=actor_key,
                 outcome=outcome,
-                request_id=request_id,
+                request_id=current_request_id.get() or request_id,
                 now=_utc_now(),
                 reason_code=target,
+                category="query",
+                project_id=pid,
+                target_id=target,
+                release_id=release.release_id if release else None,
             )
 
     def access():

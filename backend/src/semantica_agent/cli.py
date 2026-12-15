@@ -79,7 +79,18 @@ def serve_main() -> None:
     """Start the FastAPI server using validated Settings."""
     settings = get_settings()
     app = create_app(settings)
-    uvicorn.run(app, host=settings.host, port=settings.port)
+
+    async def serve(scope, receive, send):
+        try:
+            await app(scope, receive, send)
+        except Exception:
+            if scope["type"] != "http":
+                raise
+            # Starlette re-raises after sending the sanitized response. Never
+            # forward DB parameters or arbitrary exception text to uvicorn.error.
+            raise RuntimeError("HTTP request failed") from None
+
+    uvicorn.run(serve, host=settings.host, port=settings.port, access_log=False)
 
 
 def worker_main() -> None:

@@ -435,7 +435,11 @@ def _start(request, sid, pid, payload):
             if old := _prior(db, sid, payload, fingerprint):
                 return old.run_id
         raise _busy() from None
-    Thread(target=produce, args=(state, req, project.project_type), daemon=True).start()
+    Thread(
+        target=produce,
+        args=(state, req, project.project_type, request.state.observation),
+        daemon=True,
+    ).start()
     return run.run_id
 
 

@@ -56,7 +56,8 @@ class InfraHealthChecker(Protocol):
 class HttpInfraHealthChecker:
     """Real HTTP/HTTPS and TCP socket probe client with isolated resource cleanup."""
 
-    def __init__(self, *, timeout_seconds: float = 5.0) -> None:
+    def __init__(self, *, timeout_seconds: float = 5.0, test_mode: bool = False) -> None:
+        self._test_mode = test_mode
         self._timeout = timeout_seconds
 
     def probe_service(
@@ -74,6 +75,21 @@ class HttpInfraHealthChecker:
         cleaned = True
 
         try:
+            if service_id == "langfuse":
+                from .traces import export
+
+                try:
+                    export(endpoint, secret, [], timeout=self._timeout, test_mode=self._test_mode)
+                    ok = True
+                except (ValueError, TypeError, AttributeError, OSError, HTTPException):
+                    ok = False
+                return InfraProbeResult(
+                    ok=ok,
+                    status="healthy" if ok else "unhealthy",
+                    latency_ms=max(1, int((time.monotonic() - start) * 1000)),
+                    message=None if ok else "Langfuse OTLP 探测失败",
+                    test_resource_id=probe_id,
+                )
             if service_id == "embedding" and params.get("model_version"):
                 message = None
                 try:

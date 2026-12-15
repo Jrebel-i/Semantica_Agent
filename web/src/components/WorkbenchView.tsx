@@ -1,3 +1,4 @@
+import { AuditPanel } from './AuditPanel';
 import {CasePanel} from './CasePanel';
 import {TicketPanel} from './TicketPanel';
 import {
@@ -100,7 +101,7 @@ export function WorkbenchView({
   onUnauthorized,
 }: WorkbenchViewProps) {
   const canManageProjects = isPlatformAdmin(session);
-  const [govTab, setGovTab] = useState<'projects' | 'rbac' | 'platform' | 'events' | 'jobs'>(() =>
+  const [govTab, setGovTab] = useState<'projects' | 'rbac' | 'platform' | 'events' | 'jobs' | 'audit'>(() =>
     isPlatformAdmin(session) ? 'projects' : 'rbac',
   );
   const [warehouseOverview, setWarehouseOverview] = useState<WarehouseOverviewData | null>(null);
@@ -409,6 +410,20 @@ export function WorkbenchView({
                 >
                   后台任务与恢复
                 </button>
+                <button
+                  type="button"
+                  role="tab"
+                  data-testid="tab-gov-audit"
+                  aria-selected={govTab === 'audit'}
+                  onClick={() => setGovTab('audit')}
+                  className={`rounded-lg border px-3 py-1.5 text-[13px] transition-colors ${
+                    govTab === 'audit'
+                      ? 'border-[var(--accent)] bg-[var(--tint)] font-semibold text-[var(--accent)]'
+                      : 'border-[var(--line)] bg-[var(--sheet)] text-[var(--muted)] hover:bg-[var(--hover)]'
+                  }`}
+                >
+                  审计台账
+                </button>
               </>
             )}
           </div>
@@ -429,6 +444,8 @@ export function WorkbenchView({
               initialProjectId={route.projectId}
               onUnauthorized={onUnauthorized}
             />
+          ) : govTab === 'audit' && canManageProjects ? (
+            <AuditPanel key={draftScope} onUnauthorized={onUnauthorized} />
           ) : govTab === 'platform' && canManageProjects ? (
             <PlatformAdminPanel onUnauthorized={onUnauthorized} />
           ) : govTab === 'events' && canManageProjects ? (

@@ -8,6 +8,7 @@ from sqlalchemy import select
 
 from semantica_agent.core.envelope import ApiEnvelope
 from semantica_agent.core.errors import AppError
+from semantica_agent.core.request_context import safe_request_id
 from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.builds.models import Rollback
 from semantica_agent.modules.builds.policy import digest
@@ -220,7 +221,11 @@ def confirm(
             outcome="authorized",
             actor_user_id=uid,
             session_id=sa.sa_id,
-            request_id=plan_id,
+            request_id=safe_request_id(request),
+            category="query",
+            project_id=project_id,
+            target_id=plan_id,
+            release_id=live.release_id,
             reason_code=project_id,
             now=_utc_now(),
         )

@@ -1,6 +1,6 @@
 """FastAPI routes for platform admin password, Platform SK models, and infra health."""
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Request, Response
 
 from semantica_agent.core.envelope import ApiEnvelope, make_envelope
 from semantica_agent.core.request_context import (
@@ -41,6 +41,8 @@ from semantica_agent.modules.operations.usecases import (
     update_infra_service,
     update_platform_sk_config,
 )
+
+from .audit import ledger, ledger_export
 
 router = APIRouter(tags=["platform-operations"])
 
@@ -158,6 +160,8 @@ def put_admin_infra_service(
         actor=actor,
         request_id=request_id,
     )
+    if service_id == "langfuse":
+        request.app.state.traces.refresh()
     return make_envelope(
         code="OK",
         message="updated",
@@ -352,3 +356,11 @@ def post_admin_probe_model_capability(
         trace_id=get_trace_id(request),
         data=data,
     )
+
+
+router.get("/api/v1/admin/audit-logs")(ledger)
+router.get(
+    "/api/v1/admin/audit-logs/export",
+    responses={200: {"content": {"text/csv": {}}}},
+    response_class=Response,
+)(ledger_export)

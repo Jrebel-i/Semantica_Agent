@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from semantica_agent.config import Settings
 from semantica_agent.core.errors import AppError
+from semantica_agent.core.request_context import current_request_id
 from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.iam.models import AuthAuditLog, AuthSession, IamRole, IamUser
 from semantica_agent.modules.iam.permissions import BUILTIN_ROLES
@@ -140,9 +141,33 @@ def _record_audit(
     actor_username: str | None = None,
     session_id: str | None = None,
     reason_code: str | None = None,
+    category: str | None = None,
+    project_id: str | None = None,
+    target_id: str | None = None,
+    release_id: str | None = None,
 ) -> None:
+    if category is None and action.startswith(
+        (
+            "admin_",
+            "role_",
+            "dingtalk_",
+            "session_",
+            "sessions_",
+            "credential_",
+            "mcp_sa_",
+            "project_member",
+            "user_grant_",
+            "audit_",
+            "login",
+        )
+    ):
+        category = "iam"
     session.add(
         AuthAuditLog(
+            category=category or "other",
+            project_id=project_id,
+            target_id=target_id,
+            release_id=release_id,
             audit_id=f"aud_{uuid4().hex[:12]}",
             action=action,
             actor_user_id=actor_user_id,
@@ -150,9 +175,51 @@ def _record_audit(
             session_id=session_id,
             outcome=outcome,
             reason_code=reason_code,
-            request_id=request_id,
+            request_id=request_id
+            if category == "query"
+            else current_request_id.get() or request_id,
             created_at=now,
         )
+    )
+
+
+def lock_membership_writes(session):
+    # The two grant APIs replace overlapping sets by user and by project.
+    # Serialize these infrequent writes before either reads the existing set.
+    if session.get_bind().dialect.name == "sqlite":
+        session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    else:
+        session.connection().exec_driver_sql(
+            "SELECT pg_advisory_xact_lock(hashtext('semantica'),hashtext('memberships'))"
+        )
+
+
+def audit_membership(
+    session,
+    actor: SessionData,
+    request_id: str,
+    now: datetime,
+    project_id: str,
+    user_id: str,
+    before: str | None,
+    after: str | None,
+) -> None:
+    if before == after:
+        return
+    action = (
+        "project_member_revoked"
+        if after is None
+        else ("project_member_granted" if before is None else "project_member_role_changed")
+    )
+    _record_audit(
+        session,
+        action=action,
+        outcome="success",
+        request_id=request_id,
+        now=now,
+        actor_user_id=actor.user.user_id,
+        project_id=project_id,
+        target_id=user_id,
     )
 
 

@@ -258,6 +258,8 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 | GET | `/admin/audit-logs` | `admin:platform` |
 | GET | `/admin/audit-logs/export` | `admin:platform` |
 
+审计列表和导出共享精确筛选 `request_id`、`category`（`query` 或 `iam`）、`actor_user_id`、`project_id`、`action`、`outcome`、`target_id`。可选 `keyword` 匹配编号、动作、类别与结果。翻页和导出沿用首页返回的 `cutoff`，记录数变化时返回 409 和 `AUDIT_SNAPSHOT_CHANGED`。列表 `page` 从 1 开始，`page_size` 默认 20，最多 100。响应附本实例的 `traces_dropped`。导出为 UTF-8 CSV，包含筛选后的全部行，超过 10,000 行返回 422 和 `AUDIT_EXPORT_LIMIT`。两端均禁止缓存，均不返回会话号、原因原文及用户名。
+
 ### #75 手工场景审校与提交
 
 - S06 的 `validate-batch` 返回 `files_summary[].diff_text`，`impact_summary` 包含受影响场景及已核验的 `scenario_document_versions`。S11 手工稿可同时修改场景与指标、概念。联合编辑时 PATCH 草稿传 `preview_manifest_sha256`，与服务器重新校验的摘要不一致返回 409。

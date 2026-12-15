@@ -236,3 +236,14 @@ def test_analysis_selects_sandbox_full_results_and_previews():
     assert {"tests/test_result_analysis.py","tests/test_analyze_result.py",
             "tests/test_chat_sandbox.py","tests/test_query_results.py"} <= plan.backend
     assert "src/components/QueryCard.test.tsx" in plan.web
+
+
+def test_audit_filters_cover_their_writers_and_settings():
+    plan = select_tests([
+        "backend/src/semantica_agent/modules/operations/audit.py",
+        "web/src/components/AuditPanel.tsx",
+    ])
+    assert {"tests/test_operations_audit.py", "tests/test_rbac.py",
+            "tests/test_query_execution.py", "tests/test_query_results.py"} <= plan.backend
+    assert "src/components/PlatformAdminFlow.test.tsx" in plan.web
+    assert plan.contract and not plan.all_web

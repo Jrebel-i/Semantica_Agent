@@ -29,6 +29,8 @@ from semantica_agent.modules.iam.usecases import (
     _parse_permissions,
     _record_audit,
     _utc_now,
+    audit_membership,
+    lock_membership_writes,
     revoke_user_sessions,
 )
 from semantica_agent.modules.projects.models import Project, ProjectMember
@@ -238,6 +240,7 @@ def create_role(
             actor_user_id=actor.user.user_id,
             actor_username=actor.user.username,
             session_id=actor.session_id,
+            target_id=payload.id,
             reason_code=payload.id,
         )
         session.commit()
@@ -320,6 +323,7 @@ def update_role(
             actor_user_id=actor.user.user_id,
             actor_username=actor.user.username,
             session_id=actor.session_id,
+            target_id=role_id,
             reason_code=role_id,
         )
         session.commit()
@@ -449,6 +453,7 @@ def grant_user_access(
     session_factory = create_session_factory(engine)
     target_projects = sorted(set(payload.authorized_projects))
     with session_factory() as session:
+        lock_membership_writes(session)
         user = session.get(IamUser, payload.user_id)
         if user is None:
             raise AppError(
@@ -507,6 +512,19 @@ def grant_user_access(
             ).all()
         )
         existing_map = {m.project_id: m for m in existing_members}
+        for pid in sorted(set(existing_map) | set(target_projects)):
+            if not is_platform_admin and pid not in managed_project_ids:
+                continue
+            previous = existing_map[pid].role_id if pid in existing_map else None
+            updated = (
+                role.role_id if pid in target_projects and payload.status == "active" else None
+            )
+            if previous != updated:
+                project = session.get(Project, pid, with_for_update=True)
+                project.members_version += 1
+                audit_membership(
+                    session, actor, request_id, ts, pid, user.user_id, previous, updated
+                )
 
         for pid, member_row in existing_map.items():
             if not is_platform_admin and pid not in managed_project_ids:
@@ -539,6 +557,7 @@ def grant_user_access(
             actor_user_id=actor.user.user_id,
             actor_username=actor.user.username,
             session_id=actor.session_id,
+            target_id=user.user_id,
             reason_code=f"{user.user_id}:{role.role_id}:{payload.status}",
         )
         session.commit()

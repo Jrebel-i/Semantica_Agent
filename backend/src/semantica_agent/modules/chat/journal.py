@@ -165,13 +165,17 @@ def subscribe(request, sid, rid, pid, after, authorize):
                 data = json.dumps(frame.data, ensure_ascii=False)
                 yield f"event: {frame.event}\ndata: {data}\n\n"
             if status != "running":
+                if status in ("failed", "cancelled"):
+                    request.state.observation.failed = True
                 return
             await asyncio.sleep(0.15)
             if await request.is_disconnected():
+                request.state.observation.failed = True
                 return
             try:
                 batch, status, _ = await asyncio.to_thread(read, cursor)
             except AppError:
+                request.state.observation.failed = True
                 return
 
     return StreamingResponse(

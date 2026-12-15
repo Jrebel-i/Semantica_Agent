@@ -9,6 +9,7 @@ from sqlalchemy import JSON, BigInteger, DateTime, ForeignKey, Index, String, se
 from sqlalchemy.orm import Mapped, mapped_column
 
 from semantica_agent.core.errors import AppError
+from semantica_agent.core.request_context import current_request_id
 from semantica_agent.db.base import Base
 from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.builds.policy import digest
@@ -49,6 +50,8 @@ class Execution(Base):
     version: Mapped[str] = mapped_column(String(32), unique=True)
     user_id: Mapped[str] = mapped_column(String(64))
     project_id: Mapped[str] = mapped_column(String(64))
+    origin_request_id: Mapped[str | None] = mapped_column(String(64))
+    release_id: Mapped[str | None] = mapped_column(String(64))
     job_id: Mapped[str] = mapped_column(String(64), unique=True)
     credential_digest: Mapped[str] = mapped_column(String(64))
     validation: Mapped[dict] = mapped_column(JSON)
@@ -139,7 +142,17 @@ def audit(db, row, stage, outcome):
         actor_user_id=row.user_id,
         session_id=row.query_exec_id,
         outcome=outcome,
-        request_id=row.query_exec_id,
+        category="query",
+        project_id=row.project_id,
+        target_id=row.query_exec_id,
+        release_id=row.release_id,
+        request_id=(
+            row.origin_request_id
+            if stage in {"submit", "complete", "fail", "download"}
+            else current_request_id.get()
+        )
+        or row.origin_request_id
+        or row.query_exec_id,
         now=_utc_now(),
         reason_code=row.project_id,
     )
@@ -324,6 +337,8 @@ def enqueue(db, plan, marker):
         project_id=plan.project_id,
         version=plan.validation["version"],
         validation=plan.validation,
+        origin_request_id=current_request_id.get(),
+        release_id=plan.release_id,
         status="queued",
         credential_digest=marker,
         created_at=now,

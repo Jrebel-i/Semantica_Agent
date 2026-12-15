@@ -2,7 +2,7 @@
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from semantica_agent.db.base import Base
@@ -75,7 +75,18 @@ class AuthAuditLog(Base):
     """Sanitized authentication and authorization audit trail (never stores secrets)."""
 
     __tablename__ = "auth_audit_logs"
+    __table_args__ = (
+        Index("ix_audit_legacy_key", "legacy_key"),
+        Index("ix_audit_project_id", "project_id"),
+        Index("ix_audit_target_id", "target_id"),
+        Index("ix_audit_request_id", "request_id"),
+    )
 
+    legacy_key: Mapped[str | None] = mapped_column(String(64))
+    category: Mapped[str] = mapped_column(String(8), server_default="other")
+    project_id: Mapped[str | None] = mapped_column(String(64))
+    release_id: Mapped[str | None] = mapped_column(String(64))
+    target_id: Mapped[str | None] = mapped_column(String(64))
     audit_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     action: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     actor_user_id: Mapped[str | None] = mapped_column(String(64), nullable=True)

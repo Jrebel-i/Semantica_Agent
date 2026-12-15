@@ -17,8 +17,8 @@ WEB = ROOT / "web"
 
 # Include consumers with behavior that a direct import graph would miss (HTTP, jobs, etc.).
 BACKEND = {
-    "projects": "projects project_pg postgres_projects pg_* migrations auth rbac build* retrieval*",
-    "query": "result_analysis analyze_result cli_execution* result_input confirmation_scope jobs sql_history eval_gold cli_clarifications chat_clarifications chat_choices sample_* query_* project_mcp pg_mcp join_proofs chat_sessions",
+    "projects": "operations_audit* projects project_pg postgres_projects pg_* migrations auth rbac build* retrieval*",
+    "query": "operations_audit result_analysis analyze_result cli_execution* result_input confirmation_scope jobs sql_history eval_gold cli_clarifications chat_clarifications chat_choices sample_* query_* project_mcp pg_mcp join_proofs chat_sessions",
     "mcp": (
         "cli_execution* cli_clarifications chat_clarifications chat_choices ticket* feedback* query_* project_mcp mcp_metadata pg_mcp pg_retention service_accounts "
         "retrieval* build_sources spa_deeplinks"
@@ -48,7 +48,7 @@ BACKEND = {
     "chat": "result_analysis analyze_result query_results query_execution* confirmation_scope cli_clarifications runner_turns claude_cli codex_cli cli_bridge chat* ticket* feedback* personal_* model_gateway migrations",
     "evaluation": "eval_* ticket* chat_runs chat_pg project_mcp pg_mcp query_plans migrations",
     "workspace": "chat* workspace personal_* model_gateway service_accounts credentials",
-    "operations": "runner_turns operations_* agent_runners_* personal_model_pool document_migration build*",
+    "operations": "traces rbac query_execution query_results runner_turns operations_* agent_runners_* personal_model_pool document_migration build*",
     "jobs": "jobs review_* regeneration query_worker query_execution* feedback* document_migration zone_c_git_commit system_events build*",
     "system": "system_events probes_and_version spa_deeplinks",
 }
@@ -66,7 +66,7 @@ FRONTEND = {
         "apiClient"
     ),
     "personal usepersonal workspace askmodel credentials": "ChatSessionsFlow Personal AgentRunners",
-    "agentrunners platformadmin operations": "AgentRunners PlatformAdmin PersonalSettings",
+    "audit agentrunners platformadmin operations": "audit AgentRunners PlatformAdmin PersonalSettings",
     "projects": "Projects WorkbenchShell",
     "system jobs": "System",
     "dingtalk login auth iam rbac": "DingTalk Auth Rbac WorkbenchShell",
@@ -123,7 +123,7 @@ def select_tests(paths):
                         str(f.relative_to(BACK))
                         for f in (BACK / "tests").glob(f"test_{pattern}.py")
                     )
-            if path.name in {"router.py", "cli_plans.py", "analysis.py", "cli_execution.py", "result_export.py", "scans.py", "app.py", "openapi_export.py"} or path.name.endswith("_router.py"):
+            if path.name in {"router.py", "audit.py", "cli_plans.py", "analysis.py", "cli_execution.py", "result_export.py", "scans.py", "app.py", "openapi_export.py"} or path.name.endswith("_router.py"):
                 plan.contract = True
                 if module in {"query", "mcp"}:
                     plan.web.update({

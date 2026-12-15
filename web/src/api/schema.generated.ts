@@ -68,6 +68,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/audit-logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Ledger */
+        get: operations["ledger_api_v1_admin_audit_logs_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/audit-logs/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Ledger Export */
+        get: operations["ledger_export_api_v1_admin_audit_logs_export_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/credentials/platform-sk": {
         parameters: {
             query?: never;
@@ -2938,6 +2972,18 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[AuditPage] */
+        ApiEnvelope_AuditPage_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["AuditPage"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[BatchResult] */
         ApiEnvelope_BatchResult_: {
             /** Code */
@@ -4211,6 +4257,52 @@ export interface components {
             media_type: string;
             /** Size Bytes */
             size_bytes: number;
+        };
+        /** AuditEvent */
+        AuditEvent: {
+            /** Action */
+            action: string;
+            /** Actor User Id */
+            actor_user_id: string | null;
+            /** Audit Id */
+            audit_id: string;
+            /**
+             * Category
+             * @enum {string}
+             */
+            category: "query" | "iam";
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Outcome */
+            outcome: string;
+            /** Project Id */
+            project_id: string | null;
+            /** Release Id */
+            release_id: string | null;
+            /** Request Id */
+            request_id: string;
+            /** Target Id */
+            target_id: string | null;
+        };
+        /** AuditPage */
+        AuditPage: {
+            /** Cutoff */
+            cutoff: string;
+            /** Items */
+            items: components["schemas"]["AuditEvent"][];
+            /** Page */
+            page: number;
+            /** Page Size */
+            page_size: number;
+            /** Total */
+            total: number;
+            /** Total Pages */
+            total_pages: number;
+            /** Traces Dropped */
+            traces_dropped: number;
         };
         /** Batch */
         Batch: {
@@ -10644,6 +10736,86 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_AgentRunnerVerifyData_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    ledger_api_v1_admin_audit_logs_get: {
+        parameters: {
+            query?: {
+                page?: number;
+                page_size?: number;
+                request_id?: string | null;
+                category?: ("query" | "iam") | null;
+                actor_user_id?: string | null;
+                project_id?: string | null;
+                action?: string | null;
+                outcome?: string | null;
+                target_id?: string | null;
+                keyword?: string | null;
+                cutoff?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_AuditPage_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    ledger_export_api_v1_admin_audit_logs_export_get: {
+        parameters: {
+            query?: {
+                request_id?: string | null;
+                category?: ("query" | "iam") | null;
+                actor_user_id?: string | null;
+                project_id?: string | null;
+                action?: string | null;
+                outcome?: string | null;
+                target_id?: string | null;
+                keyword?: string | null;
+                cutoff?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/csv": unknown;
                 };
             };
             /** @description Validation Error */

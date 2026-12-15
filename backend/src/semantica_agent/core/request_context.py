@@ -3,10 +3,16 @@
 import json
 import logging
 import re
+from contextvars import ContextVar
+from hashlib import sha256
 from uuid import uuid4
 
 from fastapi import FastAPI, Request
+from starlette.datastructures import MutableHeaders
 
+from .observations import Observation
+
+current_request_id: ContextVar[str | None] = ContextVar("current_request_id", default=None)
 HEADER_REQUEST_ID = "X-Request-Id"
 HEADER_TRACE_ID = "X-Langfuse-Trace-Id"
 HEADER_BUILD_ID = "X-Semantica-Build-Id"
@@ -117,45 +123,76 @@ def check_optional_bearer_header(request: Request) -> None:
     )
 
 
-def log_http_event(
-    *,
-    request_id: str,
-    method: str,
-    path: str,
-    status_code: int,
-    error_code: str | None = None,
-) -> None:
-    """Emit structured log containing only safe correlation metadata."""
+def request_digest(key: str) -> str:
+    return "req_h_" + sha256(key.encode()).hexdigest()[:32]
+
+
+def safe_request_id(request: Request) -> str:
+    key = get_request_id(request)
+    if request.headers.get(HEADER_REQUEST_ID):
+        return request_digest(key)
+    return key
+
+
+def _route(request: Request):
+    return getattr(request.scope.get("route"), "path", "unmatched")
+
+
+def log_http_event(request: Request, status_code: int) -> None:
+    method = request.method
     payload = {
-        "request_id": request_id,
-        "method": method,
-        "path": re.sub(r"^/api/v1/chat/shares/[^/]+", "/api/v1/chat/shares/{share_id}", path),
+        "request_id": safe_request_id(request),
+        "method": method
+        if method in {"POST", "PUT", "GET", "DELETE", "PATCH", "HEAD", "OPTIONS"}
+        else "other",
+        "path": _route(request),
         "status_code": status_code,
-        "error_code": error_code,
     }
     logger.info(json.dumps(payload, ensure_ascii=True))
 
 
-def register_request_context_middleware(app: FastAPI, build_id: str) -> None:
-    """Attach correlation IDs and build header to every HTTP response."""
-    app.state.build_id = build_id
+class _RequestContext:
+    def __init__(self, app):
+        self.app = app
 
-    @app.middleware("http")
-    async def request_context_middleware(request: Request, call_next):  # type: ignore[no-untyped-def]
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        request = Request(scope)
         request_id = get_request_id(request)
-        trace_id = get_trace_id(request)
-        response = await call_next(request)
-        if request.url.path.startswith("/api/v1/chat/"):
-            response.headers["Cache-Control"] = "no-store"
-        response.headers[HEADER_REQUEST_ID] = request_id
-        response.headers[HEADER_BUILD_ID] = build_id
-        if trace_id:
-            response.headers[HEADER_TRACE_ID] = trace_id
-        if response.status_code < 400:
-            log_http_event(
-                request_id=request_id,
-                method=request.method,
-                path=request.url.path,
-                status_code=response.status_code,
-            )
-        return response
+        trace = Observation(request.app.state.traces, safe_request_id(request))
+        request.state.observation = trace
+        request.state.trace_id = trace.trace_id
+        status = 500
+
+        async def send_response(message):
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+                headers = MutableHeaders(scope=message)
+                if scope["path"].startswith("/api/v1/chat/"):
+                    headers["Cache-Control"] = "no-store"
+                headers[HEADER_REQUEST_ID] = request_id
+                headers[HEADER_BUILD_ID] = request.app.state.build_id
+                headers[HEADER_TRACE_ID] = trace.trace_id
+                if status < 400:
+                    log_http_event(request, status)
+            await send(message)
+
+        token = current_request_id.set(safe_request_id(request))
+        outcome = "error"
+        try:
+            await self.app(scope, receive, send_response)
+            outcome = "ok" if status < 400 else "rejected" if status < 500 else "error"
+        finally:
+            current_request_id.reset(token)
+            if sid := request.path_params.get("session_id"):
+                trace.bind("web", sid)
+            if scope["path"].startswith(("/api/", "/mcp/")):
+                trace.finish(_route(request), outcome)
+
+
+def register_request_context_middleware(app: FastAPI, build_id: str) -> None:
+    """Keep the request context until the last streaming response frame."""
+    app.state.build_id = build_id
+    app.add_middleware(_RequestContext)

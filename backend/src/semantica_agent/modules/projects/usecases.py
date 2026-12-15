@@ -15,10 +15,16 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from semantica_agent.config import Settings
 from semantica_agent.core.errors import AppError
+from semantica_agent.core.request_context import current_request_id
 from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.iam.authz import check_grant_bounds, require_permission
 from semantica_agent.modules.iam.models import AuthAuditLog, IamRole, IamUser
-from semantica_agent.modules.iam.usecases import SessionData, _parse_permissions
+from semantica_agent.modules.iam.usecases import (
+    SessionData,
+    _parse_permissions,
+    audit_membership,
+    lock_membership_writes,
+)
 from semantica_agent.modules.projects.models import Project, ProjectMember
 from semantica_agent.modules.projects.provisioner import (
     DatabaseBackedStorageProvisioner,
@@ -239,8 +245,12 @@ def _record_project_audit(
     actor: SessionData,
     reason_code: str | None = None,
 ) -> None:
+    project_id = reason_code.split(":", 1)[0] if reason_code else None
     session.add(
         AuthAuditLog(
+            project_id=project_id,
+            target_id=project_id,
+            category="iam" if action == "project_members_updated" else "other",
             audit_id=f"aud_{uuid4().hex[:12]}",
             action=action,
             actor_user_id=actor.user.user_id,
@@ -248,7 +258,7 @@ def _record_project_audit(
             session_id=actor.session_id,
             outcome=outcome,
             reason_code=reason_code,
-            request_id=request_id,
+            request_id=current_request_id.get() or request_id,
             created_at=now,
         )
     )
@@ -623,6 +633,9 @@ def create_project(
                     ts=ts,
                 )
             for member in payload.initial_members:
+                audit_membership(
+                    session, actor, request_id, ts, project_id, member.user_id, None, member.role_id
+                )
                 session.add(
                     ProjectMember(
                         project_id=project_id,
@@ -996,7 +1009,8 @@ def update_project_members(
     session_factory = create_session_factory(engine)
 
     with session_factory() as session:
-        project = session.get(Project, project_id)
+        lock_membership_writes(session)
+        project = session.get(Project, project_id, with_for_update=True)
         if project is None:
             raise AppError(
                 status_code=404,
@@ -1085,6 +1099,18 @@ def update_project_members(
                             ),
                         )
 
+        updated_roles = dict(resolved_entries)
+        for uid in sorted(existing_role_by_user.keys() | updated_roles.keys()):
+            audit_membership(
+                session,
+                actor,
+                request_id,
+                ts,
+                project_id,
+                uid,
+                existing_role_by_user.get(uid),
+                updated_roles.get(uid),
+            )
         for existing in existing_rows:
             session.delete(existing)
         session.flush()

@@ -2,7 +2,7 @@
 
 import re
 import time
-from contextlib import closing, suppress
+from contextlib import closing, nullcontext, suppress
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -68,7 +68,9 @@ def cancel_runtime(state, rid):
             state.chat_sandbox.cancel(rid)
 
 
-def produce(state, req, kind):
+def produce(state, req, kind, trace=None):
+    if trace:
+        trace.bind("web", req.session_id)
     factory = create_session_factory(state.engine)
 
     def authorized(db):
@@ -121,14 +123,15 @@ def produce(state, req, kind):
                 release_id=req.release_id,
                 evidence={},
             )
-            result, notice = evidence.search(
-                state, SimpleNamespace(project_type=kind), ctx, dict(query=req.question)
-            )
-            decision = choices.assess(state, ctx, result, kind, req.question)
-            refs = [
-                dict(c, id=f"resume-{n}" if card else f"cite-{n}", release_id=req.release_id)
-                for n, c in enumerate(citations(state, ctx, result), 1)
-            ]
+            with trace.tool("search_knowledge") if trace else nullcontext():
+                result, notice = evidence.search(
+                    state, SimpleNamespace(project_type=kind), ctx, dict(query=req.question)
+                )
+                decision = choices.assess(state, ctx, result, kind, req.question)
+                refs = [
+                    dict(c, id=f"resume-{n}" if card else f"cite-{n}", release_id=req.release_id)
+                    for n, c in enumerate(citations(state, ctx, result), 1)
+                ]
             emit(
                 "tool.result",
                 elapsed_ms=int((time.monotonic() - started) * 1000),
@@ -147,14 +150,15 @@ def produce(state, req, kind):
                 stream.close()
                 from semantica_agent.modules.distillation.feedback import project_lock
 
-                with factory.begin() as db:
-                    project = project_lock(db, req.project_id, req.user_id, "ask:chat")
-                    clarifications.report_gap(
-                        db,
-                        authorized(db),
-                        project,
-                        decision.reason or "当前发布中缺少足够的可核验证据，已停止生成 SQL。",
-                    )
+                with trace.tool("report_knowledge_gap") if trace else nullcontext():
+                    with factory.begin() as db:
+                        project = project_lock(db, req.project_id, req.user_id, "ask:chat")
+                        clarifications.report_gap(
+                            db,
+                            authorized(db),
+                            project,
+                            decision.reason or "当前发布中缺少足够的可核验证据，已停止生成 SQL。",
+                        )
                 return
             if decision.options and not card:
                 stream.close()
@@ -212,9 +216,10 @@ def produce(state, req, kind):
                                 and h["entity_ref"].startswith(("metric:", "segment:", "binding:"))
                             },
                         )
-                    checked = evaluate(state, plan, frame["sql"], dialect)
-                    if not checked["valid"]:
-                        raise ValueError
+                    with trace.tool("validate_sql") if trace else nullcontext():
+                        checked = evaluate(state, plan, frame["sql"], dialect)
+                        if not checked["valid"]:
+                            raise ValueError
                     with factory.begin() as db:
                         run = authorized(db)
                         require_active(db, plan)

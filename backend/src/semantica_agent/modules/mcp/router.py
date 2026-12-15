@@ -24,10 +24,12 @@ TOOLS = json.loads(Path(__file__).with_name("tools.json").read_text(encoding="ut
 
 
 def error(code, message, status=400, rid=None):
-    return JSONResponse(
+    response = JSONResponse(
         {"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": message}},
         status_code=status,
     )
+    response.rpc_failed = True
+    return response
 
 
 def result(rid, data, headers=None):
@@ -107,7 +109,10 @@ def mcp(project_id: str, request: Request, raw: Annotated[bytes | None, Depends(
         return error(-32600, "Origin denied", 403)
     try:
         actor = authenticate(request, project_id)
-        return dispatch(request, raw, actor)
+        response = dispatch(request, raw, actor)
+        if getattr(response, "rpc_failed", False):
+            request.state.observation.failed = True
+        return response
     except AppError as exc:
         return error(-32001, exc.code, exc.status_code)
     except StaleDataError:
@@ -167,6 +172,7 @@ def dispatch(request, raw, actor):
         )
         if not context:
             return error(-32001, "Session not found", 404, rid)
+        request.state.observation.bind("mcp", sid)
         if (
             len(request.headers.getlist("mcp-protocol-version")) > 1
             or request.headers.get("mcp-protocol-version", "2025-03-26") != context.protocol
@@ -202,7 +208,13 @@ def dispatch(request, raw, actor):
         if method == "tools/list":
             return result(rid, {"tools": TOOLS})
         if method == "tools/call":
-            return call_tool(request, session, context, actor, rid, params)
+            tool = next((t for t in TOOLS if t["name"] == params.get("name")), None)
+            if not tool:
+                return error(-32602, "Unknown tool", 200, rid)
+            with request.state.observation.tool(tool["name"]) as status:
+                response = call_tool(request, session, context, actor, rid, params, tool)
+                status["failed"] = getattr(response, "rpc_failed", False)
+                return response
         return error(-32601, "Method not found", 200, rid)
 
 
@@ -213,21 +225,20 @@ def tool_result(rid, data, failed=False, notice=None):
     if isinstance(data, dict):
         output["structuredContent"] = data
         content.append(dict(type="text", text=notice))
-    return result(rid, output)
+    response = result(rid, output)
+    response.rpc_failed = failed or (isinstance(data, dict) and data.get("valid") is False)
+    return response
 
 
-def call_tool(request, session, context, actor, rid, params):
+def call_tool(request, session, context, actor, rid, params, tool):
     from jsonschema import Draft202012Validator
 
     from semantica_agent.modules.builds.pg_retention import pin_release
 
     from . import evidence, metadata
 
-    name = params.get("name")
+    name = tool["name"]
     args = params.get("arguments", {})
-    tool = next((tool for tool in TOOLS if tool["name"] == name), None)
-    if not tool:
-        return error(-32602, "Unknown tool", 200, rid)
     schema = tool["inputSchema"]
     if not Draft202012Validator(schema).is_valid(args) or args.keys() - schema["properties"].keys():
         return tool_result(rid, "INVALID_TOOL_ARGUMENTS", True)

@@ -225,7 +225,11 @@ def handle(request, sid, cid, pid, payload):
             req = _resume(db, chat, run, actor, pool, state.settings)
             _audit(db, actor, request, "chat_resumed", chat)
     if req:
-        Thread(target=produce, args=(state, req, project.project_type), daemon=True).start()
+        Thread(
+            target=produce,
+            args=(state, req, project.project_type, request.state.observation),
+            daemon=True,
+        ).start()
     return journal.subscribe(request, sid, cid, pid, 0, _reader)
 
 

@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
@@ -318,4 +318,180 @@ describe('PlatformAdminFlow integration', () => {
     },
     15000,
   );
+});
+
+const auditPath='/api/v1/admin/audit-logs';
+const auditRow={audit_id:'audit-17',category:'query',request_id:'req-51',created_at:'2026-04-01T00:30:00+08:00',
+  actor_user_id:'usr-1',project_id:'proj-a',target_id:'exec-23',release_id:'rel-4',action:'download',outcome:'authorized'};
+const auditList={total_pages:1,cutoff:'snap+1',items:[auditRow],total:1,page:1,page_size:20,traces_dropped:7};
+const reply=(data:unknown)=>jsonResponse({code:'OK',message:'success',request_id:'req-2',data});
+
+describe('audit ledger',()=>{
+  afterEach(()=>{
+    cleanup();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    localStorage.clear();
+  });
+  async function visit(audit:(url:URL,options:RequestInit)=>Response|Promise<Response>,role:'admin'|'maintainer'='admin'){
+    const user=userEvent.setup();
+    window.history.pushState({},'','/governance');
+    localStorage.setItem(AUTH_TOKEN_STORAGE_KEY,'valid.jwt');
+    vi.stubGlobal('fetch',vi.fn(async(path:string,options:RequestInit)=>{
+      const url=new URL(path,location.origin);
+      if(url.pathname.endsWith('/auth/session')) return sessionForRole(role);
+      if(url.pathname.startsWith(auditPath)) return audit(url,options);
+      return reply({items:[],total:0,permission_catalog:[],page:1,page_size:20});
+    }));
+    render(<App/>);
+    await screen.findByTestId('tab-gov-rbac');
+    if(role==='admin') await user.click(screen.getByRole('tab',{name:'审计台账'}));
+    return user;
+  }
+  it('lets a platform administrator inspect UTC metadata without exposing raw event payloads',async()=>{
+    const calls:string[]=[];
+    await visit((url,options)=>{
+      calls.push([options.method,url.pathname,url.searchParams.get('page'),url.searchParams.get('page_size'),options.cache].join(' '));
+      return reply({...auditList,items:[{...auditRow,sql:'hidden-marker'}]});
+    });
+    expect(await screen.findByText('audit-17')).toBeVisible();
+    expect(screen.getByText('2026-03-31 16:30:00 UTC')).toBeVisible();
+    expect(screen.getByText('rel-4')).toBeVisible();
+    expect(screen.getByText(/丢弃.*7/)).toBeVisible();
+    expect(screen.queryByText(/hidden-marker/)).toBeNull();
+    expect(calls).toEqual(['GET '+auditPath+' 1 20 no-store']);
+  });
+  it('keeps audit data out of project governance',async()=>{
+    const audit=vi.fn(()=>reply(auditList));
+    await visit(audit,'maintainer');
+    expect(screen.queryByRole('tab',{name:'审计台账'})).toBeNull();
+    expect(audit).not.toHaveBeenCalled();
+  });
+
+  it('uses the exact same applied audit filters for all pages and the full CSV export',async()=>{
+    const parameters={keyword:'down',request_id:'req-51',actor_user_id:'usr-1',project_id:'proj-a',category:'query',
+      action:'download',outcome:'authorized',target_id:'exec-23'};
+    const calls:unknown[]=[];
+    const links:string[]=[];
+    const csv='audit_id,request_id\r\naudit-17,req-51\r\naudit-21,req-51\r\n';
+    const create=vi.fn((_file:Blob)=> 'blob:audit');
+    vi.stubGlobal('URL',class extends URL{static createObjectURL=create;static revokeObjectURL=vi.fn();});
+    vi.spyOn(HTMLAnchorElement.prototype,'click').mockImplementation(function(this:HTMLAnchorElement){links.push(this.download);});
+    const user=await visit((url,options)=>{
+      calls.push([url.pathname,Object.fromEntries(url.searchParams),new Headers(options.headers).get('Authorization')]);
+      if(url.pathname.endsWith('/export')) return new Response(csv,{headers:{'Content-Type':'text/csv; charset=utf-8'}});
+      const page=Number(url.searchParams.get('page'));
+      return reply({...auditList,total:21,total_pages:2,page,items:[{...auditRow,audit_id:page===1?'audit-17':'audit-21'}]});
+    });
+    await screen.findByText('audit-17');
+    for(const [label,value] of Object.entries({'关键词':'down','请求号':'req-51','操作者编号':'usr-1','项目编号':'proj-a','动作':'download','结果':'authorized','目标编号':'exec-23'})){
+      await user.type(screen.getByLabelText(label),value);
+    }
+    await user.selectOptions(screen.getByLabelText('事件类别'),'query');
+    expect(screen.getByText('导出 CSV')).toBeDisabled();
+    await user.click(screen.getByText('应用筛选'));
+    await user.click(screen.getByText('下一页'));
+    await screen.findByText('audit-21');
+    expect(screen.getByText('共 21 条 · 第 2 页')).toHaveFocus();
+    await user.click(screen.getByText('导出 CSV'));
+    await waitFor(()=>expect(links).toEqual(['audit-logs.csv']));
+    const reader=new FileReader();
+    reader.readAsText(create.mock.calls[0][0]);
+    await waitFor(()=>expect(reader.result).toBe(csv));
+    expect(calls.slice(1)).toEqual([
+      [auditPath,{...parameters,page:'1',page_size:'20'},'Bearer valid.jwt'],
+      [auditPath,{...parameters,cutoff:'snap+1',page:'2',page_size:'20'},'Bearer valid.jwt'],
+      [auditPath+'/export',{...parameters,cutoff:'snap+1'},'Bearer valid.jwt'],
+    ]);
+    await user.click(screen.getByText('清空筛选'));
+    expect(await screen.findByText('audit-17')).toBeVisible();
+    expect(calls.at(-1)).toEqual([auditPath,{page:'1',page_size:'20'},'Bearer valid.jwt']);
+  });
+
+  it.each([
+    [422,'AUDIT_EXPORT_LIMIT','缩小筛选范围'],
+    [403,'DENIED','无权查看审计台账'],
+    [503,'UNAVAILABLE','导出失败'],
+    [200,'OK','导出失败'],
+  ] as const)('does not save an invalid audit export or echo server errors (%i)',async(status,code,hint)=>{
+    const save=vi.spyOn(HTMLAnchorElement.prototype,'click').mockImplementation(()=>{});
+    const user=await visit(url=>url.pathname.endsWith('/export')?
+      jsonResponse({code,message:'hidden-marker',request_id:'req',data:null},status):reply(auditList));
+    await screen.findByText('audit-17');
+    await user.click(screen.getByText('导出 CSV'));
+    expect(await screen.findByText(new RegExp(hint))).toBeVisible();
+    expect(screen.queryByText(/hidden-marker/)).toBeNull();
+    expect(save).not.toHaveBeenCalled();
+    if(status===403) expect(screen.queryByText('audit-17')).toBeNull();
+  });
+
+  it('offers a retry after an unknown count and distinguishes zero events',async()=>{
+    let n=0;
+    const user=await visit(()=>reply(n++?{...auditList,total_pages:0,total:0,items:[],traces_dropped:0}:{...auditList,traces_dropped:null}));
+    await user.click(await screen.findByText('重新加载'));
+    expect(await screen.findByText('暂无符合条件的审计事件。')).toBeVisible();
+    expect(screen.getByText('导出 CSV')).toBeDisabled();
+  });
+
+  it('follows an opaque request id across categories, ignoring an earlier delayed list',async()=>{
+    const queries:unknown[]=[];
+    let finish!:(value:Response)=>void;
+    const pending=new Promise<Response>(resolve=>{finish=resolve;});
+    const user=await visit(url=>{
+      queries.push(Object.fromEntries(url.searchParams));
+      if(queries.length===2) return pending;
+      const item={...auditRow,request_id:'r+7&二',audit_id:queries.length===1?'audit-17':'audit-22'};
+      return reply({...auditList,items:[item]});
+    });
+    await screen.findByText('audit-17');
+    await user.selectOptions(screen.getByLabelText('事件类别'),'iam');
+    await user.click(screen.getByText('应用筛选'));
+    await user.click(screen.getByText('清空筛选'));
+    await screen.findByText('audit-22');
+    await act(async()=>finish(reply(auditList)));
+    expect(screen.queryByText(/无法核对审计记录/)).toBeNull();
+    expect(screen.queryByText('audit-17')).toBeNull();
+    await user.click(screen.getByRole('button',{name:'追溯请求 r+7&二'}));
+    expect(screen.getByLabelText('请求号')).toHaveValue('r+7&二');
+    expect(queries.at(-1)).toEqual({request_id:'r+7&二',page:'1',page_size:'20'});
+  });
+
+  it('cancels a pending CSV when the administrator leaves the ledger',async()=>{
+    let finish!:(value:Response)=>void;
+    let signal:AbortSignal|null|undefined;
+    const pending=new Promise<Response>(resolve=>{finish=resolve;});
+    const user=await visit((url,options)=>{
+      if(!url.pathname.endsWith('/export')) return reply(auditList);
+      signal=options.signal;
+      return pending;
+    });
+    await screen.findByText('audit-17');
+    await user.click(screen.getByText('导出 CSV'));
+    expect(screen.getByText('导出 CSV')).toBeDisabled();
+    await user.click(screen.getByTestId('tab-gov-projects'));
+    expect(signal?.aborted).toBe(true);
+    await act(async()=>finish(new Response('audit_id',{headers:{'Content-Type':'text/csv'}})));
+    expect(screen.queryByText('audit-17')).toBeNull();
+  });
+
+  it.each(['page','export','changed cutoff'])('requires a fresh query if the audit snapshot changes on %s',async mode=>{
+    const calls:Record<string,string>[]=[];
+    const user=await visit(url=>{
+      calls.push(Object.fromEntries(url.searchParams));
+      if(calls.length===2){
+        if(mode==='changed cutoff') return reply({...auditList,page:2,total:21,total_pages:2,cutoff:'replacement'});
+        return jsonResponse({code:'AUDIT_SNAPSHOT_CHANGED',message:'internal',data:null},409);
+      }
+      return reply({...auditList,total:21,total_pages:2,cutoff:calls.length===1?'snap+1':'snap+2'});
+    });
+    await screen.findByText('audit-17');
+    await user.click(screen.getByText(mode==='export'?'导出 CSV':'下一页'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('重新查询');
+    expect(screen.queryByText('audit-17')).toBeNull();
+    expect(screen.getByText('导出 CSV')).toBeDisabled();
+    await user.click(screen.getByText('重新加载'));
+    await screen.findByText('audit-17');
+    expect(calls[1].cutoff).toBe('snap+1');
+    expect(calls[2]).toEqual({page:'1',page_size:'20'});
+  });
 });

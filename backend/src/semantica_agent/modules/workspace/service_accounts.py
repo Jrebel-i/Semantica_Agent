@@ -565,6 +565,8 @@ def create_service_account(
                 actor_username=actor.user.username,
                 session_id=actor.session_id,
                 reason_code=_audit_reference(row),
+                project_id=row.project_id,
+                target_id=row.sa_id,
             )
             session.commit()
             session.refresh(row)
@@ -632,6 +634,8 @@ def revoke_service_account(
                     actor_username=actor.user.username,
                     session_id=actor.session_id,
                     reason_code=_audit_reference(row),
+                    project_id=row.project_id,
+                    target_id=row.sa_id,
                 )
                 session.commit()
             effective_revoked_at = _format_utc(row.revoked_at or ts)

@@ -330,3 +330,11 @@ export function requestQueryExport(projectId:string,id:string,format:ExportForma
     return {filename,blob:new Blob([bytes],{type})};
   });
 }
+
+export function requestAuditCsv(path:string,signal:AbortSignal){
+  return request(path,{signal,cache:'no-store',headers:{Accept:'text/csv, application/json'}},async response=>{
+    if(response.status!==200 || response.headers.get('Content-Type')?.split(';')[0]!=='text/csv') return null;
+    const file=await response.blob();
+    return file.size?file:null;
+  });
+}
