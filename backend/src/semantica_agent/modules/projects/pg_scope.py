@@ -1,7 +1,7 @@
 """Project registration and authorized transactions for the PostgreSQL search backend."""
 
 from contextlib import contextmanager
-from typing import Literal
+from typing import Literal, get_args
 
 from sqlalchemy import Engine, text
 from sqlalchemy.exc import SQLAlchemyError
@@ -13,6 +13,8 @@ from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import resolve_job_actor
 
 from .models import Project
+
+SearchPermission = Literal["ask:chat", "knowledge:assets", "retrieval:debug", "builds:manage"]
 
 _RUNTIME = "semantica_runtime"
 _BUILDER = "semantica_builder"
@@ -27,20 +29,31 @@ SELECT r.rolname, current_user AS connection_role,
 FROM pg_roles r WHERE r.rolname IN ('semantica_runtime','semantica_builder')
 """)
 _POLICIES = text("""
-SELECT c.relname, p.policyname,p.qual,p.with_check,p.cmd,p.roles,
+SELECT c.relname, p.policyname,p.qual,p.with_check,p.cmd,p.roles,p.permissive,
        c.relrowsecurity AND c.relforcerowsecurity AND c.relkind='r'
        AND c.relowner <> r.oid AND row_security_active(c.oid)
        AND has_table_privilege(r.oid,c.oid,'SELECT')
-       AND NOT has_table_privilege(r.oid,c.oid,'DELETE,TRUNCATE,TRIGGER')
-       AND NOT has_any_column_privilege(r.oid,c.oid,'UPDATE,REFERENCES')
+       AND NOT has_table_privilege(r.oid,c.oid,'TRUNCATE,TRIGGER')
+       AND has_table_privilege(r.oid,c.oid,'DELETE') =
+           ((r.rolname='semantica_builder' AND c.relname IN
+              ('knowledge_candidates','knowledge_search_cards','knowledge_embeddings'))
+             OR (r.rolname='semantica_runtime' AND c.relname='release_holders'))
+       AND NOT has_any_column_privilege(r.oid,c.oid,'REFERENCES')
+       AND NOT EXISTS (
+           SELECT 1 FROM pg_attribute a
+           WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
+             AND has_column_privilege(r.oid,c.oid,a.attnum,'UPDATE') <>
+                (r.rolname='semantica_builder' AND c.relname='knowledge_candidates'
+                 AND a.attname='sealed')
+       )
        AND has_any_column_privilege(r.oid,c.oid,'INSERT') =
            has_table_privilege(r.oid,c.oid,'INSERT')
        AND has_table_privilege(r.oid,c.oid,'INSERT') =
-           ((r.rolname='semantica_runtime') = (c.relname='projects')) AS safe
+           ((r.rolname='semantica_runtime') = (c.relname IN ('projects','release_holders'))) AS safe
 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
 JOIN pg_policies p ON p.schemaname=n.nspname AND p.tablename=c.relname
 CROSS JOIN pg_roles r
-WHERE n.nspname='semantica_search' AND c.relname IN ('projects','releases')
+WHERE n.nspname='semantica_search' AND c.relname = ANY(:tables)
 AND r.rolname IN ('semantica_runtime','semantica_builder')
 """)
 
@@ -78,18 +91,75 @@ def preflight(session: Session, role: str) -> None:
         "((release_id)::text "
         "= NULLIF(current_setting('semantica.release_id'::text, true), ''::text))"
     )
-    expected = {"projects": project, "releases": f"({project} AND {release})"}
-    rows = session.execute(_POLICIES).all()
-    if len(rows) != 4 or {row.relname for row in rows} != expected.keys():
+    cache = {"knowledge_search_cards": "card_hash", "knowledge_embeddings": "embedding_hash"}
+    bound = {
+        "knowledge_candidates",
+        "knowledge_release_items",
+        "knowledge_dim_values",
+        "zone_c_approved_join_proofs",
+    }
+    guards = session.scalars(
+        text("""
+        SELECT c.relname FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
+         WHERE c.relnamespace='semantica_search'::regnamespace AND t.tgenabled IN ('O','A')
+           AND t.tgname='guard_candidate'
+           AND t.tgfoid='semantica_search.guard_candidate()'::regprocedure
+           AND t.tgtype=CASE WHEN c.relname='knowledge_candidates' THEN 19 ELSE 7 END
+    """)
+    ).all()
+    if set(guards) != bound:
+        raise _failure()
+    tables = {"projects", "releases", "release_holders", *cache, *bound}
+    expected = {}
+    for table in tables:
+        predicate = (
+            project if table in cache or table == "projects" else f"({project} AND {release})"
+        )
+        expected[table, "project_scope"] = ("PERMISSIVE", "ALL", predicate, predicate)
+        if table in bound:
+            expected[table, "write_candidate"] = (
+                "RESTRICTIVE",
+                "INSERT",
+                None,
+                "(NOT (EXISTS ( SELECT FROM semantica_search.releases)))",
+            )
+        if table in bound or table in cache:
+            query = "SELECT FROM semantica_search.releases"
+            if table in cache:
+                key = cache[table]
+                query = (
+                    "SELECT FROM semantica_search.knowledge_release_items i "
+                    f"WHERE ((i.{key})::text = ({table}.{key})::text)"
+                )
+            visible = f"((CURRENT_USER = 'semantica_builder'::name) OR (EXISTS ( {query})))"
+            expected[table, "published_only"] = ("RESTRICTIVE", "SELECT", visible, None)
+    for table in cache:
+        expected[table, "retire_orphans"] = (
+            "RESTRICTIVE",
+            "DELETE",
+            "(NULLIF(current_setting('semantica.retiring'::text, true), ''::text) "
+            "= current_setting('semantica.release_id'::text, true))",
+            None,
+        )
+    expected["knowledge_candidates", "unpublished_only"] = (
+        "RESTRICTIVE",
+        "DELETE",
+        "((NOT (EXISTS ( SELECT FROM semantica_search.releases))) OR "
+        "((release_id)::text = current_setting('semantica.retiring'::text, true)))",
+        None,
+    )
+    rows = session.execute(_POLICIES, {"tables": sorted(tables)}).all()
+    if len(rows) != 2 * len(expected):
         raise _failure()
     for row in rows:
-        if not (
-            row.safe
-            and row.policyname == "project_scope"
-            and row.cmd == "ALL"
-            and row.roles == ["public"]
-            and row.qual == row.with_check == expected[row.relname]
-        ):
+        key = row.relname, row.policyname
+        actual = (
+            row.permissive,
+            row.cmd,
+            " ".join(row.qual.split()) if row.qual else None,
+            " ".join(row.with_check.split()) if row.with_check else None,
+        )
+        if not row.safe or row.roles != ["public"] or actual != expected.get(key):
             raise _failure()
 
 
@@ -133,6 +203,42 @@ def register(session: Session, project: Project, *, restore: bool = False):
         raise _failure() from exc
 
 
+def authorize_scope(
+    session: Session,
+    *,
+    user_id: str,
+    project_id: str,
+    release_id: str,
+    permission: SearchPermission,
+    building: bool,
+) -> None:
+    """Bind an already open read or publication transaction after a fresh permission check."""
+    if (
+        not release_id
+        or permission not in get_args(SearchPermission)
+        or (building and permission != "builds:manage")
+    ):
+        raise _failure()
+    actor = resolve_job_actor(session, user_id=user_id, job_id="pg_search")
+    require_permission(actor, permission, project_id=project_id)
+    project = session.get(Project, project_id)
+    if not project or project.status != "active":
+        raise AppError(
+            status_code=409, code="PROJECT_NOT_READY", message="项目未开通 PostgreSQL 检索"
+        )
+    preflight(session, _BUILDER if building else _RUNTIME)
+    if not building:
+        # Shared for the entire authenticated read, including exception paths.
+        session.execute(
+            text("""
+            SELECT pg_advisory_xact_lock_shared(hashtext(:pid), hashtext(:rid))
+        """),
+            dict(pid=project_id, rid=release_id),
+        )
+    _bind(session, project_id, release_id)
+    _verify(session, project)
+
+
 @contextmanager
 def search_transaction(
     engine: Engine,
@@ -140,25 +246,21 @@ def search_transaction(
     user_id: str,
     project_id: str,
     release_id: str,
-    permission: Literal["ask:chat", "retrieval:debug", "builds:manage"],
+    permission: SearchPermission,
 ):
     """Never expose a pooled connection before fresh authorization, version and ownership checks."""
     from semantica_agent.modules.builds.policy import baseline
 
-    if permission not in {"ask:chat", "retrieval:debug", "builds:manage"} or not release_id:
-        raise _failure()
     building = permission == "builds:manage"
     with create_session_factory(engine).begin() as session:
-        actor = resolve_job_actor(session, user_id=user_id, job_id="pg_search")
-        require_permission(actor, permission, project_id=project_id)
-        project = session.get(Project, project_id)
-        if not project or project.status != "active" or project.storage_backend != "postgresql":
-            raise AppError(
-                status_code=409, code="PROJECT_NOT_READY", message="项目未开通 PostgreSQL 检索"
-            )
-        preflight(session, _BUILDER if building else _RUNTIME)
-        _bind(session, project_id, release_id)
-        _verify(session, project)
+        authorize_scope(
+            session,
+            user_id=user_id,
+            project_id=project_id,
+            release_id=release_id,
+            permission=permission,
+            building=building,
+        )
         baseline(session, project_id, release_id)
         if not building:
             if not session.scalar(

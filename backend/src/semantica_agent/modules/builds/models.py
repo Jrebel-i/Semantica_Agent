@@ -14,6 +14,9 @@ class Build(Base):
 
     job_id: Mapped[str] = mapped_column(ForeignKey("background_jobs.job_id"), primary_key=True)
     project_id: Mapped[str] = mapped_column(ForeignKey("projects.project_id"), index=True)
+    storage_backend: Mapped[str] = mapped_column(
+        String(16), default="legacy", server_default="legacy"
+    )
     trigger_reason: Mapped[str] = mapped_column(String(200))
     base_release: Mapped[str | None] = mapped_column(String(32))
     a_version: Mapped[str | None] = mapped_column(Text)

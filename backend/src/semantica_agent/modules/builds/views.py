@@ -12,7 +12,7 @@ from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import resolve_job_actor
 from semantica_agent.modules.projects.models import Project
 
-from .indexes import open_reader
+from .indexes import verify_published
 from .models import Build
 from .policy import comparable, current_disables, digest, restrict
 from .usecases import check_scope, current_id
@@ -83,12 +83,13 @@ def _read(engine, settings, pid, user_id, release_id, *, permission) -> ReleaseV
         if inputs["b_version"]:
             check_scope(session, settings, pid, inputs)
     try:
-        stores = open_reader(settings, engine, project, inputs["index_config"])
-        vectors = None
-        if permission == "retrieval:debug":
-            vectors = stores.verified_vectors(version, inputs["graph"], inputs["chunks"])
-        else:
-            stores.verify(version, inputs["graph"], inputs["chunks"])
+        if inputs["index_config"]["backend"] == "postgresql" and permission == "retrieval:debug":
+            raise AppError(
+                status_code=503,
+                code="RETRIEVAL_UNAVAILABLE",
+                message="当前发布尚未开放 PostgreSQL 检索调试",
+            )
+        vectors = verify_published(engine, settings, project, user_id, version, inputs, permission)
     except (ValueError, KeyError, TypeError, OSError, RuntimeError) as exc:
         raise AppError(
             status_code=503, code="RELEASE_UNAVAILABLE", message="发布索引无法核验"

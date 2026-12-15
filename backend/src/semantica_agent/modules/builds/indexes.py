@@ -22,10 +22,19 @@ from semantica_agent.modules.projects.provisioner import DatabaseBackedStoragePr
 _SERVICES = ("embedding", "neo4j", "milvus")
 
 
-def _configuration(settings: Settings, engine: Engine, project: Project, *, reading: bool = False):
-    names = ("neo4j", "milvus") if reading else _SERVICES
+def _configuration(
+    settings: Settings,
+    engine: Engine,
+    project: Project,
+    *,
+    reading: bool = False,
+    pg: bool | None = None,
+):
+    if pg is None:
+        pg = project.storage_backend == "postgresql"
+    names = ("embedding",) if pg else ("neo4j", "milvus") if reading else _SERVICES
     name = f"sda_{project.project_id}"
-    if (
+    if not pg and (
         not re.fullmatch("[a-z][a-z0-9_]{1,31}", project.project_id)
         or project.neo4j_db != name
         or project.milvus_collection != f"{name}_chunks"
@@ -40,11 +49,14 @@ def _configuration(settings: Settings, engine: Engine, project: Project, *, read
         }
     versions = {key: row.version for key, row in services.items()}
     if (
-        settings.app_env in {"development", "test"}
+        not pg
+        and settings.app_env in {"development", "test"}
         and engine.dialect.name == "sqlite"
         and not any(row.endpoint for row in services.values())
     ):
         return {"backend": "local", "model": "local-sha256-v1", "dim": 32, "services": {}}, {}
+    if pg and (reading or "embedding" not in services or not services["embedding"].endpoint):
+        raise ValueError("PostgreSQL builds require an embedding service")
     if any(key not in services or not services[key].endpoint for key in names):
         raise ValueError("Project index services are not configured")
     for key, row in services.items():
@@ -64,8 +76,20 @@ def _configuration(settings: Settings, engine: Engine, project: Project, *, read
         or batch <= 0
     ):
         raise ValueError("Invalid embedding settings")
+    extra = {}
+    if pg:
+        revision = params.get("model_version")
+        if not isinstance(revision, str) or not revision.strip() or dim > 16000:
+            raise ValueError("Pinned model version and supported vector dimensions required")
+        extra = dict(
+            model_version=revision.strip(),
+            preprocessing_version="utf8-v1",
+            tokenizer_version="identifiers-v1",
+            card_version="card-v1",
+        )
     return {
-        "backend": "remote",
+        **extra,
+        "backend": "postgresql" if pg else "remote",
         "model": model,
         "dim": dim,
         "batch_size": min(batch, 64),
@@ -75,6 +99,10 @@ def _configuration(settings: Settings, engine: Engine, project: Project, *, read
 
 def index_config(settings: Settings, engine: Engine, project: Project) -> dict:
     return _configuration(settings, engine, project)[0]
+
+
+def pg_config(settings, engine, project):
+    return _configuration(settings, engine, project, pg=True)[0]
 
 
 class LocalStores:
@@ -210,7 +238,8 @@ class Indexes(IndexReader):
 
 
 def _open(settings: Settings, engine: Engine, project: Project, config: dict, *, reading: bool):
-    current, services = _configuration(settings, engine, project, reading=reading)
+    pg = config["backend"] == "postgresql"
+    current, services = _configuration(settings, engine, project, reading=reading, pg=pg)
     expected = config
     if reading and config["backend"] == "remote":
         expected = {
@@ -219,13 +248,14 @@ def _open(settings: Settings, engine: Engine, project: Project, config: dict, *,
         }
     if expected != current:
         raise ValueError("Index configuration changed")
-    provisioner = DatabaseBackedStorageProvisioner(engine)
-    provisioner.verify_ownership(
-        neo4j_db=project.neo4j_db,
-        milvus_collection=project.milvus_collection,
-        project_id=project.project_id,
-        owner_token=project.owner_token,
-    )
+    if config["backend"] != "postgresql":
+        provisioner = DatabaseBackedStorageProvisioner(engine)
+        provisioner.verify_ownership(
+            neo4j_db=project.neo4j_db,
+            milvus_collection=project.milvus_collection,
+            project_id=project.project_id,
+            owner_token=project.owner_token,
+        )
     if services:
         from .index_http import RemoteStores
 
@@ -240,10 +270,18 @@ def _open(settings: Settings, engine: Engine, project: Project, config: dict, *,
             for name in services
         }
         # A rotated credential must never be sent to a stale endpoint.
-        if _configuration(settings, engine, project, reading=reading)[0] != current:
+        if _configuration(settings, engine, project, reading=reading, pg=pg)[0] != current:
             raise ValueError("Index configuration changed")
         return RemoteStores(project, config, services, secrets)
+    if config["backend"] == "postgresql":
+        raise ValueError("Embedding service unavailable")
     return LocalStores(provisioner, project)
+
+
+def open_embedder(settings: Settings, engine: Engine, project: Project, config: dict):
+    if config["backend"] != "postgresql":
+        raise ValueError("Expected PostgreSQL index configuration")
+    return _open(settings, engine, project, config, reading=False).embed
 
 
 def open_indexes(settings: Settings, engine: Engine, project: Project, config: dict) -> Indexes:
@@ -253,3 +291,19 @@ def open_indexes(settings: Settings, engine: Engine, project: Project, config: d
 def open_reader(settings: Settings, engine: Engine, project: Project, config: dict) -> IndexReader:
     """Read a pinned release without requiring its embedding service to remain active."""
     return IndexReader(_open(settings, engine, project, config, reading=True), config)
+
+
+def verify_published(
+    engine, settings, project, user_id, version, inputs, permission="builds:manage"
+):
+    """Use the backend frozen by this release even while a second copy is being built."""
+    if inputs["index_config"]["backend"] == "postgresql":
+        from .pg_store import verify_release
+
+        verify_release(engine, user_id, project.project_id, version, inputs, permission=permission)
+        return None
+    reader = open_reader(settings, engine, project, inputs["index_config"])
+    if permission == "retrieval:debug":
+        return reader.verified_vectors(version, inputs["graph"], inputs["chunks"])
+    reader.verify(version, inputs["graph"], inputs["chunks"])
+    return None

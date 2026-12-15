@@ -1,10 +1,11 @@
 """Project a single verified release into authorized search and citation units."""
 
 import json
-import re
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date
+
+from semantica_agent.modules.builds.dimensions import binding_literal
 
 
 @dataclass(frozen=True)
@@ -31,13 +32,8 @@ def _assets(view, zones):
         title = data.get("display_name") or node.get("name") or ref
         source = node.get("file_path", ref)
         aliases = (data.get("ai_context") or {}).get("synonyms", [])
-        if node["kind"] == "binding" and node.get("sql_eligible"):
-            # Only an approved equality on this exact field proves a literal dimension value.
-            match = re.fullmatch(
-                r"([a-z][a-z0-9_]*)\s*=\s*'([^']+)'", data.get("filter_predicate", "").strip()
-            )
-            if match and match[1] == data.get("field"):
-                aliases = [match[2].casefold()]
+        if literal := binding_literal(node):
+            aliases = [literal.casefold()]
         links = node["sources"] + node["reverse_refs"]
         yield Unit(
             ref,

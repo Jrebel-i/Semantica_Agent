@@ -534,7 +534,7 @@ export function ProjectsPanel({
             </select>
             {backend === 'postgresql' && (
               <p role="status" className="mt-1 text-[13px] text-amber-800 dark:text-amber-200">
-                仅供隔离验证。PostgreSQL 构建和检索尚未开放。
+                PostgreSQL 已支持构建，在线检索尚未开放。
               </p>
             )}
           </div>

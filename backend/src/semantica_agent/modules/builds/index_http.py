@@ -65,6 +65,11 @@ class RemoteStores:
     def embed(self, texts: list[str]):
         body = {"model": self.config["model"], "input": texts, "encoding_format": "float"}
         response = self._post("embedding", "/v1/embeddings", body)
+        if self.config.get("backend") == "postgresql" and (
+            response.get("model_version", self.config["model_version"])
+            != self.config["model_version"]
+        ):
+            raise ValueError("Embedding model revision changed")
         data = sorted(response["data"], key=lambda row: row["index"])
         if "error" in response or [row["index"] for row in data] != list(range(len(texts))):
             raise ValueError("Embedding batch mismatch")

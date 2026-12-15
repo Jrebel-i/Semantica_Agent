@@ -294,7 +294,7 @@ it('opens the chosen historical job, retries the same report and clears it after
 const current = { ...published, job_id: 'job_new', release_id: 'release_new', a_version: 'docs_new',
   b_version: 'snapshot_new', c_commit: 'commit_new' };
 const previous = { ...published, b_version: 'snapshot_previous' };
-const preview: components['schemas']['RollbackPreview'] = {
+const preview = {
   current: {
     release_id: current.release_id, a_version: current.a_version, b_version: current.b_version,
     c_commit: current.c_commit, mapping_sha256: 'mapping_new', graph_version: 'graph_new', vector_version: 'vector_new',
@@ -304,7 +304,7 @@ const preview: components['schemas']['RollbackPreview'] = {
     mapping_sha256: 'mapping_previous', graph_version: 'graph_previous', vector_version: 'vector_previous',
   },
   dependencies: ['metric.sales → orders'], disabled: ['metric.cost'], pending: true,
-};
+} satisfies components['schemas']['RollbackPreview'];
 
 it('compares both complete releases before rollback and refreshes the current release without dropping pending work', async () => {
   const fetch = vi.fn().mockResolvedValueOnce(page([current, previous], current))
@@ -387,4 +387,67 @@ it('keeps the confirmed rollback target visible when reloading history fails', a
   expect(await screen.findByRole('alert')).toHaveTextContent('UNAVAILABLE');
   expect(screen.getByText(/当前生效版本/)).toHaveTextContent('release_previous');
   expect(screen.getByRole('button', { name: '全量构建' })).toBeDisabled();
+});
+
+it('reports storage, integrity and vector reuse per release, including a full build with zero reuse', async () => {
+  const pg: BuildItem = {
+    ...current, storage_backend: 'postgresql', integrity: 'verified', reused_chunks: 0,
+  };
+  const legacy: BuildItem = {
+    ...previous, storage_backend: 'legacy', integrity: 'verified', mode: 'incremental', reused_chunks: 6,
+  };
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(page([legacy], pg)));
+  render(view());
+  expect(await screen.findByText('检索后端 · PostgreSQL')).toBeVisible();
+  expect(screen.getByText('复用向量 0')).toBeVisible();
+  const oldBuild = screen.getByRole('article');
+  expect(oldBuild).toHaveTextContent('检索后端 · Neo4j + Milvus');
+  expect(oldBuild).toHaveTextContent('复用向量 6');
+  expect(oldBuild).toHaveTextContent('完整性 · 已通过');
+  await userEvent.click(screen.getByRole('button', { name: '增量构建' }));
+  expect(screen.getByRole('dialog')).not.toHaveTextContent(/双库|两库/);
+});
+
+it.each([
+  ['verified', '已通过'],
+  ['pending', '待校验'],
+  ['failed', '校验失败'],
+  [undefined, '未记录'],
+] as const)('shows rollback checks for both releases and gates a %s PostgreSQL target', async (integrity, label) => {
+  const comparison: components['schemas']['RollbackPreview'] = {
+    ...preview,
+    current: { ...preview.current, storage_backend: 'legacy', reused_chunks: 0, integrity: 'verified' },
+    target: { ...preview.target, storage_backend: 'postgresql', reused_chunks: 4, integrity },
+  };
+  const fetch = vi.fn().mockResolvedValueOnce(page([previous], current))
+    .mockResolvedValueOnce(response(comparison));
+  vi.stubGlobal('fetch', fetch);
+  render(view('dw', 'active', true, 'pipeline', 'warehouse'));
+  await userEvent.click(await screen.findByRole('button', { name: '对比并回滚' }));
+  const dialog = await screen.findByRole('dialog');
+  expect(dialog).toHaveTextContent(/当前生效 · release_new.*Neo4j \+ Milvus.*复用向量 0.*完整性 · 已通过/);
+  expect(dialog).toHaveTextContent(/回滚目标 · release_previous.*PostgreSQL.*复用向量 4/);
+  expect(dialog).toHaveTextContent(`完整性 · ${label}`);
+  const confirm = screen.getByRole('button', { name: '确认回滚' });
+  if (integrity === 'verified') {
+    expect(confirm).toBeEnabled();
+  } else {
+    expect(dialog).toHaveTextContent('回滚目标不可用');
+    expect(confirm).toBeDisabled();
+    await userEvent.click(confirm);
+    expect(fetch.mock.calls.map(([, opts]) => opts.method)).toEqual(['GET', 'GET']);
+  }
+});
+
+it('explains an unavailable rollback index and keeps the current release without submitting', async () => {
+  const fetch = vi.fn().mockResolvedValueOnce(page([previous], current))
+    .mockResolvedValueOnce(response(null, 409, 'ROLLBACK_UNAVAILABLE'))
+    .mockResolvedValueOnce(page([previous], current));
+  vi.stubGlobal('fetch', fetch);
+  render(view());
+  await userEvent.click(await screen.findByRole('button', { name: '对比并回滚' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('目标发布索引不完整');
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(screen.getByText('当前生效版本 · release_new')).toBeVisible();
+  expect(fetch.mock.calls.map(([, options]) => options.method)).toEqual(['GET', 'GET', 'GET']);
 });

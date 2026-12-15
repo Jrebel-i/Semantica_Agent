@@ -35,6 +35,8 @@ class Settings(BaseSettings):
     git_sha: str = Field(default="dev", min_length=1, max_length=64)
     build_id: str | None = Field(default=None, max_length=128)
     database_url: str = DEV_DEFAULT_DATABASE_URL
+    pg_shadow_project_ids: list[str] = Field(default_factory=list)
+    builder_database_url: str | None = Field(default=None, repr=False, exclude=True)
     redis_url: str = DEV_DEFAULT_REDIS_URL
     job_lease_seconds: int = Field(default=30, ge=5, le=3600)
     job_default_max_attempts: int = Field(default=3, ge=1, le=10)

@@ -145,3 +145,14 @@ def test_platform_services_pinned_and_allowed_before_resolving_secrets(setup, mo
     with pytest.raises(AppError):
         indexes.open_reader(*setup, config)
     assert calls == []
+
+
+def test_pg_embedding_rejects_service_reporting_a_different_model_revision(monkeypatch):
+    from semantica_agent.modules.builds.index_http import RemoteStores
+
+    config = {"backend": "postgresql", "model": "fixture", "model_version": "stable"}
+    service = RemoteStores(Project(), config, {}, {})
+    response = {"model_version": "other", "data": [{"index": 0, "embedding": [1, 2]}]}
+    monkeypatch.setattr(service, "_post", lambda *args: response)
+    with pytest.raises(ValueError, match="revision"):
+        service.embed(["card"])

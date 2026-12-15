@@ -14,6 +14,8 @@ class BuildInput(BaseModel):
 
 
 class BuildItem(BaseModel):
+    storage_backend: Literal["legacy", "postgresql"] | None = None
+    integrity: Literal["verified", "pending", "failed"] | None = None
     job_id: str
     mode: str
     trigger_reason: str
@@ -71,6 +73,9 @@ class BuildPage(PaginatedData[BuildItem]):
 
 
 class ReleaseSummary(BaseModel):
+    storage_backend: Literal["legacy", "postgresql"] | None = None
+    integrity: Literal["verified", "pending", "failed"] | None = None
+    reused_chunks: int | None = None
     release_id: str
     a_version: str | None
     b_version: str | None

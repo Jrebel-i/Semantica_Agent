@@ -65,7 +65,10 @@ def active_job(session: Session, pid: str) -> str | None:
 
 
 def _item(build: Build, job: BackgroundJob) -> BuildItem:
+    failed = job.state == "failed" or build.stage == "missing_index"
     return BuildItem(
+        storage_backend=build.storage_backend,
+        integrity="failed" if failed else "verified" if build.stage == "published" else "pending",
         job_id=build.job_id,
         mode=build.mode,
         reused_chunks=build.reused_chunks,
@@ -157,7 +160,7 @@ def compile_manifest(
     base: str | None,
     mode: str,
 ) -> tuple[str, dict | None]:
-    from .indexes import index_config
+    from .indexes import index_config, pg_config
     from .sources import compile_sources
 
     try:
@@ -165,6 +168,25 @@ def compile_manifest(
         inputs = compile_sources(session, settings, project, allow_stale=bool(previous))
         inputs["index_config"] = index_config(settings, engine, project)
         inputs["project_id"] = project.project_id
+        if (
+            project.storage_backend == "legacy"
+            and project.project_id in settings.pg_shadow_project_ids
+        ):
+            inputs["pg_shadow"] = pg_config(settings, engine, project)
+        if inputs["index_config"]["backend"] == "postgresql" or "pg_shadow" in inputs:
+            inputs["a_policy"] = {"mode": "bootstrap", "online_recall": True}
+            inputs["dictionary"] = sorted(
+                {
+                    term.strip()
+                    for node in inputs["graph"]
+                    if node["kind"] == "concept"
+                    for term in [
+                        node["name"],
+                        *node["payload"].get("ai_context", {}).get("synonyms", []),
+                    ]
+                    if isinstance(term, str) and term.strip()
+                }
+            )
         delta = assess(session, project, previous, inputs, mode, settings.build_strict_isolation)
         return json.dumps(
             inputs, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
@@ -177,12 +199,11 @@ def compile_manifest(
         ) from exc
 
 
-def _missing_history(engine, settings, project, version, inputs):
-    from .indexes import MissingIndex, open_reader
+def _missing_history(engine, settings, project, version, inputs, user_id):
+    from .indexes import MissingIndex, verify_published
 
     try:
-        reader = open_reader(settings, engine, project, inputs["index_config"])
-        reader.verify(version, inputs["graph"], inputs["chunks"])
+        verify_published(engine, settings, project, user_id, version, inputs)
     except MissingIndex:
         return True
     except (ValueError, KeyError, TypeError, OSError, RuntimeError) as exc:
@@ -205,12 +226,6 @@ def submit_build(
     factory = create_session_factory(engine)
     with factory() as session:
         project = project_for(session, pid, actor, write=True)
-        if project.storage_backend == "postgresql":
-            raise AppError(
-                status_code=409,
-                code="PROJECT_PG_BUILD_UNAVAILABLE",
-                message="PostgreSQL 项目尚未开放构建",
-            )
         _available(session, pid)
         base = current_id(session, pid)
         if payload.mode == "incremental" and not base:
@@ -229,10 +244,18 @@ def submit_build(
             else None
         )
     inputs = json.loads(manifest)
-    rebuild = prior and prior != base and _missing_history(engine, settings, project, prior, inputs)
+    rebuild = (
+        prior
+        and prior != base
+        and _missing_history(engine, settings, project, prior, inputs, actor.user.user_id)
+    )
     with factory.begin() as session:
         lock_project(session, pid)
-        project_for(session, pid, actor, write=True)
+        live = project_for(session, pid, actor, write=True)
+        if "pg_shadow" in inputs:
+            from semantica_agent.modules.projects.pg_scope import register
+
+            register(session, live)
         _available(session, pid)
         existing = session.execute(
             _history(pid).where(Build.published_digest == fingerprint)
@@ -279,6 +302,7 @@ def submit_build(
                 now=now,
             )
         build = Build(
+            storage_backend=project.storage_backend,
             job_id=job.job_id,
             project_id=pid,
             trigger_reason=payload.trigger_reason,

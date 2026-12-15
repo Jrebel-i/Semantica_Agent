@@ -15,8 +15,25 @@ const secondary = 'rounded-lg border border-[var(--line)] px-3 py-1.5 hover:bg-[
 const primary = 'rounded-lg bg-[var(--primary)] px-3 py-1.5 text-white hover:bg-[var(--primary-hover)] disabled:opacity-50';
 const stages: Record<string, string> = {
   queued: '排队中', graph: '写入图索引', vectors: '写入向量索引',
-  verify: '双库校验', published: '已发布', failed: '构建失败',
+  verify: '完整性校验', published: '已发布', failed: '构建失败',
 };
+
+const rollbackErrors: Partial<Record<string, string>> = {
+  BUILD_QUEUE_LOCKED: '项目已有构建任务，请等待任务完成。',
+  ROLLBACK_UNAVAILABLE: '目标发布索引不完整，无法回滚。请检查索引或选择其他版本。',
+};
+const integrityLabels = { verified: '已通过', pending: '待校验', failed: '校验失败' };
+const backendLabels = { legacy: 'Neo4j + Milvus', postgresql: 'PostgreSQL' };
+
+function ReleaseChecks({ release }: { release: BuildItem | RollbackPreview['target'] }) {
+  return (
+    <>
+      <p>检索后端 · {release.storage_backend ? backendLabels[release.storage_backend] : '未记录'}</p>
+      <p>复用向量 {release.reused_chunks ?? '未记录'}</p>
+      <p>完整性 · {release.integrity ? integrityLabels[release.integrity] : '未记录'}</p>
+    </>
+  );
+}
 
 function BuildDiagram({ job, warehouse }: { job: BuildItem; warehouse: boolean }) {
   return (
@@ -30,7 +47,7 @@ function BuildDiagram({ job, warehouse }: { job: BuildItem; warehouse: boolean }
       <div className="space-y-1 tabular-nums">
         <p>图索引 {job.graph_count} / {job.graph_total}</p>
         <p>向量索引 {job.chunk_count} / {job.chunk_total}</p>
-        {job.mode === 'incremental' && <p>复用向量 {job.reused_chunks}</p>}
+        <ReleaseChecks release={job} />
       </div>
       <ArrowRight aria-hidden className="h-4 w-4 rotate-90 text-[var(--muted)] sm:rotate-0" />
       <p>发布版本 · {job.release_id ?? '尚未发布'}</p>
@@ -47,6 +64,7 @@ function ReleaseComparison({ preview, warehouse }: { preview: RollbackPreview; w
             <h3 className="font-semibold text-[var(--accent)]">
               {release === preview.current ? '当前生效' : '回滚目标'} · {release.release_id}
             </h3>
+            <ReleaseChecks release={release} />
             <p>A 区文档 · {release.a_version ?? '无快照'}</p>
             {warehouse && <p>B 区快照 · {release.b_version ?? '无快照'}</p>}
             <p>C 区提交 · {release.c_commit || '无提交'}</p>
@@ -123,6 +141,9 @@ export function BuildPanel({ project, onUnauthorized }: Props) {
     }
   }, [focusId, history]);
 
+  // Older legacy previews have no integrity field. Their server still validates at rollback.
+  const targetUnavailable = preview && preview.target.integrity !== 'verified' &&
+    (preview.target.storage_backend === 'postgresql' || preview.target.integrity != null);
   const locked = project.status !== 'active' || !!history?.active_job_id || submitting || checking || !!problem;
 
   function accessDenied(result: ApiResult<unknown>) {
@@ -150,9 +171,9 @@ export function BuildPanel({ project, onUnauthorized }: Props) {
     setNotice('');
     if (accessDenied(result)) return;
     if (!result.ok || !result.data) {
-      const message = result.code === 'BUILD_QUEUE_LOCKED' ? '项目已有构建任务，请等待任务完成。'
-        : confirmation && (result.httpStatus < 400 || result.httpStatus >= 500)
-          ? '未能确认回滚结果，请核对当前生效版本。' : result.message;
+      const message = rollbackErrors[result.code] ??
+        (confirmation && (result.httpStatus < 400 || result.httpStatus >= 500)
+          ? '未能确认回滚结果，请核对当前生效版本。' : result.message);
       setRollbackError(result.ok ? '未收到完整的版本信息，请重新核对。' : `${message}（${result.code}）`);
     } else if (result.data.current?.release_id !== history.current?.release_id ||
       result.data.target?.release_id !== releaseId) {
@@ -287,9 +308,14 @@ export function BuildPanel({ project, onUnauthorized }: Props) {
           description="只切换生效版本及同批索引，保留最新来源、Git 历史和草稿。"
           onClose={() => { if (!submitting) setPreview(null); }}>
           <ReleaseComparison preview={preview} warehouse={warehouse} />
+          {targetUnavailable && (
+            <p role="alert" className="mt-3 text-red-700 dark:text-red-300">
+              回滚目标不可用。请在完整性校验通过后重新对比。
+            </p>
+          )}
           <div className="mt-4 flex justify-end gap-2">
             <button className={secondary} disabled={submitting} onClick={() => setPreview(null)}>取消</button>
-            <button className={primary} disabled={locked} onClick={() => void rollback(preview.target.release_id, preview)}>
+            <button className={primary} disabled={locked || !!targetUnavailable} onClick={() => void rollback(preview.target.release_id, preview)}>
               {submitting ? '正在回滚…' : '确认回滚'}
             </button>
           </div>
@@ -297,8 +323,8 @@ export function BuildPanel({ project, onUnauthorized }: Props) {
       )}
       <AccessibleModal open={reason !== null} title={mode === 'full' ? '全量构建' : '增量构建'}
         description={mode === 'full'
-          ? '将按当前来源重建图索引和向量索引。两库校验通过后统一切换，失败时保留原生效版本。'
-          : '以当前生效版本为基准，复用未变向量并重验受影响对象。双库校验后按策略发布，受损路径可能被隔离。'}
+          ? '将按当前来源重建图索引和向量索引。完整性校验通过后统一切换，失败时保留原生效版本。'
+          : '以当前生效版本为基准，复用未变向量并重验受影响对象。完整性校验后按策略发布，受损路径可能被隔离。'}
         onClose={() => { if (!submitting) setReason(null); }}>
         <form className="space-y-4" onSubmit={event => { event.preventDefault(); void submit(); }}>
           <label className="block">触发原因

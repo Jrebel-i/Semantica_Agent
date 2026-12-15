@@ -17,9 +17,9 @@ WEB = ROOT / "web"
 
 # Include consumers with behavior that a direct import graph would miss (HTTP, jobs, etc.).
 BACKEND = {
-    "projects": "projects project_pg postgres_projects migrations auth rbac build* retrieval*",
+    "projects": "projects project_pg postgres_projects pg_* migrations auth rbac build* retrieval*",
     "retrieval": "retrieval* build* snapshot_*",
-    "builds": "retrieval* ossie_export build* jobs migrations zone_b_publication zone_c_git_commit snapshot_*",
+    "builds": "pg_* postgres_projects retrieval* ossie_export build* jobs migrations zone_b_publication zone_c_git_commit snapshot_*",
     "warehouse": "dtb_* zone_b_* lineage_regressions mapping_* multifile_revision_freeze build*",
     "documents": "document* snapshot_* snapshot_store multifile_revision_freeze zone_c_git_commit build*",
     "semantics": (

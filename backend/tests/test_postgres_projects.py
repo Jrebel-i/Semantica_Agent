@@ -148,7 +148,7 @@ def test_pg_provisioning_ownership_and_retry(pg):
     build = client.post(
         "/api/v1/builds/pg_one/jobs", json={"mode": "full", "trigger_reason": "test"}
     )
-    assert build.json()["code"] == "PROJECT_PG_BUILD_UNAVAILABLE"
+    assert build.json()["code"] == "BUILD_INPUT_INVALID"
     assert retry.is_success, retry.text
     assert retry.json()["data"]["provision_state"]["postgresql"] == "done"
     assert client.post(BASE, json=PAYLOAD).status_code == 409
@@ -302,8 +302,20 @@ def _release(s, pid, rid, owner):
     )
     s.flush()
     manifest = json.dumps({"id": rid})
+    if pid == "old":
+        s.execute(
+            text("""
+          INSERT INTO knowledge_builds
+            (job_id,project_id,trigger_reason,release_id,c_commit,manifest,published_digest,
+             stage,graph_total,graph_count,chunk_total,chunk_count)
+          VALUES (:rid,:pid,'test',:rid,'empty_tree',:manifest,:digest,'published',0,0,0,0)
+        """),
+            dict(rid=rid, pid=pid, manifest=manifest, digest=digest(manifest)),
+        )
+        return
     s.add(
         Build(
+            storage_backend="postgresql",
             job_id=rid,
             project_id=pid,
             trigger_reason="test",

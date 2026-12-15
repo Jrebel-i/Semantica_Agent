@@ -127,7 +127,7 @@ describe('Projects lifecycle and pure-knowledge gating UI', () => {
     const backend = screen.getByLabelText('检索后端');
     expect(backend).toHaveValue('legacy');
     await user.selectOptions(backend, 'postgresql');
-    expect(screen.getByRole('dialog')).toHaveTextContent(/构建.*检索.*尚未开放/);
+    expect(screen.getByRole('dialog')).toHaveTextContent(/支持构建.*检索.*尚未开放/);
     await user.click(screen.getByTestId('btn-type-knowledge'));
     await user.type(screen.getByLabelText('项目标识 (project_id)'), 'kb_pg');
     await user.type(screen.getByLabelText('项目名称'), '知识项目');

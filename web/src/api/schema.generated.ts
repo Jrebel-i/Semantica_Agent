@@ -3220,6 +3220,8 @@ export interface components {
             graph_count: number;
             /** Graph Total */
             graph_total: number;
+            /** Integrity */
+            integrity?: ("verified" | "pending" | "failed") | null;
             /** Job Id */
             job_id: string;
             /** Mode */
@@ -3232,6 +3234,8 @@ export interface components {
             stage: string;
             /** Status */
             status: string;
+            /** Storage Backend */
+            storage_backend?: ("legacy" | "postgresql") | null;
             /** Trigger Reason */
             trigger_reason: string;
         };
@@ -5895,10 +5899,16 @@ export interface components {
             c_commit: string;
             /** Graph Version */
             graph_version: string;
+            /** Integrity */
+            integrity?: ("verified" | "pending" | "failed") | null;
             /** Mapping Sha256 */
             mapping_sha256: string | null;
             /** Release Id */
             release_id: string;
+            /** Reused Chunks */
+            reused_chunks?: number | null;
+            /** Storage Backend */
+            storage_backend?: ("legacy" | "postgresql") | null;
             /** Vector Version */
             vector_version: string;
         };

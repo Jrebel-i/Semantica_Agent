@@ -4501,6 +4501,22 @@
             "title": "Graph Total",
             "type": "integer"
           },
+          "integrity": {
+            "anyOf": [
+              {
+                "enum": [
+                  "verified",
+                  "pending",
+                  "failed"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Integrity"
+          },
           "job_id": {
             "title": "Job Id",
             "type": "string"
@@ -4531,6 +4547,21 @@
           "status": {
             "title": "Status",
             "type": "string"
+          },
+          "storage_backend": {
+            "anyOf": [
+              {
+                "enum": [
+                  "legacy",
+                  "postgresql"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Storage Backend"
           },
           "trigger_reason": {
             "title": "Trigger Reason",
@@ -11693,6 +11724,22 @@
             "title": "Graph Version",
             "type": "string"
           },
+          "integrity": {
+            "anyOf": [
+              {
+                "enum": [
+                  "verified",
+                  "pending",
+                  "failed"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Integrity"
+          },
           "mapping_sha256": {
             "anyOf": [
               {
@@ -11707,6 +11754,32 @@
           "release_id": {
             "title": "Release Id",
             "type": "string"
+          },
+          "reused_chunks": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reused Chunks"
+          },
+          "storage_backend": {
+            "anyOf": [
+              {
+                "enum": [
+                  "legacy",
+                  "postgresql"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Storage Backend"
           },
           "vector_version": {
             "title": "Vector Version",

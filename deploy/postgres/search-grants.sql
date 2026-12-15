@@ -5,3 +5,34 @@ GRANT SELECT ON semantica_search.projects, semantica_search.releases
     TO semantica_runtime, semantica_builder;
 GRANT INSERT ON semantica_search.projects TO semantica_runtime;
 GRANT INSERT ON semantica_search.releases TO semantica_builder;
+
+-- 0032. Shared content remains immutable. Retirement requires a separate scoped operation.
+GRANT SELECT ON semantica_search.knowledge_candidates, semantica_search.knowledge_search_cards,
+    semantica_search.knowledge_embeddings, semantica_search.knowledge_release_items,
+    semantica_search.knowledge_dim_values, semantica_search.zone_c_approved_join_proofs
+    TO semantica_runtime, semantica_builder;
+GRANT INSERT ON semantica_search.knowledge_candidates, semantica_search.knowledge_search_cards,
+    semantica_search.knowledge_embeddings, semantica_search.knowledge_release_items,
+    semantica_search.knowledge_dim_values, semantica_search.zone_c_approved_join_proofs
+    TO semantica_builder;
+GRANT UPDATE (sealed) ON semantica_search.knowledge_candidates TO semantica_builder;
+GRANT DELETE ON semantica_search.knowledge_candidates TO semantica_builder;
+
+-- Existing S07 switch runs in the same builder transaction as release registration.
+GRANT UPDATE (updated_at) ON public.projects TO semantica_builder;
+GRANT UPDATE (updated_at) ON public.infra_services TO semantica_builder;
+GRANT UPDATE (state, lease_token, lease_until, result_json, error_code, error_message, updated_at)
+    ON public.background_jobs TO semantica_builder;
+GRANT UPDATE (report_json, release_id, published_digest, stage)
+    ON public.knowledge_builds TO semantica_builder;
+GRANT INSERT, UPDATE ON public.knowledge_current TO semantica_builder;
+GRANT DELETE ON public.knowledge_disables TO semantica_builder;
+GRANT INSERT ON public.auth_audit_logs TO semantica_builder;
+
+-- Explicit maintenance only. Retention never removes source files or historical manifests.
+GRANT SELECT ON semantica_search.release_holders TO semantica_builder;
+GRANT SELECT, INSERT, DELETE ON semantica_search.release_holders TO semantica_runtime;
+GRANT DELETE ON semantica_search.knowledge_search_cards, semantica_search.knowledge_embeddings
+    TO semantica_builder;
+GRANT SELECT ON public.chat_sessions, public.knowledge_rollbacks,
+    public.distillation_proposals, public.zone_c_commit_runs TO semantica_builder;

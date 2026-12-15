@@ -1,0 +1,241 @@
+"""Exercise S07 through the existing job dispatcher and project APIs on PostgreSQL."""
+
+import json
+from datetime import UTC, datetime
+
+import pytest
+import test_postgres_projects as sandbox
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+from test_build_incremental import submit
+from test_project_pg import BASE, PAYLOAD
+
+from semantica_agent.modules.builds.views import read_release
+from semantica_agent.modules.jobs.usecases import run_claimed_job
+from semantica_agent.modules.operations.models import InfraService
+from semantica_agent.modules.semantics.usecases import commit_zone_c_file_baseline
+
+pytestmark = sandbox.pytestmark
+pg = sandbox.pg
+PID = "pg_publication"
+URL = f"/api/v1/builds/{PID}/jobs"
+
+
+def test_pg_full_incremental_restart_and_rollback(pg, tmp_path, monkeypatch):
+    client, admin, url, *_ = pg
+    state = client.app.state
+    monkeypatch.setattr(state.settings, "zone_c_git_root", tmp_path / "git")
+    assert client.post(BASE, json={**PAYLOAD, "id": PID}).is_success
+    with admin.begin() as conn:
+        uid = conn.scalar(
+            text("SELECT created_by FROM projects WHERE project_id=:pid"), dict(pid=PID)
+        )
+
+    def current():
+        return client.get(URL).json()["data"]["current"]
+
+    def read(version=None):
+        return read_release(state.engine, state.settings, PID, user_id=uid, release_id=version)
+
+    def add(name):
+        commit_zone_c_file_baseline(
+            state.engine,
+            PID,
+            file_path=f"ontology/{name}.yaml",
+            yaml_content=f"""layer: ontology
+template_version: 3
+concepts:
+  - ref: concept:air__{name}
+    concept_type: ValueType
+    display_name: {name}
+    description: 项目定义
+    extends: String
+    origin: manual
+""",
+            actor_user_id=uid,
+            zone_c_git_root=state.settings.zone_c_git_root,
+        )
+
+    from semantica_agent.modules.builds import worker
+
+    def configure(revision):
+        now = datetime.now(UTC)
+        with Session(admin) as session, session.begin():
+            row = session.get(InfraService, "embedding")
+            if row is None:
+                row = InfraService(
+                    service_id="embedding",
+                    display_name="fixture",
+                    component="test",
+                    created_at=now,
+                    updated_at=now,
+                    version=0,
+                )
+                session.add(row)
+            row.endpoint = "https://fixture.invalid"
+            row.params_json = json.dumps(
+                dict(model="fixture", model_version=revision, dim=3, batch_size=2)
+            )
+            row.version += 1
+
+    configure("")
+    payload = {"mode": "full", "trigger_reason": "invalid version"}
+    assert client.post(URL, json=payload).json()["code"] == "BUILD_INPUT_INVALID"
+    configure("v1")
+    monkeypatch.setattr(
+        worker, "open_embedder", lambda *args: lambda texts: [[1, 2, 3] for _ in texts]
+    )
+    job = submit(client, "full", URL)
+    worker_settings = state.settings.model_copy(
+        update={"builder_database_url": url("semantica_builder")}
+    )
+
+    def run(job):
+        result = run_claimed_job(state.engine, job, settings=worker_settings)
+        assert result == "succeeded", client.get(URL).json()["data"]["items"][0]["failure"]
+
+    run(job)
+    assert current()["storage_backend"] == "postgresql"
+    assert current()["integrity"] == "verified"
+    assert not read().manifest["chunks"]
+    add("airport")
+    run(submit(client, url=URL))
+    old = read()
+    assert old.manifest["chunks"]
+    add("terminal")
+    latest = submit(client, url=URL)
+    run(latest)
+    new = read()
+    assert current()["reused_chunks"] == len(old.manifest["chunks"])
+    assert submit(client, "full", URL) == latest
+    assert read(old.release_id) == old
+    path = URL.removesuffix("/jobs") + f"/snapshots/{old.release_id}/rollback"
+    preview = client.get(path).json()["data"]
+    assert preview["target"]["integrity"] == "verified"
+    assert preview["current"]["reused_chunks"] == current()["reused_chunks"]
+    assert client.post(path, json=dict(expected_release_id=new.release_id)).is_success
+    assert read() == old and read(new.release_id) == new
+
+    state.engine.dispose()
+    assert read() == old
+    configure("v2")
+    assert (
+        client.post(URL, json={**payload, "mode": "incremental"}).json()["code"]
+        == "FULL_BUILD_REQUIRED"
+    )
+    changed = submit(client, "full", URL)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            worker, "open_embedder", lambda *args: lambda texts: [[0, 0, 0] for _ in texts]
+        )
+        assert run_claimed_job(state.engine, changed, settings=worker_settings) == "failed"
+    assert read() == old
+    run(submit(client, "full", URL))
+    assert current()["reused_chunks"] == 0
+    assert read().manifest["index_config"]["model_version"] == "v2"
+    assert read(old.release_id) == old
+
+    # Compare independently built full and incremental projections across model upgrades.
+    full = read()
+    for key in ("graph", "chunks", "dictionary", "evidence", "quarantine"):
+        assert full.manifest[key] == new.manifest[key]
+    add("departure")
+    replay = submit(client, url=URL)
+
+    class WorkerStopped(BaseException):
+        pass
+
+    publish = worker._publish
+    for after_switch in (False, True):
+
+        def stop(*args, after=after_switch):
+            if after:
+                publish(*args)
+            raise WorkerStopped
+
+        with monkeypatch.context() as patch, pytest.raises(WorkerStopped):
+            patch.setattr(worker, "_publish", stop)
+            run_claimed_job(state.engine, replay, settings=worker_settings)
+        state.engine.dispose()
+        if not after_switch:
+            assert read() == full
+            with admin.begin() as conn:
+                conn.execute(
+                    text("""
+                   UPDATE background_jobs SET lease_until=now()-interval '1 minute'
+                    WHERE job_id=:jid
+                """),
+                    dict(jid=replay),
+                )
+    published = read()
+    assert published.release_id != full.release_id
+    assert run_claimed_job(state.engine, replay, settings=worker_settings) == "not_claimed"
+    assert read() == published
+    assert current()["job_id"] == replay
+
+
+def test_legacy_shadow_failure_preserves_reader_and_retry_reuses_same_sources(
+    pg, tmp_path, monkeypatch
+):
+    from semantica_agent.modules.builds import indexes, worker
+    from semantica_agent.modules.builds.pg_store import verify_release
+
+    client, admin, url, *_ = pg
+    state = client.app.state
+    pid = "legacy_shadow"
+    endpoint = f"/api/v1/builds/{pid}/jobs"
+    monkeypatch.setattr(state.settings, "zone_c_git_root", tmp_path / "shadow")
+    assert client.post(BASE, json={**PAYLOAD, "id": pid, "storage_backend": "legacy"}).is_success
+    with admin.begin() as conn:
+        uid = conn.scalar(
+            text("SELECT created_by FROM projects WHERE project_id=:pid"), dict(pid=pid)
+        )
+
+    def local(settings, engine, project, *, reading=False, pg=None):
+        if pg:
+            return dict(
+                backend="postgresql",
+                model="fixture",
+                model_version="1",
+                dim=2,
+                batch_size=2,
+                services={},
+                preprocessing_version="v1",
+                tokenizer_version="v1",
+                card_version="v1",
+            ), {}
+        return dict(backend="local", model="test", dim=2, services={}), {}
+
+    monkeypatch.setattr(indexes, "_configuration", local)
+
+    def read(version=None):
+        return read_release(state.engine, state.settings, pid, user_id=uid, release_id=version)
+
+    def execute():
+        job = submit(client, "full", endpoint)
+        settings = state.settings.model_copy(
+            update={"builder_database_url": url("semantica_builder")}
+        )
+        return run_claimed_job(state.engine, job, settings=settings)
+
+    assert execute() == "succeeded"
+    original = read()
+    monkeypatch.setattr(state.settings, "pg_shadow_project_ids", [pid])
+
+    def offline(*args):
+        raise ValueError("unavailable")
+
+    monkeypatch.setattr(worker, "open_embedder", offline)
+    assert execute() == "failed"
+    assert read() == original
+    monkeypatch.setattr(
+        worker, "open_embedder", lambda *args: lambda texts: [[1, 0] for _ in texts]
+    )
+    assert execute() == "succeeded"
+    new = read()
+    assert (
+        new.release_id != original.release_id and new.manifest["index_config"]["backend"] == "local"
+    )
+    assert new.manifest["pg_shadow"]["backend"] == "postgresql"
+    assert read(original.release_id) == original
+    verify_release(state.engine, uid, pid, new.release_id, new.manifest)

@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from semantica_agent.config import Settings
 from semantica_agent.core.errors import AppError
-from semantica_agent.db.engine import create_session_factory
+from semantica_agent.db.engine import create_db_engine, create_session_factory
 from semantica_agent.modules.documents.snapshots import current_snapshot_ref
 from semantica_agent.modules.iam.usecases import _record_audit, _utc_now, resolve_job_actor
 from semantica_agent.modules.jobs.models import BackgroundJob
@@ -20,7 +20,7 @@ from semantica_agent.modules.operations.models import InfraService
 from semantica_agent.modules.warehouse.publication import latest_success, lock_project
 
 from .events import complete_covered
-from .indexes import open_indexes
+from .indexes import open_embedder, open_indexes
 from .models import Build, CurrentRelease
 from .policy import baseline, clear_repaired
 from .usecases import check_scope, compile_manifest, current_id, digest, project_for
@@ -143,6 +143,10 @@ def _publish(engine: Engine, job: ClaimedJob, version: str, inputs: dict, settin
         build.published_digest = job.input_version
         build.stage = "published"
         session.flush()
+        if inputs["index_config"]["backend"] == "postgresql" or "pg_shadow" in inputs:
+            from .pg_store import publish
+
+            publish(session, job, version, inputs)
         clear_repaired(session, build, inputs)
         session.merge(CurrentRelease(project_id=pid, release_id=version))
         session.flush()
@@ -197,6 +201,11 @@ def execute_build(engine: Engine, settings: Settings, job: ClaimedJob) -> JobExe
                     if build.mode == "incremental"
                     else None
                 )
+            if inputs["index_config"]["backend"] == "postgresql":
+                _execute_pg(
+                    engine, settings, job, version, project, inputs, previous, build.base_release
+                )
+                return JobExecutionOutcome(status="succeeded", result={"release_id": version})
             stores = open_indexes(settings, engine, project, inputs["index_config"])
             if previous:
                 stores.verify(build.base_release, previous["graph"], previous["chunks"])
@@ -210,6 +219,11 @@ def execute_build(engine: Engine, settings: Settings, job: ClaimedJob) -> JobExe
                 reused = 0
             _progress(engine, job, "verify", reused)
             stores.verify(version, inputs["graph"], inputs["chunks"])
+            if "pg_shadow" in inputs:
+                _execute_pg(
+                    engine, settings, job, version, project, inputs, previous, build.base_release
+                )
+                return JobExecutionOutcome(status="succeeded", result={"release_id": version})
             with create_session_factory(engine)() as session:
                 project = project_for(session, job.project_id, actor, write=True)
                 _check_inputs(session, settings, engine, project, job)
@@ -219,3 +233,41 @@ def execute_build(engine: Engine, settings: Settings, job: ClaimedJob) -> JobExe
         return JobExecutionOutcome(status="failed", error_code=exc.code)
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, SQLAlchemyError):
         return JobExecutionOutcome(status="failed", error_code="BUILD_VERIFICATION_FAILED")
+
+
+def _execute_pg(engine, settings, job, version, project, inputs, previous, base_release):
+    from .pg_store import verify_candidate, verify_release, write_candidate
+
+    if not settings.builder_database_url:
+        raise AppError(status_code=503, code="BUILD_ROLE_UNAVAILABLE", message="未配置构建身份")
+    if previous:
+        verify_release(engine, job.user_id, job.project_id, base_release, previous)
+    builder = create_db_engine(settings.builder_database_url)
+    try:
+        if (
+            builder.url.host,
+            builder.url.port,
+            builder.url.database,
+            builder.url.query.get("host"),
+        ) != (
+            engine.url.host,
+            engine.url.port,
+            engine.url.database,
+            engine.url.query.get("host"),
+        ) or builder.dialect.name != "postgresql":
+            raise ValueError("Builder must target the application database")
+        _progress(engine, job, "graph")
+        embed = open_embedder(
+            settings, engine, project, inputs.get("pg_shadow", inputs["index_config"])
+        )
+        _progress(engine, job, "vectors")
+        reused = write_candidate(builder, job, version, inputs, embed)
+        _progress(engine, job, "verify", reused)
+        verify_candidate(builder, job, version, inputs)
+        with create_session_factory(engine)() as session:
+            actor = resolve_job_actor(session, user_id=job.user_id, job_id=job.job_id)
+            live = project_for(session, job.project_id, actor, write=True)
+            _check_inputs(session, settings, engine, live, job)
+        _publish(builder, job, version, inputs, settings)
+    finally:
+        builder.dispose()

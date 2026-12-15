@@ -2,7 +2,7 @@
 
 from uuid import uuid4
 
-from sqlalchemy import Engine
+from sqlalchemy import Engine, select
 
 from semantica_agent.config import Settings
 from semantica_agent.core.errors import AppError
@@ -17,16 +17,25 @@ from semantica_agent.modules.iam.usecases import (
 from semantica_agent.modules.warehouse.publication import latest_success, lock_project
 
 from .events import pending
-from .indexes import open_reader
-from .models import CurrentRelease, Rollback
+from .indexes import verify_published
+from .models import Build, CurrentRelease, Rollback
 from .policy import baseline
 from .schemas import ReleaseSummary, RollbackPreview
 from .usecases import _available, check_scope, current_id, project_for
 from .views import _runtime_blocks
 
 
-def _summary(version, inputs):
+def _summary(session, version, inputs):
     return ReleaseSummary(
+        storage_backend="postgresql"
+        if inputs["index_config"]["backend"] == "postgresql"
+        else "legacy",
+        integrity="pending",
+        reused_chunks=session.scalar(
+            select(Build.reused_chunks).where(
+                Build.project_id == inputs["project_id"], Build.release_id == version
+            )
+        ),
         release_id=version,
         a_version=inputs["a_version"],
         b_version=inputs["b_version"],
@@ -80,8 +89,8 @@ def rollback(
         old, new = _dependencies(before), _dependencies(after)
         latest = latest_success(session, pid) if after["b_version"] else None
         preview = RollbackPreview(
-            current=_summary(current, before),
-            target=_summary(target, after),
+            current=_summary(session, current, before),
+            target=_summary(session, target, after),
             dependencies=sorted(k for k in old.keys() | new.keys() if old.get(k) != new.get(k)),
             disabled=sorted(after["quarantine"].keys() | blocked.keys()),
             pending=bool(pending(session, pid))
@@ -90,12 +99,12 @@ def rollback(
             or (latest.batch_id if latest else None) != after["b_version"],
         )
     try:
-        reader = open_reader(settings, engine, project, after["index_config"])
-        reader.verify(target, after["graph"], after["chunks"])
+        verify_published(engine, settings, project, actor.user.user_id, target, after)
     except (ValueError, KeyError, TypeError, OSError, RuntimeError) as exc:
         raise AppError(
             status_code=409, code="ROLLBACK_UNAVAILABLE", message="目标发布索引不完整，无法回滚"
         ) from exc
+    preview.target.integrity = "verified"
     if expected is None:
         return preview
     with factory.begin() as session:
@@ -107,6 +116,10 @@ def rollback(
             _changed()
         if after["b_version"]:
             check_scope(session, settings, pid, after)
+        if after["index_config"]["backend"] == "postgresql":
+            from .pg_retention import pin_release
+
+            pin_release(session, actor.user.user_id, pid, target)
         now = _utc_now()
         for event in pending(session, pid):
             event.state = "needs_reconcile"
