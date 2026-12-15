@@ -84,6 +84,7 @@ def produce(state, req, kind):
     try:
         with factory.begin() as db:
             authorized(db)
+            shared_summary = db.get(ChatSession, req.session_id).shared_summary
         with closing(state.chat_sandbox.stream(req)) as stream:
             if next(stream)["type"] != "ready":
                 raise ValueError
@@ -131,7 +132,10 @@ def produce(state, req, kind):
                 error = "EVIDENCE_INSUFFICIENT" if not refs else "CLARIFICATION_REQUIRED"
                 raise ValueError
             error = "RUN_INTERRUPTED"
-            frame = stream.send(dict(result, notice=notice))
+            context = dict(result, notice=notice)
+            if shared_summary:
+                context["shared_summary"] = shared_summary
+            frame = stream.send(context)
             pending = ""
             length = 0
             has_plan = False

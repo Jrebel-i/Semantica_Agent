@@ -1,3 +1,4 @@
+import {ShareMessage} from './ChatShares';
 import { useState } from 'react';
 import type { Turn } from '../lib/chatRun';
 import { AccessibleModal } from './AccessibleModal';
@@ -42,6 +43,7 @@ function ChatTurn({turn,warehouse}: {turn:Turn; warehouse:boolean}) {
     {!!turn.citations.length && <button type="button" className="font-medium text-[var(--accent)] underline" onClick={()=>setOpen(true)}>
       查看引用（{turn.citations.length}）
     </button>}
+    {turn.status==='completed' && <ShareMessage messageId={turn.message_id} release={turn.release}/>}
     <AccessibleModal open={open} title="本轮引用" onClose={()=>setOpen(false)} maxWidthClass="ml-auto max-w-lg">
       <p className="font-medium">{turn.content}</p>
       <p className="mt-1 text-[var(--muted)]">发布版本 {turn.release}</p>

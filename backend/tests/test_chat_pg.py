@@ -89,9 +89,28 @@ def test_archived_answer_pins_release_until_deletion(stores, sandbox_pg, monkeyp
             assert frames[0]["backend"] == "postgresql" and frames[0]["release_id"] == old
             assert frames[2]["citations"][0]["ref"].startswith("concept:")
             assert frames[-2]["delta"] == "安卓原生客户端"
+            snapshot = dict(
+                message_id=frames[0]["message_id"],
+                question_summary="客户端口径",
+                answer_summary="按终端区分",
+                expires_days=1,
+            )
+            item = data(client.patch(path, json={"share": snapshot}))["shares"][0]
+            url = "/api/v1/chat/shares/" + item["share_id"]
+            copy = data(
+                client.post(
+                    url + "/clone", json={key: BODY[key] for key in ("agent_runner", "model_id")}
+                )
+            )
+            assert copy["shared_summary"]["release_id"] == old
+            data(client.patch(API + "/" + copy["session_id"], json={"lifecycle": "archived"}))
             data(client.patch(path, json={"lifecycle": "archived"}))
     age = timedelta(microseconds=1)
     assert not retire_release(builder, owner, pid, old, retain_for=age)
     assert data(client.get(path))["runs"][0]["events"][2]["data"] == frames[2]
+    assert (
+        data(client.get(url)) == item and item["release_id"] == old and "memo.md" not in str(item)
+    )
     data(client.delete(path))
+    assert client.get(url).status_code == 404
     assert retire_release(builder, owner, pid, old, retain_for=age)

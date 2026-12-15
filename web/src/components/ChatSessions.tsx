@@ -12,12 +12,17 @@ type Create = Schema['CreateChatSession'];
 type Props = {
   projectId: string | null;
   scope: string;
+  shareId: string|null;
   enabled: boolean;
   onUnauthorized: ApiRequestOptions['onUnauthorized'];
 };
 const root = '/api/v1/chat/sessions';
 
-function useSessions({projectId, scope, enabled, onUnauthorized}: Props) {
+export function sharePath(projectId:string, shareId:string, clone=false) {
+  return '/api/v1/chat/shares/'+encodeURIComponent(shareId)+(clone?'/clone':'')+'?'+new URLSearchParams({project_id:projectId});
+}
+
+function useSessions({projectId, scope, enabled, onUnauthorized, shareId}: Props) {
   const runs = useChatRuns(projectId,onUnauthorized);
   const attachments = useAttachments(projectId,onUnauthorized,runs.revoke);
   useEffect(()=>{
@@ -154,7 +159,26 @@ function useSessions({projectId, scope, enabled, onUnauthorized}: Props) {
     if (method !== 'GET' || row.lifecycle !== filter.lifecycle) setFilter({lifecycle:row.lifecycle, search:'', page:1});
     return row;
   }
-  return { attachments, runs, onUnauthorized, current, draft, setDraft, history, filter, setFilter, historyError, pending, error,
+  async function revokeShare(shareId:string) {
+    if (!current || !projectId || pending) return;
+    const {signal} = selection.current.next();
+    setPending(true);
+    setError('');
+    const result = await apiRequest<Schema['ShareItem']>(sharePath(projectId,shareId),{
+      method:'DELETE',signal,cache:'no-store',onUnauthorized,
+    });
+    if (signal.aborted) return;
+    setPending(false);
+    if (result.ok && result.data?.project_id===projectId && result.data.share_id===shareId) {
+      setCurrent({...current,shares:current.shares?.filter(s=>s.share_id!==shareId)});
+      return true;
+    } else {
+      if (result.httpStatus===403) runs.revoke();
+      setError('未能确认撤销，请重新打开会话核对。');
+    }
+  }
+
+  return { shareId, remember, revokeShare, attachments, runs, onUnauthorized, current, draft, setDraft, history, filter, setFilter, historyError, pending, error,
     retry: () => setRevision(n => n+1), newSession,
     open: (sessionId:string) => request('GET', sessionId),
     create: (payload:Create) => request('POST','',payload),

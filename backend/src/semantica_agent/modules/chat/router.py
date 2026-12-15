@@ -14,7 +14,12 @@ from sqlalchemy.orm import Session
 
 from semantica_agent.core.envelope import ApiEnvelope, PaginatedData, make_envelope
 from semantica_agent.core.errors import AppError
-from semantica_agent.core.request_context import extract_bearer_token, get_request_id, get_trace_id
+from semantica_agent.core.request_context import (
+    extract_bearer_token,
+    get_request_id,
+    get_trace_id,
+    resolve_project_scope,
+)
 from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.builds.pg_retention import pin_release
 from semantica_agent.modules.builds.views import read_release
@@ -29,7 +34,7 @@ from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.query.web import EditSQL, ValidationResult, revalidate
 from semantica_agent.modules.workspace.model_pool import PersonalModelPool, personal_models
 
-from . import attachments, grants, journal
+from . import attachments, grants, journal, shares
 from .attachments import AttachmentItem, Draft, Drafts
 from .models import (
     ChatConfiguration,
@@ -40,6 +45,7 @@ from .models import (
     Lifecycle,
     RunItem,
     SendMessage,
+    ShareItem,
     StopMessage,
     UpdateChatSession,
 )
@@ -166,6 +172,7 @@ def get_chat_session(
         row, _ = _owned(db, _actor(request), session_id, project_id)
         result = ChatSessionItem.model_validate(row)
         result.runs = journal.history(db, session_id)
+        result.shares = shares.owned(db, row)
         return _reply(request, result)
 
 
@@ -211,6 +218,7 @@ def list_chat_sessions(
 def update_chat_session(
     request: Request, session_id: str, payload: UpdateChatSession, project_id: str | None = None
 ) -> ApiEnvelope[ChatSessionItem]:
+    project_id = resolve_project_scope(request, project_id)
     actor = _actor(request)
     state = request.app.state
     factory = create_session_factory(state.engine)
@@ -226,7 +234,10 @@ def update_chat_session(
         row, project = _owned(db, actor, session_id, project_id, write=True)
         if len(payload.model_fields_set) != 1:
             raise AppError(status_code=422, code="VALIDATION_ERROR", message="请指定一项会话变更")
-        if payload.lifecycle:
+        if payload.share:
+            shares.create(db, row, payload.share)
+            action = "chat_shared"
+        elif payload.lifecycle:
             if payload.lifecycle == "archived":
                 stopped = journal.cancel(db, session_id)
             row.lifecycle = payload.lifecycle
@@ -245,8 +256,10 @@ def update_chat_session(
             raise AppError(status_code=422, code="VALIDATION_ERROR", message="会话变更不能为空")
         row.updated_at = _utc_now(None)
         _audit(db, actor, request, action, row)
+        result = ChatSessionItem.model_validate(row)
+        result.shares = shares.owned(db, row)
     cancel_runtime(state, stopped)
-    return _reply(request, ChatSessionItem.model_validate(row))
+    return _reply(request, result)
 
 
 @router.delete("/{session_id}")
@@ -465,3 +478,63 @@ def delete_attachment(
         db.delete(row)
         _audit(db, actor, request, "chat_attachment_removed", chat)
         return _reply(request, AttachmentItem.model_validate(row))
+
+
+share_router = APIRouter(prefix="/api/v1/chat/shares", tags=["chat"])
+
+
+@share_router.get("/{share_id}")
+def read_share(
+    request: Request, share_id: str, project_id: str | None = None
+) -> ApiEnvelope[ShareItem]:
+    actor = _actor(request)
+    with create_session_factory(request.app.state.engine)() as db:
+        item, _ = shares.access(db, actor, share_id, resolve_project_scope(request, project_id))
+        return _reply(request, item)
+
+
+@share_router.delete("/{share_id}")
+def revoke_share(
+    request: Request, share_id: str, project_id: str | None = None
+) -> ApiEnvelope[ShareItem]:
+    actor = _actor(request)
+    with create_session_factory(request.app.state.engine).begin() as db:
+        item, source = shares.access(
+            db, actor, share_id, resolve_project_scope(request, project_id), operation="revoke"
+        )
+        _audit(db, actor, request, "chat_share_revoked", source)
+        return _reply(request, item)
+
+
+@share_router.post("/{share_id}/clone", status_code=201)
+def clone_share(
+    request: Request, share_id: str, payload: ChatConfiguration, project_id: str | None = None
+) -> ApiEnvelope[ChatSessionItem]:
+    actor = _actor(request)
+    state = request.app.state
+    factory = create_session_factory(state.engine)
+    scope = resolve_project_scope(request, project_id)
+    with factory() as db:
+        snapshot, _ = shares.access(db, actor, share_id, scope)
+    pool = personal_models(state.engine, state.settings, actor=actor)
+    with factory.begin() as db:
+        project = _project(db, actor, snapshot.project_id, write=True)
+        item, _ = shares.access(db, actor, share_id, project.project_id, operation="clone")
+        config = _configuration(pool, project, payload)
+        if payload.agent_runner != "pi":
+            raise AppError(
+                status_code=422, code="CHAT_RUNNER_UNAVAILABLE", message="请使用 pi 运行器"
+            )
+        row = ChatSession(
+            session_id=uuid4().hex,
+            owner_user_id=actor.user.user_id,
+            lifecycle="active",
+            updated_at=_utc_now(),
+            project_id=project.project_id,
+            title="分享问答",
+            shared_summary=shares.copy_summary(item),
+            **config,
+        )
+        db.add(row)
+        _audit(db, actor, request, "chat_cloned", row)
+        return _reply(request, ChatSessionItem.model_validate(row))

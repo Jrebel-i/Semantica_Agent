@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildWorkbenchPath,
+  chatShareId,
   parseWorkbenchPath,
   sanitizeWorkbenchSearch,
   type WorkbenchViewId,
@@ -104,3 +105,8 @@ describe('sanitizeWorkbenchSearch', () => {
     expect(sanitizeWorkbenchSearch('?token=only')).toBe('');
   });
 });
+
+it.each([
+  ['?page=1',null], ['?share=chat_1','chat_1'], ['?share=',''],
+  ['?share=%2F',''], ['?share=x&share=y',''], ['?project_id=other&share=a',''],
+] as const)('isolates share query %s', (search,id)=>expect(chatShareId(search)).toBe(id));

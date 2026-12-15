@@ -223,3 +223,12 @@ export function sanitizeWorkbenchSearch(search: string): string {
   const serialized = kept.toString();
   return serialized ? `?${serialized}` : '';
 }
+
+// Distinguish a malformed link from a normal visit so it cannot open private history.
+export function chatShareId(search:string):string|null {
+  const params = new URLSearchParams(search);
+  const ids = params.getAll('share');
+  if (!ids.length) return null;
+  if (ids.length!==1 || !/^[A-Za-z0-9_-]{1,64}$/.test(ids[0]) || params.has('project_id')) return '';
+  return ids[0];
+}

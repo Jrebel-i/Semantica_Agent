@@ -34,6 +34,7 @@ class ChatSession(Base):
     model_id: Mapped[str] = mapped_column(String(256))
     dialect: Mapped[str | None] = mapped_column(String(16))
     thinking_level: Mapped[str | None] = mapped_column(String(32))
+    shared_summary: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     lifecycle: Mapped[str] = mapped_column(String(16))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
@@ -77,7 +78,30 @@ class RunItem(BaseModel):
     events: list[RunEvent]
 
 
+class ShareInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    message_id: str = Field(min_length=1, max_length=32)
+    question_summary: str = Field(min_length=1, max_length=160)
+    answer_summary: str = Field(min_length=1, max_length=400)
+    expires_days: Literal[1, 7, 30]
+
+
+class SharedSummary(BaseModel):
+    question_summary: str
+    answer_summary: str
+    release_id: str
+
+
+class ShareItem(SharedSummary):
+    share_id: str
+    project_id: str
+    created_at: datetime
+    expires_at: datetime
+
+
 class ChatSessionItem(CreateChatSession):
+    shared_summary: SharedSummary | None = None
+    shares: list[ShareItem] = Field(default_factory=list)
     model_config = ConfigDict(from_attributes=True)
     session_id: str
     lifecycle: Lifecycle
@@ -95,6 +119,7 @@ class UpdateChatSession(BaseModel):
     title: Title | None = None
     lifecycle: Lifecycle | None = None
     configuration: ChatConfiguration | None = None
+    share: ShareInput | None = None
 
 
 class ChatRun(Base):

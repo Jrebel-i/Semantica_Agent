@@ -129,7 +129,7 @@ def log_http_event(
     payload = {
         "request_id": request_id,
         "method": method,
-        "path": path,
+        "path": re.sub(r"^/api/v1/chat/shares/[^/]+", "/api/v1/chat/shares/{share_id}", path),
         "status_code": status_code,
         "error_code": error_code,
     }
@@ -145,6 +145,8 @@ def register_request_context_middleware(app: FastAPI, build_id: str) -> None:
         request_id = get_request_id(request)
         trace_id = get_trace_id(request)
         response = await call_next(request)
+        if request.url.path.startswith("/api/v1/chat/"):
+            response.headers["Cache-Control"] = "no-store"
         response.headers[HEADER_REQUEST_ID] = request_id
         response.headers[HEADER_BUILD_ID] = build_id
         if trace_id:

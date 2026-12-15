@@ -3156,6 +3156,50 @@
         "title": "ApiEnvelope[SessionData]",
         "type": "object"
       },
+      "ApiEnvelope_ShareItem_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ShareItem"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[ShareItem]",
+        "type": "object"
+      },
       "ApiEnvelope_SnapshotHistory_": {
         "properties": {
           "code": {
@@ -5298,6 +5342,23 @@
           "session_id": {
             "title": "Session Id",
             "type": "string"
+          },
+          "shared_summary": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SharedSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "shares": {
+            "items": {
+              "$ref": "#/components/schemas/ShareItem"
+            },
+            "title": "Shares",
+            "type": "array"
           },
           "thinking_level": {
             "anyOf": [
@@ -14270,6 +14331,114 @@
         "title": "SetModelBinding",
         "type": "object"
       },
+      "ShareInput": {
+        "additionalProperties": false,
+        "properties": {
+          "answer_summary": {
+            "maxLength": 400,
+            "minLength": 1,
+            "title": "Answer Summary",
+            "type": "string"
+          },
+          "expires_days": {
+            "enum": [
+              1,
+              7,
+              30
+            ],
+            "title": "Expires Days",
+            "type": "integer"
+          },
+          "message_id": {
+            "maxLength": 32,
+            "minLength": 1,
+            "title": "Message Id",
+            "type": "string"
+          },
+          "question_summary": {
+            "maxLength": 160,
+            "minLength": 1,
+            "title": "Question Summary",
+            "type": "string"
+          }
+        },
+        "required": [
+          "message_id",
+          "question_summary",
+          "answer_summary",
+          "expires_days"
+        ],
+        "title": "ShareInput",
+        "type": "object"
+      },
+      "ShareItem": {
+        "properties": {
+          "answer_summary": {
+            "title": "Answer Summary",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "title": "Expires At",
+            "type": "string"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "question_summary": {
+            "title": "Question Summary",
+            "type": "string"
+          },
+          "release_id": {
+            "title": "Release Id",
+            "type": "string"
+          },
+          "share_id": {
+            "title": "Share Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "question_summary",
+          "answer_summary",
+          "release_id",
+          "share_id",
+          "project_id",
+          "created_at",
+          "expires_at"
+        ],
+        "title": "ShareItem",
+        "type": "object"
+      },
+      "SharedSummary": {
+        "properties": {
+          "answer_summary": {
+            "title": "Answer Summary",
+            "type": "string"
+          },
+          "question_summary": {
+            "title": "Question Summary",
+            "type": "string"
+          },
+          "release_id": {
+            "title": "Release Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "question_summary",
+          "answer_summary",
+          "release_id"
+        ],
+        "title": "SharedSummary",
+        "type": "object"
+      },
       "SkillFileEntryModel": {
         "description": "Metadata and safe text preview of a single file inside a Skill package.",
         "properties": {
@@ -14772,6 +14941,16 @@
               }
             ],
             "title": "Lifecycle"
+          },
+          "share": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ShareInput"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "title": {
             "anyOf": [
@@ -21709,6 +21888,188 @@
           }
         },
         "summary": "Stop",
+        "tags": [
+          "chat"
+        ]
+      }
+    },
+    "/api/v1/chat/shares/{share_id}": {
+      "delete": {
+        "operationId": "revoke_share_api_v1_chat_shares__share_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "share_id",
+            "required": true,
+            "schema": {
+              "title": "Share Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_ShareItem_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Revoke Share",
+        "tags": [
+          "chat"
+        ]
+      },
+      "get": {
+        "operationId": "read_share_api_v1_chat_shares__share_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "share_id",
+            "required": true,
+            "schema": {
+              "title": "Share Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_ShareItem_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Read Share",
+        "tags": [
+          "chat"
+        ]
+      }
+    },
+    "/api/v1/chat/shares/{share_id}/clone": {
+      "post": {
+        "operationId": "clone_share_api_v1_chat_shares__share_id__clone_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "share_id",
+            "required": true,
+            "schema": {
+              "title": "Share Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatConfiguration"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_ChatSessionItem_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Clone Share",
         "tags": [
           "chat"
         ]

@@ -1,6 +1,6 @@
 # 路由与验收归属
 
-基于[契约 §2–3](../../init/Semantica%20Api%20And%20Mcp%20Contracts.md)的分工快照。REST 路径均省略 `/api/v1`，共 88 条，含流式与文件响应。每条只指定一个对外入口负责人，跨模块业务写入交数据所有者。建议新增的操作见[总览](README.md)，不计入本表。S01 和 S14 负责工程与部署，不新增业务路由。
+基于[契约 §2–3](../../init/Semantica%20Api%20And%20Mcp%20Contracts.md)的分工快照。REST 路径均省略 `/api/v1`，基线 88 条，含已落地扩展共 95 条，含流式与文件响应。每条只指定一个对外入口负责人，跨模块业务写入交数据所有者。建议新增的操作见[总览](README.md)，不计入本表。S01 和 S14 负责工程与部署，不新增业务路由。
 
 [快照差异](../snapshot-alignment.md)沿用 S05 的批次信息、S07 的构建读视图和 S11 的修订记录。BZoneDiffReport 是内部协作契约，S08 和 S09 共享查询准入与禁用判定。
 
@@ -143,7 +143,7 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 | POST | `/chat/sessions/{session_id}/messages/{message_id}/execute-query` | `ask:chat` |
 | GET | `/chat/queries/{query_exec_id}/export` | `ask:chat` |
 
-## [S10](10-chat.md) · 12 项
+## [S10](10-chat.md) · 15 项
 
 | 方法 | 路径 | 入口权限 |
 | --- | --- | --- |
@@ -151,6 +151,9 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 | POST | `/chat/sessions` | `ask:chat` |
 | GET | `/chat/sessions/{session_id}` | `ask:chat` |
 | PATCH | `/chat/sessions/{session_id}` | `ask:chat` |
+| GET | `/chat/shares/{share_id}` | `ask:chat` |
+| DELETE | `/chat/shares/{share_id}` | `ask:chat`，仅分享人 |
+| POST | `/chat/shares/{share_id}/clone` | `ask:chat`，使用本人配置 |
 | DELETE | `/chat/sessions/{session_id}` | `ask:chat` |
 | POST | `/chat/sessions/{session_id}/attachments` | `ask:chat` |
 | GET | `/chat/sessions/{session_id}/attachments` | `ask:chat` |

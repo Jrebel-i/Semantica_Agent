@@ -1,3 +1,4 @@
+import {OwnerShares, SharedConversation, SummaryText} from './ChatShares';
 import {ChatTranscript} from './ChatTranscript';
 import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
@@ -12,11 +13,20 @@ import type { PersonalModels } from './usePersonalModels';
 
 const control = 'min-w-0 max-w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 disabled:opacity-50';
 
-export function ChatPanel({project, session, models}: {
+type ChatPanelProps = {
   project: ProjectItem;
   session: SessionData;
   models: PersonalModels;
-}) {
+};
+
+export function ChatPanel(props:ChatPanelProps) {
+  const {shareId} = useChatSessions();
+  if (shareId===null) return <PrivateChat {...props}/>;
+  if (!shareId) return <p role="alert">分享链接无效。</p>;
+  return <SharedConversation id={shareId} project={props.project} models={props.models}/>;
+}
+
+function PrivateChat({project, session, models}: ChatPanelProps) {
   const chat = useChatSessions();
   const composer = useAskDraft(models);
   const {runs, attachments, current, draft, setDraft, error} = chat;
@@ -24,6 +34,7 @@ export function ChatPanel({project, session, models}: {
   const {runner, model, level, ready} = composer;
   const [notice, setNotice] = useState('');
   const title = useRef<HTMLHeadingElement>(null);
+  const rename = useRef<HTMLButtonElement>(null);
   const [dialog, setDialog] = useState<'rename'|'delete'|null>(null);
   const [name, setName] = useState('');
   const lastId = useRef(current?.session_id);
@@ -97,7 +108,7 @@ export function ChatPanel({project, session, models}: {
     </div>
     {current && project.status === 'active' && (
       <div className="flex flex-wrap gap-2">
-        <button className={control} disabled={pending || runs.busy} onClick={()=>{setName(current.title); setDialog('rename');}}>改名</button>
+        <button ref={rename} className={control} disabled={pending || runs.busy} onClick={()=>{setName(current.title); setDialog('rename');}}>改名</button>
         <button className={control} disabled={pending || runs.busy} onClick={()=>{
           setNotice('');
           void chat.change({lifecycle:readOnly?'active':'archived'});
@@ -132,7 +143,9 @@ export function ChatPanel({project, session, models}: {
     {current && <p className="break-all text-[var(--muted)]">
       {[current.agent_runner, current.model_id, current.thinking_level, warehouse && current.dialect].filter(Boolean).join(' · ')}
     </p>}
+    {current?.shared_summary && !runs.blocked && <div className="space-y-2"><h3>已克隆的问答摘要</h3><SummaryText summary={current.shared_summary}/></div>}
     <ChatTranscript turns={runs.turns} warehouse={warehouse}/>
+    <OwnerShares focusSession={()=>{(rename.current ?? title.current)?.focus();}} />
     {runs.busy && !runs.active && !runs.problem && <p role="status">正在发送问题…</p>}
     {current && runs.active && <button type="button" className={control}
       disabled={runs.stopping || chat.pending} onClick={()=>void runs.stop(current.session_id)}>

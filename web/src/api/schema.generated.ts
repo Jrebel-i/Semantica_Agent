@@ -694,6 +694,41 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/chat/shares/{share_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read Share */
+        get: operations["read_share_api_v1_chat_shares__share_id__get"];
+        put?: never;
+        post?: never;
+        /** Revoke Share */
+        delete: operations["revoke_share_api_v1_chat_shares__share_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/chat/shares/{share_id}/clone": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Clone Share */
+        post: operations["clone_share_api_v1_chat_shares__share_id__clone_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/distillation/{project_id}/items": {
         parameters: {
             query?: never;
@@ -2995,6 +3030,18 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[ShareItem] */
+        ApiEnvelope_ShareItem_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["ShareItem"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[SnapshotHistory] */
         ApiEnvelope_SnapshotHistory_: {
             /** Code */
@@ -3646,6 +3693,9 @@ export interface components {
             runs?: components["schemas"]["RunItem"][];
             /** Session Id */
             session_id: string;
+            shared_summary?: components["schemas"]["SharedSummary"] | null;
+            /** Shares */
+            shares?: components["schemas"]["ShareItem"][];
             /** Thinking Level */
             thinking_level?: string | null;
             /**
@@ -6942,6 +6992,52 @@ export interface components {
             /** Model Ids */
             model_ids: string[] | null;
         };
+        /** ShareInput */
+        ShareInput: {
+            /** Answer Summary */
+            answer_summary: string;
+            /**
+             * Expires Days
+             * @enum {integer}
+             */
+            expires_days: 1 | 7 | 30;
+            /** Message Id */
+            message_id: string;
+            /** Question Summary */
+            question_summary: string;
+        };
+        /** ShareItem */
+        ShareItem: {
+            /** Answer Summary */
+            answer_summary: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Expires At
+             * Format: date-time
+             */
+            expires_at: string;
+            /** Project Id */
+            project_id: string;
+            /** Question Summary */
+            question_summary: string;
+            /** Release Id */
+            release_id: string;
+            /** Share Id */
+            share_id: string;
+        };
+        /** SharedSummary */
+        SharedSummary: {
+            /** Answer Summary */
+            answer_summary: string;
+            /** Question Summary */
+            question_summary: string;
+            /** Release Id */
+            release_id: string;
+        };
         /**
          * SkillFileEntryModel
          * @description Metadata and safe text preview of a single file inside a Skill package.
@@ -7143,6 +7239,7 @@ export interface components {
             configuration?: components["schemas"]["ChatConfiguration"] | null;
             /** Lifecycle */
             lifecycle?: ("active" | "archived") | null;
+            share?: components["schemas"]["ShareInput"] | null;
             /** Title */
             title?: string | null;
         };
@@ -10394,6 +10491,109 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_RunItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    read_share_api_v1_chat_shares__share_id__get: {
+        parameters: {
+            query?: {
+                project_id?: string | null;
+            };
+            header?: never;
+            path: {
+                share_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ShareItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    revoke_share_api_v1_chat_shares__share_id__delete: {
+        parameters: {
+            query?: {
+                project_id?: string | null;
+            };
+            header?: never;
+            path: {
+                share_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ShareItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    clone_share_api_v1_chat_shares__share_id__clone_post: {
+        parameters: {
+            query?: {
+                project_id?: string | null;
+            };
+            header?: never;
+            path: {
+                share_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChatConfiguration"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ChatSessionItem_"];
                 };
             };
             /** @description Validation Error */

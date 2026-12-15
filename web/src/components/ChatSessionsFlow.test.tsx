@@ -19,11 +19,11 @@ function ok(data: unknown) {
 
 type Handler = (url: URL, method: string, body: unknown) => Response | Promise<Response>;
 
-function start(chat:Handler, context?:Handler, bound=true) {
+function start(chat:Handler, context?:Handler, bound=true, search='') {
   let pendingImage = false;
   let selected = ['text', 'vision'];
   window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, 'test.jwt.token');
-  window.history.pushState({}, '', '/p/kb_gamma');
+  window.history.pushState({}, '', '/p/kb_gamma'+search);
   vi.stubGlobal('fetch', vi.fn(async (path: string, options?: RequestInit) => {
     if (path.includes('/attachments') || path.endsWith('/me/skills')) {
       if (context) return context(new URL(path, window.location.origin),options?.method ?? 'GET',options?.body);
@@ -34,7 +34,7 @@ function start(chat:Handler, context?:Handler, bound=true) {
       }
       return ok({items:pendingImage?[pngItem]:[]});
     }
-    if (path.startsWith(root)) return chat(new URL(path, window.location.origin), options?.method ?? 'GET',
+    if (path.startsWith('/api/v1/chat/')) return chat(new URL(path, window.location.origin), options?.method ?? 'GET',
       options?.body ? JSON.parse(String(options.body)) : null);
     if (path.endsWith('/auth/session')) return ok({
       session_id: 'login', user: { user_id: 'u1', status: 'active', display_name: '成员', permissions },
@@ -736,4 +736,237 @@ it('does not discard edits made after a lost acknowledgement when the old reques
   await user.click(await screen.findByRole('button',{name:'口径'}));
   await screen.findByText('根据审定指标');
   expect(screen.getByLabelText('问数草稿')).toHaveValue(active.content+'新草稿');
+});
+
+const shared = {
+  project_id:project.project_id, share_id:'share-1',release_id:'release-old',
+  question_summary:'指标口径是什么',answer_summary:'按审定口径汇总',
+  created_at:new Date().toISOString(),expires_at:new Date(Date.now()+86400000).toISOString(),
+};
+const sharedPath = '/api/v1/chat/shares/share-1';
+const completed = {...active,status:'completed',events:[...evidence,frame(5,'run.completed')]};
+
+it('requires handwritten summaries and preview before sharing a completed message',async ()=>{
+  const writes:unknown[] = [];
+  const user = start((url,method,body)=>{
+    if (url.pathname===root) return ok(page);
+    if (method==='PATCH') writes.push(body);
+    return ok({...item,runs:[completed],shares:writes.length?[shared]:[]});
+  });
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await screen.findByRole('button',{name:'分享本轮摘要'}));
+  const question = screen.getByLabelText('问题摘要');
+  const answer = screen.getByLabelText('回答摘要');
+  expect(question).toHaveValue('');
+  expect(answer).toHaveValue('');
+  expect(screen.getByRole('button',{name:'预览分享'})).toBeDisabled();
+  await user.type(question,shared.question_summary);
+  await user.type(answer,shared.answer_summary);
+  await user.selectOptions(screen.getByLabelText('分享有效期'),'1');
+  await user.click(screen.getByRole('button',{name:'预览分享'}));
+  expect(writes).toEqual([]);
+  const preview = screen.getByRole('dialog');
+  expect(preview).toHaveTextContent(shared.answer_summary);
+  expect(preview).not.toHaveTextContent(active.content);
+  expect(preview).not.toHaveTextContent('第十五行原文');
+  await user.click(screen.getByRole('button',{name:'确认分享'}));
+  expect(writes).toEqual([{share:{message_id:'m1',expires_days:1,question_summary:shared.question_summary,
+    answer_summary:shared.answer_summary}}]);
+  expect(await screen.findByRole('button',{name:'复制分享链接'})).toBeVisible();
+});
+
+it('copies only a scoped workbench URL and revokes the selected share',async ()=>{
+  const deletes:URL[] = [];
+  const stale = {...shared,share_id:'expired',question_summary:'已过期',expires_at:new Date(Date.now()-1000).toISOString()};
+  const user = start((url,method)=>{
+    if (method==='DELETE') {
+      deletes.push(url);
+      return ok(shared);
+    }
+    if (url.pathname===root) return ok(page);
+    return ok({...item,shares:[shared,stale,{...shared,project_id:'dw_alpha',question_summary:'别的项目'}]});
+  },undefined,true,'?project_id=dw_alpha&other=no');
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await screen.findByRole('button',{name:'复制分享链接'}));
+  expect(await navigator.clipboard.readText()).toBe(window.location.origin+'/p/kb_gamma?share=share-1');
+  expect(screen.queryByText(/别的项目|已过期/)).toBeNull();
+  await user.click(screen.getByRole('button',{name:'撤销分享'}));
+  expect(deletes).toHaveLength(0);
+  await user.click(screen.getByRole('button',{name:'确认撤销'}));
+  expect(deletes.map(url=>url.pathname+url.search)).toEqual([sharedPath+'?project_id=kb_gamma']);
+  expect(screen.getByRole('button',{name:'改名'})).toHaveFocus();
+  expect(screen.queryByRole('button',{name:'复制分享链接'})).toBeNull();
+});
+
+it('opens a link without restoring private history, and removes the summary on loss of access',async ()=>{
+  const reads:string[] = [];
+  const scope = JSON.stringify(['u1','login','kb_gamma',true]);
+  window.sessionStorage.setItem('chat-selection:'+scope,'s1');
+  let revoked = false;
+  start(url=>{
+    reads.push(url.pathname+url.search);
+    if (url.pathname!==sharedPath) return ok(url.pathname===root?page:item);
+    if (revoked) return new Response('sensitive',{status:404});
+    return ok({...shared,content:'不能展示的原文',attachments:[note],sql:'SELECT hidden'});
+  },undefined,true,'?share=share-1');
+  expect(await screen.findByText(shared.answer_summary)).toBeVisible();
+  expect(screen.getByText(shared.question_summary)).toBeVisible();
+  expect(screen.queryByText(/不能展示的原文|note.txt|SELECT hidden/)).toBeNull();
+  expect(screen.queryByLabelText('搜索会话')).toBeNull();
+  expect(screen.queryByLabelText('问数草稿')).toBeNull();
+  expect(reads).toEqual([sharedPath+'?project_id=kb_gamma']);
+  revoked = true;
+  await act(async ()=>{ window.dispatchEvent(new Event('focus')); });
+  expect(await screen.findByText('分享已失效或无权访问。')).toBeVisible();
+  expect(screen.queryByText(shared.answer_summary)).toBeNull();
+  expect(screen.queryByRole('button',{name:'克隆到我的会话'})).toBeNull();
+});
+
+it.each(['?share=','?share=one&share=two','?share=../x','?share=share-1&project_id=dw_alpha'])(
+  'does not send ambiguous or malformed share query %s to the server',async search=>{
+    const reads:string[] = [];
+    start(url=>{reads.push(url.pathname);return ok(page);},undefined,true,search);
+    expect(await screen.findByText('分享链接无效。')).toBeVisible();
+    expect(reads).toEqual([]);
+  });
+
+it('clones only the fixed summaries into a new private chat using my selected pi configuration',async ()=>{
+  const writes:unknown[] = [];
+  const summary = {release_id:shared.release_id,question_summary:shared.question_summary,answer_summary:shared.answer_summary};
+  const cloned = {...item,session_id:'mine',title:'分享问答',shared_summary:summary};
+  const user = start((url,method,body)=>{
+    if (url.pathname===sharedPath) return ok({...shared,agent_runner:'other',model_id:'secret-model'});
+    if (method==='POST') writes.push([url.pathname+url.search,body]);
+    if (url.pathname===root) return ok({items:[cloned],total:1});
+    return ok(cloned);
+  },undefined,true,'?share=share-1');
+  await user.selectOptions(await screen.findByLabelText('克隆问数模型'),'vision');
+  await user.selectOptions(screen.getByLabelText('克隆思考档位'),'high');
+  await user.click(screen.getByRole('button',{name:'克隆到我的会话'}));
+  expect(await screen.findByRole('heading',{name:'分享问答'})).toBeVisible();
+  expect(writes).toEqual([[sharedPath+'/clone?project_id=kb_gamma',{agent_runner:'pi',model_id:'vision',thinking_level:'high'}]]);
+  expect(window.location.search).toBe('');
+  expect(screen.getByText(shared.answer_summary)).toBeVisible();
+  expect(screen.getByLabelText('问数草稿')).toHaveValue('');
+  await user.type(screen.getByLabelText('问数草稿'),'追问');
+  expect(screen.getByRole('button',{name:'发送问题'})).toBeEnabled();
+});
+
+it('clears the previously loaded snapshot if cloning is no longer authorized',async ()=>{
+  const user = start((_,method)=>method==='POST'?new Response('',{status:404}):ok(shared),undefined,true,'?share=share-1');
+  await user.click(await screen.findByRole('button',{name:'克隆到我的会话'}));
+  expect(await screen.findByText('分享已失效或无权访问。')).toBeVisible();
+  expect(screen.queryByText(shared.answer_summary)).toBeNull();
+  expect(screen.queryByRole('button',{name:'克隆到我的会话'})).toBeNull();
+});
+
+it.each([{project_id:'dw_alpha'},{share_id:'other'},{expires_at:'bad-time'},{expires_at:new Date(0).toISOString()}])(
+  'rejects invalid or mismatched snapshot metadata %j',async overrides=>{
+    start(()=>ok({...shared,...overrides}),undefined,true,'?share=share-1');
+    expect(await screen.findByText('分享已失效或无权访问。')).toBeVisible();
+    expect(screen.queryByText(shared.answer_summary)).toBeNull();
+    expect(screen.queryByRole('button',{name:'克隆到我的会话'})).toBeNull();
+  });
+
+it('aborts a shared read when changing project and never forwards its query to the next project',async ()=>{
+  let finish!:(response:Response)=>void;
+  const wait = new Promise<Response>(resolve=>{finish=resolve;});
+  const urls:URL[] = [];
+  const user = start(url=>{
+    urls.push(url);
+    return url.pathname===sharedPath?wait:ok({items:[],total:0});
+  },undefined,true,'?share=share-1');
+  await screen.findByText('正在读取分享…');
+  const first = vi.mocked(fetch).mock.calls.find(([url])=>String(url).startsWith(sharedPath));
+  expect(first?.[1]?.cache).toBe('no-store');
+  await user.click(screen.getByTestId('header-project-context'));
+  await user.click(screen.getByTestId('project-option-dw_alpha'));
+  await screen.findByLabelText('问数方言');
+  expect(first?.[1]?.signal?.aborted).toBe(true);
+  await act(async ()=>finish(ok(shared)));
+  expect(screen.queryByText(shared.answer_summary)).toBeNull();
+  expect(window.location.search).toBe('');
+  expect(urls.filter(url=>url.pathname===sharedPath).map(url=>url.search)).toEqual(['?project_id=kb_gamma']);
+});
+
+it('does not expose a share action for a failed or stopped run',async ()=>{
+  const failed = {...active,status:'failed',events:[...evidence,frame(5,'run.failed')]};
+  const user = start(url=>ok(url.pathname===root?page:{...item,runs:[failed]}));
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await screen.findByText('根据审定指标');
+  expect(screen.queryByRole('button',{name:'分享本轮摘要'})).toBeNull();
+});
+
+it.each([0,503])('hides a summary and offers retry on temporary failure %i',async status=>{
+  let failed = false;
+  const user = start(()=>{
+    if (failed && !status) throw new Error('offline');
+    return failed?new Response('temporary',{status}):ok(shared);
+  },undefined,true,'?share=share-1');
+  await screen.findByText(shared.answer_summary);
+  failed = true;
+  await act(async ()=>{window.dispatchEvent(new Event('focus'));});
+  expect(screen.queryByText(shared.answer_summary)).toBeNull();
+  expect(screen.queryByText('分享已失效或无权访问。')).toBeNull();
+  failed = false;
+  await user.click(screen.getByRole('button',{name:'重新读取分享'}));
+  expect(await screen.findByText(shared.answer_summary)).toBeVisible();
+});
+
+it('bounds the display time during a stalled authorization refresh and ignores its late success',async ()=>{
+  vi.useFakeTimers();
+  try {
+    let reads = 0;
+    let finish!:(response:Response)=>void;
+    const wait = new Promise<Response>(resolve=>{finish=resolve;});
+    await act(async ()=>{start(()=>++reads===1?ok(shared):wait,undefined,true,'?share=share-1');});
+    expect(screen.getByText(shared.answer_summary)).toBeVisible();
+    await act(async ()=>{await vi.advanceTimersByTimeAsync(26000);});
+    expect(reads).toBe(2);
+    expect(screen.queryByText(shared.answer_summary)).toBeNull();
+    expect(screen.getByRole('button',{name:'重新读取分享'})).toBeEnabled();
+    await act(async ()=>finish(ok(shared)));
+    expect(screen.queryByText(shared.answer_summary)).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each([200,404])('moves focus after confirmed revocation and reports uncertainty on HTTP %i',async status=>{
+  const user = start((url,method)=>{
+    if (method==='DELETE') return status===200?ok(shared):new Response('',{status});
+    return ok(url.pathname===root?page:{...item,shares:[shared,{...shared,share_id:'second'}]});
+  });
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await screen.findByRole('heading',{name:'口径'});
+  await user.click(screen.getAllByRole('button',{name:'撤销分享'})[0]);
+  await user.click(screen.getByRole('button',{name:'确认撤销'}));
+  if (status===200) {
+    expect(screen.getByRole('button',{name:'复制分享链接'})).toHaveFocus();
+  } else {
+    expect(screen.getByText(/未能确认撤销/)).toBeVisible();
+    expect(screen.getAllByRole('button',{name:'撤销分享'})).toHaveLength(2);
+  }
+});
+
+it('keeps a hidden snapshot masked until foreground authorization succeeds again',async ()=>{
+  let reads = 0;
+  let finish!:(response:Response)=>void;
+  const wait = new Promise<Response>(resolve=>{finish=resolve;});
+  const hidden = vi.spyOn(document,'hidden','get').mockReturnValue(false);
+  try {
+    start(()=>++reads===1?ok(shared):wait,undefined,true,'?share=share-1');
+    await screen.findByText(shared.question_summary);
+    hidden.mockReturnValue(true);
+    await act(async ()=>{document.dispatchEvent(new Event('visibilitychange'));});
+    expect(screen.queryByText(shared.answer_summary)).toBeNull();
+    hidden.mockReturnValue(false);
+    await act(async ()=>{document.dispatchEvent(new Event('visibilitychange'));});
+    expect(reads).toBe(2);
+    expect(screen.queryByText(shared.answer_summary)).toBeNull();
+    await act(async ()=>finish(ok(shared)));
+    expect(screen.getByText(shared.answer_summary)).toBeVisible();
+  } finally {
+    hidden.mockRestore();
+  }
 });

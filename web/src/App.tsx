@@ -14,7 +14,7 @@ import {
   type SessionData,
 } from './lib/authApi';
 import { listProjects, type ProjectItem } from './lib/projectsApi';
-import { parseWorkbenchPath } from './lib/routes';
+import { chatShareId, parseWorkbenchPath } from './lib/routes';
 import {
   fetchSystemReadiness,
   fetchSystemVersion,
@@ -257,12 +257,13 @@ function WorkbenchRouterContent() {
     );
   }
 
+  const shareId = route.view==='ask'?chatShareId(location.search):null;
   const canAsk = canAccessView(session, 'ask', route.projectId);
   const scope = JSON.stringify([session.user.user_id, session.session_id, route.projectId, canAsk]);
   return (
-    <ChatSessions key={scope} scope={scope}
+    <ChatSessions key={JSON.stringify([scope,shareId])} scope={scope} shareId={shareId}
       projectId={activeProject?.project_id ?? null}
-      enabled={route.view === 'ask' && !route.isUnknownPath && canAsk}
+      enabled={shareId===null && route.view === 'ask' && !route.isUnknownPath && canAsk}
       onUnauthorized={handleUnauthorized}>
       <WorkbenchShell
         route={route}

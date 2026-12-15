@@ -151,7 +151,7 @@ export function WorkbenchShell({
 
   const projectDisplay = route.projectId ?? '未绑定项目上下文';
   const chat = useChatSessions();
-  const sessionDisplay = chat.current?.title ?? '新会话';
+  const sessionDisplay = chat.shareId!==null ? '只读分享' : chat.current?.title ?? '新会话';
 
   const apiVersion = versionState?.data ?? null;
   const buildComparison = compareBuildIdentity(clientBuild, apiVersion);
@@ -387,7 +387,7 @@ export function WorkbenchShell({
 
         <div className="mt-5 border-t border-[var(--line)] pt-4" data-testid="sidebar-session-context">
           <div className="px-2.5 text-[12px] font-medium text-[var(--muted)]">当前会话</div>
-          {route.view === 'ask' && activeProject && safeAskProjectId && !route.isUnknownPath ?
+          {chat.shareId===null && route.view === 'ask' && activeProject && safeAskProjectId && !route.isUnknownPath ?
             <SessionHistory close={() => isMobile && setMobileDrawerOpen(false)} /> :
             <div className="truncate px-2.5 py-2 text-[13px]">{sessionDisplay}</div>}
         </div>
