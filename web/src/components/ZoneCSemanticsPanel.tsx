@@ -600,7 +600,7 @@ function ProjectSemantics({
 
   useEffect(() => {
     const guard = filesGuardRef.current;
-    if (activeTab === 'contracts') void loadFiles();
+    if (activeTab === 'contracts' || activeTab === 'scenarios') void loadFiles();
     return () => guard.abort();
   }, [activeTab, loadFiles]);
 
@@ -950,7 +950,8 @@ function ProjectSemantics({
       </div>
 
       {activeTab === 'scenarios' && (
-        <ScenarioPanel projectId={projectId} warehouse={!isKnowledgeOnly} onUnauthorized={onUnauthorized}
+        <ScenarioPanel drafts={draftsList} archived={isArchived} onSaved={loadFiles}
+          onMetric={handleSelectEntity} projectId={projectId} warehouse={!isKnowledgeOnly} onUnauthorized={onUnauthorized}
           commit={commitSha ?? undefined} snapshot={searchParams.get('a_snapshot_ref') ?? undefined} />
       )}
 

@@ -305,6 +305,10 @@ class CreateZoneCDraftInput(BaseModel):
 
     file_path: str = Field(min_length=1, max_length=240)
     operation: DraftOperation = "update"
+    scenario_ref: str | None = Field(default=None, max_length=192)
+    a_snapshot_ref: str | None = Field(default=None, max_length=128)
+    expected_revision: int | None = Field(default=None, ge=0, strict=True)
+    proposal_id: str | None = Field(default=None, max_length=40)
     mapping_batch_id: str | None = Field(default=None, min_length=1, max_length=64)
     mapping_commit_sha: str | None = Field(default=None, min_length=1, max_length=64)
     base_commit: str | None = Field(default=None, max_length=64)
@@ -1424,6 +1428,10 @@ def create_zone_c_draft(
 ) -> ZoneCDraftSummary:
     """Validate and save a reviewable manual draft without modifying files or Git history."""
     require_permission(actor, "knowledge:assets", project_id=project_id)
+    if validate_zone_c_path(payload.file_path).startswith("scenarios/") or payload.scenario_ref:
+        from .scenario_drafts import save_scenario
+
+        return save_scenario(engine, project_id, payload, actor, request_id, _utc_now(now))
     norm_path = require_writable_zone_c_path(payload.file_path)
     ts = _utc_now(now)
 

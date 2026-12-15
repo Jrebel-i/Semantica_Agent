@@ -158,3 +158,128 @@ it('retries detail on the pinned page and refreshes publication metadata',async(
   expect(screen.getByText(/历史提交/)).toBeVisible();
   expect(screen.getByText(/succeeded · 当前发布/)).toBeVisible();
 });
+
+it('edits one revision by keyboard, preserves invalid YAML and compares a concurrent change', async () => {
+  const user = userEvent.setup();
+  const second = { ...metric, ref: 'metric:air__count', name: '订单数' };
+  const scenario = {
+    ref: row.ref, display_name: row.display_name, description: row.description,
+    ai_context: { synonyms: ['票务'] }, metric_groups: [{ name: '规模', metrics: [metric.ref, second.ref] }],
+    overview_metrics: [metric.ref, second.ref],
+  };
+  const doc = { layer: 'scenario', template_version: 1, scenarios: [scenario] };
+  let current = '原稿';
+  const saved: Record<string, unknown>[] = [];
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (url.includes('/zone-c/entities?')) return response([]);
+    if (url.includes('/scenario-editor')) return Response.json({code:'OK',data:{
+      project_id:'proj_dw', file_path:'scenarios/adp.yaml', scenario_ref:row.ref,
+      base_commit:'c1', a_snapshot_ref:'a1', operation:'update', revision:0,
+      choices:[metric,second], structured_doc:doc, yaml_content:current,
+    }});
+    if (url.endsWith('/validate')) {
+      const body = JSON.parse(String(init.body));
+      return Response.json({code:'OK',data:body.yaml_content === 'bad' ?
+        { valid:false, issues:[{path:'scenarios[0].ref',message:'键无效'}] } :
+        {valid:true, structured_doc:body.structured_doc,normalized_yaml:'已调序'}});
+    }
+    if (url.endsWith('/drafts')) {
+      saved.push(JSON.parse(String(init.body)));
+      current='他人草稿';
+      return Response.json({code:'REVISION_CONFLICT',message:'修订冲突', data:{current:{yaml_content:current,proposal_id:'p1'}}}, {status:409});
+    }
+    return response();
+  });
+  render(panel());
+  await user.click(screen.getByRole('tab',{name:'业务场景'}));
+  await user.click(await screen.findByRole('button',{name:/机票 ADP/}));
+  await user.click(await screen.findByRole('button',{name:'编辑场景'}));
+  (await screen.findByRole('button',{name:'上移概览第 2 项'})).focus();
+  await user.keyboard('{Enter}');
+  await user.click(screen.getByRole('button',{name:'保存场景草稿'}));
+  await screen.findByText(/修订冲突/);
+  expect(saved[0]).toMatchObject({scenario_ref:row.ref,base_commit:'c1',expected_revision:0,
+    structured_doc:{...doc,scenarios:[{...scenario,overview_metrics:[second.ref,metric.ref]}]}});
+  expect(screen.getByText(/他人草稿/)).toBeVisible();
+  expect(screen.getByRole('button',{name:'重载最新修订'})).toBeVisible();
+  await user.click(screen.getByRole('button',{name:'YAML'}));
+  const source = await screen.findByRole('textbox',{name:'场景 YAML'});
+  expect(source).toHaveValue('已调序');
+  await user.clear(source);
+  await user.type(source,'bad');
+  await user.click(screen.getByRole('button',{name:'表单'}));
+  expect(await screen.findByText(/scenarios\[0\].ref/)).toBeVisible();
+  expect(source).toHaveValue('bad');
+});
+
+it('creates a scene using visible assets, restoring the saved revision after remount', async () => {
+  const user = userEvent.setup();
+  const options = [
+    metric, {ref:'c1',name:'说明',version:'doc-7'}, {ref:'concept:air__adp',name:'机票'},
+  ];
+  const created = {
+    project_id:'proj_dw', layer:'scenario', proposal_id:'prop_1', revision:1, operation:'create',
+    file_path:'scenarios/air/adp.yaml', scenario_ref:row.ref, status:'pending_review', commit_message:'ADP',
+  };
+  let snapshot: Record<string,unknown> | undefined;
+  vi.stubGlobal('fetch', async (url:string, init:RequestInit) => {
+    if (url.includes('/zone-c/entities?')) return response([]);
+    if (url.includes('/zone-c/files?')) return Response.json({code:'OK',data:{
+      drafts:snapshot ? [created] : [], folders:[],items:{items:[],total:0}
+    }});
+    if (url.includes('/scenario-editor')) return Response.json({code:'OK',data:{
+      project_id:'proj_dw',base_commit:'c1',a_snapshot_ref:'a1',revision:0,operation:'create',
+      choices:options,file_path:'',scenario_ref:'',yaml_content:'',
+      ...(snapshot && {...created,structured_doc:snapshot}),
+    }});
+    if (url.endsWith('/drafts')) {
+      snapshot=JSON.parse(String(init.body)).structured_doc;
+      return Response.json({code:'OK',data:created});
+    }
+    return response([]);
+  });
+  const view=render(panel());
+  await user.click(screen.getByRole('tab',{name:'业务场景'}));
+  await user.click(await screen.findByRole('button',{name:'新建场景'}));
+  const path=await screen.findByLabelText('场景文件');
+  await user.clear(path);
+  await user.type(path,created.file_path);
+  await user.type(screen.getByLabelText('稳定键'),row.ref);
+  await user.type(screen.getByLabelText('场景名称'),'ADP');
+  await user.type(screen.getByLabelText('场景说明'),'交易');
+  await user.selectOptions(screen.getByRole('combobox',{name:'文档'}),'c1');
+  await user.selectOptions(screen.getByRole('combobox',{name:'概念'}),'concept:air__adp');
+  await user.click(screen.getByRole('button',{name:'添加分组'}));
+  await user.type(screen.getByLabelText('分组名称 1'),'经营');
+  await user.selectOptions(screen.getByRole('combobox',{name:'分组 1 指标'}),metric.ref);
+  await user.selectOptions(screen.getByRole('combobox',{name:'概览'}),metric.ref);
+  await user.click(screen.getByRole('button',{name:'保存场景草稿'}));
+  expect(await screen.findByText(/待人工审校/)).toBeVisible();
+  expect(snapshot).toMatchObject({scenarios:[{ref:row.ref,document_refs:[{doc_id:'c1'}],
+    concept_refs:['concept:air__adp'],metric_groups:[{name:'经营',metrics:[metric.ref]}],overview_metrics:[metric.ref]}]});
+  view.unmount();
+  render(panel());
+  await user.click(screen.getByRole('tab',{name:'业务场景'}));
+  await user.click(await screen.findByRole('button',{name:/继续草稿/}));
+  expect(await screen.findByLabelText('场景名称')).toHaveValue('ADP');
+  expect(screen.getByLabelText('稳定键')).toBeDisabled();
+});
+
+it('opens empty YAML for pasting before a new scene has a valid path or form', async () => {
+  const user=userEvent.setup();
+  vi.stubGlobal('fetch',async (url:string) => {
+    if (url.includes('/scenario-editor')) return Response.json({code:'OK',data:{
+      project_id:'proj_dw',base_commit:'c1',a_snapshot_ref:'a1',revision:0,operation:'create',
+      choices:[],file_path:'',scenario_ref:'',yaml_content:'',
+    }});
+    return response([]);
+  });
+  render(panel());
+  await user.click(screen.getByRole('tab',{name:'业务场景'}));
+  await user.click(await screen.findByRole('button',{name:'新建场景'}));
+  await user.click(await screen.findByRole('button',{name:'YAML'}));
+  const source=await screen.findByRole('textbox',{name:'场景 YAML'});
+  await user.click(source);
+  await user.paste('layer: scenario');
+  expect(source).toHaveValue('layer: scenario');
+});

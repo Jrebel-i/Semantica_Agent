@@ -44,6 +44,7 @@ from semantica_agent.modules.semantics.usecases import (
 from . import ossie
 from .catalog import ScenarioCatalog, browse
 from .mapping_types import MappingChange, MappingLedger, MappingPreview
+from .scenario_drafts import ScenarioEditorData, editor_data
 
 router = APIRouter(tags=["zone-c-semantics"])
 
@@ -464,6 +465,28 @@ def get_scenarios(
         search=search,
         page=page,
         page_size=page_size,
+    )
+    return make_envelope(
+        code="OK",
+        message="success",
+        request_id=get_request_id(request),
+        trace_id=get_trace_id(request),
+        data=data,
+    )
+
+
+@router.get(
+    "/api/v1/knowledge/{project_id}/zone-c/scenario-editor",
+    response_model=ApiEnvelope[ScenarioEditorData],
+)
+def get_scenario_editor(
+    request: Request,
+    project_id: str,
+    scenario_ref: str | None = None,
+    proposal_id: str | None = None,
+):
+    data = editor_data(
+        request.app.state.engine, project_id, _require_actor(request), scenario_ref, proposal_id
     )
     return make_envelope(
         code="OK",

@@ -2804,6 +2804,50 @@
         "title": "ApiEnvelope[ScenarioCatalog]",
         "type": "object"
       },
+      "ApiEnvelope_ScenarioEditorData_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScenarioEditorData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[ScenarioEditorData]",
+        "type": "object"
+      },
       "ApiEnvelope_ServiceAccountListData_": {
         "properties": {
           "code": {
@@ -5627,6 +5671,18 @@
       "CreateZoneCDraftInput": {
         "description": "Payload for POST /api/v1/knowledge/{project_id}/zone-c/drafts.",
         "properties": {
+          "a_snapshot_ref": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "A Snapshot Ref"
+          },
           "base_commit": {
             "anyOf": [
               {
@@ -5650,6 +5706,18 @@
               }
             ],
             "title": "Commit Message"
+          },
+          "expected_revision": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Revision"
           },
           "file_path": {
             "maxLength": 240,
@@ -5692,6 +5760,30 @@
             ],
             "title": "Operation",
             "type": "string"
+          },
+          "proposal_id": {
+            "anyOf": [
+              {
+                "maxLength": 40,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proposal Id"
+          },
+          "scenario_ref": {
+            "anyOf": [
+              {
+                "maxLength": 192,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Scenario Ref"
           },
           "structured_doc": {
             "anyOf": [
@@ -12301,6 +12393,35 @@
         "title": "ScenarioCatalog",
         "type": "object"
       },
+      "ScenarioChoice": {
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "ref": {
+            "title": "Ref",
+            "type": "string"
+          },
+          "version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version"
+          }
+        },
+        "required": [
+          "ref",
+          "name"
+        ],
+        "title": "ScenarioChoice",
+        "type": "object"
+      },
       "ScenarioDetail": {
         "properties": {
           "concepts": {
@@ -12395,6 +12516,90 @@
           "name"
         ],
         "title": "ScenarioDocument",
+        "type": "object"
+      },
+      "ScenarioEditorData": {
+        "properties": {
+          "a_snapshot_ref": {
+            "title": "A Snapshot Ref",
+            "type": "string"
+          },
+          "base_commit": {
+            "title": "Base Commit",
+            "type": "string"
+          },
+          "choices": {
+            "items": {
+              "$ref": "#/components/schemas/ScenarioChoice"
+            },
+            "title": "Choices",
+            "type": "array"
+          },
+          "file_path": {
+            "default": "",
+            "title": "File Path",
+            "type": "string"
+          },
+          "operation": {
+            "default": "create",
+            "title": "Operation",
+            "type": "string"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "proposal_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proposal Id"
+          },
+          "revision": {
+            "default": 0,
+            "title": "Revision",
+            "type": "integer"
+          },
+          "scenario_ref": {
+            "default": "",
+            "title": "Scenario Ref",
+            "type": "string"
+          },
+          "stale": {
+            "default": false,
+            "title": "Stale",
+            "type": "boolean"
+          },
+          "structured_doc": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Structured Doc"
+          },
+          "yaml_content": {
+            "default": "",
+            "title": "Yaml Content",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "base_commit",
+          "a_snapshot_ref",
+          "choices"
+        ],
+        "title": "ScenarioEditorData",
         "type": "object"
       },
       "ScenarioGroup": {
@@ -22557,6 +22762,80 @@
           }
         },
         "summary": "Preview Mapping Change",
+        "tags": [
+          "zone-c-semantics"
+        ]
+      }
+    },
+    "/api/v1/knowledge/{project_id}/zone-c/scenario-editor": {
+      "get": {
+        "operationId": "get_scenario_editor_api_v1_knowledge__project_id__zone_c_scenario_editor_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "scenario_ref",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Scenario Ref"
+            }
+          },
+          {
+            "in": "query",
+            "name": "proposal_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Proposal Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_ScenarioEditorData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Scenario Editor",
         "tags": [
           "zone-c-semantics"
         ]

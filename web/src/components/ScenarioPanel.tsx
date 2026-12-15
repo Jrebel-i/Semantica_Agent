@@ -3,11 +3,17 @@ import { fetchZoneADocumentDetail } from '../lib/documentsApi';
 import {
   fetchScenarios, type ScenarioCatalog, type ScenarioDetail, type ScenarioDocument, type ScenarioTarget,
 } from '../lib/semanticsApi';
+import { ScenarioEditor } from './ScenarioEditor';
+import type { ScenarioSelection, ZoneCDraftSummary } from '../lib/semanticsApi';
 import { AccessibleModal } from './AccessibleModal';
 
 type Props = {
   projectId: string;
   warehouse: boolean;
+  drafts?: ZoneCDraftSummary[];
+  archived?: boolean;
+  onSaved?: () => void;
+  onMetric?: (ref: string) => void;
   commit?: string;
   snapshot?: string;
   target?: string;
@@ -114,6 +120,7 @@ export function ScenarioPanel(props: Props) {
 
 function PinnedScenarios(props: Props) {
   const { projectId, warehouse, target, docId, versionId, onUnauthorized } = props;
+  const [editing, setEditing] = useState<ScenarioSelection>();
   const [input,setInput] = useState('');
   const [query,setQuery] = useState<{search:string; page:number; detail?:string}>({search:'',page:1});
   const [catalog,setCatalog] = useState<ScenarioCatalog>();
@@ -184,6 +191,22 @@ function PinnedScenarios(props: Props) {
         {catalog.build_state ? '构建 · '+catalog.build_state : '暂无构建'} · {catalog.published ? '当前发布' : '未在当前发布中'}
       </span>
     </div>
+    {!target && !docId && !asset && catalog.is_head && !props.archived && props.onSaved && (
+      <div className="flex flex-wrap items-center gap-2">
+        <button type="button" className={button} onClick={() => setEditing(row ? {scenario_ref: row.ref} : {})}>
+          {row ? '编辑场景' : '新建场景'}
+        </button>
+        {props.drafts?.filter(d => d.layer === 'scenario' && d.status === 'pending_review').map(d => (
+          <button key={d.proposal_id} type="button" className={button}
+            onClick={() => setEditing({proposal_id: d.proposal_id})}>
+            继续草稿 · {d.commit_message || d.file_path} · 修订 {d.revision}
+          </button>
+        ))}
+        {editing && <ScenarioEditor projectId={projectId} selection={editing}
+          commit={commit_sha} snapshot={a_snapshot_ref} onUnauthorized={onUnauthorized}
+          onClose={() => setEditing(undefined)} onSaved={props.onSaved} onMetric={props.onMetric} />}
+      </div>
+    )}
     {asset ? ('doc_id' in asset ? <Original {...props} doc={asset}/> : <article className={card}>
       <h3 className={heading}>{asset.name}</h3>
       <p className={subtle}>{asset.ref} · {commit_sha}</p><p>{asset.description}</p>

@@ -985,6 +985,8 @@ def register_manual_zone_c_draft_proposal(
     commit_message: str | None,
     expected_mapping_batch: str | None = None,
     expected_mapping_head: str | None = None,
+    scenario_ref: str | None = None,
+    previous: DistillationProposal | None = None,
 ) -> None:
     """Register an S11 manual review proposal with frozen snapshots inside S06 draft tx."""
     ctx = _resolve_frozen_project_context(session, project)
@@ -1004,11 +1006,18 @@ def register_manual_zone_c_draft_proposal(
         "content_sha256": content_sha256,
         "diff_text": diff_text,
     }
+    resolver = None
+    if scenario_ref:
+        from semantica_agent.modules.semantics.usecases import _ScenarioDocuments
+
+        resolver = _ScenarioDocuments(session, project.project_id, ctx["a_snapshot_ref"])
+        file_entry["scenario_ref"] = scenario_ref
     base_commits = {file_path: base_commit}
     manifest_sha256 = _compute_manifest_sha256([file_entry])
     baseline = _load_baseline_file_records(session, project.project_id)
     overlay_res = validate_zone_c_batch_overlay(
         baseline_files=baseline,
+        resolve_documents=resolver,
         project_type=project.project_type,
         changes=[
             BatchFileChangeInput(
@@ -1044,31 +1053,40 @@ def register_manual_zone_c_draft_proposal(
         evidence_sha256=evidence_sha256,
     )
     title = commit_message.strip() if commit_message and commit_message.strip() else file_path
-    proposal = DistillationProposal(
-        proposal_id=proposal_id,
-        project_id=project.project_id,
-        source="manual",
-        status="pending_review",
-        current_revision=1,
-        title=title[:256],
-        summary=f"Zone C 手工草案 {file_path} ({operation})",
-        linked_draft_id=draft_id,
-        evidence_fingerprint=fingerprint,
-        evidence_refs_json="[]",
-        field_pairs_json="[]",
-        affected_metrics_json=json.dumps(affected_metrics, ensure_ascii=False),
-        ambiguous_candidates_json="[]",
-        clarifications_json="{}",
-        created_by_user_id=actor.user.user_id,
-        created_by_username=actor.user.username,
-        created_at=now,
-        updated_at=now,
-    )
+    if previous is not None:
+        proposal = previous
+        proposal.current_revision += 1
+        proposal.evidence_fingerprint = fingerprint
+        proposal.title = title[:256]
+        proposal.summary = f"Zone C 手工草案 {file_path} ({operation})"
+        proposal.affected_metrics_json = json.dumps(affected_metrics, ensure_ascii=False)
+        proposal.updated_at = now
+    else:
+        proposal = DistillationProposal(
+            proposal_id=proposal_id,
+            project_id=project.project_id,
+            source="manual",
+            status="pending_review",
+            current_revision=1,
+            title=title[:256],
+            summary=f"Zone C 手工草案 {file_path} ({operation})",
+            linked_draft_id=draft_id,
+            evidence_fingerprint=fingerprint,
+            evidence_refs_json="[]",
+            field_pairs_json="[]",
+            affected_metrics_json=json.dumps(affected_metrics, ensure_ascii=False),
+            ambiguous_candidates_json="[]",
+            clarifications_json="{}",
+            created_by_user_id=actor.user.user_id,
+            created_by_username=actor.user.username,
+            created_at=now,
+            updated_at=now,
+        )
     revision = DistillationRevision(
         revision_id=f"drev_{uuid4().hex[:12]}",
         proposal_id=proposal_id,
         project_id=project.project_id,
-        revision=1,
+        revision=proposal.current_revision,
         manifest_sha256=manifest_sha256,
         manifest_version=MANIFEST_ALGORITHM_VERSION,
         base_c_commit=ctx["base_c_commit"],
@@ -1087,7 +1105,9 @@ def register_manual_zone_c_draft_proposal(
         ambiguous_candidates_json="[]",
         clarifications_json="{}",
         decision_rationale="",
-        summary_note="Initial manual draft from Zone C editor",
+        summary_note="Revised manual draft"
+        if previous
+        else "Initial manual draft from Zone C editor",
         edited_by_user_id=actor.user.user_id,
         edited_by_username=actor.user.username,
         created_at=now,
@@ -1097,14 +1117,14 @@ def register_manual_zone_c_draft_proposal(
     session.add(revision)
     _record_audit(
         session,
-        action="distillation_proposal_created",
+        action="distillation_draft_saved" if previous else "distillation_proposal_created",
         outcome="success",
         request_id=request_id,
         now=now,
         actor_user_id=actor.user.user_id,
         actor_username=actor.user.username,
         session_id=actor.session_id,
-        reason_code=f"{project.project_id}:{proposal_id}:manual_draft",
+        reason_code=f"{proposal_id}:manual_draft:rev{proposal.current_revision}",
     )
 
 

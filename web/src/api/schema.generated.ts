@@ -1279,6 +1279,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/knowledge/{project_id}/zone-c/scenario-editor": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Scenario Editor */
+        get: operations["get_scenario_editor_api_v1_knowledge__project_id__zone_c_scenario_editor_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/knowledge/{project_id}/zone-c/validate": {
         parameters: {
             query?: never;
@@ -2727,6 +2744,18 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[ScenarioEditorData] */
+        ApiEnvelope_ScenarioEditorData_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["ScenarioEditorData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[ServiceAccountListData] */
         ApiEnvelope_ServiceAccountListData_: {
             /** Code */
@@ -3673,10 +3702,14 @@ export interface components {
          * @description Payload for POST /api/v1/knowledge/{project_id}/zone-c/drafts.
          */
         CreateZoneCDraftInput: {
+            /** A Snapshot Ref */
+            a_snapshot_ref?: string | null;
             /** Base Commit */
             base_commit?: string | null;
             /** Commit Message */
             commit_message?: string | null;
+            /** Expected Revision */
+            expected_revision?: number | null;
             /** File Path */
             file_path: string;
             /** Mapping Batch Id */
@@ -3689,6 +3722,10 @@ export interface components {
              * @enum {string}
              */
             operation: "create" | "update" | "delete";
+            /** Proposal Id */
+            proposal_id?: string | null;
+            /** Scenario Ref */
+            scenario_ref?: string | null;
             /** Structured Doc */
             structured_doc?: {
                 [key: string]: unknown;
@@ -6114,6 +6151,15 @@ export interface components {
             /** Published */
             published: boolean;
         };
+        /** ScenarioChoice */
+        ScenarioChoice: {
+            /** Name */
+            name: string;
+            /** Ref */
+            ref: string;
+            /** Version */
+            version?: string | null;
+        };
         /** ScenarioDetail */
         ScenarioDetail: {
             /** Concepts */
@@ -6145,6 +6191,53 @@ export interface components {
             name: string;
             /** Version Id */
             version_id: string;
+        };
+        /** ScenarioEditorData */
+        ScenarioEditorData: {
+            /** A Snapshot Ref */
+            a_snapshot_ref: string;
+            /** Base Commit */
+            base_commit: string;
+            /** Choices */
+            choices: components["schemas"]["ScenarioChoice"][];
+            /**
+             * File Path
+             * @default
+             */
+            file_path: string;
+            /**
+             * Operation
+             * @default create
+             */
+            operation: string;
+            /** Project Id */
+            project_id: string;
+            /** Proposal Id */
+            proposal_id?: string | null;
+            /**
+             * Revision
+             * @default 0
+             */
+            revision: number;
+            /**
+             * Scenario Ref
+             * @default
+             */
+            scenario_ref: string;
+            /**
+             * Stale
+             * @default false
+             */
+            stale: boolean;
+            /** Structured Doc */
+            structured_doc?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Yaml Content
+             * @default
+             */
+            yaml_content: string;
         };
         /** ScenarioGroup */
         ScenarioGroup: {
@@ -10779,6 +10872,40 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_MappingPreview_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_scenario_editor_api_v1_knowledge__project_id__zone_c_scenario_editor_get: {
+        parameters: {
+            query?: {
+                scenario_ref?: string | null;
+                proposal_id?: string | null;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ScenarioEditorData_"];
                 };
             };
             /** @description Validation Error */

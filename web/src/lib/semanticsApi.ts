@@ -89,6 +89,7 @@ export async function validateZoneCDraft(
   projectId: string,
   payload: {
     filePath: string;
+    snapshot?: string;
     yamlContent?: string | null;
     structuredDoc?: Record<string, unknown> | null;
   },
@@ -99,6 +100,7 @@ export async function validateZoneCDraft(
       method: 'POST',
       body: {
         file_path: payload.filePath,
+        a_snapshot_ref: payload.snapshot,
         yaml_content: payload.yamlContent ?? null,
         structured_doc: payload.structuredDoc ?? null,
       },
@@ -115,6 +117,7 @@ export async function createZoneCDraft(
     yamlContent?: string | null;
     structuredDoc?: Record<string, unknown> | null;
     commitMessage?: string | null;
+    scenario?: { scenario_ref: string; a_snapshot_ref: string; expected_revision: number; proposal_id?: string | null };
     mappingVersion?: { batch_id: string; commit_sha: string };
   },
 ): Promise<ApiResult<ZoneCDraftSummary>> {
@@ -129,6 +132,7 @@ export async function createZoneCDraft(
         yaml_content: payload.yamlContent ?? null,
         structured_doc: payload.structuredDoc ?? null,
         commit_message: payload.commitMessage ?? null,
+        ...payload.scenario,
         ...(payload.mappingVersion && {
           mapping_batch_id: payload.mappingVersion.batch_id,
           mapping_commit_sha: payload.mappingVersion.commit_sha,
@@ -256,6 +260,17 @@ export function fetchScenarios(
   }
   return apiRequest<ScenarioCatalog>(
     `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-c/entities/scenarios?${query}`,
+    { method: 'GET', signal },
+  );
+}
+
+export type ScenarioEditorData = components['schemas']['ScenarioEditorData'];
+export type ScenarioSelection = { scenario_ref?: string; proposal_id?: string };
+
+export function fetchScenarioEditor(projectId: string, selection: ScenarioSelection, signal: AbortSignal) {
+  const query = new URLSearchParams(selection);
+  return apiRequest<ScenarioEditorData>(
+    '/api/v1/knowledge/' + encodeURIComponent(projectId) + '/zone-c/scenario-editor?' + query,
     { method: 'GET', signal },
   );
 }
