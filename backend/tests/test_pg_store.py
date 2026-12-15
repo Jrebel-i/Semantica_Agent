@@ -79,7 +79,7 @@ def stores(sandbox_pg):
         builder.dispose()
 
 
-def _build(stores, *, model="v1", empty=False):
+def _build(stores, *, model="v1", empty=False, overlay=None):
     from pathlib import Path
 
     from semantica_agent.modules.semantics.validator import load_strict_yaml
@@ -131,6 +131,8 @@ def _build(stores, *, model="v1", empty=False):
             card_version="v1",
         ),
     }
+    if overlay:
+        inputs.update(overlay)
     raw = json.dumps(inputs, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     job_id = uuid4().hex
     now = datetime.now(UTC)

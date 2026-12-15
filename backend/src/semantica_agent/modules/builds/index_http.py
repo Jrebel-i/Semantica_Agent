@@ -51,7 +51,7 @@ class RemoteStores:
             headers["Accept-Type-Allow-Int64"] = "true"
         try:
             return _post_json(
-                connection(url.hostname, url.port, timeout=20),
+                connection(url.hostname, url.port, timeout=0.8 if service == "rerank" else 20),
                 url.path.rstrip("/") + path,
                 headers,
                 body,

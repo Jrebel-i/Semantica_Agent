@@ -24,6 +24,9 @@ class ReleaseView:
     release_id: str
     manifest: dict
     vectors: dict[str, list[float]] | None = None
+    storage_backend: str = "legacy"
+    manifest_digest: str = ""
+    member_count: int | None = None
 
 
 def read_release(
@@ -40,13 +43,24 @@ def current_for_export(
     return _read(engine, settings, pid, user_id, expected, permission="knowledge:assets")
 
 
-def read_for_debug(
-    engine: Engine, settings: Settings, pid: str, *, user_id: str, release_id: str | None = None
+def read_for_search(engine, settings, pid, user_id, release_id, *, permission, backend=None):
+    if permission not in {"retrieval:debug", "ask:chat"} or (permission == "ask:chat" and backend):
+        raise AppError(status_code=403, code="RETRIEVAL_FORBIDDEN", message="没有检索权限")
+    return _read(
+        engine,
+        settings,
+        pid,
+        user_id,
+        release_id,
+        permission=permission,
+        backend=backend,
+        search=True,
+    )
+
+
+def _read(
+    engine, settings, pid, user_id, release_id, *, permission, backend=None, search=False
 ) -> ReleaseView:
-    return _read(engine, settings, pid, user_id, release_id, permission="retrieval:debug")
-
-
-def _read(engine, settings, pid, user_id, release_id, *, permission) -> ReleaseView:
     export = permission == "knowledge:assets"
     with create_session_factory(engine)() as session:
         actor = resolve_job_actor(session, user_id=user_id, job_id="release_read")
@@ -82,14 +96,23 @@ def _read(engine, settings, pid, user_id, release_id, *, permission) -> ReleaseV
         inputs = json.loads(build.manifest)
         if inputs["b_version"]:
             check_scope(session, settings, pid, inputs)
-    try:
-        if inputs["index_config"]["backend"] == "postgresql" and permission == "retrieval:debug":
+        published = build.storage_backend
+        selected = backend or published
+        if selected != published and not (selected == "postgresql" and inputs.get("pg_shadow")):
             raise AppError(
-                status_code=503,
-                code="RETRIEVAL_UNAVAILABLE",
-                message="当前发布尚未开放 PostgreSQL 检索调试",
+                status_code=409,
+                code="RELEASE_BACKEND_UNAVAILABLE",
+                message="该发布没有所选后端的副本",
             )
-        vectors = verify_published(engine, settings, project, user_id, version, inputs, permission)
+        fingerprint = build.published_digest
+        member_count = len(inputs["chunks"]) + len(inputs["graph"])
+    try:
+        # The PG search adapter verifies the seal and authorization in its query transaction.
+        vectors = None
+        if not search or selected != "postgresql":
+            vectors = verify_published(
+                engine, settings, project, user_id, version, inputs, permission, search=search
+            )
     except (ValueError, KeyError, TypeError, OSError, RuntimeError) as exc:
         raise AppError(
             status_code=503, code="RELEASE_UNAVAILABLE", message="发布索引无法核验"
@@ -100,7 +123,7 @@ def _read(engine, settings, pid, user_id, release_id, *, permission) -> ReleaseV
             restrict(inputs, _runtime_blocks(session, settings, project, inputs))
     if vectors is not None:
         vectors = {chunk["id"]: vectors[chunk["id"]] for chunk in inputs["chunks"]}
-    return ReleaseView(pid, version, inputs, vectors)
+    return ReleaseView(pid, version, inputs, vectors, selected, fingerprint, member_count)
 
 
 def _runtime_blocks(session, settings, project, inputs):

@@ -84,7 +84,7 @@ def _configuration(
         extra = dict(
             model_version=revision.strip(),
             preprocessing_version="utf8-v1",
-            tokenizer_version="identifiers-v1",
+            tokenizer_version="mixed-v2",
             card_version="card-v1",
         )
     return {
@@ -246,6 +246,9 @@ def _open(settings: Settings, engine: Engine, project: Project, config: dict, *,
             "backend": "remote",
             "services": {key: config["services"][key] for key in ("neo4j", "milvus")},
         }
+    # Lexical tokenization does not change the embedding service or its input.
+    if pg and config.get("tokenizer_version") == "identifiers-v1":
+        expected = dict(config, tokenizer_version=current["tokenizer_version"])
     if expected != current:
         raise ValueError("Index configuration changed")
     if config["backend"] != "postgresql":
@@ -294,7 +297,7 @@ def open_reader(settings: Settings, engine: Engine, project: Project, config: di
 
 
 def verify_published(
-    engine, settings, project, user_id, version, inputs, permission="builds:manage"
+    engine, settings, project, user_id, version, inputs, permission="builds:manage", *, search=False
 ):
     """Use the backend frozen by this release even while a second copy is being built."""
     if inputs["index_config"]["backend"] == "postgresql":
@@ -303,7 +306,7 @@ def verify_published(
         verify_release(engine, user_id, project.project_id, version, inputs, permission=permission)
         return None
     reader = open_reader(settings, engine, project, inputs["index_config"])
-    if permission == "retrieval:debug":
+    if search:
         return reader.verified_vectors(version, inputs["graph"], inputs["chunks"])
     reader.verify(version, inputs["graph"], inputs["chunks"])
     return None

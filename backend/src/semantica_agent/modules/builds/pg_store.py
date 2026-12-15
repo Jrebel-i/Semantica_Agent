@@ -2,7 +2,6 @@
 
 import hashlib
 import json
-import re
 import struct
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -17,6 +16,7 @@ from semantica_agent.modules.projects.pg_scope import SearchPermission, authoriz
 
 from .dimensions import binding_literal
 from .indexes import MissingIndex, _check_version
+from .lexicon import terms
 from .policy import baseline, digest
 
 
@@ -140,8 +140,7 @@ def _project(inputs: dict) -> _Projection:
         kind, name, aliases = names[ref]
         body = chunk["text"]
         searchable = " ".join([name, ref, *aliases, body])
-        terms = [term for term in inputs["dictionary"] if term in searchable]
-        tokens = " ".join([*re.findall(r"\w+", searchable), *terms])
+        tokens = " ".join(terms(searchable, inputs["dictionary"], cfg["tokenizer_version"]))
         card = dict(kind=kind, name=name, aliases=aliases, source_ref=ref, body=body, tokens=tokens)
         card_hash = _hash([cfg["card_version"], cfg["tokenizer_version"], card])
         result.cards[card_hash] = card

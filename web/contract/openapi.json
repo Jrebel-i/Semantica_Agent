@@ -5886,6 +5886,13 @@
       },
       "DebugResults": {
         "properties": {
+          "channels": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Channels",
+            "type": "array"
+          },
           "degraded": {
             "items": {
               "type": "string"
@@ -5903,9 +5910,19 @@
           "release_id": {
             "title": "Release Id",
             "type": "string"
+          },
+          "storage_backend": {
+            "enum": [
+              "legacy",
+              "postgresql"
+            ],
+            "title": "Storage Backend",
+            "type": "string"
           }
         },
         "required": [
+          "storage_backend",
+          "channels",
           "release_id",
           "degraded",
           "hits"
@@ -5916,9 +5933,27 @@
       "DebugSearch": {
         "additionalProperties": false,
         "properties": {
+          "backend": {
+            "anyOf": [
+              {
+                "enum": [
+                  "legacy",
+                  "postgresql"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Backend"
+          },
           "channels": {
             "items": {
               "enum": [
+                "exact",
+                "lexical",
+                "vector",
                 "c_graph",
                 "neo4j_bm25",
                 "milvus_vector",
@@ -5926,7 +5961,7 @@
               ],
               "type": "string"
             },
-            "maxItems": 4,
+            "maxItems": 7,
             "minItems": 1,
             "title": "Channels",
             "type": "array"

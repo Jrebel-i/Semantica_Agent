@@ -278,3 +278,50 @@ def test_debug_only_custom_role_and_single_vector_read(kb, monkeypatch):
     assert result.is_success, result.text
     assert reads.count("vector_collection") == 1
     assert reads.count("graph_db") == 1
+
+
+def test_graph_cache_respects_narrowed_visibility():
+    from semantica_agent.modules.builds.views import ReleaseView
+    from semantica_agent.modules.retrieval.ranking import rank
+    from semantica_agent.modules.retrieval.schemas import DebugSearch
+
+    def search(zones):
+        data = dict(
+            graph=[
+                dict(
+                    id="concept:x",
+                    name="术语",
+                    zone="C",
+                    kind="concept",
+                    payload={},
+                    sources=["table:y"],
+                    reverse_refs=[],
+                ),
+                dict(id="table:y", zone="B", kind="table", payload={}, sources=[], reverse_refs=[]),
+            ],
+            chunks=[],
+            mentions=[],
+            quarantine={},
+        )
+        result = rank(
+            None,
+            None,
+            ReleaseView("project", "release", data),
+            DebugSearch(query="术语", channels=["c_graph"], zones=zones, rerank_enabled=False),
+        )
+        return [(h.ref, h.paths) for h in result.hits]
+
+    assert search(["C", "B"]) == [("concept:x", ["concept:x → table:y"]), ("table:y", [])]
+    assert search(["C"]) == [("concept:x", [])]
+
+
+def test_historical_card_preserves_case_duplicates_and_dictionary_order():
+    from semantica_agent.modules.builds.lexicon import terms
+
+    assert terms("grossRevenue 退票量 退票量", ["退票", "票"], "identifiers-v1") == [
+        "grossRevenue",
+        "退票量",
+        "退票量",
+        "退票",
+        "票",
+    ]

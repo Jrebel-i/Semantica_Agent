@@ -3741,17 +3741,26 @@ export interface components {
         };
         /** DebugResults */
         DebugResults: {
+            /** Channels */
+            channels: string[];
             /** Degraded */
             degraded: string[];
             /** Hits */
             hits: components["schemas"]["SearchHit"][];
             /** Release Id */
             release_id: string;
+            /**
+             * Storage Backend
+             * @enum {string}
+             */
+            storage_backend: "legacy" | "postgresql";
         };
         /** DebugSearch */
         DebugSearch: {
+            /** Backend */
+            backend?: ("legacy" | "postgresql") | null;
             /** Channels */
-            channels: ("c_graph" | "neo4j_bm25" | "milvus_vector" | "dim_values")[];
+            channels: ("exact" | "lexical" | "vector" | "c_graph" | "neo4j_bm25" | "milvus_vector" | "dim_values")[];
             /** Evidence Ref */
             evidence_ref?: string | null;
             /** Query */

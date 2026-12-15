@@ -102,6 +102,26 @@ concepts:
     run(submit(client, url=URL))
     old = read()
     assert old.manifest["chunks"]
+    api = f"/api/v1/retrieval/{PID}/debug-search"
+    query = dict(
+        query="airport",
+        channels=["exact", "neo4j_bm25", "milvus_vector", "dim_values", "c_graph"],
+        rerank_enabled=False,
+    )
+    from semantica_agent.modules.builds import indexes
+
+    monkeypatch.setattr(indexes, "open_embedder", lambda *args: lambda texts: [[1, 2, 3]])
+    found = client.post(api, json=query)
+    assert found.is_success, found.text
+    result = found.json()["data"]
+    assert result["storage_backend"] == "postgresql"
+    assert result["channels"] == ["exact", "lexical", "vector", "dim_values", "c_graph"]
+    first = result["hits"][0]
+    assert first["ref"] == "concept:air__airport"
+    assert first["scores"].keys() >= {"exact", "lexical", "vector", "c_graph"}
+    assert first["score"] == pytest.approx(4.5 / 61)
+    assert client.post(api, json={**query, "zones": ["A"]}).json()["data"]["hits"] == []
+
     add("terminal")
     latest = submit(client, url=URL)
     run(latest)
@@ -109,6 +129,11 @@ concepts:
     assert current()["reused_chunks"] == len(old.manifest["chunks"])
     assert submit(client, "full", URL) == latest
     assert read(old.release_id) == old
+    historical = client.post(
+        api, json={**query, "release_id": old.release_id, "evidence_ref": first["ref"]}
+    )
+    assert historical.json()["data"]["hits"][0]["evidence"]
+    assert client.post(api, json={**query, "backend": "legacy"}).status_code == 409
     path = URL.removesuffix("/jobs") + f"/snapshots/{old.release_id}/rollback"
     preview = client.get(path).json()["data"]
     assert preview["target"]["integrity"] == "verified"
@@ -239,3 +264,9 @@ def test_legacy_shadow_failure_preserves_reader_and_retry_reuses_same_sources(
     assert new.manifest["pg_shadow"]["backend"] == "postgresql"
     assert read(original.release_id) == original
     verify_release(state.engine, uid, pid, new.release_id, new.manifest)
+    api = f"/api/v1/retrieval/{pid}/debug-search"
+    for backend in ("legacy", "postgresql"):
+        response = client.post(api, json=dict(query="empty", channels=["lexical"], backend=backend))
+        assert response.is_success, response.text
+        assert response.json()["data"]["storage_backend"] == backend
+        assert response.json()["data"]["release_id"] == new.release_id

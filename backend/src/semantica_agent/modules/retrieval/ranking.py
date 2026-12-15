@@ -4,7 +4,9 @@ import math
 import re
 from collections import Counter
 from datetime import UTC, datetime
+from functools import lru_cache
 
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from semantica_agent.core.errors import AppError
@@ -19,9 +21,9 @@ from semantica_agent.modules.operations.usecases import (
 from semantica_agent.modules.projects.models import Project
 
 from .catalog import catalog, supplements
+from .postgres import CHANNEL_LIMIT, candidates
 from .schemas import DebugResults, SearchHit
 
-_LIMIT = 64
 _ORDER = {"C": 0, "A": 1, "B": 2}
 
 
@@ -52,17 +54,44 @@ def bm25(query, units):
     return scores
 
 
-def graph(q, units):
+def exact(q, units):
+    return {
+        ref: 1.0
+        for ref, u in units.items()
+        if q
+        in {
+            ref.casefold(),
+            u.title.casefold(),
+            ref.removeprefix("table:").casefold(),
+            *(a.casefold() for a in u.aliases),
+        }
+    }
+
+
+@lru_cache(maxsize=16)
+def _dependencies(project_id, release_id, nodes):
+    """Only cache authorized dependency keys, never evidence or execution eligibility."""
+    return {
+        ref: (
+            (ref.casefold(), title.casefold()),
+            " ".join((ref, title, *aliases)).casefold(),
+            links,
+        )
+        for ref, title, aliases, links in nodes
+    }
+
+
+def graph(q, units, release):
+    nodes = tuple((ref, u.title, u.aliases, u.links) for ref, u in units.items() if u.zone == "C")
+    edges = _dependencies(release.project_id, release.release_id, nodes)
     scores = {}
-    for ref, u in units.items():
-        if u.zone != "C":
-            continue
-        if q in (ref.casefold(), u.title.casefold()):
+    for ref, (keys, label, _) in edges.items():
+        if q in keys:
             scores[ref] = 1.0
-        elif q in (ref + " " + u.title + " " + " ".join(u.aliases)).casefold():
+        elif q in label:
             scores[ref] = 0.8
     for ref in list(scores):
-        for linked in units[ref].links:
+        for linked in edges[ref][2]:
             if linked in units:
                 scores.setdefault(linked, 0.4)
     return scores
@@ -119,17 +148,64 @@ def rerank(engine, settings, pid, query, texts):
     return [r["score"] for r in rows]
 
 
-def rank(engine, settings, release, request):
-    units = catalog(release.manifest, set(request.zones))
+_ALIASES = {"neo4j_bm25": "lexical", "milvus_vector": "vector"}
+
+
+def search(engine, settings, pid, user_id, request, *, permission="retrieval:debug"):
+    from semantica_agent.modules.builds.views import read_for_search
+
+    try:
+        release = read_for_search(
+            engine,
+            settings,
+            pid,
+            user_id,
+            request.release_id,
+            permission=permission,
+            backend=request.backend,
+        )
+        return rank(engine, settings, release, request, user_id=user_id, permission=permission)
+    except (SQLAlchemyError, ValueError, TypeError, KeyError, OSError, IndexError) as exc:
+        raise AppError(
+            status_code=503, code="RETRIEVAL_UNAVAILABLE", message="发布检索来源不可用，请稍后重试"
+        ) from exc
+
+
+def rank(engine, settings, release, request, *, user_id=None, permission="retrieval:debug"):
+    zones = set(request.zones)
+    if not release.manifest.get("a_policy", {}).get("online_recall", True):
+        zones.discard("A")
+    units = catalog(release.manifest, zones)
     q = request.query.casefold()
     scores = {}
     ranks = {}
-    for channel in dict.fromkeys(request.channels):
-        if channel == "c_graph":
-            results = graph(q, units)
-        elif channel == "neo4j_bm25":
+    is_pg = release.storage_backend == "postgresql"
+    selected = {}
+    for key in request.channels:
+        canonical = _ALIASES.get(key, key)
+        selected.setdefault(canonical, canonical if is_pg else key)
+    if is_pg:
+        channels = candidates(
+            engine, settings, release, user_id, permission, request.query, sorted(zones), selected
+        )
+    by_channel = {}
+    for kind, channel in selected.items():
+        if kind == "c_graph":
+            results = graph(q, units, release)
+        elif is_pg:
+            results = {ref: score for ref, score in channels[kind].items() if ref in units}
+            if kind in {"exact", "lexical"}:
+                # Quarantined paths have no index rows. Only their explanation is visible.
+                blocked = {ref: u for ref, u in units.items() if u.reasons}
+                if kind == "exact":
+                    results.update(exact(q, blocked))
+                elif explanations := bm25(q, blocked):
+                    by_channel["explanation_bm25"] = explanations
+        elif kind == "exact":
+            results = exact(q, units)
+        elif kind == "lexical":
             results = bm25(q, units)
-        elif channel == "dim_values":
+        elif kind == "dim_values":
             results = {
                 ref: 1.0
                 for ref, u in units.items()
@@ -145,7 +221,9 @@ def rank(engine, settings, release, request):
                     code="RETRIEVAL_UNAVAILABLE",
                     message="向量检索不可用，请稍后重试",
                 ) from exc
-        for i, ref in enumerate(sorted(results, key=lambda k: (-results[k], k))[:_LIMIT], 1):
+        by_channel[channel] = results
+    for channel, results in by_channel.items():
+        for i, ref in enumerate(sorted(results, key=lambda k: (-results[k], k))[:CHANNEL_LIMIT], 1):
             scores.setdefault(ref, {})[channel] = results[ref]
             ranks.setdefault(ref, {})[channel] = i
     more = supplements(release.manifest, units, set(scores), datetime.now(UTC).date(), q)
@@ -165,7 +243,9 @@ def rank(engine, settings, release, request):
                 paths=paths,
                 scores=scores.get(ref, {}),
                 ranks=ranks.get(ref, {}),
-                score=sum(1 / (60 + r) for r in ranks.get(ref, {}).values()),
+                score=sum(
+                    (1.5 if k == "exact" else 1) / (60 + r) for k, r in ranks.get(ref, {}).items()
+                ),
                 rerank_score=None,
                 supplemental=ref in more,
                 sql_eligible=u.eligible,
@@ -181,7 +261,7 @@ def rank(engine, settings, release, request):
     degraded = []
     if hits and request.rerank_enabled and not request.evidence_ref:
         try:
-            batch = hits[:_LIMIT]
+            batch = hits[:CHANNEL_LIMIT]
             values = rerank(
                 engine,
                 settings,
@@ -206,5 +286,9 @@ def rank(engine, settings, release, request):
             hit.evidence += f"\n\nC 区提交 · {commit}\n资产 · {hit.ref}\n文件 · {hit.source}"
         hits = [hit]
     return DebugResults(
-        release_id=release.release_id, hits=hits[: request.top_k], degraded=degraded
+        storage_backend=release.storage_backend,
+        channels=list(by_channel),
+        release_id=release.release_id,
+        hits=hits[: request.top_k],
+        degraded=degraded,
     )
