@@ -14,6 +14,7 @@ export type Turn = Omit<StoredRun, 'events'> & {
   citations:Citation[];
   code?:string;
   gapId?:string;
+  awaitingClarification?:boolean;
   sql?:{text:string; dialect:string};
 };
 
@@ -25,7 +26,7 @@ export function isCitation(value:unknown, release?:string): value is Citation {
 }
 
 export function startTurn(content:string):Turn {
-  return {content, run_id:'', message_id:'', seq:0, status:'running', answer:'', tools:new Map(), citations:[]};
+  return {content, is_evaluation:false, run_id:'', message_id:'', seq:0, status:'running', answer:'', tools:new Map(), citations:[]};
 }
 
 export function append(turn:Turn, sessionId:string, {event,data}:RunEvent):Turn {
@@ -66,6 +67,8 @@ export function append(turn:Turn, sessionId:string, {event,data}:RunEvent):Turn 
       }
     }
     next.tools = new Map(turn.tools).set(call_id,tool);
+  } else if (event==='hitl.clarification') {
+    next.awaitingClarification=true;
   } else if (event==='gap.reported' && typeof data.gap_id==='string') {
     next.gapId = data.gap_id;
     next.sql = undefined;
@@ -86,5 +89,5 @@ export function restoreTurn(run:StoredRun, sessionId:string) {
   let turn = {...startTurn(run.content), run_id:run.run_id, message_id:run.message_id};
   for (const frame of run.events) turn = append(turn,sessionId,frame);
   if (turn.status!==run.status) throw new Error('Inconsistent chat history');
-  return turn;
+  return {...turn,ticket:run.ticket,is_evaluation:run.is_evaluation,resolved_clarification:run.resolved_clarification};
 }

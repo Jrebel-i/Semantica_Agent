@@ -1,0 +1,43 @@
+import {useEffect,useRef,useState} from 'react';
+import type {components} from '../api/schema.generated';
+import {apiRequest, RequestGenerationGuard} from '../lib/apiClient';
+import type {Turn} from '../lib/chatRun';
+import {useChatSessions} from './ChatSessions';
+
+type Receipt = components['schemas']['TicketReceipt'];
+const labels = {pending:'待审定',approved:'已审定',removed:'已移除'};
+
+export function TicketVote({turn}:{turn:Turn}) {
+  const {current,pending,onUnauthorized,runs}=useChatSessions();
+  const [receipt,setReceipt]=useState<Receipt|null>(null);
+  const [saving,setSaving]=useState(false);
+  const [error,setError]=useState('');
+  const guard=useRef(new RequestGenerationGuard());
+  useEffect(()=>{
+    const requests=guard.current;
+    return ()=>requests.abort();
+  },[]);
+  const ticket=turn.ticket ?? receipt;
+  if(ticket) return <span role="status" className="ml-2">已点赞 · {ticket.ticket_id} · {labels[ticket.status]}</span>;
+  if(turn.is_evaluation || (turn.awaitingClarification && !turn.resolved_clarification?.trim()) || turn.gapId || !current || current.lifecycle!=='active') return null;
+  return <>
+    <button className="ml-2 text-[var(--accent)] underline" disabled={pending || saving} onClick={async()=>{
+      setSaving(true);
+      setError('');
+      const {signal}=guard.current.next();
+      const path='/api/v1/chat/sessions/'+encodeURIComponent(current.session_id)+'/messages/'+
+        encodeURIComponent(turn.message_id)+'/upvote-ticket?'+new URLSearchParams({project_id:current.project_id});
+      const res=await apiRequest<Receipt>(path,{method:'POST',signal,onUnauthorized,cache:'no-store'});
+      if(signal.aborted) return;
+      setSaving(false);
+      if(res.httpStatus===403) return runs.revoke();
+      if(!res.ok || !res.data?.ticket_id || !Object.hasOwn(labels,res.data.status)) {
+        if(res.httpStatus===422) return setError('本轮未通过收录检查，请确认口径与脱敏要求。');
+        if(res.httpStatus===409) return setError('工单状态已变化，请重新打开会话。');
+        return setError('未能确认工单收录，请稍后重试。');
+      }
+      setReceipt(res.data);
+    }}>{saving?'正在收录…':'点赞收录工单'}</button>
+    {error && <p role="alert">{error}</p>}
+  </>;
+}

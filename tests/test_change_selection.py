@@ -133,3 +133,13 @@ def test_feedback_consumers_and_contract():
             "tests/test_frozen_sources.py", "tests/test_feedback.py"} <= plan.backend
     assert "src/components/FeedbackPanel.test.tsx" in plan.web
     assert not plan.all_web and not plan.all_backend
+
+
+def test_ticket_changes_cover_recall_and_chat():
+    plan = select_tests([
+        "backend/src/semantica_agent/modules/evaluation/recall.py",
+        "web/src/components/TicketVote.tsx",
+    ])
+    assert not plan.all_web and not plan.all_backend and plan.parallel
+    assert {"tests/test_tickets.py", "tests/test_ticket_recall.py", "tests/test_chat_pg.py"} <= plan.backend
+    assert "src/components/TicketFlow.test.tsx" in plan.web

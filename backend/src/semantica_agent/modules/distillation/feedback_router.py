@@ -67,6 +67,7 @@ def correct(
                 ChatRun.session_id == session_id,
                 ChatRun.message_id == payload.message_id,
                 ChatRun.status == "completed",
+                ChatRun.is_evaluation.is_(False),
             )
         )
         if not run:

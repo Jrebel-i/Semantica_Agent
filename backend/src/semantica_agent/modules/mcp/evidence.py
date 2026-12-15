@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from semantica_agent.core.errors import AppError
 from semantica_agent.modules.builds.views import read_release
 from semantica_agent.modules.documents.snapshots import verified_payload
+from semantica_agent.modules.evaluation.recall import similar_tickets
 from semantica_agent.modules.retrieval import ranking
 from semantica_agent.modules.retrieval.schemas import DebugSearch
 from semantica_agent.modules.semantics.validator import validate_zone_c_path
@@ -125,7 +126,11 @@ def search(state, actor, context, args):
     if "A" in zones and not release.a_recall_enabled:
         notices.append("A 区在线召回已关闭，仅能核对已获准的历史锚点。")
     if "TICKETS" in args.get("zones", ["TICKETS"]):
-        notices.append("历史工单来源尚未接通。")
+        data["similar_tickets"] = similar_tickets(
+            state.engine, context, release, query, args.get("top_k", 8)
+        )
+        if data["similar_tickets"]:
+            notices.append("工单仅供参考，不能替代知识证据或作为可执行 SQL。")
     if zones:
         notices.extend(results.degraded)
     return data, " ".join(notices)

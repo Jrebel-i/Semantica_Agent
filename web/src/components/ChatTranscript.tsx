@@ -1,3 +1,4 @@
+import {TicketVote} from './TicketVote';
 import {ChatCorrection} from './ChatCorrection';
 import {ShareMessage} from './ChatShares';
 import { useState } from 'react';
@@ -45,6 +46,7 @@ function ChatTurn({turn,warehouse}: {turn:Turn; warehouse:boolean}) {
     {!!turn.citations.length && <button type="button" className="font-medium text-[var(--accent)] underline" onClick={()=>setOpen(true)}>
       查看引用（{turn.citations.length}）
     </button>}
+    {turn.status==='completed' && <TicketVote turn={turn}/>}
     {turn.status==='completed' && <ChatCorrection turn={turn}/>}
     {turn.status==='completed' && <ShareMessage messageId={turn.message_id} release={turn.release}/>}
     <AccessibleModal open={open} title="本轮引用" onClose={()=>setOpen(false)} maxWidthClass="ml-auto max-w-lg">

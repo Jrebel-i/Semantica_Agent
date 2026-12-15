@@ -68,6 +68,7 @@ def create(db, chat, payload):
             ChatRun.user_id == chat.owner_user_id,
             ChatRun.project_id == chat.project_id,
             ChatRun.status == "completed",
+            ChatRun.is_evaluation.is_(False),
         )
     ).first()
     if not source or chat.lifecycle != "active":
@@ -137,6 +138,7 @@ def access(db, actor, key, pid, *, operation: Literal["read", "clone", "revoke"]
         .where(
             ChatShare.share_id == key,
             ChatRun.status == "completed",
+            ChatRun.is_evaluation.is_(False),
             ChatRun.user_id == ChatSession.owner_user_id,
             ChatRun.project_id == ChatSession.project_id,
         )

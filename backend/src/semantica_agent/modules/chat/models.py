@@ -6,6 +6,7 @@ from sqlalchemy import JSON, DateTime, ForeignKey, Index, String, UniqueConstrai
 from sqlalchemy.orm import Mapped, mapped_column
 
 from semantica_agent.db.base import Base
+from semantica_agent.modules.evaluation.models import TicketReceipt
 from semantica_agent.modules.iam.usecases import _as_utc
 from semantica_agent.modules.projects.usecases import SqlDialect
 
@@ -70,6 +71,9 @@ class RunEvent(BaseModel):
 
 
 class RunItem(BaseModel):
+    resolved_clarification: str | None = None
+    is_evaluation: bool = False
+    ticket: TicketReceipt | None = None
     client_request_id: str | None = None
     run_id: str
     message_id: str
@@ -123,6 +127,8 @@ class UpdateChatSession(BaseModel):
 
 
 class ChatRun(Base):
+    is_evaluation: Mapped[bool] = mapped_column(default=False)
+    resolved_clarification: Mapped[str | None] = mapped_column(nullable=True)
     __tablename__ = "chat_runs"
     __table_args__ = (UniqueConstraint("session_id", "client_request_id"),)
     run_id: Mapped[str] = mapped_column(String(32), primary_key=True)

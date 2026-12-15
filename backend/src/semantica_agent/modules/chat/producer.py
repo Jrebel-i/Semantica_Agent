@@ -72,7 +72,7 @@ def produce(state, req, kind):
     factory = create_session_factory(state.engine)
 
     def authorized(db):
-        run = find(db, req.session_id, req.run_id, lock=True)
+        run = find(db, req.session_id, req.run_id, lock=True, internal=True)
         grants.verify(db, req.mcp_token, "mcp", req.project_id, req.run_id)
         return run
 
@@ -83,7 +83,7 @@ def produce(state, req, kind):
     error = "RUN_INTERRUPTED"
     try:
         with factory.begin() as db:
-            authorized(db)
+            is_evaluation = authorized(db).is_evaluation
             shared_summary = db.get(ChatSession, req.session_id).shared_summary
         with closing(state.chat_sandbox.stream(req)) as stream:
             if next(stream)["type"] != "ready":
@@ -108,6 +108,7 @@ def produce(state, req, kind):
             error = "RETRIEVAL_FAILED"
             started = time.monotonic()
             ctx = SimpleNamespace(
+                is_evaluation=is_evaluation,
                 project_id=req.project_id,
                 user_id=req.user_id,
                 backend=req.backend,
@@ -184,6 +185,9 @@ def produce(state, req, kind):
                             run,
                             "sql.validated",
                             sql=checked["normalized_sql"],
+                            verification_refs=sorted(
+                                set(plan.selected_refs + plan.validation["refs"])
+                            ),
                             checks=checked["checks"],
                             dialect=dialect,
                             ready_to_execute=True,

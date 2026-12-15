@@ -1,0 +1,191 @@
+import {AccessibleModal} from './AccessibleModal';
+import {Fragment,useEffect,useRef,useState} from 'react';
+import type {components} from '../api/schema.generated';
+import {apiRequest,RequestGenerationGuard,type ApiRequestOptions} from '../lib/apiClient';
+
+type Ticket=components['schemas']['TicketItem'];
+type Page=components['schemas']['PaginatedData_TicketItem_'];
+type Action='remove'|'approve'|'promote-to-eval'|'send-to-evolution';
+type Props={
+  project:components['schemas']['ProjectItem'];
+  canEvolve:boolean;
+  onUnauthorized?:ApiRequestOptions['onUnauthorized'];
+};
+
+const labels={pending:'待审定',approved:'已审定',removed:'已移除 · 已停止召回'};
+const filters={pending:'待审定',approved:'已审定',removed:'已移除',pending_eval:'未转题',in_eval:'已转题'};
+const control='rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 disabled:opacity-50';
+const primary='rounded-lg bg-[var(--primary)] px-3 py-2 text-white disabled:opacity-50';
+
+export function TicketPanel({project,canEvolve,onUnauthorized}:Props){
+  const root='/api/v1/tickets/'+encodeURIComponent(project.project_id);
+  const [keyword,setKeyword]=useState('');
+  const [query,setQuery]=useState({page:'1',page_size:'20',keyword:'',status:''});
+  const [page,setPage]=useState<Page|null>(null);
+  const [selected,setSelected]=useState('');
+  const [loading,setLoading]=useState(false);
+  const [writing,setWriting]=useState(false);
+  const [error,setError]=useState('');
+  const [removing,setRemoving]=useState<Ticket|null>(null);
+  const active=useRef<HTMLButtonElement>(null);
+  const filter=useRef<HTMLSelectElement>(null);
+  const guard=useRef(new RequestGenerationGuard());
+  useEffect(()=>{
+    const requests=guard.current;
+    const {signal}=requests.next();
+    setRemoving(null);
+    setPage(null);
+    setSelected('');
+    setLoading(true);
+    setError('');
+    const params=new URLSearchParams(query);
+    if(!query.status) params.delete('status');
+    void apiRequest<Page>(root+'?'+params,{signal,onUnauthorized,cache:'no-store'}).then(res=>{
+      if(signal.aborted) return;
+      setLoading(false);
+      if([401,403].includes(res.httpStatus)) return setError('无权查看当前项目工单。');
+      if(!res.ok || !res.data || res.data.items.some(row=>row.project_id!==project.project_id)){
+        return setError('工单加载失败，请刷新重试。');
+      }
+      setPage(res.data);
+    });
+    return ()=>requests.abort();
+  },[query,project.project_id,root,onUnauthorized]);
+
+  async function change(ticket:Ticket,action:Action){
+    if(writing) return;
+    const {signal}=guard.current.next();
+    setWriting(true);
+    setError('');
+    const remove=action==='remove';
+    const path=root+'/'+encodeURIComponent(ticket.ticket_id)+(remove?'':'/'+action);
+    const res=await apiRequest<Ticket>(path,{method:remove?'DELETE':'POST',signal,cache:'no-store',onUnauthorized});
+    if(signal.aborted) return;
+    setWriting(false);
+    setRemoving(null);
+    if([401,403].includes(res.httpStatus)){
+      setPage(null);
+      return setError('无权操作当前项目工单。');
+    }
+    if([404,409].includes(res.httpStatus)){
+      setPage(null);
+      return setError('工单状态已变化，请刷新后再操作。');
+    }
+    const row=res.data;
+    if(!res.ok || !row || row.ticket_id!==ticket.ticket_id || row.project_id!==project.project_id){
+      return setError('工单操作未确认，请刷新后重试。');
+    }
+    if((query.status==='pending_eval' && (row.case_id || row.status==='removed')) ||
+      (['pending','approved','removed'].includes(query.status) && query.status!==row.status)){
+      const previous=page?.items.length===1 && page.page>1;
+      setPage(null);
+      return setQuery({...query,page:previous?String(Number(query.page)-1):query.page});
+    }
+    setPage(prev=>prev && {...prev,items:prev.items.map(old=>old.ticket_id===row.ticket_id?row:old)});
+  }
+
+  useEffect(()=>{
+    if(!writing && selected && !removing) (active.current ?? filter.current)?.focus();
+  },[writing]);
+
+  return <section className="space-y-4 text-[14px] [overflow-wrap:anywhere]">
+    <form onSubmit={e=>{
+      e.preventDefault();
+      setQuery({...query,page:'1',keyword:keyword.trim()});
+    }}>
+      <fieldset disabled={writing} className="flex min-w-0 flex-wrap gap-2">
+        <input aria-label="搜索工单" type="search" className={control+' min-w-0 grow'} maxLength={160}
+          placeholder="搜索工单号或问题" value={keyword} onChange={e=>setKeyword(e.target.value)}/>
+        <select ref={filter} className={control} aria-label="工单状态" value={query.status}
+          onChange={e=>setQuery({...query,page:'1',keyword:keyword.trim(),status:e.target.value})}>
+          <option value="">全部点赞</option>
+          {Object.entries(filters).map(([key,value])=><option key={key} value={key}>{value}</option>)}
+        </select>
+        <button className={primary}>搜索</button>
+        <button type="button" className={control} onClick={()=>setQuery({...query})}>刷新工单</button>
+      </fieldset>
+    </form>
+    {loading && <p role="status">正在加载工单…</p>}
+    {error && <p role="alert">{error}</p>}
+    {page && <>
+      {!page.items.length && <p role="status">没有符合条件的工单。</p>}
+      {page.items.map((row,index)=>{
+        const day=row.created_at.slice(0,10);
+        const open=selected===row.ticket_id;
+        return <Fragment key={row.ticket_id}>
+          {day!==page.items[index-1]?.created_at.slice(0,10) && <h2 className="font-semibold">
+            <time dateTime={day}>{day}</time> <span className="text-xs text-[var(--muted)]">UTC</span>
+          </h2>}
+          <article className="rounded-2xl border border-[var(--line)] bg-[var(--sheet)]">
+            <button ref={open?active:null} aria-expanded={open} className="flex w-full flex-wrap items-center justify-between gap-3 rounded-2xl p-4 text-left hover:bg-[var(--hover)]"
+              disabled={writing} onClick={()=>setSelected(open?'':row.ticket_id)}>
+              <span className="min-w-0">
+                <span className="text-xs text-[var(--muted)]">{row.created_at.slice(11,16)} · {row.ticket_id} · {row.voter} 点赞</span>
+                <strong className="mt-1 block text-[15px]">{row.question}</strong>
+              </span>
+              <span className="text-xs text-[var(--accent)]">{labels[row.status]} · {row.case_id?'已转题':'未转题'} {open?'▴':'▾'}</span>
+            </button>
+            {open && <section className="space-y-3 border-t border-[var(--line)] p-4">
+              <p>澄清口径 · <span>{row.clarification || '未记录'}</span></p>
+              <p>发布版本 · {row.release_id}</p>
+              <div className="flex flex-wrap gap-2">引用
+                {row.references.map(ref=><code key={ref}>{ref}</code>)}
+              </div>
+              {project.type==='warehouse' && <TicketSql ticket={row}/>}
+              <div role="status" className="text-[var(--muted)]">
+                {row.case_id && <p>评测题 {row.case_id} · 待审未启用</p>}
+                {row.evolution_id && <p>演化 {row.evolution_id} · 待处理</p>}
+              </div>
+              {project.status==='active' && <fieldset disabled={writing} className="flex min-w-0 flex-wrap gap-2">
+                {row.status==='pending' && <button className={primary} onClick={()=>void change(row,'approve')}>审定并允许召回</button>}
+                {row.status==='approved' && !row.case_id &&
+                  <button className={primary} onClick={()=>void change(row,'promote-to-eval')}>转为评测题</button>}
+                {row.status==='approved' && canEvolve && !row.evolution_id &&
+                  <button className={control} onClick={()=>void change(row,'send-to-evolution')}>转入演化</button>}
+                {row.status!=='removed' && <button className={control} onClick={()=>setRemoving(row)}>移除工单</button>}
+              </fieldset>}
+            </section>}
+          </article>
+        </Fragment>;
+      })}
+      <fieldset disabled={writing} className="flex min-w-0 flex-wrap items-center gap-3 text-xs">
+        共 {page.total} 条{page.total_pages>0 && ' · 第 '+page.page+' / '+page.total_pages+' 页'}
+        <button disabled={page.page<=1} className={control} onClick={()=>setQuery({...query,page:String(page.page-1)})}>上一页</button>
+        <button disabled={page.page>=page.total_pages} className={control} onClick={()=>setQuery({...query,page:String(page.page+1)})}>下一页</button>
+      </fieldset>
+    </>}
+    <AccessibleModal open={!!removing} title="移除这条工单？" onClose={()=>{if(!writing) setRemoving(null);}}>
+      <p>{removing?.question}</p>
+      <p className="my-3">移除后立即停止召回，历史报告保留版本摘要。</p>
+      <button className={control} disabled={writing} onClick={()=>setRemoving(null)}>取消</button>
+      <button className={primary+' ml-2'} disabled={writing} onClick={()=>removing && void change(removing,'remove')}>
+        {writing?'正在移除…':'确认移除'}
+      </button>
+    </AccessibleModal>
+  </section>;
+}
+
+function TicketSql({ticket}:{ticket:Ticket}){
+  const [notice,setNotice]=useState('');
+  const {verified_sql:sql,verified_dialect:dialect}=ticket;
+  return <>
+    {!!ticket.tables.length && <div className="flex flex-wrap gap-2">引用表
+      {ticket.tables.map(table=><code key={table}>{table}</code>)}
+    </div>}
+    {sql?.startsWith('【仅展示】') && (dialect==='Presto' || dialect==='Doris') && <details>
+      <summary className="cursor-pointer text-[var(--accent)]">查看脱敏 SQL</summary>
+      <div className="my-2 flex flex-wrap items-center gap-2">{dialect} · 不可执行
+        <button className={control} onClick={async()=>{
+          try{
+            await navigator.clipboard.writeText(sql);
+            setNotice('已复制脱敏 SQL。');
+          }catch{
+            setNotice('复制失败，请选取下方文本手动复制。');
+          }
+        }}>复制 SQL</button>
+        <span role="status">{notice}</span>
+      </div>
+      <pre className="overflow-x-auto rounded-lg bg-[var(--paper)] p-3">{sql}</pre>
+    </details>}
+  </>;
+}

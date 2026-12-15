@@ -43,3 +43,6 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON public.mcp_sessions TO semantica_runtime
 -- Retention uses identifiers and workflow state only, never questions or evidence.
 GRANT SELECT (project_id, release_id, status) ON public.feedback_items TO semantica_builder;
 GRANT SELECT (project_id, release_id, backend) ON public.chat_runs TO semantica_builder;
+
+-- S12 approval and withdrawal update the scoped projection in the same transaction.
+GRANT SELECT, INSERT, DELETE ON public.ticket_recall TO semantica_runtime;

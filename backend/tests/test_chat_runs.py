@@ -222,7 +222,8 @@ def test_revocation_after_search_rejects_late_frames(chat):
 def test_validated_sql_uses_persisted_answer_slot(warehouse):
     from test_agent_runners_and_probes import DIGEST_PI_V1, FakeRunnerVerifier
     from test_build_sources import prepare_warehouse
-    from test_join_proofs import approved, release
+    from test_join_proofs import JOIN, QUEUE, approved, release
+    from test_mcp_metadata import cli
     from test_personal_model_pool import RUNNERS, SYNC, PersonalGateway, bind
     from test_query_grain import LEFT, SQL
 
@@ -235,7 +236,7 @@ def test_validated_sql_uses_persisted_answer_slot(warehouse):
     bind(client)
     data(client.post(SYNC))
     prepare_warehouse(warehouse)
-    approved(client)
+    digest, proof = approved(client)
     release(warehouse)
     state.chat_sandbox = Pi()
 
@@ -252,3 +253,44 @@ def test_validated_sql_uses_persisted_answer_slot(warehouse):
     assert "sql.validated" in response.text, response.text
     url = path + "/messages/" + frames[0]["message_id"] + "/revalidate-sql"
     assert data(client.post(url, json=dict(sql=SQL, dialect="Presto")))["valid"]
+    vote = path + "/messages/" + frames[0]["message_id"] + "/upvote-ticket"
+    from sqlalchemy import select
+
+    from semantica_agent.modules.chat.models import ChatEvent
+
+    with warehouse[2].begin() as db:
+        event = db.scalar(select(ChatEvent).where(ChatEvent.event == "sql.validated"))
+        original = event.payload
+        event.payload = {k: v for k, v in original.items() if k != "verification_refs"}
+    assert client.post(vote).status_code == 422
+    with warehouse[2].begin() as db:
+        db.scalar(select(ChatEvent).where(ChatEvent.event == "sql.validated")).payload = original
+    receipt = data(client.post(vote))
+    ticket = data(client.post("/api/v1/tickets/proj_dw/" + receipt["ticket_id"] + "/approve"))
+    assert ticket["verified_dialect"] == "Presto" and ticket["verified_sql"].startswith(
+        "【仅展示】"
+    )
+    assert LEFT in ticket["tables"] and "?" in ticket["verified_sql"]
+    assert "= 1" not in ticket["verified_sql"] and "ready_to_execute" not in ticket
+    key = receipt["ticket_id"]
+    ask = cli(client)
+
+    def read():
+        result = ask("search_knowledge", query=ticket["question"], zones=["TICKETS"])
+        assert not result["isError"], result
+        return result["structuredContent"]["similar_tickets"]
+
+    assert ticket["verified_sql"] and ticket["verified_sql"] != SQL
+    assert read() == [
+        dict(
+            ticket_id=key,
+            question=ticket["question"],
+            verified_sql=ticket["verified_sql"],
+            verified_dialect="Presto",
+        )
+    ]
+    request = dict(revision=1, ref=JOIN, report_sha256=digest, reason="质量复查发现重复键")
+    assert client.post(
+        QUEUE + "/items/" + proof["proposal_id"] + "/revoke-join", json=request
+    ).is_success
+    assert not read()

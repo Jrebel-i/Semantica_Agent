@@ -1027,3 +1027,53 @@ it('keeps correction fields on validation failure and does not assume a target',
   expect(screen.queryByText(/已登记纠错/)).toBeNull();
   expect(writes).toEqual([{message_id:'m1',reason:'原定义不准确',expected_definition:'排除退票'}]);
 });
+
+it('upvotes a completed turn once without sending content and restores its ticket status',async()=>{
+  const writes:unknown[]=[];
+  let ticket:{ticket_id:string;status:string}|undefined;
+  const user=start((url,method,body)=>{
+    if(method==='POST'){
+      writes.push([url.pathname+url.search,body]);
+      ticket={ticket_id:'T1',status:'pending'};
+      return ok(ticket);
+    }
+    return ok(url.pathname===root?page:{...item,runs:[{...completed,ticket}]});
+  });
+  const open=await screen.findByRole('button',{name:'口径'});
+  await user.click(open);
+  await user.dblClick(await screen.findByRole('button',{name:'点赞收录工单'}));
+  expect(await screen.findByText('已点赞 · T1 · 待审定')).toBeVisible();
+  expect(writes).toEqual([[root+'/s1/messages/m1/upvote-ticket?project_id=kb_gamma',null]]);
+  ticket={ticket_id:'T1',status:'approved'};
+  await user.click(screen.getByRole('button',{name:'口径'}));
+  expect(await screen.findByText('已点赞 · T1 · 已审定')).toBeVisible();
+  expect(screen.queryByRole('button',{name:'点赞收录工单'})).toBeNull();
+});
+
+it.each(['hitl.clarification','gap.reported','run.failed','run.cancelled'])('blocks ticket collection on %s',async event=>{
+  const status=event==='run.failed'?'failed':event==='run.cancelled'?'cancelled':'completed';
+  const events=[...evidence,frame(5,event,{gap_id:'g1'})];
+  if(status==='completed') events.push(frame(6,'run.completed'));
+  const user=start(url=>ok(url.pathname===root?page:{...item,runs:[{...active,status,events}]}));
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await screen.findByText('根据审定指标');
+  expect(screen.queryByRole('button',{name:'点赞收录工单'})).toBeNull();
+});
+
+it.each([true,false])('only offers collection for resolved non-evaluation turns (evaluation: %s)',async evaluation=>{
+  const run={...completed,is_evaluation:evaluation,resolved_clarification:'净额',events:[
+    ...evidence,frame(5,'hitl.clarification'),frame(6,'run.completed'),
+  ]};
+  const user=start((url,method)=>{
+    if(method==='POST') return new Response('',{status:422});
+    return ok(url.pathname===root?page:{...item,runs:[run]});
+  });
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await screen.findByText('根据审定指标');
+  if(evaluation) expect(screen.queryByText('点赞收录工单')).toBeNull();
+  else{
+    await user.click(screen.getByText('点赞收录工单'));
+    expect(await screen.findByText(/未通过收录检查/)).toBeVisible();
+    expect(screen.queryByText(/已点赞 ·/)).toBeNull();
+  }
+});

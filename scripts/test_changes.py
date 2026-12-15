@@ -20,7 +20,7 @@ BACKEND = {
     "projects": "projects project_pg postgres_projects pg_* migrations auth rbac build* retrieval*",
     "query": "sample_* query_* project_mcp pg_mcp join_proofs chat_sessions",
     "mcp": (
-        "feedback* query_* project_mcp mcp_metadata pg_mcp pg_retention service_accounts "
+        "ticket* feedback* query_* project_mcp mcp_metadata pg_mcp pg_retention service_accounts "
         "retrieval* build_sources spa_deeplinks"
     ),
     "retrieval": "project_mcp pg_* retrieval* build* snapshot_*",
@@ -45,7 +45,8 @@ BACKEND = {
         "multifile_revision_freeze zone_c_git_commit "
         "mapping_ledger build*"
     ),
-    "chat": "chat* personal_* model_gateway migrations",
+    "chat": "chat* ticket* feedback* personal_* model_gateway migrations",
+    "evaluation": "ticket* chat_runs chat_pg project_mcp pg_mcp query_plans migrations",
     "workspace": "chat* workspace personal_* model_gateway service_accounts credentials",
     "operations": "operations_* agent_runners_* personal_model_pool document_migration build*",
     "jobs": "jobs feedback* document_migration zone_c_git_commit system_events build*",
@@ -59,6 +60,7 @@ FRONTEND = {
     "zonea documents": "ZoneA DistillationMultifile",
     "zonec semantics mapping": "ZoneC MappingLedger DistillationGit semanticsApi",
     "distillation joinevidence feedback": "FeedbackPanel Distillation MappingLedger",
+    "ticket": "TicketFlow ChatSessionsFlow chatRun WorkbenchShell",
     "chat usechat useattachments": (
         "ChatSessionsFlow Personal WorkbenchShell chatRun sseParser "
         "apiClient"

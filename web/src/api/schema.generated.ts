@@ -677,6 +677,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/chat/sessions/{session_id}/messages/{message_id}/upvote-ticket": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Upvote */
+        post: operations["upvote_api_v1_chat_sessions__session_id__messages__message_id__upvote_ticket_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/chat/sessions/{session_id}/runs/{run_id}/events": {
         parameters: {
             query?: never;
@@ -2154,6 +2171,91 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/tickets/{project_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Tickets */
+        get: operations["list_tickets_api_v1_tickets__project_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/tickets/{project_id}/{ticket_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Remove Ticket */
+        delete: operations["remove_ticket_api_v1_tickets__project_id___ticket_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/tickets/{project_id}/{ticket_id}/approve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Approve Ticket */
+        post: operations["approve_ticket_api_v1_tickets__project_id___ticket_id__approve_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/tickets/{project_id}/{ticket_id}/promote-to-eval": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Promote Ticket */
+        post: operations["promote_ticket_api_v1_tickets__project_id___ticket_id__promote_to_eval_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/tickets/{project_id}/{ticket_id}/send-to-evolution": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Evolve Ticket */
+        post: operations["evolve_ticket_api_v1_tickets__project_id___ticket_id__send_to_evolution_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/healthz": {
         parameters: {
             query?: never;
@@ -2846,6 +2948,18 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[PaginatedData[TicketItem]] */
+        ApiEnvelope_PaginatedData_TicketItem__: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["PaginatedData_TicketItem_"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[PaginatedData[ZoneAMigrationTaskItem]] */
         ApiEnvelope_PaginatedData_ZoneAMigrationTaskItem__: {
             /** Code */
@@ -3163,6 +3277,30 @@ export interface components {
             /** Code */
             code: string;
             data?: components["schemas"]["SystemEventItem"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[TicketItem] */
+        ApiEnvelope_TicketItem_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["TicketItem"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[TicketReceipt] */
+        ApiEnvelope_TicketReceipt_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["TicketReceipt"] | null;
             /** Message */
             message: string;
             /** Request Id */
@@ -5854,6 +5992,19 @@ export interface components {
             /** Total Pages */
             total_pages: number;
         };
+        /** PaginatedData[TicketItem] */
+        PaginatedData_TicketItem_: {
+            /** Items */
+            items: components["schemas"]["TicketItem"][];
+            /** Page */
+            page: number;
+            /** Page Size */
+            page_size: number;
+            /** Total */
+            total: number;
+            /** Total Pages */
+            total_pages: number;
+        };
         /** PaginatedData[ZoneAMigrationTaskItem] */
         PaginatedData_ZoneAMigrationTaskItem_: {
             /** Items */
@@ -6805,8 +6956,15 @@ export interface components {
             content: string;
             /** Events */
             events: components["schemas"]["RunEvent"][];
+            /**
+             * Is Evaluation
+             * @default false
+             */
+            is_evaluation: boolean;
             /** Message Id */
             message_id: string;
+            /** Resolved Clarification */
+            resolved_clarification?: string | null;
             /** Run Id */
             run_id: string;
             /**
@@ -6814,6 +6972,7 @@ export interface components {
              * @enum {string}
              */
             status: "running" | "completed" | "cancelled" | "failed";
+            ticket?: components["schemas"]["TicketReceipt"] | null;
         };
         /** SampleInput */
         SampleInput: {
@@ -7402,6 +7561,53 @@ export interface components {
             severity: "info" | "warning" | "error";
             /** Title */
             title: string;
+        };
+        /** TicketItem */
+        TicketItem: {
+            /** Case Id */
+            case_id: string | null;
+            /** Clarification */
+            clarification: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Evolution Id */
+            evolution_id: string | null;
+            /** Project Id */
+            project_id: string;
+            /** Question */
+            question: string;
+            /** References */
+            references: string[];
+            /** Release Id */
+            release_id: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "pending" | "approved" | "removed";
+            /** Tables */
+            tables: string[];
+            /** Ticket Id */
+            ticket_id: string;
+            /** Verified Dialect */
+            verified_dialect: string | null;
+            /** Verified Sql */
+            verified_sql: string | null;
+            /** Voter */
+            voter: string;
+        };
+        /** TicketReceipt */
+        TicketReceipt: {
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "pending" | "approved" | "removed";
+            /** Ticket Id */
+            ticket_id: string;
         };
         /**
          * TriggerDtbPullInput
@@ -10667,6 +10873,40 @@ export interface operations {
             };
         };
     };
+    upvote_api_v1_chat_sessions__session_id__messages__message_id__upvote_ticket_post: {
+        parameters: {
+            query?: {
+                project_id?: string | null;
+            };
+            header?: never;
+            path: {
+                session_id: string;
+                message_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_TicketReceipt_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     replay_api_v1_chat_sessions__session_id__runs__run_id__events_get: {
         parameters: {
             query?: {
@@ -13599,6 +13839,170 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_VersionData_"];
+                };
+            };
+        };
+    };
+    list_tickets_api_v1_tickets__project_id__get: {
+        parameters: {
+            query?: {
+                page?: number;
+                page_size?: number;
+                keyword?: string;
+                status?: ("pending" | "approved" | "removed" | "in_eval" | "pending_eval") | null;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_PaginatedData_TicketItem__"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    remove_ticket_api_v1_tickets__project_id___ticket_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                ticket_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_TicketItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    approve_ticket_api_v1_tickets__project_id___ticket_id__approve_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                ticket_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_TicketItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    promote_ticket_api_v1_tickets__project_id___ticket_id__promote_to_eval_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                ticket_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_TicketItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    evolve_ticket_api_v1_tickets__project_id___ticket_id__send_to_evolution_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                ticket_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_TicketItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

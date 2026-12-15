@@ -8,6 +8,7 @@ from sqlalchemy import select
 
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory
+from semantica_agent.modules.evaluation.models import Ticket, TicketReceipt
 from semantica_agent.modules.iam.usecases import _as_utc, _utc_now
 
 from .models import ChatEvent, ChatRun, RunEvent, RunItem
@@ -44,9 +45,9 @@ def expire(db, run):
         append(db, run, "run.failed", code="RUN_INTERRUPTED")
 
 
-def find(db, sid, rid, *, lock=False):
+def find(db, sid, rid, *, lock=False, internal=False):
     run = db.get(ChatRun, rid, with_for_update=lock)
-    if not run or run.session_id != sid:
+    if not run or run.session_id != sid or (run.is_evaluation and not internal):
         raise AppError(status_code=404, code="CHAT_RUN_NOT_FOUND", message="轮次不存在")
     return run
 
@@ -74,6 +75,8 @@ def frames(db, run, after):
 
 def item(db, run, events=None):
     return RunItem(
+        resolved_clarification=run.resolved_clarification,
+        is_evaluation=run.is_evaluation,
         client_request_id=run.client_request_id,
         run_id=run.run_id,
         message_id=run.message_id,
@@ -93,7 +96,7 @@ def history(db, sid):
         expire(db, active)
     runs = db.scalars(
         select(ChatRun)
-        .where(ChatRun.session_id == sid)
+        .where(ChatRun.session_id == sid, ChatRun.is_evaluation.is_(False))
         .order_by(ChatRun.created_at, ChatRun.run_id)
     ).all()
     if not runs:
@@ -103,12 +106,28 @@ def history(db, sid):
     for e in db.scalars(
         select(ChatEvent)
         .join(ChatRun)
-        .where(ChatRun.session_id == sid)
+        .where(ChatRun.session_id == sid, ChatRun.is_evaluation.is_(False))
         .order_by(ChatEvent.run_id, ChatEvent.seq)
     ):
         if e.seq <= cursors.get(e.run_id, 0):
             grouped[e.run_id].append(RunEvent(event=e.event, data=e.payload))
-    return [item(db, r, grouped[r.run_id]) for r in runs]
+    receipts = {
+        t.message_id: TicketReceipt.model_validate(t)
+        for t in db.scalars(
+            select(Ticket)
+            .join(ChatRun, ChatRun.message_id == Ticket.message_id)
+            .where(
+                ChatRun.session_id == sid,
+                ChatRun.is_evaluation.is_(False),
+                Ticket.project_id == ChatRun.project_id,
+                Ticket.voter_id == ChatRun.user_id,
+            )
+        )
+    }
+    result = [item(db, r, grouped[r.run_id]) for r in runs]
+    for row in result:
+        row.ticket = receipts.get(row.message_id)
+    return result
 
 
 def subscribe(request, sid, rid, pid, after, authorize):

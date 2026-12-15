@@ -89,6 +89,7 @@ def test_archived_answer_pins_release_until_deletion(stores, sandbox_pg, monkeyp
             assert frames[0]["backend"] == "postgresql" and frames[0]["release_id"] == old
             assert frames[2]["citations"][0]["ref"].startswith("concept:")
             assert frames[-2]["delta"] == "安卓原生客户端"
+            _check_ticket_scope(client, reader, pid, old, path, frames[0]["message_id"])
             snapshot = dict(
                 message_id=frames[0]["message_id"],
                 question_summary="客户端口径",
@@ -114,3 +115,69 @@ def test_archived_answer_pins_release_until_deletion(stores, sandbox_pg, monkeyp
     data(client.delete(path))
     assert client.get(url).status_code == 404
     assert retire_release(builder, owner, pid, old, retain_for=age)
+
+
+def _check_ticket_scope(client, reader, pid, release_id, path, message_id):
+    import pytest
+    from sqlalchemy import select, update
+    from sqlalchemy.exc import DBAPIError
+    from test_project_mcp import account, call, initialize
+
+    from semantica_agent.modules.evaluation.models import Recall, bind_recall
+
+    url = "/mcp/" + pid
+    h = initialize(client, account(client, project=pid)[0], url)
+
+    def examples():
+        return call(client, h, url=url, query="安卓端", zones=["TICKETS"])["structuredContent"][
+            "similar_tickets"
+        ]
+
+    def vote():
+        return data(client.post(path + "/messages/" + message_id + "/upvote-ticket"))["ticket_id"]
+
+    with ThreadPoolExecutor(2) as pool:
+        pending = [pool.submit(vote) for _ in range(2)]
+        first, second = [task.result() for task in pending]
+    assert first == second and not examples()
+    endpoint = "/api/v1/tickets/" + pid + "/" + first
+    assert data(client.post(endpoint + "/approve"))["status"] == "approved"
+    assert [t["ticket_id"] for t in examples()] == [first]
+    with Session(reader) as db:
+        assert not db.scalar(select(Recall))
+        for other in (
+            ("other", release_id, "postgresql"),
+            (pid, "old", "postgresql"),
+            (pid, release_id, "legacy"),
+        ):
+            bind_recall(db, *other)
+            assert not db.scalar(select(Recall))
+        bind_recall(db, pid, release_id, "postgresql")
+        assert db.scalar(select(Recall)).ticket_id == first
+        with pytest.raises(DBAPIError):
+            db.execute(update(Recall).values(project_id="other"))
+    data(client.delete(endpoint))
+    assert not examples()
+    assert client.delete(url, headers=h).is_success
+
+
+def test_ticket_policy_drift_fails_closed(stores, sandbox_pg):
+    import pytest
+    from sqlalchemy import text
+
+    from semantica_agent.core.errors import AppError
+    from semantica_agent.modules.evaluation.models import bind_recall
+
+    pid, _, reader, _ = stores
+    admin = sandbox_pg[1]
+    with admin.begin() as db:
+        old = db.scalar(text("SELECT with_check FROM pg_policies WHERE tablename='ticket_recall'"))
+        db.execute(text("ALTER POLICY ticket_scope ON public.ticket_recall WITH CHECK (true)"))
+    try:
+        with Session(reader) as db, pytest.raises(AppError, match="工单隔离"):
+            bind_recall(db, pid, "version", "postgresql")
+    finally:
+        with admin.begin() as db:
+            db.exec_driver_sql(
+                f"ALTER POLICY ticket_scope ON public.ticket_recall WITH CHECK ({old})"
+            )
