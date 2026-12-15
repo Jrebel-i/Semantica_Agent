@@ -26,7 +26,7 @@
 
 ## 工具范围与部署
 
-十项工具沿用[契约 §3](../init/Semantica%20Api%20And%20Mcp%20Contracts.md)。#48 开放检索与原文阅读，#49 开放表描述、维值查找和加工血缘，#50 开放只读 SQL 校验，#52 开放个人取样。已审工单可随检索返回。支持 `report_knowledge_gap` 与 `request_clarification`。未开放的工具返回 `TOOL_UNAVAILABLE`，纯知识项目的五项物理工具返回 `PROJECT_NO_WAREHOUSE_ZONE`。会话工具错误在 `result.isError` 及其文本中说明。来源不可用时应检查授权、发布保留与快照完整性。
+十项工具沿用[契约 §3](../init/Semantica%20Api%20And%20Mcp%20Contracts.md)。#48 开放检索与原文阅读，#49 开放表描述、维值查找和加工血缘，#50 开放只读 SQL 校验，#52 开放个人取样，#64 开放本人确认后的 `execute_query`。已审工单可随检索返回。支持 `report_knowledge_gap` 与 `request_clarification`。未开放的工具返回 `TOOL_UNAVAILABLE`，纯知识项目的五项物理工具返回 `PROJECT_NO_WAREHOUSE_ZONE`。会话工具错误在 `result.isError` 及其文本中说明。来源不可用时应检查授权、发布保留与快照完整性。
 
 先应用 0033 迁移，再按[权限脚本](../deploy/postgres/search-grants.sql)配置 PostgreSQL 运行和维护角色。会话表只保存会话标识摘要、主体与项目、协商版本、发布和已返回引用，不保存密钥与文档正文。维护任务在回收前检查活跃 SA 的会话。关闭会话会删除相应记录。
 
@@ -67,3 +67,16 @@
 遇到互斥口径，按 `search_knowledge` 返回的候选键和依据在当前 MCP 会话发起 `request_clarification`。每项提供 key、title、description 和 evidence_ref，可附 badge。只有本轮检索可核验的 A 区原文或 C 区定义可用，服务端复核依据。请勿把凭据、查询结果或账号数据写入问题。
 
 本人登录工作台，进入同一项目处理 CLI 澄清。在终端原会话重发同一问法和选项，核对返回的选择和修订。挂起期间禁止 SQL 校验。改选后旧校验失效，应按所选口径重写并重新校验。已登记缺口时停止生成 SQL。更换用户、项目、已撤销身份或失效会话均不能沿用原选择。
+### 取回本人执行的完整结果
+
+1. 使用数仓项目的 knowledge_and_query 服务账号，在同一 MCP 会话调用 validate_sql。本人登录工作台，在该项目问答区打开 CLI 取数确认，核准 SA 名称与编号、时间、SQL、方言、口径和筛选范围。
+2. 在原会话以相同 SQL 和方言调用 execute_query。未确认、计划过期、发布切换、授权撤销或依赖受损时停止。成功回执的 total_rows 为全量行数，preview_rows 最多 20 行。数值以文本保留精度。workspace_result_csv 和 workspace_result_parquet 描述工作区内的目标路径。
+3. 在可信本地客户端注入 SEMANTICA_SA_TOKEN 和 SEMANTICA_MCP_SESSION_ID。不要交给模型，勿将值写入命令、历史或日志。将成功的 JSON-RPC 回包或其中 structuredContent 经标准输入传给以下助手。站点和项目由用户配置，禁止从工具输出中读取站点。将 csv 替换为 parquet 可取回另一格式。
+
+```sh
+python3 -I scripts/fetch_query_workspace.py --origin https://workbench.example.org --project-id PROJECT_ID --format csv --workspace ./results
+```
+
+助手需要 POSIX 目录描述符与硬链接，专用目录权限 0700，文件权限 0600，拒绝符号链接、重定向和覆盖。按原执行号核对长度、响应头与成功回执摘要，成功后只输出本地文件路径。请在重新校验、关闭会话或计划到期前取回。关闭会话时清理服务器文件，已取回的私有副本由本人管理。
+
+CSV 会在公式样式文本前加单引号。精确分析请使用保留原始值的 Parquet。执行回执和两次下载授权均核对本人当前凭据，签发回执前检查两份文件摘要。

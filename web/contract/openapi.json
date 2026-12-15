@@ -1057,6 +1057,94 @@
         "title": "ApiEnvelope[CliCard]",
         "type": "object"
       },
+      "ApiEnvelope_CliPlan_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CliPlan"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[CliPlan]",
+        "type": "object"
+      },
+      "ApiEnvelope_CliPlans_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CliPlans"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[CliPlans]",
+        "type": "object"
+      },
       "ApiEnvelope_CreateServiceAccountData_": {
         "properties": {
           "code": {
@@ -6600,6 +6688,72 @@
           "evidence_ref"
         ],
         "title": "CliOption",
+        "type": "object"
+      },
+      "CliPlan": {
+        "properties": {
+          "confirmed": {
+            "title": "Confirmed",
+            "type": "boolean"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "plan_id": {
+            "title": "Plan Id",
+            "type": "string"
+          },
+          "plan_summary": {
+            "additionalProperties": true,
+            "title": "Plan Summary",
+            "type": "object"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "sa_id": {
+            "title": "Sa Id",
+            "type": "string"
+          },
+          "sa_name": {
+            "title": "Sa Name",
+            "type": "string"
+          },
+          "sql": {
+            "title": "Sql",
+            "type": "string"
+          }
+        },
+        "required": [
+          "plan_id",
+          "project_id",
+          "sa_id",
+          "sa_name",
+          "created_at",
+          "sql",
+          "plan_summary",
+          "confirmed"
+        ],
+        "title": "CliPlan",
+        "type": "object"
+      },
+      "CliPlans": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/CliPlan"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "CliPlans",
         "type": "object"
       },
       "CliResolution": {
@@ -23752,6 +23906,109 @@
         ]
       }
     },
+    "/api/v1/chat/plans": {
+      "get": {
+        "operationId": "listing_api_v1_chat_plans_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_CliPlans_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Listing",
+        "tags": [
+          "chat"
+        ]
+      }
+    },
+    "/api/v1/chat/plans/{plan_id}/confirm": {
+      "post": {
+        "operationId": "confirm_api_v1_chat_plans__plan_id__confirm_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "plan_id",
+            "required": true,
+            "schema": {
+              "title": "Plan Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Confirmation"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_CliPlan_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Confirm",
+        "tags": [
+          "chat"
+        ]
+      }
+    },
     "/api/v1/chat/queries/{query_exec_id}/export": {
       "get": {
         "operationId": "export_query_api_v1_chat_queries__query_exec_id__export_get",
@@ -23817,6 +24074,68 @@
           }
         },
         "summary": "Export Query",
+        "tags": [
+          "chat"
+        ]
+      }
+    },
+    "/api/v1/chat/queries/{query_exec_id}/workspace": {
+      "get": {
+        "operationId": "workspace_api_v1_chat_queries__query_exec_id__workspace_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "query_exec_id",
+            "required": true,
+            "schema": {
+              "title": "Query Exec Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "format",
+            "required": true,
+            "schema": {
+              "enum": [
+                "csv",
+                "parquet"
+              ],
+              "title": "Format",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Workspace",
         "tags": [
           "chat"
         ]

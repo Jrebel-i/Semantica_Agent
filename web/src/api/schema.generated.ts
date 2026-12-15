@@ -588,6 +588,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/chat/plans": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Listing */
+        get: operations["listing_api_v1_chat_plans_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/chat/plans/{plan_id}/confirm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Confirm */
+        post: operations["confirm_api_v1_chat_plans__plan_id__confirm_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/chat/queries/{query_exec_id}/export": {
         parameters: {
             query?: never;
@@ -597,6 +631,23 @@ export interface paths {
         };
         /** Export Query */
         get: operations["export_query_api_v1_chat_queries__query_exec_id__export_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/chat/queries/{query_exec_id}/workspace": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Workspace */
+        get: operations["workspace_api_v1_chat_queries__query_exec_id__workspace_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2937,6 +2988,30 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[CliPlan] */
+        ApiEnvelope_CliPlan_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["CliPlan"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[CliPlans] */
+        ApiEnvelope_CliPlans_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["CliPlans"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[CreateServiceAccountData] */
         ApiEnvelope_CreateServiceAccountData_: {
             /** Code */
@@ -4530,6 +4605,35 @@ export interface components {
             key: string;
             /** Title */
             title: string;
+        };
+        /** CliPlan */
+        CliPlan: {
+            /** Confirmed */
+            confirmed: boolean;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Plan Id */
+            plan_id: string;
+            /** Plan Summary */
+            plan_summary: {
+                [key: string]: unknown;
+            };
+            /** Project Id */
+            project_id: string;
+            /** Sa Id */
+            sa_id: string;
+            /** Sa Name */
+            sa_name: string;
+            /** Sql */
+            sql: string;
+        };
+        /** CliPlans */
+        CliPlans: {
+            /** Items */
+            items: components["schemas"]["CliPlan"][];
         };
         /** CliResolution */
         CliResolution: {
@@ -11470,11 +11574,113 @@ export interface operations {
             };
         };
     };
+    listing_api_v1_chat_plans_get: {
+        parameters: {
+            query: {
+                project_id: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_CliPlans_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    confirm_api_v1_chat_plans__plan_id__confirm_post: {
+        parameters: {
+            query: {
+                project_id: string;
+            };
+            header?: never;
+            path: {
+                plan_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Confirmation"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_CliPlan_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     export_query_api_v1_chat_queries__query_exec_id__export_get: {
         parameters: {
             query: {
                 format: "csv" | "json" | "xlsx";
                 project_id?: string | null;
+            };
+            header?: never;
+            path: {
+                query_exec_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    workspace_api_v1_chat_queries__query_exec_id__workspace_get: {
+        parameters: {
+            query: {
+                project_id: string;
+                format: "csv" | "parquet";
             };
             header?: never;
             path: {

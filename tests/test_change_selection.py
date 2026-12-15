@@ -214,3 +214,14 @@ def test_personal_result_files_cover_gateway_preview_and_ownership():
     assert {"tests/test_query_results.py", "tests/test_result_input.py",
             "tests/test_query_worker.py"} <= plan.backend
     assert {"src/components/QueryCard.test.tsx","src/lib/queryPreview.test.ts"} <= plan.web
+
+
+def test_cli_execution_selects_plans_mcp_and_browser():
+    plan = select_tests([
+        "backend/src/semantica_agent/modules/query/cli_execution.py",
+        "web/src/components/CliPlans.tsx",
+    ])
+    assert plan.contract and plan.parallel
+    assert {"tests/test_cli_execution.py","tests/test_query_plans.py",
+            "tests/test_project_mcp.py","tests/test_query_worker.py"} <= plan.backend
+    assert "src/components/QueryCard.test.tsx" in plan.web

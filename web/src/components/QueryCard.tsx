@@ -10,7 +10,7 @@ const control='rounded-lg border border-[var(--line)] px-3 py-2 hover:bg-[var(--
 const sqlStyle='whitespace-pre-wrap rounded-lg bg-[var(--paper)] p-3 text-[13px]';
 type Props={archived:boolean;source:NonNullable<Turn['sql']>; release?:string; messageId:string; bound:boolean; readOnly:boolean};
 
-function Scope({summary:s}:{summary:PlanSummary}){
+export function QueryScope({summary:s}:{summary:PlanSummary}){
   return <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 [&>dt]:text-[var(--muted)]">
     <dt>时间条件</dt><dd>{s.time_filters.join('、') || '未指定'}</dd>
     <dt>业务过滤</dt><dd>{s.filters.join('、') || '无'}</dd>
@@ -63,7 +63,7 @@ function MessageQuery({source,bound,release,readOnly,path,projectId,archived}:Pr
   return <section className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--tint)] p-3">
     <h3 ref={heading} tabIndex={-1} className="font-medium">只读取数 · {editing?engine:dialect}</h3>
     {changed && <p role="status">发布、映射或引用已变化，请对照原回答（{release}）重新核对。</p>}
-    {!editing && summary && <Scope summary={summary}/>}
+    {!editing && summary && <QueryScope summary={summary}/>}
     {editing ? <>
       <p>重新校验将废止旧计划。请保留原问题的业务过滤条件。</p>
       <select aria-label="校验引擎" disabled={blocked} className={control+' bg-[var(--paper)]'} value={engine} onChange={e=>setEngine(e.target.value)}>
@@ -77,7 +77,7 @@ function MessageQuery({source,bound,release,readOnly,path,projectId,archived}:Pr
     </details>}
     {(changed || sql!==source.text) && <details>
       <summary className="cursor-pointer">原回答的 SQL 与口径</summary>
-      {original && <Scope summary={original}/>}
+      {original && <QueryScope summary={original}/>}
       <pre className={sqlStyle}>{source.text}</pre>
     </details>}
     <div className="flex flex-wrap gap-2">
@@ -104,7 +104,7 @@ function MessageQuery({source,bound,release,readOnly,path,projectId,archived}:Pr
       projectId={projectId} archived={archived} latest={i===0}/>)}
     <AccessibleModal open={review} title="核对只读取数计划" maxWidthClass="max-w-2xl" onClose={()=>setReview(false)}>
       {summary && <div className="space-y-3">
-        <Scope summary={summary}/>
+        <QueryScope summary={summary}/>
         <pre className={sqlStyle}>{sql}</pre>
         <p>仅授权使用本人凭据执行这个版本一次。</p>
         {expired && <p role="alert">计划已过期，请关闭后重新校验。</p>}

@@ -34,6 +34,7 @@ async function open(query:(path:string,body:unknown)=>Response|Promise<Response>
   const events=[frame(1,'session.ready',{release_id:'rel1'}),frame(2,'sql.validated',{sql,dialect:'Presto',ready_to_execute:true,
     checks:{syntax_readonly:pass,catalog_schema:pass,partition_filter:pass},plan_summary:summary}),frame(3,'run.completed')];
   vi.stubGlobal('fetch',vi.fn(async(path:string,init?:RequestInit)=>{
+    if(path.startsWith('/api/v1/chat/plans')) return query(path,init?.body?JSON.parse(String(init.body)):null);
     if(path.startsWith('/api/v1/chat/queries/')) return query(path,init);
     if(path.startsWith(msg)) return query(path.slice(msg.length),init?.body?JSON.parse(String(init.body)):null);
     if(path.endsWith('/auth/session')) return response({session_id:'login',user:{user_id:'u',display_name:'成员',status:'active',permissions},
@@ -367,4 +368,101 @@ it.each(['project','session'] as const)('limits historical export when the %s is
     expect(screen.getByText(/项目已归档，无法下载/)).toBeVisible();
     expect(screen.queryByText('下载 CSV')).toBeNull();
   }else expect(screen.getByText('下载 CSV')).toBeEnabled();
+});
+
+const cliPath='/api/v1/chat/plans';
+const cliPlan={plan_id:'v1',sa_id:'sa_a',sa_name:'分析助手',project_id:'proj_dw',created_at:'2026-01-01T12:00:00Z',sql,
+  plan_summary:summary,confirmed:false};
+const otherPlan={...cliPlan,plan_id:'v2',sa_id:'sa_b',plan_summary:{...summary,version:'v2',dialect:'Doris'}};
+async function cli(request:(path:string,body:unknown)=>Response|Promise<Response>,bound=true){
+  const user=await open((path,body)=>path.startsWith(cliPath)?request(path,body):response({plan,executions:[]}),bound);
+  await user.click(screen.getByRole('button',{name:'确认 CLI 取数'}));
+  return {user,dialog:within(await screen.findByRole('dialog'))};
+}
+it('authorizes only the inspected CLI plan for one SA and dialect in this project',async()=>{
+  const calls:unknown[]=[];
+  const {user,dialog}=await cli((path,body)=>{
+    calls.push([path,body]);
+    return response(body?{...otherPlan,confirmed:true}:{items:[cliPlan,otherPlan]});
+  });
+  await user.click(await dialog.findByText(/sa_b/));
+  expect(dialog.getByText(/proj_dw/)).toBeVisible();
+  expect(dialog.getByText(sql)).toBeVisible();
+  expect(dialog.getByText(/Doris · SQL/)).toBeVisible();
+  expect(dialog.getByText('metric:销售')).toBeVisible();
+  expect(dialog.getByText("dt = '2025-01-01'")).toBeVisible();
+  await user.click(dialog.getByRole('button',{name:'仅授权此计划一次'}));
+  expect(await dialog.findByText(/已授权，请返回原 CLI 会话/)).toBeVisible();
+  expect(dialog.queryByText('仅授权此计划一次')).toBeNull();
+  expect(calls).toEqual([[cliPath+'?project_id=proj_dw',null],
+    [cliPath+'/v2/confirm?project_id=proj_dw',{version:'v2',sha256:summary.sha256}]]);
+});
+
+it.each([
+  {...cliPlan,project_id:'other'},
+  {...cliPlan,plan_id:'other'},
+  {...cliPlan,plan_summary:{...summary,sha256:''}},
+  {...cliPlan,sql:''},
+  {...cliPlan,confirmed:null},
+])('does not disclose or authorize a mismatched CLI plan %#',async bad=>{
+  const {dialog}=await cli(()=>response({items:[bad]}));
+  expect(await dialog.findByRole('alert')).toHaveTextContent('计划信息异常');
+  expect(dialog.queryByText(/sa_a/)).toBeNull();
+});
+
+it.each([
+  [409,'计划已失效'],
+  [403,'无权访问'],
+  [412,'个人只读'],
+  [503,'暂时无法确认'],
+])('withdraws CLI authorization controls on %i and reconciles before retry',async(status,hint)=>{
+  let attempted=false;
+  const {user,dialog}=await cli((_,body)=>{
+    if(!body) return response({items:attempted?[]:[cliPlan]});
+    attempted=true;
+    return response(null,status,'REJECTED');
+  });
+  await user.click(await dialog.findByText(/sa_a/));
+  await user.click(dialog.getByText('仅授权此计划一次'));
+  expect(await dialog.findByRole('alert')).toHaveTextContent(String(hint));
+  expect(dialog.queryByText(sql)).toBeNull();
+  await user.click(dialog.getByText('重新加载'));
+  expect(await dialog.findByText('暂无 CLI 取数计划。')).toBeVisible();
+});
+
+it.each([
+  [false,cliPlan,'请绑定个人只读'],
+  [true,{...cliPlan,plan_summary:{...summary,expires_at:1}},'已过期'],
+  [true,{...cliPlan,confirmed:true},'已授权，请返回'],
+] as const)('keeps CLI plan readable but blocks confirmation %#',async(bound,item,hint)=>{
+  const {user,dialog}=await cli(()=>response({items:[item]}),bound);
+  await user.click(await dialog.findByText(/sa_a/));
+  expect(dialog.getByText(sql)).toBeVisible();
+  expect(dialog.getByRole('status')).toHaveTextContent(hint);
+  expect(dialog.queryByText('仅授权此计划一次')).toBeNull();
+});
+
+it.each([{sa_id:'sa_b'},{sql:'SELECT 1'},{plan_summary:{...summary,selected_refs:['metric:其他']}},
+  {plan_summary:{...summary,dialect:'Doris'}}])('never accepts a CLI receipt with changed scope %#',async changed=>{
+  const {user,dialog}=await cli((_,body)=>response(body?{...cliPlan,...changed,confirmed:true}:{items:[cliPlan]}));
+  await user.click(await dialog.findByText(/sa_a/));
+  await user.click(dialog.getByText('仅授权此计划一次'));
+  expect(await dialog.findByRole('alert')).toHaveTextContent('计划信息异常');
+  expect(dialog.queryByText(/已授权/)).toBeNull();
+});
+
+it('dismisses late CLI confirmations after closing and reopening the list',async()=>{
+  let finish!:(value:Response)=>void;
+  const pending=new Promise<Response>(resolve=>{finish=resolve;});
+  let reads=0;
+  const {user,dialog}=await cli((_,body)=>body?pending:response({items:reads++?[otherPlan]:[cliPlan]}));
+  await user.click(await dialog.findByText(/sa_a/));
+  await user.click(dialog.getByText('仅授权此计划一次'));
+  expect(dialog.getByText('仅授权此计划一次')).toBeDisabled();
+  await user.keyboard('{Escape}');
+  await user.click(screen.getByRole('button',{name:'确认 CLI 取数'}));
+  await screen.findByText(/sa_b/);
+  await act(async()=>finish(response({...cliPlan,confirmed:true})));
+  expect(screen.getByText(/sa_b/)).toBeVisible();
+  expect(screen.queryByText(/已授权/)).toBeNull();
 });

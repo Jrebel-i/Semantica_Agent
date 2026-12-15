@@ -146,6 +146,11 @@ def _authorize_poll(state, db, row):
     if not plan or (plan.user_id, plan.project_id) != (row.user_id, row.project_id):
         raise plans.stale()
     plans.require_active(db, plan)
+    if plan.mcp_session:
+        from .cli_plans import check_grant
+
+        check_grant(db, plan, row)
+        plans.verify_submission(db, state.settings, plan)
     return _credential(state, row)
 
 

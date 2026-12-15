@@ -270,7 +270,7 @@
   },
   {
     "name": "execute_query",
-    "description": "两步确认只读取数与全量结果文件落盘（当前不可用）",
+    "description": "本人工作台确认后，在原会话执行同一只读 SQL 并核验完整结果",
     "inputSchema": {
       "type": "object",
       "required": [

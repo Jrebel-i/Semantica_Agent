@@ -164,7 +164,13 @@ def active_plan(db, row):
     from semantica_agent.modules.projects.models import Project
 
     db.get(Project, row.project_id, with_for_update=True)
-    plan = _owned_plan(db, row.user_id, row.slot, row.project_id, lock=True)
+    plan = db.get(QueryPlan, row.slot, with_for_update=True)
+    if plan and plan.mcp_session:
+        from .cli_plans import check_grant
+
+        check_grant(db, plan, row)
+    else:
+        plan = _owned_plan(db, row.user_id, row.slot, row.project_id, lock=True)
     require_active(db, plan)
     if (
         not plan.validation
@@ -253,50 +259,49 @@ def confirm(state, actor, sid, mid, pid, payload):
         live = _owned_plan(db, uid, slot, pid, lock=True)
         if prior := _prior(db, live, payload):
             return prior
-        now = _utc_now()
-        row = Execution(
-            query_exec_id=uuid4().hex,
-            slot=slot,
-            user_id=uid,
-            project_id=plan.project_id,
-            version=payload.version,
-            validation=plan.validation,
-            status="queued",
-            credential_digest=marker,
-            created_at=now,
-            updated_at=now,
-        )
-        active_plan(db, row)
-        job = submit_job_in_session(
-            db,
-            SubmitJobInput(
-                project_id=row.project_id,
-                kind="query.execute",
-                dedupe_key=row.version,
-                payload={"query_exec_id": row.query_exec_id},
-            ),
-            user_id=uid,
-        )
-        row.job_id = job.job_id
-        db.add(row)
-        audit(db, row, "confirm", "authorized")
-        return _view(row)
+        return _view(enqueue(db, live, marker))
 
 
-def check_session_deletion(db, sid):
+def enqueue(db, plan, marker):
+    uid = plan.user_id
+    now = _utc_now()
+    row = Execution(
+        query_exec_id=uuid4().hex,
+        slot=plan.slot,
+        user_id=uid,
+        project_id=plan.project_id,
+        version=plan.validation["version"],
+        validation=plan.validation,
+        status="queued",
+        credential_digest=marker,
+        created_at=now,
+        updated_at=now,
+    )
+    active_plan(db, row)
+    job = submit_job_in_session(
+        db,
+        SubmitJobInput(
+            project_id=row.project_id,
+            kind="query.execute",
+            dedupe_key=row.version,
+            payload={"query_exec_id": row.query_exec_id},
+        ),
+        user_id=uid,
+    )
+    row.job_id = job.job_id
+    db.add(row)
+    audit(db, row, "confirm", "authorized")
+    return row
+
+
+def check_session_deletion(db, sid, *, cli=False):
     """Serialize against confirmation before cascading the session's plan slots."""
+    bound = QueryPlan.mcp_session if cli else QueryPlan.chat_session
     if db.get_bind().dialect.name == "sqlite":
-        db.execute(
-            update(QueryPlan)
-            .where(QueryPlan.chat_session == sid)
-            .values(revision=QueryPlan.revision)
-        )
+        db.execute(update(QueryPlan).where(bound == sid).values(revision=QueryPlan.revision))
     slots = list(
         db.scalars(
-            select(QueryPlan.slot)
-            .where(QueryPlan.chat_session == sid)
-            .order_by(QueryPlan.slot)
-            .with_for_update()
+            select(QueryPlan.slot).where(bound == sid).order_by(QueryPlan.slot).with_for_update()
         )
     )
     if slots and db.scalar(

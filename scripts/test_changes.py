@@ -18,9 +18,9 @@ WEB = ROOT / "web"
 # Include consumers with behavior that a direct import graph would miss (HTTP, jobs, etc.).
 BACKEND = {
     "projects": "projects project_pg postgres_projects pg_* migrations auth rbac build* retrieval*",
-    "query": "result_input confirmation_scope jobs sql_history eval_gold cli_clarifications chat_clarifications chat_choices sample_* query_* project_mcp pg_mcp join_proofs chat_sessions",
+    "query": "cli_execution* result_input confirmation_scope jobs sql_history eval_gold cli_clarifications chat_clarifications chat_choices sample_* query_* project_mcp pg_mcp join_proofs chat_sessions",
     "mcp": (
-        "cli_clarifications chat_clarifications chat_choices ticket* feedback* query_* project_mcp mcp_metadata pg_mcp pg_retention service_accounts "
+        "cli_execution* cli_clarifications chat_clarifications chat_choices ticket* feedback* query_* project_mcp mcp_metadata pg_mcp pg_retention service_accounts "
         "retrieval* build_sources spa_deeplinks"
     ),
     "retrieval": "project_mcp pg_* retrieval* build* snapshot_*",
@@ -61,7 +61,7 @@ FRONTEND = {
     "zonec semantics mapping": "ZoneC MappingLedger DistillationGit semanticsApi",
     "distillation joinevidence feedback reviewbatch reviewregenerate alignmentreview": "ReviewBatch FeedbackPanel FeedbackScan feedbackScan Distillation MappingLedger",
     "case goldform ticket": "CasePanel caseGold TicketFlow ChatSessionsFlow chatRun WorkbenchShell",
-    "query usemessagequery chat usechat useattachments clarification cliclarification": (
+    "cliplans query usemessagequery chat usechat useattachments clarification cliclarification": (
         "QueryCard queryPlan queryPreview ChatSessionsFlow Personal WorkbenchShell chatRun sseParser "
         "apiClient"
     ),
@@ -123,7 +123,7 @@ def select_tests(paths):
                         str(f.relative_to(BACK))
                         for f in (BACK / "tests").glob(f"test_{pattern}.py")
                     )
-            if path.name in {"router.py", "scans.py", "app.py", "openapi_export.py"} or path.name.endswith("_router.py"):
+            if path.name in {"router.py", "cli_plans.py", "cli_execution.py", "result_export.py", "scans.py", "app.py", "openapi_export.py"} or path.name.endswith("_router.py"):
                 plan.contract = True
                 if module in {"query", "mcp"}:
                     plan.web.update({

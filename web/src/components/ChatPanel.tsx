@@ -1,3 +1,4 @@
+import {CliPlans} from './CliPlans';
 import {CliClarifications} from './CliClarifications';
 import {OwnerShares, SharedConversation, SummaryText} from './ChatShares';
 import {ChatTranscript} from './ChatTranscript';
@@ -106,6 +107,7 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h2 ref={title} tabIndex={-1} className="min-w-0 break-all text-[17px] font-semibold">{current?.title ?? '新会话'}</h2>
       {project.status==='active' && <CliClarifications key={projectId} projectId={projectId}/>}
+      {warehouse && project.status==='active' && <CliPlans key={'plans:'+projectId} projectId={projectId} bound={!!session.credential_status?.dtb_dev_key_bound}/>}
       {canConfigure && <Link className={control} to={buildWorkbenchPath({projectId, view:'settings'})}>问数设置</Link>}
     </div>
     {current && project.status === 'active' && (

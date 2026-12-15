@@ -43,6 +43,15 @@ def checksum(stream):
     return value
 
 
+def csv_cell(value):
+    if isinstance(value, str) and (
+        value.lstrip().startswith(("=", "+", "-", "@", "＝", "＋", "－", "＠"))
+        or value.startswith(("\r", "\n", "\t"))
+    ):
+        return "'" + value
+    return value
+
+
 def as_text(row):
     return {k: None if v is None else str(v) for k, v in row.items()}
 
@@ -97,8 +106,8 @@ def publish_batches(settings, key, columns, schema, batches, total, token=None):
             (folder / "data.csv").open("x", encoding="utf-8", newline="") as out,
             pq.ParquetWriter(folder / "data.parquet", schema) as writer,
         ):
-            csv_out = csv.DictWriter(out, fieldnames=columns)
-            csv_out.writeheader()
+            csv_out = csv.writer(out)
+            csv_out.writerow(map(csv_cell, columns))
             for batch in batches:
                 table = pa.Table.from_pylist(batch, schema=schema)
                 canonical = table.to_pylist()
@@ -106,11 +115,17 @@ def publish_batches(settings, key, columns, schema, batches, total, token=None):
                     raise invalid()
                 writer.write_table(table)
                 preview.extend(as_text(r) for r in canonical[: 20 - len(preview)])
-                csv_out.writerows(canonical)
+                csv_out.writerows([csv_cell(r[c]) for c in columns] for r in canonical)
         with pq.ParquetFile(folder / "data.parquet") as file:
             if file.metadata.num_rows != total or file.schema_arrow != schema:
                 raise invalid()
-        manifest = dict(token=token, columns=columns, preview=preview, rows=total)
+        manifest = dict(
+            token=token,
+            columns=columns,
+            preview=preview,
+            rows=total,
+            types=[str(f.type) for f in schema],
+        )
         for fmt in ("csv", "parquet"):
             with (folder / f"data.{fmt}").open("rb") as stream:
                 manifest[fmt] = checksum(stream)

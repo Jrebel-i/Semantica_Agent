@@ -175,8 +175,20 @@ def dispatch(request, raw, actor):
         if request.method == "GET":
             return Response(status_code=405, headers={"Allow": "POST, DELETE"})
         if request.method == "DELETE":
+            from semantica_agent.modules.query.execution import check_session_deletion
+            from semantica_agent.modules.query.result_export import cleanup
+
+            # Match search and clarification writes: session precedes the plan slot.
+            context = session.get(
+                McpSession, context.session_hash, with_for_update=True, populate_existing=True
+            )
+            if not context:
+                return error(-32001, "Session not found", 404, rid)
+            files = check_session_deletion(session, context.session_hash, cli=True)
             session.delete(context)
             session.commit()
+            if files:
+                cleanup(request.app.state.engine, request.app.state.settings, files)
             return Response(status_code=204)
         if rid is None:
             if method == "notifications/initialized":
@@ -231,6 +243,19 @@ def call_tool(request, session, context, actor, rid, params):
         or (name == "lookup_dim_values" and ("table_fqn" in args or "column_name" in args))
     ):
         return tool_result(rid, "PROJECT_NO_WAREHOUSE_ZONE", True)
+    if name == "execute_query":
+        from semantica_agent.modules.query.cli_execution import execute
+
+        session.rollback()
+        try:
+            payload = execute(request, actor.project_id, args)
+            response = tool_result(
+                rid, payload, notice="仅展示预览。请在原会话取回并核验工作区文件后分析。"
+            )
+            response.headers["Cache-Control"] = "no-store"
+            return response
+        except AppError as exc:
+            return tool_result(rid, exc.code + " · 请在原会话核对校验和本人确认状态", True)
     if name == "request_clarification":
         from .clarifications import submit
 

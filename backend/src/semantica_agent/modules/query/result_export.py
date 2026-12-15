@@ -50,13 +50,14 @@ def _authorize(db, actor, key, pid, stage, outcome):
     return row.result_manifest
 
 
-def _csv_cell(value):
-    if isinstance(value, str) and (
-        value.lstrip().startswith(("=", "+", "-", "@", "＝", "＋", "－", "＠"))
-        or value.startswith(("\r", "\n", "\t"))
-    ):
-        return "'" + value
-    return value
+def quarantine(factory, query_exec_id, manifest):
+    with factory.begin() as db:
+        row = db.get(Execution, query_exec_id, with_for_update=True)
+        if row and row.result_manifest == manifest:
+            row.status = "failed"
+            row.error_code = "QUERY_RESULT_INVALID"
+            row.updated_at = _utc_now()
+            execution.audit(db, row, "export", "invalid")
 
 
 def _rows(file):
@@ -104,9 +105,9 @@ def _convert(out, fmt, source, manifest):
         elif fmt == "csv":
             text = TextIOWrapper(out, encoding="utf-8-sig", newline="")
             writer = csv.writer(text)
-            writer.writerow(map(_csv_cell, columns))
+            writer.writerow(map(result_store.csv_cell, columns))
             for row in _rows(file):
-                writer.writerow(_csv_cell(row[c]) for c in columns)
+                writer.writerow(result_store.csv_cell(row[c]) for c in columns)
             text.detach()
         else:
             out.write(b"[")
@@ -153,13 +154,7 @@ def export_query(
             except (AppError, FileNotFoundError, ValueError) as exc:
                 if isinstance(exc, AppError) and exc.code != "QUERY_RESULT_INVALID":
                     raise
-                with factory.begin() as db:
-                    row = db.get(Execution, query_exec_id, with_for_update=True)
-                    if row and row.result_manifest == manifest:
-                        row.status = "failed"
-                        row.error_code = "QUERY_RESULT_INVALID"
-                        row.updated_at = _utc_now()
-                        execution.audit(db, row, "export", "invalid")
+                quarantine(factory, query_exec_id, manifest)
                 raise result_store.invalid() from exc
             length = out.tell()
             digest = result_store.checksum(out)

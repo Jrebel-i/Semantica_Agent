@@ -37,6 +37,7 @@ class QueryPlan(Base):
     message_id: Mapped[str | None] = mapped_column(String(64))
     selected_refs: Mapped[list] = mapped_column(JSON)
     validation: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
+    cli_request: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
     revision: Mapped[int] = mapped_column(default=1)
     __mapper_args__ = {"version_id_col": revision}
 
@@ -175,7 +176,7 @@ def evaluate(state, plan, sql, dialect, context=None):
             preview_limit=20,
             expires_at=int((_utc_now() + timedelta(minutes=15)).timestamp()),
         )
-        if plan.chat_session:
+        if plan.chat_session or plan.mcp_session:
             from .confirmation_scope import describe
 
             checks = result["checks"]
@@ -270,6 +271,18 @@ def cli_validation(state, context, args):
         raise stale()
     plan.selected_refs = refs
     result = evaluate(state, plan, args["sql"], args["dialect"], context)
+    plan.cli_request = None
+    if plan.validation:
+        from .cli_plans import rollback_marker
+
+        with Session(state.engine) as db:
+            plan.cli_request = dict(
+                version=plan.validation["version"],
+                sa_id=context.sa_id,
+                rollback=rollback_marker(db, plan.project_id),
+                created_at=_utc_now().isoformat(),
+                input_digest=digest(args["sql"]),
+            )
     return result, plan
 
 
@@ -306,6 +319,10 @@ def recheck(state, plan):
 
 def verify_submission(db, settings, plan):
     """Repeat mutable eligibility checks after obtaining the project and plan locks."""
+    verify_scope(plan, submission_scope(db, settings, plan))
+
+
+def submission_scope(db, settings, plan):
     from semantica_agent.modules.builds.policy import baseline, restrict
     from semantica_agent.modules.builds.usecases import check_scope
     from semantica_agent.modules.builds.views import _runtime_blocks
@@ -315,6 +332,10 @@ def verify_submission(db, settings, plan):
     manifest = baseline(db, pid, plan.release_id)
     check_scope(db, settings, pid, manifest)
     restrict(manifest, _runtime_blocks(db, settings, project, manifest))
+    return manifest
+
+
+def verify_scope(plan, manifest):
     v = plan.validation
     result, refs = validate(manifest, v["sql"], v["dialect"], set(plan.selected_refs))
     if not result["valid"] or result["normalized_sql"] != v["sql"] or refs != v["refs"]:
