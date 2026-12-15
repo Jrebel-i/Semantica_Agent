@@ -23,26 +23,34 @@ class ReleaseView:
     project_id: str
     release_id: str
     manifest: dict
+    vectors: dict[str, list[float]] | None = None
 
 
 def read_release(
     engine: Engine, settings: Settings, pid: str, *, user_id: str, release_id: str | None = None
 ) -> ReleaseView:
     """Pin once per request. Callers must also enforce their tool and evidence scopes."""
-    return _read(engine, settings, pid, user_id, release_id, export=False)
+    return _read(engine, settings, pid, user_id, release_id, permission="ask:chat")
 
 
 def current_for_export(
     engine: Engine, settings: Settings, pid: str, *, user_id: str, expected: str | None
 ) -> ReleaseView:
     """An expected release guards a preview, never selects history."""
-    return _read(engine, settings, pid, user_id, expected, export=True)
+    return _read(engine, settings, pid, user_id, expected, permission="knowledge:assets")
 
 
-def _read(engine, settings, pid, user_id, release_id, *, export) -> ReleaseView:
+def read_for_debug(
+    engine: Engine, settings: Settings, pid: str, *, user_id: str, release_id: str | None = None
+) -> ReleaseView:
+    return _read(engine, settings, pid, user_id, release_id, permission="retrieval:debug")
+
+
+def _read(engine, settings, pid, user_id, release_id, *, permission) -> ReleaseView:
+    export = permission == "knowledge:assets"
     with create_session_factory(engine)() as session:
         actor = resolve_job_actor(session, user_id=user_id, job_id="release_read")
-        require_permission(actor, "knowledge:assets" if export else "ask:chat", project_id=pid)
+        require_permission(actor, permission, project_id=pid)
         project = session.get(Project, pid)
         version = current_id(session, pid) if export or release_id is None else release_id
         if export:
@@ -76,7 +84,11 @@ def _read(engine, settings, pid, user_id, release_id, *, export) -> ReleaseView:
             check_scope(session, settings, pid, inputs)
     try:
         stores = open_reader(settings, engine, project, inputs["index_config"])
-        stores.verify(version, inputs["graph"], inputs["chunks"])
+        vectors = None
+        if permission == "retrieval:debug":
+            vectors = stores.verified_vectors(version, inputs["graph"], inputs["chunks"])
+        else:
+            stores.verify(version, inputs["graph"], inputs["chunks"])
     except (ValueError, KeyError, TypeError, OSError, RuntimeError) as exc:
         raise AppError(
             status_code=503, code="RELEASE_UNAVAILABLE", message="发布索引无法核验"
@@ -85,7 +97,9 @@ def _read(engine, settings, pid, user_id, release_id, *, export) -> ReleaseView:
         with create_session_factory(engine)() as session:
             check_scope(session, settings, pid, inputs)
             restrict(inputs, _runtime_blocks(session, settings, project, inputs))
-    return ReleaseView(pid, version, inputs)
+    if vectors is not None:
+        vectors = {chunk["id"]: vectors[chunk["id"]] for chunk in inputs["chunks"]}
+    return ReleaseView(pid, version, inputs, vectors)
 
 
 def _runtime_blocks(session, settings, project, inputs):

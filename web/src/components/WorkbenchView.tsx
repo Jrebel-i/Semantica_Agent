@@ -39,6 +39,7 @@ import { PersonalSettingsPanel } from './PersonalSettingsPanel';
 import { PlatformAdminPanel } from './PlatformAdminPanel';
 import { ProjectsPanel } from './ProjectsPanel';
 import { RbacManagementPanel } from './RbacManagementPanel';
+import { RetrievalPanel } from './RetrievalPanel';
 import { RequestStateView } from './RequestStateView';
 import { SystemEventsPanel } from './SystemEventsPanel';
 import { SystemJobsPanel } from './SystemJobsPanel';
@@ -119,7 +120,7 @@ export function WorkbenchView({
     }
   }, [canManageProjects, govTab]);
 
-  const buildReportView = route.view === 'builds' && route.subView !== 'dtb-pull';
+  const skipOverview = route.view === 'retrieval' || (route.view === 'builds' && route.subView !== 'dtb-pull');
   useEffect(() => {
     // Always clear previous project's warehouse binding detail immediately upon switching.
     setWarehouseOverview(null);
@@ -127,7 +128,7 @@ export function WorkbenchView({
 
     if (
       !hasViewAccess ||
-      buildReportView ||
+      skipOverview ||
       !activeProjectId ||
       activeProjectType !== 'warehouse' ||
       activeProjectStatus !== 'active'
@@ -157,7 +158,7 @@ export function WorkbenchView({
         });
       }
     });
-  }, [activeProjectId, activeProjectStatus, activeProjectType, hasViewAccess, buildReportView, onUnauthorized]);
+  }, [activeProjectId, activeProjectStatus, activeProjectType, hasViewAccess, skipOverview, onUnauthorized]);
 
   const isKnowledgeOnly = activeProjectType === 'knowledge_only';
   const isDirectWarehouseSubViewBlocked =
@@ -300,6 +301,12 @@ export function WorkbenchView({
             </div>
           </div>
         </section>
+      ) : route.view === 'retrieval' ? (
+        activeProject && session && activeProject.project_id === route.projectId ? (
+          <RetrievalPanel key={draftScope} project={activeProject} onUnauthorized={onUnauthorized} />
+        ) : (
+          <RequestStateView state={{ kind: 'empty', title: '请先选择所属项目', description: '选择项目后即可检索已发布的知识。' }} />
+        )
       ) : route.view === 'governance' ? (
         <div className="space-y-4">
           <div

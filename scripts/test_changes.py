@@ -17,7 +17,8 @@ WEB = ROOT / "web"
 
 # Include consumers with behavior that a direct import graph would miss (HTTP, jobs, etc.).
 BACKEND = {
-    "builds": "ossie_export build* jobs migrations zone_b_publication zone_c_git_commit snapshot_*",
+    "retrieval": "retrieval* build* snapshot_*",
+    "builds": "retrieval* ossie_export build* jobs migrations zone_b_publication zone_c_git_commit snapshot_*",
     "warehouse": "dtb_* zone_b_* lineage_regressions mapping_* multifile_revision_freeze build*",
     "documents": "document* snapshot_* snapshot_store multifile_revision_freeze zone_c_git_commit build*",
     "semantics": (
@@ -33,6 +34,7 @@ BACKEND = {
 }
 # Component and API prefixes -> test name prefixes.
 FRONTEND = {
+    "retrieval": "RetrievalFlow RbacFlow WorkbenchShell",
     "build": "BuildFlow DtbPull WorkbenchShell RbacFlow",
     "dtbpull warehouse zoneb": "DtbPull ZoneB MappingLedger",
     "zonea documents": "ZoneA DistillationMultifile",

@@ -59,6 +59,9 @@ class RemoteStores:
         except (HTTPException, OSError, ValueError):
             raise ValueError("Index request failed") from None
 
+    def rerank(self, query: str, texts: list[str]):
+        return self._post("rerank", "/rerank", {"query": query, "texts": texts, "truncate": True})
+
     def embed(self, texts: list[str]):
         body = {"model": self.config["model"], "input": texts, "encoding_format": "float"}
         response = self._post("embedding", "/v1/embeddings", body)

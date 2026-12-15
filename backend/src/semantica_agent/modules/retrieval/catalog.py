@@ -1,0 +1,149 @@
+"""Project a single verified release into authorized search and citation units."""
+
+import json
+import re
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import date
+
+
+@dataclass(frozen=True)
+class Unit:
+    ref: str
+    zone: str
+    kind: str
+    title: str
+    text: str
+    source: str
+    links: tuple[str, ...] = ()
+    aliases: tuple[str, ...] = ()
+    eligible: bool = False
+    reasons: tuple[str, ...] = ()
+
+
+def _assets(view, zones):
+    for node in view["graph"]:
+        ref = node["id"]
+        zone = node["zone"]
+        if zone not in zones or zone == "A":
+            continue
+        data = node["payload"]
+        title = data.get("display_name") or node.get("name") or ref
+        source = node.get("file_path", ref)
+        aliases = (data.get("ai_context") or {}).get("synonyms", [])
+        if node["kind"] == "binding" and node.get("sql_eligible"):
+            # Only an approved equality on this exact field proves a literal dimension value.
+            match = re.fullmatch(
+                r"([a-z][a-z0-9_]*)\s*=\s*'([^']+)'", data.get("filter_predicate", "").strip()
+            )
+            if match and match[1] == data.get("field"):
+                aliases = [match[2].casefold()]
+        links = node["sources"] + node["reverse_refs"]
+        yield Unit(
+            ref,
+            zone,
+            node["kind"],
+            title,
+            json.dumps(data, ensure_ascii=False, sort_keys=True),
+            source,
+            tuple(links),
+            tuple(aliases),
+            bool(node.get("sql_eligible")),
+        )
+    if "C" in zones:
+        for ref, reasons in view["quarantine"].items():
+            item = view["evidence"].get(ref)
+            if not item:
+                continue
+            data = item["payload"]
+            # Retain business meaning, never recover physical expressions from a disabled asset.
+            title = data.get("display_name") or ref
+            meaning = data.get("description") or title
+            citations = list(data.get("evidence_refs", []))
+            if "A" in zones:
+                citations.extend(
+                    f"{m['doc_id']}@{m['version_id']} · {m['section_id']}"
+                    f" · L{m['start_line']}–{m['end_line']}"
+                    for m in view["mentions"]
+                    if m["mention_id"] in item["sources"]
+                )
+            if citations:
+                meaning += "\n依据 · " + "、".join(citations)
+            yield Unit(
+                ref,
+                "C",
+                ref.partition(":")[0],
+                title,
+                meaning,
+                item.get("file_path", ref),
+                tuple(item["sources"]),
+                reasons=tuple(reasons),
+            )
+
+
+def catalog(view, zones):
+    units = {item.ref: item for item in _assets(view, zones)}
+    if "A" in zones:
+        for c in view["chunks"]:
+            if c["zone"] == "A":
+                source = f"{c['doc_id']}@{c['version_id']} · {c['section_id']}"
+                source += f" · L{c['start_line']}–{c['end_line']}"
+                units[c["id"]] = Unit(
+                    c["id"], "A", "document", c["text"].splitlines()[0][:120], c["text"], source
+                )
+    return units
+
+
+def _active(mention, today):
+    try:
+        return (
+            not mention["effective_from"] or date.fromisoformat(mention["effective_from"]) <= today
+        ) and (not mention["effective_to"] or date.fromisoformat(mention["effective_to"]) >= today)
+    except (TypeError, ValueError):
+        return False
+
+
+def supplements(view, units, direct, today, query):
+    """Use an unambiguous passage, explicit scope or an approved mention link as the seed."""
+    sections = defaultdict(list)
+    for c in view["chunks"]:
+        if c["zone"] == "A" and c["id"] in units:
+            sections[c["source"]].append(c)
+    approved = defaultdict(set)
+    for ref in direct:
+        for link in units[ref].links:
+            approved[link].add(ref)
+    terms = defaultdict(dict)
+    choices = defaultdict(set)
+    seeds = defaultdict(set)
+    paths = defaultdict(set)
+    for m in view["mentions"]:
+        if not _active(m, today) or not m["normalized_term"]:
+            continue
+        key = (m["normalized_term"], m["business_domain"], m["applicable_scope"])
+        for c in sections[m["version_id"] + ":" + m["section_id"]]:
+            if c["start_line"] > m["end_line"] or c["end_line"] < m["start_line"]:
+                continue
+            ref = c["id"]
+            for origin in approved[m["mention_id"]]:
+                paths[ref].add(f"{origin} → {m['mention_id']} → {ref}")
+                seeds[key].add(origin)
+            if all(key):
+                terms[key][ref] = m
+                if ref in direct:
+                    choices[ref].add(key)
+    for ref, keys in choices.items():
+        if len(keys) == 1:
+            seeds[next(iter(keys))].add(ref)
+            continue
+        matched = {k for k in keys if k[0].casefold() in query}
+        scoped = {k for k in matched if k[2].casefold() in query}
+        if len(scoped or matched) == 1:
+            seeds[next(iter(scoped or matched))].add(ref)
+    for key, origins in seeds.items():
+        for ref, m in terms[key].items():
+            validity = f"{m['effective_from'] or '不限'}–{m['effective_to'] or '不限'}"
+            paths[ref].add(
+                f"{min(origins)} → {' · '.join(key)} · {validity} → {m['mention_id']} → {ref}"
+            )
+    return {ref: p for ref, p in paths.items() if ref not in direct}

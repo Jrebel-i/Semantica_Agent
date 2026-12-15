@@ -1694,6 +1694,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/retrieval/{project_id}/debug-search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Debug Search */
+        post: operations["debug_search_api_v1_retrieval__project_id__debug_search_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/system/events": {
         parameters: {
             query?: never;
@@ -2155,6 +2172,18 @@ export interface components {
             /** Code */
             code: string;
             data?: components["schemas"]["CredentialRotationRunData"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[DebugResults] */
+        ApiEnvelope_DebugResults_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["DebugResults"] | null;
             /** Message */
             message: string;
             /** Request Id */
@@ -3676,6 +3705,45 @@ export interface components {
             updated_at_utc: string;
             /** Verified Count */
             verified_count: number;
+        };
+        /** DebugResults */
+        DebugResults: {
+            /** Degraded */
+            degraded: string[];
+            /** Hits */
+            hits: components["schemas"]["SearchHit"][];
+            /** Release Id */
+            release_id: string;
+        };
+        /** DebugSearch */
+        DebugSearch: {
+            /** Channels */
+            channels: ("c_graph" | "neo4j_bm25" | "milvus_vector" | "dim_values")[];
+            /** Evidence Ref */
+            evidence_ref?: string | null;
+            /** Query */
+            query: string;
+            /** Release Id */
+            release_id?: string | null;
+            /**
+             * Rerank Enabled
+             * @default true
+             */
+            rerank_enabled: boolean;
+            /**
+             * Top K
+             * @default 8
+             */
+            top_k: number;
+            /**
+             * Zones
+             * @default [
+             *       "C",
+             *       "A",
+             *       "B"
+             *     ]
+             */
+            zones: ("A" | "B" | "C")[];
         };
         /**
          * DecideProposalRequest
@@ -5907,6 +5975,46 @@ export interface components {
             run_id?: string | null;
             /** Target Key Version */
             target_key_version?: string | null;
+        };
+        /** SearchHit */
+        SearchHit: {
+            /** Evidence */
+            evidence: string | null;
+            /** Kind */
+            kind: string;
+            /** Paths */
+            paths: string[];
+            /** Ranks */
+            ranks: {
+                [key: string]: number;
+            };
+            /** Reasons */
+            reasons: string[];
+            /** Ref */
+            ref: string;
+            /** Rerank Score */
+            rerank_score: number | null;
+            /** Score */
+            score: number;
+            /** Scores */
+            scores: {
+                [key: string]: number;
+            };
+            /** Snippet */
+            snippet: string;
+            /** Source */
+            source: string;
+            /** Sql Eligible */
+            sql_eligible: boolean;
+            /** Supplemental */
+            supplemental: boolean;
+            /** Title */
+            title: string;
+            /**
+             * Zone
+             * @enum {string}
+             */
+            zone: "A" | "B" | "C";
         };
         /**
          * ServiceAccountItem
@@ -11288,6 +11396,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_WarehouseOverviewData_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    debug_search_api_v1_retrieval__project_id__debug_search_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DebugSearch"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_DebugResults_"];
                 };
             };
             /** @description Validation Error */

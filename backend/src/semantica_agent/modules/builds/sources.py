@@ -369,6 +369,7 @@ def _semantics(session, settings, project, view, nodes, allow_stale):
             sources.add("table:" + asset.table_ref)
         if physical:
             view["evidence"][ref] = dict(
+                file_path=asset.file_path,
                 status=asset.status,
                 sql_eligible=asset.sql_eligible,
                 sources=sorted(sources),

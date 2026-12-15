@@ -1,0 +1,184 @@
+import { Search } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import type { components } from '../api/schema.generated';
+import { apiRequest, RequestGenerationGuard, type ApiRequestOptions } from '../lib/apiClient';
+import type { ProjectItem } from '../lib/projectsApi';
+
+type DebugSearch = components['schemas']['DebugSearch'];
+type Results = components['schemas']['DebugResults'];
+const channels = [
+  ['c_graph', '语义图谱'], ['neo4j_bm25', '全文关键词'],
+  ['milvus_vector', '语义向量'], ['dim_values', '维值'],
+] as const;
+const zones = [['C', '已审语义'], ['A', '业务文档'], ['B', '数仓元数据']] as const;
+const field = 'min-w-0 rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2';
+
+function formatScore(value: number | null) {
+  return value === null ? '—' : Number(value.toFixed(5)).toString();
+}
+
+export function RetrievalPanel({ project, onUnauthorized }: {
+  project: ProjectItem;
+  onUnauthorized?: ApiRequestOptions['onUnauthorized'];
+}) {
+  const sources = zones.filter(([zone]) => zone !== 'B' || project.type === 'warehouse');
+  const [query, setQuery] = useState('');
+  const [results, setResults] = useState<(Results & { request: DebugSearch }) | null>(null);
+  const [source, setSource] = useState<{ ref: string; text: string | null } | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<{ message: string; retry?: DebugSearch } | null>(null);
+  const guard = useRef(new RequestGenerationGuard()).current;
+  useEffect(() => () => guard.abort(), [guard]);
+
+  function search(form: FormData) {
+    const body: DebugSearch = {
+      query: query.trim(),
+      channels: channels.map(([key]) => key).filter(key => form.has(key)),
+      zones: sources.map(([key]) => key).filter(key => form.has(key)),
+      rerank_enabled: form.has('rerank'),
+      top_k: Number(form.get('limit')),
+    };
+    if (!body.channels.length || !body.zones.length) {
+      setError({ message: '请至少选择一种召回方式和一个检索来源。' });
+      return;
+    }
+    void request(body);
+  }
+
+  async function request(body: DebugSearch) {
+    const ref = body.evidence_ref;
+    const { signal, generation } = guard.next();
+    setSource(ref ? { ref, text: null } : null);
+    setLoading(!ref);
+    setError(null);
+    if (!ref) setResults(null);
+    const response = await apiRequest<Results>(
+      `/api/v1/retrieval/${encodeURIComponent(project.project_id)}/debug-search`,
+      { method: 'POST', body, signal },
+    );
+    if (!guard.isCurrent(generation)) return;
+    setLoading(false);
+    const data = response.data;
+    if (response.ok && data) {
+      if (!ref) {
+        setResults({ ...data, request: body });
+        return;
+      }
+      const hit = data.hits[0];
+      if (data.release_id === body.release_id && hit?.ref === ref && hit.evidence) {
+        setSource({ ref, text: hit.evidence });
+        return;
+      }
+    }
+
+    setSource(null);
+    setResults(null);
+    if (response.kind === 'unauthorized') {
+      onUnauthorized?.(response);
+    } else if (response.kind === 'forbidden') {
+      setError({ message: '无权访问此项目的检索结果，请核对当前权限。' });
+    } else {
+      const message = response.httpStatus === 404 && ref ? '版本或出处已失效，请按当前版本重新检索。'
+        : response.httpStatus === 503 ? '检索来源不可用，请稍后重试。'
+        : response.ok ? '无法核对版本或出处，请重新检索。'
+        : response.message;
+      setError({ message, retry: ref ? results?.request : body });
+    }
+  }
+
+  return (
+    <section className="space-y-5 text-sm [overflow-wrap:anywhere]">
+      <form className="space-y-4 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-4"
+        onSubmit={event => {
+          event.preventDefault();
+          search(new FormData(event.currentTarget));
+        }}>
+        <div className="flex flex-wrap gap-3">
+          <input className={field + ' grow basis-64'} aria-label="检索内容" maxLength={512} value={query}
+            onChange={event => setQuery(event.target.value)} placeholder="输入业务问题或资产名称" />
+          <label className="flex items-center gap-2">结果上限
+            <input className={field + ' w-20'} type="number" name="limit" defaultValue={8} min={1} max={20} required />
+          </label>
+          <button className="flex items-center gap-2 rounded-lg bg-[var(--primary)] px-4 py-2 text-white hover:bg-[var(--primary-hover)]"
+            disabled={!query.trim() || loading}>
+            <Search size={16} />{loading ? '检索中…' : '检索'}
+          </button>
+        </div>
+        <div className="flex flex-wrap gap-x-5 gap-y-2">
+          <span className="text-[var(--muted)]">召回方式</span>
+          {channels.map(([key, name]) => (
+            <label key={key}><input type="checkbox" defaultChecked name={key} /> {name}</label>
+          ))}
+          <label><input type="checkbox" name="rerank" defaultChecked /> 重排</label>
+        </div>
+        <div className="flex flex-wrap gap-x-5 gap-y-2">
+          <span className="text-[var(--muted)]">检索来源</span>
+          {sources.map(([key, name]) => (
+            <label key={key}><input type="checkbox" defaultChecked name={key} /> {key} 区 · {name}</label>
+          ))}
+        </div>
+      </form>
+      {error && (
+        <div role="alert" className="flex flex-wrap justify-between gap-2 rounded-lg bg-amber-500/10 p-3">
+          {error.message}
+          {error.retry && (
+            <button className="font-semibold underline" onClick={() => error.retry && void request(error.retry)}>
+              重新检索
+            </button>
+          )}
+        </div>
+      )}
+      {results && (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <h2 className="text-base font-semibold">「{results.request.query}」· {results.hits.length} 条结果</h2>
+            <span className="text-xs text-[var(--muted)]">发布版本 · {results.release_id}</span>
+          </div>
+          {results.degraded.length > 0 && (
+            <p role="status" className="rounded-lg bg-amber-500/10 p-3">检索降级 · {results.degraded.join('；')}</p>
+          )}
+          {!results.hits.length && <p role="status">未命中，请尝试缩短关键词或调整检索范围。</p>}
+          {results.hits.map(hit => (
+            <article key={hit.ref} className="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-base font-semibold">{hit.title}</h3>
+                <span className="rounded-md bg-[var(--tint)] px-2 py-1 text-xs text-[var(--accent)]">
+                  {hit.zone} 区 · {hit.supplemental ? '补充出处' : '直接命中'}
+                </span>
+              </div>
+              <p className="text-xs text-[var(--muted)]">{hit.kind} · {hit.source}</p>
+              <p>{hit.snippet}</p>
+              {hit.zone === 'C' && (
+                <p className="font-medium text-[var(--accent)]">
+                  已审业务定义{project.type === 'warehouse' && (hit.sql_eligible ? ' · 有效绑定' : ' · 路径待核验，仅供解释')}
+                </p>
+              )}
+              {hit.reasons.length > 0 && <p className="bg-amber-500/10 p-2">{hit.reasons.join('；')}</p>}
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line)] pt-2 text-[13px]">
+                <span>得分 {formatScore(hit.score)} · 重排分 {formatScore(hit.rerank_score)}</span>
+                <button className="font-semibold text-[var(--accent)] hover:underline"
+                  aria-label={'查看来源 · ' + hit.title}
+                  onClick={() => void request({ ...results.request, release_id: results.release_id, evidence_ref: hit.ref })}>
+                  查看来源
+                </button>
+              </div>
+              {source?.ref === hit.ref && (
+                <pre className="max-h-80 overflow-auto whitespace-pre-wrap rounded-lg bg-[var(--rail)] p-3" role="status">
+                  {source.text ?? '正在读取原文…'}
+                </pre>
+              )}
+              <details className="space-y-1 text-[13px] text-[var(--muted)]">
+                <summary className="cursor-pointer">检索路径与得分</summary>
+                <p>{hit.ref}</p>
+                {hit.paths.map(path => <p key={path}>{path}</p>)}
+                {Object.entries(hit.scores).map(([key, score]) => (
+                  <p key={key}>{channels.find(([id]) => id === key)?.[1] ?? key} · {formatScore(score)} · 第 {hit.ranks[key]} 名</p>
+                ))}
+              </details>
+            </article>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}

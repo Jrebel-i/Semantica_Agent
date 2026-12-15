@@ -148,6 +148,14 @@ class IndexReader:
     def read_graph(self, version: str) -> list[dict]:
         return [row["source"] for row in self._records("graph_db", version)]
 
+    def verified_vectors(
+        self, version: str, graph: list[dict], chunks: list[dict]
+    ) -> dict[str, list[float]]:
+        records = self._records("vector_collection", version)
+        if self.read_graph(version) != graph or [r["source"] for r in records] != chunks:
+            raise ValueError("Search index does not match release")
+        return {r["source"]["id"]: r["vector"] for r in records}
+
     def read_vectors(self, version: str) -> list[dict]:
         return [row["source"] for row in self._records("vector_collection", version)]
 
