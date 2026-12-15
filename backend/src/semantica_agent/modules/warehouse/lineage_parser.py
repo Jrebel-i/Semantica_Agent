@@ -44,19 +44,20 @@ _TASK_HEADER_ALIASES: dict[str, str] = {
     "cron": "schedule_cron",
 }
 
-_LINEAGE_HASH_VERSION = "b2-v1"
-_AST_HASH_VERSION = "b3-ast-v1"
+_LINEAGE_HASH_VERSION = "b2-v2"
+_AST_HASH_VERSION = "b3-ast-v2"
 _REDACT_SALT = "b3-redact-v1"
 
 _SECRET_KV_RE = re.compile(
     r"(?i)\b((?:[a-zA-Z0-9_]*_)?(?:"
     r"password|passwd|pwd|secret|token|api_key|apikey|access_key|secret_key|"
     r"x-agent-key|authorization"
-    r")(?:_[a-zA-Z0-9_]*)?)\b(\s*[:=]\s*)(?:'([^']*)'|\"([^\"]*)\"|([^\s,;)'\"]+))"
+    r")(?:_[a-zA-Z0-9_]*)?)\b(\s*[:=]\s*)"
+    r"""(?:'((?:''|\\.|[^'\\])*)'|"((?:""|\\.|[^"\\])*)"|([^\s,;)'"]+))"""
 )
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+([A-Za-z0-9._~+/=-]{6,})")
 _SECRET_TOKEN_RE = re.compile(r"\b(?:sk-[A-Za-z0-9]{8,}|ghp_[A-Za-z0-9]{8,}|ak_[A-Za-z0-9]{8,})\b")
-_SINGLE_QUOTED_LIT_RE = re.compile(r"'([^'\\]*(?:\\.[^'\\]*)*)'")
+_SQL_LITERAL_RE = re.compile(r"""(?:'(?:''|\\.|[^'\\])*'|"(?:""|\\.|[^"\\])*")""")
 _EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 _CN_PHONE_RE = re.compile(r"^1[3-9]\d{9}$")
 _CN_IDCARD_RE = re.compile(r"^\d{17}[0-9Xx]$")
@@ -111,7 +112,9 @@ _MERGE_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _FROM_JOIN_RE = re.compile(
-    r"\b(FROM|JOIN)\s+([a-zA-Z0-9_$.`${}-]+)(?:\s+(?:AS\s+)?([a-zA-Z_][a-zA-Z0-9_]*))?",
+    r"\b(FROM|JOIN)\s+([a-zA-Z0-9_$.`${}-]+)(?:\s+(?:AS\s+)?"
+    r"(?!(?:JOIN|LEFT|RIGHT|FULL|CROSS|INNER|OUTER|WHERE|ON|USING|UNION|GROUP|ORDER|LIMIT)\b)"
+    r"([a-zA-Z_][a-zA-Z0-9_]*))?",
     re.IGNORECASE,
 )
 _SQL_KEYWORDS = frozenset(
@@ -331,7 +334,7 @@ def _is_sensitive_literal(val: str) -> bool:
         return False
     if _EMAIL_RE.fullmatch(s) or _CN_PHONE_RE.fullmatch(s) or _CN_IDCARD_RE.fullmatch(s):
         return True
-    if _LONG_DIGITS_RE.fullmatch(s) or _SECRET_TOKEN_RE.search(s):
+    if _LONG_DIGITS_RE.fullmatch(s) or _SECRET_TOKEN_RE.fullmatch(s):
         return True
     return False
 
@@ -368,18 +371,19 @@ def redact_sql_and_extract_literals(sql: str) -> tuple[str, int]:
 
     def _lit_sub(match: re.Match[str]) -> str:
         nonlocal count
-        inner = match.group(1)
+        inner = match[0][1:-1]
         if inner.startswith("<REDACTED:") and inner.endswith(">"):
             return match.group(0)
         if _is_sensitive_literal(inner):
             count += 1
-            return f"'{_redact_token(inner)}'"
+            return f"{match[0][0]}{_redact_token(inner)}{match[0][-1]}"
         return match.group(0)
 
-    out = _SECRET_KV_RE.sub(_kv_sub, sql)
-    out = _BEARER_RE.sub(_bearer_sub, out)
+    # Match the complete authorization scheme before the key/value rule consumes "Bearer".
+    out = _BEARER_RE.sub(_bearer_sub, sql)
+    out = _SECRET_KV_RE.sub(_kv_sub, out)
     out = _SECRET_TOKEN_RE.sub(_token_sub, out)
-    out = _SINGLE_QUOTED_LIT_RE.sub(_lit_sub, out)
+    out = _SQL_LITERAL_RE.sub(_lit_sub, out)
     return out, count
 
 
@@ -614,7 +618,9 @@ def _expand_variables_static(
     has_cmd_subst = False
 
     for cmd_m in _CMD_SUBST_RE.finditer(text):
-        token = cmd_m.group(0)
+        if re.fullmatch(r"`[\w.]+`", cmd_m.group(0)):
+            continue
+        token = _redact_token(cmd_m.group(0))
         has_cmd_subst = True
         if token not in unresolved:
             unresolved.append(token)
@@ -640,6 +646,10 @@ def _expand_variables_static(
             unresolved.append(raw_tok)
         return raw_tok
 
+    # Keep SQL identifiers in backticks intact. Never persist command text.
+    text = _CMD_SUBST_RE.sub(
+        lambda m: m[0] if re.fullmatch(r"`[\w.]+`", m[0]) else _redact_token(m[0]), text
+    )
     out = _DOLLAR_BRACE_RE.sub(_replace_brace, text)
 
     def _replace_simple(match: re.Match[str]) -> str:
@@ -916,7 +926,7 @@ def extract_shell_statements(
             for s_off, e_off, sub_sql in split_sql_statements(expanded_body):
                 stmt_counter += 1
                 redacted, red_cnt = redact_sql_and_extract_literals(sub_sql)
-                macros = list(dict.fromkeys(_MACRO_RE.findall(sub_sql)))
+                macros = list(dict.fromkeys(_MACRO_RE.findall(redacted)))
                 extracted.append(
                     ExtractedStatement(
                         statement_index=stmt_counter,
@@ -959,6 +969,10 @@ def extract_shell_statements(
                 expanded_val, unres, _ = _expand_variables_static(unquoted, variables)
                 _record_unresolved(unres, line_no)
                 variables[var_name] = expanded_val
+            # Mask before expansion into other variables or SQL drops the key context.
+            value = variables[var_name]
+            if _SECRET_KV_RE.match(f"{var_name}=x") or _is_sensitive_literal(value):
+                variables[var_name] = _redact_token(value)
             _collect_temp_views_from_text(variables[var_name], temp_views)
             l_idx += 1
             continue
@@ -982,7 +996,7 @@ def extract_shell_statements(
                         raw_sql=sub_sql,
                         redacted_sql=redacted,
                         redaction_count=red_cnt,
-                        macros=list(dict.fromkeys(_MACRO_RE.findall(sub_sql))),
+                        macros=list(dict.fromkeys(_MACRO_RE.findall(redacted))),
                     )
                 )
             l_idx += 1
@@ -1011,7 +1025,7 @@ def extract_shell_statements(
                             raw_sql=sub_sql,
                             redacted_sql=redacted,
                             redaction_count=red_cnt,
-                            macros=list(dict.fromkeys(_MACRO_RE.findall(sub_sql))),
+                            macros=list(dict.fromkeys(_MACRO_RE.findall(redacted))),
                         )
                     )
             l_idx += 1
@@ -1040,7 +1054,7 @@ def extract_shell_statements(
                             raw_sql=sub_sql,
                             redacted_sql=redacted,
                             redaction_count=red_cnt,
-                            macros=list(dict.fromkeys(_MACRO_RE.findall(sub_sql))),
+                            macros=list(dict.fromkeys(_MACRO_RE.findall(redacted))),
                         )
                     )
             l_idx += 1
@@ -1244,9 +1258,10 @@ def _parse_projection_item(
         return [], False
 
     # Find qualified column references inside expression (e.g. `o.amount` or `hive.db.tbl.col`)
+    stripped_lits = _SQL_LITERAL_RE.sub(" ", value_expr)
     dotted_refs = re.findall(
         r"\b([a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)+)\b",
-        value_expr,
+        stripped_lits,
     )
     projections: list[ColumnProjection] = []
     seen_pairs: set[tuple[str | None, str | None]] = set()
@@ -1256,7 +1271,7 @@ def _parse_projection_item(
             continue
         src_tbl = alias_to_table.get(
             seg_prefix,
-            alias_to_table.get(seg_prefix.lower(), default_source_table),
+            alias_to_table.get(seg_prefix.lower()),
         )
         pair = (src_tbl, col)
         if pair not in seen_pairs:
@@ -1273,7 +1288,6 @@ def _parse_projection_item(
 
     if not projections:
         # Extract bare identifier column names when single non-CTE physical source exists
-        stripped_lits = _SINGLE_QUOTED_LIT_RE.sub("", value_expr)
         bare_idents = re.findall(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\b", stripped_lits)
         func_names = set(re.findall(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s*\(", stripped_lits))
         candidates = [
@@ -1316,8 +1330,8 @@ def parse_sql_statement_static(
 ) -> ParsedSqlStatement:
     """Statically parse a single SQL statement into dependencies, column projections & AST hash."""
     redacted_sql, _ = redact_sql_and_extract_literals(raw_sql)
-    macros = list(dict.fromkeys(_MACRO_RE.findall(raw_sql)))
-    for k, v in _SET_MACRO_RE.findall(raw_sql):
+    macros = list(dict.fromkeys(_MACRO_RE.findall(redacted_sql)))
+    for k, v in _SET_MACRO_RE.findall(redacted_sql):
         macros.append(f"SET {k}={v.strip()}")
     macros = list(dict.fromkeys(macros))
 
@@ -1451,6 +1465,7 @@ def parse_sql_statement_static(
         alias_to_table[short] = cleaned_tbl
         if alias and alias.upper() not in _SQL_KEYWORDS:
             alias_to_table[alias] = cleaned_tbl
+            alias_to_table[alias.lower()] = cleaned_tbl
 
     for s in cte_sources:
         _add_physical_source(s)
@@ -2375,6 +2390,8 @@ def parse_zone_b_lineage(
 
         edge_dicts = [
             {
+                "task_identity_key": e.task_identity_key,
+                "statement_index": e.statement_index,
                 "edge_level": e.edge_level,
                 "evidence_source": e.evidence_source,
                 "source_raw_ref": e.source_raw_ref,
@@ -2450,6 +2467,61 @@ def parse_zone_b_lineage(
     )
 
 
+def _mark_visible_cycles(edges: list[dict[str, Any]]) -> list[list[str]]:
+    """Mark all edges within strongly connected components of the visible graph.
+
+    The breadth-first hop limit selects the graph. A separate iterative DFS records
+    closed witness paths and finish order for Kosaraju's reverse traversal.
+    """
+    outgoing: dict[str, set[str]] = {}
+    incoming: dict[str, set[str]] = {}
+    for edge in edges:
+        src, dst = edge["source_node_id"], edge["target_node_id"]
+        outgoing.setdefault(src, set()).add(dst)
+        incoming.setdefault(dst, set()).add(src)
+
+    cycles: list[list[str]] = []
+    finished: list[str] = []
+    seen: set[str] = set()
+    for root in sorted(outgoing):
+        if root in seen:
+            continue
+        seen.add(root)
+        path = [root]
+        active = {root: 0}
+        stack = [iter(sorted(outgoing[root]))]
+        while stack:
+            node = next(stack[-1], None)
+            if node is None:
+                stack.pop()
+                finished.append(path.pop())
+                del active[finished[-1]]
+            elif node in active:
+                cycles.append([*path[active[node] :], node])
+            elif node not in seen:
+                seen.add(node)
+                active[node] = len(path)
+                path.append(node)
+                stack.append(iter(sorted(outgoing.get(node, set()))))
+
+    component: dict[str, str] = {}
+    for root in reversed(finished):
+        if root in component:
+            continue
+        component[root] = root
+        pending = [root]
+        while pending:
+            for node in incoming.get(pending.pop(), set()):
+                if node not in component:
+                    component[node] = root
+                    pending.append(node)
+    for edge in edges:
+        edge["is_cycle_edge"] = (
+            component[edge["source_node_id"]] == component[edge["target_node_id"]]
+        )
+    return cycles
+
+
 def build_lineage_graph_view(
     *,
     root_table_fqn: str,
@@ -2502,7 +2574,7 @@ def build_lineage_graph_view(
     nodes_map: dict[str, dict[str, Any]] = {
         root_id: _make_node(root_table_fqn, root_table_fqn, norm_col, 0, None, "resolved")
     }
-    edges_map: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    edges_map: dict[tuple[str, str, str, str, str, int | None], dict[str, Any]] = {}
     relevant_task_keys: set[str] = set()
 
     def _matches_endpoint(
@@ -2556,16 +2628,13 @@ def build_lineage_graph_view(
         return matched
 
     dirs_to_walk = ["upstream", "downstream"] if direction == "both" else [direction]
-    cycle_paths: list[list[str]] = []
-    cycle_edge_keys: set[tuple[str, str, str, str]] = set()
-
     for walk_dir in dirs_to_walk:
-        queue: deque[tuple[str | None, str, str | None, int, tuple[str, ...]]] = deque(
-            [(root_table_fqn, root_table_fqn, norm_col, 0, (root_id,))]
+        queue: deque[tuple[str | None, str, str | None, int]] = deque(
+            [(root_table_fqn, root_table_fqn, norm_col, 0)]
         )
         best_depth: dict[str, int] = {root_id: 0}
         while queue:
-            cur_tbl, cur_raw, cur_col, depth, path = queue.popleft()
+            cur_tbl, cur_raw, cur_col, depth = queue.popleft()
             if depth >= hops:
                 continue
             for e in _step_edges(cur_tbl, cur_raw, cur_col, walk_dir):
@@ -2583,6 +2652,8 @@ def build_lineage_graph_view(
                     tgt_id,
                     str(e.get("evidence_source") or ""),
                     str(e.get("edge_level") or ""),
+                    str(e.get("task_identity_key") or ""),
+                    e.get("statement_index"),
                 )
                 if e.get("task_identity_key"):
                     relevant_task_keys.add(str(e["task_identity_key"]))
@@ -2635,17 +2706,10 @@ def build_lineage_graph_view(
                 nxt_raw = src_raw if walk_dir == "upstream" else tgt_raw
                 nxt_col = src_col if walk_dir == "upstream" else tgt_col
 
-                if nxt_id in path:
-                    cycle_edge_keys.add(ekey)
-                    cyc = list(path) + [nxt_id]
-                    if cyc not in cycle_paths:
-                        cycle_paths.append(cyc)
-                    continue
-
                 prev_d = best_depth.get(nxt_id)
                 if prev_d is None or depth + 1 < prev_d:
                     best_depth[nxt_id] = depth + 1
-                    queue.append((nxt_tbl, nxt_raw, nxt_col, depth + 1, path + (nxt_id,)))
+                    queue.append((nxt_tbl, nxt_raw, nxt_col, depth + 1))
 
     # Also include tasks directly outputting root_table_fqn or declared by root's output_task_id
     for t_key, t_info in tasks_by_key.items():
@@ -2653,10 +2717,6 @@ def build_lineage_graph_view(
             root_output_task_id and t_info.get("task_id") == root_output_task_id.strip()
         ):
             relevant_task_keys.add(t_key)
-
-    for ck in cycle_edge_keys:
-        if ck in edges_map:
-            edges_map[ck]["is_cycle_edge"] = True
 
     selected_tasks = sorted(
         [tasks_by_key[k] for k in relevant_task_keys if k in tasks_by_key],
@@ -2680,15 +2740,22 @@ def build_lineage_graph_view(
     nodes_out = sorted(nodes_map.values(), key=lambda x: (x["hop_distance"], x["node_id"]))
     edges_out = sorted(
         edges_map.values(),
-        key=lambda x: (x["source_node_id"], x["target_node_id"], x["evidence_source"]),
+        key=lambda x: (
+            x["source_node_id"],
+            x["target_node_id"],
+            x["evidence_source"],
+            x["task_identity_key"] or "",
+            x["statement_index"] or 0,
+        ),
     )
 
+    cycle_paths = _mark_visible_cycles(edges_out)
     return {
         "nodes": nodes_out,
         "edges": edges_out,
         "tasks": selected_tasks,
         "b3_statements": b3_statements,
         "diagnostics": diags,
-        "has_cycle": bool(cycle_paths or any(ed["is_cycle_edge"] for ed in edges_out)),
+        "has_cycle": bool(cycle_paths),
         "cycles": cycle_paths,
     }

@@ -569,6 +569,7 @@ def test_zone_b_lineage_graph_api_hops_cycles_ambiguity_conflict_and_rbac(
                 "task_name": "load_dwd_orders",
                 "task_type": 1,
                 "task_src": (
+                    'export API_KEY="demo-private-shell"\n'
                     'submit_sql_and_wait "INSERT OVERWRITE TABLE hive.air_dw.orders '
                     "SELECT r.raw_amt AS net_amt FROM hive.air_ods.raw_orders r "
                     "WHERE r.token = 'RawSecretToken999'\""
@@ -584,6 +585,7 @@ def test_zone_b_lineage_graph_api_hops_cycles_ambiguity_conflict_and_rbac(
                 "upstream_tasks": ["8001"],
                 "output_table_name": "hive.air_dws.sales_summary",
                 "task_src": (
+                    "SET api_key='demo-private-setting'; "
                     "INSERT OVERWRITE TABLE hive.air_dws.sales_summary "
                     "SELECT o.net_amt AS total_amt "
                     "FROM hive.air_dw.orders o "
@@ -677,6 +679,9 @@ def test_zone_b_lineage_graph_api_hops_cycles_ambiguity_conflict_and_rbac(
                     )
                 )
                 assert len(persisted_tasks) == 6
+                for task in persisted_tasks:
+                    assert "demo-private" not in task.resolved_variables_json
+                    assert "demo-private" not in task.b3_statements_json
                 assert len(persisted_edges) >= 8
                 assert orders_row is not None
                 assert orders_row.lineage_collected is True
@@ -729,6 +734,7 @@ def test_zone_b_lineage_graph_api_hops_cycles_ambiguity_conflict_and_rbac(
             headers=maint_h,
         )
         assert r_col.status_code == 200
+        assert "demo-private" not in r_col.text
         g_col = r_col.json()["data"]
         node_fqns = {n["table_fqn"] for n in g_col["nodes"] if n["table_fqn"]}
         assert {
