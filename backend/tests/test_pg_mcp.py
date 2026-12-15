@@ -56,9 +56,108 @@ def test_published_only_and_retained_through_delete(stores, sandbox_pg, monkeypa
         if i == 0:
             old = data[1]
             assert query()["structuredContent"]["c_zone_hits"][0]["yaml_file"] == "c_zone/" + path
+    lookup = call(client, headers, "lookup_dim_values", url=url, keyword="安卓端")
+    assert not lookup["isError"], lookup
+    assert lookup["structuredContent"]["matches"] == [
+        dict(
+            concept_ref="concept:channel__android_native_client",
+            display_label="安卓原生客户端",
+            synonym="安卓端",
+            source="c_synonym",
+        )
+    ]
+    assert "physical_value" not in str(lookup)
+    for key in ("table_fqn", "column_name"):
+        blocked = call(client, headers, "lookup_dim_values", url=url, keyword="安卓端", **{key: ""})
+        assert "PROJECT_NO_WAREHOUSE_ZONE" in str(blocked)
     doc = call(client, headers, "read_knowledge_doc", url=url, zone="C", path="c_zone/" + path)
     assert "concept:air__carrier_code" in str(doc)
     age = timedelta(microseconds=1)
     assert not retire_release(builder, owner, pid, old, retain_for=age)
     assert client.delete(url, headers=headers).is_success
     assert retire_release(builder, owner, pid, old, retain_for=age)
+
+
+def test_pg_metadata_reads_one_approved_record_and_loses_source_access(
+    stores, sandbox_pg, monkeypatch, tmp_path
+):
+    import secrets
+
+    from test_build_diff import _next
+    from test_dtb_pull import TEST_KEK, FakeDtbGatewayClient
+    from test_mcp_metadata import SALES, cli, task
+    from test_zone_b_publication import BASE, CONFIG
+
+    from semantica_agent.db.engine import create_session_factory
+
+    client = sandbox_pg[0]
+    settings = client.app.state.settings
+    monkeypatch.setattr(settings, "credential_master_keys", TEST_KEK)
+    monkeypatch.setattr(settings, "zone_a_snapshot_root", tmp_path / "snapshots")
+    monkeypatch.setattr(settings, "zone_c_git_root", tmp_path / "git")
+    monkeypatch.setattr(settings, "dtb_approved_dim_index_sources", "enumeration")
+    pid = "proj_dw"
+    _, owner, reader, builder = stores
+    project = (pid, owner, reader, builder)
+    response = client.post(
+        "/api/v1/projects",
+        json=dict(
+            id=pid,
+            name="数仓项目",
+            type="warehouse",
+            storage_backend="postgresql",
+            default_dialect="Doris",
+            initial_members=[],
+        ),
+    )
+    assert response.is_success, response.text
+    assert client.put(
+        "/api/v1/projects/proj_dw/credentials/dtb-pull-key",
+        json=dict(pull_key=secrets.token_urlsafe(30)),
+    ).is_success
+    config = CONFIG | dict(sync_dim_index=True, dim_index_source="enumeration")
+    assert client.put(BASE + "/config", json=config).is_success
+    gateway = FakeDtbGatewayClient()
+    monkeypatch.setattr(client.app.state, "dtb_gateway_client", gateway, raising=False)
+    first = gateway.tables_rows[0]
+    first.update(
+        column_name="amount",
+        data_type="STRING",
+        dim_index_source="enumeration",
+        inline_enum_values=[
+            dict(physical_value="01", display_label="华东"),
+            dict(physical_value="02", display_label="华南"),
+        ],
+    )
+    gateway.tables_rows[1] = dict(first, table_name="tmp_import", table_id=102)
+    gateway.tasks_rows = [task(31, "tmp_import", first["table_name"])]
+    factory = create_session_factory(client.app.state.engine)
+    inputs = _next((client, gateway, factory, settings.resolved_zone_a_snapshot_root / "zone_b"))
+    data = store._build(project, overlay=inputs)
+    write_candidate(builder, *data, lambda texts: [[1, 0] for _ in texts])
+    ask = cli(client)
+    assert ask("lookup_dim_values", keyword="华南")["isError"]
+    store._publish(project, *data)
+    with Session(reader) as db, db.begin():
+        db.merge(CurrentRelease(project_id=pid, release_id=data[1]))
+    matches = ask("lookup_dim_values", keyword="华南")["structuredContent"]["matches"]
+    assert matches == [
+        dict(
+            table_fqn=SALES,
+            column_name="amount",
+            physical_value="02",
+            display_label="华南",
+            source="b1_inline_enum",
+            confidence=1.0,
+        )
+    ]
+    assert "tmp_import" in str(ask("trace_lineage", table_fqn=SALES))
+    desc = ask("describe_tables", table_fqns=[SALES])["structuredContent"]["tables"][0]
+    assert desc["columns"][0]["inline_enum_values"] == first["inline_enum_values"]
+    detail = "/api/v1/knowledge/proj_dw/zone-b/tables/" + SALES
+    assert "华南" in client.get(detail).json()["data"]["b1_ossie_yaml"]
+    monkeypatch.setattr(settings, "dtb_approved_dim_index_sources", "")
+    denied = ask("lookup_dim_values", keyword="华南")
+    assert denied["isError"] and "华南" not in str(denied)
+    denied_detail = client.get(detail)
+    assert denied_detail.status_code == 403 and "华南" not in denied_detail.text

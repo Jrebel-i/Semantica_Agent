@@ -41,7 +41,8 @@ WITH visible AS NOT MATERIALIZED (
        AND e.preprocessing_version=:preprocessing
     UNION ALL
     SELECT d.item_id,'dim_values',1.0 FROM semantica_search.knowledge_dim_values d
-     WHERE :dimensions AND d.project_id=:pid AND d.release_id=:rid AND :zone_c
+     WHERE :dimensions AND d.project_id=:pid AND d.release_id=:rid
+       AND CASE WHEN d.item_id LIKE 'table:%' THEN :zone_b ELSE :zone_c END
        AND NOT (d.item_id=ANY(:blocked))
        AND (lower(d.label)=:q OR lower(d.code)=:q)
 ), ranked AS (
@@ -84,6 +85,7 @@ def candidates(engine, settings, release, user_id, permission, query, zones, cha
         vector=vector is not None,
         dimensions="dim_values" in channels,
         zone_c="C" in zones,
+        zone_b="B" in zones,
         embedding=json.dumps(vector, allow_nan=False) if vector else None,
         model=cfg["model"],
         revision=cfg["model_version"],

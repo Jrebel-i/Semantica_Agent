@@ -448,6 +448,11 @@ def _get_pull_key_status(session, project_id: str) -> tuple[bool, str | None]:  
 
 def _scope(cfg: DtbPullConfig, settings: Settings) -> tuple[list[str], bool]:
     try:
+        if (
+            cfg.sync_dim_index
+            and cfg.dim_index_source not in settings.parsed_dtb_approved_dim_index_sources
+        ):
+            return [], False
         raw = json.loads(cfg.catalog_whitelist_json)
         if not isinstance(raw, list) or not raw or not all(isinstance(entry, str) for entry in raw):
             return [], False
@@ -1414,10 +1419,6 @@ def _execute_pull(
             or proj_row.status != "active"
             or cfg.scope_hash != batch.scope_hash
             or not _scope(cfg, settings)[1]
-            or (
-                cfg.sync_dim_index
-                and cfg.dim_index_source not in settings.parsed_dtb_approved_dim_index_sources
-            )
         ):
             _mark_batch_failed(
                 session,
@@ -1457,6 +1458,7 @@ def _execute_pull(
             }
 
         parsed_tables = parse_zone_b_tables(
+            approved_dim_source=cfg.dim_index_source if cfg.sync_dim_index else None,
             raw_rows=raw_table_rows if isinstance(raw_table_rows, list) else [],
             whitelist=whitelist,
             previous_tables_by_fqn=prev_tables_by_fqn,
@@ -1655,19 +1657,19 @@ def _check_schedule(cfg: DtbPullConfig, expected_config_at: datetime | None) -> 
 
 
 def _check_source(cfg: DtbPullConfig, settings: Settings) -> list[str]:
-    whitelist, valid_scope = _scope(cfg, settings)
-    if not valid_scope:
-        raise AppError(
-            status_code=409,
-            code="SCOPE_CONFIRMATION_REQUIRED",
-            message="范围或来源无法核实，请重新核准",
-        )
     if (
         cfg.sync_dim_index
         and cfg.dim_index_source not in settings.parsed_dtb_approved_dim_index_sources
     ):
         raise AppError(
             status_code=422, code="DIM_INDEX_SOURCE_NOT_APPROVED", message="维值来源未获批准"
+        )
+    whitelist, valid_scope = _scope(cfg, settings)
+    if not valid_scope:
+        raise AppError(
+            status_code=409,
+            code="SCOPE_CONFIRMATION_REQUIRED",
+            message="范围或来源无法核实，请重新核准",
         )
     return whitelist
 
@@ -2315,6 +2317,7 @@ def get_zone_b_catalog_tree(
 
 def get_zone_b_table_detail(
     engine: Engine,
+    settings: Settings,
     project_id: str,
     table_fqn: str,
     *,
@@ -2335,6 +2338,12 @@ def get_zone_b_table_detail(
     session_factory = create_session_factory(engine)
     with session_factory() as session:
         _require_warehouse_project(session, project_id)
+        # The B1 YAML may contain approved values. Recheck their source on every read.
+        cfg = session.get(DtbPullConfig, project_id)
+        if not cfg or not _scope(cfg, settings)[1]:
+            raise AppError(
+                status_code=403, code="ZONE_B_SCOPE_DENIED", message="当前来源授权不可用"
+            )
         target_batch = _resolve_target_succeeded_batch(session, project_id, batch_id)
         if target_batch is None:
             raise AppError(

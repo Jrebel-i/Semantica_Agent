@@ -139,6 +139,12 @@ def _project(inputs: dict) -> _Projection:
         if node["kind"] == "concept":
             for alias in aliases:
                 result.dimensions.add((ref, "synonym", ref, alias))
+        elif node["kind"] == "table" and inputs["policy"]["project_type"] == "warehouse":
+            for column in node["payload"]["columns"]:
+                for item in column.get("inline_enum_values", []):
+                    result.dimensions.add(
+                        (ref, column["name"], item["physical_value"], item["display_label"])
+                    )
         elif inputs["policy"]["project_type"] == "warehouse" and (value := binding_literal(node)):
             role = node["payload"].get("role_alias") or "default"
             result.dimensions.add((ref, role, value, value.casefold()))

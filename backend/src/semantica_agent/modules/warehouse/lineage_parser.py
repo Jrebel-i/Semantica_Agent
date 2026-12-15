@@ -1768,6 +1768,15 @@ class SnapshotRefCatalog:
         )
 
 
+def render_task_sql(task_id, version_id, statements):
+    return "\n\n".join(
+        f"-- [{s['source_system']}:{s['source_project_name']}] task={task_id} v{version_id} "
+        f"({s['extractor']} L{s['start_line']}-L{s['end_line']} status={s['parse_status']})\n"
+        f"{s['redacted_sql']}"
+        for s in statements
+    )
+
+
 def parse_zone_b_lineage(
     *,
     project_id: str,
@@ -2243,12 +2252,7 @@ def parse_zone_b_lineage(
             }
             for ps in parsed_stmts
         ]
-        b3_redacted_sql = "\n\n".join(
-            f"-- [{s['source_system']}:{s['source_project_name']}] task={task_id} v{version_id} "
-            f"({s['extractor']} L{s['start_line']}-L{s['end_line']} status={s['parse_status']})\n"
-            f"{s['redacted_sql']}"
-            for s in b3_stmt_dicts
-        )
+        b3_redacted_sql = render_task_sql(task_id, version_id, b3_stmt_dicts)
 
         raw_static_hash = _sha256_json(
             {

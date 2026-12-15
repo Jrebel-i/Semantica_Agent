@@ -1,0 +1,341 @@
+"""S08.3 physical evidence through public SA calls and real S07 publications."""
+
+from test_build_sources import prepare_warehouse
+from test_join_proofs import JOIN, QUEUE, approved, release
+from test_project_mcp import account, call, initialize
+from test_zone_b_publication import warehouse as warehouse
+
+SALES = "hive.air_dw.dws_air_ticket_sales_1d"
+TICKETS = "hive.air_dw.dwd_air_order_issue_di"
+TERMINALS = "hive.air_dw.dim_client_terminal"
+URL = "/mcp/proj_dw"
+
+
+def cli(client, suffix="cli"):
+    token, _ = account(client, suffix=suffix, project="proj_dw")
+    headers = initialize(client, token, URL)
+    return lambda tool, **params: call(client, headers, tool, url=URL, **params)
+
+
+def test_describe_only_published_fields_and_current_proofs(warehouse):
+    client = warehouse[0]
+    prepare_warehouse(warehouse)
+    digest, item = approved(client)
+    release(warehouse)
+    ask = cli(client)
+    for names in [[], [SALES] * 11, ["air_dw.sales"], [SALES, "hive.another.secret"]]:
+        assert ask("describe_tables", table_fqns=names)["isError"]
+
+    def describe():
+        result = ask("describe_tables", table_fqns=[SALES, TICKETS])
+        assert not result["isError"], result
+        return result["structuredContent"]["tables"]
+
+    sales, tickets = describe()
+    assert sales["table_fqn"] == SALES
+    assert sales["partition_columns"][0]["name"] == "day_num"
+    columns = {c["name"]: c for c in sales["columns"]}
+    assert columns["net_sales_amt"]["data_type"] == "BIGINT"
+    assert "binding:air__sales_android" in columns["os_type"]["mapped_c_refs"]
+    assert not sales["recommended_join_keys"]
+    keys = tickets["recommended_join_keys"]
+    assert len(keys) == 1 and keys[0]["to"] == TERMINALS
+    assert keys[0]["keys"] == [["terminal_id", "terminal_id"]]
+    path = QUEUE + "/items/" + item["proposal_id"] + "/revoke-join"
+    body = dict(revision=1, ref=JOIN, report_sha256=digest, reason="质量复查发现重复键")
+    assert client.post(path, json=body).is_success
+    assert not describe()[1]["recommended_join_keys"]
+
+
+def test_dimension_binding_is_dataset_specific_and_sa_revocation_invalidates_it(warehouse):
+    from test_project_mcp import ACCOUNTS, rpc
+
+    client, gateway, *_ = warehouse
+    prepare_warehouse(warehouse)
+    release(warehouse)
+    calls = len(gateway.submit_calls)
+    h, sa = account(client, project="proj_dw")
+    headers = initialize(client, h, URL)
+
+    def lookup(**args):
+        return call(client, headers, "lookup_dim_values", url=URL, **args)
+
+    result = lookup(keyword="安卓端")
+    assert not result["isError"], result
+    matches = result["structuredContent"]["matches"]
+    assert {
+        (m["table_fqn"], m["column_name"], m["physical_value"], m["display_label"]) for m in matches
+    } == {
+        (SALES, "os_type", "android", "安卓原生客户端"),
+        (TERMINALS, "os_platform_code", "android", "安卓原生客户端"),
+    }
+    assert len(lookup(keyword="Android", top_k=1)["structuredContent"]["matches"]) == 1
+    assert lookup(keyword="安卓", table_fqn=SALES)["structuredContent"]["matches"] == [
+        next(m for m in matches if m["table_fqn"] == SALES)
+    ]
+    assert not lookup(keyword="安卓端", column_name="day_num")["structuredContent"]["matches"]
+    assert not lookup(keyword="承运人")["structuredContent"]["matches"]
+    assert "澄清" in str(lookup(keyword="承运人", top_k=1))
+    for params in [
+        dict(keyword=" "),
+        dict(keyword="安卓", top_k=0),
+        dict(keyword="安卓", table_fqn="sales"),
+    ]:
+        assert lookup(**params)["isError"]
+    assert len(gateway.submit_calls) == calls
+    assert client.delete(ACCOUNTS + "/" + sa).is_success
+    assert (
+        rpc(
+            client,
+            headers,
+            "tools/call",
+            dict(name="lookup_dim_values", arguments=dict(keyword="安卓")),
+            url=URL,
+        ).status_code
+        == 401
+    )
+
+
+def task(key, start, end, shell=False):
+    sql = (
+        f"INSERT OVERWRITE TABLE hive.air_dw.{end} "
+        f"SELECT s.amount AS amount FROM hive.air_dw.{start} s"
+    )
+    return dict(
+        task_id=str(key),
+        version_id="2",
+        project_name="air_dw",
+        task_name="load",
+        task_type=1 if shell else 3,
+        schedule_cron="0 4 * * *",
+        task_src='export API_KEY="do-not-display"\nsubmit_sql_and_wait "' + sql + '"'
+        if shell
+        else sql + ";",
+    )
+
+
+def test_authorized_path_local_lineage_includes_only_the_pinned_batch(warehouse):
+    from test_build_diff import _next
+
+    client, gateway, *_ = warehouse
+    gateway.tables_rows = [
+        dict(
+            gateway.tables_rows[0],
+            table_id=i + 1,
+            table_name=name,
+            column_name="amount",
+            data_type="INT",
+        )
+        for i, name in enumerate(["tmp_raw", "orders", "sales", "summary"])
+    ]
+    gateway.tasks_rows = [
+        task(21, "tmp_raw", "orders", True),
+        task(22, "tmp_raw", "orders"),
+        task(23, "orders", "sales"),
+        task(24, "sales", "orders"),
+        task(25, "sales", "summary"),
+    ]
+    _next(warehouse)
+    release(warehouse)
+    ask = cli(client)
+    raw = "hive.air_dw.tmp_raw"
+    summary = "hive.air_dw.summary"
+    assert ask("describe_tables", table_fqns=[raw])["isError"]
+    assert ask("lookup_dim_values", keyword="1", table_fqn=raw)["isError"]
+    assert ask("sample_table_data", table_fqn=raw)["isError"]
+    assert not ask("describe_tables", table_fqns=[summary])["structuredContent"]["tables"][0][
+        "recommended_join_keys"
+    ]
+
+    def trace(**options):
+        return ask(
+            "trace_lineage", **{"table_fqn": raw, "direction": "downstream", "depth": 5, **options}
+        )
+
+    for invalid in [
+        dict(depth=0),
+        dict(depth=6),
+        dict(column_name="missing"),
+        dict(table_fqn="hive.another.tmp_raw"),
+    ]:
+        assert trace(**invalid)["isError"]
+    result = trace()
+    assert not result["isError"], result
+    data = result["structuredContent"]
+    assert {t["task_id"] for t in data["tasks"]} == {"21", "22", "23", "24", "25"}
+    assert "do-not-display" not in str(data) and "INSERT OVERWRITE" in str(data)
+    assert "0 4 * * *" in str(data)
+    assert any(edge["cycle"] for edge in data["edges"])
+    assert all(not edge["proves_online_join"] for edge in data["edges"])
+    assert summary in str(data)
+    first = trace(depth=1, include_etl_sql=False)["structuredContent"]
+    assert len(first["edges"]) == 2 and "INSERT" not in str(first) and "0 4 * * *" not in str(first)
+    fields = trace(table_fqn=summary, column_name="amount", direction="upstream")[
+        "structuredContent"
+    ]
+    assert fields["edges"] and all(e["source_column"] == "amount" for e in fields["edges"])
+    gateway.tasks_rows = [task(26, "tmp_raw", "summary")]
+    _next(warehouse)
+    release(warehouse)
+    assert trace()["structuredContent"] == data
+    fresh = cli(client, "new")
+    assert [
+        t["task_id"]
+        for t in fresh("trace_lineage", table_fqn=summary)["structuredContent"]["tasks"]
+    ] == ["26"]
+
+
+def test_unresolved_tasks_cannot_disclose_other_catalog_sql_and_expansion_is_bounded(warehouse):
+    from test_build_diff import _next
+
+    client, gateway, *_ = warehouse
+    gateway.tables_rows = [
+        dict(
+            gateway.tables_rows[0],
+            table_id=i + 1,
+            table_name=name,
+            column_name="amount",
+            data_type="INT",
+        )
+        for i, name in enumerate(["source", "orders"])
+    ]
+    unsafe = task(1, "source", "orders")
+    unsafe["task_src"] = (
+        unsafe["task_src"].rstrip(";") + " JOIN hidden.private.customers x ON x.id=s.amount;"
+    )
+    gateway.tasks_rows = [unsafe] + [task(i, "source", "orders") for i in range(2, 108)]
+    _next(warehouse)
+    release(warehouse)
+    result = cli(client)("trace_lineage", table_fqn="hive.air_dw.orders", direction="both", depth=1)
+    assert not result["isError"]
+    data = result["structuredContent"]
+    assert "hidden.private" not in str(data)
+    assert data["truncated"] and 0 < len(data["edges"]) <= 100
+    assert len(data["tasks"]) <= 100
+
+
+def test_inline_values_must_be_complete_authorized_pairs_and_role_scoped(warehouse, monkeypatch):
+    from test_build_diff import _next
+    from test_zone_b_publication import BASE, CONFIG
+
+    client, gateway, *_ = warehouse
+    monkeypatch.setattr(client.app.state.settings, "dtb_approved_dim_index_sources", "codes")
+    assert client.put(
+        BASE + "/config", json=CONFIG | dict(sync_dim_index=True, dim_index_source="codes")
+    ).is_success
+    first = gateway.tables_rows[0]
+
+    def column(i, name, values, source="codes"):
+        return dict(
+            first,
+            column_name=name,
+            seq_no=i,
+            dim_index_source=source,
+            data_type="STRING",
+            inline_enum_values=values,
+        )
+
+    def record(code, label):
+        return dict(physical_value=code, display_label=label)
+
+    gateway.tables_rows = [
+        column(1, "owner", [record("01", "甲公司")]),
+        column(2, "issuer", [record("02", "甲公司")]),
+        column(3, "incomplete", [{"physical_value": "03"}, {"display_label": "甲公司"}]),
+        column(4, "other", [record("04", "甲公司")], "other"),
+        column(5, "conflict", [record("05", "旧"), record("05", "新")]),
+        column(6, "region", [record(str(i), "区域" + str(i)) for i in range(30)]),
+    ]
+    _next(warehouse)
+    release(warehouse)
+    ask = cli(client)
+
+    def lookup(**params):
+        return ask("lookup_dim_values", **{"keyword": "甲公司", "top_k": 1, **params})
+
+    assert not lookup()["structuredContent"]["matches"] and "澄清" in str(lookup())
+    assert lookup(column_name="issuer")["structuredContent"]["matches"][0]["physical_value"] == "02"
+    assert not lookup(column_name="incomplete")["structuredContent"]["matches"]
+    assert not lookup(column_name="other")["structuredContent"]["matches"]
+    assert not lookup(keyword="新")["structuredContent"]["matches"]
+    assert not lookup(keyword="旧")["structuredContent"]["matches"]
+    assert len(ask("lookup_dim_values", keyword="区域")["structuredContent"]["matches"]) == 10
+    assert len(lookup(keyword="区域", top_k=1000)["structuredContent"]["matches"]) == 20
+
+
+def test_column_edges_do_not_resurrect_a_missing_endpoint_at_the_depth_limit(warehouse):
+    from test_build_diff import _next
+
+    client, gateway, *_ = warehouse
+    gateway.tables_rows = [
+        dict(gateway.tables_rows[0], table_id=11, table_name="source", column_name="new_amount"),
+        dict(gateway.tables_rows[0], table_id=12, table_name="orders", column_name="amount"),
+    ]
+    gateway.tasks_rows = [task(51, "source", "orders")]
+    _next(warehouse)
+    release(warehouse)
+    result = cli(client)(
+        "trace_lineage", table_fqn="hive.air_dw.orders", column_name="amount", depth=1
+    )
+    assert not result["isError"]
+    assert result["structuredContent"]["edges"] == []
+
+
+def test_lineage_omits_sql_with_unapproved_comma_source_or_comments(warehouse):
+    from test_build_diff import _next
+
+    client, gateway, *_ = warehouse
+    gateway.tables_rows = [
+        dict(
+            gateway.tables_rows[0],
+            table_id=i + 1,
+            table_name=name,
+            column_name="amount",
+            data_type="INT",
+        )
+        for i, name in enumerate(["source", "orders"])
+    ]
+    gateway.tasks_rows = []
+    for i, suffix in enumerate(
+        [", other.region.dim d WHERE s.amount=d.amount", " /* private_note */"]
+    ):
+        row = task(101 + i, "source", "orders")
+        row["task_src"] = row["task_src"].rstrip(";") + suffix + ";"
+        gateway.tasks_rows.append(row)
+    _next(warehouse)
+    release(warehouse)
+    result = cli(client)("trace_lineage", table_fqn="hive.air_dw.orders")
+    assert result["structuredContent"]["edges"]
+    assert "other.region" not in str(result) and "private_note" not in str(result)
+
+
+def test_swapped_statement_cannot_move_between_tasks(warehouse):
+    import json
+
+    from sqlalchemy import select
+    from test_build_diff import _next
+
+    from semantica_agent.modules.warehouse.models import ZoneBTaskSnapshot
+
+    client, gateway, factory, _ = warehouse
+    gateway.tables_rows = [
+        dict(
+            gateway.tables_rows[0],
+            table_id=i + 1,
+            table_name=name,
+            column_name="amount",
+            data_type="INT",
+        )
+        for i, name in enumerate(["first_src", "second_src", "orders"])
+    ]
+    gateway.tasks_rows = [task(41, "first_src", "orders"), task(42, "second_src", "orders")]
+    _next(warehouse)
+    release(warehouse)
+    with factory.begin() as db:
+        a, b = db.scalars(select(ZoneBTaskSnapshot).order_by(ZoneBTaskSnapshot.task_id)).all()
+        statements = json.loads(a.b3_statements_json)
+        statements[0]["redacted_sql"] = json.loads(b.b3_statements_json)[0]["redacted_sql"]
+        a.b3_statements_json = json.dumps(statements)
+    result = cli(client)("trace_lineage", table_fqn="hive.air_dw.orders")["structuredContent"]
+    by_id = {t["task_id"]: t for t in result["tasks"]}
+    assert "etl_sql" not in by_id["41"] and "second_src" in by_id["42"]["etl_sql"]

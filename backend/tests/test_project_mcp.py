@@ -217,7 +217,9 @@ def test_rejects_schema_violations_restricted_and_unavailable_tools(kb):
         ("execute_query", dict(sql="SELECT 1", dialect="Doris")),
     ]:
         assert "PROJECT_NO_WAREHOUSE_ZONE" in str(call(client, headers, name, **params))
-    assert "TOOL_UNAVAILABLE" in str(call(client, headers, "lookup_dim_values", keyword="测试"))
+    assert "PROJECT_NO_WAREHOUSE_ZONE" in str(
+        call(client, headers, "lookup_dim_values", keyword="测试", column_name="os")
+    )
 
 
 def test_archive_switch_blocks_old_sessions_except_previously_issued_anchor(kb):

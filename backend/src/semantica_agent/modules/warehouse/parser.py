@@ -380,9 +380,49 @@ def _compute_field_diffs(
     return diffs
 
 
+def _inline_values(row, approved_source):
+    """Accept complete, explicitly authorized metadata records only, never infer pairs."""
+    records = row.get("inline_enum_values")
+    if (
+        not approved_source
+        or row.get("dim_index_source") != approved_source
+        or not isinstance(records, list)
+        or len(records) > 100
+    ):
+        return {}
+    values = {}
+    for record in records:
+        if not isinstance(record, dict) or set(record) != {"physical_value", "display_label"}:
+            return {}
+        code, label = record["physical_value"], record["display_label"]
+        if not all(
+            isinstance(v, str) and v.strip() and len(v) <= 192 and "\x00" not in v
+            for v in (code, label)
+        ):
+            return {}
+        if values.setdefault(code, label) != label:
+            return {}
+    if not values:
+        return {}
+    return dict(
+        inline_enum_values=[
+            dict(physical_value=k, display_label=v) for k, v in sorted(values.items())
+        ]
+    )
+
+
+def b1_column(c):
+    return {
+        "name": c["column_name"],
+        **{k: c[k] for k in ("data_type", "seq_no", "is_nullable", "partition_status", "comment")},
+        **({"inline_enum_values": c["inline_enum_values"]} if c.get("inline_enum_values") else {}),
+    }
+
+
 def parse_zone_b_tables(
     *,
     raw_rows: Sequence[dict[str, Any]],
+    approved_dim_source: str | None = None,
     whitelist: Sequence[str],
     previous_tables_by_fqn: dict[str, dict[str, Any]] | None = None,
     header_diagnostics: Sequence[dict[str, Any]] = (),
@@ -544,6 +584,7 @@ def parse_zone_b_tables(
                 "comment_source": comment_source,
                 "column_comment": col_comment_raw,
                 "column_business_comment": biz_comment_raw,
+                **_inline_values(r, approved_dim_source if policy == "queryable" else None),
             }
 
         sorted_columns = sorted(
@@ -578,17 +619,7 @@ def parse_zone_b_tables(
             "unknown_seq_columns": unknown_seq_sorted,
             "grain_candidates": grain_candidates,
             "join_key_uniqueness_proven": False,
-            "columns": [
-                {
-                    "name": c["column_name"],
-                    "data_type": c["data_type"],
-                    "seq_no": c["seq_no"],
-                    "is_nullable": c["is_nullable"],
-                    "partition_status": c["partition_status"],
-                    "comment": c["comment"],
-                }
-                for c in sorted_columns
-            ],
+            "columns": [b1_column(c) for c in sorted_columns],
         }
         # Keep declared key order. Grain hints alone never prove uniqueness.
         primary_key = next(
@@ -630,7 +661,12 @@ def parse_zone_b_tables(
             "table_comment": table_comment,
             "query_policy": policy,
             "columns": [
-                {"name": c["column_name"], "comment": c["comment"]} for c in sorted_columns
+                {
+                    k: v
+                    for k, v in b1_column(c).items()
+                    if k in {"name", "comment", "inline_enum_values"}
+                }
+                for c in sorted_columns
             ],
         }
         schema_meta_hash = hashlib.sha256(

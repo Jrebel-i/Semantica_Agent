@@ -26,6 +26,7 @@ from semantica_agent.modules.semantics.validator import (
     validate_zone_c_document,
 )
 from semantica_agent.modules.warehouse.models import DtbPullConfig, ZoneBTableSnapshot
+from semantica_agent.modules.warehouse.parser import b1_column
 from semantica_agent.modules.warehouse.publication import VERSION, check_delivery, latest_success
 from semantica_agent.modules.warehouse.usecases import _scope
 
@@ -180,16 +181,7 @@ def _warehouse(session, settings, project_id, view, nodes):
     for table in tables:
         b1 = load_strict_yaml(table.b1_ossie_yaml)
         # The ledger checks derived columns. They must describe the delivered B1 exactly.
-        columns = [
-            {
-                "name": c["column_name"],
-                **{
-                    k: c[k]
-                    for k in ("data_type", "partition_status", "seq_no", "is_nullable", "comment")
-                },
-            }
-            for c in json.loads(table.columns_json)
-        ]
+        columns = [b1_column(c) for c in json.loads(table.columns_json)]
         if (
             b1["table_fqn"] != table.table_fqn
             or b1["query_policy"] != table.query_policy

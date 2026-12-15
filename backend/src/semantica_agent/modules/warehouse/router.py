@@ -206,6 +206,7 @@ def get_project_zone_b_table_detail(
     actor = _require_actor(request)
     data = get_zone_b_table_detail(
         request.app.state.engine,
+        request.app.state.settings,
         project_id,
         table_fqn,
         actor=actor,

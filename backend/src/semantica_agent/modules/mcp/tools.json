@@ -78,7 +78,7 @@
   },
   {
     "name": "describe_tables",
-    "description": "读取 B1 物理表精确定义与 C 区语义绑定（当前不可用）",
+    "description": "读取 B1 物理表精确定义与 C 区语义绑定",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -99,7 +99,7 @@
   },
   {
     "name": "lookup_dim_values",
-    "description": "维度枚举值归一化映射（当前不可用）",
+    "description": "维度枚举值归一化映射",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -127,7 +127,7 @@
   },
   {
     "name": "trace_lineage",
-    "description": "B2/B3 表级与字段级加工血缘追踪（当前不可用）",
+    "description": "B2/B3 表级与字段级加工血缘追踪",
     "inputSchema": {
       "type": "object",
       "required": [

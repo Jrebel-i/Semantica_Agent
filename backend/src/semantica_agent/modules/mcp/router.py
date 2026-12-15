@@ -209,7 +209,7 @@ def call_tool(request, session, context, actor, rid, params):
 
     from semantica_agent.modules.builds.pg_retention import pin_release
 
-    from . import evidence
+    from . import evidence, metadata
 
     name = params.get("name")
     args = params.get("arguments", {})
@@ -219,21 +219,29 @@ def call_tool(request, session, context, actor, rid, params):
     schema = tool["inputSchema"]
     if not Draft202012Validator(schema).is_valid(args) or args.keys() - schema["properties"].keys():
         return tool_result(rid, "INVALID_TOOL_ARGUMENTS", True)
-    if actor.project_type == "knowledge_only" and name in {
-        "describe_tables",
-        "trace_lineage",
-        "sample_table_data",
-        "validate_sql",
-        "execute_query",
-    }:
+    if actor.project_type == "knowledge_only" and (
+        name
+        in {
+            "describe_tables",
+            "trace_lineage",
+            "sample_table_data",
+            "validate_sql",
+            "execute_query",
+        }
+        or (name == "lookup_dim_values" and ("table_fqn" in args or "column_name" in args))
+    ):
         return tool_result(rid, "PROJECT_NO_WAREHOUSE_ZONE", True)
-    if name not in {"search_knowledge", "read_knowledge_doc"}:
+    if name not in {"search_knowledge", "read_knowledge_doc"} and name not in metadata.TOOLS:
         return tool_result(rid, "TOOL_UNAVAILABLE", True)
     session.expunge(context)
     session.rollback()
     try:
         if name == "search_knowledge":
             data, notice = evidence.search(request.app.state, actor, context, args)
+        elif name in metadata.TOOLS:
+            data, notice = metadata.query(
+                request.app.state, context, actor.project_type, name, args
+            )
         else:
             notice = None
             data = evidence.read(request.app.state, context, args)
