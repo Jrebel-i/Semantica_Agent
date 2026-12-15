@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useChatSessions } from './ChatSessions';
 import { Link } from 'react-router-dom';
 import { buildWorkbenchPath } from '../lib/routes';
 import { ModelFeedback } from './PersonalModelsPanel';
@@ -6,28 +6,19 @@ import type { PersonalModels } from './usePersonalModels';
 
 const control = 'min-w-0 max-w-full rounded-lg border border-[var(--line)] bg-[var(--sheet)] px-2 py-1.5 disabled:opacity-60';
 
-interface Draft {
-  scope: string;
-  text: string;
-  image?: File;
-  agent?: string;
-  model?: string;
-  level?: string;
-}
-
-export function useAskDraft(scope: string, models: PersonalModels) {
-  const [draft, setDraft] = useState<Draft>({ scope, text: '' });
-  if (draft.scope !== scope) setDraft({ scope, text: '' });
+export function useAskDraft(models: PersonalModels) {
+  const {draft, setDraft} = useChatSessions();
   const runners = models.pool?.bound ? models.pool.runners : [];
-  const runner = runners.find((item) => item.agent_id === draft.agent) ?? runners[0];
+  const runner = draft.agent ? runners.find((item) => item.agent_id === draft.agent) : runners[0];
   const options = runner?.models.filter((item) => runner.selected_model_ids.includes(item.model_id)) ?? [];
-  const model = options.find((item) => item.model_id === draft.model) ?? options[0];
+  const model = draft.model ? options.find((item) => item.model_id === draft.model) : options[0];
   const levels = model?.thinking_levels ?? [];
-  const level = draft.level && levels.includes(draft.level) ? draft.level : levels[0];
+  const staleLevel = !!model && !!draft.level && !levels.includes(draft.level);
+  const level = staleLevel ? undefined : draft.level ?? levels[0];
   const blockedImage = !!draft.image && !model?.vision_supported;
-  const ready = !!model && !blockedImage && !models.pending;
+  const ready = !!model && !staleLevel && !blockedImage && !models.pending;
 
-  return { draft, setDraft, runners, runner, options, model, levels, level, ready, blockedImage };
+  return { draft, setDraft, runners, runner, options, model, levels, level, staleLevel, ready, blockedImage };
 }
 
 export function AskModelControls({ models, composer, projectId }: {
@@ -35,7 +26,7 @@ export function AskModelControls({ models, composer, projectId }: {
   composer: ReturnType<typeof useAskDraft>;
   projectId: string | null;
 }) {
-  const { draft, setDraft, runners, runner, options, model, levels, level, blockedImage } = composer;
+  const { draft, setDraft, runners, runner, options, model, levels, level, staleLevel, blockedImage } = composer;
   return (
     <div className="mt-4 space-y-3 text-[13px]">
       <textarea aria-label="问数草稿" placeholder="输入你的问题" rows={2} value={draft.text}
@@ -44,22 +35,29 @@ export function AskModelControls({ models, composer, projectId }: {
       <ModelFeedback models={models} />
       {models.pool?.bound && (
         <div className="flex flex-wrap items-center gap-2">
-          {runner ? (
+          {runners.length ? (
             <>
-              <select aria-label="问数运行器" className={control} value={runner.agent_id}
+              <select aria-label="问数运行器" className={control} value={runner?.agent_id ?? ''}
                 onChange={(event) => setDraft({ ...draft, agent: event.target.value, model: undefined, level: undefined })}>
+                {!runner && <option value="">运行器已停用，请重选</option>}
                 {runners.map((item) => <option key={item.agent_id} value={item.agent_id}>{item.display_name}</option>)}
               </select>
-              <select aria-label="问数模型" className={control} disabled={!model} value={model?.model_id ?? ''}
+              <select aria-label="问数模型" className={control} disabled={!options.length} value={model?.model_id ?? ''}
                 onChange={(event) => setDraft({ ...draft, model: event.target.value, level: undefined })}>
-                {!model && <option value="">未选模型</option>}
+                {!model && <option value="">{draft.model ? '模型已不可用，请重选' : '未选模型'}</option>}
                 {options.map(({ model_id }) => <option key={model_id} value={model_id}>{model_id}</option>)}
               </select>
               <select aria-label="思考档位" className={control} disabled={!levels.length} value={level ?? ''}
                 onChange={(event) => setDraft({ ...draft, level: event.target.value })}>
-                {!levels.length && <option value="">不可调整思考档位</option>}
+                {staleLevel && <option value="" disabled>原档位已不可用，请重选</option>}
+                {!staleLevel && !levels.length && <option value="">不可调整思考档位</option>}
                 {levels.map((value) => <option key={value} value={value}>{value}</option>)}
               </select>
+              {staleLevel && !levels.length && (
+                <button type="button" className={control} onClick={() => setDraft({ ...draft, level: undefined })}>
+                  改用标准推理
+                </button>
+              )}
               <label className={control + ' cursor-pointer focus-within:ring ' + (model?.vision_supported ? '' : 'opacity-50')}>
                 添加图片
                 <input className="sr-only" type="file" accept="image/*" disabled={!model?.vision_supported}
@@ -76,7 +74,10 @@ export function AskModelControls({ models, composer, projectId }: {
             state={{ modelAgent: runner?.agent_id ?? '' }}>模型偏好</Link>
         </div>
       )}
-      {runner && !model && (
+      {runner && !model && options.length > 0 && (
+        <p role="status">原模型已不可用，请重新选择问数模型。</p>
+      )}
+      {runner && !model && !options.length && (
         <p role="status" className="break-all">
           {runner.display_name}{runner.mode === 'empty' ? ' 已清空选择' : ' 没有可用模型'}，无法发送。请在模型偏好中选择模型或恢复默认。
         </p>

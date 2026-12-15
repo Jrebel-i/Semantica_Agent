@@ -1,3 +1,4 @@
+import { useChatSessions, SessionHistory } from './ChatSessions';
 import {
   Activity,
   AlertTriangle,
@@ -149,7 +150,8 @@ export function WorkbenchShell({
       : null;
 
   const projectDisplay = route.projectId ?? '未绑定项目上下文';
-  const sessionDisplay = '当前会话：未创建（等待 S10）';
+  const chat = useChatSessions();
+  const sessionDisplay = chat.current?.title ?? '新会话';
 
   const apiVersion = versionState?.data ?? null;
   const buildComparison = compareBuildIdentity(clientBuild, apiVersion);
@@ -245,7 +247,7 @@ export function WorkbenchShell({
           <div className="px-3.5 pt-3.5">
             <Link
               to={buildWorkbenchPath({ projectId: safeAskProjectId, view: 'ask' })}
-              onClick={() => isMobile && setMobileDrawerOpen(false)}
+              onClick={() => {chat.newSession(); if (isMobile) setMobileDrawerOpen(false);}}
               className="flex w-full items-center justify-center gap-2 rounded-[9px] bg-[var(--primary)] px-3.5 py-2.5 text-[14px] font-medium text-white transition-colors hover:bg-[var(--primary-hover)]"
             >
               <Plus className="h-4 w-4 shrink-0" />
@@ -385,12 +387,9 @@ export function WorkbenchShell({
 
         <div className="mt-5 border-t border-[var(--line)] pt-4" data-testid="sidebar-session-context">
           <div className="px-2.5 text-[12px] font-medium text-[var(--muted)]">当前会话</div>
-          <div className="mt-1.5 rounded-lg border border-dashed border-[var(--line)] bg-[var(--sheet)] px-3 py-2.5 text-[12px] text-[var(--muted)]">
-            <div className="font-medium text-[var(--ink)]">{sessionDisplay}</div>
-            <p className="mt-1 leading-relaxed">
-              基础工作台已就绪，身份鉴权与历史会话将在 S02 / S10 接入后显示。
-            </p>
-          </div>
+          {route.view === 'ask' && activeProject && safeAskProjectId && !route.isUnknownPath ?
+            <SessionHistory close={() => isMobile && setMobileDrawerOpen(false)} /> :
+            <div className="truncate px-2.5 py-2 text-[13px]">{sessionDisplay}</div>}
         </div>
       </nav>
 

@@ -536,6 +536,43 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/chat/sessions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Chat Sessions */
+        get: operations["list_chat_sessions_api_v1_chat_sessions_get"];
+        put?: never;
+        /** Create Chat Session */
+        post: operations["create_chat_session_api_v1_chat_sessions_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/chat/sessions/{session_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Chat Session */
+        get: operations["get_chat_session_api_v1_chat_sessions__session_id__get"];
+        put?: never;
+        post?: never;
+        /** Delete Chat Session */
+        delete: operations["delete_chat_session_api_v1_chat_sessions__session_id__delete"];
+        options?: never;
+        head?: never;
+        /** Update Chat Session */
+        patch: operations["update_chat_session_api_v1_chat_sessions__session_id__patch"];
+        trace?: never;
+    };
     "/api/v1/distillation/{project_id}/items": {
         parameters: {
             query?: never;
@@ -2077,6 +2114,18 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[ChatSessionItem] */
+        ApiEnvelope_ChatSessionItem_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["ChatSessionItem"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[CreateServiceAccountData] */
         ApiEnvelope_CreateServiceAccountData_: {
             /** Code */
@@ -2358,6 +2407,18 @@ export interface components {
             /** Code */
             code: string;
             data?: components["schemas"]["OssieReport"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[PaginatedData[ChatSessionItem]] */
+        ApiEnvelope_PaginatedData_ChatSessionItem__: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["PaginatedData_ChatSessionItem_"] | null;
             /** Message */
             message: string;
             /** Request Id */
@@ -3173,6 +3234,47 @@ export interface components {
             /** Old Password */
             old_password: string;
         };
+        /** ChatConfiguration */
+        ChatConfiguration: {
+            /** Agent Runner */
+            agent_runner: string;
+            /** Dialect */
+            dialect?: ("Doris" | "Presto") | null;
+            /** Model Id */
+            model_id: string;
+            /** Thinking Level */
+            thinking_level?: string | null;
+        };
+        /** ChatSessionItem */
+        ChatSessionItem: {
+            /** Agent Runner */
+            agent_runner: string;
+            /** Dialect */
+            dialect?: ("Doris" | "Presto") | null;
+            /**
+             * Lifecycle
+             * @enum {string}
+             */
+            lifecycle: "active" | "archived";
+            /** Model Id */
+            model_id: string;
+            /** Project Id */
+            project_id: string;
+            /** Session Id */
+            session_id: string;
+            /** Thinking Level */
+            thinking_level?: string | null;
+            /**
+             * Title
+             * @default 新会话
+             */
+            title: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+        };
         /**
          * CommitApprovedRevisionInput
          * @description Payload for POST /api/v1/knowledge/{project_id}/zone-c/commits.
@@ -3271,6 +3373,24 @@ export interface components {
              * @enum {string}
              */
             protocol_family: "pi_rpc" | "anthropic_claude" | "openai_codex";
+        };
+        /** CreateChatSession */
+        CreateChatSession: {
+            /** Agent Runner */
+            agent_runner: string;
+            /** Dialect */
+            dialect?: ("Doris" | "Presto") | null;
+            /** Model Id */
+            model_id: string;
+            /** Project Id */
+            project_id: string;
+            /** Thinking Level */
+            thinking_level?: string | null;
+            /**
+             * Title
+             * @default 新会话
+             */
+            title: string;
         };
         /**
          * CreateFolderInput
@@ -4928,6 +5048,19 @@ export interface components {
             /** Validator */
             validator: string;
         };
+        /** PaginatedData[ChatSessionItem] */
+        PaginatedData_ChatSessionItem_: {
+            /** Items */
+            items: components["schemas"]["ChatSessionItem"][];
+            /** Page */
+            page: number;
+            /** Page Size */
+            page_size: number;
+            /** Total */
+            total: number;
+            /** Total Pages */
+            total_pages: number;
+        };
         /** PaginatedData[IamUserItem] */
         PaginatedData_IamUserItem_: {
             /** Items */
@@ -6076,6 +6209,14 @@ export interface components {
             expected_version: number;
             /** Pinned Version */
             pinned_version?: string | null;
+        };
+        /** UpdateChatSession */
+        UpdateChatSession: {
+            configuration?: components["schemas"]["ChatConfiguration"] | null;
+            /** Lifecycle */
+            lifecycle?: ("active" | "archived") | null;
+            /** Title */
+            title?: string | null;
         };
         /**
          * UpdateDocumentFlagsInput
@@ -8781,6 +8922,177 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_RollbackPreview_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_chat_sessions_api_v1_chat_sessions_get: {
+        parameters: {
+            query: {
+                project_id: string;
+                lifecycle?: "active" | "archived";
+                search?: string;
+                page?: number;
+                page_size?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_PaginatedData_ChatSessionItem__"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_chat_session_api_v1_chat_sessions_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateChatSession"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ChatSessionItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_chat_session_api_v1_chat_sessions__session_id__get: {
+        parameters: {
+            query?: {
+                project_id?: string | null;
+            };
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ChatSessionItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_chat_session_api_v1_chat_sessions__session_id__delete: {
+        parameters: {
+            query?: {
+                project_id?: string | null;
+            };
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ChatSessionItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_chat_session_api_v1_chat_sessions__session_id__patch: {
+        parameters: {
+            query?: {
+                project_id?: string | null;
+            };
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateChatSession"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ChatSessionItem_"];
                 };
             };
             /** @description Validation Error */

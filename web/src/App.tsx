@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BrowserRouter, useLocation, useNavigate } from 'react-router-dom';
 import { DingTalkCallbackPage } from './components/DingTalkCallbackPage';
 import { LoginPage } from './components/LoginPage';
+import { ChatSessions } from './components/ChatSessions';
+import { canAccessView } from './lib/rbac';
 import { ThemeProvider } from './components/ThemeProvider';
 import { WorkbenchShell } from './components/WorkbenchShell';
 import { WorkbenchView } from './components/WorkbenchView';
@@ -255,39 +257,46 @@ function WorkbenchRouterContent() {
     );
   }
 
+  const canAsk = canAccessView(session, 'ask', route.projectId);
+  const scope = JSON.stringify([session.user.user_id, session.session_id, route.projectId, canAsk]);
   return (
-    <WorkbenchShell
-      route={route}
-      session={session}
-      projects={projects}
-      activeProject={activeProject}
-      clientBuild={clientBuild}
-      versionState={versionState}
-      readinessState={readinessState}
-      isRefreshingStatus={isRefreshing}
-      onRefreshStatus={() => void loadStatus()}
-      onLogout={() => void handleLogout()}
-      authNotice={expiredNotice}
-      onDismissAuthNotice={() => setExpiredNotice(null)}
-    >
-      <WorkbenchView
+    <ChatSessions key={scope} scope={scope}
+      projectId={activeProject?.project_id ?? null}
+      enabled={route.view === 'ask' && !route.isUnknownPath && canAsk}
+      onUnauthorized={handleUnauthorized}>
+      <WorkbenchShell
         route={route}
         session={session}
         projects={projects}
         activeProject={activeProject}
-        projectsLoading={projectsLoading}
-        projectsError={projectsError}
-        onRefreshProjects={() => void loadProjects()}
-        onRefreshSession={refreshSession}
         clientBuild={clientBuild}
         versionState={versionState}
         readinessState={readinessState}
         isRefreshingStatus={isRefreshing}
         onRefreshStatus={() => void loadStatus()}
         onLogout={() => void handleLogout()}
-        onUnauthorized={handleUnauthorized}
-      />
-    </WorkbenchShell>
+        authNotice={expiredNotice}
+        onDismissAuthNotice={() => setExpiredNotice(null)}
+      >
+        <WorkbenchView
+          route={route}
+          session={session}
+          projects={projects}
+          activeProject={activeProject}
+          projectsLoading={projectsLoading}
+          projectsError={projectsError}
+          onRefreshProjects={() => void loadProjects()}
+          onRefreshSession={refreshSession}
+          clientBuild={clientBuild}
+          versionState={versionState}
+          readinessState={readinessState}
+          isRefreshingStatus={isRefreshing}
+          onRefreshStatus={() => void loadStatus()}
+          onLogout={() => void handleLogout()}
+          onUnauthorized={handleUnauthorized}
+        />
+      </WorkbenchShell>
+    </ChatSessions>
   );
 }
 

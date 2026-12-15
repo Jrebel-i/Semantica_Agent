@@ -2,8 +2,6 @@ import {
   CheckCircle2,
   Database,
   FileDown,
-  KeyRound,
-  MessageSquare,
   Play,
   RefreshCw,
   ShieldAlert,
@@ -31,7 +29,7 @@ import {
   type WebBuildMeta,
 } from '../lib/systemApi';
 import type { SessionData } from '../lib/authApi';
-import { AskModelControls, useAskDraft } from './AskModelControls';
+import { ChatPanel } from './ChatPanel';
 import { usePersonalModels } from './usePersonalModels';
 import { DistillationReviewPanel } from './DistillationReviewPanel';
 import { BuildDiffPanel } from './BuildDiffPanel';
@@ -115,10 +113,6 @@ export function WorkbenchView({
     draftScope, hasKey, session?.credential_status?.litellm_sk_masked, session?.credential_status?.litellm_base_url,
   ]) : null;
   const models = usePersonalModels(modelScope, onUnauthorized);
-  const composer = useAskDraft(draftScope, models);
-  const bound = hasKey && models.pool?.bound !== false;
-  const canSend = bound && composer.ready && activeProjectStatus !== 'archived';
-
   useEffect(() => {
     if (!canManageProjects && govTab !== 'rbac') {
       setGovTab('rbac');
@@ -482,86 +476,9 @@ export function WorkbenchView({
               onUnauthorized={onUnauthorized}
             />
           )}
-          {route.view === 'ask' && (
-            <section
-              data-testid="ask-credential-readiness"
-              className="rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-5"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-2">
-                  <MessageSquare className="h-4 w-4 text-[var(--accent)]" />
-                  <h2 className="text-[15px] font-semibold">问数发送与数仓取数凭据状态</h2>
-                </div>
-                <Link
-                  to={buildWorkbenchPath({ projectId: route.projectId, view: 'settings' })}
-                  className="inline-flex items-center gap-1 rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-[12px] font-medium hover:bg-[var(--hover)]"
-                >
-                  <KeyRound className="h-3.5 w-3.5" />
-                  <span>前往个人凭据设置</span>
-                </Link>
-              </div>
-
-              <div className="mt-3 flex flex-wrap items-center gap-2.5 text-[12px]">
-                <span
-                  className={`rounded-full px-2.5 py-1 font-medium ${
-                    bound
-                      ? 'bg-[var(--tint)] text-[var(--accent)]'
-                      : 'bg-amber-500/15 text-amber-800 dark:text-amber-200'
-                  }`}
-                >
-                  {bound
-                    ? `个人 LiteLLM SK 已绑定 (${session?.credential_status?.litellm_sk_masked ?? '••••'})`
-                    : '未绑定个人 LiteLLM SK（412 拦截在线发送）'}
-                </span>
-                <span
-                  className={`rounded-full px-2.5 py-1 font-medium ${
-                    session?.credential_status?.dtb_dev_key_bound
-                      ? 'bg-[var(--tint)] text-[var(--accent)]'
-                      : 'bg-[var(--rail)] text-[var(--muted)]'
-                  }`}
-                >
-                  {session?.credential_status?.dtb_dev_key_bound
-                    ? `个人 DTB Dev Key 已绑定 (${session.credential_status.dtb_dev_key_masked ?? '••••'})`
-                    : '未绑定 DTB Dev Key（仅生成与校验 SQL 模式）'}
-                </span>
-              </div>
-
-              {hasKey && <AskModelControls models={models} composer={composer} projectId={route.projectId} />}
-              <div className="mt-4 flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  data-testid="btn-ask-send"
-                  disabled={!canSend}
-                  aria-disabled={!canSend}
-                  className="rounded-[9px] bg-[var(--primary)] px-3.5 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  {bound
-                    ? '发送问数请求（个人 SK）'
-                    : '发送问数受限 (412 · 需绑定个人 SK)'}
-                </button>
-                <button
-                  type="button"
-                  data-testid="btn-ask-sql-validate"
-                  disabled={!canSend || isKnowledgeOnly}
-                  className="rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3.5 py-1.5 text-[12px] font-medium hover:bg-[var(--hover)] disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  生成与校验 SQL
-                </button>
-                <button
-                  type="button"
-                  data-testid="btn-ask-sql-execute"
-                  disabled={!session?.credential_status?.dtb_dev_key_bound || isKnowledgeOnly}
-                  aria-disabled={!session?.credential_status?.dtb_dev_key_bound || isKnowledgeOnly}
-                  className="rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3.5 py-1.5 text-[12px] font-medium hover:bg-[var(--hover)] disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  {isKnowledgeOnly
-                    ? '纯知识项目不支持取数'
-                    : session?.credential_status?.dtb_dev_key_bound
-                      ? '执行只读 SQL 查询（个人 DTB Key）'
-                      : '只读执行不可用（缺个人 DTB Dev Key）'}
-                </button>
-              </div>
-            </section>
+          {route.view === 'ask' && (activeProject && session ?
+            <ChatPanel project={activeProject} session={session} models={models} /> :
+            <p>{projectsLoading ? '正在读取项目…' : '请从顶部选择问数项目。'}</p>
           )}
           {activeProject && activeProjectType === 'warehouse' && activeProjectStatus === 'active' && (
             <section
@@ -629,7 +546,7 @@ export function WorkbenchView({
             </section>
           )}
 
-          {activeProject && isKnowledgeOnly && (
+          {route.view !== 'ask' && activeProject && isKnowledgeOnly && (
             <section
               data-testid="knowledge-only-gating-card"
               className="rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-5"
@@ -731,7 +648,7 @@ export function WorkbenchView({
           <div className="mt-4 rounded-xl border border-dashed border-[var(--line)] bg-[var(--rail)] p-4 text-[13px] text-[var(--muted)]">
             <span className="font-medium text-[var(--ink)]">当前状态：</span>
             {route.view === 'ask'
-              ? '空工作台与版本核验已上线，问数会话与流式对话将在 S10 接入。'
+              ? '会话设置可保存。草稿和图片只保留在本页，尚未接入消息发送。'
               : `「${viewDef.label}${route.subView ? ` / ${route.subView}` : ''}」页面路由已就绪，业务数据与操作入口随所属模块接入。`}
           </div>
         </section>
