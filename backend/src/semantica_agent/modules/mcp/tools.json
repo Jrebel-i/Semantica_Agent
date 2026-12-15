@@ -166,7 +166,7 @@
   },
   {
     "name": "sample_table_data",
-    "description": "最新分区安全只读探查取样（当前不可用）",
+    "description": "以本人授权查看最新可核验分区，最多 15 列和 20 行",
     "inputSchema": {
       "type": "object",
       "required": [

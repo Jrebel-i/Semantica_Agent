@@ -41,6 +41,220 @@ const KNOWLEDGE_PROJECT: ProjectItem = {
   dtb_pull_configured: false,
 };
 
+const treePayload = {
+  project_id: 'proj_dw',
+  batch_id: 'dtb_batch_2',
+  snapshot_at_utc: '2026-12-14T10:15:00Z',
+  total_tables: 2,
+  queryable_count: 1,
+  lineage_only_count: 1,
+  personal_key_required: false,
+  catalogs: [
+    {
+      catalog_name: 'hive',
+      database_count: 1,
+      table_count: 1,
+      databases: [
+        {
+          database_name: 'air_dw',
+          table_count: 1,
+          tables: [
+            {
+              table_fqn: 'hive.air_dw.orders',
+              catalog_name: 'hive',
+              database_name: 'air_dw',
+              table_name: 'orders',
+              table_layer: 'DWD',
+              table_comment: 'Hive 订单表',
+              query_policy: 'queryable',
+              column_count: 2,
+              partition_count: 1,
+              unknown_seq_count: 1,
+              diff_count: 1,
+              diagnostic_count: 1,
+              b1_sha256: 'abc123',
+            },
+          ],
+        },
+      ],
+    },
+    {
+      catalog_name: 'doris',
+      database_count: 1,
+      table_count: 1,
+      databases: [
+        {
+          database_name: 'air_dw',
+          table_count: 1,
+          tables: [
+            {
+              table_fqn: 'doris.air_dw.orders',
+              catalog_name: 'doris',
+              database_name: 'air_dw',
+              table_name: 'orders',
+              table_layer: 'ADS',
+              table_comment: 'Doris 仅血缘订单表',
+              query_policy: 'lineage_only',
+              column_count: 1,
+              partition_count: 0,
+              unknown_seq_count: 0,
+              diff_count: 0,
+              diagnostic_count: 1,
+              b1_sha256: 'def456',
+            },
+          ],
+        },
+      ],
+    },
+  ],
+};
+
+const detailsByFqn: Record<string, Record<string, unknown>> = {
+  'hive.air_dw.orders': {
+    project_id: 'proj_dw',
+    batch_id: 'dtb_batch_2',
+    previous_batch_id: 'dtb_batch_1',
+    catalog_name: 'hive',
+    database_name: 'air_dw',
+    table_name: 'orders',
+    table_fqn: 'hive.air_dw.orders',
+    table_layer: 'DWD',
+    table_comment: 'Hive 订单表',
+    output_task_id: '7001',
+    query_policy: 'queryable',
+    policy_reason: 'Authorized within project whitelist',
+    policy_evidence: ['scope:authorized_whitelist', 'layer:DWD'],
+    columns: [
+      {
+        column_name: 'dt',
+        data_type: 'STRING',
+        seq_no: 10001,
+        is_nullable: false,
+        is_partition: true,
+        partition_status: 'partition',
+        comment: '分区日期',
+        comment_source: 'column_comment',
+        column_comment: '分区日期',
+        column_business_comment: '',
+      },
+      {
+        column_name: 'unmapped_col',
+        data_type: 'STRING',
+        seq_no: null,
+        is_nullable: true,
+        is_partition: false,
+        partition_status: 'unknown',
+        comment: '业务注释回退',
+        comment_source: 'column_business_comment',
+        column_comment: '',
+        column_business_comment: '业务注释回退',
+      },
+    ],
+    partition_columns: ['dt'],
+    unknown_seq_columns: ['unmapped_col'],
+    grain_candidates: ['order_id'],
+    field_diffs: [
+      {
+        column_name: 'amount',
+        diff_kind: 'type_changed',
+        before: { data_type: 'INT' },
+        after: { data_type: 'BIGINT' },
+      },
+    ],
+    diagnostics: [
+      {
+        code: 'PARTITION_UNKNOWN_FROM_SEQ',
+        severity: 'warning',
+        message: "Column 'unmapped_col' has missing seq_no; marked 'unknown'",
+      },
+    ],
+    cross_table_candidates: [],
+    b1_file_path: 'b_zone/hive/air_dw/orders.ossie.yaml',
+    b1_ossie_yaml: 'layer: zone_b_b1\ntable_fqn: hive.air_dw.orders\n',
+    b1_sha256: 'abc1234567890000',
+    schema_core_hash: 'core12345678',
+    schema_meta_hash: 'meta12345678',
+    personal_key_required: false,
+    sampling_requires_personal_key: true,
+    created_at_utc: '2026-12-14T10:15:00Z',
+  },
+  'doris.air_dw.orders': {
+    project_id: 'proj_dw',
+    batch_id: 'dtb_batch_2',
+    previous_batch_id: null,
+    catalog_name: 'doris',
+    database_name: 'air_dw',
+    table_name: 'orders',
+    table_fqn: 'doris.air_dw.orders',
+    table_layer: 'ADS',
+    table_comment: 'Doris 仅血缘订单表',
+    output_task_id: null,
+    query_policy: 'lineage_only',
+    policy_reason: 'Explicit policy restricts table to lineage_only',
+    policy_evidence: ['policy:explicit_lineage_only'],
+    columns: [
+      {
+        column_name: 'order_cnt',
+        data_type: 'BIGINT',
+        seq_no: 1,
+        is_nullable: true,
+        is_partition: false,
+        partition_status: 'non_partition',
+        comment: '订单量',
+        comment_source: 'column_comment',
+        column_comment: '订单量',
+        column_business_comment: '',
+      },
+    ],
+    partition_columns: [],
+    unknown_seq_columns: [],
+    grain_candidates: [],
+    field_diffs: [],
+    diagnostics: [],
+    cross_table_candidates: [],
+    b1_file_path: 'b_zone/doris/air_dw/orders.ossie.yaml',
+    b1_ossie_yaml: 'layer: zone_b_b1\ntable_fqn: doris.air_dw.orders\n',
+    b1_sha256: 'def4567890000',
+    schema_core_hash: 'core87654321',
+    schema_meta_hash: 'meta87654321',
+    personal_key_required: false,
+    sampling_requires_personal_key: true,
+    created_at_utc: '2026-12-14T10:15:00Z',
+  },
+};
+
+function warehouseFetch(sample: (init?: RequestInit) => Promise<Response> = async () => jsonResponse({}, 404)) {
+  return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    if (url.endsWith('/sample')) return sample(init);
+    if (url.includes('/zone-b/catalog-tree')) {
+      return jsonResponse({
+        code: 'OK',
+        message: 'success',
+        request_id: 'r1',
+        data: treePayload,
+      });
+    }
+    if (url.includes('/zone-b/tables/')) {
+      const rawFqn = decodeURIComponent(url.split('/zone-b/tables/')[1].split('?')[0]);
+      const detail = detailsByFqn[rawFqn];
+      return detail
+        ? jsonResponse({ code: 'OK', message: 'success', request_id: 'r2', data: detail })
+        : jsonResponse({ code: 'ZONE_B_TABLE_NOT_FOUND', message: 'missing', request_id: 'r3' }, 404);
+    }
+    return jsonResponse({ code: 'NOT_FOUND', message: url }, 404);
+  });
+}
+
+const sampleData = {
+  table_fqn: 'hive.air_dw.orders', batch_id: 'dtb_batch_2', release_id: 'release2',
+  columns: ['dt', 'unmapped_col'], rows: [['20261214', null]],
+  partitions: { dt: '20261214' }, sampled_at: '2026-12-14T10:16:00Z',
+};
+function success(data: components['schemas']['SampleResult'] = sampleData) {
+  return jsonResponse({ code: 'OK', message: 'success', request_id: 'sample1', data });
+}
+
 describe('ZoneBWarehouseFlow', () => {
   afterEach(() => {
     cleanup();
@@ -53,207 +267,7 @@ describe('ZoneBWarehouseFlow', () => {
       const user = userEvent.setup();
       const writeText = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue(undefined);
 
-      const treePayload = {
-        project_id: 'proj_dw',
-        batch_id: 'dtb_batch_2',
-        snapshot_at_utc: '2026-12-14T10:15:00Z',
-        total_tables: 2,
-        queryable_count: 1,
-        lineage_only_count: 1,
-        personal_key_required: false,
-        catalogs: [
-          {
-            catalog_name: 'hive',
-            database_count: 1,
-            table_count: 1,
-            databases: [
-              {
-                database_name: 'air_dw',
-                table_count: 1,
-                tables: [
-                  {
-                    table_fqn: 'hive.air_dw.orders',
-                    catalog_name: 'hive',
-                    database_name: 'air_dw',
-                    table_name: 'orders',
-                    table_layer: 'DWD',
-                    table_comment: 'Hive 订单表',
-                    query_policy: 'queryable',
-                    column_count: 2,
-                    partition_count: 1,
-                    unknown_seq_count: 1,
-                    diff_count: 1,
-                    diagnostic_count: 1,
-                    b1_sha256: 'abc123',
-                  },
-                ],
-              },
-            ],
-          },
-          {
-            catalog_name: 'doris',
-            database_count: 1,
-            table_count: 1,
-            databases: [
-              {
-                database_name: 'air_dw',
-                table_count: 1,
-                tables: [
-                  {
-                    table_fqn: 'doris.air_dw.orders',
-                    catalog_name: 'doris',
-                    database_name: 'air_dw',
-                    table_name: 'orders',
-                    table_layer: 'ADS',
-                    table_comment: 'Doris 仅血缘订单表',
-                    query_policy: 'lineage_only',
-                    column_count: 1,
-                    partition_count: 0,
-                    unknown_seq_count: 0,
-                    diff_count: 0,
-                    diagnostic_count: 1,
-                    b1_sha256: 'def456',
-                  },
-                ],
-              },
-            ],
-          },
-        ],
-      };
-
-      const detailsByFqn: Record<string, Record<string, unknown>> = {
-        'hive.air_dw.orders': {
-          project_id: 'proj_dw',
-          batch_id: 'dtb_batch_2',
-          previous_batch_id: 'dtb_batch_1',
-          catalog_name: 'hive',
-          database_name: 'air_dw',
-          table_name: 'orders',
-          table_fqn: 'hive.air_dw.orders',
-          table_layer: 'DWD',
-          table_comment: 'Hive 订单表',
-          output_task_id: '7001',
-          query_policy: 'queryable',
-          policy_reason: 'Authorized within project whitelist',
-          policy_evidence: ['scope:authorized_whitelist', 'layer:DWD'],
-          columns: [
-            {
-              column_name: 'dt',
-              data_type: 'STRING',
-              seq_no: 10001,
-              is_nullable: false,
-              is_partition: true,
-              partition_status: 'partition',
-              comment: '分区日期',
-              comment_source: 'column_comment',
-              column_comment: '分区日期',
-              column_business_comment: '',
-            },
-            {
-              column_name: 'unmapped_col',
-              data_type: 'STRING',
-              seq_no: null,
-              is_nullable: true,
-              is_partition: false,
-              partition_status: 'unknown',
-              comment: '业务注释回退',
-              comment_source: 'column_business_comment',
-              column_comment: '',
-              column_business_comment: '业务注释回退',
-            },
-          ],
-          partition_columns: ['dt'],
-          unknown_seq_columns: ['unmapped_col'],
-          grain_candidates: ['order_id'],
-          field_diffs: [
-            {
-              column_name: 'amount',
-              diff_kind: 'type_changed',
-              before: { data_type: 'INT' },
-              after: { data_type: 'BIGINT' },
-            },
-          ],
-          diagnostics: [
-            {
-              code: 'PARTITION_UNKNOWN_FROM_SEQ',
-              severity: 'warning',
-              message: "Column 'unmapped_col' has missing seq_no; marked 'unknown'",
-            },
-          ],
-          cross_table_candidates: [],
-          b1_file_path: 'b_zone/hive/air_dw/orders.ossie.yaml',
-          b1_ossie_yaml: 'layer: zone_b_b1\ntable_fqn: hive.air_dw.orders\n',
-          b1_sha256: 'abc1234567890000',
-          schema_core_hash: 'core12345678',
-          schema_meta_hash: 'meta12345678',
-          personal_key_required: false,
-          sampling_requires_personal_key: true,
-          created_at_utc: '2026-12-14T10:15:00Z',
-        },
-        'doris.air_dw.orders': {
-          project_id: 'proj_dw',
-          batch_id: 'dtb_batch_2',
-          previous_batch_id: null,
-          catalog_name: 'doris',
-          database_name: 'air_dw',
-          table_name: 'orders',
-          table_fqn: 'doris.air_dw.orders',
-          table_layer: 'ADS',
-          table_comment: 'Doris 仅血缘订单表',
-          output_task_id: null,
-          query_policy: 'lineage_only',
-          policy_reason: 'Explicit policy restricts table to lineage_only',
-          policy_evidence: ['policy:explicit_lineage_only'],
-          columns: [
-            {
-              column_name: 'order_cnt',
-              data_type: 'BIGINT',
-              seq_no: 1,
-              is_nullable: true,
-              is_partition: false,
-              partition_status: 'non_partition',
-              comment: '订单量',
-              comment_source: 'column_comment',
-              column_comment: '订单量',
-              column_business_comment: '',
-            },
-          ],
-          partition_columns: [],
-          unknown_seq_columns: [],
-          grain_candidates: [],
-          field_diffs: [],
-          diagnostics: [],
-          cross_table_candidates: [],
-          b1_file_path: 'b_zone/doris/air_dw/orders.ossie.yaml',
-          b1_ossie_yaml: 'layer: zone_b_b1\ntable_fqn: doris.air_dw.orders\n',
-          b1_sha256: 'def4567890000',
-          schema_core_hash: 'core87654321',
-          schema_meta_hash: 'meta87654321',
-          personal_key_required: false,
-          sampling_requires_personal_key: true,
-          created_at_utc: '2026-12-14T10:15:00Z',
-        },
-      };
-
-      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-        const url = typeof input === 'string' ? input : input.toString();
-        if (url.includes('/zone-b/catalog-tree')) {
-          return jsonResponse({
-            code: 'OK',
-            message: 'success',
-            request_id: 'r1',
-            data: treePayload,
-          });
-        }
-        if (url.includes('/zone-b/tables/')) {
-          const rawFqn = decodeURIComponent(url.split('/zone-b/tables/')[1].split('?')[0]);
-          const detail = detailsByFqn[rawFqn];
-          return detail
-            ? jsonResponse({ code: 'OK', message: 'success', request_id: 'r2', data: detail })
-            : jsonResponse({ code: 'ZONE_B_TABLE_NOT_FOUND', message: 'missing', request_id: 'r3' }, 404);
-        }
-        return jsonResponse({ code: 'NOT_FOUND', message: url }, 404);
-      });
+      const fetchMock = warehouseFetch();
       vi.stubGlobal('fetch', fetchMock);
 
       const { rerender } = render(<ZoneBWarehousePanel project={WAREHOUSE_PROJECT} />);
@@ -286,4 +300,136 @@ describe('ZoneBWarehouseFlow', () => {
     },
     15000,
   );
+
+  it('samples only on demand and clears personal rows on table change', async () => {
+    const user = userEvent.setup();
+    const fetchMock = warehouseFetch(async () => success());
+    vi.stubGlobal('fetch', fetchMock);
+    render(<ZoneBWarehousePanel project={WAREHOUSE_PROJECT} canSample />);
+    await user.click(await screen.findByTestId('tab-zone-b-sample'));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await user.click(screen.getByRole('button', { name: '开始取样' }));
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/api/v1/knowledge/proj_dw/zone-b/tables/hive.air_dw.orders/sample',
+      expect.objectContaining({ method: 'POST', body: JSON.stringify({ batch_id: 'dtb_batch_2', limit: 5 }) }),
+    );
+    expect(await screen.findByText('20261214')).toBeVisible();
+    expect(screen.getByText('NULL')).toBeVisible();
+    expect(screen.getByText(/dt=20261214/)).toBeVisible();
+    expect(screen.getByText(/2026-12-14T10:16:00Z/)).toBeVisible();
+    await user.click(screen.getByTestId('zone-b-table-doris.air_dw.orders'));
+    expect(screen.queryByText('20261214')).toBeNull();
+    expect(await screen.findByTestId('zone-b-sample-tab')).toHaveTextContent('lineage_only');
+    expect(screen.queryByRole('button', { name: '开始取样' })).toBeNull();
+  });
+
+  it.each([
+    [401, '登录已失效'], [403, '无权取样'], [412, '账号与凭据'],
+    [409, '刷新目录'], [422, '分区'], [503, '取样失败'],
+  ] as const)('clears previous rows and handles HTTP %i without showing raw errors', async (status, notice) => {
+    const user = userEvent.setup();
+    const onUnauthorized = vi.fn();
+    const sample = vi.fn().mockResolvedValueOnce(success()).mockResolvedValueOnce(
+      jsonResponse({ code: 'FAILED', message: 'private content', request_id: 'failed' }, status),
+    );
+    vi.stubGlobal('fetch', warehouseFetch(sample));
+    render(<ZoneBWarehousePanel project={WAREHOUSE_PROJECT} canSample onUnauthorized={onUnauthorized} />);
+    await user.click(await screen.findByTestId('tab-zone-b-sample'));
+    const submit = screen.getByRole('button', { name: '开始取样' });
+    await user.click(submit);
+    expect(await screen.findByText('20261214')).toBeVisible();
+    await user.click(submit);
+    expect(await screen.findByRole('alert')).toHaveTextContent(notice);
+    expect(screen.queryByText('20261214')).toBeNull();
+    expect(screen.queryByText('private content')).toBeNull();
+    expect(onUnauthorized).toHaveBeenCalledTimes(status === 401 ? 1 : 0);
+    if (status === 401 || status === 403) expect(submit).toBeDisabled();
+  });
+
+  it('aborts late responses on project changes and blocks sampling without both permissions', async () => {
+    const user = userEvent.setup();
+    const onUnauthorized = vi.fn();
+    let finish!: (res: Response) => void;
+    const fetchMock = warehouseFetch(() => new Promise(resolve => { finish = resolve; }));
+    vi.stubGlobal('fetch', fetchMock);
+    const panel = <ZoneBWarehousePanel project={WAREHOUSE_PROJECT} canSample onUnauthorized={onUnauthorized} />;
+    const { rerender } = render(panel);
+    await user.click(await screen.findByTestId('tab-zone-b-sample'));
+    await user.click(screen.getByRole('button', { name: '开始取样' }));
+    expect(screen.getByRole('button', { name: '取样中…' })).toBeDisabled();
+    const init = fetchMock.mock.calls.at(-1)?.[1];
+    expect(init?.cache).toBe('no-store');
+    rerender(<ZoneBWarehousePanel project={KNOWLEDGE_PROJECT} />);
+    expect(init?.signal?.aborted).toBe(true);
+    finish(jsonResponse({ code: 'FAILED', message: 'expired', request_id: 'late' }, 401));
+    rerender(<ZoneBWarehousePanel project={WAREHOUSE_PROJECT} />);
+    await user.click(await screen.findByTestId('tab-zone-b-sample'));
+    expect(screen.queryByRole('button', { name: '开始取样' })).toBeNull();
+    expect(onUnauthorized).not.toHaveBeenCalled();
+  });
+
+  it('requests selected columns and 20 rows, and explains an empty non-partitioned sample', async () => {
+    const user = userEvent.setup();
+    const fetchMock = warehouseFetch(async () => success({
+      ...sampleData, columns: ['dt'], rows: [], partitions: {},
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+    render(<ZoneBWarehousePanel project={WAREHOUSE_PROJECT} canSample />);
+    await user.click(await screen.findByTestId('tab-zone-b-sample'));
+    await user.selectOptions(screen.getByLabelText('取样行数'), '20');
+    await user.click(screen.getByText(/选择列/));
+    await user.click(screen.getByRole('checkbox', { name: 'dt' }));
+    await user.click(screen.getByRole('button', { name: '开始取样' }));
+    expect(JSON.parse(String(fetchMock.mock.calls.at(-1)?.[1]?.body))).toEqual({
+      batch_id: 'dtb_batch_2', limit: 20, columns: ['dt'],
+    });
+    expect(await screen.findByText(/无分区/)).toBeVisible();
+    expect(screen.getByText(/未返回数据/)).toBeVisible();
+  });
+
+  it('discards a mismatched response and clears a completed sample on batch rollover', async () => {
+    const user = userEvent.setup();
+    const sample = vi.fn().mockResolvedValueOnce(success({ ...sampleData, batch_id: 'other' }))
+      .mockResolvedValueOnce(success());
+    const requests = warehouseFetch(sample);
+    vi.stubGlobal('fetch', requests);
+    render(<ZoneBWarehousePanel project={WAREHOUSE_PROJECT} canSample />);
+    await user.click(await screen.findByTestId('tab-zone-b-sample'));
+    const submit = screen.getByRole('button', { name: '开始取样' });
+    await user.click(submit);
+    expect(await screen.findByRole('alert')).toHaveTextContent('刷新目录');
+    expect(screen.queryByText('20261214')).toBeNull();
+    await user.click(submit);
+    expect(await screen.findByText('20261214')).toBeVisible();
+    requests.mockResolvedValueOnce(jsonResponse({
+      code: 'OK', data: { ...treePayload, batch_id: 'dtb_batch_3' },
+    })).mockResolvedValueOnce(jsonResponse({
+      code: 'OK', data: { ...detailsByFqn['hive.air_dw.orders'], batch_id: 'dtb_batch_3' },
+    }));
+    await user.click(screen.getByTestId('btn-refresh-zone-b'));
+    await waitFor(() => expect(screen.queryByText('20261214')).toBeNull());
+    expect(await screen.findByRole('button', { name: '开始取样' })).toBeEnabled();
+    expect(sample).toHaveBeenCalledTimes(2);
+  });
+
+  it('limits explicit selection to 15 columns and releases capacity on deselection', async () => {
+    const user = userEvent.setup();
+    const requests = warehouseFetch();
+    const detail = detailsByFqn['hive.air_dw.orders'];
+    requests.mockResolvedValueOnce(jsonResponse({ code: 'OK', data: treePayload }))
+      .mockResolvedValueOnce(jsonResponse({ code: 'OK', data: {
+        ...detail, columns: Array.from({ length: 16 }, (_, i) => ({
+          ...(detail.columns as Record<string, unknown>[])[0], column_name: 'dt_' + i,
+        })),
+      } }));
+    vi.stubGlobal('fetch', requests);
+    render(<ZoneBWarehousePanel project={WAREHOUSE_PROJECT} canSample />);
+    await user.click(await screen.findByTestId('tab-zone-b-sample'));
+    await user.click(screen.getByText(/选择列/));
+    const boxes = screen.getAllByRole('checkbox');
+    for (const box of boxes.slice(0, 15)) await user.click(box);
+    expect(boxes[15]).toBeDisabled();
+    await user.click(boxes[0]);
+    expect(boxes[15]).toBeEnabled();
+  });
 });

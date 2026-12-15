@@ -136,3 +136,17 @@ export async function fetchZoneBLineageGraph(
     { method: 'GET', signal },
   );
 }
+
+export type SampleResult = components['schemas']['SampleResult'];
+
+export function sampleZoneBTable(
+  projectId: string,
+  tableFqn: string,
+  body: components['schemas']['SampleInput'],
+  signal: AbortSignal,
+): Promise<ApiResult<SampleResult>> {
+  return apiRequest<SampleResult>(
+    `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-b/tables/${encodeURIComponent(tableFqn)}/sample`,
+    { method: 'POST', body, signal, cache: 'no-store' },
+  );
+}

@@ -90,6 +90,7 @@ export class RequestGenerationGuard {
 }
 
 export interface ApiRequestOptions {
+  cache?: RequestCache;
   method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   body?: unknown;
   headers?: Record<string, string>;
@@ -163,6 +164,7 @@ async function request<T>(
 
   try {
     const response = await fetch(path, {
+      cache: options.cache,
       method,
       headers: reqHeaders,
       body: serializedBody,

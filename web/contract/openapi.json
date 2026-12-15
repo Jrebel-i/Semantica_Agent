@@ -2804,6 +2804,50 @@
         "title": "ApiEnvelope[RollbackPreview]",
         "type": "object"
       },
+      "ApiEnvelope_SampleResult_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SampleResult"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[SampleResult]",
+        "type": "object"
+      },
       "ApiEnvelope_ScenarioCatalog_": {
         "properties": {
           "code": {
@@ -12880,6 +12924,108 @@
         "title": "RotateCredentialsInput",
         "type": "object"
       },
+      "SampleInput": {
+        "additionalProperties": false,
+        "properties": {
+          "batch_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Batch Id",
+            "type": "string"
+          },
+          "columns": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 15,
+                "minItems": 1,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Columns"
+          },
+          "limit": {
+            "default": 5,
+            "maximum": 20.0,
+            "minimum": 1.0,
+            "title": "Limit",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "batch_id"
+        ],
+        "title": "SampleInput",
+        "type": "object"
+      },
+      "SampleResult": {
+        "properties": {
+          "batch_id": {
+            "title": "Batch Id",
+            "type": "string"
+          },
+          "columns": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Columns",
+            "type": "array"
+          },
+          "partitions": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Partitions",
+            "type": "object"
+          },
+          "release_id": {
+            "title": "Release Id",
+            "type": "string"
+          },
+          "rows": {
+            "items": {
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "type": "array"
+            },
+            "title": "Rows",
+            "type": "array"
+          },
+          "sampled_at": {
+            "format": "date-time",
+            "title": "Sampled At",
+            "type": "string"
+          },
+          "table_fqn": {
+            "title": "Table Fqn",
+            "type": "string"
+          }
+        },
+        "required": [
+          "table_fqn",
+          "batch_id",
+          "release_id",
+          "columns",
+          "rows",
+          "partitions",
+          "sampled_at"
+        ],
+        "title": "SampleResult",
+        "type": "object"
+      },
       "ScenarioCatalog": {
         "properties": {
           "a_snapshot_ref": {
@@ -22668,6 +22814,67 @@
           }
         },
         "summary": "Get Project Zone B Lineage Graph",
+        "tags": [
+          "zone-b-dtb-pull"
+        ]
+      }
+    },
+    "/api/v1/knowledge/{project_id}/zone-b/tables/{table_fqn}/sample": {
+      "post": {
+        "operationId": "sample_table_api_v1_knowledge__project_id__zone_b_tables__table_fqn__sample_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "table_fqn",
+            "required": true,
+            "schema": {
+              "title": "Table Fqn",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SampleInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_SampleResult_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Sample Table",
         "tags": [
           "zone-b-dtb-pull"
         ]

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import copy
 import csv
 import hashlib
 import http.client
 import io
 import json
+import math
 import re
 import urllib.error
 import urllib.request
@@ -68,6 +70,7 @@ class PollQueryResult:
     pages_received: list[int] | int | None = None
     pages_expected: int | None = None
     truncated: bool = False
+    inline_rows_valid: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -321,6 +324,12 @@ def _normalize_rows(raw_rows: object, columns: list[str]) -> list[dict[str, Any]
     return result
 
 
+def _valid_pages_received(raw: object) -> bool:
+    if isinstance(raw, list):
+        return all(str(value).isascii() and str(value).isdecimal() for value in raw)
+    return isinstance(raw, int) and not isinstance(raw, bool)
+
+
 def _parse_pages_received(raw: object) -> list[int] | int | None:
     if isinstance(raw, list):
         parsed: list[int] = []
@@ -353,12 +362,25 @@ def _is_auth_status(status_str: str, message: str = "") -> bool:
     )
 
 
+class _RejectRedirects(urllib.request.HTTPRedirectHandler):
+    """Never forward X-Agent-Key or issue a second request on a redirect."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class HttpDtbGatewayClient:
     """AI Gov DTB Gateway HTTP client implementing submit, poll, and download verification."""
 
     def __init__(self, settings: Settings, *, timeout_seconds: float = 15.0) -> None:
         self._base_url = settings.dtb_gateway_base_url.rstrip("/")
         self._timeout = timeout_seconds
+
+    def with_timeout(self, seconds: float) -> HttpDtbGatewayClient:
+        """Cap one request without changing the shared client."""
+        client = copy.copy(self)
+        client._timeout = min(seconds, self._timeout)
+        return client
 
     def submit_async_query(
         self,
@@ -372,6 +394,29 @@ class HttpDtbGatewayClient:
     ) -> SubmitQueryResult:
         validated_key = _validate_agent_key(agent_key)
         assert_approved_metadata_template(template_id, sql)
+        return self._submit(validated_key, sql, env_id, data_source, default_limit)
+
+    def submit_personal_query(
+        self, *, agent_key: str, sql: str, env_id: int, data_source: str, default_limit: int
+    ) -> SubmitQueryResult:
+        """Transport a server-validated query authorized by the personal query use case."""
+        if not AGENT_KEY_PATTERN.fullmatch(agent_key):
+            raise DtbGatewayError(
+                category="auth_error",
+                code="DTB_GATEWAY_AUTH_FAILED",
+                message="Invalid personal credential",
+                status_code=412,
+            )
+        try:
+            return self._submit(agent_key, sql, env_id, data_source, default_limit)
+        except DtbGatewayError as exc:
+            raise DtbGatewayError(
+                category=exc.category, code=exc.code, message="Personal query submission failed"
+            ) from None
+
+    def _submit(
+        self, validated_key: str, sql: str, env_id: int, data_source: str, default_limit: int
+    ) -> SubmitQueryResult:
 
         body = json.dumps(
             {
@@ -392,7 +437,9 @@ class HttpDtbGatewayClient:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+            with urllib.request.build_opener(_RejectRedirects).open(
+                req, timeout=self._timeout
+            ) as resp:
                 raw_text = resp.read().decode("utf-8-sig")
                 http_status = int(resp.status)
         except urllib.error.HTTPError as exc:
@@ -469,8 +516,14 @@ class HttpDtbGatewayClient:
             )
 
         inner = target.get("data") if isinstance(target.get("data"), dict) else target
+        if inner.get("errorMessage") or target.get("errorMessage"):
+            raise DtbGatewayError(
+                category="business_error",
+                code="DTB_SUBMIT_REJECTED",
+                message="DTB submit returned an error",
+            )
         raw_qk = inner.get("queryKey") or inner.get("queryId")
-        if not isinstance(raw_qk, str) or not QUERY_KEY_PATTERN.fullmatch(raw_qk.strip()):
+        if not isinstance(raw_qk, str) or not QUERY_KEY_PATTERN.fullmatch(raw_qk):
             raise DtbGatewayError(
                 category="submit_unknown",
                 code="DTB_SUBMIT_OUTCOME_UNKNOWN",
@@ -492,7 +545,9 @@ class HttpDtbGatewayClient:
             method="GET",
         )
         try:
-            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+            with urllib.request.build_opener(_RejectRedirects).open(
+                req, timeout=self._timeout
+            ) as resp:
                 raw_text = resp.read().decode("utf-8-sig")
         except urllib.error.HTTPError as exc:
             if exc.code in {401, 403, 503}:
@@ -567,8 +622,40 @@ class HttpDtbGatewayClient:
 
         columns = _normalize_columns(inner.get("columns"))
         rows = _normalize_rows(inner.get("data"), columns)
+        # Normalization must not silently turn a malformed multi-row response
+        # into apparent evidence of one complete partition.
+        if (
+            not math.isfinite(progress)
+            or isinstance(raw_progress, bool)
+            or any(
+                inner.get(key) is not None and not re.fullmatch(r"[0-9]+", str(inner[key]))
+                for key in ("totalCount", "pagesExpected")
+            )
+            or (
+                inner.get("pagesReceived") is not None
+                and not _valid_pages_received(inner["pagesReceived"])
+            )
+            or (
+                inner.get("data") is not None
+                and (not isinstance(inner["data"], list) or len(inner["data"]) != len(rows))
+            )
+            or (
+                inner.get("columns") is not None
+                and (
+                    not isinstance(inner["columns"], list) or len(inner["columns"]) != len(columns)
+                )
+            )
+        ):
+            raise DtbGatewayError(
+                category="business_error",
+                code="DTB_POLL_FAILED",
+                message="Malformed DTB result",
+            )
         return PollQueryResult(
             completed=progress >= 1.0,
+            inline_rows_valid=isinstance(inner.get("data"), list)
+            and (err_msg is None or isinstance(err_msg, str) and not err_msg.strip())
+            and all(not isinstance(row, list) or len(row) == len(columns) for row in inner["data"]),
             progress=progress,
             columns=columns,
             rows=rows,

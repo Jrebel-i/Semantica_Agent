@@ -24,12 +24,14 @@ import {
   type ZoneBTableDetailData,
 } from '../lib/warehouseApi';
 import { RequestStateView, type RequestViewState } from './RequestStateView';
+import { ZoneBSamplePanel } from './ZoneBSamplePanel';
 import { ZoneBLineagePanel } from './ZoneBLineagePanel';
 
 type ErrorBannerState = Extract<RequestViewState, { kind: 'error' | 'forbidden' }>;
 
 interface ZoneBWarehousePanelProps {
   project: ProjectItem;
+  canSample?: boolean;
   onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
 }
 
@@ -68,7 +70,7 @@ function toErrorState(res: ApiResult<unknown>): ErrorBannerState {
   };
 }
 
-export function ZoneBWarehousePanel({ project, onUnauthorized }: ZoneBWarehousePanelProps) {
+export function ZoneBWarehousePanel({ project, canSample, onUnauthorized }: ZoneBWarehousePanelProps) {
   const treeGuardRef = useRef(new RequestGenerationGuard());
   const detailGuardRef = useRef(new RequestGenerationGuard());
 
@@ -136,13 +138,14 @@ export function ZoneBWarehousePanel({ project, onUnauthorized }: ZoneBWarehouseP
     [onUnauthorized, selectedFqn],
   );
 
+  const batchId = treeData?.batch_id ?? undefined;
   const loadDetail = useCallback(
     async (targetProjectId: string, fqn: string) => {
       const { generation, signal } = detailGuardRef.current.next();
       setDetailLoading(true);
       setDetailError(null);
 
-      const res = await fetchZoneBTableDetail(targetProjectId, fqn, undefined, signal);
+      const res = await fetchZoneBTableDetail(targetProjectId, fqn, { batchId }, signal);
       if (signal.aborted || !detailGuardRef.current.isCurrent(generation)) return;
 
       setDetailLoading(false);
@@ -156,7 +159,7 @@ export function ZoneBWarehousePanel({ project, onUnauthorized }: ZoneBWarehouseP
       }
       setDetailData(res.data);
     },
-    [onUnauthorized],
+    [onUnauthorized, batchId],
   );
 
   useEffect(() => {
@@ -187,12 +190,15 @@ export function ZoneBWarehousePanel({ project, onUnauthorized }: ZoneBWarehouseP
 
   useEffect(() => {
     if (project.type !== 'warehouse') return;
-    if (!selectedFqn) {
+    if (!selectedFqn || treeData?.project_id !== project.project_id) {
+      setDetailLoading(false);
+      setDetailError(null);
+      detailGuardRef.current.abort();
       setDetailData(null);
       return;
     }
     void loadDetail(project.project_id, selectedFqn);
-  }, [project.project_id, project.type, selectedFqn, loadDetail]);
+  }, [project.project_id, project.type, treeData?.project_id, selectedFqn, loadDetail]);
 
   const handleCopyFqn = async () => {
     if (!detailData) return;
@@ -447,7 +453,7 @@ export function ZoneBWarehousePanel({ project, onUnauthorized }: ZoneBWarehouseP
             )}
           </div>
 
-          <div data-testid="zone-b-table-detail" className="lg:col-span-8">
+          <div data-testid="zone-b-table-detail" className="min-w-0 lg:col-span-8">
             {detailLoading ? (
               <div className="rounded-xl border border-[var(--line)] bg-[var(--paper)] p-5 text-[13px] text-[var(--muted)]">
                 正在读取单表结构、分区与解析诊断…
@@ -463,12 +469,13 @@ export function ZoneBWarehousePanel({ project, onUnauthorized }: ZoneBWarehouseP
                     : detailError
                 }
               />
-            ) : !detailData ? (
+            ) : !detailData || detailData.table_fqn !== selectedFqn ||
+              detailData.project_id !== project.project_id || (batchId && detailData.batch_id !== batchId) ? (
               <div className="rounded-xl border border-dashed border-[var(--line)] bg-[var(--paper)] p-5 text-[13px] text-[var(--muted)]">
                 请从左侧三段式目录中选择一张表查看列结构、分区与解析诊断。
               </div>
             ) : (
-              <div className="space-y-4 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-4">
+              <div className="space-y-4 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-4 [overflow-wrap:anywhere]">
                 <div className="flex flex-wrap items-start justify-between gap-2 border-b border-[var(--line)] pb-3">
                   <div>
                     <div className="flex flex-wrap items-center gap-2">
@@ -579,7 +586,7 @@ export function ZoneBWarehousePanel({ project, onUnauthorized }: ZoneBWarehouseP
                         : 'border-[var(--line)] bg-[var(--sheet)] text-[var(--muted)]'
                     }`}
                   >
-                    个人取样 (S09)
+                    个人取样
                   </button>
                 </div>
 
@@ -729,13 +736,18 @@ export function ZoneBWarehousePanel({ project, onUnauthorized }: ZoneBWarehouseP
                     onUnauthorized={onUnauthorized}
                   />
                 ) : (
-                  <div
-                    data-testid="zone-b-sample-tab"
-                    className="rounded-xl border border-dashed border-[var(--line)] bg-[var(--sheet)] p-4 text-[12px] text-[var(--muted)]"
-                  >
-                    {detailData.query_policy === 'lineage_only'
-                      ? '当前表策略为 lineage_only，禁止进入个人取样与 SQL 选表。'
-                      : '个人按最新分区取样将在 S09.2 (#52) 接入，且仅使用个人 DTB Dev Key，不写入 B 区快照。'}
+                  <div data-testid="zone-b-sample-tab" className="text-[13px]">
+                    {detailData.query_policy !== 'queryable' ? (
+                      <p>当前表策略为 {detailData.query_policy}，禁止个人取样。</p>
+                    ) : !canSample ? (
+                      <p>个人取样需要当前项目的知识资产和问数权限。</p>
+                    ) : (
+                      <ZoneBSamplePanel
+                        key={JSON.stringify([project.project_id, detailData.table_fqn, detailData.batch_id])}
+                        detail={detailData}
+                        onUnauthorized={onUnauthorized}
+                      />
+                    )}
                   </div>
                 )}
               </div>

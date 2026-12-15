@@ -1143,6 +1143,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/knowledge/{project_id}/zone-b/tables/{table_fqn}/sample": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Sample Table */
+        post: operations["sample_table_api_v1_knowledge__project_id__zone_b_tables__table_fqn__sample_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/knowledge/{project_id}/zone-c/commits": {
         parameters: {
             query?: never;
@@ -2789,6 +2806,18 @@ export interface components {
             /** Code */
             code: string;
             data?: components["schemas"]["RollbackPreview"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[SampleResult] */
+        ApiEnvelope_SampleResult_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["SampleResult"] | null;
             /** Message */
             message: string;
             /** Request Id */
@@ -6362,6 +6391,40 @@ export interface components {
             run_id?: string | null;
             /** Target Key Version */
             target_key_version?: string | null;
+        };
+        /** SampleInput */
+        SampleInput: {
+            /** Batch Id */
+            batch_id: string;
+            /** Columns */
+            columns?: string[] | null;
+            /**
+             * Limit
+             * @default 5
+             */
+            limit: number;
+        };
+        /** SampleResult */
+        SampleResult: {
+            /** Batch Id */
+            batch_id: string;
+            /** Columns */
+            columns: string[];
+            /** Partitions */
+            partitions: {
+                [key: string]: string;
+            };
+            /** Release Id */
+            release_id: string;
+            /** Rows */
+            rows: (string | null)[][];
+            /**
+             * Sampled At
+             * Format: date-time
+             */
+            sampled_at: string;
+            /** Table Fqn */
+            table_fqn: string;
         };
         /** ScenarioCatalog */
         ScenarioCatalog: {
@@ -10875,6 +10938,42 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_ZoneBLineageGraphData_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    sample_table_api_v1_knowledge__project_id__zone_b_tables__table_fqn__sample_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                table_fqn: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SampleInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_SampleResult_"];
                 };
             };
             /** @description Validation Error */

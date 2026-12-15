@@ -470,8 +470,11 @@ export function WorkbenchView({
         <div className="space-y-4">
           {route.view === 'knowledge' &&
             route.subView === 'warehouse' &&
-            activeProject && (
+            session && activeProject && activeProject.project_id === route.projectId && (
               <ZoneBWarehousePanel
+                key={draftScope}
+                canSample={hasAnyPermission(session, ['knowledge:assets'], activeProject.project_id)
+                  && hasAnyPermission(session, ['ask:chat'], activeProject.project_id)}
                 project={activeProject}
                 onUnauthorized={onUnauthorized}
               />

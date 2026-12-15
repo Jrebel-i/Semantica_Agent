@@ -1,6 +1,6 @@
 """FastAPI routes for Zone B DTB metadata pull configuration, trigger, and recovery."""
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Request, Response
 
 from semantica_agent.core.envelope import ApiEnvelope, make_envelope
 from semantica_agent.core.request_context import (
@@ -9,6 +9,7 @@ from semantica_agent.core.request_context import (
     get_trace_id,
 )
 from semantica_agent.modules.iam.usecases import SessionData, resolve_authenticated_session
+from semantica_agent.modules.query.sample import SampleInput, SampleResult, sample
 from semantica_agent.modules.warehouse.usecases import (
     DtbPullBatchItem,
     DtbPullConfigItem,
@@ -276,6 +277,33 @@ def confirm_dtb_import(
         code="OK",
         message="verified",
         request_id=request_id,
+        trace_id=get_trace_id(request),
+        data=data,
+    )
+
+
+@router.post(
+    "/api/v1/knowledge/{project_id}/zone-b/tables/{table_fqn}/sample",
+    response_model=ApiEnvelope[SampleResult],
+)
+def sample_table(
+    request: Request, project_id: str, table_fqn: str, payload: SampleInput, response: Response
+):
+    response.headers["Cache-Control"] = "no-store"
+    actor = _require_actor(request)
+    data = sample(
+        request.app.state,
+        project_id,
+        actor.user.user_id,
+        table_fqn,
+        payload,
+        get_request_id(request),
+        lambda: _require_actor(request),
+    )
+    return make_envelope(
+        code="OK",
+        message="success",
+        request_id=get_request_id(request),
         trace_id=get_trace_id(request),
         data=data,
     )

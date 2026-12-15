@@ -135,6 +135,8 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 
 ## [S09](09-query.md) · 3 项
 
+#52 扩展入口 `POST /knowledge/{project_id}/zone-b/tables/{table_fqn}/sample` 同时要求 `knowledge:assets` 和 `ask:chat`。请求必须带表详情的 `batch_id`，与当前发布不符返回 409。可选列和行数及结果与 [MCP 个人取样](../project-mcp.md) 一致。只使用本人 Dev Key，无凭据返回 412。
+
 | 方法 | 路径 | 入口权限 |
 | --- | --- | --- |
 | POST | `/chat/sessions/{session_id}/messages/{message_id}/revalidate-sql` | `ask:chat` |

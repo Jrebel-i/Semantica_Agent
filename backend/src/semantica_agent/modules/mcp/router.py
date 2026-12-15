@@ -34,14 +34,14 @@ def result(rid, data, headers=None):
     return JSONResponse({"jsonrpc": "2.0", "id": rid, "result": data}, headers=headers)
 
 
-def authenticate(request, project_id):
+def authenticate(request, project_id, scope="knowledge_read"):
     if project_id != project_id.strip() or len(request.headers.getlist("authorization")) != 1:
         raise AppError(status_code=401, code="MCP_SA_INVALID", message="需要项目凭据")
     return verify_mcp_service_account_token(
         request.app.state.engine,
         project_id=project_id,
         bearer_token=extract_bearer_token(request),
-        required_scope="knowledge_read",
+        required_scope=scope,
         required_permission="ask:chat",
     )
 
@@ -232,7 +232,7 @@ def call_tool(request, session, context, actor, rid, params):
     ):
         return tool_result(rid, "PROJECT_NO_WAREHOUSE_ZONE", True)
     if (
-        name not in {"search_knowledge", "read_knowledge_doc", "validate_sql"}
+        name not in {"search_knowledge", "read_knowledge_doc", "validate_sql", "sample_table_data"}
         and name not in metadata.TOOLS
     ):
         return tool_result(rid, "TOOL_UNAVAILABLE", True)
@@ -241,6 +241,22 @@ def call_tool(request, session, context, actor, rid, params):
     try:
         if name == "search_knowledge":
             data, notice = evidence.search(request.app.state, actor, context, args)
+        elif name == "sample_table_data":
+            from semantica_agent.core.request_context import get_request_id
+            from semantica_agent.modules.query.sample import SampleOptions, sample
+
+            table = args.pop("table_fqn")
+            data = sample(
+                request.app.state,
+                context.project_id,
+                context.user_id,
+                table,
+                SampleOptions(**args),
+                get_request_id(request),
+                lambda: authenticate(request, actor.project_id, "knowledge_and_query"),
+                context,
+            ).model_dump(mode="json")
+            notice = "仅供本人核对，不构成完整统计或共享知识。"
         elif name == "validate_sql":
             from semantica_agent.modules.query.plans import cli_validation, require_active
 
@@ -254,6 +270,8 @@ def call_tool(request, session, context, actor, rid, params):
             notice = None
             data = evidence.read(request.app.state, context, args)
     except AppError as exc:
+        if name == "sample_table_data":
+            return tool_result(rid, exc.code + " · 个人取样不可用", True)
         return tool_result(rid, exc.code + " · 证据不可用，请核对条件或重新检索", True)
     except (ValueError, KeyError, TypeError, OSError, IndexError):
         return tool_result(rid, "EVIDENCE_UNAVAILABLE", True)
@@ -270,4 +288,7 @@ def call_tool(request, session, context, actor, rid, params):
         require_active(session, plan)
         session.add(plan)
     session.commit()
-    return tool_result(rid, data, notice=notice)
+    response = tool_result(rid, data, notice=notice)
+    if name == "sample_table_data":
+        response.headers["Cache-Control"] = "no-store"
+    return response
