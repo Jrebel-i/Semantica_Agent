@@ -93,6 +93,16 @@ S10 负责按轮次持久化、推送和恢复下列 8 种事件。S08 关联工
 | PUT | `/knowledge/{project_id}/zone-c/files` | `knowledge:assets` |
 | GET | `/knowledge/{project_id}/export/ossie` | `knowledge:assets` |
 
+### [S15 场景组织与审校](15-business-scenarios.md) · Step 1 复用与扩展
+
+S15 沿用原入口的权限和数据归属。下表描述新增的交互需求，不增加上方 88 条基线契约的计数。开工时按 S06、S07 已合并版本核对实现，对新增请求和返回字段同步评审 OpenAPI、前端类型与授权反例。
+
+| 交互 | 入口与责任 | 验收 |
+| --- | --- | --- |
+| 场景校验、目录、详情、反向引用 | S06 扩展校验与 `zone-c/files`、`zone-c/entities` 查询。按项目和版本解析 S04 文档与 C 区目标，返回可见引用和字段错误 | S15-A1、A2 |
+| 编辑、送审、裁决 | S06 场景草稿复用 S11 手工稿。编辑核对 `knowledge:assets`，裁决另验 `distill:manage`，按修订返回冲突与裁决结果。沿用手工入口，不增加蒸馏通道 | S15-A1 至 A3 |
+| 原子提交、状态与兼容性 | S06 核验获批内容并提交，S11 跟踪构建请求，S07 提供实际发布与回滚状态。沿用 S06 导出约束 | S15-A3、A4 |
+
 ## [S07](07-builds.md) · 3 项
 
 | 方法 | 路径 | 入口权限 |
@@ -142,6 +152,26 @@ S10 负责按轮次持久化、推送和恢复下列 8 种事件。S08 关联工
 | POST | `/distillation/{project_id}/{channel}/items/{item_id}/decision` | `distill:manage` |
 | POST | `/distillation/{project_id}/{channel}/batch-decision` | `distill:manage` |
 | POST | `/distillation/{project_id}/{channel}/items/{item_id}/reopen` | `distill:manage` |
+
+### S11 审校队列与基线的关系
+
+上表保留 §2.8 的通道设计基线。#32 已合入的[队列路由](../../backend/src/semantica_agent/modules/distillation/router.py)在 `/distillation/{project_id}` 下提供 `GET /items`、`POST /proposals`、`GET /items/{proposal_id}` 及同一提案的 `PATCH /draft`、`POST /decide`、`POST /reopen`。按 `source` 区分来源。通道适配复用同一授权与修订用例。客户端以当前 OpenAPI 为准，基线计数不代表已实现的路由数。
+
+[跨文件取证与多文件审校](../../init/cross_file_knowledge_and_distillation_design.md)由 S04 提供原文锚点，S11 维护不可变修订与裁决，S06 做整批校验和 Git 写入，S07 固定发布内的依赖，S08 按发布检索。#77、#62 同步核对保存和批准的并发字段、证据与冲突详情、前端类型和错误响应。内部工具与提及索引不改变 §3 的 MCP 输入输出。
+
+### [S16](16-scalable-knowledge-synthesis.md) · 主动迁移与续扫
+
+以下为候选 REST 扩展，单独评审 OpenAPI 和前端类型，不改变 88 条基线及十项 MCP。相对路径以 `/distillation/{project_id}` 为根。S11 负责业务执行，S01 调度，S04 负责授权原文，S13 管理后台模型能力。
+
+| 候选操作 | 输入与结果 |
+| --- | --- |
+| `POST /synthesis-tasks/preview`、`POST /synthesis-tasks` | 模式 full、incremental 或 selected，目标文件夹、文档或概念，增量基准和预算。服务端解析目标与取证范围，返回版本、预计规模或未知。发起核对预览版本及幂等键，返回任务 ID |
+| `GET /synthesis-tasks`、`GET /synthesis-tasks/{task_id}` | 按项目分页查看任务、概念执行、部分失败、累计消耗和剩余额度。无变更时明确显示零目标 |
+| `GET /synthesis-runs/{synthesis_run_id}`、同路径下 `GET /evidence` | 返回执行版本、阶段、统计、可用操作、可空提案及修订。按状态分页获取授权锚点、覆盖关系和阻塞原因 |
+| `POST /synthesis-runs/{synthesis_run_id}/pause`、同级 `continue-scan`、`reanalyze`、`cancel` | 预期执行版本和幂等键。暂停或继续原执行，按最新版重分析返回新执行 ID，取消停止调度。没有提案也能操作。重复请求幂等，并发冲突返回 409 |
+| 采纳与裁决 | 复用 S11 修订入口。核验执行、提案、预期修订和清单，拒绝过期、未核实与未解决冲突。采纳预览不表示批准 |
+
+执行与审校要求 `distill:manage`。从业务文档选择范围、主动发起迁移或打开原文还核对 `knowledge:assets` 与来源授权。无权时不泄露名称、路径和计数。每次请求及恢复复查当前权限，归档项目禁写。A → C 用独立任务来源标识，接入现有队列时显式扩展来源校验及筛选，保持原四个通道。
 
 ## [S12](12-evaluation.md) · 9 项
 

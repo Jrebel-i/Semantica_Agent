@@ -209,7 +209,7 @@ data: {"message_id":"msg_09","token_usage":{"input":3420,"output":618}}
 
 ### 2.8 四路知识蒸馏审校与在线编辑模块 (`/api/v1/distillation`)
 
-四路蒸馏通道统一共享一套编辑与审批数据结构，通过路径参数 `{channel}` 区分：
+下表是按 `{channel}` 分流的目标契约。#32 已合入的统一审校队列使用 `source` 筛选和 `items/{proposal_id}` 子路由，实际路径见[接口归属表](../docs/specs/contracts.md)。通道入口与队列共用修订和裁决，未实施的入口以开发时 OpenAPI 评审为准。四路来源如下。
 - `conversation`：通道 ① 对话自主演化沉淀
 - `coldstart`：通道 ② 历史 SQL 冷启动发现
 - `correction`：通道 ③ 用户就地纠错提案
@@ -220,35 +220,24 @@ data: {"message_id":"msg_09","token_usage":{"input":3420,"output":618}}
 | `GET` | `/api/v1/distillation/{project_id}/{channel}/items` | `distill:manage` | 分页查询指定通道的提案/缺口列表。查询参数：`status: "all"\|"pending"\|"open"\|"approved"\|"rejected"`, `layer: "concept"\|"metric"`, `search`, `page`, `page_size` |
 | `POST` | `/api/v1/distillation/{project_id}/coldstart/scan` | `distill:manage` | 上传或抽取历史高频查询 SQL 批次，使用平台 SK 聚类挖掘高频隐式概念与派生指标草案 |
 | `POST` | `/api/v1/distillation/{project_id}/conversation/extract` | `distill:manage` | 对近期完成澄清或追问修正的对话 Trace 执行平台 SK 增量蒸馏扫描 |
-| `PATCH` | `/api/v1/distillation/{project_id}/{channel}/items/{item_id}/draft` | `distill:manage` | **四路通用审核内容草稿编辑保存**（支持结构化表单与 YAML 源码双向同步）。入参见下方 `CZoneDistillPatchDraft` 结构；标记 `draft_edited: true`，跨翻页与批量审批持久化保留 |
-| `POST` | `/api/v1/distillation/{project_id}/{channel}/items/{item_id}/re-reason` | `distill:manage` | **四路通用审校提示 AI 重生成**。入参：`{ expert_hint }`；后台调用平台管理员 SK 结合 B/C 区上下文重写结构化字段与完整 YAML 初稿 |
-| `POST` | `/api/v1/distillation/{project_id}/{channel}/items/{item_id}/reset-draft` | `distill:manage` | 将人工修改过的审核草稿重置回平台 SK 初始推理快照 |
-| `POST` | `/api/v1/distillation/{project_id}/{channel}/items/{item_id}/decision` | `distill:manage` | 单条批准或驳回。入参：`{ decision: "approved" \| "rejected", patch_override?, reject_reason? }`；批准后自动写入 `c_zone/` Git 仓库（绝不篡改 A 区只读原文档）并入队增量构建，驳回后写入防重提语义指纹库 |
-| `POST` | `/api/v1/distillation/{project_id}/{channel}/batch-decision` | `distill:manage` | 批量批准或驳回勾选条目（自动消费各条目已保存的 `draft_edited` 人工编辑稿）。入参：`{ item_ids[], decision: "approved" \| "rejected" }` |
-| `POST` | `/api/v1/distillation/{project_id}/{channel}/items/{item_id}/reopen` | `distill:manage` | 将已批准或已驳回条目重新解锁恢复为待审可编辑状态，供二次修订后重新提交构建 |
+| `PATCH` | `/api/v1/distillation/{project_id}/{channel}/items/{item_id}/draft` | `distill:manage` | 保存同一份多文件修订，表单和 YAML 共用下方输入。分页后可恢复 |
+| `POST` | `/api/v1/distillation/{project_id}/{channel}/items/{item_id}/re-reason` | `distill:manage` | 携带 `expert_hint` 和预期修订，平台凭据按固定版本补证。返回预览，采纳后创建新修订 |
+| `POST` | `/api/v1/distillation/{project_id}/{channel}/items/{item_id}/reset-draft` | `distill:manage` | 按预期修订恢复初稿内容，创建新修订并保留历史 |
+| `POST` | `/api/v1/distillation/{project_id}/{channel}/items/{item_id}/decision` | `distill:manage` | 对已保存的整份修订裁决。核对预期修订，批准还须核对清单摘要。禁止在批准请求中临时替换文件 |
+| `POST` | `/api/v1/distillation/{project_id}/{channel}/batch-decision` | `distill:manage` | 每项携带标识和单条裁决所需的版本条件，逐项返回成功、冲突或阻塞原因 |
+| `POST` | `/api/v1/distillation/{project_id}/{channel}/items/{item_id}/reopen` | `distill:manage` | 重开后产生待审新修订，保留历史裁决 |
 
-#### 四路蒸馏统一编辑载荷 Schema (`CZoneDistillPatchDraft`)
+#### 多文件草稿与批准条件
 
-```json
-{
-  "layer": "metric",
-  "op": "modify",
-  "yaml_file": "semantic/air_sales_metrics.yaml",
-  "entity_ref": "metric:air__net_sales_amt",
-  "name": "net_sales_amt",
-  "display_name": "航空净销售额（剔除税费与退票）",
-  "description": "统计期内已出票且扣除全额退票、机场建设费与燃油附加费后的净票面销售金额。",
-  "synonyms": ["净票款收入", "税前净销售额"],
-  "boundary_notes": [
-    "day_num 必带分区过滤",
-    "order_status IN ('ISSUED', 'PARTIAL_REFUND')"
-  ],
-  "expr_sql": "ROUND(SUM(ticket_price_amt - refund_amt), 2)",
-  "b_table": "hive.air_dw.dws_air_ticket_sales_1d",
-  "b_column": "net_sales_amt",
-  "yaml_after": "layer: semantic\nentity_kind: MetricDefinition\n..."
-}
-```
+按 [S11 输入模型](../backend/src/semantica_agent/modules/distillation/usecases.py)核对。旧单文件示意中的物理表列应归 Mapping，不能嵌在指标中。
+
+| 输入 | 校验 |
+| --- | --- |
+| `PatchDraftRequest.expected_revision` | 必填。更新文件时 `files[]` 提供本修订完整变更集，省略时沿用已有文件。修改澄清也递增修订 |
+| `files[]` 每项 | `file_path`、`operation`（现有 `create` 或 `update`）、`yaml_content` 或 `structured_doc`。两种表示同时提供时必须一致。服务端核对基线并计算摘要 |
+| `DecideProposalRequest` | `action` 取 `approve` 或 `reject`，携带 `expected_revision`、可选 `comment`。批准必须带 `expected_manifest_sha256`。旧修订或摘要冲突返回 409 |
+
+按[跨文件设计](cross_file_knowledge_and_distillation_design.md)补齐修订级依据与待核对项。必要项未决时服务端拒绝批准。批准后由 S06 异步提交 Git，S11 记录提交并登记 S07 构建。仅发布成功后在线可见。删除、冲突详情和批量参数扩展随实施同步 OpenAPI 和前端类型。
 
 ### 2.9 效果评估题集与点赞历史成功工单库 (`/api/v1/eval` & `/api/v1/tickets`)
 

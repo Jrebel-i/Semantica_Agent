@@ -11,6 +11,8 @@
 
 采用现有 `ontology/`、`semantic/`、`overrides/`、`templates/` 并新增 `mappings/*.mapping.yaml`。文件可以按域分目录。Mapping 是 S06 内一种资产，沿用 S11 审校、S07 发布和现有 10 个 MCP 工具。B1 记录源结构和候选关系，B2 表达加工血缘，B3 保存脱敏 ETL SQL。个人取样不得进入共享快照。
 
+关于一篇场景说明与多个 QBI 指标的组织方式，见[业务场景关联设计（机票 ADP 示例）](../../docs/business-scenarios.md)。设计已采纳，S06 与 S07 全部合并后再启动独立的前后端改造。当前 Schema 仍只接受上表中的三类资产。
+
 ## 一次问数怎样用三层
 
 “按出票承运人统计上月安卓端净销售额”先定位签发方与安卓端概念，选 `metric:air__net_sales_amt`。在同次发布中解析 `sales` 的两个绑定，保留安卓谓词和必选日期，再把 `net_amount` 解析为 `net_sales_amt`。该问题只读一张表。若只说“承运人”，先澄清出票或主飞。另一数据集的同名概念不能替换当前绑定。

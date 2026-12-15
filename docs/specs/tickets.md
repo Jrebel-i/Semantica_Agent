@@ -7,25 +7,31 @@
 | [S01 工程基础与工作台框架](01-foundation.md) | [#1](https://github.com/Jrebel-i/Semantica_Agent/issues/1) | 3 |
 | [S02 登录、准入与项目隔离](02-identity-projects.md) | [#2](https://github.com/Jrebel-i/Semantica_Agent/issues/2) | 4 |
 | [S03 个人空间、凭据和本地接入](03-workspace.md) | [#3](https://github.com/Jrebel-i/Semantica_Agent/issues/3) | 4 |
-| [S04 业务文档接入与双模型迁移](04-documents.md) | [#4](https://github.com/Jrebel-i/Semantica_Agent/issues/4) | 3 |
+| [S04 业务文档接入与双模型迁移](04-documents.md) | [#4](https://github.com/Jrebel-i/Semantica_Agent/issues/4) | 4 |
 | [S05 DTB 元数据同步与任务血缘](05-warehouse.md) | [#5](https://github.com/Jrebel-i/Semantica_Agent/issues/5) | 4 |
 | [S06 语义资产、物理映射与 Git 提交](06-semantics.md) | [#6](https://github.com/Jrebel-i/Semantica_Agent/issues/6) | 4 |
 | [S07 知识构建、双库发布与回滚](07-builds.md) | [#7](https://github.com/Jrebel-i/Semantica_Agent/issues/7) | 3 |
 | [S08 项目检索、证据引用与 MCP](08-retrieval-mcp.md) | [#8](https://github.com/Jrebel-i/Semantica_Agent/issues/8) | 4 |
 | [S09 只读 SQL、个人取样与结果交付](09-query.md) | [#9](https://github.com/Jrebel-i/Semantica_Agent/issues/9) | 5 |
 | [S10 问数工作台、会话与隔离运行时](10-chat.md) | [#10](https://github.com/Jrebel-i/Semantica_Agent/issues/10) | 6 |
-| [S11 知识蒸馏与人工审校](11-distillation.md) | [#11](https://github.com/Jrebel-i/Semantica_Agent/issues/11) | 4 |
+| [S11 知识蒸馏与人工审校](11-distillation.md) | [#11](https://github.com/Jrebel-i/Semantica_Agent/issues/11) | 5 |
 | [S12 点赞工单与效果评测](12-evaluation.md) | [#12](https://github.com/Jrebel-i/Semantica_Agent/issues/12) | 3 |
 | [S13 平台管理、运行观测与审计](13-operations.md) | [#13](https://github.com/Jrebel-i/Semantica_Agent/issues/13) | 4 |
 | [S14 K8s 部署、集群验收与回滚](14-release.md) | [#14](https://github.com/Jrebel-i/Semantica_Agent/issues/14) | 5 |
+| [S15 业务场景与语义资产组织](15-business-scenarios.md) | [#71](https://github.com/Jrebel-i/Semantica_Agent/issues/71) | 5 |
+| [S16 大规模文档跨篇知识聚合与可控预算蒸馏](16-scalable-knowledge-synthesis.md) | [#79](https://github.com/Jrebel-i/Semantica_Agent/issues/79) | 6 |
 
 ## 开发顺序
 
-共 56 个子任务，86 条直接依赖。前置任务只列直接阻塞项。每项交付包含对应的接口、界面、失败处理和自动化测试，按[业务链路](acceptance.md)在隔离环境复验。
+共 69 个子任务，子任务之间有 121 条直接依赖。前置任务只列直接阻塞项。每项交付包含对应的接口、界面、失败处理和自动化测试，按[业务链路](acceptance.md)在隔离环境复验。
 
-14 张主 Issue 与 56 张子任务均已发布。任务进度与阻塞状态以 GitHub 为准。
+16 张主 Issue 与 69 张子任务均已发布。任务进度与阻塞状态以 GitHub 为准。序号沿用发布顺序。[跨文件取证与审校](../../init/cross_file_knowledge_and_distillation_design.md)增补的 #77 在 #32 后、#36 与 #55 前执行。
 
-先用空库启动工作台（[#15](https://github.com/Jrebel-i/Semantica_Agent/issues/15)）。随后可并行处理请求状态（[#16](https://github.com/Jrebel-i/Semantica_Agent/issues/16)）、任务恢复（[#17](https://github.com/Jrebel-i/Semantica_Agent/issues/17)）和最小部署（[#18](https://github.com/Jrebel-i/Semantica_Agent/issues/18)）。最后由 [#70](https://github.com/Jrebel-i/Semantica_Agent/issues/70) 汇总同一候选版本的集群验收与回滚证据。
+**独立后续任务**　[#71 业务场景 Step 1 · 组织与审校（前后端）](https://github.com/Jrebel-i/Semantica_Agent/issues/71) 在 S06（#27、#38、#36、#44）与 S07（#42、#45、#46）全部合入 `master` 后启动。开工前核对合并记录。详见[业务场景设计](../business-scenarios.md)。S15.1 直接受上述七项阻塞，后续四项顺序交付。主 Issue 的同组阻塞关系不重复计入子任务依赖数。
+
+**规模化扩展**　#78 承接 #34。[#79](https://github.com/Jrebel-i/Semantica_Agent/issues/79) 与 #80 同受以下表中 15 项前置阻塞，主票的依赖不重复计数。#80 至 #85 顺序交付，由 #85 汇总 [L14](acceptance.md)。S15 保持独立。
+
+先用空库启动工作台（[#15](https://github.com/Jrebel-i/Semantica_Agent/issues/15)）。随后可并行处理请求状态（[#16](https://github.com/Jrebel-i/Semantica_Agent/issues/16)）、任务恢复（[#17](https://github.com/Jrebel-i/Semantica_Agent/issues/17)）和最小部署（[#18](https://github.com/Jrebel-i/Semantica_Agent/issues/18)）。S01–S14 由 [#70](https://github.com/Jrebel-i/Semantica_Agent/issues/70) 汇总同一候选版本的集群验收与回滚证据。S15 独立执行 L13，由 [#76](https://github.com/Jrebel-i/Semantica_Agent/issues/76) 汇总。
 
 | 序号 | 任务 | 前置任务 | 可验证交付 |
 | --- | --- | --- | --- |
@@ -50,7 +56,7 @@
 | 19 | [#33](https://github.com/Jrebel-i/Semantica_Agent/issues/33) S05.2 查看单表结构、分区与解析诊断 | [S05.1](https://github.com/Jrebel-i/Semantica_Agent/issues/30) | 从表目录查看可信的三段式字段定义，为取样和校验提供可靠结构 |
 | 20 | [#34](https://github.com/Jrebel-i/Semantica_Agent/issues/34) S04.2 执行双模型迁移并处理校验差异 | [S04.1](https://github.com/Jrebel-i/Semantica_Agent/issues/26)、[S13.1](https://github.com/Jrebel-i/Semantica_Agent/issues/31) | 对照原文查看切片与校验警告，只让经过核实的证据进入候选快照 |
 | 21 | [#35](https://github.com/Jrebel-i/Semantica_Agent/issues/35) S13.2 注册首个 pi 运行器并探测模型能力 | [S13.1](https://github.com/Jrebel-i/Semantica_Agent/issues/31) | 查看运行器就绪状态、默认模型和协议能力，让用户只选择已验证的组合 |
-| 22 | [#36](https://github.com/Jrebel-i/Semantica_Agent/issues/36) S06.3 将获批修订幂等提交至 Git | [S11.1](https://github.com/Jrebel-i/Semantica_Agent/issues/32) | 在审批后看到对应提交及冲突状态，让每次知识变更可追溯且可恢复 |
+| 22 | [#36](https://github.com/Jrebel-i/Semantica_Agent/issues/36) S06.3 将获批修订幂等提交至 Git | [S11.1](https://github.com/Jrebel-i/Semantica_Agent/issues/32)、[S11.5](https://github.com/Jrebel-i/Semantica_Agent/issues/77) | 在审批后看到对应提交及冲突状态，让每次知识变更可追溯且可恢复 |
 | 23 | [#37](https://github.com/Jrebel-i/Semantica_Agent/issues/37) S05.3 从字段上游追溯到脱敏加工 SQL | [S05.2](https://github.com/Jrebel-i/Semantica_Agent/issues/33) | 查询任务、表和字段的加工依赖，区分加工来源与查询关联键 |
 | 24 | [#38](https://github.com/Jrebel-i/Semantica_Agent/issues/38) S06.2 核查物理映射和模板变更影响 | [S06.1](https://github.com/Jrebel-i/Semantica_Agent/issues/27)、[S05.2](https://github.com/Jrebel-i/Semantica_Agent/issues/33) | 在映射台账中维护概念绑定、数据集和关联，并追踪悬空列与反向引用，在更新定义前发现受影响对象 |
 | 25 | [#39](https://github.com/Jrebel-i/Semantica_Agent/issues/39) S04.3 发布只读文档快照并追溯历史证据 | [S04.2](https://github.com/Jrebel-i/Semantica_Agent/issues/34)、[S14.3](https://github.com/Jrebel-i/Semantica_Agent/issues/21) | 核验新文档版本并查看旧版行号，让历史回答指向原来的证据 |
@@ -69,7 +75,7 @@
 | 38 | [#52](https://github.com/Jrebel-i/Semantica_Agent/issues/52) S09.2 用本人权限按最新分区取样 | [S08.3](https://github.com/Jrebel-i/Semantica_Agent/issues/49) | 在表详情或 MCP 主动查看小样本，核对真实值且不写入共享索引 |
 | 39 | [#53](https://github.com/Jrebel-i/Semantica_Agent/issues/53) S10.4 将附件和个人技能限定在本轮使用 | [S10.2](https://github.com/Jrebel-i/Semantica_Agent/issues/51)、[S03.3](https://github.com/Jrebel-i/Semantica_Agent/issues/28) | 选择允许的附件和个人技能并看到挂载状态，让会话使用自己的上下文 |
 | 40 | [#54](https://github.com/Jrebel-i/Semantica_Agent/issues/54) S10.6 分享、撤销与克隆固定问答快照 | [S10.2](https://github.com/Jrebel-i/Semantica_Agent/issues/51) | 把获准摘要分享给同项目成员，让他人继续讨论且保持原消息私有 |
-| 41 | [#55](https://github.com/Jrebel-i/Semantica_Agent/issues/55) S11.2 从对话纠错和知识缺口生成待审草稿 | [S11.1](https://github.com/Jrebel-i/Semantica_Agent/issues/32)、[S10.2](https://github.com/Jrebel-i/Semantica_Agent/issues/51) | 对具体消息提交纠错或登记无证据的术语，让维护者能追踪原始问题 |
+| 41 | [#55](https://github.com/Jrebel-i/Semantica_Agent/issues/55) S11.2 从对话纠错和知识缺口生成待审草稿 | [S11.1](https://github.com/Jrebel-i/Semantica_Agent/issues/32)、[S10.2](https://github.com/Jrebel-i/Semantica_Agent/issues/51)、[S11.5](https://github.com/Jrebel-i/Semantica_Agent/issues/77) | 对具体消息提交纠错或登记无证据的术语，让维护者能追踪原始问题 |
 | 42 | [#56](https://github.com/Jrebel-i/Semantica_Agent/issues/56) S12.1 将点赞问答审定为可检索的成功工单 | [S10.2](https://github.com/Jrebel-i/Semantica_Agent/issues/51) | 审阅脱敏案例并控制其是否参与检索，保留高质量经验且避免泄漏 |
 | 43 | [#57](https://github.com/Jrebel-i/Semantica_Agent/issues/57) S13.3 接通 Claude Code、Codex 与自定义运行器 | [S10.2](https://github.com/Jrebel-i/Semantica_Agent/issues/51) | 验证不同运行器版本并安全升级，让同一项目支持多种通用 Agent |
 | 44 | [#58](https://github.com/Jrebel-i/Semantica_Agent/issues/58) S10.3 处理口径澄清与证据缺口 | [S11.2](https://github.com/Jrebel-i/Semantica_Agent/issues/55) | 从带出处的选项选择口径或收到缺口编号，不让模型在信息不足时猜测 SQL |
@@ -85,6 +91,19 @@
 | 54 | [#68](https://github.com/Jrebel-i/Semantica_Agent/issues/68) S12.3 运行固定版本的评测并比较逐题结果 | [S12.2](https://github.com/Jrebel-i/Semantica_Agent/issues/60)、[S10.5](https://github.com/Jrebel-i/Semantica_Agent/issues/65) | 对比两次运行的召回、澄清和结果一致率，用可核查证据判断版本效果 |
 | 55 | [#69](https://github.com/Jrebel-i/Semantica_Agent/issues/69) S14.4 验证真实规模构建与故障恢复 | [S07.3](https://github.com/Jrebel-i/Semantica_Agent/issues/46)、[S10.5](https://github.com/Jrebel-i/Semantica_Agent/issues/65)、[S08.4](https://github.com/Jrebel-i/Semantica_Agent/issues/67) | 在隔离集群执行并发、重启和完整版本回滚，掌握容量和恢复边界 |
 | 56 | [#70](https://github.com/Jrebel-i/Semantica_Agent/issues/70) S14.5 完成候选版全链路验收和应用回滚 | [S14.4](https://github.com/Jrebel-i/Semantica_Agent/issues/69)、[S02.4](https://github.com/Jrebel-i/Semantica_Agent/issues/24)、[S06.4](https://github.com/Jrebel-i/Semantica_Agent/issues/44)、[S10.4](https://github.com/Jrebel-i/Semantica_Agent/issues/53)、[S10.6](https://github.com/Jrebel-i/Semantica_Agent/issues/54)、[S11.4](https://github.com/Jrebel-i/Semantica_Agent/issues/62)、[S12.3](https://github.com/Jrebel-i/Semantica_Agent/issues/68)、[S13.3](https://github.com/Jrebel-i/Semantica_Agent/issues/57)、[S13.4](https://github.com/Jrebel-i/Semantica_Agent/issues/66) | 核对同一候选版本的全部链路并演练恢复，根据可复查的集群证据决定是否发布 |
+| 57 | [#72](https://github.com/Jrebel-i/Semantica_Agent/issues/72) S15.1 校验业务场景清单并定位引用错误 | [S06.1](https://github.com/Jrebel-i/Semantica_Agent/issues/27)、[S06.2](https://github.com/Jrebel-i/Semantica_Agent/issues/38)、[S06.3](https://github.com/Jrebel-i/Semantica_Agent/issues/36)、[S06.4](https://github.com/Jrebel-i/Semantica_Agent/issues/44)、[S07.1](https://github.com/Jrebel-i/Semantica_Agent/issues/42)、[S07.2](https://github.com/Jrebel-i/Semantica_Agent/issues/45)、[S07.3](https://github.com/Jrebel-i/Semantica_Agent/issues/46) | 校验 ADP 清单并在编辑器定位无效引用 |
+| 58 | [#73](https://github.com/Jrebel-i/Semantica_Agent/issues/73) S15.2 浏览业务场景并反查文档、概念与指标 | [S15.1](https://github.com/Jrebel-i/Semantica_Agent/issues/72) | 从场景逐级查看口径与出处并从指标反查所属场景 |
+| 59 | [#74](https://github.com/Jrebel-i/Semantica_Agent/issues/74) S15.3 编辑场景分组、概览顺序并保存可恢复草稿 | [S15.2](https://github.com/Jrebel-i/Semantica_Agent/issues/73) | 选择已有资产并通过表单或 YAML 安全保存同一份修订 |
+| 60 | [#75](https://github.com/Jrebel-i/Semantica_Agent/issues/75) S15.4 审校场景修订并核对原子提交与构建结果 | [S15.3](https://github.com/Jrebel-i/Semantica_Agent/issues/74) | 核查影响范围并追踪同一修订从人工裁决到发布回滚的结果 |
+| 61 | [#76](https://github.com/Jrebel-i/Semantica_Agent/issues/76) S15.5 在隔离集群验收场景管理及旧项目兼容性 | [S15.4](https://github.com/Jrebel-i/Semantica_Agent/issues/75) | 在同一候选版复验场景前后端闭环和旧项目恢复 |
+| 62 | [#77](https://github.com/Jrebel-i/Semantica_Agent/issues/77) S11.5 冻结多文件修订的证据并校验反向引用 | [S11.1](https://github.com/Jrebel-i/Semantica_Agent/issues/32) | 在同一修订复核跨文件证据并阻止过期批准 |
+| 63 | [#78](https://github.com/Jrebel-i/Semantica_Agent/issues/78) S04.4 分批解析并独立核验超长文档 | [S04.2](https://github.com/Jrebel-i/Semantica_Agent/issues/34) | 上传一篇超长指标文档后能逐段查看核验进度、恢复失败批次并定位原文 |
+| 64 | [#80](https://github.com/Jrebel-i/Semantica_Agent/issues/80) S16.1 按模型窗口控制推理预算与工具分页 | [S04.1](https://github.com/Jrebel-i/Semantica_Agent/issues/26)、[S04.2](https://github.com/Jrebel-i/Semantica_Agent/issues/34)、[S04.3](https://github.com/Jrebel-i/Semantica_Agent/issues/39)、[S06.1](https://github.com/Jrebel-i/Semantica_Agent/issues/27)、[S11.1](https://github.com/Jrebel-i/Semantica_Agent/issues/32)、[S11.5](https://github.com/Jrebel-i/Semantica_Agent/issues/77)、[S06.3](https://github.com/Jrebel-i/Semantica_Agent/issues/36)、[S11.2](https://github.com/Jrebel-i/Semantica_Agent/issues/55)、[S11.3](https://github.com/Jrebel-i/Semantica_Agent/issues/59)、[S11.4](https://github.com/Jrebel-i/Semantica_Agent/issues/62)、[S07.1](https://github.com/Jrebel-i/Semantica_Agent/issues/42)、[S07.2](https://github.com/Jrebel-i/Semantica_Agent/issues/45)、[S08.1](https://github.com/Jrebel-i/Semantica_Agent/issues/47)、[S08.2](https://github.com/Jrebel-i/Semantica_Agent/issues/48)、[S04.4](https://github.com/Jrebel-i/Semantica_Agent/issues/78) | 在不同模型和连续调用工具时都能看到预算与停止原因 |
+| 65 | [#81](https://github.com/Jrebel-i/Semantica_Agent/issues/81) S16.2 区分证据出处与规则去重并核算覆盖率 | [S16.1](https://github.com/Jrebel-i/Semantica_Agent/issues/80) | 从汇总数字追到每个原文锚点，识别遗漏、冲突和误合并 |
+| 66 | [#82](https://github.com/Jrebel-i/Semantica_Agent/issues/82) S16.3 分批提取规则并限制最终归并窗口 | [S16.2](https://github.com/Jrebel-i/Semantica_Agent/issues/81) | 在高频概念的所有批次结果仍然超窗时保留关键条件与冲突 |
+| 67 | [#83](https://github.com/Jrebel-i/Semantica_Agent/issues/83) S16.4 按冻结版本恢复批次并支持成稿前续扫 | [S16.3](https://github.com/Jrebel-i/Semantica_Agent/issues/82) | 中断后从未完成的阶段继续，或显式选择最新版本重新分析 |
+| 68 | [#84](https://github.com/Jrebel-i/Semantica_Agent/issues/84) S16.5 从业务文档发起知识迁移并审校跨篇证据 | [S16.4](https://github.com/Jrebel-i/Semantica_Agent/issues/83) | 按全量、增量或指定范围迁移知识，按概念跟进并核对整份修订 |
+| 69 | [#85](https://github.com/Jrebel-i/Semantica_Agent/issues/85) S16.6 在隔离集群验收千篇文档的迁移与恢复 | [S16.5](https://github.com/Jrebel-i/Semantica_Agent/issues/84) | 用同一候选版本确认高频概念的证据、成本、权限和恢复结果 |
 
 ## 子任务验收标准
 
@@ -255,6 +274,8 @@
 - [ ] 展示五种状态、警告与失败阶段，废弃属性独立。
 - [ ] 校验失败保留旧版，重启从已完成阶段恢复，过时任务不覆盖新版本。
 - [ ] 分别展示原文、结构化候选与差异，双模型一致仍须人工审校。不能从文档确认表列或谓词时保留待核对项，不生成虚构映射或自动提交。
+- [ ] 用 zone_a_parser_v2 覆盖围栏内标题、长表续片、标题路径、软锚点与跨篇链接。原文行号不变，越界链接不跟随，历史解析版本可回读。
+- [ ] 按定义、场景背景、讨论或时效、跳过蒸馏四类分流。按项目和版本保存可去重提及、范围、有效期、陈述性质、权威来源与原文锚点。独立模型核对否定和遗漏，阅读器高亮差异。通过后仍须 #39 核验导入才能 synced。
 
 ### 21. S13.2 注册首个 pi 运行器并探测模型能力
 
@@ -269,7 +290,8 @@
 
 - [ ] 核对审批修订、基准和正文摘要，管理员也不能绕过审批。
 - [ ] 提交后中断恢复不重复写入，基准变化退回重审并保留人工内容。
-- [ ] 同一修订按路径、操作和内容摘要冻结清单。概念、Mapping 和指标一起提交或一起失败。模拟其中一份变更、基准前移和提交后中断，验证旧批准失效且无部分生效。
+- [ ] 同一修订按路径、操作、内容摘要和逐文件基准冻结清单。概念、Mapping 和指标一起提交或一起失败。模拟其中一份变更、基准前移和提交后中断，验证旧批准失效且无部分生效。
+- [ ] 消费 #77 的整份批准修订，分开核对整树 HEAD、各路径基线、冻结依据和四字段清单。旧导入计划须转换重审，单文件 PUT 不能提交多文件中的一项。先按父提交、修订与实际变更核验中断前的提交，再决定补记或重审。
 
 ### 23. S05.3 从字段上游追溯到脱敏加工 SQL
 
@@ -291,6 +313,7 @@
 - [ ] 按 B1 核对复合键顺序、关联方向、完整键对、基数、唯一默认路径和快照分区。禁止作者自行标记已验证。证据不足显示待核验，不能用于自动拼接 SQL。
 - [ ] 对照 `init/c_zone/mappings/air.mapping.yaml`，销售表以 `os_type` 筛选安卓端。出票明细与终端快照按 `terminal_id` 和日期对齐，不向销售汇总表补造 `terminal_id`。
 - [ ] 模拟 refund_ticket_cnt 疑似改名。旧绑定仍悬空，补丁仅改 sales 的 fields.refunded.column，列出当期退票张数、净出票量与当期退票张数率，净销售额不受影响。
+- [ ] 资产详情沿固定版本显示来源及反向依赖。字段类型或键变化须定位到未改的绑定、原子及派生指标，越权不展示文件或目标名称。
 
 ### 25. S04.3 发布只读文档快照并追溯历史证据
 
@@ -299,6 +322,7 @@
 - [ ] 只有导入清单核对成功才显示已同步，区分同步与生效。
 - [ ] 旧版缺失明确报错，其他项目按文档编号访问失败，A 区挂载不可写。
 - [ ] A 发布提供授权术语和变更锚点。修订、撤回或删除后旧证据不能继续用于批准对齐稿。
+- [ ] 冻结文档版本、解析版本、原文摘要及章节提及，提供新增、改版、明确撤回事件。失败或截断不产生撤回。授权历史引用按原行号回读，缺版不回退最新，撤权拒读。
 
 ### 26. S03.2 同步个人模型池与运行器默认选择
 
@@ -325,6 +349,7 @@
 - [ ] 首库完成后中断不切指针，恢复只发布一次，不同项目相互独立。
 - [ ] 按项目和发布版本固定本体、映射与指标模板版本、Mapping 摘要、B 快照及关联证明。未审草稿不可见，未核验路径不可供查询使用。
 - [ ] 无基线先全量。发布清单固定范围、策略、解析器版本以及绑定证明和隔离集。两库任一不完整都不切换。
+- [ ] 发布清单固定 A 文档版本、解析配置、提及与已审实体的双向依赖。仅入选快照可供同版检索。用同名不同域和未发布版本核对无混读。
 
 ### 29. S10.1 创建和恢复带模型配置的问数会话
 
@@ -352,6 +377,7 @@
 - [ ] 按当前生效 B 对比完整候选，跳过中间失败批次。快照差异页按表展示四类计数、L1/L2/L3、证据及路径，失败批次不展示虚假删除。
 - [ ] 用注释、类型拓宽、疑似改名及上游 ETL 变化验证复用和重验。L2 证据不足转 L3，沿新旧依赖图隔离，禁止受损 SQL。
 - [ ] 清单完整、策略允许、范围可穷尽、双库一致才可带隔离清单切换。截断、未知影响或严格策略阻断时保留旧指针，基准变化重算。已知受损路径立即禁用。
+- [ ] 新增按术语和范围找潜在冲突，改版、撤回沿新旧章节、提及、实体和依赖指标重验。阻止旧证据继续审批，不自动改 C。截断不误删，影响未知保留旧指针，全量和增量结果一致。
 
 ### 32. S07.3 对照差异并回滚完整发布版本
 
@@ -370,6 +396,7 @@
 - [ ] 重排超时标记降级，索引不可用不误报缺口，普通用户无法打开调试台。
 - [ ] 调试台区分已审业务定义、有效绑定与待核验路径。无效映射允许解释业务含义，禁止用旧工单补猜表列或生成 SQL。
 - [ ] 展示隔离指标的业务解释、失效原因与证据。不得将受损路径返回为可执行候选，独立指标仍可检索。
+- [ ] 在同项目、同发布、同授权 zones 内按范围和有效期扩展跨篇候选，再去重重排并遵守 top_k。调试台区分直接命中、补充出处和降级。以三篇互补材料、同名异义和小 top_k 验证。
 
 ### 34. S08.2 用项目 MCP 从 CLI 检索并读取证据
 
@@ -377,6 +404,7 @@
 
 - [ ] 完成初始化、工具枚举、检索、文档定位及关闭，旧轮次保持版本。
 - [ ] 撤权后原连接拒绝调用，项目路径与身份不符时不返回数据。
+- [ ] 仅用已发布真实路径与锚点回读跨篇证据。空路径或根路径不能枚举目录，索引不占用文件名。检索截断不证明知识不存在，拒绝读取其他项目和候选快照。
 
 ### 35. S08.3 从 MCP 核对物理表、维值和血缘
 
@@ -436,6 +464,8 @@
 - [ ] 超时保留证据并允许重试，不携带结果行或附件，不自动写入语义层。
 - [ ] 缺少关键绑定与多个有效口径分别处理。缺口保留缺失项和已检索范围，生成的映射候选待人工审校，不把一次采样当作验证证明。
 - [ ] 按 #1 的 `#gaps` 从用户提问展开，对照缺失项、检索范围、专家提示和候选定义，按需展开证据与修订。触发次数使用服务端统计，重放不重复计数。筛选无结果时清空旧详情。
+- [ ] 复用 #77。按域、对象、适用范围、粒度和时间归并同版提及，保留互补证据，冲突并列提交人工。冻结项目及 A/B/C，按预算加载相关目录、符号和原文。
+- [ ] 后台 Platform SK 只读补证初值为 4 轮、12 次调用、90 秒。区分已解决、冲突、未解决、预算耗尽、来源不可用。验证并发计数、恶意文档指令、超时、重试和纯知识隔离，禁止臆造绑定。
 
 ### 42. S12.1 将点赞问答审定为可检索的成功工单
 
@@ -467,6 +497,7 @@
 
 - [ ] 两路显示来源、扫描、去重、成稿与失败数，重复证据不重提。
 - [ ] 评测轮次排除，纯知识项目不扫描 SQL，上传语句不执行。
+- [ ] 沿用 #55 的范围归并、版本校验和预算。脱敏历史 SQL 中的常量须有独立证据，禁止执行。澄清偏好不能直接升级为定义，评测轮次、附件和结果行不得进入候选。
 
 ### 46. S12.2 从工单和批量导入建立审定题库
 
@@ -493,6 +524,7 @@
 - [ ] 按 #1、#11 分通道核对证据、修订差异和影响范围。知识缺口在问题下展开，可进入宽屏编辑。B-C 对齐在桌面并排核对，窄屏依次阅读。返回时保留筛选与位置，批量操作仅限待审项。多文件修订作为整体审批，区分待审、已批准、已提交、构建中与已生效。
 - [ ] 用授权术语找 B 和 B2/B3 反查 C 两种场景验收。按证据优先级与可配批量续跑，输入变化只重算相关目标，离线关联或过滤不得直接拼入在线 SQL。
 - [ ] 项目、基准、目标、证据与补丁摘要共同去重。驳回同证据不重开，新证据显示差异。批准、已提交、已生效分别可查，仅同版重验发布后恢复。
+- [ ] 复用 #77 的概览、文件差异、证据和影响范围。冲突展示双方锚点，解决须留依据。仅改证据、裁决或采纳重生成稿也产生新修订。所有入口拒绝必要项未决、过期或清单不符的批准，同批无冲突项可独立完成。
 
 ### 49. S09.5 校验完整结果并提供多格式下载
 
@@ -532,6 +564,7 @@
 - [ ] 核对十个工具的入出参、错误、项目类型和首调约束。
 - [ ] 跨项目、已吊销和纯知识负例无越权读取，老会话仍按固定版本取证。
 - [ ] 验证 Web 与 CLI 对同一映射缺失、未核验关联和粒度错误得出一致结论。保持 10 个 MCP 工具与原有三项检查，错误明细可定位失败原因。
+- [ ] 比对 Web 与 CLI 的十项工具输入输出和错误，核对同权限同版下三篇证据的出处与行号。无额外索引字段、特殊路径或后台工具泄出。
 
 ### 54. S12.3 运行固定版本的评测并比较逐题结果
 
@@ -549,6 +582,7 @@
 - [ ] 无混读、重复提交或不完整下载，回滚不清空待审变更。
 - [ ] 在隔离集群中变更映射、模拟字段漂移并回滚，核对增量与全量一致，记录受影响指标和恢复后的绑定版本。
 - [ ] 实测截断和影响未知时阻断，局部缺列时仅受损路径停用。比对增量与全量的实体、引用、隔离集与检索结果，记录重解析和向量重建数、耗时与资源峰值。
+- [ ] 在隔离 K8s 用同一批脱敏 Markdown 对照全量及增量的证据、依赖与引用。记录文档和切片规模、读取范围、检索耗时、资源峰值与回滚结果。
 
 ### 56. S14.5 完成候选版全链路验收和应用回滚
 
@@ -559,3 +593,119 @@
 - [ ] 按 #1 的 HTML 基准对照同一部署版本，在 1366 × 800 与 390 × 844 复验个人设置、语义资产、问数与审校，并按 #26、#33、#37、#55、#56、#62 核对文档树、同名表血缘、知识缺口和历史工单。记录浅深色、焦点返回、页面溢出和脱敏截图。
 - [ ] 串联映射草稿、人工审批、原子提交、发布、检索、取数及回滚。将 L03 纯知识隔离、L04 字段漂移、L05/L06 错误关联拦截、L08 审校和 L12 恢复纳入同版证据。
 - [ ] 走通疑似改名、人工审校、原子提交与重验恢复。分别在批准后、提交后、恢复后和回滚后检查 Web 与 CLI 的取数许可，留存版本与拒绝证据。
+- [ ] 同一候选版本复验三篇互补、同域冲突、来源撤回和预算耗尽。核对阻塞项、单笔 Git、重启补记、有效构建请求与同版回读。留存调用次数、预算、提案修订、提交和发布编号。
+
+### 57. S15.1 校验业务场景清单并定位引用错误
+
+对应 L13 业务场景组织与审校。核对 S15-A1、A2。
+
+- [ ] 开工前记录 S06、S07 全部实现合入 master 的提交或 PR，含 #27、#38、#36、#44、#42、#45、#46。仅关闭工单不足以开工。
+- [ ] 按 #71 的 ADP 样例同步设计和运行时 Schema，新增可选 scenario v1，校验路径、项目内稳定键、引用类型和可见性。旧三层与无场景项目原样通过。
+- [ ] 组内重复、概览重复或越界、未知字段、同名误绑与跨项目引用均给出安全的字段级错误。纯知识项目允许仅引用文档和概念。
+- [ ] 复用 S06 校验入口，同步契约与前端类型。在 YAML 编辑器展示错误路径并保留输入。正反例验证校验不写正式文件、不触发构建。
+
+### 58. S15.2 浏览业务场景并反查文档、概念与指标
+
+对应 L13 业务场景组织与审校。核对 S15-A1、A2。
+
+- [ ] 按项目和版本提供分页、搜索、详情及反向引用查询。两个场景复用同一指标，跨组计数按稳定引用去重。无权目标不可见且不计数。
+- [ ] 在语义资产增加业务场景页签，按 #1 样式展示摘要、原文、概览定义、分组指标、相关概念和常见问题。按权限反查同版 Mapping 的三段表名，纯知识项目不展示物理入口。
+- [ ] 核对版本跳转、窄屏返回、焦点、筛选和滚动位置。区分无场景、无结果、无权、缺失引用与加载失败。切项目舍弃旧响应，禁止默认跳到最新版或显示模拟经营值。
+
+### 59. S15.3 编辑场景分组、概览顺序并保存可恢复草稿
+
+对应 L13 业务场景组织与审校。核对 S15-A1–A3。
+
+- [ ] 复用 S06 草稿及 S11 手工稿能力保存新增、修改和删除申请。按基准提交和修订检测并发，刷新能恢复，保存不直接写入 Git 或触发发布。
+- [ ] 前端支持文档、概念与指标选择，调整分组和概览顺序，提供键盘操作。表单与 YAML 无损切换，转换失败保留原文。跳转原指标编辑前提示未保存修改。
+- [ ] 以两个场景共享 GMV 验证调序和删除引用不改公式、过滤条件或原始资产。两人并发编辑出现冲突时保留输入，支持查看差异和重载。归档、只读和撤权后写入被拒。
+
+### 60. S15.4 审校场景修订并核对原子提交与构建结果
+
+对应 L13 业务场景组织与审校。核对 S15-A1–A3。
+
+- [ ] 前端展示来源、完整差异和反向引用影响。目标删除未解除依赖时阻止提交，支持同一修订调整场景与目标。场景删除不级联删除底层资产。
+- [ ] 按 S11 手工流程送审、批准、驳回和重提，裁决核验 distill:manage。S06 复验基准、权限与批准摘要。过期裁决拒绝复用，重复提交或中断恢复只产生一次原子提交和一次有效构建请求。
+- [ ] 前端分开展示审批、提交、构建和发布状态，失败仍可见旧生效版本。校验 S07 全量、增量、回滚及 Ossie 导出兼容性，场景不产生 SQL 条件或在线检索条目。
+
+### 61. S15.5 在隔离集群验收场景管理及旧项目兼容性
+
+对应 L13 业务场景组织与审校。核对 S15-A1–A4。
+
+- [ ] 按 L13 在真实测试库和浏览器走通建场景、编辑、驳回、重提、批准提交和刷新回读。覆盖跨项目、权限撤销、旧项目和纯知识项目，核对页面、接口和持久化副作用。
+- [ ] 按 #1 在 1366 × 800 和 390 × 844 验证浅深色、键盘、失败保留与引用返回。执行后端、组件、类型检查、前端构建与端到端回归。
+- [ ] 按 #14 经 SSH 在授权远程构建节点执行 Docker 操作，在隔离 K8s 对照全量与增量，演练失败保留、Pod 重建、回滚和清理。记录提交、镜像摘要、迁移头、发布号、预期与实测，未运行项不标通过。
+
+### 62. S11.5 冻结多文件修订的证据并校验反向引用
+
+对应 L08 口径演进。核对 S11-A1 至 A4 和 S06-A1、A2。
+
+- [ ] 以 S11 不可变修订为唯一审批依据。保留 S06 旧单文件稿读写兼容，验证单文件扩为多文件后无法独立批准或只提交一部分。存量审批可追溯，缺少可验证基线须新建修订重审。仅新增迁移。
+- [ ] 分开冻结项目 A/B 快照、整树 C 基准与逐路径基线。沿用 S11 按路径排序的四字段清单及规范化正文摘要，旧导入计划重新校验转换，禁止互认摘要。留存每版证据、冲突和裁决。仅改证据也递增修订，旧请求返回 409 并保留输入。
+- [ ] 复用 S06 对固定版本完整文件集叠加校验。三文件相互引用一次通过，重复路径、错误操作、改键或类型破坏未改文件均定位路径和引用。显式支持删除前拒绝该操作，支持后同样校验反向依赖。基准接口可用固定清单验证，真实 Git 接入归 #36。
+- [ ] 前端以概览、文件差异、证据、影响范围查看整份修订。冲突列出双方出处，缺证据或阻塞项未裁决时前后端均拒绝批准。拒绝、重开、并发编辑及窄屏返回保留可核对的历史。批准不直接写 Git。
+- [ ] 对照 S11-A1–A3、S06-A1–A2 和 L08，覆盖权限、跨项目、旧单稿、摘要变造、同正文不同证据、未改下游及新旧客户端。同步 OpenAPI、前端类型和正反例测试，执行 pnpm build、AGENTS.md 16,000 字节守护。与 #36、#62 联验 S11-A4，在隔离集群留存脱敏记录。
+
+### 63. S04.4 分批解析并独立核验超长文档
+
+对应 L03 纯知识与 L14 超长输入。
+
+- [ ] 承接 #34，独立于 #39。为生成与核验分别计算完整请求的输入、输出和安全余量。仅传一份带物理行号的正文，核验仅带本片候选。小文档保留单次生成与单次核验路径。无可信窗口或预算不足时调用前明确失败。抽出可供 S16.1 复用的预算检查，不依赖 S16 上线。
+- [ ] 超过预算按章节、段落和完整表行确定性切分，单行超限保留偏移。面包屑、表头及跨片前提标记来源，重叠行只计一次。文档级核对跨片否定、例外、重复和遗漏，保留 PDF 页码、Word 段落及旧引用。
+- [ ] 按项目、原文版本、解析器、分片计划、模型和提示版本冻结检查点。已持久化成功阶段重用，外部结果未知需核对。任一必要片段失败或有警告不能放行整篇。沿用原状态及 #39 的快照交接，未完成不得部分同步，迟到任务不覆盖新版本。
+- [ ] 文档阅读器显示分片进度、失败阶段、原文锚点及重试。覆盖恰好满窗、核验比生成更长、单行大表、跨片例外、重启、切项目、旧版回读和纯知识项目。按 S04-A1–A4 与 L03 验收，L14 复测极端输入。
+- [ ] 按本票范围交付正反例自动化和脱敏验证记录，执行 AGENTS.md 16,000 字节守护。接口改动同步 OpenAPI、前端类型和权限反例。前端改动执行组件测试、check:contract、tsc --noEmit 和 pnpm build。
+
+### 64. S16.1 按模型窗口控制推理预算与工具分页
+
+对应 L14 规模化知识迁移，按 S16-A1 至 A4 核对本票场景。
+
+- [ ] 在主票记录全部前置合入 master 的证据。复用 S04.4，S13 记录后台模型窗口、输出上限、计数方式和版本。平台管理员可核对限制与来源，未知时无可信下界则停止。预算按模型分别计算，每轮预检序列化后的完整请求，包含并发工具返回与输出预留。
+- [ ] 按调用、概念执行、项目任务分别限制输入输出、时长、并发和累计费用或用量。初始目标输入 40K，硬上限 64K，输出预留 8K，实际受模型能力和安全余量约束。4 轮、12 次、90 秒只限一次补证，重启不重置。禁止全量常驻注入。
+- [ ] 五个内部工具都限制返回体积并支持续读，游标绑定项目、快照和查询。并行预留共享预算，超长单行和单个实体可继续，不能原地循环。覆盖小窗口、越界游标、撤权、提示注入、无进展与纯知识隔离。保持 MCP 契约。
+- [ ] 按本票范围交付正反例自动化和脱敏验证记录，执行 AGENTS.md 16,000 字节守护。接口改动同步 OpenAPI、前端类型和权限反例。前端改动执行组件测试、check:contract、tsc --noEmit 和 pnpm build。
+
+### 65. S16.2 区分证据出处与规则去重并核算覆盖率
+
+对应 L14 规模化知识迁移，按 S16-A1 至 A4 核对本票场景。
+
+- [ ] 在冻结清单内按授权过滤并登记所有提及及排除原因。分类冲突、上下文例外或适用范围未知进入待核实。先提取业务域、范围、有效期、单位、粒度、条件和例外。证据指纹保留版本与位置，规则指纹只合并语境及规则完全相同的项。不得直接用 claim_sha256 跨文档去重。
+- [ ] 按当前迁移 head 追加执行主记录与逐条证据明细。区分 PENDING、EXTRACTED、VERIFIED、MERGED、CONFLICTED、EXCLUDED、FAILED。每个依据可追溯到输出规则或待办。覆盖率只计算已发现的适用出处，排除留据，零分母显示无适用证据。后端统一阻止未决必需项进入批准。
+- [ ] 验证同文异行、同词异域、同摘要不同例外、日期交叠、语境缺失、重复锚点、部分核验和一条证据含多项规则。调试详情返回可分页核对的统计，不泄漏其他项目标题。
+- [ ] 按本票范围交付正反例自动化和脱敏验证记录，执行 AGENTS.md 16,000 字节守护。接口改动同步 OpenAPI、前端类型和权限反例。前端改动执行组件测试、check:contract、tsc --noEmit 和 pnpm build。
+
+### 66. S16.3 分批提取规则并限制最终归并窗口
+
+对应 L14 规模化知识迁移，按 S16-A1 至 A4 核对本票场景。
+
+- [ ] 根据实际剩余预算选择单窗或分批。按域、范围和有效期稳定划分，逐批提取六类规则及 source_coverage，核对输入、原文锚点、否定词、比较符、单位与未定义子概念。缺项保留待核实，不能把模型已读取当作已核实。
+- [ ] 程序按精确规则去重并建立跨批冲突候选。按定义、公式粒度、过滤枚举、例外范围分别做有界 Reduce，再做确定性合并和跨维度校验。必要时回读双方原文。禁止将全部历史 JSON 重塞一窗或递归散文摘要。单维仍超限时按范围拆分或阻断，输出也要限额。
+- [ ] 验证普通路径、跨批日期和含税冲突、最后一批新增否定、聚合中间结果超窗、输出截断以及三层联动。按 #77 复验完整修订，复查未改下游。不完整候选只展示待办，不写 C。
+- [ ] 按本票范围交付正反例自动化和脱敏验证记录，执行 AGENTS.md 16,000 字节守护。接口改动同步 OpenAPI、前端类型和权限反例。前端改动执行组件测试、check:contract、tsc --noEmit 和 pnpm build。
+
+### 67. S16.4 按冻结版本恢复批次并支持成稿前续扫
+
+对应 L14 规模化知识迁移，按 S16-A1 至 A4 核对本票场景。
+
+- [ ] 复用 S01 持久任务、租约和去重。按实际 head 追加批次检查点，保存冻结输入、模型、提示、规则和 Schema 版本、消费与游标。仅复用经核验的已落盘结果。网关成功但本地未知时先核对，不保证零重复计费。过期 worker 不得写回。
+- [ ] 按 synthesis_run_id 提供详情、分页证据、暂停、续扫与按最新版重分析。项目授权、预期版本和幂等键由后端验证。续扫保留原基线与累计费用，按本次额度读取剩余证据，仅重算受影响结果。重分析创建关联新执行，撤权拒读，旧基准不可批准。
+- [ ] 无提案时也能恢复。已有人工稿先展示预览，采纳后按预期修订新增不可变版本，保留历史和旧稿。核对双击、两人并发、已批准后重开、版本漂移、重复投递、取消、超时与断点接管。
+- [ ] 按本票范围交付正反例自动化和脱敏验证记录，执行 AGENTS.md 16,000 字节守护。接口改动同步 OpenAPI、前端类型和权限反例。前端改动执行组件测试、check:contract、tsc --noEmit 和 pnpm build。
+
+### 68. S16.5 从业务文档发起知识迁移并审校跨篇证据
+
+对应 L14 规模化知识迁移，按 S16-A1 至 A4 核对本票场景。
+
+- [ ] 业务文档页提供知识迁移入口。预览目标范围、授权取证范围、版本与用量限制。S04 负责文档核验，S11 按任务拆出多个概念执行，支持无提案、失败和部分完成。四路蒸馏、B-C 对齐与主动迁移复用同一执行和审校流程，不增加在线 MCP 工具。
+- [ ] 任务详情按概念展示阶段、预算、覆盖率、未读及冲突，支持暂停、续扫、重分析和回到原文。审校可对比新旧稿并保留人工编辑。必要证据未核实或未合并、冲突、证据过期均禁止单条和批量批准。排除需逐条核实、记录审计，禁止整体勾选绕过。
+- [ ] 覆盖无权、归档、无变更、窄屏返回、键盘焦点、深浅主题、切项目迟到响应及并发冲突。六类入口联验三文件审校、#36 提交、#45 发布和 #47 回读，纯知识项目无物理访问。
+- [ ] 按本票范围交付正反例自动化和脱敏验证记录，执行 AGENTS.md 16,000 字节守护。接口改动同步 OpenAPI、前端类型和权限反例。前端改动执行组件测试、check:contract、tsc --noEmit 和 pnpm build。
+
+### 69. S16.6 在隔离集群验收千篇文档的迁移与恢复
+
+对应 L14 规模化知识迁移，按 S16-A1 至 A4 核对本票场景。
+
+- [ ] 按 L14 准备 1,000 篇脱敏 Markdown、跨 300 篇的高频概念、超长单篇、跨批冲突和恶意指令。冻结金标、计数单位、质量阈值和资源上限。将提取漏检与已发现证据处理覆盖率分开衡量。验证最终归并仍超窗和多次续扫。
+- [ ] 经授权 SSH 到远端构建，在隔离 K8s、独立测试存储和测试模型网关验证六类入口。演练批次落库前后中断、租约接管、撤权、改版、重复操作、Git 回写前中断与回滚。核对一笔提交、一次有效构建请求和同版证据。
+- [ ] 记录提交、镜像、配置与迁移版本、输入规模、峰值 Token、费用或用量、耗时、遗漏与冲突、恢复和资源清理。复验 L03、L08、L11 相关用例。缺少实测时注明未运行，未经验证不得宣称通过。
+- [ ] 按本票范围交付正反例自动化和脱敏验证记录，执行 AGENTS.md 16,000 字节守护。接口改动同步 OpenAPI、前端类型和权限反例。前端改动执行组件测试、check:contract、tsc --noEmit 和 pnpm build。

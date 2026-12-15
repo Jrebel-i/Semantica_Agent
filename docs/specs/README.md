@@ -1,10 +1,10 @@
 # Semantica_Agent 模块设计与开发任务
 
-**状态为待实施。** 本目录按 14 个模块各写一份 spec，供开发、联调和测试使用。先看[路由归属表](contracts.md)确定入口，再读对应模块和[业务验收清单](acceptance.md)。编号表示责任范围，实际按下面的业务链路交付。完成标准是用户在隔离 K8s 测试环境完成操作并能核对证据。
+本目录共 16 份模块 spec，供开发、联调和测试使用。先看[路由归属表](contracts.md)确定入口，再读对应模块和[业务验收清单](acceptance.md)。编号表示责任范围，实际按下面的业务链路交付。完成标准是用户在隔离 K8s 测试环境完成操作并能核对证据。
 
 **前端设计以当前[松绿版工作台](../../init/semantica_dataagent.html)为准。** 开发与评审共用[前端设计指引](../frontend-design.md)，[个人设置](../../init/semantica_dataagent.html#settings)的交互细节见 [S03](03-workspace.md)。
 
-跨模块设计见[快照差异与 B-C 双向对齐](../snapshot-alignment.md)，覆盖 S04–S11 和 S14。
+跨模块设计见[快照差异与 B-C 双向对齐](../snapshot-alignment.md)，覆盖 S04–S11 和 S14。[跨文件取证与多文件审校](../../init/cross_file_knowledge_and_distillation_design.md)补充文档提及、证据失效、跨篇检索及修订校验。#77 承接已合入的 #32，供 #36 与 #55 复用。
 
 架构与接口从 `92c5f8b` 演进，C 区按[三层设计](../../init/c_zone/README.md)细化。开发时核对当前的[总体架构](../../init/Semantica%20System%20Architecture.md)、[契约](../../init/Semantica%20Api%20And%20Mcp%20Contracts.md)、[运行时规则](../../init/Agents.md)和[检索技能](../../init/Skill.md)。执行时核对本仓库[最新工程约束](../code-standards.md)与后续决策。已确认事项见 [ADR 0001](../adr/0001-modular-monolith.md)。其余新增接口与未决事项为建议，10 个 MCP 工具保持不变。旧项目只作[接入参考](../legacy-integrations.md)和[交互回归参考](../ui-implementation-review.md)。
 
@@ -27,7 +27,9 @@
 | [S11 蒸馏与审校](11-distillation.md) | 四路提案、手工稿、审校、提交恢复 | S06 校验，来源随会话等能力接通 |
 | [S12 工单与评测](12-evaluation.md) | 案例、审定题库和可核对的回归报告 | S08、S10，数仓题另需 S09 |
 | [S13 平台与审计](13-operations.md) | 运行器、基础设施、模型探测与双台账 | S01 先建审计写入，管理面依赖 S02、S03 |
-| [S14 集群交付](14-release.md) | 测试部署、验证、升级及恢复 | S01 起步，最终复验全部模块 |
+| [S14 集群交付](14-release.md) | 测试部署、验证、升级及恢复 | S01 起步，按候选版本复验 |
+| [S15 业务场景与语义资产组织](15-business-scenarios.md) | Step 1 场景浏览、编辑、审校与集群验收 | S06 和 S07 全部合入 master，复用 S11 手工稿 |
+| [S16 大规模知识聚合](16-scalable-knowledge-synthesis.md) | 预算、证据覆盖、分批归并、续扫与主动迁移 | [S04.4](04-documents.md) 和 S04、S06、S07、S08、S11 指定前置，独立 L14 |
 
 ## 一个应用的协作方式
 
@@ -50,6 +52,10 @@
 3. **数仓问数**。接入 S05 的完整快照与 S06 指标，补齐 S08 工具、S09 执行和 S10 沙箱分析。Web 与集群外 CLI 分别验证 L04–L06。加入附件、断流恢复及受限分享，验证 L07。
 4. **知识演进与评测**。补齐 S11 四个来源、S07 增量及回滚、S12 题库和效果报告、S13 调试与审计视图。执行 L08–L10 和实际规模测试。
 5. **候选版本验收**。S14 对固定版本执行 L11–L12，重跑前述链路和所有 A4，核对未完成项与回滚证据。
+
+**独立排期**　[S15](15-business-scenarios.md) 在 S06、S07 全部合并后按五张子任务交付，独立执行 L13。包含场景管理的候选版本须附 L13 证据。原有 L01–L12 的依赖保持不变。[场景设计](../business-scenarios.md)中的 Step 2–4 另行安排。
+
+**大规模知识聚合**　[S16](16-scalable-knowledge-synthesis.md) 从 #79 分六张子任务交付，独立执行 L14。[超长文档 #78](04-documents.md) 可在 #34 后先行。S16.1 开工前验证指定的 15 项实现已合入 master。S15 与 S16 互不阻塞。
 
 ## 主审结论与待定事项
 
