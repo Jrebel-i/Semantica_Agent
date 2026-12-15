@@ -134,7 +134,10 @@ def parse_doc_safely(yaml_content: str) -> dict[str, Any]:
 def _own_payload(item: MappingAsset) -> dict[str, Any]:
     # Child definitions have their own stable references. Comparing them twice
     # would report every metric in the dataset for a single column remap.
-    children = {"mapping": {"datasets", "concept_mappings", "joins"}, "dataset": {"fields"}}
+    children = {
+        "mapping": {"datasets", "concept_mappings", "joins", "segments"},
+        "dataset": {"fields"},
+    }
     return {k: v for k, v in item.payload.items() if k not in children.get(item.kind, ())}
 
 

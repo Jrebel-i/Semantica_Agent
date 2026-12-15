@@ -74,6 +74,8 @@ def validate_model(model: dict) -> bytes:
 
 METRIC_CONSTRAINTS = {
     "required_filters": "必选过滤条件",
+    "dimension_roles": "分组角色",
+    "unit": "单位",
     "supported_dimensions": "允许维度",
     "unsupported_dimensions": "排除维度",
     "metric_variants": "口径变体",
@@ -94,6 +96,10 @@ def _losses(manifest: dict, nodes: list[dict]) -> list[OssieIssue]:
         ref = node["id"]
         if node["payload"].get("ai_context"):
             note(ref, "未导出 AI 上下文及示例")
+        if node["kind"] == "rule":
+            note(ref, "业务规则及例外无法在 Ossie 核心模型中表达，已排除")
+        if "overrides" in node["payload"]:
+            note(ref, "仅使用有效定义，覆盖目标与审核基准未导出")
         if node["kind"] == "concept":
             note(ref, "核心模型不包含本体概念及其关系")
         if node["kind"] == "dataset":
@@ -102,9 +108,11 @@ def _losses(manifest: dict, nodes: list[dict]) -> list[OssieIssue]:
         data = item["payload"]
         if not item["sql_eligible"]:
             note(ref, "绑定或关联证明不足，已隔离")
+        if ref.startswith("segment:"):
+            note(ref, "筛选切片无法无损表示，已排除")
         if ref.startswith("binding:"):
             note(ref, "核心模型不包含概念绑定")
-            for key in ("filter_predicate", "composite_keys"):
+            for key in ("filter_predicate", "composite_keys", "role_alias"):
                 if data.get(key):
                     note(ref, f"绑定约束 {key} 无法无损表示，已排除")
         if ref.startswith("join:") and not _eligible_join(item):
@@ -113,6 +121,9 @@ def _losses(manifest: dict, nodes: list[dict]) -> list[OssieIssue]:
                     note(ref, f"关联约束 {key} 未导出")
         if ref.startswith("metric:"):
             for key, label in METRIC_CONSTRAINTS.items():
+                if key == "unit" and data.get("unit"):
+                    note(ref, "指标单位 unit 无法无损表示，已排除")
+                    continue
                 for i, _ in enumerate(data.get(key, [])):
                     note(ref, f"{label} {key}[{i}] 无法无损表示，已排除")
     for ref in sorted(manifest["quarantine"].keys() - manifest["evidence"].keys()):

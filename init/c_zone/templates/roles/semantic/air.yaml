@@ -1,0 +1,15 @@
+layer: semantic
+template_version: 2
+metrics:
+  - ref: metric:air__sales
+    display_name: 机票销售额
+    description: 以出票日汇总票面销售金额。
+    origin: manual
+    approval_policy: manual_required
+    scope: dataset
+    dataset: sales
+    expression: {sql: SUM(amount)}
+    unit: 元
+    required_filters: ['day_num BETWEEN :start_day AND :end_day']
+    supported_dimensions: ['concept:air__airport']
+    dimension_roles: {'concept:air__airport': arrival}

@@ -14,6 +14,9 @@ from jsonschema import Draft202012Validator, ValidationError
 
 from semantica_agent.core.errors import AppError
 
+from .extensions import check_extensions
+from .lifecycle import check_retirements, effective_tree, entries
+
 ALLOWED_TOP_DIRS = frozenset(
     {"ontology", "semantic", "mappings", "overrides", "templates", "scenarios"}
 )
@@ -654,7 +657,8 @@ def numeric_aggregate_fields(sql_text: str) -> set[str]:
 def identifier_fields(
     concept: dict[str, Any],
     dataset: dict[str, Any],
-    bindings: dict[tuple[str, str], str],
+    bindings: dict[tuple[str, str, str], str],
+    role: str = "default",
 ) -> list[str | None]:
     """Resolve ordered identifiers by explicit value binding, then logical field name."""
     targets = {
@@ -666,9 +670,13 @@ def identifier_fields(
     }
     fields = dataset.get("fields", {})
     return [
-        bindings.get((dataset["name"], targets.get(key)), key if key in fields else None)
+        bindings.get((dataset["name"], targets.get(key), role), key if key in fields else None)
         for key in concept.get("identify_by") or []
     ]
+
+
+def active_default_join(join: dict[str, Any]) -> bool:
+    return join.get("is_default_join") is True and "deprecated" not in join
 
 
 def _check_mapping_semantics(
@@ -685,7 +693,7 @@ def _check_mapping_semantics(
     peer_dataset_names: set[str] = set()
     peer_binding_refs: set[str] = set()
     peer_join_refs: set[str] = set()
-    peer_ds_concept_pairs: set[tuple[str, str]] = set()
+    peer_ds_concept_pairs: set[tuple[str, str, str]] = set()
     for path, pdoc in peer_docs.items():
         if path != current_path and isinstance(pdoc, dict) and pdoc.get("layer") == "mapping":
             for ds in pdoc.get("datasets") or []:
@@ -696,12 +704,14 @@ def _check_mapping_semantics(
                     if isinstance(b.get("ref"), str):
                         peer_binding_refs.add(b["ref"])
                     if isinstance(b.get("dataset"), str) and isinstance(b.get("concept_ref"), str):
-                        peer_ds_concept_pairs.add((b["dataset"], b["concept_ref"]))
+                        peer_ds_concept_pairs.add(
+                            (b["dataset"], b["concept_ref"], str(b.get("role_alias", "default")))
+                        )
             for j in pdoc.get("joins") or []:
                 if isinstance(j, dict) and isinstance(j.get("ref"), str):
                     peer_join_refs.add(j["ref"])
                     if (
-                        j.get("is_default_join") is True
+                        active_default_join(j)
                         and isinstance(j.get("from"), str)
                         and isinstance(j.get("to"), str)
                     ):
@@ -738,12 +748,12 @@ def _check_mapping_semantics(
         isinstance(pdoc, dict) and pdoc.get("layer") == "ontology" for pdoc in peer_docs.values()
     )
     bound_fields = {
-        (b["dataset"], b["concept_ref"]): b["field"]
+        (b["dataset"], b["concept_ref"], str(b.get("role_alias", "default"))): b["field"]
         for b in bindings.values()
         if all(isinstance(b.get(key), str) for key in ("dataset", "concept_ref", "field"))
     }
     seen_bindings: set[str] = set()
-    seen_pairs: set[tuple[str, str]] = set(peer_ds_concept_pairs)
+    seen_pairs: set[tuple[str, str, str]] = set(peer_ds_concept_pairs)
     for idx, b in enumerate(doc.get("concept_mappings") or []):
         if not isinstance(b, dict):
             continue
@@ -783,7 +793,7 @@ def _check_mapping_semantics(
                 )
 
         if isinstance(ds_name, str) and isinstance(concept_ref, str):
-            pair = (ds_name, concept_ref)
+            pair = (ds_name, concept_ref, str(b.get("role_alias", "default")))
             if pair in seen_pairs:
                 issues.append(
                     ValidationIssue(
@@ -838,7 +848,9 @@ def _check_mapping_semantics(
                     )
                 elif ds_obj is not None:
                     ds_fields = ds_obj.get("fields") or {}
-                    expected = identifier_fields(c_obj, ds_obj, bound_fields)
+                    expected = identifier_fields(
+                        c_obj, ds_obj, bound_fields, str(b.get("role_alias", "default"))
+                    )
                     for k_idx, key_field in enumerate(comp_keys):
                         if expected[k_idx] is not None and key_field != expected[k_idx]:
                             issues.append(
@@ -967,7 +979,7 @@ def _check_mapping_semantics(
                         )
                     )
 
-        if j.get("is_default_join") is True and isinstance(src, str) and isinstance(dst, str):
+        if active_default_join(j) and isinstance(src, str) and isinstance(dst, str):
             pair_key = (src, dst)
             default_join_counts[pair_key] = default_join_counts.get(pair_key, 0) + 1
             if default_join_counts[pair_key] > 1:
@@ -1718,8 +1730,37 @@ def validate_zone_c_document(
             seen_schema_msgs.add(key_pair)
             issues.append(ValidationIssue(path=err_path, code=code, message=err.message))
 
+    if seen_schema_msgs:
+        return ValidationOutcome(
+            valid=False,
+            layer=layer,
+            template_version=expected_ver,
+            issues=issues,
+            structured_doc=doc,
+            normalized_yaml=yaml_content or render_canonical_yaml(doc),
+        )
+
     # Cross-layer & intra-layer semantic verification
     all_peers = peer_docs or {}
+    original_doc = doc
+    standalone = all_peers.get(normalized_path) != doc
+    tree = {**all_peers, normalized_path: doc}
+
+    def report(path, field, code, message):
+        if path == normalized_path or standalone:
+            issues.append(
+                ValidationIssue(
+                    field if path == normalized_path else path + "." + field,
+                    "SEMANTIC_" + code,
+                    message,
+                )
+            )
+
+    effective = effective_tree(tree, report)
+    if not issues and any("deprecated" in entry for *_, entry in entries(effective)):
+        check_retirements(effective, report)
+    all_peers = {p: d for p, d in effective.items() if p != normalized_path}
+    doc = effective[normalized_path]
     concepts, datasets, metrics, bindings = _merge_project_symbols(
         current_path=normalized_path,
         current_doc=doc,
@@ -1765,6 +1806,22 @@ def validate_zone_c_document(
             issues,
         )
 
+    if not issues:
+        check_extensions(doc, concepts, datasets, metrics, bindings, issues)
+        # A single binding edit can invalidate a grouping in an unchanged metric file.
+        if layer == "mapping" and standalone:
+            for path, peer in all_peers.items():
+                if peer.get("layer") == "semantic" and _build_layer_validator("semantic").is_valid(
+                    peer
+                ):
+                    downstream = []
+                    check_extensions(peer, concepts, datasets, metrics, bindings, downstream)
+                    for issue in downstream:
+                        issues.append(
+                            ValidationIssue(path + "." + issue.path, issue.code, issue.message)
+                        )
+
+    doc = original_doc
     # Deduplicate issues preserving order
     deduped: list[ValidationIssue] = []
     seen_issue_keys: set[tuple[str, str, str]] = set()

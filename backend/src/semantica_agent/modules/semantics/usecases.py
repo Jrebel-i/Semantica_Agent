@@ -46,6 +46,7 @@ from semantica_agent.modules.semantics.git_repo import (
     resolve_project_git_repo,
 )
 from semantica_agent.modules.semantics.legacy_importer import build_legacy_import_plan
+from semantica_agent.modules.semantics.lifecycle import definition_digest, effective_tree, entries
 from semantica_agent.modules.semantics.models import (
     ZoneCCommit,
     ZoneCCommitRun,
@@ -205,6 +206,7 @@ class ZoneCBindingView(BaseModel):
     """Concept-to-dataset binding summary visible only on warehouse projects."""
 
     binding_ref: str
+    role_alias: str | None = None
     concept_ref: str
     dataset: str
     table_ref: str
@@ -280,6 +282,9 @@ class ZoneCEntityDetail(BaseModel):
     physical_issues: list[str] = Field(default_factory=list)
     batch_id: str | None = None
     source_file_yaml: str
+    definition_sha256: str | None = None
+    override_source: str | None = None
+    override_diff: str | None = None
     bindings: list[ZoneCBindingView] = Field(default_factory=list)
     dependency_links: list[ZoneCDependencyLink] = Field(default_factory=list)
     reverse_references: list[ZoneCDependencyLink] = Field(default_factory=list)
@@ -593,18 +598,17 @@ def _extract_mapping_artifacts(
     raw_bindings: list[tuple[str, dict[str, Any]]] = []
     joins: list[ZoneCJoinView] = []
 
+    mapping_docs = effective_tree(
+        {
+            row.file_path: parse_doc_safely(row.yaml_content)
+            for row in files
+            if row.layer == "mapping"
+        }
+    )
     for row in files:
         if row.layer != "mapping":
             continue
-        parsed = validate_zone_c_document(
-            file_path=row.file_path,
-            yaml_content=row.yaml_content,
-            project_type="warehouse",
-            peer_docs={},
-        )
-        doc = parsed.structured_doc
-        if not isinstance(doc, dict):
-            continue
+        doc = mapping_docs[row.file_path]
         for ds in doc.get("datasets") or []:
             if isinstance(ds, dict) and isinstance(ds.get("name"), str):
                 name = ds["name"]
@@ -656,6 +660,7 @@ def _extract_mapping_artifacts(
         bindings.append(
             ZoneCBindingView(
                 binding_ref=str(b.get("ref") or ""),
+                role_alias=b.get("role_alias"),
                 concept_ref=c_ref,
                 dataset=ds_name,
                 table_ref=ds_table_map.get(ds_name, ""),
@@ -709,6 +714,7 @@ def _reindex_project_entities(
                         if m.get("scope") == "dataset" and isinstance(m.get("dataset"), str):
                             metric_dataset_map[m["ref"]] = m["dataset"]
 
+    effective = effective_tree({row.file_path: doc for row, doc in parsed_files})
     # Delete existing entities and insert cleanly
     old_entities = session.scalars(
         select(ZoneCEntity).where(ZoneCEntity.project_id == project_id)
@@ -717,8 +723,29 @@ def _reindex_project_entities(
         session.delete(ent)
     session.flush()
 
-    for row, doc in parsed_files:
+    for row, _ in parsed_files:
+        doc = effective[row.file_path]
         layer = row.layer
+        for key, kind in (("rules", "rule"), ("segments", "segment")):
+            for item in doc.get(key, []):
+                session.add(
+                    ZoneCEntity(
+                        entity_id=f"ent_{uuid4().hex[:14]}",
+                        project_id=project_id,
+                        entity_ref=item["ref"],
+                        entity_kind=kind,
+                        sub_type="业务规则" if kind == "rule" else "筛选切片",
+                        display_name=item["display_name"],
+                        description=item.get("description", ""),
+                        file_path=row.file_path,
+                        layer=layer,
+                        origin="override" if item.get("overrides") else "manual",
+                        binding_status="not_applicable" if kind == "rule" else "unverified",
+                        payload_json=json.dumps(item, ensure_ascii=False),
+                        commit_sha=row.commit_sha,
+                        updated_at=ts,
+                    )
+                )
         if layer == "ontology":
             for c in doc.get("concepts") or []:
                 if not isinstance(c, dict) or not isinstance(c.get("ref"), str):
@@ -1238,6 +1265,8 @@ def get_zone_c_entities(
 
         def status(row: ZoneCEntity) -> str:
             asset = graph.get(row.entity_ref)
+            if asset and "deprecated" in asset.payload:
+                return "deprecated"
             if project.project_type == "warehouse" and asset and asset.status != "valid":
                 return asset.status
             return row.binding_status
@@ -1279,6 +1308,21 @@ def get_zone_c_entities(
             payload = json.loads(ent.payload_json)
             src_file = file_by_path.get(ent.file_path)
             ent_yaml = render_canonical_yaml(payload)
+            override_source = override_diff = None
+            if "overrides" in payload:
+                docs = {p: load_strict_yaml(f.yaml_content) for p, f in file_by_path.items()}
+                for path, _, _, base in entries(docs):
+                    if base["ref"] == entity_ref and "overrides" not in base:
+                        override_source = path
+                        override_diff = "".join(
+                            difflib.unified_diff(
+                                render_canonical_yaml(base).splitlines(keepends=True),
+                                ent_yaml.splitlines(keepends=True),
+                                fromfile=path,
+                                tofile=ent.file_path,
+                            )
+                        )
+                        break
 
             ent_bindings: list[ZoneCBindingView] = []
             if project.project_type == "warehouse" and ent.entity_kind == "concept":
@@ -1329,6 +1373,9 @@ def get_zone_c_entities(
                 structured_payload=payload,
                 yaml_content=ent_yaml,
                 source_file_yaml=src_file.yaml_content if src_file else ent_yaml,
+                definition_sha256=definition_digest(payload),
+                override_source=override_source,
+                override_diff=override_diff,
                 bindings=ent_bindings,
                 dependency_links=dep_links,
                 reverse_references=reverse_refs,

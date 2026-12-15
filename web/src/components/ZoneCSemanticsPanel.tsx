@@ -36,12 +36,13 @@ import {
   type ZoneCFilesData,
   type ZoneCFolderNode,
 } from '../lib/semanticsApi';
+import { SemanticFields } from './SemanticFields';
 import { MappingLedgerPanel, mappingStatuses } from './MappingLedgerPanel';
 import { ZoneCOssieExport } from './ZoneCOssieExport';
 import { AccessibleModal } from './AccessibleModal';
 import { RequestStateView } from './RequestStateView';
 
-type ZoneCTab = 'concepts' | 'metrics' | 'mapping' | 'contracts';
+type ZoneCTab = 'rules' | 'segments' | 'concepts' | 'metrics' | 'mapping' | 'contracts';
 type EditorMode = 'form' | 'yaml';
 
 interface ZoneCSemanticsPanelProps {
@@ -338,134 +339,60 @@ function buildFormStateFromDoc(
 }
 
 function buildDocFromFormState(form: EditorFormState): Record<string, unknown> {
-  const cloned = structuredClone(form.baseDoc);
+  // Rebuild only edited fields. CSV and line controls cannot encode every quoted
+  // synonym, multiline predicate, dialect expression or variant losslessly.
+  const doc = structuredClone(form.baseDoc);
+  if (form.layer === 'mapping') return doc;
+  const group = form.layer === 'ontology' ? 'concepts' : 'metrics';
+  if (!Array.isArray(doc[group])) return doc;
+  const entry = doc[group][form.targetIndex] as Record<string, unknown>;
+  if (!entry) return doc;
+  const before = buildFormStateFromDoc(form.baseDoc, String(entry.ref));
+  const list = (key: string, values: unknown[]) => {
+    if (values.length) entry[key] = values;
+    else delete entry[key];
+  };
+  for (const key of ['ref', 'display_name', 'description'] as const) {
+    if (form[key] !== before[key]) entry[key] = form[key].trim();
+  }
+  if (before.evidence_refs_csv !== form.evidence_refs_csv) {
+    list('evidence_refs', parseCsvList(form.evidence_refs_csv));
+  }
   if (form.layer === 'ontology') {
-    const concepts = Array.isArray(cloned.concepts)
-      ? [...(cloned.concepts as Array<Record<string, unknown>>)]
-      : [{}];
-    const current = { ...(concepts[form.targetIndex] ?? {}) };
-    current.ref = form.ref.trim();
-    current.display_name = form.display_name.trim();
-    current.description = form.description.trim();
-    current.origin = form.origin;
-    current.concept_type = form.concept_type;
-    if (form.concept_type === 'ValueType') {
-      current.extends = form.extends_type || 'String';
-      delete current.identify_by;
-    } else {
-      const idList = parseCsvList(form.identify_by_csv);
-      if (idList.length > 0) {
-        current.identify_by = idList;
-      }
-      delete current.extends;
-      delete current.requires;
+    if (form.boundary_notes_lines !== before.boundary_notes_lines) {
+      list('boundary_notes', parseLinesList(form.boundary_notes_lines));
     }
-    const ev = parseCsvList(form.evidence_refs_csv);
-    if (ev.length > 0) {
-      current.evidence_refs = ev;
-    } else {
-      delete current.evidence_refs;
+    if (form.synonyms_csv !== before.synonyms_csv) {
+      const context = { ...(entry.ai_context as Record<string, unknown> ?? {}) };
+      const synonyms = parseCsvList(form.synonyms_csv);
+      if (synonyms.length) context.synonyms = synonyms;
+      else delete context.synonyms;
+      if (Object.keys(context).length) entry.ai_context = context;
+      else delete entry.ai_context;
     }
-    const bNotes = parseLinesList(form.boundary_notes_lines);
-    if (bNotes.length > 0) {
-      current.boundary_notes = bNotes;
-    } else {
-      delete current.boundary_notes;
-    }
-    const existingAi =
-      current.ai_context && typeof current.ai_context === 'object'
-        ? { ...(current.ai_context as Record<string, unknown>) }
-        : {};
-    const syns = parseCsvList(form.synonyms_csv);
-    if (syns.length > 0) {
-      existingAi.synonyms = syns;
-    } else {
-      delete existingAi.synonyms;
-    }
-    if (form.instructions.trim()) {
-      existingAi.instructions = form.instructions.trim();
-    } else {
-      delete existingAi.instructions;
-    }
-    if (Object.keys(existingAi).length > 0) {
-      current.ai_context = existingAi;
-    } else {
-      delete current.ai_context;
-    }
-    concepts[form.targetIndex] = current;
-    cloned.layer = 'ontology';
-    cloned.template_version = form.template_version || 3;
-    cloned.concepts = concepts;
-    return cloned;
+    return doc;
   }
-
-  if (form.layer === 'semantic') {
-    const metrics = Array.isArray(cloned.metrics)
-      ? [...(cloned.metrics as Array<Record<string, unknown>>)]
-      : [{}];
-    const current = { ...(metrics[form.targetIndex] ?? {}) };
-    current.ref = form.ref.trim();
-    current.display_name = form.display_name.trim();
-    current.description = form.description.trim();
-    current.origin = form.origin;
-    current.approval_policy = 'manual_required';
-    current.scope = form.scope;
-    const exprObj: Record<string, unknown> = { sql: form.sql };
+  const expression = entry.expression as Record<string, unknown>;
+  if (before.sql !== form.sql) expression.sql = form.sql;
+  if (before.dialects_text !== form.dialects_text) {
     const dialects = decodeDialectsText(form.dialects_text);
-    if (dialects.length > 0) {
-      exprObj.nonportable_dialects = dialects;
-    }
-    current.expression = exprObj;
-
-    if (form.scope === 'dataset') {
-      current.dataset = form.dataset.trim();
-      delete current.depends_on_metrics;
-      const filters = parseLinesList(form.required_filters_lines);
-      if (filters.length > 0) {
-        current.required_filters = filters;
-      } else {
-        delete current.required_filters;
-      }
-      const variants = decodeVariantsText(form.variants_text);
-      if (variants.length > 0) {
-        current.metric_variants = variants;
-      } else {
-        delete current.metric_variants;
-      }
-    } else {
-      current.depends_on_metrics = parseCsvList(form.depends_on_csv);
-      delete current.dataset;
-      delete current.required_filters;
-      delete current.metric_variants;
-    }
-
-    const ev = parseCsvList(form.evidence_refs_csv);
-    if (ev.length > 0) {
-      current.evidence_refs = ev;
-    } else {
-      delete current.evidence_refs;
-    }
-    const supDims = parseCsvList(form.supported_dims_csv);
-    if (supDims.length > 0) {
-      current.supported_dimensions = supDims;
-    } else {
-      delete current.supported_dimensions;
-    }
-    const unsupDims = parseCsvList(form.unsupported_dims_csv);
-    if (unsupDims.length > 0) {
-      current.unsupported_dimensions = unsupDims;
-    } else {
-      delete current.unsupported_dimensions;
-    }
-
-    metrics[form.targetIndex] = current;
-    cloned.layer = 'semantic';
-    cloned.template_version = form.template_version || 2;
-    cloned.metrics = metrics;
-    return cloned;
+    if (dialects.length) expression.nonportable_dialects = dialects;
+    else delete expression.nonportable_dialects;
   }
-
-  return cloned;
+  if (before.variants_text !== form.variants_text) {
+    list('metric_variants', decodeVariantsText(form.variants_text));
+  }
+  if (before.required_filters_lines !== form.required_filters_lines) {
+    list('required_filters', parseLinesList(form.required_filters_lines));
+  }
+  if (before.supported_dims_csv !== form.supported_dims_csv) {
+    const dimensions = parseCsvList(form.supported_dims_csv);
+    list('supported_dimensions', dimensions);
+    const roles = Object.entries(entry.dimension_roles ?? {}).filter(([ref]) => dimensions.includes(ref));
+    if (roles.length) entry.dimension_roles = Object.fromEntries(roles);
+    else delete entry.dimension_roles;
+  }
+  return doc;
 }
 
 export function ZoneCSemanticsPanel(props: ZoneCSemanticsPanelProps) {
@@ -485,7 +412,7 @@ function ProjectSemantics({
   const initialTab = useMemo<ZoneCTab>(() => {
     const qp = searchParams.get('tab');
     if (!isKnowledgeOnly && searchParams.has('commit_sha') && searchParams.has('entity_ref')) return 'mapping';
-    if (qp === 'concepts' || qp === 'metrics' || qp === 'contracts') {
+    if (qp === 'rules' || (qp === 'segments' && !isKnowledgeOnly) || qp === 'concepts' || qp === 'metrics' || qp === 'contracts') {
       return qp;
     }
     if (qp === 'mapping' && !isKnowledgeOnly) {
@@ -591,7 +518,7 @@ function ProjectSemantics({
     setEntitiesError(null);
 
     const entityKind =
-      activeTab === 'concepts' ? 'concept' : activeTab === 'metrics' ? 'metric' : undefined;
+      activeTab === 'rules' ? 'rule' : activeTab === 'segments' ? 'segment' : activeTab === 'concepts' ? 'concept' : activeTab === 'metrics' ? 'metric' : undefined;
     const res = await fetchZoneCEntities(
       projectId,
       {
@@ -665,7 +592,7 @@ function ProjectSemantics({
 
   useEffect(() => {
     const guard = entitiesGuardRef.current;
-    if (activeTab === 'concepts' || activeTab === 'metrics') void loadEntities();
+    if (activeTab !== 'contracts' && activeTab !== 'mapping') void loadEntities();
     return () => guard.abort();
   }, [activeTab, loadEntities]);
 
@@ -679,7 +606,7 @@ function ProjectSemantics({
     if (listScrollRef.current) {
       savedScrollTopRef.current = listScrollRef.current.scrollTop;
     }
-    const targetTab: ZoneCTab = ref.startsWith('metric:')
+    const targetTab: ZoneCTab = ref.startsWith('rule:') ? 'rules' : ref.startsWith('segment:') ? 'segments' : ref.startsWith('metric:')
       ? 'metrics'
       : ref.startsWith('concept:')
         ? 'concepts'
@@ -725,11 +652,15 @@ function ProjectSemantics({
       setDraftFilePath(detail.file_path);
       setDraftYamlText(detail.source_file_yaml || detail.yaml_content);
       setDraftBaseCommit(detail.commit_sha);
+      setEditorSubmitting(true);
+      setEditorMode('yaml');
       void validateZoneCDraft(projectId, {
         filePath: detail.file_path,
         yamlContent: detail.source_file_yaml || detail.yaml_content,
       }).then((res) => {
-        if (res.ok && res.data?.structured_doc) {
+        setEditorSubmitting(false);
+        if (res.ok && res.data?.valid && res.data.structured_doc) {
+          setEditorMode('form');
           setEditorForm(
             buildFormStateFromDoc(
               res.data.structured_doc as Record<string, unknown>,
@@ -738,7 +669,6 @@ function ProjectSemantics({
           );
         }
       });
-      setEditorMode('form');
     }
     setValidationState(null);
     setSavedDraftBanner(null);
@@ -764,7 +694,8 @@ function ProjectSemantics({
           setDraftYamlText(res.data.normalized_yaml);
         }
       }
-      setEditorMode('yaml');
+      if (res.ok && res.data?.normalized_yaml) setEditorMode('yaml');
+      else if (!res.ok) setValidationState({ valid: false, issues: [{ path: '$', code: res.code, message: res.message }] });
       return;
     }
 
@@ -979,6 +910,8 @@ function ProjectSemantics({
         {(
           [
             { id: 'concepts', label: '概念 (Ontology v3)' },
+            { id: 'rules', label: '业务规则' },
+            ...(!isKnowledgeOnly ? [{ id: 'segments' as const, label: '筛选切片' }] : []),
             { id: 'metrics', label: '指标 (Semantic v2)' },
             ...(!isKnowledgeOnly
               ? [{ id: 'mapping' as const, label: '映射台账 (Mapping v1)' }]
@@ -1153,7 +1086,7 @@ function ProjectSemantics({
       )}
 
       {/* Concepts & Metrics Catalog Split View */}
-      {(activeTab === 'concepts' || activeTab === 'metrics') && (
+      {(activeTab !== 'contracts' && activeTab !== 'mapping') && (
         <div className="grid gap-4 lg:grid-cols-12">
           {/* Left Index Pane */}
           <div
@@ -1347,6 +1280,16 @@ function ProjectSemantics({
                   <p className="text-[13px] leading-relaxed">{selectedEntity.description}</p>
 
                   {/* Metric SQL / Dependencies / Variants / Filters */}
+                  <section className="space-y-1 break-all rounded-xl bg-[var(--rail)] p-3 text-xs">
+                    <p>{selectedEntity.structured_payload.deprecated ? '历史定义' : '有效定义'} · {selectedEntity.file_path} · {selectedEntity.commit_sha}</p>
+                    {selectedEntity.definition_sha256 && <p>基准摘要 · {selectedEntity.definition_sha256}</p>}
+                    {!!selectedEntity.structured_payload.deprecated && <p>已废弃 · {String((selectedEntity.structured_payload.deprecated as Record<string, unknown>).reason)}</p>}
+                    {selectedEntity.override_diff && <details>
+                      <summary>查看覆盖差异 · {selectedEntity.override_source}</summary>
+                      <pre className="overflow-auto">{selectedEntity.override_diff}</pre>
+                    </details>}
+                    <p>影响范围 · {selectedEntity.impact_refs?.join('、') || '无'}</p>
+                  </section>
                   {selectedEntity.entity_kind === 'metric' && (
                     <div className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--rail)] p-3 text-[12px]">
                       <div>
@@ -1438,7 +1381,7 @@ function ProjectSemantics({
                               data-testid={`concept-binding-${b.dataset}`}
                               className="block w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1.5 text-left font-mono [overflow-wrap:anywhere] hover:underline"
                             >
-                              {b.binding_ref}: {b.dataset}.{b.field} → {b.table_ref}.{b.column}
+                              {b.role_alias && <span>角色 {b.role_alias} · </span>}{b.binding_ref}: {b.dataset}.{b.field} → {b.table_ref}.{b.column}
                               {b.filter_predicate ? ` (${b.filter_predicate})` : ''}
                             </button>
                           ))}
@@ -1681,7 +1624,11 @@ function ProjectSemantics({
               />
             </div>
           ) : (
-            <div data-testid="zone-c-form-fields" className="max-h-96 space-y-3 overflow-y-auto pr-1 text-[12px]">
+            <fieldset disabled={editorSubmitting} onChange={() => setValidationState(null)} data-testid="zone-c-form-fields" className="max-h-96 space-y-3 overflow-y-auto pr-1 text-[12px]">
+              <SemanticFields doc={editorForm.baseDoc} target={editorForm.targetIndex}
+                dimensions={parseCsvList(editorForm.supported_dims_csv)}
+                update={baseDoc => { setEditorForm(f => ({ ...f, baseDoc })); setValidationState(null); }} />
+              {editorForm.layer !== 'mapping' && !(editorForm.layer === 'ontology' && !editorForm.baseDoc.concepts) && <>
               <div className="grid gap-3 sm:grid-cols-2">
                 <div>
                   <label htmlFor="form-ref" className="block font-medium">
@@ -1794,6 +1741,11 @@ function ProjectSemantics({
                   </div>
                   <div className="grid gap-3 sm:grid-cols-2">
                     <div>
+                      <label>允许分组的概念（逗号分隔）
+                        <input className="my-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] p-2"
+                          value={editorForm.supported_dims_csv}
+                          onChange={e => setEditorForm(f => ({ ...f, supported_dims_csv: e.target.value }))} />
+                      </label>
                       <label htmlFor="form-required-filters" className="block font-medium">
                         必选过滤条件（每行一条）
                       </label>
@@ -1861,7 +1813,8 @@ function ProjectSemantics({
                   </div>
                 </>
               )}
-            </div>
+              </>}
+            </fieldset>
           )}
 
           {savedDraftBanner && (

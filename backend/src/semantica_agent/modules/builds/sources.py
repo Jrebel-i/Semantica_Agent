@@ -373,7 +373,12 @@ def _semantics(session, settings, project, view, nodes, allow_stale):
     assets = analyze(session, project, docs, view["b_version"], include_yaml=False)
     links = _reviewed_links(session, project.project_id, view, assets, allow_stale)
     for ref, asset in sorted(assets.items()):
-        physical = asset.kind not in {"concept", "mapping"}
+        if asset.kind == "scenario":
+            continue
+        if "deprecated" in asset.payload:
+            view["quarantine"][ref] = ["已废弃：" + asset.payload["deprecated"]["reason"]]
+            continue
+        physical = asset.kind not in {"concept", "rule", "mapping"}
         sources = set(asset.sources) | links[ref]
         if asset.kind == "dataset":
             sources.add("table:" + asset.table_ref)

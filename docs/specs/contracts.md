@@ -104,6 +104,10 @@ S10 负责按轮次持久化、推送和恢复下列 8 种事件。S08 关联工
 | PUT | `/knowledge/{project_id}/zone-c/files` | `knowledge:assets` |
 | GET | `/knowledge/{project_id}/export/ossie` | `knowledge:assets` |
 
+### S06.5 三层语义扩展
+
+原有 `knowledge:assets` 授权和审校链路不变。`zone-c/entities` 可按 `rule`、`segment` 过滤。实体详情返回当前定义摘要 `definition_sha256`，覆盖项另有 `override_source` 和 `override_diff`。绑定摘要与 `POST zone-c/mapping-ledger/preview` 的 bind 请求支持可选 `role_alias`。单文件及批量校验使用[同一套规则](../../init/c_zone/README.md)。角色不明确时按字段返回 `SEMANTIC_ROLE_REQUIRED`。不改变公共 MCP 签名。
+
 ### [S15 场景组织与审校](15-business-scenarios.md) · Step 1 复用与扩展
 
 S15 沿用原入口的权限和数据归属。下表描述新增的交互需求，不增加上方 88 条基线契约的计数。开工时按 S06、S07 已合并版本核对实现，对新增请求和返回字段同步评审 OpenAPI、前端类型与授权反例。

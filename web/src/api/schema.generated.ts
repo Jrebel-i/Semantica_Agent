@@ -4990,6 +4990,8 @@ export interface components {
             field: string;
             /** Filter Predicate */
             filter_predicate?: string | null;
+            /** Role Alias */
+            role_alias?: string | null;
         };
         /** MappingLedger */
         MappingLedger: {
@@ -7697,6 +7699,8 @@ export interface components {
             file_path: string;
             /** Filter Predicate */
             filter_predicate?: string | null;
+            /** Role Alias */
+            role_alias?: string | null;
             /** Table Ref */
             table_ref: string;
         };
@@ -7916,6 +7920,8 @@ export interface components {
             bindings?: components["schemas"]["ZoneCBindingView"][];
             /** Commit Sha */
             commit_sha: string;
+            /** Definition Sha256 */
+            definition_sha256?: string | null;
             /** Dependency Links */
             dependency_links?: components["schemas"]["ZoneCDependencyLink"][];
             /** Description */
@@ -7934,6 +7940,10 @@ export interface components {
             layer: string;
             /** Origin */
             origin: string;
+            /** Override Diff */
+            override_diff?: string | null;
+            /** Override Source */
+            override_source?: string | null;
             /** Physical Issues */
             physical_issues?: string[];
             /** Reverse References */

@@ -144,6 +144,8 @@ def analyze(
             check_physical(items, tables, previous)
         else:
             for item in items.values():
+                if item.kind == "rule":
+                    continue
                 item.status = "unverified"
                 item.issues.append("暂无成功的 B1 快照")
     link_dependencies(items, include_impact=include_yaml)
@@ -258,7 +260,10 @@ def preview_change(
             concept = assets.get(change.concept_ref or "")
             if not concept or concept.kind != "concept":
                 raise _invalid("请选择当前版本中的概念")
-            key = hashlib.sha256(f"{change.dataset}:{concept.ref}".encode()).hexdigest()[:20]
+            key_input = f"{change.dataset}:{concept.ref}"
+            if change.role_alias and change.role_alias != "default":
+                key_input += f":{change.role_alias}"
+            key = hashlib.sha256(key_input.encode()).hexdigest()[:20]
             ref = f"binding:manual__b{key}"
             binding = {
                 "ref": ref,
@@ -266,6 +271,8 @@ def preview_change(
                 "dataset": change.dataset,
                 "field": change.field,
             }
+            if change.role_alias:
+                binding["role_alias"] = change.role_alias
             if concept.payload["concept_type"] == "EntityType":
                 binding["composite_keys"] = change.composite_keys or [change.field]
             if change.filter_predicate and change.filter_predicate.strip():

@@ -9313,6 +9313,19 @@
               }
             ],
             "title": "Filter Predicate"
+          },
+          "role_alias": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "pattern": "^[a-z][a-z0-9_]*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Role Alias"
           }
         },
         "required": [
@@ -16284,6 +16297,17 @@
             ],
             "title": "Filter Predicate"
           },
+          "role_alias": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Role Alias"
+          },
           "table_ref": {
             "title": "Table Ref",
             "type": "string"
@@ -16889,6 +16913,17 @@
             "title": "Commit Sha",
             "type": "string"
           },
+          "definition_sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Definition Sha256"
+          },
           "dependency_links": {
             "items": {
               "$ref": "#/components/schemas/ZoneCDependencyLink"
@@ -16930,6 +16965,28 @@
           "origin": {
             "title": "Origin",
             "type": "string"
+          },
+          "override_diff": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Override Diff"
+          },
+          "override_source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Override Source"
           },
           "physical_issues": {
             "items": {

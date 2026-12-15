@@ -1,0 +1,18 @@
+layer: ontology
+template_version: 3
+concepts:
+  - ref: concept:air__airport
+    concept_type: ValueType
+    display_name: 机场
+    description: 民用航空机场代码。
+    extends: String
+    origin: manual
+    ai_context: {synonyms: [机场代码, 三字码]}
+rules:
+  - ref: rule:air__transfer
+    display_name: 中转机场认定
+    description: 同一旅程的经停机场不作为中转机场。
+    concept_refs: ['concept:air__airport']
+    scope: 境内联程客票
+    effective_from: '2026-01-01'
+    exceptions: [换机且需重新办理登机手续时计为中转]

@@ -44,6 +44,7 @@ class MappingChange(BaseModel):
     dataset: str = Field(min_length=1, max_length=128)
     field: str = Field(min_length=1, max_length=128)
     concept_ref: str | None = Field(default=None, max_length=192)
+    role_alias: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_]*$", max_length=128)
     filter_predicate: str | None = Field(default=None, max_length=1000)
     column: str | None = Field(default=None, max_length=128)
     composite_keys: list[str] | None = None
@@ -60,6 +61,7 @@ def build_assets(
     docs: dict[str, dict[str, Any]], *, include_yaml: bool = True
 ) -> dict[str, MappingAsset]:
     """Index one fixed tree by stable ref, including individual logical fields."""
+    from .lifecycle import effective_tree
     from .validator import render_canonical_yaml
 
     items = {}
@@ -77,7 +79,13 @@ def build_assets(
             **context,
         )
 
-    for path, doc in sorted(docs.items()):
+    for path, doc in sorted(effective_tree(docs).items()):
+        for scenario in doc.get("scenarios", []):
+            add(path, "scenario", scenario["ref"], scenario)
+        for rule in doc.get("rules", []):
+            add(path, "rule", rule["ref"], rule)
+        for segment in doc.get("segments", []):
+            add(path, "segment", segment["ref"], segment, dataset=segment["dataset"])
         for concept in doc.get("concepts", []):
             add(path, "concept", concept.get("ref"), concept)
         for metric in doc.get("metrics", []):

@@ -21,6 +21,7 @@ export function MappingEditor({ ledger, target, onClose, onDenied, onSaved }: {
   const [field, setField] = useState(remap ? target.field ?? '' : '');
   const [column, setColumn] = useState('');
   const [concept, setConcept] = useState('');
+  const [role, setRole] = useState('');
   const [predicate, setPredicate] = useState('');
   const [keys, setKeys] = useState<string[]>([]);
   const [preview, setPreview] = useState<MappingPreview>();
@@ -34,7 +35,8 @@ export function MappingEditor({ ledger, target, onClose, onDenied, onSaved }: {
   const fields = items.filter(item => item.kind === 'field' && item.dataset === dataset);
   const source = fields.find(item => item.field === field);
   const duplicate = !remap && !!concept && items.some(item =>
-    item.kind === 'binding' && item.dataset === dataset && item.payload?.concept_ref === concept);
+    item.kind === 'binding' && item.dataset === dataset && item.payload?.concept_ref === concept &&
+      (item.payload?.role_alias ?? 'default') === (role.trim() || 'default'));
   const identity = items.find(item => item.ref === concept)?.payload?.identify_by;
   const identifiers = Array.isArray(identity) && identity.length > 1 ? identity.map(String) : [];
   const complete = dataset && field && !duplicate && (remap ? column :
@@ -55,6 +57,7 @@ export function MappingEditor({ ledger, target, onClose, onDenied, onSaved }: {
           ...version, dataset, field,
           ...(remap ? { action: 'remap', column } : {
             action: 'bind', concept_ref: concept,
+            ...(role.trim() && { role_alias: role.trim() }),
             ...(predicate.trim() && { filter_predicate: predicate.trim() }),
             ...(keys.length && { composite_keys: keys }),
           }),
@@ -116,6 +119,10 @@ export function MappingEditor({ ledger, target, onClose, onDenied, onSaved }: {
                   onChange={e => setField(e.target.value)}>
                   <option value="">请选择字段</option>{fieldOptions}
                 </select>
+              </label>
+              <label className="sm:col-span-2">角色别名（可选）
+                <input className={input} placeholder="default" maxLength={128} value={role}
+                  onChange={e => setRole(e.target.value)} />
               </label>
               {identifiers.map((name, index) => (
                 <label key={name} className="min-w-0">标识键 {index + 1} · {name}

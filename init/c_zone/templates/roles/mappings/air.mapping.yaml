@@ -1,0 +1,30 @@
+layer: mapping
+template_version: 1
+ref: mapping:air__sales
+approval_policy: manual_required
+datasets:
+  - name: sales
+    table_ref: hive.air_dw.dws_route_sales
+    grain: [day_num, departure, arrival, os_type]
+    fields:
+      day_num: {column: day_num}
+      departure: {column: departure_code}
+      arrival: {column: arrival_code}
+      os_type: {column: os_type}
+      amount: {column: sales_amt}
+concept_mappings:
+  - ref: binding:air__departure
+    concept_ref: concept:air__airport
+    dataset: sales
+    role_alias: departure
+    field: departure
+  - ref: binding:air__arrival
+    concept_ref: concept:air__airport
+    dataset: sales
+    role_alias: arrival
+    field: arrival
+segments:
+  - ref: segment:air__android
+    display_name: 安卓客户端
+    dataset: sales
+    filter_predicate: "os_type = 'android'"

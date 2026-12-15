@@ -7,7 +7,7 @@ import { MappingEditor } from './MappingEditor';
 const tabs = { binding: '概念绑定', dataset: '数据集', join: '表关联' };
 type Tab = keyof typeof tabs;
 export const mappingStatuses: Record<string, string> = {
-  valid: '正常', unverified: '待核验', dangling: '悬空', incompatible: '不兼容', unbound: '未绑定',
+  deprecated: '已废弃', valid: '正常', unverified: '待核验', dangling: '悬空', incompatible: '不兼容', unbound: '未绑定',
 };
 const link = 'text-left font-medium text-[var(--accent)] hover:underline';
 const button = 'rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 hover:bg-[var(--hover)]';
@@ -270,6 +270,7 @@ function AssetDetail({ asset, ledger, byRef, title, onSelect, onDenied, onRemap 
             {asset.column && <Fact label="物理列"><div className="flex flex-wrap gap-3">{asset.column}{kind === 'field' && remap(asset)}</div></Fact>}
             {Array.isArray(payload.composite_keys) && <Fact label="标识键">{payload.composite_keys.join(' + ')}</Fact>}
             {Array.isArray(payload.grain) && <Fact label="数据粒度">{payload.grain.join(' + ')}</Fact>}
+            {kind === 'binding' && <Fact label="角色">{String(payload.role_alias ?? 'default')}</Fact>}
             {typeof payload.filter_predicate === 'string' && <Fact label="必选条件"><code>{payload.filter_predicate}</code></Fact>}
             {fields.map(item => (
               <Fact key={item.ref} label={item.field ?? item.name}>

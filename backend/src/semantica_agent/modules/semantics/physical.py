@@ -7,7 +7,12 @@ from dataclasses import dataclass
 from semantica_agent.modules.warehouse.models import ZoneBTableSnapshot
 
 from .mapping_types import MappingAsset
-from .validator import identifier_fields, logical_fields, numeric_aggregate_fields
+from .validator import (
+    active_default_join,
+    identifier_fields,
+    logical_fields,
+    numeric_aggregate_fields,
+)
 
 Assets = dict[str, MappingAsset]
 _INTEGER = {"tinyint", "smallint", "int", "integer", "bigint", "long"}
@@ -139,7 +144,7 @@ def _check_binding(
     binding: MappingAsset,
     items: Assets,
     types: dict[str, str],
-    bound_fields: dict[tuple[str, str], str],
+    bound_fields: dict[tuple[str, str, str], str],
 ) -> None:
     data = binding.payload
     name = binding.dataset
@@ -160,7 +165,9 @@ def _check_binding(
         return
     keys = data.get("composite_keys", [])
     if concept.payload["concept_type"] == "EntityType":
-        ordered = identifier_fields(concept.payload, ds.payload, bound_fields)
+        ordered = identifier_fields(
+            concept.payload, ds.payload, bound_fields, data.get("role_alias", "default")
+        )
         if len(keys) != len(ordered) or any(
             k and k != v for k, v in zip(ordered, keys, strict=False)
         ):
@@ -274,8 +281,10 @@ def check_physical(
                     if field["column"] in schema.types:
                         types[f"field:{item.dataset}.{key}"] = schema.types[field["column"]]
         elif item.kind == "binding":
-            bindings[item.dataset, item.payload["concept_ref"]] = item.field
-        elif item.kind == "join" and item.payload["is_default_join"]:
+            bindings[
+                item.dataset, item.payload["concept_ref"], item.payload.get("role_alias", "default")
+            ] = item.field
+        elif item.kind == "join" and active_default_join(item.payload):
             defaults[item.payload["from"], item.payload["to"]] += 1
     for item in items.values():
         if item.kind == "binding":
