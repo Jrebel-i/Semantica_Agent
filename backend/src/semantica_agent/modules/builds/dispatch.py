@@ -13,6 +13,9 @@ from .models import Build
 
 
 def dispatch(engine: Engine, settings: Settings):
+    from semantica_agent.modules.query.result_export import expire
+
+    expire(engine, settings)
     drain(engine, settings)
     return scan_and_recover_jobs(
         engine,

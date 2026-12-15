@@ -137,6 +137,8 @@ class Settings(BaseSettings):
     chat_sandbox: ChatSandboxSettings | None = None
     runner_verifier_url: str | None = Field(default=None, max_length=512)
     zone_a_snapshot_root: Path | None = None
+    query_result_root: Path | None = None
+    query_result_ttl_seconds: int = Field(default=86400, ge=60, le=2592000)
     zone_c_git_root: Path | None = None
 
     @field_validator(

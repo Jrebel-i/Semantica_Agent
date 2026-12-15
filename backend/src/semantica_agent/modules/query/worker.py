@@ -2,6 +2,7 @@
 
 import time
 from contextlib import contextmanager
+from datetime import timedelta
 from types import SimpleNamespace
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -148,6 +149,81 @@ def _authorize_poll(state, db, row):
     return _credential(state, row)
 
 
+def _collect(state, job, client, result, query_key):
+    from . import result_store
+    from .result_input import needs_attachment, verified_rows
+
+    def check(db, row):
+        if row.status != "polling" or row.query_key != query_key:
+            raise _LeaseLost
+        return _authorize_poll(state, db, row)
+
+    from uuid import uuid4
+
+    from .execution import ResultCleanup
+
+    execution_id = job.payload["query_exec_id"]
+    token = uuid4().hex
+    # If the worker dies, the dispatcher can still reclaim its private generation.
+    with _locked(state.engine, job) as (db, row):
+        check(db, row)
+        db.add(
+            ResultCleanup(
+                token=token,
+                query_exec_id=execution_id,
+                due=_as_utc(job.lease_until) + timedelta(minutes=5),
+            )
+        )
+    try:
+        artifact = None
+        manifest = None
+        if needs_attachment(result):
+            with _locked(state.engine, job) as (db, row):
+                key = check(db, row)
+                audit(db, row, "download", "authorized")
+            downloader = _bounded(client, _remaining(state, job))
+            if hasattr(downloader, "stream_personal_csv"):
+                from tempfile import TemporaryFile
+
+                from .result_stream import publish_spool
+
+                with TemporaryFile() as spool:
+                    downloader.stream_personal_csv(
+                        agent_key=key,
+                        query_key=query_key,
+                        sink=spool,
+                        check_time=lambda: _remaining(state, job),
+                    )
+                    manifest = publish_spool(state.settings, execution_id, result, spool, token)
+            else:
+                artifact = downloader.download_query_artifact(
+                    agent_key=key, query_key=query_key, fmt="csv"
+                )
+        if manifest is None:
+            columns, rows = verified_rows(result, artifact)
+            _remaining(state, job)
+            manifest = result_store.publish(state.settings, execution_id, columns, rows, token)
+    except (ValueError, TypeError, OverflowError, KeyError) as exc:
+        raise result_store.invalid() from exc
+    except OSError as exc:
+        raise AppError(
+            status_code=503, code="QUERY_RESULT_STORAGE_FAILED", message="无法完整保存结果"
+        ) from exc
+    _remaining(state, job)
+    with _locked(state.engine, job) as (db, row):
+        check(db, row)
+        reservation = db.get(ResultCleanup, token, with_for_update=True)
+        if not reservation:
+            raise _LeaseLost
+        db.delete(reservation)
+        row.row_count = manifest["rows"]
+        row.result_manifest = manifest
+        row.result_expires_at = _utc_now() + timedelta(
+            seconds=state.settings.query_result_ttl_seconds
+        )
+        return _finish(db, row, "completed")
+
+
 def _poll(state, job, client):
     while True:
         with _locked(state.engine, job) as (db, row):
@@ -168,12 +244,7 @@ def _poll(state, job, client):
                 and (type(result.total_count) is not int or not 0 <= result.total_count < 2**63)
             ):
                 raise ValueError
-            with _locked(state.engine, job) as (db, row):
-                if row.status != "polling" or row.query_key != query_key:
-                    raise _LeaseLost
-                _authorize_poll(state, db, row)
-                row.row_count = result.total_count
-                return _finish(db, row, "completed")
+            return _collect(state, job, client, result, query_key)
         time.sleep(min(remaining, max(0.05, state.settings.dtb_pull_poll_interval_seconds)))
 
 
@@ -188,6 +259,7 @@ def _run(state, job):
     state.deadline = time.monotonic() + state.settings.dtb_pull_deadline_seconds - age
     _remaining(state, job)
     client = HttpDtbGatewayClient(state.settings)
+    client.personal_results = True
     if plan is not None:
         _submit(state, job, client, plan)
     return _poll(state, job, client)
@@ -195,10 +267,14 @@ def _run(state, job):
 
 def _failure(engine, job, exc):
     with _locked(engine, job) as (db, row):
+        if row.status == "completed":
+            return _outcome(row)
         category = exc.category if isinstance(exc, DtbGatewayError) else None
         if row.status == "submitting" and category not in ("auth_error", "business_error"):
             return _finish(db, row, "unknown", "QUERY_SUBMIT_UNKNOWN")
-        if row.status == "polling" and (category == "poll_transient" or isinstance(exc, OSError)):
+        if row.status == "polling" and (
+            category in ("poll_transient", "incomplete_download") or isinstance(exc, OSError)
+        ):
             if job.attempt < job.max_attempts:
                 return JobExecutionOutcome(
                     status="failed", error_code="DTB_POLL_FAILED", retryable=True
@@ -207,6 +283,8 @@ def _failure(engine, job, exc):
             code = exc.code
         elif row.status == "queued":
             code = "QUERY_AUTHORIZATION_FAILED"
+        elif category == "incomplete_download":
+            code = "DTB_INCOMPLETE_DOWNLOAD"
         elif row.status == "polling":
             code = "DTB_POLL_FAILED"
         else:

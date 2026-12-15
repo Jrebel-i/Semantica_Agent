@@ -122,7 +122,7 @@ def test_only_polling_retries_after_a_transient_disconnect(confirmed):
             raise DtbGatewayError(
                 category="poll_transient", code="DTB_GATEWAY_UNREACHABLE", message="hidden"
             )
-        return PollQueryResult(completed=True, progress=1, total_count=0)
+        return PollQueryResult(completed=True, progress=1, total_count=0, columns=["amount"])
 
     gateway.submit_personal_query = submit
     gateway.poll_query_result = poll

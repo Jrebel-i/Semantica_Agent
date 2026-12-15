@@ -14512,6 +14512,16 @@
             "title": "Query Exec Id",
             "type": "string"
           },
+          "result": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ResultPreview"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "row_count": {
             "anyOf": [
               {
@@ -14927,6 +14937,46 @@
           "expected_revision"
         ],
         "title": "Reset",
+        "type": "object"
+      },
+      "ResultPreview": {
+        "properties": {
+          "columns": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Columns",
+            "type": "array"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "title": "Expires At",
+            "type": "string"
+          },
+          "preview": {
+            "items": {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "type": "object"
+            },
+            "title": "Preview",
+            "type": "array"
+          }
+        },
+        "required": [
+          "columns",
+          "preview",
+          "expires_at"
+        ],
+        "title": "ResultPreview",
         "type": "object"
       },
       "ResumeDtbPullBatchInput": {
@@ -23697,6 +23747,76 @@
           }
         },
         "summary": "Resolve",
+        "tags": [
+          "chat"
+        ]
+      }
+    },
+    "/api/v1/chat/queries/{query_exec_id}/export": {
+      "get": {
+        "operationId": "export_query_api_v1_chat_queries__query_exec_id__export_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "query_exec_id",
+            "required": true,
+            "schema": {
+              "title": "Query Exec Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "format",
+            "required": true,
+            "schema": {
+              "enum": [
+                "csv",
+                "json",
+                "xlsx"
+              ],
+              "title": "Format",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Export Query",
         "tags": [
           "chat"
         ]

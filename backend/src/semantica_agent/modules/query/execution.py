@@ -25,9 +25,25 @@ from .plans import QueryPlan, recheck, require_active, stale, web_slot
 from .web import ValidationResult
 
 
+class ResultCleanup(Base):
+    """Survives session deletion. Never holds SQL, rows, or a user-provided path."""
+
+    __tablename__ = "query_result_cleanup"
+    token: Mapped[str] = mapped_column(String(32), primary_key=True)
+    query_exec_id: Mapped[str] = mapped_column(String(32))
+    due: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+def schedule_removal(db, key, manifest):
+    db.add(ResultCleanup(token=manifest["token"], query_exec_id=key, due=_utc_now()))
+
+
 class Execution(Base):
     __tablename__ = "query_executions"
-    __table_args__ = (Index("ix_execution_slot", "slot", "created_at"),)
+    __table_args__ = (
+        Index("ix_execution_expiry", "result_expires_at"),
+        Index("ix_execution_slot", "slot", "created_at"),
+    )
     query_exec_id: Mapped[str] = mapped_column(String(32), primary_key=True)
     slot: Mapped[str] = mapped_column(ForeignKey("query_plans.slot", ondelete="CASCADE"))
     version: Mapped[str] = mapped_column(String(32), unique=True)
@@ -39,6 +55,8 @@ class Execution(Base):
     status: Mapped[str] = mapped_column(String(16))
     query_key: Mapped[str | None] = mapped_column(String(128))
     error_code: Mapped[str | None] = mapped_column(String(64))
+    result_manifest: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
+    result_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     row_count: Mapped[int | None] = mapped_column(BigInteger)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
@@ -50,7 +68,14 @@ class Confirmation(BaseModel):
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
+class ResultPreview(BaseModel):
+    columns: list[str]
+    preview: list[dict[str, str | None]]
+    expires_at: datetime
+
+
 class QueryExecution(BaseModel):
+    result: ResultPreview | None = None
     query_exec_id: str
     version: str
     status: Literal["queued", "submitting", "polling", "completed", "failed", "unknown"]
@@ -90,7 +115,20 @@ def audit(db, row, stage, outcome):
 
 def _view(row):
     created = _as_utc(row.created_at)
+    preview = None
+    if (
+        row.status == "completed"
+        and row.result_manifest
+        and row.result_expires_at
+        and _as_utc(row.result_expires_at) > _utc_now()
+    ):
+        preview = ResultPreview(
+            columns=row.result_manifest["columns"],
+            preview=row.result_manifest["preview"][:20],
+            expires_at=_as_utc(row.result_expires_at),
+        )
     return QueryExecution(
+        result=preview,
         query_exec_id=row.query_exec_id,
         version=row.version,
         status=row.status,
@@ -269,3 +307,13 @@ def check_session_deletion(db, sid):
         raise AppError(
             status_code=409, code="QUERY_IN_PROGRESS", message="取数仍在处理中，请稍后再删除会话"
         )
+    files = list(
+        db.execute(
+            select(Execution.query_exec_id, Execution.result_manifest).where(
+                Execution.slot.in_(slots), Execution.result_manifest.is_not(None)
+            )
+        ).all()
+    )
+    for key, manifest in files:
+        schedule_removal(db, key, manifest)
+    return [manifest["token"] for _, manifest in files]

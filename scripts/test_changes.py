@@ -18,7 +18,7 @@ WEB = ROOT / "web"
 # Include consumers with behavior that a direct import graph would miss (HTTP, jobs, etc.).
 BACKEND = {
     "projects": "projects project_pg postgres_projects pg_* migrations auth rbac build* retrieval*",
-    "query": "confirmation_scope jobs sql_history eval_gold cli_clarifications chat_clarifications chat_choices sample_* query_* project_mcp pg_mcp join_proofs chat_sessions",
+    "query": "result_input confirmation_scope jobs sql_history eval_gold cli_clarifications chat_clarifications chat_choices sample_* query_* project_mcp pg_mcp join_proofs chat_sessions",
     "mcp": (
         "cli_clarifications chat_clarifications chat_choices ticket* feedback* query_* project_mcp mcp_metadata pg_mcp pg_retention service_accounts "
         "retrieval* build_sources spa_deeplinks"
@@ -26,10 +26,10 @@ BACKEND = {
     "retrieval": "project_mcp pg_* retrieval* build* snapshot_*",
     "builds": (
         "mcp_metadata join_proofs pg_* postgres_projects retrieval* ossie_export "
-        "alignment regeneration review_* build* jobs migrations zone_b_publication zone_c_git_commit snapshot_*"
+        "query_results alignment regeneration review_* build* jobs migrations zone_b_publication zone_c_git_commit snapshot_*"
     ),
     "warehouse": (
-        "sample_* query_sample mcp_metadata pg_mcp dtb_* zone_b_* "
+        "result_input query_results query_worker sample_* query_sample mcp_metadata pg_mcp dtb_* zone_b_* "
         "lineage_regressions mapping_* multifile_revision_freeze build*"
     ),
     "documents": (
@@ -45,7 +45,7 @@ BACKEND = {
         "multifile_revision_freeze zone_c_git_commit "
         "mapping_ledger build*"
     ),
-    "chat": "query_execution* confirmation_scope cli_clarifications runner_turns claude_cli codex_cli cli_bridge chat* ticket* feedback* personal_* model_gateway migrations",
+    "chat": "query_results query_execution* confirmation_scope cli_clarifications runner_turns claude_cli codex_cli cli_bridge chat* ticket* feedback* personal_* model_gateway migrations",
     "evaluation": "eval_* ticket* chat_runs chat_pg project_mcp pg_mcp query_plans migrations",
     "workspace": "chat* workspace personal_* model_gateway service_accounts credentials",
     "operations": "runner_turns operations_* agent_runners_* personal_model_pool document_migration build*",
@@ -62,7 +62,7 @@ FRONTEND = {
     "distillation joinevidence feedback reviewbatch reviewregenerate alignmentreview": "ReviewBatch FeedbackPanel FeedbackScan feedbackScan Distillation MappingLedger",
     "case goldform ticket": "CasePanel caseGold TicketFlow ChatSessionsFlow chatRun WorkbenchShell",
     "query usemessagequery chat usechat useattachments clarification cliclarification": (
-        "QueryCard queryPlan ChatSessionsFlow Personal WorkbenchShell chatRun sseParser "
+        "QueryCard queryPlan queryPreview ChatSessionsFlow Personal WorkbenchShell chatRun sseParser "
         "apiClient"
     ),
     "personal usepersonal workspace askmodel credentials": "ChatSessionsFlow Personal AgentRunners",

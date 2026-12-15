@@ -1,0 +1,230 @@
+"""Authenticated Web export of a single retained personal execution."""
+
+import csv
+import json
+from io import TextIOWrapper
+from tempfile import TemporaryFile
+from typing import Literal
+
+from fastapi import APIRouter, Request
+from fastapi.responses import StreamingResponse
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
+
+from semantica_agent.core.errors import AppError
+from semantica_agent.db.engine import create_session_factory
+from semantica_agent.modules.iam.authz import require_permission
+from semantica_agent.modules.iam.usecases import _as_utc, _utc_now
+from semantica_agent.modules.projects.models import Project
+
+from . import execution, result_store
+from .execution import Execution, ResultCleanup, schedule_removal
+
+router = APIRouter(prefix="/api/v1/chat/queries", tags=["chat"])
+MIME = {
+    "csv": "text/csv",
+    "json": "application/json",
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+}
+
+
+def _authorize(db, actor, key, pid, stage, outcome):
+    row = db.get(Execution, key)
+    if not row or row.user_id != actor.user.user_id or (pid and row.project_id != pid):
+        raise AppError(status_code=404, code="QUERY_NOT_FOUND", message="未找到结果")
+    execution._owned_plan(db, row.user_id, row.slot, row.project_id)
+    require_permission(actor, "ask:chat", project_id=row.project_id)
+    project = db.get(Project, row.project_id)
+    if not project or project.project_type != "warehouse" or project.status != "active":
+        raise AppError(status_code=403, code="QUERY_PROJECT_INACTIVE", message="项目不可用")
+    if row.result_expires_at and _as_utc(row.result_expires_at) <= _utc_now():
+        raise AppError(status_code=410, code="QUERY_RESULT_EXPIRED", message="结果已过期")
+    if (
+        row.status != "completed"
+        or not row.result_expires_at
+        or not row.result_manifest
+        or row.result_manifest.get("rows") != row.row_count
+    ):
+        raise result_store.invalid()
+    execution.audit(db, row, stage, outcome)
+    return row.result_manifest
+
+
+def _csv_cell(value):
+    if isinstance(value, str) and (
+        value.lstrip().startswith(("=", "+", "-", "@", "＝", "＋", "－", "＠"))
+        or value.startswith(("\r", "\n", "\t"))
+    ):
+        return "'" + value
+    return value
+
+
+def _rows(file):
+    for batch in file.iter_batches(batch_size=2048):
+        yield from batch.to_pylist()
+
+
+def _limit():
+    return AppError(
+        status_code=422,
+        code="QUERY_EXPORT_LIMIT",
+        message="超出 Excel 格式容量，请改用 CSV 或 JSON",
+    )
+
+
+def _excel(out, columns, file):
+    import xlsxwriter
+
+    if file.metadata.num_rows >= 1048576 or len(columns) > 16384:
+        raise _limit()
+    with xlsxwriter.Workbook(
+        out, {"constant_memory": True, "strings_to_formulas": False, "strings_to_urls": False}
+    ) as book:
+        sheet = book.add_worksheet("Result")
+
+        def write(index, values):
+            for pos, value in enumerate(values):
+                if value is not None and sheet.write_string(index, pos, str(value)) != 0:
+                    raise _limit()
+
+        write(0, columns)
+        for index, row in enumerate(_rows(file), 1):
+            write(index, (row[c] for c in columns))
+
+
+def _convert(out, fmt, source, manifest):
+    import pyarrow.parquet as pq
+
+    with pq.ParquetFile(source) as file:
+        columns = manifest["columns"]
+        if file.metadata.num_rows != manifest["rows"] or file.schema_arrow.names != columns:
+            raise result_store.invalid()
+        if fmt == "xlsx":
+            _excel(out, columns, file)
+        elif fmt == "csv":
+            text = TextIOWrapper(out, encoding="utf-8-sig", newline="")
+            writer = csv.writer(text)
+            writer.writerow(map(_csv_cell, columns))
+            for row in _rows(file):
+                writer.writerow(_csv_cell(row[c]) for c in columns)
+            text.detach()
+        else:
+            out.write(b"[")
+            for i, row in enumerate(_rows(file)):
+                if i:
+                    out.write(b",")
+                out.write(json.dumps(result_store.as_text(row), ensure_ascii=False).encode())
+            out.write(b"]")
+
+
+def _chunks(out):
+    with out:
+        while block := out.read(65536):
+            yield block
+
+
+@router.get("/{query_exec_id}/export")
+def export_query(
+    request: Request,
+    query_exec_id: str,
+    format: Literal["csv", "json", "xlsx"],
+    project_id: str | None = None,
+):
+    from semantica_agent.modules.chat.router import _actor, resolve_project_scope
+
+    state = request.app.state
+    factory = create_session_factory(state.engine)
+    pid = resolve_project_scope(request, project_id)
+
+    def authorize(stage, outcome):
+        actor = _actor(request)
+        with factory.begin() as db:
+            return _authorize(db, actor, query_exec_id, pid, stage, outcome)
+
+    try:
+        manifest = authorize("export", "authorized")
+        out = TemporaryFile()
+        try:
+            try:
+                with result_store.verified_file(
+                    state.settings, query_exec_id, manifest, "parquet"
+                ) as stream:
+                    _convert(out, format, stream, manifest)
+            except (AppError, FileNotFoundError, ValueError) as exc:
+                if isinstance(exc, AppError) and exc.code != "QUERY_RESULT_INVALID":
+                    raise
+                with factory.begin() as db:
+                    row = db.get(Execution, query_exec_id, with_for_update=True)
+                    if row and row.result_manifest == manifest:
+                        row.status = "failed"
+                        row.error_code = "QUERY_RESULT_INVALID"
+                        row.updated_at = _utc_now()
+                        execution.audit(db, row, "export", "invalid")
+                raise result_store.invalid() from exc
+            length = out.tell()
+            digest = result_store.checksum(out)
+            if authorize("export_" + format, "prepared") != manifest:
+                raise result_store.invalid()
+            return StreamingResponse(
+                _chunks(out),
+                media_type=MIME[format],
+                headers={
+                    "Content-Disposition": f'attachment; filename="query-{query_exec_id}.{format}"',
+                    "Content-Length": str(length),
+                    "X-Content-SHA256": digest,
+                    "X-Query-Exec-Id": query_exec_id,
+                    "Cache-Control": "private, no-store",
+                },
+            )
+        except BaseException:
+            out.close()
+            raise
+    except (RuntimeError, SQLAlchemyError) as exc:
+        raise AppError(
+            status_code=503, code="QUERY_AUDIT_FAILED", message="暂时无法登记下载审计"
+        ) from exc
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise result_store.invalid() from exc
+
+
+def expire(engine, settings):
+    with create_session_factory(engine).begin() as db:
+        rows = list(
+            db.scalars(
+                select(Execution)
+                .where(
+                    Execution.result_expires_at <= _utc_now(),
+                    Execution.result_manifest.is_not(None),
+                )
+                .limit(100)
+                .with_for_update(skip_locked=True)
+            )
+        )
+        for row in rows:
+            schedule_removal(db, row.query_exec_id, row.result_manifest)
+            row.result_manifest = None
+    cleanup(engine, settings)
+
+
+def cleanup(engine, settings, tokens=None):
+    from datetime import timedelta
+
+    factory = create_session_factory(engine)
+    stmt = select(ResultCleanup).where(ResultCleanup.due <= _utc_now())
+    if tokens:
+        stmt = stmt.where(ResultCleanup.token.in_(tokens))
+    with factory() as db:
+        pending = list(db.scalars(stmt.order_by(ResultCleanup.due).limit(100)))
+    for item in pending:
+        try:
+            result_store.remove(settings, item.query_exec_id, {"token": item.token})
+        except OSError:
+            with factory.begin() as db:
+                row = db.get(ResultCleanup, item.token)
+                if row:
+                    row.due = _utc_now() + timedelta(minutes=1)
+        else:
+            with factory.begin() as db:
+                db.execute(
+                    ResultCleanup.__table__.delete().where(ResultCleanup.token == item.token)
+                )

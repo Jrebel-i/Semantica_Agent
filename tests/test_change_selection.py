@@ -204,3 +204,13 @@ def test_batch_review_covers_regeneration_and_delivery():
             "tests/test_regeneration.py", "tests/test_alignment.py",
             "tests/test_zone_c_git_commit.py", "tests/test_jobs.py"} <= plan.backend
     assert "src/components/ReviewBatch.test.tsx" in plan.web
+
+
+def test_personal_result_files_cover_gateway_preview_and_ownership():
+    plan = select_tests([
+        "backend/src/semantica_agent/modules/warehouse/gateway.py",
+        "web/src/components/QueryResultView.tsx",
+    ])
+    assert {"tests/test_query_results.py", "tests/test_result_input.py",
+            "tests/test_query_worker.py"} <= plan.backend
+    assert {"src/components/QueryCard.test.tsx","src/lib/queryPreview.test.ts"} <= plan.web

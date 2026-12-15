@@ -116,7 +116,13 @@ def test_exact_confirmation_and_replay(card, monkeypatch):
 
     def poll(**kw):
         assert kw["agent_key"] == key and kw["query_key"] == "1234"
-        return PollQueryResult(completed=True, progress=1, total_count=4)
+        return PollQueryResult(
+            completed=True,
+            progress=1,
+            total_count=4,
+            columns=["amount"],
+            rows=[{"amount": i} for i in range(4)],
+        )
 
     gateway.submit_personal_query = submit
     gateway.poll_query_result = poll

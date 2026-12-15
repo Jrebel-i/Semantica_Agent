@@ -142,7 +142,7 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 | POST | `/chat/sessions/{session_id}/messages/{message_id}/revalidate-sql` | `ask:chat` |
 | POST | `/chat/sessions/{session_id}/messages/{message_id}/execute-query` | `ask:chat` |
 | GET | `/chat/sessions/{session_id}/messages/{message_id}/queries` | `ask:chat` |
-| GET | `/chat/queries/{query_exec_id}/export` | `ask:chat` |
+| GET | `/chat/queries/{query_exec_id}/export` | `ask:chat`，本人执行，format 为 xlsx、csv 或 json，见 [S09](09-query.md) |
 
 ## [S10](10-chat.md) · 18 项
 

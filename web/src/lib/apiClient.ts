@@ -302,3 +302,31 @@ export function requestEventStream(path:string, options:ApiRequestOptions) {
   }, async response=>response.headers.get('Content-Type')?.split(';')[0]==='text/event-stream'
     ? response : null);
 }
+
+const queryTypes={
+  csv:'text/csv',
+  xlsx:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  json:'application/json',
+};
+export type ExportFormat=keyof typeof queryTypes;
+
+export function requestQueryExport(projectId:string,id:string,format:ExportFormat,signal:AbortSignal){
+  const path='/api/v1/chat/queries/'+encodeURIComponent(id)+'/export?'+new URLSearchParams({format,project_id:projectId});
+  const type=queryTypes[format];
+  const filename='query-'+id+'.'+format;
+  return request(path,{signal,cache:'no-store',headers:{Accept:type}},async response=>{
+    const headers=response.headers;
+    const expected=headers.get('X-Content-SHA256');
+    const length=headers.get('Content-Length');
+    if(response.status!==200 || headers.get('Content-Type')?.split(';')[0]!==type ||
+      headers.get('Content-Disposition')!=='attachment; filename="'+filename+'"' ||
+      headers.get('X-Query-Exec-Id')!==id || !expected || !/^[a-f0-9]{64}$/.test(expected) ||
+      !length || !/^[1-9]\d*$/.test(length)) return null;
+    const bytes=await response.arrayBuffer();
+    if(signal.aborted || bytes.byteLength!==Number(length)) return null;
+    const hash=await crypto.subtle.digest('SHA-256',bytes);
+    const actual=Array.from(new Uint8Array(hash),b=>b.toString(16).padStart(2,'0')).join('');
+    if(signal.aborted || expected!==actual) return null;
+    return {filename,blob:new Blob([bytes],{type})};
+  });
+}

@@ -47,6 +47,7 @@ from semantica_agent.modules.operations.probing import (
 from semantica_agent.modules.operations.router import router as operations_router
 from semantica_agent.modules.projects.provisioner import DatabaseBackedStorageProvisioner
 from semantica_agent.modules.projects.router import router as projects_router
+from semantica_agent.modules.query.result_export import router as result_router
 from semantica_agent.modules.retrieval.router import router as retrieval_router
 from semantica_agent.modules.semantics.router import router as semantics_router
 from semantica_agent.modules.system.router import router as system_router
@@ -221,6 +222,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(cli_clarifications_router)
     app.include_router(chat_router)
     app.include_router(share_router)
+    app.include_router(result_router)
     app.include_router(grant_router)
     app.include_router(warehouse_router)
     app.include_router(operations_router)

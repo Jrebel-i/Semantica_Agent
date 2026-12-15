@@ -14,6 +14,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from typing import Any, Protocol
 
 from semantica_agent.config import Settings
@@ -71,6 +72,7 @@ class PollQueryResult:
     pages_expected: int | None = None
     truncated: bool = False
     inline_rows_valid: bool = True
+    column_types: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -296,6 +298,13 @@ def _validate_query_key(query_key: str) -> str:
     return cleaned
 
 
+def _unique_keys(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate result keys")
+    return result
+
+
 def _normalize_columns(raw_columns: object) -> list[str]:
     if not isinstance(raw_columns, list):
         return []
@@ -375,6 +384,7 @@ class HttpDtbGatewayClient:
     def __init__(self, settings: Settings, *, timeout_seconds: float = 15.0) -> None:
         self._base_url = settings.dtb_gateway_base_url.rstrip("/")
         self._timeout = timeout_seconds
+        self.personal_results = False
 
     def with_timeout(self, seconds: float) -> HttpDtbGatewayClient:
         """Cap one request without changing the shared client."""
@@ -569,8 +579,12 @@ class HttpDtbGatewayClient:
             ) from exc
 
         try:
-            payload = json.loads(raw_text)
-        except json.JSONDecodeError as exc:
+            payload = (
+                json.loads(raw_text, parse_float=Decimal, object_pairs_hook=_unique_keys)
+                if self.personal_results
+                else json.loads(raw_text)
+            )
+        except (ValueError, InvalidOperation) as exc:
             raise DtbGatewayError(
                 category="business_error",
                 code="DTB_POLL_FAILED",
@@ -620,13 +634,30 @@ class HttpDtbGatewayClient:
         except (TypeError, ValueError):
             progress = 0.0
 
-        columns = _normalize_columns(inner.get("columns"))
+        raw_columns = inner.get("columns")
+        columns = _normalize_columns(raw_columns)
+        column_types = []
+        if self.personal_results and isinstance(raw_columns, list):
+            for item in raw_columns:
+                if isinstance(item, dict):
+                    if not isinstance(item.get("name"), str) or not isinstance(
+                        item.get("type", ""), str
+                    ):
+                        raise DtbGatewayError(
+                            category="business_error",
+                            code="DTB_POLL_FAILED",
+                            message="Invalid column metadata",
+                        )
+                    column_types.append(item.get("type", ""))
+                else:
+                    column_types.append("")
         rows = _normalize_rows(inner.get("data"), columns)
         # Normalization must not silently turn a malformed multi-row response
         # into apparent evidence of one complete partition.
         if (
             not math.isfinite(progress)
             or isinstance(raw_progress, bool)
+            or (self.personal_results and err_msg is not None and not isinstance(err_msg, str))
             or any(
                 inner.get(key) is not None and not re.fullmatch(r"[0-9]+", str(inner[key]))
                 for key in ("totalCount", "pagesExpected")
@@ -653,6 +684,7 @@ class HttpDtbGatewayClient:
             )
         return PollQueryResult(
             completed=progress >= 1.0,
+            column_types=column_types,
             inline_rows_valid=isinstance(inner.get("data"), list)
             and (err_msg is None or isinstance(err_msg, str) and not err_msg.strip())
             and all(not isinstance(row, list) or len(row) == len(columns) for row in inner["data"]),
@@ -664,6 +696,54 @@ class HttpDtbGatewayClient:
             pages_expected=_parse_optional_int(inner.get("pagesExpected")),
             truncated=bool(inner.get("truncated", False)),
         )
+
+    def stream_personal_csv(self, *, agent_key, query_key, sink, check_time):
+        """Spool bounded blocks. A broken transfer never qualifies as a full result."""
+        request = urllib.request.Request(
+            f"{self._base_url}/download/{_validate_query_key(query_key)}?format=csv",
+            headers={"Accept": "text/csv", "X-Agent-Key": _validate_agent_key(agent_key)},
+        )
+        try:
+            with urllib.request.build_opener(_RejectRedirects).open(
+                request, timeout=self._timeout
+            ) as response:
+                headers = response.headers
+                if (
+                    response.status != 200
+                    or headers.get_content_disposition() != "attachment"
+                    or headers.get_content_type()
+                    not in {"text/csv", "application/csv", "application/octet-stream"}
+                    or headers.get("Content-Range")
+                ):
+                    raise ValueError
+                length = headers.get("Content-Length")
+                if length is None and not response.chunked:
+                    raise http.client.IncompleteRead(b"")
+                while block := response.read(65536):
+                    check_time()
+                    sink.write(block)
+                if not sink.tell() or (length is not None and int(length) != sink.tell()):
+                    raise http.client.IncompleteRead(b"")
+                sink.seek(0)
+        except urllib.error.HTTPError as exc:
+            if exc.code in {401, 403}:
+                raise DtbGatewayError(
+                    category="auth_error",
+                    code="DTB_GATEWAY_AUTH_FAILED",
+                    message="个人下载授权失败",
+                ) from exc
+            raise DtbGatewayError(
+                category="incomplete_download", code="DTB_INCOMPLETE_DOWNLOAD", message="下载未完成"
+            ) from exc
+        except (
+            urllib.error.URLError,
+            http.client.HTTPException,
+            ConnectionError,
+            TimeoutError,
+        ) as exc:
+            raise DtbGatewayError(
+                category="incomplete_download", code="DTB_INCOMPLETE_DOWNLOAD", message="下载中断"
+            ) from exc
 
     def download_query_artifact(
         self,
@@ -689,7 +769,9 @@ class HttpDtbGatewayClient:
             method="GET",
         )
         try:
-            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+            with urllib.request.build_opener(_RejectRedirects).open(
+                req, timeout=self._timeout
+            ) as resp:
                 body = resp.read()
                 content_disp = str(resp.headers.get("Content-Disposition") or "").strip()
                 content_type = str(resp.headers.get("Content-Type") or "").strip()

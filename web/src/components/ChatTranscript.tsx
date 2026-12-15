@@ -15,12 +15,12 @@ const failures = new Map([
   ['RUN_INTERRUPTED','本轮已中断，请重新提问。'],
 ]);
 
-type QueryAccess={warehouse:boolean; readOnly:boolean; bound:boolean};
+type QueryAccess={warehouse:boolean; readOnly:boolean; bound:boolean; archived:boolean};
 export function ChatTranscript({turns,...access}: {turns: Turn[]} & QueryAccess) {
   return turns.map(turn=><ChatTurn key={turn.run_id} turn={turn} {...access} />);
 }
 
-function ChatTurn({turn,warehouse,readOnly,bound}: {turn:Turn} & QueryAccess) {
+function ChatTurn({turn,warehouse,readOnly,bound,archived}: {turn:Turn} & QueryAccess) {
   const [open,setOpen] = useState(false);
   return <article className="space-y-3 border-t border-[var(--line)] pt-4 [overflow-wrap:anywhere]">
     <p className="ml-auto w-fit max-w-[90%] whitespace-pre-wrap rounded-2xl bg-[var(--tint)] px-4 py-2 text-[15px]">{turn.content}</p>
@@ -42,7 +42,7 @@ function ChatTurn({turn,warehouse,readOnly,bound}: {turn:Turn} & QueryAccess) {
     {turn.gapId && <p role="status">已登记知识缺口 {turn.gapId}</p>}
     {turn.gapReason && <p>{turn.gapReason}</p>}
     {warehouse && turn.status==='completed' && turn.sql && !turn.is_evaluation && !turn.gapId && !turn.awaitingClarification &&
-      <QueryCard messageId={turn.message_id} source={turn.sql} release={turn.release} bound={bound} readOnly={readOnly}/>}
+      <QueryCard archived={archived} messageId={turn.message_id} source={turn.sql} release={turn.release} bound={bound} readOnly={readOnly}/>}
     {turn.status==='running' && <p role="status">正在生成…</p>}
     {turn.status==='failed' && <p role="alert">{failures.get(turn.code ?? '') ?? '本轮生成失败，请稍后重试。'}</p>}
     {turn.status==='cancelled' && <p role="status">已停止生成</p>}

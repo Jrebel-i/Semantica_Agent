@@ -288,9 +288,13 @@ def delete_chat_session(
     with create_session_factory(request.app.state.engine).begin() as db:
         row, _ = _owned(db, actor, session_id, project_id, write=True)
         stopped = journal.cancel(db, session_id)
-        execution.check_session_deletion(db, session_id)
+        files = execution.check_session_deletion(db, session_id)
         db.delete(row)
         _audit(db, actor, request, "chat_deleted", row)
+    from semantica_agent.modules.query.result_export import cleanup
+
+    if files:
+        cleanup(request.app.state.engine, request.app.state.settings, files)
     cancel_runtime(request.app.state, stopped)
     return _reply(request, ChatSessionItem.model_validate(row))
 

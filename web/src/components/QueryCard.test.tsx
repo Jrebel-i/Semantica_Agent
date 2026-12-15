@@ -1,4 +1,4 @@
-import {render,screen,within,waitFor} from '@testing-library/react';
+import {act,render,screen,within,waitFor} from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import {afterEach,expect,it,vi} from 'vitest';
 import {App} from '../App';
@@ -25,20 +25,23 @@ function response(data:unknown,status=200,code='OK'){
 function frame(seq:number,event:string,fields:object={}){
   return {event,data:{session_id:'s1',run_id:'run1',message_id:'m1',seq,...fields}};
 }
-async function open(query:(path:string,body:unknown)=>Response|Promise<Response>,bound=true,run={}){
+async function open(query:(path:string,body:unknown)=>Response|Promise<Response>,bound=true,run={},archived?:'project'|'session'){
+  const workspace=archived==='project'?{...project,status:'archived'}:project;
+  const chat=archived==='session'?{...item,lifecycle:'archived'}:item;
   window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY,'test.jwt.token');
   window.history.pushState({},'','/p/proj_dw');
   const permissions=['ask:chat','personal:workspace'];
   const events=[frame(1,'session.ready',{release_id:'rel1'}),frame(2,'sql.validated',{sql,dialect:'Presto',ready_to_execute:true,
     checks:{syntax_readonly:pass,catalog_schema:pass,partition_filter:pass},plan_summary:summary}),frame(3,'run.completed')];
   vi.stubGlobal('fetch',vi.fn(async(path:string,init?:RequestInit)=>{
+    if(path.startsWith('/api/v1/chat/queries/')) return query(path,init);
     if(path.startsWith(msg)) return query(path.slice(msg.length),init?.body?JSON.parse(String(init.body)):null);
     if(path.endsWith('/auth/session')) return response({session_id:'login',user:{user_id:'u',display_name:'成员',status:'active',permissions},
-      authorized_projects:[{...project,effective_permissions:permissions}],credential_status:{litellm_sk_bound:true,dtb_dev_key_bound:bound}});
-    if(path.endsWith('/projects')) return response({items:[project],total:1});
+      authorized_projects:[{...workspace,effective_permissions:permissions}],credential_status:{litellm_sk_bound:true,dtb_dev_key_bound:bound}});
+    if(path.endsWith('/projects')) return response({items:[workspace],total:1});
     if(path.endsWith('/me/agent-model-bindings')) return response({bound:true,runners:[]});
-    if(path.split('?')[0]===root) return response({items:[item],total:1,total_pages:1});
-    if(path.split('?')[0]===root+'/s1') return response({...item,runs:[
+    if(path.split('?')[0]===root) return response({items:[chat],total:1,total_pages:1});
+    if(path.split('?')[0]===root+'/s1') return response({...chat,runs:[
       {content:'查安卓销量',status:'completed',message_id:'m1',run_id:'run1',events,...run}]});
     return response({ready:true,items:[]});
   }));
@@ -50,6 +53,7 @@ async function open(query:(path:string,body:unknown)=>Response|Promise<Response>
 }
 afterEach(()=>{
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   localStorage.clear();
   sessionStorage.clear();
 });
@@ -201,4 +205,166 @@ it.each([
   expect(editor).toHaveValue(sql+' LIMIT 7');
   expect(await inspect()).toBeDisabled();
   expect(screen.queryByText('刷新状态')).toBeNull();
+});
+
+const result={columns:['城市','净额'],expires_at:'2099-02-01T00:00:00Z',
+  preview:[{'城市':'上海','净额':'9007199254740993.1200'},{'城市':'北京','净额':'-13.0000'},{'城市':'广州','净额':null}]};
+it('keeps the preview and chart tied to a specific execution and preserves exact decimals',async()=>{
+  const user=await open(()=>response({plan,executions:[
+    {...exec,row_count:123,result},
+    {...exec,query_exec_id:'exec_b',version:'v0',result:{...result,columns:['区域'],preview:[]},row_count:0},
+  ]}));
+  const current=within(await screen.findByRole('region',{name:'查询结果 exec_a'}));
+  expect(current.getByText(/完整结果 123 行.*预览 3 行/)).toBeVisible();
+  expect(current.getByRole('cell',{name:'9007199254740993.1200'})).toBeVisible();
+  expect(current.getByRole('cell',{name:'NULL'})).toBeVisible();
+  await user.click(current.getByRole('button',{name:'预览图'}));
+  expect(current.getByText(/不代表全量统计/)).toBeVisible();
+  expect(current.getByText('-13.0000')).toBeVisible();
+  expect(current.getByText('9007199254740993.1200')).toBeVisible();
+  await user.click(screen.getByText(/取数 v0/));
+  const old=within(screen.getByRole('region',{name:'查询结果 exec_b'}));
+  expect(old.getByRole('columnheader',{name:'区域'})).toBeVisible();
+  expect(old.getByText(/没有匹配行/)).toBeVisible();
+  expect(old.queryByText('上海')).toBeNull();
+  expect(old.getByText('预览图')).toBeDisabled();
+  expect(old.getByText('下载 JSON')).toBeEnabled();
+  expect(current.getByText('预览图')).toHaveAttribute('aria-pressed','true');
+});
+
+const exportPath='/api/v1/chat/queries/';
+const types={json:'application/json',csv:'text/csv',xlsx:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'};
+const url=(id:string,format:string)=>exportPath+id+'/export?format='+format+'&project_id=proj_dw';
+function file(id:string,format:keyof typeof types,patch:Record<string,string>={}){
+  return new Response('abc',{headers:{
+    'Content-Type':types[format],'Content-Disposition':'attachment; filename="query-'+id+'.'+format+'"',
+    'X-Query-Exec-Id':id,'Content-Length':'3','X-Content-SHA256':'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+    ...patch,
+  }});
+}
+async function downloads(){
+  vi.stubGlobal('crypto',(await import('node:crypto')).webcrypto);
+  const saved:string[]=[];
+  vi.stubGlobal('URL',class extends URL {
+    static createObjectURL=()=> 'blob:verified';
+    static revokeObjectURL=vi.fn();
+  });
+  vi.spyOn(HTMLAnchorElement.prototype,'click').mockImplementation(function(this:HTMLAnchorElement){saved.push(this.download);});
+  return saved;
+}
+
+it('downloads the old execution in all formats with fresh authorization for each file',async()=>{
+  const saved=await downloads();
+  const calls:string[]=[];
+  const user=await open((path,init)=>{
+    if(!path.startsWith(exportPath))return response({plan,executions:[
+      {...exec,result},{...exec,version:'v0',query_exec_id:'exec_b',result}]});
+    const options=init as RequestInit;
+    const format=new URL(path,window.location.origin).searchParams.get('format') as keyof typeof types;
+    calls.push([options.method,path,new Headers(options.headers).get('Authorization'),options.cache].join(' '));
+    return file('exec_b',format);
+  });
+  await user.click(await screen.findByText(/取数 v0/));
+  const old=within(screen.getByRole('region',{name:'查询结果 exec_b'}));
+  await user.click(old.getByText('预览图'));
+  for(const format of ['xlsx','csv','json']){
+    await user.click(old.getByText('下载 '+format.toUpperCase()));
+    await waitFor(()=>expect(saved).toContain('query-exec_b.'+format));
+  }
+  expect(calls).toEqual(['xlsx','csv','json'].map(fmt=>'GET '+url('exec_b',fmt)+' Bearer test.jwt.token no-store'));
+  expect(URL.revokeObjectURL).toHaveBeenCalledTimes(3);
+});
+it.each([
+  ['X-Query-Exec-Id','wrong'],['X-Content-SHA256','a'.repeat(64)],['Content-Length','6'],
+  ['Content-Type','application/json'],['Content-Disposition','attachment; filename="query-exec_b.csv"'],
+])('refuses an export with mismatched %s',async(header,value)=>{
+  const saved=await downloads();
+  const user=await open(path=>path.startsWith(exportPath)?file('exec_a','csv',{[header]:value}):response({plan,executions:[{...exec,result}]}));
+  await user.click(await screen.findByText('下载 CSV'));
+  expect(await screen.findByText(/文件核验失败/)).toBeVisible();
+  expect(saved).toEqual([]);
+});
+
+it.each([
+  [410,'QUERY_RESULT_EXPIRED',/结果已过期/],[409,'QUERY_RESULT_INVALID',/结果完整性校验失败/],
+  [422,'QUERY_EXPORT_LIMIT',/超过该格式容量/],[503,'QUERY_AUDIT_FAILED',/未保存文件/],
+] as const)('handles %s without saving unauthorized or incomplete results',async(status,code,reason)=>{
+  const saved=await downloads();
+  const user=await open(path=>path.startsWith(exportPath)?response(null,status,code):response({plan,executions:[{...exec,result}]}));
+  await user.click(await screen.findByText('下载 XLSX'));
+  expect(await screen.findByText(reason)).toBeVisible();
+  if(status===422 || status===503)expect(screen.getByText('下载 CSV')).toBeEnabled();
+  else{
+    expect(screen.queryByText('上海')).toBeNull();
+    expect(screen.queryByText('下载 CSV')).toBeNull();
+  }
+  expect(saved).toEqual([]);
+});
+it.each([403,404])('clears private history when export loses ownership or permission (%s)',async status=>{
+  const saved=await downloads();
+  const user=await open(path=>path.startsWith(exportPath)?response(null,status,'DENIED'):response({plan,executions:[{...exec,result}]}));
+  await user.click(await screen.findByText('下载 CSV'));
+  await waitFor(()=>expect(screen.queryByText('查安卓销量')).toBeNull());
+  expect(saved).toEqual([]);
+});
+it('blocks a late attachment after the previous chat unmounts',async()=>{
+  const saved=await downloads();
+  let resolve!:(f:Response)=>void;
+  const delayed=new Promise<Response>(done=>{resolve=done;});
+  const user=await open(path=>path.startsWith(exportPath)?delayed:response({plan,executions:[{...exec,result}]}));
+  await user.click(await screen.findByText('下载 CSV'));
+  expect(screen.getByText('下载 JSON')).toBeDisabled();
+  await user.click(screen.getByText('新建问数'));
+  await waitFor(()=>expect(screen.queryByText('上海')).toBeNull());
+  await act(async()=>resolve(file('exec_a','csv')));
+  expect(saved).toEqual([]);
+});
+it('hides expired, malformed and failed results and never enables export',async()=>{
+  const user=await open(()=>response({plan,executions:[
+    {...exec,result:{...result,expires_at:'2000-01-01T00:00:00Z'}},
+    {...exec,version:'v0',query_exec_id:'old',status:'failed',result,error_code:'TRUNCATED'},
+    {...exec,version:'v3',query_exec_id:'bad',result:{...result,columns:['不存在']}},
+  ]}));
+  expect(await screen.findByText(/结果已过期/)).toBeVisible();
+  await user.click(screen.getByText(/取数 v0/));
+  await user.click(screen.getByText(/取数 v3/));
+  expect(screen.getByText(/取数失败/)).toBeVisible();
+  expect(screen.getByText(/结果完整性校验失败/)).toBeVisible();
+  expect(screen.queryByText('下载 JSON')).toBeNull();
+  expect(screen.queryByText('上海')).toBeNull();
+});
+it('keeps invalidated results unavailable after closing and reopening the execution',async()=>{
+  await downloads();
+  const user=await open(path=>path.startsWith(exportPath)?response(null,409,'QUERY_RESULT_INVALID'):response({plan,executions:[{...exec,result}]}));
+  await user.click(await screen.findByText('下载 JSON'));
+  const heading=await screen.findByText(/取数 v1 · 文件校验失败/);
+  await user.click(heading);
+  await user.click(heading);
+  expect(screen.queryByText('下载 CSV')).toBeNull();
+  expect(screen.queryByText('上海')).toBeNull();
+});
+it('stops an export when the execution closes',async()=>{
+  const saved=await downloads();
+  let resolve!:(f:Response)=>void;
+  const delayed=new Promise<Response>(done=>{resolve=done;});
+  let signal:AbortSignal|undefined;
+  const user=await open((path,init)=>{
+    if(!path.startsWith(exportPath))return response({plan,executions:[{...exec,result}]});
+    signal=(init as RequestInit).signal ?? undefined;
+    return delayed;
+  });
+  await user.click(await screen.findByText('下载 CSV'));
+  await user.click(screen.getByText(/取数 v1 · 已完成/));
+  expect(signal?.aborted).toBe(true);
+  await act(async()=>resolve(file('exec_a','csv')));
+  expect(saved).toEqual([]);
+});
+it.each(['project','session'] as const)('limits historical export when the %s is archived',async scope=>{
+  await open(()=>response({plan,executions:[{...exec,result}]}),true,{},scope);
+  expect(await screen.findByText('上海')).toBeVisible();
+  expect(await inspect()).toBeDisabled();
+  if(scope==='project'){
+    expect(screen.getByText(/项目已归档，无法下载/)).toBeVisible();
+    expect(screen.queryByText('下载 CSV')).toBeNull();
+  }else expect(screen.getByText('下载 CSV')).toBeEnabled();
 });

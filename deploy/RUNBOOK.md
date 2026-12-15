@@ -237,3 +237,9 @@ API 和 worker 使用相同的 `SEMANTICA_PLATFORM_MODEL_BUDGETS` 配置。配�
 迁移至 0048 后同步更新 API、周期派发器与 worker。周期派发包含 feedback.draft、distillation.regenerate 与 zone_c_commit。重生成失败保留原稿，先核对权限、原反馈及当前发布，再从待审修订重新申请。对齐扫描单批最多 100 个目标，按剩余数继续同一范围。仅持有审校与资产权限的成员可扫描。
 
 提交中断时按提案号和修订号核对 Git 提交尾注、提交作业与 S07 构建请求，恢复原作业。避免手工重复提交。以当前发布对应的 C 提交核验生效，构建失败或回滚后重新核对线上引用。
+
+### 个人取数结果
+
+升级至 0049，API、周期派发器与 worker 同步更新依赖。SEMANTICA_QUERY_RESULT_ROOT 指向三者可用的独立私有目录，默认位于 C 仓库根目录旁的 .query_results。禁止静态目录映射，避免挂入共享会话。SEMANTICA_QUERY_RESULT_TTL_SECONDS 默认 86400，可设 60 至 2592000。到期即拒绝下载，周期派发每轮清理至多 100 项。删除会话时登记清理任务并立即尝试删除。存储暂不可写时保留任务供周期派发器重试。写文件前登记临时目录，只有执行与清单提交成功才撤销回收任务。任务中断后等待租约到期及五分钟宽限期再回收。
+
+为私有目录和临时盘预留 CSV、Parquet 及并发导出的空间。使用 HTTPS 或 localhost。下载代理保留 Content-Disposition、Content-Length、X-Query-Exec-Id 与 X-Content-SHA256，禁用下载路径的动态压缩和缓存。浏览器核验完整文件后再保存。旧执行只有上游行数时不可恢复下载。

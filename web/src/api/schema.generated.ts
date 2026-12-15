@@ -588,6 +588,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/chat/queries/{query_exec_id}/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Export Query */
+        get: operations["export_query_api_v1_chat_queries__query_exec_id__export_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/chat/sessions": {
         parameters: {
             query?: never;
@@ -7411,6 +7428,7 @@ export interface components {
             error_code: string | null;
             /** Query Exec Id */
             query_exec_id: string;
+            result?: components["schemas"]["ResultPreview"] | null;
             /** Row Count */
             row_count: number | null;
             /** Sql */
@@ -7574,6 +7592,20 @@ export interface components {
         Reset: {
             /** Expected Revision */
             expected_revision: number;
+        };
+        /** ResultPreview */
+        ResultPreview: {
+            /** Columns */
+            columns: string[];
+            /**
+             * Expires At
+             * Format: date-time
+             */
+            expires_at: string;
+            /** Preview */
+            preview: {
+                [key: string]: string | null;
+            }[];
         };
         /**
          * ResumeDtbPullBatchInput
@@ -11425,6 +11457,40 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_CliCard_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    export_query_api_v1_chat_queries__query_exec_id__export_get: {
+        parameters: {
+            query: {
+                format: "csv" | "json" | "xlsx";
+                project_id?: string | null;
+            };
+            header?: never;
+            path: {
+                query_exec_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
                 };
             };
             /** @description Validation Error */

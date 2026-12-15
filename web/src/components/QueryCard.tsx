@@ -1,14 +1,14 @@
+import {QueryResultView} from './QueryResultView';
 import {useEffect,useRef,useState} from 'react';
 import type {Turn} from '../lib/chatRun';
-import type {Execution,PlanSummary} from '../lib/queryPlan';
+import type {PlanSummary} from '../lib/queryPlan';
 import {AccessibleModal} from './AccessibleModal';
 import {useChatSessions} from './ChatSessions';
 import {useMessageQuery} from './useMessageQuery';
 
 const control='rounded-lg border border-[var(--line)] px-3 py-2 hover:bg-[var(--hover)] disabled:opacity-50';
 const sqlStyle='whitespace-pre-wrap rounded-lg bg-[var(--paper)] p-3 text-[13px]';
-const statuses={queued:'排队中',submitting:'正在提交',polling:'查询中',failed:'取数失败',completed:'已完成',unknown:'提交结果未知，禁止重复取数'};
-type Props={source:NonNullable<Turn['sql']>; release?:string; messageId:string; bound:boolean; readOnly:boolean};
+type Props={archived:boolean;source:NonNullable<Turn['sql']>; release?:string; messageId:string; bound:boolean; readOnly:boolean};
 
 function Scope({summary:s}:{summary:PlanSummary}){
   return <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 [&>dt]:text-[var(--muted)]">
@@ -24,15 +24,6 @@ function Scope({summary:s}:{summary:PlanSummary}){
   </dl>;
 }
 
-function ExecutionHistory({rows}:{rows:Execution[]}){
-  return rows.map(row=><details key={row.query_exec_id} className="border-t border-[var(--line)] pt-2">
-    <summary className="cursor-pointer">取数 {row.version} · {statuses[row.status]}{row.row_count!==null && ' · '+row.row_count+' 行'} · {row.elapsed_ms} ms</summary>
-    <p>{row.dialect} · {row.created_at} · 记录 {row.query_exec_id}</p>
-    {row.error_code && <p>错误码 {row.error_code}</p>}
-    <pre className={sqlStyle}>{row.sql}</pre>
-  </details>);
-}
-
 export function QueryCard(props:Props){
   const {current,pending}=useChatSessions();
   if(!current) return null;
@@ -40,7 +31,7 @@ export function QueryCard(props:Props){
   return <MessageQuery key={current.project_id+path} {...props} readOnly={props.readOnly || pending} path={path} projectId={current.project_id}/>;
 }
 
-function MessageQuery({source,bound,release,readOnly,path,projectId}:Props & {path:string;projectId:string}){
+function MessageQuery({source,bound,release,readOnly,path,projectId,archived}:Props & {path:string;projectId:string}){
   const query=useMessageQuery(path,projectId);
   const {plan,rows,busy,notice,refresh,active}=query;
   const [draft,setDraft]=useState<string|null>(null);
@@ -109,7 +100,8 @@ function MessageQuery({source,bound,release,readOnly,path,projectId}:Props & {pa
       {expired && !editing && <p role="status">计划已过期，请重新校验。</p>}
       {!bound && <p>请绑定个人只读取数凭据后再取数，可先编辑、校验或复制 SQL。</p>}
     </>}
-    <ExecutionHistory rows={rows}/>
+    {rows.map((row,i)=><QueryResultView key={row.query_exec_id+':'+row.status} row={row}
+      projectId={projectId} archived={archived} latest={i===0}/>)}
     <AccessibleModal open={review} title="核对只读取数计划" maxWidthClass="max-w-2xl" onClose={()=>setReview(false)}>
       {summary && <div className="space-y-3">
         <Scope summary={summary}/>
