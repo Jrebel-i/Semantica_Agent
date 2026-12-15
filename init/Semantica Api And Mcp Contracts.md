@@ -10,7 +10,7 @@
 | :--- | :--- | :--- |
 | REST API Base URL | `https://dataagent.internal.corp/api/v1` | 统一 UTF-8 JSON 编码，时间字段采用 ISO-8601 UTC（`YYYY-MM-DDTHH:mm:ssZ`） |
 | 流式对话协议 | `POST /api/v1/chat/sessions/{session_id}/messages` | `Accept: text/event-stream`，服务端推送标准 SSE 事件帧 |
-| MCP Server 端点 | `https://dataagent.internal.corp/mcp/{project_id}` | 遵循 MCP Streamable HTTP（JSON-RPC 2.0），按项目物理隔离知识域 |
+| MCP Server 端点 | `https://dataagent.internal.corp/mcp/{project_id}` | 遵循 MCP Streamable HTTP（JSON-RPC 2.0），按项目授权、固定发布与数据库策略隔离知识域 |
 | Web 会话鉴权头 | `Authorization: Bearer <jwt_access_token>` | 支持管理员本地密码登录签发与钉钉 SSO OAuth2 换签 |
 | MCP 服务账号鉴权头 | `Authorization: Bearer sda_sa_<client_secret>` | 用户在个人空间自助签发项目级 Service Account（SA），绑定个人权限 |
 | 项目上下文头 | `X-Semantica-Project: <project_id>` | 非路径绑定型接口（如审计检索）用于声明当前激活项目空间 |
@@ -34,7 +34,7 @@
 | `personal:workspace` | 个人 SK、模型勾选、环境变量、个人 Skill、自助 SA | `/api/v1/me/*` | `admin`, `maintainer`, `user`, `eval_auditor` |
 | `knowledge:assets` | A/B/C 三区知识资产浏览、上传迁移、C 区 YAML 编辑 | `/api/v1/knowledge/*` | `admin`, `maintainer` |
 | `builds:manage` | 双轨知识构建流水线、快照回滚、DTB 定时拉取 | `/api/v1/builds/*` | `admin`, `maintainer` |
-| `retrieval:debug` | Neo4j 全文/图谱 + Milvus 向量四路检索调试台 | `/api/v1/retrieval/*` | `admin`, `maintainer` |
+| `retrieval:debug` | 按版本调试全文、向量、精确词及关联补充 | `/api/v1/retrieval/*` | `admin`, `maintainer` |
 | `distill:manage` | 四路知识蒸馏审校、在线表单/YAML 编辑、批量批准入库 | `/api/v1/distillation/*` | `admin`, `maintainer` |
 | `eval:manage` | 人工问答评测题集、准确率验收、点赞成功工单库 | `/api/v1/eval/*`, `/api/v1/tickets/*` | `admin`, `maintainer`, `eval_auditor` |
 | `iam:grant_users` | 钉钉用户准入审批、角色分配与项目空间授权 | `/api/v1/iam/*` | `admin`, `maintainer` |
@@ -101,7 +101,7 @@
 | 方法 | 路径 | 权限码 | 功能描述与核心入参/出参 |
 | :--- | :--- | :--- | :--- |
 | `GET` | `/api/v1/projects` | 已登录 | 返回当前用户有权访问的项目空间列表（含 `type: "warehouse" \| "knowledge_only"`, `neo4j_db`, `milvus_collection`, `git_head`, `b_table_count`） |
-| `POST` | `/api/v1/projects` | `admin:platform` | 新建物理隔离项目空间。入参：`{ id, name, type, default_dialect, git_repo_url, dtb_pull_secret?, initial_members[] }`；自动初始化专属 `sda_<id>` 图库与向量集合 |
+| `POST` | `/api/v1/projects` | `admin:platform` | 新建隔离项目空间。入参：`{ id, name, type, default_dialect, git_repo_url, dtb_pull_secret?, initial_members[] }`；由服务端按检索后端开通项目。PostgreSQL 校验扩展、角色及强制行级安全策略，过渡期兼容旧项目的独立图库与向量集合 |
 | `PATCH` | `/api/v1/projects/{project_id}` | `admin:platform` | 修改项目名称、描述、默认方言（`Doris` / `Presto`）、归档/恢复状态或项目级 DTB 拉取密钥 |
 | `PUT` | `/api/v1/projects/{project_id}/members` | `iam:grant_users` | 批量更新项目空间授权成员名单 |
 
@@ -193,19 +193,21 @@ data: {"message_id":"msg_09","token_usage":{"input":3420,"output":618}}
 | 方法 | 路径 | 权限码 | 功能描述与核心入参/出参 |
 | :--- | :--- | :--- | :--- |
 | `GET` | `/api/v1/builds/{project_id}/jobs` | `builds:manage` | 分页获取构建任务历史、当前互斥锁状态以及生效中的快照版本号 |
-| `POST` | `/api/v1/builds/{project_id}/jobs` | `builds:manage` | 触发知识构建流水线（源目录文件哈希增量构建或全量重灌 `Neo4j` + `Milvus`）。入参：`{ mode: "incremental" \| "full", trigger_reason }` |
-| `POST` | `/api/v1/builds/{project_id}/snapshots/{snapshot_id}/rollback` | `builds:manage` | 一键将当前项目的 Neo4j 图库与 Milvus 向量集合原子切换回滚至指定历史构建快照 |
+| `POST` | `/api/v1/builds/{project_id}/jobs` | `builds:manage` | 触发知识构建流水线（源目录文件哈希增量构建或全量重建候选索引）。入参：`{ mode: "incremental" \| "full", trigger_reason }` |
+| `POST` | `/api/v1/builds/{project_id}/snapshots/{snapshot_id}/rollback` | `builds:manage` | 核验历史版本及当前禁用策略后，原子切回当前项目的发布指针 |
 | `GET` | `/api/v1/builds/{project_id}/dtb-pull` | `builds:manage` | 获取 B 区 DTB 元数据/血缘定时拉取 Cron 配置与历史拉取批次记录 |
 | `PUT` | `/api/v1/builds/{project_id}/dtb-pull/config` | `builds:manage` | 更新 DTB 定时同步配置。入参：`{ enabled, cron_expr, catalog_whitelist[], include_lineage, sync_dim_index }` |
 | `POST` | `/api/v1/builds/{project_id}/dtb-pull/trigger` | `builds:manage` | 立即手动触发一次 DTB 元数据快照拉取（拉取变更后按配置自动串接增量构建） |
 
 **差异读视图设计**　`dtb-pull` 区分采集结果、完整性和候选批次。`jobs` 可按作业定位 [BZoneDiffReport](../docs/snapshot-alignment.md)，建议通过可选的 `job_id / risk / cursor` 读取报告摘要与分页条目。只有完整、可比的批次才有删除差异。隔离与执行准入按当前权限、绑定证明及即时禁用集复核，回滚也适用。S11 在修订证据中记录对齐来源，不改工具签名。
 
-### 2.7 Neo4j / Milvus 联合检索调试台 (`/api/v1/retrieval`)
+### 2.7 版本化混合检索调试台 (`/api/v1/retrieval`)
 
 | 方法 | 路径 | 权限码 | 功能描述与核心入参/出参 |
 | :--- | :--- | :--- | :--- |
 | `POST` | `/api/v1/retrieval/{project_id}/debug-search` | `retrieval:debug` | 在线调试四路融合检索并输出分路召回得分与 Rerank 重排明细。入参：`{ query, channels: ["c_graph","neo4j_bm25","milvus_vector","dim_values"], top_k, rerank_enabled }`；出参包含每条命中项的原始路得分、Rerank 分、图谱一跳关联路径及原文片段 |
+
+**ADR 0002 过渡约定**　上表通道名为已合入基线。#102 兼容旧请求，新增 lexical、vector、exact 等后端无关通道，真实算法与降级原因在 REST 调试台展示。项目旧存储字段按历史后端兼容。目标契约见[接口归属表](../docs/specs/contracts.md)。MCP 输入输出保持不变，历史证据按固定发布、真实路径与获准锚点回读。
 
 ### 2.8 四路知识蒸馏审校与在线编辑模块 (`/api/v1/distillation`)
 
@@ -262,7 +264,7 @@ data: {"message_id":"msg_09","token_usage":{"input":3420,"output":618}}
 | `POST` | `/api/v1/admin/agent-runners` | `admin:platform` | 动态注册新的 NPM Agent CLI 包并指定协议兼容族与默认勾选模型池 |
 | `PATCH` | `/api/v1/admin/agent-runners/{agent_id}` | `admin:platform` | 升级 Agent NPM 版本号、启停状态或修改管理员默认推荐模型勾选集 |
 | `POST` | `/api/v1/admin/litellm/models/{model_id}/probe` | `admin:platform` | 向网关发送轻量实测探测请求，自动校准模型视觉输入（Vision）与思考强度档位支持能力 |
-| `GET` | `/api/v1/admin/infra/services` | `admin:platform` | 获取底层基础设施列表（`Embedding`, `Rerank`, `Milvus`, `Neo4j`, `Langfuse`）地址、参数摘要、脱敏凭据与健康延迟状态（对应设置页 Tab ⑤） |
+| `GET` | `/api/v1/admin/infra/services` | `admin:platform` | 获取底层基础设施列表（`Embedding`, `Rerank`, `Langfuse` 及按后端启用的检索健康项）地址、参数摘要、脱敏凭据与健康延迟状态（对应设置页 Tab ⑤） |
 | `PUT` | `/api/v1/admin/infra/services/{service_id}` | `admin:platform` | 修改指定基础设施的连接 Endpoint、索引参数与访问密钥 |
 | `POST` | `/api/v1/admin/infra/services/{service_id}/healthcheck` | `admin:platform` | 触发单个底层服务连通性与读写延迟实测探测 |
 | `GET` | `/api/v1/admin/audit-logs` | `admin:platform` | 分页检索全平台「在线取数执行/下载」与「IAM 权限变更」双类合规审计台账（对应设置页 Tab ⑥）。查询参数：`category: "all"\|"query"\|"iam"`, `project_id`, `actor`, `search`, `page`, `page_size` |
@@ -279,7 +281,7 @@ Semantica DataAgent 不定制魔改通用 Agent 内核，而是将全部数仓�
 | 1 | `search_knowledge` | 四路融合知识检索 | 支持（C + A + B + 成功工单） | 支持（仅 C + A + 成功工单） | 只读幂等 |
 | 2 | `read_knowledge_doc` | 读取 A 区章节原文或 C 区完整 YAML | 支持 | 支持 | 只读幂等 |
 | 3 | `describe_tables` | 读取 B1 物理表 Schema、分区键与 C 区映射 | 支持 | 禁用（返回 `PROJECT_NO_WAREHOUSE_ZONE`） | 只读幂等 |
-| 4 | `lookup_dim_values` | 检索维度枚举值及业务词转物理码值 | 支持（B1 内联 + Neo4j 维表索引） | 仅检索 C 区概念同义词表 | 只读幂等 |
+| 4 | `lookup_dim_values` | 检索维度枚举值及业务词转物理码值 | 支持（B1 内联 + 同版授权维值索引） | 仅检索 C 区概念同义词表 | 只读幂等 |
 | 5 | `trace_lineage` | 查询 B2/B3 表级与字段级上下游加工血缘 | 支持 | 禁用 | 只读幂等 |
 | 6 | `sample_table_data` | 最新分区小样本数据探查（`LIMIT <= 20`） | 支持（透传个人 `DTB Dev Key`） | 禁用 | 只读（记入审计） |
 | 7 | `request_clarification` | 多口径歧义挂起并发起用户点选澄清卡片 | 支持 | 支持 | 会话挂起交互 |
@@ -291,7 +293,7 @@ Semantica DataAgent 不定制魔改通用 Agent 内核，而是将全部数仓�
 
 #### 工具 1：`search_knowledge`（四路混合知识与案例检索）
 
-- **用途**：收到任何业务指标、口径、表结构或取数提问时的**首调必选工具**。并行检索隔离图库 `sda_<project_id>` 中的 C 区本体概念/语义指标、A 区业务规范切块（BM25 + Milvus 向量双路）以及 B 区物理表摘要与历史点赞金标工单，经 Cross-Encoder Rerank 后按 `C > A > B` 权威优先级返回。
+- **用途**：收到任何业务指标、口径、表结构或取数提问时的**首调必选工具**。在本轮固定发布中检索 C 区审定知识、允许召回的 A 区原文、获准 B 区表摘要与有效历史工单，经 Cross-Encoder Rerank 后按 `C > A > B` 权威优先级返回。
 - **`inputSchema`**：
 
 ```json
@@ -421,7 +423,7 @@ Semantica DataAgent 不定制魔改通用 Agent 内核，而是将全部数仓�
 
 #### 工具 4：`lookup_dim_values`（维度枚举值归一化映射）
 
-- **用途**：严禁凭猜测在 SQL `WHERE` 子句硬编码中文或大小写不明的字符串（如把“安卓”猜成 `'Android'` 或 `'安卓'`）。调用本工具检索 B1 内联低基数枚举或 Neo4j 高基数维表全文索引，获取精确物理码值。
+- **用途**：严禁凭猜测在 SQL `WHERE` 子句硬编码中文或大小写不明的字符串（如把“安卓”猜成 `'Android'` 或 `'安卓'`）。调用本工具检索 B1 内联低基数枚举或同版授权维值索引，获取精确物理码值。
 - **`inputSchema`**：
 
 ```json

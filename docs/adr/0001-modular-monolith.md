@@ -2,6 +2,8 @@
 
 2026-12-12 已确认。适用于 [S01–S14](../specs/README.md)。此记录确定架构方向，具体补充接口按各模块契约评审。
 
+> 2026-12-15 起，检索存储及项目隔离方式由 [ADR 0002](0002-pg-hybrid-retrieval.md) 部分替代。以下保留原决定，旧后端在过渡期仍须满足原物理隔离要求。
+
 ## 采用的设计
 
 - 单一 Python 后端，FastAPI 承载 REST、SSE 与项目 MCP。PostgreSQL 保存事务记录，Celery 调度后台任务，Redis 作为消息代理。任务状态可从关系库恢复。前端使用 React、TypeScript、Tailwind。

@@ -13,7 +13,7 @@
 | `PUT password`、`PUT platform-sk` | 改密交 S02 验旧密码并撤销旧登录态。后台密钥交 S03 轮换，关联网关、默认生成与校验模型。仅返回配置状态。失败保留原配置 |
 | `GET/POST agent-runners`、`PATCH agent-runners/{agent_id}` | 管理内置与自定义运行器，保存包名、确定版本、协议族、默认模型、启停及镜像摘要。拒收自由命令。新版本经 S14 构建、启动和 MCP 冒烟后才可选。升级失败继续用原版本，禁用时阻止新会话。先对接 pi，最终对 pi、Claude Code、Codex 逐个验证启动、对话、工具调用、取消与退出 |
 | `POST litellm/models/{model_id}/probe` | 建议由管理员显式授权，按 S03 个人模型调用规则探测图像与思考档位，仅用固定无敏感内容的样例。按网关配置版本与模型保存能力、时间和诊断。超时标未知，旧结果标过期，不覆盖个人模型选择 |
-| `GET infra/services`、`PUT infra/services/{service_id}`、`POST infra/services/{service_id}/healthcheck` | 管理 Embedding、Rerank、Neo4j、Milvus、Langfuse。仅允许已授权的服务目标。先验证候选配置，再切换。变更向量维度或库位置须经 S07 重建验证。写入测试只在隔离资源执行并清理 |
+| `GET infra/services`、`PUT infra/services/{service_id}`、`POST infra/services/{service_id}/healthcheck` | 管理 Embedding、Rerank、Langfuse 和 PostgreSQL 检索能力，按实际后端检查过渡服务。仅允许已授权的服务目标。先验证候选配置，再切换。变更向量维度或库位置须经 S07 重建验证。写入测试只在隔离资源执行并清理 |
 | `GET audit-logs`、`GET audit-logs/export` | 按 `category`、项目、操作者与关键词过滤，稳定分页。同一筛选和截止位置导出 CSV，转义公式前缀，记录导出行为 |
 
 ## 开发任务与前端交互
@@ -27,6 +27,13 @@
 ## [S16.1 后台模型窗口](16-scalable-knowledge-synthesis.md)
 
 #80 在平台模型配置中为生成与核验分别展示可信上下文、最大输出、计数方式、来源及生效版本。配置写入沿用平台管理权限并留审计。路由组合按共同下界，未核准能力时提示原因并阻止越界调用。后台配置独立于个人问数模型。
+
+## [ADR 0002](../adr/0002-pg-hybrid-retrieval.md) · PostgreSQL 检索与知识治理
+
+### S13.5 按发布后端检查数据库扩展和模型服务 · [#103](https://github.com/Jrebel-i/Semantica_Agent/issues/103)
+
+- [ ] 预检 PostgreSQL 版本、vector 与 pg_trgm 可用性、角色、RLS 及维度支持。扩展由受权身份预装，普通运行账号无 DDL 要求。健康检查和管理页按实际后端展示必需项与错误原因。
+- [ ] 保留 LiteLLM、Embedding、Rerank、Langfuse 的独立配置和审计。改模型、词典或预处理版本须重建候选。旧版可追溯。验证无凭据回显、非法维度、缺扩展、未生效策略、无旧服务的 PG 环境及回退旧版本。
 
 ## 验收
 

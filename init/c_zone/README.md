@@ -1,5 +1,7 @@
 # C 区结构化资产设计
 
+[ADR 0002](../../docs/adr/0002-pg-hybrid-retrieval.md) 由 #104、#105 扩展业务规则、筛选、角色、显式覆盖、废弃与 JOIN 证明。以下为现有模板基线。两份 Schema 和运行时校验同步交付前，不把新增字段写入当前样例。
+
 本目录是 [S06](../../docs/specs/06-semantics.md) 的设计样例。以[讨论稿](../semantica_ontology_semantic_spec_and_optimization.md)为输入，以 [ADR 0001](../../docs/adr/0001-modular-monolith.md) 的隔离、审批及凭据边界为前提。样例引用原型 B1，`example:` 是演示锚点。没有真实审批、数仓验证或发布效力。
 
 | 资产 | 负责的事实 | 不应出现的内容 |

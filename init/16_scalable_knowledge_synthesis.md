@@ -28,6 +28,8 @@ flowchart TD
 
 依照 [ADR 0001](../docs/adr/0001-modular-monolith.md) 与[跨文件设计](cross_file_knowledge_and_distillation_design.md)。S11 复用 S01 的持久任务、租约和 Celery 调度，PostgreSQL 是执行进度依据。后台推理仅用 Platform SK，A/B 只读，C 经审批写入。纯知识项目 B 为空，禁用历史 SQL、B-C 对齐及物理取证。保持十项公共 MCP 的签名与真实路径语义。无额外部署单元、自治记忆系统和多轮自由文本压缩。
 
+按 [ADR 0002](../docs/adr/0002-pg-hybrid-retrieval.md) 复查当前项目模式。持续治理关闭 A 在线检索不影响授权后台取证。冻结时拒绝会重跑文档迁移的任务，仍可按原依据授权复核。
+
 ## 2. 单篇超长输入先在 S04 控制
 
 #34 已提供 parser v2、提及记录和阶段检查点。在 `d731e54` 基线，[模型客户端](../backend/src/semantica_agent/modules/documents/migrator.py)同时传递全文和行列表，核验还携带生成结果。#78 在两个阶段分别检查实际请求。短文保留一次生成、一次核验。长文执行以下流程。

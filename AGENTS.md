@@ -16,7 +16,7 @@
 
 模块 spec 保存在仓库 `docs/specs/`，开发任务、进度和验收记在 GitHub Issues（`Jrebel-i/Semantica_Agent`），用 `gh` 操作。见 `docs/agents/issue-tracker.md`。
 
-已确认的方案见 [ADR 0001](docs/adr/0001-modular-monolith.md)。设计任务见[模块 spec 总览](docs/specs/README.md)。开发前按[接口归属表](docs/specs/contracts.md)找到负责模块，核对对应任务与[业务链路验收](docs/specs/acceptance.md)。文档中的建议项不代表已经批准或完成验收。
+已确认的方案见 [ADR 0001](docs/adr/0001-modular-monolith.md) 和 [ADR 0002](docs/adr/0002-pg-hybrid-retrieval.md)。设计任务见[模块 spec 总览](docs/specs/README.md)。开发前按[接口归属表](docs/specs/contracts.md)找到负责模块，核对对应任务与[业务链路验收](docs/specs/acceptance.md)。文档中的建议项不代表已经批准或完成验收。
 
 ### Triage labels
 
@@ -56,14 +56,14 @@ C 区结构化设计以[三层规范与样例](init/c_zone/README.md)和 [S06](d
 - **K8s 会话隔离运行时层**：Session Sandbox Manager，Pod 生命周期管理，沙箱结果文件区 `/workspace/results/`
 - **项目级 MCP 服务层**：Streamable HTTP（JSON-RPC 2.0），路径 `/mcp/{project_id}` 强绑定项目，10 个标准 MCP 工具
 - **知识构建与蒸馏层**：Celery + Redis 异步任务，GitPython，A/B/C 三区互斥双轨构建流水线
-- **底层存储与可观测底座**：Neo4j 5（Multi-DB）、Milvus 2.4、LiteLLM 统一模型网关、Langfuse v3
+- **底层存储与可观测底座**：PostgreSQL 混合检索、LiteLLM、Langfuse v3。迁移前保留旧后端和回退能力
 
 **双轨凭据安全边界（开发时必须遵守）**：
 - 在线问数与取数：透传**个人 LiteLLM SK** 与**个人只读 DTB Dev Key**，计费与权限归属用户本人。
 - 后台知识蒸馏与 A 区迁移：统一使用**平台管理员 Platform SK**，DTB 元数据同步使用**项目级 DTB Service Pull Key**。
 - 凭据落库必须 AES-GCM 加密，前端永不回显明文；签名链接使用派生子密钥，不直接用存储加密密钥。
 
-**多项目物理隔离**：每个项目拥有独立 Neo4j 数据库（`sda_<project_id>`）与 Milvus 集合（`sda_<project_id>_chunks`）；MCP 服务按 `/mcp/{project_id}` 路径级强绑定，不得跨项目越权。
+**多项目隔离**　按 ADR 0002，目标 PostgreSQL 检索强制项目 RLS、写检查、事务级授权上下文及固定发布读视图。禁止只靠查询过滤。切换前旧轨保持每项目独立 Neo4j 数据库与 Milvus 集合。MCP 按 `/mcp/{project_id}` 路径强绑定，跨项目拒绝。
 
 **A/B/C 三区只读约束**：
 - A 区原始业务文档只读，不可被任何蒸馏通道直接修改。

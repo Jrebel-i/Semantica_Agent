@@ -2,11 +2,13 @@
 
 本文档提供 Semantica DataAgent（智能问数与知识演化工作台）的完整工程架构蓝图，包含**总体五层架构与双轨凭据隔离图**、**在线问数与两步安全取数时序图**，以及**A/B/C 三区知识资产与四路知识蒸馏构建闭环图**（采用标准 Mermaid 语法，可直接粘贴或提交至 GitLab / GitHub / Confluence / Notion 渲染）。
 
+本图展示 [ADR 0002](../docs/adr/0002-pg-hybrid-retrieval.md) 的目标架构。过渡期保留旧发布读路径，切换和退出按 L15 验证。
+
 ## 1. 总体五层系统架构图（通用 Agent + 项目级 MCP + 三区知识双轨索引）
 
 架构核心设计原则：
 1. **不魔改通用 Agent 内核**：在线 K8s 会话沙箱与本地终端直接运行原版主流通用 Agent（`pi` / `claude code` / `codex` 及管理员动态注册的 NPM Agent 包），通过挂载统一的系统级 `AGENTS.md`、项目检索 `SKILL.md` 与标准 Streamable HTTP MCP 服务实现“在线工作台 = 本地 CLI”完全一致的问数体验。
-2. **多项目物理级知识隔离**：支持 `warehouse`（A+B+C 数仓项目）与 `knowledge_only`（仅 A+C 业务知识项目）两种空间形态；每个项目拥有独立隔离的 Neo4j 数据库（`sda_<project_id>`）与 Milvus 向量集合（`sda_<project_id>_chunks`）。
+2. **多项目知识隔离**　支持 `warehouse` 与 `knowledge_only`。项目授权、PostgreSQL 强制 RLS、固定发布、当前权限和禁用集共同约束读取。A 区在线可见性按项目模式与发布确定。
 3. **双轨凭据严格分权**：在线问数与只读取数透传提问者**个人 `LiteLLM SK`** 与**个人只读 `DTB Dev Key`**（遵循个人数仓表/列权限与计费）；后台 A 区双模型迁移与四路知识蒸馏推理统一使用**平台管理员 `Platform SK`**，DTB 元数据同步使用**项目级 `DTB Service Pull Key`**。
 
 ```mermaid
@@ -46,8 +48,8 @@ flowchart TB
 
     subgraph L6["6. 底层数据、模型与可观测基础设施层"]
         LITELLM["LiteLLM 统一模型网关 (协议适配与视觉/思考能力探测)"]
-        NEO4J["Neo4j 图数据库 (sda_{project} 本体图谱 + 血缘 + CJK BM25 索引)"]
-        MILVUS["Milvus 向量库 + Embedding & Cross-Encoder Rerank 服务"]
+        PG_SEARCH["PostgreSQL 版本化全文、向量、维值与血缘 + C 区依赖图"]
+        EMBED["Embedding 与 Cross-Encoder Rerank 服务"]
         DTB["DTB 数仓计算引擎 (Apache Doris / Presto 只读查询 + 元数据中心)"]
         LANGFUSE["Langfuse v3 全链路 Trace + 取数与权限合规审计台账"]
     end
@@ -68,9 +70,9 @@ flowchart TB
     CLI -->|"Bearer sda_sa_* 直连"| MCP_SQL
 
     POD -->|"个人 LiteLLM SK"| LITELLM
-    MCP_RET -->|"四路召回 + Rerank"| NEO4J
-    MCP_RET -->|"向量检索"| MILVUS
-    MCP_LIN -->|"多跳字段血缘"| NEO4J
+    MCP_RET -->|"授权候选召回"| PG_SEARCH
+    MCP_RET -->|"查询向量与重排"| EMBED
+    MCP_LIN -->|"多跳字段血缘"| PG_SEARCH
     MCP_SQL -->|"同一发布的映射、过滤与关联粒度"| ZONE_C
     MCP_SQL -->|"sqlglot + B1 元数据校验"| ZONE_B
     MCP_SQL -->|"个人 DTB Dev Key 只读取数"| DTB
@@ -82,8 +84,8 @@ flowchart TB
     ZONE_A --> BUILDER
     ZONE_B --> BUILDER
     ZONE_C --> BUILDER
-    BUILDER -->|"原子索引写入"| NEO4J
-    BUILDER -->|"原子向量写入"| MILVUS
+    BUILDER -->|"原子索引写入"| PG_SEARCH
+    BUILDER -->|"生成候选向量"| EMBED
     DTB -->|"项目级 Pull Key 定时拉取"| ZONE_B
 
     POD -.->|"Session Trace"| LANGFUSE
@@ -101,13 +103,13 @@ sequenceDiagram
     participant API as REST / SSE 网关
     participant Pod as K8s 通用 Agent Pod
     participant MCP as 项目 MCP Server
-    participant KB as Neo4j + Milvus (C/A/B)
+    participant KB as PostgreSQL 固定发布 (C/A/B)
     participant DTB as DTB 数仓 (Doris / Presto)
 
     User->>API: POST /chat/sessions/{id}/messages (SSE 提问)
     API->>Pod: 注入个人 SK + AGENTS.md + SKILL.md 启动推理
     Pod->>MCP: search_knowledge(query)
-    MCP->>KB: 四路融合检索 (C 区图谱 + BM25 + 向量 + 金标工单) + Rerank
+    MCP->>KB: 精确词、全文、向量融合及关联补充 + Rerank
     KB-->>MCP: 返回命中证据 (C 优先于 A 优先于 B) 与多口径候选
     MCP-->>Pod: 检测到“承运人”存在 plating_carrier 与 main_carrier 双口径
     Pod->>MCP: describe_tables + lookup_dim_values("安卓" -> "android")
@@ -175,7 +177,7 @@ flowchart LR
 
     subgraph Index["互斥双轨索引构建与在线服务"]
         QUEUE["项目级互斥构建队列 (源目录文件哈希增量检测 + 历史快照一键回滚)"]
-        GRAPH_VEC["Neo4j (sda_{project}) + Milvus (sda_{project}_chunks)"]
+        GRAPH_VEC["PostgreSQL 项目隔离与版本化索引"]
     end
 
     A_DOC --> DUAL_LLM --> A_STORE
@@ -208,5 +210,5 @@ flowchart LR
 | 网关与认证凭据层 | API Gateway、IAM、Credential Vault | FastAPI / Go Gateway + DingTalk OAuth2 + KMS / AES-GCM | 个人 SK 与 DTB Dev Key 落库强加密、前端永不回显明文 |
 | 会话隔离运行时层 | Session Sandbox Manager | Kubernetes Pod / Kata 轻量沙箱 + 只读根文件系统 + 独立 `/workspace` | 热会话保活、空闲归档自动回收 Pod 并持久化会话与审计记录 |
 | MCP 协议服务层 | Semantica MCP Server | Streamable HTTP (JSON-RPC 2.0) + `sqlglot` AST 解析器 | URL 路径级 `/mcp/{project_id}` 强绑定项目数据库，拦截跨项目越权 |
-| 知识构建与蒸馏层 | Dual-Track Builder & Distill Worker | Celery / Temporal 异步工作流 + GitPython + 平台 SK | 同项目构建互斥锁（`BUILD_QUEUE_LOCKED`）+ 双库快照原子指针切换 |
-| 存储与可观测底座 | 图库、向量库、模型网关、审计追踪 | Neo4j 5 (Multi-DB) + Milvus 2.4 + LiteLLM + Langfuse v3 | `sda_<project>` 库级物理隔离 + 取数 SQL 与权限变更双台账留痕 |
+| 知识构建与蒸馏层 | Dual-Track Builder & Distill Worker | Celery / Temporal 异步工作流 + GitPython + 平台 SK | 同项目构建互斥锁（`BUILD_QUEUE_LOCKED`）+ 完整发布原子指针切换 |
+| 存储与可观测底座 | 版本化检索、模型网关、审计追踪 | PostgreSQL + pgvector + pg_trgm + LiteLLM + Langfuse v3 | 强制 RLS + 固定发布 + 取数 SQL 与权限变更双台账 |

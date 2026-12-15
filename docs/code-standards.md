@@ -20,7 +20,7 @@
 
 - **后端**：Python 3.12+，包管理用 `uv`，依赖声明在 `backend/pyproject.toml`
 - **前端**：Node 20+，包管理用 `pnpm`，构建工具 Vite，框架 React + TypeScript + Tailwind CSS
-- **数据库**：Neo4j 5（Multi-DB）、Milvus 2.4、PostgreSQL（迁移用 Alembic）
+- **数据库**：PostgreSQL（pgvector、pg_trgm、Alembic）。过渡期保留 Neo4j 5 与 Milvus 2.4 测试适配
 - **队列与异步**：Celery 调度与执行，Redis 作为消息代理，PostgreSQL 持久化任务状态
 - **模型网关**：LiteLLM；可观测：Langfuse v3
 - **容器**：本地开发直接启动进程，无需安装 Docker。所有 Docker 操作通过 SSH 在获授权的远程构建节点执行。Kubernetes 部署流程见 [S14](specs/14-release.md)。
@@ -38,6 +38,8 @@
 
 ## 真实使用
 
+- **PostgreSQL**　只用隔离测试实例和授权角色。SQLite 仅验证业务逻辑，禁止据此宣布 RLS、向量、并发或性能通过。
+
 - **Neo4j**：测试使用独立测试实例（`NEO4J_TEST_URI` 环境变量），禁止连接生产 `sda_*` 数据库。
 - **Milvus**：测试使用独立集合（前缀 `test_`），每次测试后清理。
 - **LiteLLM / DTB**：涉及真实模型调用或数仓取数的 e2e 测试，使用测试账号凭据，不使用生产 `Platform SK` 或个人 DTB Dev Key。
@@ -46,12 +48,12 @@
 
 ## 已拍板的决定
 
-见 [ADR 0001 模块化单体与隔离测试环境](adr/0001-modular-monolith.md)。
+见 [ADR 0001](adr/0001-modular-monolith.md) 和 [ADR 0002](adr/0002-pg-hybrid-retrieval.md)。
 
 - **MCP 工具集**：10 个标准 MCP 工具的接口契约见 `init/Semantica Api And Mcp Contracts.md`，接口变更须由维护者批准。
 - **双轨凭据隔离**：个人问数凭据（LiteLLM SK、DTB Dev Key）与平台管理员凭据（Platform SK）严格分离，任何代码改动不得混用这两轨凭据。
 - **C 区唯一可写**：A 区和 B 区只读，C 区（`c_zone/`）通过人工审校批准入库的 Git Commit 写入，程序代码不得直接写 A/B 区。
-- **项目物理隔离**：Neo4j 按 `sda_<project_id>` 库级隔离，Milvus 按 `sda_<project_id>_chunks` 集合隔离；MCP 路由 `/mcp/{project_id}` 强绑定，拦截跨项目越权。
+- **项目隔离**　PostgreSQL 检索强制 RLS 及写入策略。运行角色非所有者，不得绕过 RLS。项目作用域在事务内授权，当前权限与固定发布同时校验。真实 PG 复验错项目、漏过滤、连接复用及撤权。旧轨保留每项目独立 Neo4j 库和 Milvus 集合。MCP 路径强绑定。
 - **已应用的历史迁移文件不可改**：`migrations/versions/` 目录只允许新增文件，不得修改任何既有 revision 文件（含其中的种子数据）。需要补种子用新迁移幂等合并。
 
 ## 存量失败基线
@@ -73,7 +75,7 @@
 - SQL 操作通过 ORM 或参数化查询，禁止字符串拼接。
 - 加密存储的凭据（LiteLLM SK、DTB Dev Key）使用 AES-GCM，落库后只返回脱敏前缀，前端永不收到明文。
 - 对外签发的签名链接使用派生子密钥，不直接用存储加密密钥；链接中的主机必须是用户浏览器能访问的地址（非集群内部地址）。
-- 跨存储或多步写入（如同时写 Neo4j + Milvus）必须能在任意步崩溃后恢复，不留悬空状态。
+- 跨存储或多步写入（如写候选并切换生效指针）必须能在任意步崩溃后恢复，不留悬空状态。
 - 同一项目的构建任务使用互斥锁（`BUILD_QUEUE_LOCKED`），防止并发构建污染索引。
 
 ### 前端（React / TypeScript）
