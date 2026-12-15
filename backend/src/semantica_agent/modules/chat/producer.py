@@ -88,7 +88,17 @@ def produce(state, req, kind):
             if next(stream)["type"] != "ready":
                 raise ValueError
             emit(
-                "session.ready", pod_status="ready", release_id=req.release_id, backend=req.backend
+                "session.ready",
+                pod_status="ready",
+                release_id=req.release_id,
+                backend=req.backend,
+                attachments=[
+                    {k: item[k] for k in ("attachment_id", "filename", "media_type", "size_bytes")}
+                    for item in req.attachments
+                ],
+                skills=[
+                    {k: item[k] for k in ("skill_id", "name", "version")} for item in req.skills
+                ],
             )
             if next(stream)["type"] != "search":
                 raise ValueError

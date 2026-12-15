@@ -664,7 +664,7 @@ export function WorkbenchView({
           <div className="mt-4 rounded-xl border border-dashed border-[var(--line)] bg-[var(--rail)] p-4 text-[13px] text-[var(--muted)]">
             <span className="font-medium text-[var(--ink)]">当前状态：</span>
             {route.view === 'ask'
-              ? '会话设置可保存。草稿和图片只保留在本页，尚未接入消息发送。'
+              ? '未发送的附件保存在当前会话。发送后，所选附件和个人技能只用于本轮问答。'
               : `「${viewDef.label}${route.subView ? ` / ${route.subView}` : ''}」页面路由已就绪，业务数据与操作入口随所属模块接入。`}
           </div>
         </section>

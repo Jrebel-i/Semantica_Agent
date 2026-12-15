@@ -1,12 +1,14 @@
 """Run-scoped authority at the MCP and personal model boundaries."""
 
+import base64
+import hashlib
 import json
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
 
 import pytest
-from test_agent_runners_and_probes import _seed_user
+from test_agent_runners_and_probes import PLAT_LITELLM_SECRET, _seed_user
 from test_chat_sessions import API, KB, data
 from test_chat_sessions import chat as chat
 from test_personal_model_pool import KEY, PERSONAL_LITELLM_SECRET, SYNC, bind, choose
@@ -17,8 +19,14 @@ from semantica_agent.modules.chat.grants import issue, verify
 from semantica_agent.modules.chat.models import ChatRun, ChatSession
 from semantica_agent.modules.iam.models import AuthSession, IamRole
 from semantica_agent.modules.iam.usecases import resolve_authenticated_session
+from semantica_agent.modules.operations.probing import ModelProbeResult
 from semantica_agent.modules.projects.models import Project
 
+PROBE = f"/api/v1/admin/litellm/models/{KB['model_id']}/probe"
+PNG_URL = (
+    "data:image/png;base64,"
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+)
 ENDPOINT = "/internal/chat/projects/kb_gamma/runs/r1/model/v1/chat/completions"
 BODY = {"model": KB["model_id"], "stream": True, "messages": [{"role": "user", "content": "你好"}]}
 
@@ -295,3 +303,134 @@ def test_revocation_while_waiting_for_gateway_blocks_late_data(chat, gateway, re
     assert revoked == [revocation]
     assert "你好" not in result.text and "[DONE]" not in result.text
     assert "Model stream interrupted" in result.text
+
+
+def image_run(chat):
+    client, settings = chat
+    data(
+        client.put(
+            "/api/v1/admin/platform-sk",
+            json={
+                "base_url": settings.default_litellm_base_url,
+                "api_key": PLAT_LITELLM_SECRET,
+                "secret_action": "replace",
+                "default_distill_model": "qwen-plus",
+                "expected_version": 1,
+            },
+        )
+    )
+    data(client.post(PROBE, json={"explicit_authorized": True}))
+    factory, _, _ = start(chat)
+    png = base64.b64decode(PNG_URL.split(",")[1])
+    with factory.begin() as db:
+        run = db.get(ChatRun, "r1")
+        run.context_manifest = {
+            "attachments": [
+                {
+                    "attachment_id": "png1",
+                    "filename": "example.png",
+                    "media_type": "image/png",
+                    "size_bytes": len(png),
+                    "sha256": hashlib.sha256(png).hexdigest(),
+                }
+            ],
+            "skills": [],
+        }
+        model = issue(run, "model")
+    return {"Authorization": "Bearer " + model}
+
+
+def image_request(*urls, role="user"):
+    blocks = [{"type": "text", "text": "这是什么？"}]
+    blocks.extend({"type": "image_url", "image_url": {"url": url}} for url in urls)
+    return dict(BODY, messages=[{"role": role, "content": blocks}])
+
+
+def test_only_selected_png_reaches_vision_model(chat, gateway):
+    headers = image_run(chat)
+    client, _ = chat
+    payload = image_request(PNG_URL)
+    result = client.post(ENDPOINT, json=payload, headers=headers)
+    assert result.status_code == 200, result.text
+    assert gateway[0][0][1] == "Bearer " + PERSONAL_LITELLM_SECRET
+    assert gateway[0][0][2]["messages"] == payload["messages"]
+
+
+def test_reject_changed_missing_repeated_or_remote_images_before_gateway(chat, gateway):
+    client, _ = chat
+    headers = image_run(chat)
+    png = PNG_URL
+    for payload in (
+        image_request(png.replace("AAAA", "AAAB", 1)),
+        image_request(),
+        image_request(png, png),
+        image_request(png, role="system"),
+        image_request("https://outside.invalid/picture.png"),
+        image_request(png.replace("image/png", "image/jpeg")),
+        image_request(png[:-2] + "!="),
+        image_request(png[:-2] + "J="),
+        image_request(png + "\n"),
+    ):
+        rejected = client.post(ENDPOINT, json=payload, headers=headers)
+        assert rejected.status_code == 422
+        assert png not in rejected.text
+    assert not gateway[0]
+
+
+def test_vision_revoked_after_grant_blocks_previously_selected_image(chat, gateway):
+    client, _ = chat
+    headers = image_run(chat)
+    client.app.state.model_capability_prober.next_result = ModelProbeResult(
+        vision_status="unsupported",
+        thinking_status="unknown",
+        thinking_levels=[],
+        probe_status="partial",
+        latency_ms=20,
+        diagnostic=None,
+    )
+    probe = data(client.post(PROBE, json={"explicit_authorized": True}))
+    assert probe["vision_status"] == "unsupported"
+    result = client.post(ENDPOINT, json=image_request(PNG_URL), headers=headers)
+    assert result.status_code == 422 and result.json()["code"] == "CHAT_VISION_REQUIRED"
+    assert not gateway[0]
+
+
+def test_replacing_turn_context_invalidates_both_grants(chat):
+    factory, mcp, model = start(chat)
+    with factory.begin() as db:
+        run = db.get(ChatRun, "r1")
+        run.context_manifest = {"attachments": [], "skills": [{"name": "other"}]}
+    with factory() as db:
+        for token, audience in ((mcp, "mcp"), (model, "model")):
+            with pytest.raises(AppError):
+                verify(db, token, audience, "kb_gamma", "r1")
+
+
+def test_skill_grant_revoked_even_when_chat_remains_allowed(chat):
+    from semantica_agent.modules.iam.authz import require_permission
+    from semantica_agent.modules.iam.usecases import resolve_job_actor
+    from semantica_agent.modules.projects.models import ProjectMember
+
+    factory, _, _ = start(chat)
+    with factory.begin() as db:
+        run = db.get(ChatRun, "r1")
+        run.context_manifest = {"skills": [{"name": "personal"}]}
+        token = issue(run, "mcp")
+        db.flush()
+        verify(db, token, "mcp", "kb_gamma", "r1")
+        db.get(IamRole, "admin").permissions_json = json.dumps(["ask:chat"])
+        now = datetime.now(UTC)
+        db.merge(
+            ProjectMember(
+                project_id="kb_gamma",
+                user_id=run.user_id,
+                role_id="admin",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        db.flush()
+        actor = resolve_job_actor(db, user_id=run.user_id, job_id="r1")
+        require_permission(actor, "ask:chat", project_id="kb_gamma")
+        with pytest.raises(AppError):
+            verify(db, token, "mcp", "kb_gamma", "r1")

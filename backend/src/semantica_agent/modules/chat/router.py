@@ -6,7 +6,7 @@ from math import ceil
 from threading import Thread
 from uuid import uuid4
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Query, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -29,7 +29,8 @@ from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.query.web import EditSQL, ValidationResult, revalidate
 from semantica_agent.modules.workspace.model_pool import PersonalModelPool, personal_models
 
-from . import grants, journal
+from . import attachments, grants, journal
+from .attachments import AttachmentItem, Draft, Drafts
 from .models import (
     ChatConfiguration,
     ChatRun,
@@ -333,7 +334,9 @@ def _start(request, sid, pid, payload):
             chat.updated_at = now
             for k, v in config.items():
                 setattr(chat, k, v)
+            files, skills, manifest = attachments.consume(db, chat, actor, pool, payload)
             run = ChatRun(
+                context_manifest=manifest,
                 run_id=uuid4().hex,
                 session_id=sid,
                 login_session_id=actor.session_id,
@@ -363,6 +366,8 @@ def _start(request, sid, pid, payload):
                 run.content,
                 grants.issue(run, "mcp"),
                 grants.issue(run, "model"),
+                attachments=files,
+                skills=skills,
             )
             db.add(run)
             _audit(db, actor, request, "chat_sent", chat)
@@ -408,3 +413,55 @@ def stop(
         result = journal.item(db, journal.find(db, session_id, payload.run_id))
     cancel_runtime(request.app.state, stopped)
     return _reply(request, result)
+
+
+upload_router = APIRouter(route_class=attachments.UploadRoute)
+
+
+@upload_router.post("/{session_id}/attachments", status_code=201)
+def upload_attachment(
+    request: Request, session_id: str, file: UploadFile, project_id: str | None = None
+) -> ApiEnvelope[AttachmentItem]:
+    actor = _actor(request)
+    content = file.file.read(attachments.MAX_FILE + 1)
+    with create_session_factory(request.app.state.engine).begin() as db:
+        chat, _ = _owned(db, actor, session_id, project_id, write=True)
+        item = attachments.create(db, chat, file.filename, content)
+        _audit(db, actor, request, "chat_attachment_added", chat)
+    return _reply(request, item)
+
+
+router.include_router(upload_router)
+
+
+@router.get("/{session_id}/attachments")
+def list_attachments(
+    request: Request, session_id: str, project_id: str | None = None
+) -> ApiEnvelope[Drafts]:
+    with create_session_factory(request.app.state.engine)() as db:
+        _reader(db, request, session_id, project_id)
+        rows = db.scalars(
+            select(Draft)
+            .where(Draft.session_id == session_id)
+            .order_by(Draft.created_at, Draft.attachment_id)
+        )
+        return _reply(request, Drafts(items=[AttachmentItem.model_validate(r) for r in rows]))
+
+
+@router.delete("/{session_id}/attachments/{attachment_id}")
+def delete_attachment(
+    request: Request, session_id: str, attachment_id: str, project_id: str | None = None
+) -> ApiEnvelope[AttachmentItem]:
+    actor = _actor(request)
+    with create_session_factory(request.app.state.engine).begin() as db:
+        chat, _ = _owned(db, actor, session_id, project_id, write=True)
+        row = db.scalar(
+            select(Draft)
+            .where(Draft.session_id == session_id, Draft.attachment_id == attachment_id)
+            .with_for_update()
+        )
+        if not row:
+            raise attachments.missing()
+        db.delete(row)
+        _audit(db, actor, request, "chat_attachment_removed", chat)
+        return _reply(request, AttachmentItem.model_validate(row))

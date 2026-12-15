@@ -19,16 +19,31 @@ WEB = ROOT / "web"
 BACKEND = {
     "projects": "projects project_pg postgres_projects pg_* migrations auth rbac build* retrieval*",
     "query": "sample_* query_* project_mcp pg_mcp join_proofs chat_sessions",
-    "mcp": "query_* project_mcp mcp_metadata pg_mcp pg_retention service_accounts retrieval* build_sources spa_deeplinks",
+    "mcp": (
+        "query_* project_mcp mcp_metadata pg_mcp pg_retention service_accounts "
+        "retrieval* build_sources spa_deeplinks"
+    ),
     "retrieval": "project_mcp pg_* retrieval* build* snapshot_*",
-    "builds": "mcp_metadata join_proofs pg_* postgres_projects retrieval* ossie_export build* jobs migrations zone_b_publication zone_c_git_commit snapshot_*",
-    "warehouse": "sample_* query_sample mcp_metadata pg_mcp dtb_* zone_b_* lineage_regressions mapping_* multifile_revision_freeze build*",
-    "documents": "document* snapshot_* snapshot_store multifile_revision_freeze zone_c_git_commit build*",
+    "builds": (
+        "mcp_metadata join_proofs pg_* postgres_projects retrieval* ossie_export "
+        "build* jobs migrations zone_b_publication zone_c_git_commit snapshot_*"
+    ),
+    "warehouse": (
+        "sample_* query_sample mcp_metadata pg_mcp dtb_* zone_b_* "
+        "lineage_regressions mapping_* multifile_revision_freeze build*"
+    ),
+    "documents": (
+        "document* snapshot_* snapshot_store multifile_revision_freeze "
+        "zone_c_git_commit build*"
+    ),
     "semantics": (
         "join_proofs ossie_export semantics mapping_* zone_c_git_commit "
         "multifile_revision_freeze snapshot_approval build*"
     ),
-    "distillation": "join_proofs distillation_* multifile_revision_freeze zone_c_git_commit mapping_ledger build*",
+    "distillation": (
+        "join_proofs distillation_* multifile_revision_freeze zone_c_git_commit "
+        "mapping_ledger build*"
+    ),
     "chat": "chat* personal_* model_gateway migrations",
     "workspace": "chat* workspace personal_* model_gateway service_accounts credentials",
     "operations": "operations_* agent_runners_* personal_model_pool document_migration build*",
@@ -43,7 +58,10 @@ FRONTEND = {
     "zonea documents": "ZoneA DistillationMultifile",
     "zonec semantics mapping": "ZoneC MappingLedger DistillationGit semanticsApi",
     "distillation joinevidence": "Distillation MappingLedger",
-    "chat": "ChatSessionsFlow Personal WorkbenchShell",
+    "chat usechat useattachments": (
+        "ChatSessionsFlow Personal WorkbenchShell chatRun sseParser "
+        "apiClient"
+    ),
     "personal usepersonal workspace askmodel credentials": "ChatSessionsFlow Personal AgentRunners",
     "agentrunners platformadmin operations": "AgentRunners PlatformAdmin PersonalSettings",
     "projects": "Projects WorkbenchShell",
@@ -209,7 +227,7 @@ def run(plan, tmp, args):
     source = BACK / "src"
     overrides = []
     if args.native and (plan.all_backend or plan.backend or plan.contract):
-        # Keep migration discovery and Python imports together. Tests and git remain in the checkout.
+        # Keep migration discovery and Python imports together. Tests stay in the checkout.
         for folder in ("src", "migrations"):
             shutil.copytree(
                 BACK / folder,

@@ -6,10 +6,20 @@ import {readSse} from '../lib/sseParser';
 
 type Question = components['schemas']['SendMessage'];
 
+const contextErrors = new Map([
+  ['CHAT_SKILL_CHANGED','个人技能版本已变更，请重新选择。'],
+  ['CHAT_SKILL_NOT_FOUND','个人技能已不可用，请重新选择。'],
+  ['CHAT_ATTACHMENT_NOT_FOUND','附件已失效，请重新选择或重新打开会话。'],
+  ['CHAT_VISION_REQUIRED','请移除图片或选择支持图片的模型。'],
+  ['CHAT_SKILL_LIMIT','技能总大小不能超过 256 KiB，请减少所选技能。'],
+  ['CHAT_SKILL_INCOMPLETE','请重新上传完整的 UTF-8 文本技能包。'],
+]);
+
 export function useChatRuns(projectId:string|null, onUnauthorized:ApiRequestOptions['onUnauthorized']) {
   const guard = useRef(new RequestGenerationGuard());
   // Keep the same key if the server accepted the POST but its response never arrived.
-  const unacknowledged = useRef<{key:string;question:Question} | null>(null);
+  const unacknowledged = useRef(new Map<string,{key:string;question:Question}>());
+  const [skillRevision,setSkillRevision] = useState(0);
   const [turns,setTurns] = useState<Turn[]>([]);
   const [problem,setProblem] = useState('');
   const [blocked,setBlocked] = useState(false);
@@ -22,7 +32,7 @@ export function useChatRuns(projectId:string|null, onUnauthorized:ApiRequestOpti
 
   function revoke() {
     guard.current.abort();
-    unacknowledged.current = null;
+    unacknowledged.current.clear();
     setTurns([]);
     setBusy(false);
     setStopping(false);
@@ -32,16 +42,19 @@ export function useChatRuns(projectId:string|null, onUnauthorized:ApiRequestOpti
 
   function load(id:string, runs:StoredRun[]) {
     guard.current.abort();
-    unacknowledged.current = null;
     setStopping(false);
     setProblem('');
     setBlocked(false);
     setBusy(false);
     try {
       const restored = runs.map(run=>restoreTurn(run,id));
+      const pending = unacknowledged.current.get(id)?.question;
+      const acknowledged = pending && runs.some(run=>run.client_request_id===pending.client_request_id);
+      if (acknowledged) unacknowledged.current.delete(id);
       setTurns(restored);
       const active = restored.find(turn=>turn.status==='running');
       if (active) void follow(id,restored,active);
+      return acknowledged ? pending : undefined;
     } catch {
       setBlocked(true);
       setTurns([]);
@@ -97,6 +110,18 @@ export function useChatRuns(projectId:string|null, onUnauthorized:ApiRequestOpti
         signal,onUnauthorized,method:cursor?'GET':'POST',body:cursor?undefined:question,
       });
       if (signal.aborted) return;
+      if (!cursor && response.httpStatus>=400 && response.httpStatus<500) {
+        unacknowledged.current.delete(id);
+      }
+      const contextError = contextErrors.get(response.code);
+      if (!cursor && !response.ok && response.kind!=='unauthorized' && response.kind!=='forbidden' && contextError) {
+        setBusy(false);
+        if (response.code==='CHAT_SKILL_CHANGED' || response.code==='CHAT_SKILL_NOT_FOUND') {
+          setSkillRevision(value=>value+1);
+        }
+        setProblem(contextError);
+        return;
+      }
       if ([401,403,404].includes(response.httpStatus)) return revoke();
       if (response.httpStatus===0) continue;
       if (!response.ok || !response.data?.body) {
@@ -158,21 +183,28 @@ export function useChatRuns(projectId:string|null, onUnauthorized:ApiRequestOpti
     setBusy(false);
   }
 
-  function send(id:string, payload:Omit<Question,'client_request_id'>, accepted:()=>void) {
-    if (busy || active || blocked) return;
-    const key = JSON.stringify([id,payload]);
-    if (unacknowledged.current?.key!==key) {
-      const bytes = crypto.getRandomValues(new Uint8Array(16));
-      const client_request_id = Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');
-      unacknowledged.current = {key,question:{...payload,client_request_id}};
-    }
-    const {question} = unacknowledged.current;
+  function retry(id:string, accepted:()=>void) {
+    const question = unacknowledged.current.get(id)?.question;
+    if (!question || busy || active || blocked) return;
     void follow(id,turns,startTurn(question.content),question,()=>{
-      unacknowledged.current = null;
+      unacknowledged.current.delete(id);
       accepted();
     });
   }
 
+  function send(id:string, payload:Omit<Question,'client_request_id'>, accepted:()=>void) {
+    if (busy || active || blocked) return;
+    const key = JSON.stringify(payload);
+    if (unacknowledged.current.get(id)?.key!==key) {
+      const bytes = crypto.getRandomValues(new Uint8Array(16));
+      const client_request_id = Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');
+      unacknowledged.current.set(id,{key,question:{...payload,client_request_id}});
+    }
+    retry(id,accepted);
+  }
+
+  const forget = (id:string)=>unacknowledged.current.delete(id);
+  const pendingQuestion = (id:string)=>unacknowledged.current.get(id)?.question;
   const active = turns.find(t=>t.status==='running');
-  return {turns,load,send,stop,revoke,busy:blocked || busy || !!active,problem,active,stopping};
+  return {turns,skillRevision,load,send,retry,forget,pendingQuestion,stop,revoke,blocked,busy:blocked || busy || !!active,problem,active,stopping};
 }

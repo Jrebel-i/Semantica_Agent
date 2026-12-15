@@ -591,6 +591,41 @@ export interface paths {
         patch: operations["update_chat_session_api_v1_chat_sessions__session_id__patch"];
         trace?: never;
     };
+    "/api/v1/chat/sessions/{session_id}/attachments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Attachments */
+        get: operations["list_attachments_api_v1_chat_sessions__session_id__attachments_get"];
+        put?: never;
+        /** Upload Attachment */
+        post: operations["upload_attachment_api_v1_chat_sessions__session_id__attachments_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/chat/sessions/{session_id}/attachments/{attachment_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Delete Attachment */
+        delete: operations["delete_attachment_api_v1_chat_sessions__session_id__attachments__attachment_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/chat/sessions/{session_id}/messages": {
         parameters: {
             query?: never;
@@ -2252,6 +2287,18 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[AttachmentItem] */
+        ApiEnvelope_AttachmentItem_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["AttachmentItem"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[BuildItem] */
         ApiEnvelope_BuildItem_: {
             /** Code */
@@ -2413,6 +2460,18 @@ export interface components {
             /** Code */
             code: string;
             data?: components["schemas"]["DistillationRevisionDetail"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[Drafts] */
+        ApiEnvelope_Drafts_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["Drafts"] | null;
             /** Message */
             message: string;
             /** Request Id */
@@ -3237,6 +3296,17 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** AttachmentItem */
+        AttachmentItem: {
+            /** Attachment Id */
+            attachment_id: string;
+            /** Filename */
+            filename: string;
+            /** Media Type */
+            media_type: string;
+            /** Size Bytes */
+            size_bytes: number;
+        };
         /**
          * BatchFileSummaryModel
          * @description Summary of one canonicalized batch entry with per-file baseline.
@@ -3371,6 +3441,14 @@ export interface components {
             preview_only: boolean;
             /** Relative Paths */
             relative_paths?: string[] | null;
+        };
+        /** Body_upload_attachment_api_v1_chat_sessions__session_id__attachments_post */
+        Body_upload_attachment_api_v1_chat_sessions__session_id__attachments_post: {
+            /**
+             * File
+             * Format: binary
+             */
+            file: string;
         };
         /** BuildDiff */
         BuildDiff: {
@@ -4560,6 +4638,11 @@ export interface components {
             version_id: string;
             /** Version Number */
             version_number: number;
+        };
+        /** Drafts */
+        Drafts: {
+            /** Items */
+            items: components["schemas"]["AttachmentItem"][];
         };
         /**
          * DtbIntegrityChecks
@@ -6468,6 +6551,8 @@ export interface components {
         };
         /** RunItem */
         RunItem: {
+            /** Client Request Id */
+            client_request_id?: string | null;
             /** Content */
             content: string;
             /** Events */
@@ -6716,6 +6801,10 @@ export interface components {
         SendMessage: {
             /** Active Personal Skill Ids */
             active_personal_skill_ids?: string[];
+            /** Active Personal Skill Versions */
+            active_personal_skill_versions?: {
+                [key: string]: number;
+            } | null;
             /** Agent Runner */
             agent_runner: string;
             /** Attachments */
@@ -10056,6 +10145,110 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_ChatSessionItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_attachments_api_v1_chat_sessions__session_id__attachments_get: {
+        parameters: {
+            query?: {
+                project_id?: string | null;
+            };
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_Drafts_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    upload_attachment_api_v1_chat_sessions__session_id__attachments_post: {
+        parameters: {
+            query?: {
+                project_id?: string | null;
+            };
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": components["schemas"]["Body_upload_attachment_api_v1_chat_sessions__session_id__attachments_post"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_AttachmentItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_attachment_api_v1_chat_sessions__session_id__attachments__attachment_id__delete: {
+        parameters: {
+            query?: {
+                project_id?: string | null;
+            };
+            header?: never;
+            path: {
+                session_id: string;
+                attachment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_AttachmentItem_"];
                 };
             };
             /** @description Validation Error */

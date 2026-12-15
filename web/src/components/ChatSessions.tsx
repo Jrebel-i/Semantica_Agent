@@ -1,3 +1,4 @@
+import {useAttachments} from './useAttachments';
 import {useChatRuns} from './useChatRuns';
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import type { components } from '../api/schema.generated';
@@ -18,6 +19,10 @@ const root = '/api/v1/chat/sessions';
 
 function useSessions({projectId, scope, enabled, onUnauthorized}: Props) {
   const runs = useChatRuns(projectId,onUnauthorized);
+  const attachments = useAttachments(projectId,onUnauthorized,runs.revoke);
+  useEffect(()=>{
+    if (runs.blocked) attachments.clear();
+  },[runs.blocked]);
   const storageKey = 'chat-selection:' + scope;
   const [current, setCurrent] = useState<Item | null>(null);
   const [history, setHistory] = useState<Page | null>(null);
@@ -87,6 +92,7 @@ function useSessions({projectId, scope, enabled, onUnauthorized}: Props) {
     remember();
     selection.current.abort();
     runs.load('',[]);
+    attachments.clear();
     setCurrent(null);
     setError('');
     setPending(false);
@@ -111,6 +117,7 @@ function useSessions({projectId, scope, enabled, onUnauthorized}: Props) {
       return false;
     }
     if (method === 'DELETE') {
+      runs.forget(sessionId);
       setDrafts(prev => {
         const copy = {...prev};
         delete copy[sessionId];
@@ -120,15 +127,25 @@ function useSessions({projectId, scope, enabled, onUnauthorized}: Props) {
       return row;
     }
     remember(row.session_id);
-    if (method!=='PATCH') runs.load(row.session_id,row.runs ?? []);
+    if (method==='GET' && row.lifecycle==='active') attachments.load(row.session_id);
+    else if (method==='PATCH' && body && 'lifecycle' in body && row.lifecycle==='active') attachments.load(row.session_id);
+    else if (method==='POST' || row.lifecycle==='archived') attachments.clear();
+    const acknowledged = method!=='PATCH' && runs.load(row.session_id,row.runs ?? []);
+    if (acknowledged) {
+      setDrafts(prev=>{
+        const savedDraft = prev[row.session_id];
+        if (savedDraft?.text.trim()!==acknowledged.content) return prev;
+        return {...prev,[row.session_id]:{...savedDraft,text:''}};
+      });
+    }
     setCurrent({...row,runs:[]});
     if (method === 'POST' || (body && 'configuration' in body)) {
       setDrafts(prev => {
         const next = { ...prev };
-        const { text, image } = prev[id] ?? draft;
+        const { text, skills } = prev[id] ?? draft;
         if (method === 'POST') delete next[''];
         next[row.session_id] = {
-          text, image, agent: row.agent_runner, model: row.model_id,
+          text, skills, agent: row.agent_runner, model: row.model_id,
           level: row.thinking_level ?? undefined, dialect: row.dialect ?? undefined,
         };
         return next;
@@ -137,7 +154,7 @@ function useSessions({projectId, scope, enabled, onUnauthorized}: Props) {
     if (method !== 'GET' || row.lifecycle !== filter.lifecycle) setFilter({lifecycle:row.lifecycle, search:'', page:1});
     return row;
   }
-  return { runs, current, draft, setDraft, history, filter, setFilter, historyError, pending, error,
+  return { attachments, runs, onUnauthorized, current, draft, setDraft, history, filter, setFilter, historyError, pending, error,
     retry: () => setRevision(n => n+1), newSession,
     open: (sessionId:string) => request('GET', sessionId),
     create: (payload:Create) => request('POST','',payload),
@@ -148,7 +165,7 @@ function useSessions({projectId, scope, enabled, onUnauthorized}: Props) {
 
 interface Draft {
   text: string;
-  image?: File;
+  skills?: {skill_id:string;version:number}[];
   title?: string;
   agent?: string;
   model?: string;

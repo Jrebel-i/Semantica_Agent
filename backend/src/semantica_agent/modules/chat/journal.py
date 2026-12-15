@@ -74,6 +74,7 @@ def frames(db, run, after):
 
 def item(db, run, events=None):
     return RunItem(
+        client_request_id=run.client_request_id,
         run_id=run.run_id,
         message_id=run.message_id,
         content=run.content,

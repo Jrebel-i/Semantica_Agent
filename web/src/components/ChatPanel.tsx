@@ -6,7 +6,7 @@ import type { ProjectItem } from '../lib/projectsApi';
 import { canAccessView } from '../lib/rbac';
 import { buildWorkbenchPath } from '../lib/routes';
 import { AccessibleModal } from './AccessibleModal';
-import { AskModelControls, useAskDraft } from './AskModelControls';
+import { AskModelControls, DraftAttachments, useAskDraft } from './AskModelControls';
 import { useChatSessions } from './ChatSessions';
 import type { PersonalModels } from './usePersonalModels';
 
@@ -19,7 +19,8 @@ export function ChatPanel({project, session, models}: {
 }) {
   const chat = useChatSessions();
   const composer = useAskDraft(models);
-  const {runs, current, draft, setDraft, pending, error} = chat;
+  const {runs, attachments, current, draft, setDraft, error} = chat;
+  const pending = chat.pending || attachments.busy;
   const {runner, model, level, ready} = composer;
   const [notice, setNotice] = useState('');
   const title = useRef<HTMLHeadingElement>(null);
@@ -42,9 +43,15 @@ export function ChatPanel({project, session, models}: {
   const canSave = bound && ready && !pending && !readOnly && !runs.busy;
 
   const question = draft.text.trim();
+  const previous = current && runs.pendingQuestion(current.session_id);
+  const retrySkills = previous?.active_personal_skill_ids?.length && !composer.selected.length &&
+    previous.content===question && previous.agent_runner===runner?.agent_id && previous.model_id===model?.model_id &&
+    previous.thinking_level===level && previous.dialect===(warehouse?dialect:undefined) &&
+    JSON.stringify(previous.attachments ?? [])===JSON.stringify(attachments.items.map(file=>file.attachment_id));
   const tooLong = Array.from(question).length>512;
-  async function save(send=false) {
+  async function save(send=false,file?:File) {
     if (!canSave || !runner || !model) return;
+    if (file && !attachments.validate(file,!!model.vision_supported)) return;
     const configuration = {
       agent_runner: runner.agent_id, model_id: model.model_id, thinking_level: level,
       ...(warehouse && {dialect}),
@@ -54,10 +61,28 @@ export function ChatPanel({project, session, models}: {
       project_id: projectId, title: draft.title?.trim() || '新会话', ...configuration,
     });
     if (!selected) return;
+    if (file) {
+      await attachments.upload(selected.session_id,file);
+      return;
+    }
     if (send) {
-      runs.send(selected.session_id,{...configuration,content:question},()=>{
-        setDraft({...draft,text:''},selected.session_id);
-      });
+      const accepted = ()=>{
+        attachments.clear();
+        setDraft({...draft,text:'',skills:[]},selected.session_id);
+      };
+      if (retrySkills) {
+        runs.retry(selected.session_id,accepted);
+        return;
+      }
+      setDraft({...draft,skills:[]},selected.session_id);
+      runs.send(selected.session_id,{
+        ...configuration,content:question,
+        ...(attachments.items.length && {attachments:attachments.items.map(file=>file.attachment_id)}),
+        ...(composer.selected.length && {
+          active_personal_skill_ids:composer.selected.map(skill=>skill.skill_id),
+          active_personal_skill_versions:Object.fromEntries(composer.selected.map(s=>[s.skill_id,s.version])),
+        }),
+      },accepted);
       return;
     }
     const success = !current || await chat.change({configuration});
@@ -110,32 +135,39 @@ export function ChatPanel({project, session, models}: {
     <ChatTranscript turns={runs.turns} warehouse={warehouse}/>
     {runs.busy && !runs.active && !runs.problem && <p role="status">正在发送问题…</p>}
     {current && runs.active && <button type="button" className={control}
-      disabled={runs.stopping || pending} onClick={()=>void runs.stop(current.session_id)}>
+      disabled={runs.stopping || chat.pending} onClick={()=>void runs.stop(current.session_id)}>
       {runs.stopping?'正在停止…':'停止生成'}
     </button>}
     {runs.problem && <p role="alert">{runs.problem}</p>}
     <fieldset disabled={readOnly || pending || runs.busy} className="min-w-0" onChange={()=>setNotice('')}>
       {!current && <input className={control+' w-full'} aria-label="会话名称" placeholder="会话名称（选填）" maxLength={128}
         value={draft.title ?? ''} onChange={event=>setDraft({...draft,title:event.target.value})} />}
-      {bound && canConfigure && <AskModelControls models={models} composer={composer} projectId={projectId} />}
+      {bound && canConfigure && <AskModelControls upload={file=>void save(false,file)} models={models} composer={composer} projectId={projectId} />}
+      <DraftAttachments />
       {tooLong && <p role="alert">问题最多 512 个字符。</p>}
-      {draft.image && <p>本轮仅支持文本，请先移除图片。</p>}
       {runner && runner.agent_id!=='pi' && <p>请选择 pi 运行器发送问题。</p>}
       <div className="mt-4 flex flex-wrap items-center gap-2">
         {warehouse && <select aria-label="问数方言" value={dialect} className={control}
           onChange={event=>setDraft({...draft,dialect:event.target.value==='Doris'?'Doris':'Presto'})}>
           <option>Doris</option><option>Presto</option>
         </select>}
-        {bound && canConfigure && <button type="button" disabled={!canSave || !question || tooLong || !!draft.image || runner?.agent_id!=='pi'}
+        {bound && canConfigure && <button type="button" disabled={!canSave || !question || tooLong || composer.staleSkills || attachments.unknown || runner?.agent_id!=='pi'}
           className="rounded-lg bg-[var(--primary)] px-3 py-2 text-white disabled:opacity-50"
-          onClick={()=>void save(true)}>发送问题</button>}
+          onClick={()=>void save(true)}>
+          {retrySkills?'重试上次发送（含原选技能）':'发送问题'}
+        </button>}
+        {current && !!retrySkills && <button type="button" className={control} onClick={()=>{
+          runs.forget(current.session_id);
+          setDraft({...draft,skills:[]});
+        }}>放弃重试</button>}
         <button type="button" data-testid="btn-ask-send" disabled={!canSave} onClick={()=>void save()}
           className={control}>
           {!bound ? '需绑定个人密钥 (412)' : current ? '保存会话设置' : '创建会话'}
         </button>
       </div>
     </fieldset>
-    {pending && <p role="status">正在处理会话…</p>}
+    {chat.pending && <p role="status">正在处理会话…</p>}
+    {attachments.busy && <p role="status">正在处理附件…</p>}
     {error && !dialog ? <p role="alert">{error}</p> : notice && <p role="status">{notice}</p>}
     {warehouse && <div className="flex flex-wrap gap-3 text-[var(--muted)]">
       <button data-testid="btn-ask-sql-validate" disabled={!canSave} onClick={()=>setNotice('已具备模型凭据，只有通过校验的 SQL 才会在回答中显示。')}>SQL 校验条件</button>

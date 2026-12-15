@@ -52,6 +52,7 @@ def test_archived_answer_pins_release_until_deletion(stores, sandbox_pg, monkeyp
 
     def respond(req):
         state.chat_sandbox.requests.append(req.run_id)
+        assert req.attachments[0]["filename"] == "memo.md"
         yield {"type": "ready"}
         hit = yield {"type": "search"}
         assert hit["c_zone_hits"]
@@ -71,13 +72,20 @@ def test_archived_answer_pins_release_until_deletion(stores, sandbox_pg, monkeyp
         if not i:
             old = version[1]
 
-            def send():
-                return events(client.post(path + "/messages", json=dict(BODY, content="安卓端")))
+            draft = data(
+                client.post(path + "/attachments", files={"file": ("memo.md", b"private")})
+            )
+
+            def send(draft=draft):
+                body = dict(BODY, content="安卓端", attachments=[draft["attachment_id"]])
+                return events(client.post(path + "/messages", json=body))
 
             with ThreadPoolExecutor(2) as pool:
                 pending = [pool.submit(send) for _ in range(2)]
                 frames, duplicate = [task.result() for task in pending]
             assert frames == duplicate and len(state.chat_sandbox.requests) == 1
+            assert not data(client.get(path + "/attachments"))["items"]
+            assert frames[0]["attachments"] == [draft]
             assert frames[0]["backend"] == "postgresql" and frames[0]["release_id"] == old
             assert frames[2]["citations"][0]["ref"].startswith("concept:")
             assert frames[-2]["delta"] == "安卓原生客户端"

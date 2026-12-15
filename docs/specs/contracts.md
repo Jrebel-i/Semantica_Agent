@@ -143,7 +143,7 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 | POST | `/chat/sessions/{session_id}/messages/{message_id}/execute-query` | `ask:chat` |
 | GET | `/chat/queries/{query_exec_id}/export` | `ask:chat` |
 
-## [S10](10-chat.md) · 9 项
+## [S10](10-chat.md) · 12 项
 
 | 方法 | 路径 | 入口权限 |
 | --- | --- | --- |
@@ -152,12 +152,19 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 | GET | `/chat/sessions/{session_id}` | `ask:chat` |
 | PATCH | `/chat/sessions/{session_id}` | `ask:chat` |
 | DELETE | `/chat/sessions/{session_id}` | `ask:chat` |
+| POST | `/chat/sessions/{session_id}/attachments` | `ask:chat` |
+| GET | `/chat/sessions/{session_id}/attachments` | `ask:chat` |
+| DELETE | `/chat/sessions/{session_id}/attachments/{attachment_id}` | `ask:chat` |
 | POST | `/chat/sessions/{session_id}/messages` | `ask:chat` |
 | GET | `/chat/sessions/{session_id}/runs/{run_id}/events?after={seq}` | `ask:chat` |
 | POST | `/chat/sessions/{session_id}/stop` | `ask:chat` |
 | POST | `/chat/sessions/{session_id}/clarifications/{clarification_id}/resolve` | `ask:chat` |
 
 发送正文和配置时携带会话内唯一的 `client_request_id`，同编号同内容重发只回放。响应头 `X-Chat-Run-Id` 和 `X-Chat-Message-Id` 可在首帧前识别轮次。停止请求指定 `run_id`。详情的 `runs` 按时间排列，事件为 `{event,data}`，每帧数据携带会话、轮次、消息编号及从 1 开始的 `seq`。续读只返回大于游标的事件。归档保留历史引用，删除时级联移除轮次。运行器不可用时不在 API 进程执行模型。首轮授权有效期五分钟。
+
+附件以带 Content-Length 的 multipart 单字段 `file` 上传，单件不超过 256 KiB，最多暂存 5 件、合计 512 KiB。支持 UTF-8 的 TXT、CSV、Markdown，以及宽高不超过 2048 像素的 8 位非隔行灰度或 RGB PNG（可带透明通道）。图片发送时和模型代理转发时均复核视觉能力。GET 仅列出本会话未发附件的元数据，DELETE 移除草稿，删除会话时一并清除。
+
+发送时使用 `attachments` 传附件编号、`active_personal_skill_ids` 传本人启用的技能编号。Web 同时提交编号到版本号的映射 `active_personal_skill_versions`，版本变化时返回 409 `CHAT_SKILL_CHANGED`，保留未发送附件。会话详情中的 `client_request_id` 可核对断线前提交的轮次。技能另需 `personal:workspace`，最多 5 个，限合计 256 KiB 的 UTF-8 文本包。旧技能包的附属文件若只留有截断预览，需要重新上传。受理时一次性消费所选附件并固定技能版本，失败重发同一请求号只回放已受理的轮次。文件只读挂载到本轮 Pod，历史仅保留挂载元数据和回答。
 
 ## [S11](11-distillation.md) · 10 项
 

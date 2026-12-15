@@ -4,13 +4,14 @@ import logging
 import re
 import subprocess
 from collections.abc import Callable, Generator, Iterator
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from threading import Event, Lock, Timer
 from uuid import uuid4
 
-from .pi_runner import events
+from .pi_runner import context_sha256, events, turn_files
 
 
 @dataclass(frozen=True)
@@ -26,6 +27,8 @@ class SandboxRequest:
     question: str = field(repr=False)
     mcp_token: str = field(repr=False)
     model_token: str = field(repr=False)
+    attachments: tuple[dict, ...] = field(default=(), repr=False)
+    skills: tuple[dict, ...] = field(default=(), repr=False)
 
 
 def network_policy(app_namespace: str) -> dict:
@@ -84,6 +87,7 @@ def _manifest(name: str, image: str) -> dict:
             "containers": [
                 {
                     "name": "pi",
+                    "workingDir": "/workspace",
                     "image": image,
                     "command": ["sleep", "600"],
                     "securityContext": {
@@ -119,6 +123,28 @@ def _manifest(name: str, image: str) -> dict:
             ],
         },
     }
+
+
+def _mount_inputs(spec: dict):
+    pi = spec["containers"][0]
+    writer = {
+        "name": "inputs",
+        "workingDir": "/workspace",
+        "image": pi["image"],
+        "command": ["sleep", "600"],
+        "securityContext": {**pi["securityContext"], "runAsUser": 10003},
+        "resources": {
+            "requests": {"cpu": "10m", "memory": "32Mi", "ephemeral-storage": "1Mi"},
+            "limits": {"cpu": "250m", "memory": "128Mi", "ephemeral-storage": "16Mi"},
+        },
+        "volumeMounts": [],
+    }
+    for name, path in (("attachments", "attachments"), ("skills", "skills/personal")):
+        spec["volumes"].append({"name": name, "emptyDir": {"medium": "Memory", "sizeLimit": "8Mi"}})
+        mount = {"name": name, "mountPath": "/workspace/" + path}
+        writer["volumeMounts"].append(mount)
+        pi["volumeMounts"].append({**mount, "readOnly": True})
+    spec["containers"].append(writer)
 
 
 class PodSandbox:
@@ -162,7 +188,7 @@ class PodSandbox:
         if args[0] == "get":
             return json.loads(result.stdout)
 
-    def _execute(self, name: str, payload: dict) -> Iterator[dict]:
+    def _execute(self, name: str, payload: dict, *, stage: bool = False) -> Iterator[dict]:
         with subprocess.Popen(
             [
                 *self.command,
@@ -170,11 +196,12 @@ class PodSandbox:
                 "-i",
                 name,
                 "-c",
-                "pi",
+                "inputs" if stage else "pi",
                 "--",
                 "python",
                 "-I",
                 "/opt/pi_runner.py",
+                *(["stage"] if stage else []),
             ],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -229,6 +256,8 @@ class PodSandbox:
         self._delete(_name(run_id))
 
     def stream(self, request: SandboxRequest) -> Generator[dict, dict | None, None]:
+        # Freeze mutable file dictionaries before admission and I/O.
+        request = deepcopy(request)
         name = _name(request.run_id)
         stopped = Event()
         with self._lock:
@@ -250,6 +279,16 @@ class PodSandbox:
             if policy["spec"] != network_policy(self.app_namespace)["spec"] or stopped.is_set():
                 raise RuntimeError
             manifest = _manifest(name, self.image)
+            digest = None
+            if request.attachments or request.skills:
+                files = turn_files(request.attachments, request.skills)
+                inputs = {"attachments": request.attachments, "skills": request.skills}
+                encoded = json.dumps(inputs)
+                for token in (request.mcp_token, request.model_token):
+                    if token in encoded or any(token.encode() in raw for raw in files.values()):
+                        raise RuntimeError
+                digest = context_sha256(request.attachments, request.skills)
+                _mount_inputs(manifest["spec"])
             attempt = uuid4().hex
             manifest["metadata"]["annotations"] = {"semantica.io/attempt": attempt}
             try:
@@ -264,6 +303,13 @@ class PodSandbox:
             self._call("wait", "--for=condition=Ready", "pod/" + name, "--timeout=60s")
             if stopped.is_set():
                 raise RuntimeError
+            if digest:
+                if self.admit(request) is not True or list(
+                    self._execute(name, inputs, stage=True)
+                ) != [{"staged": digest}]:
+                    raise RuntimeError
+                if stopped.is_set():
+                    raise RuntimeError
             yield {"type": "ready"}
             if stopped.is_set():
                 raise RuntimeError
@@ -282,6 +328,12 @@ class PodSandbox:
                 "question": request.question,
                 "evidence": evidence,
             }
+            if digest:
+                payload["context_sha256"] = digest
+                payload["attachments"] = [
+                    {k: v for k, v in a.items() if k != "content_b64"} for a in request.attachments
+                ]
+                payload["skills"] = [{**s, "files": list(s["files"])} for s in request.skills]
             records = self._execute(name, payload)
             for event in _frames(events(records), request, bool(evidence.get("b_zone_tables"))):
                 if stopped.is_set():
@@ -315,6 +367,12 @@ def for_gateway(
     def admit(request: SandboxRequest) -> bool:
         with factory() as db:
             run = verify(db, request.mcp_token, "mcp", request.project_id, request.run_id)
+            manifest = getattr(run, "context_manifest", None)
+            if manifest or request.attachments or request.skills:
+                if not manifest or manifest.get("sha256") != context_sha256(
+                    request.attachments, request.skills
+                ):
+                    return False
             runner = db.get(AgentRunner, "pi")
             return (
                 runner is not None

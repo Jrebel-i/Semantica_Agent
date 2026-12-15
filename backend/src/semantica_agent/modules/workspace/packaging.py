@@ -75,6 +75,7 @@ class SkillFileEntry:
     sha256: str
     is_text: bool
     preview_text: str | None
+    full_text: str | None = None
 
 
 @dataclass(frozen=True)
@@ -211,6 +212,7 @@ def _build_entry(path: str, data: bytes) -> SkillFileEntry:
             sha256=sha,
             is_text=True,
             preview_text=decoded[:4000],
+            full_text=decoded if path != "SKILL.md" and len(decoded) > 4000 else None,
         )
     except UnicodeDecodeError:
         return SkillFileEntry(

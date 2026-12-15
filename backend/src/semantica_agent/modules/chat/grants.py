@@ -1,5 +1,6 @@
 """Short-lived, audience-separated sandbox grants and the pi model gateway."""
 
+import base64
 import hashlib
 import json
 import secrets
@@ -25,8 +26,14 @@ from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.models import AuthSession
 from semantica_agent.modules.iam.usecases import SessionData, _as_utc, _utc_now, resolve_job_actor
 from semantica_agent.modules.projects.models import Project
-from semantica_agent.modules.workspace.model_pool import _binding_ref, _credential, personal_models
+from semantica_agent.modules.workspace.model_pool import (
+    PersonalModelPool,
+    _binding_ref,
+    _credential,
+    personal_models,
+)
 
+from .attachments import invalid, require_vision
 from .models import ChatRun, ChatSession
 
 router = APIRouter(
@@ -54,7 +61,10 @@ def _digest(run: ChatRun, token: str, audience: str) -> str:
         run.thinking_level,
         _as_utc(run.expires_at).isoformat(),
     )
-    return hashlib.sha256(json.dumps([scope, token]).encode()).hexdigest()
+    # Preserve outstanding pre-attachment grants, but freeze any supplied manifest.
+    if run.context_manifest:
+        scope += (run.context_manifest,)
+    return hashlib.sha256(json.dumps([scope, token], sort_keys=True).encode()).hexdigest()
 
 
 def issue(run: ChatRun, audience: str) -> str:
@@ -116,6 +126,8 @@ def _authorize(
         raise _denied()
     actor = resolve_job_actor(db, user_id=run.user_id, job_id=run_id)
     require_permission(actor, "ask:chat", project_id=project_id)
+    if (run.context_manifest or {}).get("skills"):
+        require_permission(actor, "personal:workspace")
     return run, actor
 
 
@@ -125,10 +137,21 @@ class TextBlock(BaseModel):
     text: str
 
 
+class ImageURL(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    url: str = Field(pattern=r"^data:image/png;base64,")
+
+
+class ImageBlock(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    type: Literal["image_url"]
+    image_url: ImageURL
+
+
 class Message(BaseModel):
     model_config = ConfigDict(extra="forbid")
     role: Literal["system", "user", "assistant"]
-    content: str | list[TextBlock]
+    content: str | list[TextBlock | ImageBlock]
 
 
 class Completion(BaseModel):
@@ -138,6 +161,35 @@ class Completion(BaseModel):
     messages: list[Message] = Field(min_length=1)
     max_tokens: int | None = Field(default=None, gt=0)
     stream_options: dict | None = None
+
+
+def _check_images(payload: Completion, run: ChatRun, pool: PersonalModelPool):
+    attachments = (run.context_manifest or {}).get("attachments", [])
+    remaining = [
+        (a["size_bytes"], a["sha256"]) for a in attachments if a["media_type"] == "image/png"
+    ]
+    if remaining:
+        require_vision(pool, run)
+    for message in payload.messages:
+        if isinstance(message.content, str):
+            continue
+        for block in message.content:
+            if not isinstance(block, ImageBlock):
+                continue
+            encoded = block.image_url.url.split(",", 1)[1]
+            if message.role != "user" or not any(
+                len(encoded) == 4 * ((n + 2) // 3) for n, _ in remaining
+            ):
+                raise invalid()
+            try:
+                raw = base64.b64decode(encoded, validate=True)
+                if base64.b64encode(raw).decode() != encoded:
+                    raise invalid()
+                remaining.remove((len(raw), hashlib.sha256(raw).hexdigest()))
+            except ValueError:
+                raise invalid() from None
+    if remaining:
+        raise invalid()
 
 
 def _chunks(connection, response, key, expires_at, recheck):
@@ -267,6 +319,7 @@ def completions(request: Request, project_id: str, run_id: str, payload: Complet
     url = _validate_approved_gateway(auth.metadata.get("base_url"), state.settings)
     pool = personal_models(state.engine, state.settings, actor=actor)
     _configuration(pool, project, run)
+    _check_images(payload, run, pool)
 
     def recheck():
         with factory() as db:

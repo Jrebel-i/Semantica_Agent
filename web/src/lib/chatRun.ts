@@ -9,6 +9,7 @@ export type Turn = Omit<StoredRun, 'events'> & {
   answer:string;
   release?:string;
   backend?:string;
+  mounted?:string[];
   tools:Map<string, Tool>;
   citations:Citation[];
   code?:string;
@@ -39,6 +40,19 @@ export function append(turn:Turn, sessionId:string, {event,data}:RunEvent):Turn 
   if (event==='session.ready' && seq===1) {
     if (typeof data.release_id==='string') next.release = data.release_id;
     if (typeof data.backend==='string') next.backend = data.backend;
+    next.mounted = [];
+    if (Array.isArray(data.attachments)) {
+      for (const file of data.attachments) {
+        if (typeof file?.filename==='string') next.mounted.push(file.filename);
+      }
+    }
+    if (Array.isArray(data.skills)) {
+      for (const skill of data.skills) {
+        if (typeof skill?.name==='string' && Number.isInteger(skill.version)) {
+          next.mounted.push(skill.name+' v'+skill.version);
+        }
+      }
+    }
   } else if (event==='message.delta' && typeof data.delta==='string') {
     next.answer += data.delta;
   } else if ((event==='tool.call' || event==='tool.result') && typeof call_id==='string') {

@@ -1,3 +1,4 @@
+import {draftPng, pngItem} from './chatFixtures';
 import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -16,17 +17,29 @@ function ok(data: unknown) {
   return new Response(JSON.stringify({ code: 'OK', message: 'success', request_id: 'req_chat', data }));
 }
 
-function start(chat: (url: URL, method: string, body: unknown) => Response | Promise<Response>) {
+type Handler = (url: URL, method: string, body: unknown) => Response | Promise<Response>;
+
+function start(chat:Handler, context?:Handler, bound=true) {
+  let pendingImage = false;
   let selected = ['text', 'vision'];
   window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, 'test.jwt.token');
   window.history.pushState({}, '', '/p/kb_gamma');
   vi.stubGlobal('fetch', vi.fn(async (path: string, options?: RequestInit) => {
+    if (path.includes('/attachments') || path.endsWith('/me/skills')) {
+      if (context) return context(new URL(path, window.location.origin),options?.method ?? 'GET',options?.body);
+      if (path.endsWith('/me/skills')) return ok({items: [], total: 0});
+      if (options?.method==='POST') {
+        pendingImage = true;
+        return ok(pngItem);
+      }
+      return ok({items:pendingImage?[pngItem]:[]});
+    }
     if (path.startsWith(root)) return chat(new URL(path, window.location.origin), options?.method ?? 'GET',
       options?.body ? JSON.parse(String(options.body)) : null);
     if (path.endsWith('/auth/session')) return ok({
       session_id: 'login', user: { user_id: 'u1', status: 'active', display_name: '成员', permissions },
       authorized_projects: projects.map(p => ({ ...p, effective_permissions: permissions })),
-      credential_status: { litellm_sk_bound: true, dtb_dev_key_bound: false },
+      credential_status: { litellm_sk_bound: bound, dtb_dev_key_bound: false },
     });
     if (path.endsWith('/projects')) return ok({ items: projects, total: 2 });
     if (path.endsWith('/me/agent-model-bindings') && options?.method === 'PUT') {
@@ -41,7 +54,6 @@ function start(chat: (url: URL, method: string, body: unknown) => Response | Pro
         ] },
       ] });
     }
-    if (path.endsWith('/me/skills')) return ok({items: [], total: 0});
     if (path.endsWith('/me/credentials')) return ok({litellm_sk_bound: true});
     return ok({ready: true, build_id: 'test'});
   }));
@@ -73,7 +85,7 @@ it('creates an empty knowledge session and preserves its draft and image through
   await user.click(screen.getByRole('button', { name: '创建会话' }));
   expect(await screen.findByRole('heading', {name:'口径'})).toBeVisible();
   expect(writes).toEqual([{project_id:'kb_gamma', title:'口径', agent_runner:'pi', model_id:'vision', thinking_level:'high'}]);
-  await user.upload(screen.getByLabelText('添加图片'), new File([''], 'draft.png', { type: 'image/png' }));
+  await user.upload(screen.getByLabelText('添加图片'), draftPng());
   await user.click(screen.getByRole('link',{name:'问数设置'}));
   await user.click(await screen.findByTestId('btn-settings-return-workbench'));
   expect(await screen.findByRole('heading', {name:'口径'})).toBeVisible();
@@ -193,7 +205,7 @@ it('keeps the saved default thinking level and requires a new choice after capab
   await screen.findByRole('heading', { name: '口径' });
   await user.selectOptions(screen.getByLabelText('问数模型'), 'vision');
   await user.type(screen.getByLabelText('问数草稿'), '草稿');
-  await user.upload(screen.getByLabelText('添加图片'), new File([''], 'draft.png', { type: 'image/png' }));
+  await user.upload(screen.getByLabelText('添加图片'), draftPng());
   expect(screen.getByLabelText('思考档位')).toHaveValue('low');
   await user.click(screen.getByRole('button', { name: '保存会话设置' }));
   await screen.findByText(/会话设置已保存/);
@@ -445,4 +457,283 @@ it('allows another question after reauthorization despite a past revoked run',as
   expect(await screen.findByText('本轮已中断，请重新提问。')).toBeVisible();
   await user.type(screen.getByLabelText('问数草稿'),'重新提问');
   expect(screen.getByRole('button',{name:'发送问题'})).toBeEnabled();
+});
+
+const note = {attachment_id:'att_note',filename:'note.txt',media_type:'text/plain',size_bytes:6};
+it('creates a session before uploading a draft and deletes just that attachment',async ()=>{
+  const writes:string[] = [];
+  let uploaded:File|null = null;
+  const user = start((url,method)=>{
+    if (method==='POST') writes.push(url.pathname);
+    return ok(method==='POST'?item:page);
+  },(url,method,body)=>{
+    if (method==='GET') return ok({items:[]});
+    writes.push([method,url.pathname,url.searchParams.get('project_id')].join(' '));
+    if (body instanceof FormData) uploaded = body.get('file') as File;
+    return ok(note);
+  });
+  await user.type(await screen.findByLabelText('问数草稿'),'查看说明');
+  await user.upload(screen.getByLabelText('添加附件'),new File(['说明'],'note.txt',{type:'text/plain'}));
+  expect(await screen.findByText('note.txt')).toBeVisible();
+  expect(uploaded).toMatchObject({name:'note.txt',size:6});
+  expect(screen.getByLabelText('问数草稿')).toHaveValue('查看说明');
+  await user.click(screen.getByRole('button',{name:'移除 note.txt'}));
+  expect(screen.queryByText('note.txt')).toBeNull();
+  expect(writes).toEqual([root,'POST '+root+'/s1/attachments kb_gamma','DELETE '+root+'/s1/attachments/att_note kb_gamma']);
+});
+
+const mySkill = {skill_id:'my_skill',name:'周报',version:3,enabled:true};
+it('restores pending files and only sends enabled personal skills and attachment ids once', async ()=>{
+  const posts:Record<string,unknown>[] = [];
+  const user = start((url,_,body)=>{
+    if (url.pathname===root) return ok(page);
+    if (url.pathname.endsWith('/messages')) {
+      posts.push(body as Record<string,unknown>);
+      const context = posts.length===1?{attachments:[note],skills:[{...mySkill,version:3}]}:{};
+      return stream([frame(1,'session.ready',{release_id:'release-old',...context}), frame(2,'run.completed')]);
+    }
+    return ok(item);
+  },url=>url.pathname.endsWith('/me/skills')?
+    ok({items:[mySkill,{...mySkill,skill_id:'disabled',name:'已停用技能',enabled:false}]}):ok({items:[note]}));
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  expect(await screen.findByText('note.txt')).toBeVisible();
+  expect(screen.queryByText('已停用技能')).toBeNull();
+  await user.click(screen.getByText(/本轮个人技能/));
+  await user.click(screen.getByRole('checkbox',{name:/周报/}));
+  const send = screen.getByRole('button',{name:'发送问题'});
+  await user.type(screen.getByLabelText('问数草稿'),'查看附件');
+  await user.click(send);
+  expect(await screen.findByText(/已挂载/)).toHaveTextContent('note.txt');
+  expect(screen.getByText(/已挂载/)).toHaveTextContent('周报 v3');
+  expect(screen.getByRole('checkbox',{name:/周报/})).not.toBeChecked();
+  expect(screen.queryByRole('button',{name:'移除 note.txt'})).toBeNull();
+  await user.type(screen.getByLabelText('问数草稿'),'独立问题');
+  await user.click(send);
+  expect(posts).toHaveLength(2);
+  expect(posts[0]).toMatchObject({attachments:['att_note'],active_personal_skill_ids:['my_skill']});
+  expect(posts[1].attachments ?? []).toEqual([]);
+  expect(posts[1].active_personal_skill_ids ?? []).toEqual([]);
+});
+
+it.each([
+  [[],0,'附件不能为空'],
+  [[],262145,'单个附件不能超过 256 KiB'],
+  [[{...note,size_bytes:262144},{...note,attachment_id:'b',size_bytes:262144}],1,'附件合计不能超过 512 KiB'],
+  [Array.from({length:5},(_,i)=>({...note,attachment_id:String(i)})),1,'最多选择 5 个附件'],
+] as const)('rejects excessive or empty uploads locally with %s (%i bytes)',async (items,size,message)=>{
+  let uploads = 0;
+  const user = start(url=>ok(url.pathname===root?page:item),(url,method)=>{
+    if (method==='POST') uploads++;
+    return ok({items:url.pathname.endsWith('/me/skills')?[]:items});
+  });
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await screen.findByRole('heading',{name:'口径'});
+  await user.upload(screen.getByLabelText('添加附件'),new File([new Uint8Array(size)],'data.txt'));
+  expect(screen.getByText(message)).toBeVisible();
+  expect(uploads).toBe(0);
+});
+
+it('hides pending file names and cancels attachment edits when access is revoked',async ()=>{
+  let finish!:(response:Response)=>void;
+  const wait = new Promise<Response>(resolve=>{finish=resolve;});
+  const user = start(url=>{
+    if (url.pathname===root) return ok(page);
+    if (url.pathname.endsWith('/events')) return wait;
+    return ok({...item,runs:[active]});
+  },url=>ok({items:url.pathname.endsWith('/me/skills')?[]:[note]}));
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  expect(await screen.findByText('note.txt')).toBeVisible();
+  await act(async ()=>finish(new Response('',{status:403})));
+  expect(await screen.findByText('已无权访问此会话。')).toBeVisible();
+  expect(screen.queryByText('note.txt')).toBeNull();
+  expect(screen.getByLabelText('添加附件')).toBeDisabled();
+});
+
+it('rejects late attachment results across projects without reusing the pending file',async ()=>{
+  let finish!:(response:Response)=>void;
+  const wait = new Promise<Response>(resolve=>{finish=resolve;});
+  const user = start(url=>ok(url.pathname===root?
+    url.searchParams.get('project_id')===project.project_id?page:{items:[],total:0}:item),
+    (_,method)=>method==='POST'?wait:ok({items:[]}));
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await screen.findByRole('heading',{name:'口径'});
+  await user.upload(screen.getByLabelText('添加附件'),new File(['说明'],'note.txt'));
+  const upload = vi.mocked(fetch).mock.calls.find(([,init])=>init?.body instanceof FormData);
+  expect(upload?.[1]?.signal?.aborted).toBe(false);
+  await user.click(screen.getByTestId('header-project-context'));
+  await user.click(screen.getByTestId('project-option-dw_alpha'));
+  await screen.findByLabelText('问数方言');
+  expect(upload?.[1]?.signal?.aborted).toBe(true);
+  await act(async ()=>finish(ok(note)));
+  expect(screen.queryByText('note.txt')).toBeNull();
+});
+
+it('fails closed on a rejected attachment listing and restores only after an authorized retry',async ()=>{
+  let reads = 0;
+  const user = start(url=>ok(url.pathname===root?page:item),url=>{
+    if (url.pathname.endsWith('/me/skills')) return ok({items:[]});
+    return ++reads===1?new Response('other.txt',{status:500}):ok({items:[note]});
+  });
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await screen.findByRole('heading',{name:'口径'});
+  await user.type(screen.getByLabelText('问数草稿'),'查看说明');
+  expect(screen.getByRole('button',{name:'发送问题'})).toBeDisabled();
+  expect(screen.queryByText('other.txt')).toBeNull();
+  await user.click(screen.getByRole('button',{name:'重新加载附件'}));
+  expect(await screen.findByText('note.txt')).toBeVisible();
+  expect(screen.getByRole('button',{name:'发送问题'})).toBeEnabled();
+});
+
+it.each(['CHAT_SKILL_NOT_FOUND','CHAT_ATTACHMENT_NOT_FOUND'])('allows correcting stale context after %s without losing the question', async code=>{
+  const user = start(url=>{
+    if (url.pathname===root) return ok(page);
+    if (url.pathname.endsWith('/messages')) {
+      return new Response(JSON.stringify({code,message:'sensitive',request_id:'req_denied'}),{status:404});
+    }
+    return ok(item);
+  },url=>ok({items:url.pathname.endsWith('/me/skills')?[mySkill]:[note]}));
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await screen.findByText('note.txt');
+  await user.click(screen.getByText(/本轮个人技能/));
+  await user.click(screen.getByRole('checkbox',{name:/周报/}));
+  await user.type(screen.getByLabelText('问数草稿'),'重新选择');
+  await user.click(screen.getByRole('button',{name:'发送问题'}));
+  expect(await screen.findByText(/请重新选择/)).toBeVisible();
+  expect(screen.getByLabelText('问数草稿')).toBeEnabled();
+  expect(screen.getByLabelText('问数草稿')).toHaveValue('重新选择');
+  expect(screen.queryByText('sensitive')).toBeNull();
+});
+
+it('limits personal skills to five and requires a new choice after a version change',async ()=>{
+  let version = 3;
+  const user = start(()=>ok(page),()=>ok({
+    items:Array.from({length:6},(_,i)=>({...mySkill,skill_id:'sk'+i,name:'周报'+i,version})),
+  }));
+  await user.type(await screen.findByLabelText('问数草稿'),'问题');
+  await user.click(await screen.findByText(/本轮个人技能/));
+  const choices = screen.getAllByRole('checkbox',{name:/周报/});
+  for (const choice of choices.slice(0,5)) await user.click(choice);
+  expect(choices[5]).toBeDisabled();
+  version++;
+  await user.click(screen.getByRole('link',{name:'问数设置'}));
+  await user.click(await screen.findByTestId('btn-settings-return-workbench'));
+  expect(await screen.findByText(/原选技能已变更/)).toBeVisible();
+  expect(screen.getByRole('button',{name:'发送问题'})).toBeDisabled();
+  await user.click(screen.getByRole('button',{name:'清空技能选择'}));
+  expect(screen.getByRole('button',{name:'发送问题'})).toBeEnabled();
+});
+
+it('does not expose or submit malformed file metadata after restoring a session',async ()=>{
+  const user = start(url=>ok(url.pathname===root?page:item),url=>ok({
+    items:url.pathname.endsWith('/me/skills')?[]:[{...note,filename:'bad.txt',size_bytes:262145}],
+  }));
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await screen.findByRole('heading',{name:'口径'});
+  await user.type(screen.getByLabelText('问数草稿'),'测试');
+  expect(screen.queryByText('bad.txt')).toBeNull();
+  expect(screen.getByRole('button',{name:'发送问题'})).toBeDisabled();
+  expect(screen.getByRole('button',{name:'重新加载附件'})).toBeEnabled();
+});
+
+it('allows removal of an unsent attachment even after unbinding the model credential',async ()=>{
+  const removals:string[] = [];
+  const user = start(url=>ok(url.pathname===root?page:item),(url,method)=>{
+    if (method==='DELETE') {
+      removals.push(url.pathname);
+      return ok(note);
+    }
+    return ok({items:url.pathname.endsWith('/me/skills')?[]:[note]});
+  },false);
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await screen.findByRole('button',{name:'移除 note.txt'}));
+  expect(removals).toEqual([root+'/s1/attachments/att_note']);
+  expect(screen.queryByText('note.txt')).toBeNull();
+  expect(screen.queryByRole('button',{name:'发送问题'})).toBeNull();
+});
+
+it('pins the selected skill version and reloads choices on a concurrent update',async ()=>{
+  let version = 3;
+  const posts:unknown[] = [];
+  const user = start((url,_,body)=>{
+    if (url.pathname===root) return ok(page);
+    if (url.pathname.endsWith('/messages')) {
+      posts.push(body);
+      version = 4;
+      return new Response(JSON.stringify({code:'CHAT_SKILL_CHANGED',message:'changed',request_id:'req'}),{status:409});
+    }
+    return ok(item);
+  },url=>ok({items:url.pathname.endsWith('/me/skills')?[{...mySkill,version}]:[]}));
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await screen.findByRole('heading',{name:'口径'});
+  await user.click(screen.getByText(/本轮个人技能/));
+  await user.click(screen.getByRole('checkbox',{name:/周报 v3/}));
+  await user.type(screen.getByLabelText('问数草稿'),'问题');
+  await user.click(screen.getByRole('button',{name:'发送问题'}));
+  expect(posts[0]).toMatchObject({active_personal_skill_ids:['my_skill'],active_personal_skill_versions:{my_skill:3}});
+  expect(await screen.findByText('个人技能版本已变更，请重新选择。')).toBeVisible();
+  expect(await screen.findByRole('checkbox',{name:/周报 v4/})).not.toBeChecked();
+  expect(screen.getByLabelText('问数草稿')).toHaveValue('问题');
+});
+
+it.each([true,false])('reconciles a send interrupted by switching sessions by request id (committed: %s)',async committed=>{
+  let finish!:(response:Response)=>void;
+  const wait = new Promise<Response>(resolve=>{finish=resolve;});
+  const posts:Record<string,unknown>[] = [];
+  const user = start((url,_,body)=>{
+    if (url.pathname===root) return ok(page);
+    if (url.pathname.endsWith('/messages')) {
+      posts.push(body as Record<string,unknown>);
+      if (posts.length===1) return wait;
+      return stream([...evidence,frame(5,'run.completed')]);
+    }
+    const previous = {...active,status:'completed',events:[...evidence,frame(5,'run.completed')],
+      client_request_id:committed?posts[0]?.client_request_id:'another-request'};
+    return ok({...item,runs:posts.length?[previous]:[]});
+  },url=>ok({items:url.pathname.endsWith('/me/skills')?[mySkill]:[]}));
+  const open = async ()=>{
+    await user.click(await screen.findByRole('button',{name:'口径'}));
+    await screen.findByRole('heading',{name:'口径'});
+  };
+  await open();
+  await user.click(screen.getByText(/本轮个人技能/));
+  await user.click(screen.getByRole('checkbox',{name:/周报/}));
+  await user.type(screen.getByLabelText('问数草稿'),active.content);
+  await user.click(screen.getByRole('button',{name:'发送问题'}));
+  await user.click(screen.getByRole('link',{name:'新建问数'}));
+  await open();
+  await act(async ()=>finish(stream([frame(1,'run.failed',{code:'ACCESS_REVOKED'})])));
+  expect(screen.getByText(/本轮个人技能/)).toHaveTextContent('已选 0/5');
+  expect(screen.getByLabelText('问数草稿')).toHaveValue(committed?'':active.content);
+  if (!committed) {
+    await user.click(screen.getByRole('button',{name:/重试上次发送/}));
+    expect(posts[1]).toEqual(posts[0]);
+  } else {
+    await user.type(screen.getByLabelText('问数草稿'),'下一轮');
+    await user.click(screen.getByRole('button',{name:'发送问题'}));
+    expect(posts[1].active_personal_skill_ids ?? []).toEqual([]);
+    expect(posts[1].client_request_id).not.toBe(posts[0].client_request_id);
+  }
+});
+
+it('does not discard edits made after a lost acknowledgement when the old request appears in history',async ()=>{
+  let requestId = '';
+  const user = start((url,_,body)=>{
+    if (url.pathname===root) return ok(page);
+    if (url.pathname.endsWith('/messages')) {
+      requestId = (body as {client_request_id:string}).client_request_id;
+      throw new Error('lost');
+    }
+    return ok({...item,runs:requestId?[{...active,status:'completed',client_request_id:requestId,
+      events:[...evidence,frame(5,'run.completed')]}]:[]});
+  });
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await screen.findByRole('heading',{name:'口径'});
+  await user.type(screen.getByLabelText('问数草稿'),active.content);
+  await user.click(screen.getByRole('button',{name:'发送问题'}));
+  await screen.findByText(/连接中断/);
+  await user.type(screen.getByLabelText('问数草稿'),'新草稿');
+  await user.click(screen.getByRole('link',{name:'新建问数'}));
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await screen.findByText('根据审定指标');
+  expect(screen.getByLabelText('问数草稿')).toHaveValue(active.content+'新草稿');
 });

@@ -110,3 +110,14 @@ def test_query_changes_cover_consumers_without_expanding_both_suites():
     assert plan.contract and plan.parallel
     assert "src/components/ChatSessionsFlow.test.tsx" in plan.web
     assert select_tests([root + "mcp/router.py", "web/src/App.tsx"]).all_web
+
+
+def test_chat_context_and_recovery_hooks_keep_targeted_parallel_checks():
+    for name in ("useAttachments.ts", "useChatRuns.ts", "ChatTranscript.tsx"):
+        plan = select_tests(["web/src/components/" + name, "web/contract/openapi.json"])
+        assert plan.parallel and not plan.all_web
+        assert {
+            "src/components/ChatSessionsFlow.test.tsx",
+            "src/lib/chatRun.test.ts",
+            "src/lib/sseParser.test.ts",
+        } <= plan.web

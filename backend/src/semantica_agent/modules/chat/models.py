@@ -54,8 +54,9 @@ class CreateChatSession(ChatConfiguration):
 class SendMessage(ChatConfiguration):
     client_request_id: str = Field(min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_-]+$")
     content: str = Field(min_length=1, max_length=512)
-    attachments: list[str] = Field(default_factory=list, max_length=0)
-    active_personal_skill_ids: list[str] = Field(default_factory=list, max_length=0)
+    attachments: list[str] = Field(default_factory=list, max_length=5)
+    active_personal_skill_versions: dict[str, int] | None = Field(default=None, max_length=5)
+    active_personal_skill_ids: list[str] = Field(default_factory=list, max_length=5)
 
 
 class StopMessage(BaseModel):
@@ -68,6 +69,7 @@ class RunEvent(BaseModel):
 
 
 class RunItem(BaseModel):
+    client_request_id: str | None = None
     run_id: str
     message_id: str
     content: str
@@ -118,6 +120,7 @@ class ChatRun(Base):
     dialect: Mapped[str | None] = mapped_column(String(16))
     mcp_hash: Mapped[str] = mapped_column(String(64))
     model_hash: Mapped[str] = mapped_column(String(64))
+    context_manifest: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     search_done: Mapped[bool] = mapped_column(default=False)
     status: Mapped[str] = mapped_column(String(16))
     seq: Mapped[int] = mapped_column(default=0)

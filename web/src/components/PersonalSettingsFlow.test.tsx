@@ -1,3 +1,4 @@
+import {draftPng, pngItem} from './chatFixtures';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -51,6 +52,7 @@ function versionAndReady(url: string) {
 describe('Personal Settings account, masked credentials, and Ask readiness', () => {
   beforeEach(() => {
     window.localStorage.clear();
+    window.sessionStorage.clear();
     window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, 'jwt_user_1');
   });
 
@@ -107,6 +109,11 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
         const url = String(input);
         const method = (init?.method || 'GET').toUpperCase();
 
+        if (url.includes('/api/v1/chat/sessions')) {
+          const data = url.includes('/attachments') ? method==='GET'?{items:[]}:pngItem :
+            method==='POST' ? {...JSON.parse(String(init?.body)),session_id:'s1',lifecycle:'active'} : {items:[],total:0};
+          return jsonResponse({code:'OK',request_id:'req_chat',message:'ok',data});
+        }
         const ok = () => jsonResponse({ code: 'OK', request_id: 'req_pool', message: 'ok', data: pool });
         const fail = () => jsonResponse({ code: 'FAILED', request_id: 'req_fail', message: 'failed' }, 502);
         if (url.endsWith('/api/v1/me/agent-model-bindings')) {
@@ -416,7 +423,7 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
     const user = userEvent.setup();
     render(<App />);
     await user.selectOptions(await screen.findByLabelText('思考档位'), 'high');
-    await user.upload(screen.getByLabelText('添加图片'), new File([''], 'draft.png', { type: 'image/png' }));
+    await user.upload(screen.getByLabelText('添加图片'), draftPng());
     await user.selectOptions(screen.getByLabelText('问数模型'), 'plain');
     expect(screen.getByLabelText('思考档位')).toBeDisabled();
     expect(screen.queryByRole('option', { name: 'high' })).toBeNull();

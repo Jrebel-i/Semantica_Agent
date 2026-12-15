@@ -18,6 +18,7 @@ function ChatTurn({turn,warehouse}: {turn:Turn; warehouse:boolean}) {
   const [open,setOpen] = useState(false);
   return <article className="space-y-3 border-t border-[var(--line)] pt-4 [overflow-wrap:anywhere]">
     <p className="ml-auto w-fit max-w-[90%] whitespace-pre-wrap rounded-2xl bg-[var(--tint)] px-4 py-2 text-[15px]">{turn.content}</p>
+    {!!turn.mounted?.length && <p className="text-[var(--muted)]">本轮已挂载 · {turn.mounted.join('、')}</p>}
     <details className="text-[var(--muted)]">
       <summary className="w-fit cursor-pointer rounded-full border border-[var(--line)] px-3 py-1">
         运行过程 · {turn.tools.size} 次工具调用
