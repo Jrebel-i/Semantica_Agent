@@ -101,6 +101,7 @@ def release_hold(
 
 
 # Unversioned active chat sessions cannot establish absence of a reader.
+# Evaluation sessions are single-turn and pin their exact release via chat_runs.
 # Require a live current release and ten strictly newer PG publications.
 _ELIGIBLE = text("""
     SELECT 1 FROM public.knowledge_builds b
@@ -133,7 +134,7 @@ _ELIGIBLE = text("""
        AND NOT EXISTS (SELECT FROM public.chat_runs
                         WHERE project_id=:pid AND release_id=:rid AND backend='postgresql')
        AND NOT EXISTS (SELECT FROM public.chat_sessions
-                        WHERE project_id=:pid AND lifecycle<>'archived')
+                        WHERE project_id=:pid AND lifecycle NOT IN ('archived','evaluation'))
        AND NOT EXISTS (SELECT FROM public.distillation_proposals
                         WHERE project_id=:pid AND build_job_id=b.job_id)
        AND NOT EXISTS (SELECT FROM public.zone_c_commit_runs

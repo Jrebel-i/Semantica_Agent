@@ -119,7 +119,7 @@ def _authorize(
         not chat
         or chat.owner_user_id != run.user_id
         or chat.project_id != project_id
-        or chat.lifecycle != "active"
+        or chat.lifecycle != ("evaluation" if run.is_evaluation else "active")
         or chat.model_id != run.model_id
         or chat.agent_runner != run.agent_runner
         or chat.thinking_level != run.thinking_level
@@ -130,6 +130,14 @@ def _authorize(
         raise _denied()
     actor = resolve_job_actor(db, user_id=run.user_id, job_id=run_id)
     require_permission(actor, "ask:chat", project_id=project_id)
+    if run.is_evaluation:
+        require_permission(actor, "eval:manage", project_id=project_id)
+        require_permission(actor, "personal:workspace")
+        credential = _credential(db, run.user_id)
+        if not credential or _binding_ref(credential) != (run.context_manifest or {}).get(
+            "binding"
+        ):
+            raise _denied()
     if (run.context_manifest or {}).get("skills"):
         require_permission(actor, "personal:workspace")
     return run, actor

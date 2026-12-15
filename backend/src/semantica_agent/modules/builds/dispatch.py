@@ -25,7 +25,13 @@ def dispatch(engine: Engine, settings: Settings):
             (BackgroundJob.kind == "s07_build") & BackgroundJob.job_id.in_(select(Build.job_id))
         )
         | BackgroundJob.kind.in_(
-            ("query.execute", "feedback.draft", "distillation.regenerate", "zone_c_commit")
+            (
+                "evaluation.case",
+                "query.execute",
+                "feedback.draft",
+                "distillation.regenerate",
+                "zone_c_commit",
+            )
         ),
     )
 

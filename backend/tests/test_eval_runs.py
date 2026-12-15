@@ -1,0 +1,269 @@
+from sqlalchemy import select
+from test_chat_runs import BODY, setup
+from test_chat_sessions import API, data
+from test_chat_sessions import chat as chat
+from test_eval_cases import URL
+from test_query_execution import card as card
+from test_zone_b_publication import warehouse as warehouse
+
+from semantica_agent.db.engine import create_session_factory
+from semantica_agent.modules.jobs.models import BackgroundJob
+from semantica_agent.modules.jobs.usecases import run_claimed_job
+
+ROOT = "/api/v1/eval/kb_gamma/runs"
+START = dict(agent_runner="pi", model_id=BODY["model_id"], client_request_id="one")
+
+
+def approve(client, gold, path=URL):
+    (row,) = data(client.post(path, json=dict(preview=False, items=[gold])))["items"]
+    return data(
+        client.put(path + "/" + row["case_id"], json=dict(expected_revision=1, action="approve"))
+    )
+
+
+def process(client):
+    state = client.app.state
+    with create_session_factory(state.engine)() as db:
+        job = db.scalars(
+            select(BackgroundJob).where(
+                BackgroundJob.kind == "evaluation.case", BackgroundJob.state == "pending_dispatch"
+            )
+        ).one()
+    return run_claimed_job(state.engine, job.job_id, settings=state.settings)
+
+
+def test_freeze_history_and_exclusion(chat, monkeypatch):
+    client, pi, _ = setup(chat)
+    assert client.post(ROOT, json=START).status_code == 422
+    from test_retrieval import search
+
+    debug = search(client, url="/api/v1/retrieval/kb_gamma/debug-search")
+    ref = debug["hits"][0]["source"].split("@")[0]
+    case = approve(
+        client,
+        dict(question="订单口径", expected_answer="已出票且非测试单。", references=[ref, "absent"]),
+    )
+    before = data(client.get(API, params=dict(project_id="kb_gamma")))
+    result = data(client.post(ROOT, json=START))
+    rid = result["run_id"]
+    assert data(client.post(ROOT, json=START))["run_id"] == rid
+    assert result["total"] == result["unfinished"] == 1
+    assert (
+        client.post(
+            ROOT, json=dict(START, case_ids=["foreign"], client_request_id="two")
+        ).status_code
+        == 422
+    )
+    assert client.get(ROOT.replace("kb_gamma", "dw_alpha") + "/" + rid).status_code == 404
+    data(
+        client.put(
+            URL + "/" + case["case_id"],
+            json=dict(expected_revision=case["revision"], action="disable"),
+        )
+    )
+    from semantica_agent.modules.chat import sandbox
+
+    monkeypatch.setattr(sandbox, "for_gateway", lambda *a, **kw: pi)
+    from semantica_agent.modules.builds import dispatch
+
+    queued = []
+    monkeypatch.setattr(dispatch, "dispatch_job_via_celery", lambda _, jid: queued.append(jid))
+    state = client.app.state
+    dispatch.dispatch(state.engine, state.settings)
+    dispatch.dispatch(state.engine, state.settings)
+    (job,) = queued
+    assert run_claimed_job(state.engine, job, settings=state.settings) == "succeeded"
+    report = data(client.get(ROOT + "/" + rid))
+    (item,) = report["items"]
+    assert item["status"] == "completed", item
+    assert item["answer_ok"] and item["missing_refs"] == ["absent"]
+    assert item["revision"] == case["revision"] and report["release_id"] == debug["release_id"]
+    assert report["recall"] == {"denominator": 1, "value": 0.5}
+    assert report["consistency"] == report["clarification"] == {"denominator": 0, "value": None}
+    assert len(pi.requests) == 1 and pi.requests[0].question == "订单口径"
+    assert data(client.get(ROOT))["items"][0]["run_id"] == rid
+    assert data(client.get(API, params=dict(project_id="kb_gamma"))) == before
+    assert client.get(API + "/" + pi.requests[0].session_id).status_code == 404
+
+
+def test_failed_inference_retry_preserves_batch(chat, monkeypatch):
+    from semantica_agent.modules.chat import sandbox
+
+    client, pi, _ = setup(chat)
+    case = approve(client, dict(question="订单口径", references=["absent"]))
+    url = ROOT + "/" + data(client.post(ROOT, json=START))["run_id"]
+    retry = url + "/cases/" + case["case_id"] + "/retry"
+    monkeypatch.setattr(sandbox, "for_gateway", lambda *a, **kw: None)
+    process(client)
+    failed = data(client.get(url))
+    assert failed["failed"] == 1 and failed["recall"]["value"] == 0
+    monkeypatch.setattr(sandbox, "for_gateway", lambda *a, **kw: pi)
+    assert data(client.post(retry))["unfinished"] == 1
+    assert client.post(retry).status_code == 409
+    assert process(client) == "succeeded"
+    assert data(client.get(url))["items"][0]["status"] == "completed"
+
+
+def test_warehouse_pair_through_outbox(card, monkeypatch):
+    import secrets
+
+    from test_query_mapping import PERIOD, SALES
+    from test_query_sample import KEY
+
+    from semantica_agent.modules.chat import sandbox
+    from semantica_agent.modules.query import worker
+    from semantica_agent.modules.query.execution import Execution
+    from semantica_agent.modules.warehouse.gateway import PollQueryResult, SubmitQueryResult
+
+    client, _, _, factory = card
+    ratio = "ROUND(100.0*SUM(refund_ticket_cnt)/NULLIF(SUM(issue_ticket_cnt),0),2)"
+    sql = f"SELECT {ratio} AS rate FROM {SALES} WHERE {PERIOD}"
+    state = client.app.state
+    gateway = state.dtb_gateway_client
+    calls = []
+
+    def submit(**kw):
+        calls.append(kw["sql"])
+        return SubmitQueryResult(query_key=str(len(calls)))
+
+    gateway.submit_personal_query = submit
+    gateway.poll_query_result = lambda **kw: PollQueryResult(
+        completed=True,
+        progress=1,
+        total_count=1,
+        columns=["rate"],
+        rows=[{"rate": None if "LIMIT 10" in calls[int(kw["query_key"]) - 1] else 0}],
+    )
+    monkeypatch.setattr(worker, "HttpDtbGatewayClient", lambda settings: gateway)
+    data(client.put(KEY, json=dict(dev_key=secrets.token_urlsafe(24))))
+
+    def stream(req):
+        yield {"type": "ready"}
+        yield {"type": "search"}
+        yield {"type": "sql", "sql": sql}
+        yield {"type": "completed"}
+
+    state.chat_sandbox.stream = stream
+    monkeypatch.setattr(sandbox, "for_gateway", lambda *a, **kw: state.chat_sandbox)
+    root = ROOT.replace("kb_gamma", "proj_dw")
+    case = approve(
+        client,
+        dict(
+            question="当期退票张数率",
+            expected_answer="分母为零时留空",
+            dialect="Doris",
+            gold_sql=sql + " LIMIT 10",
+            comparison=dict(columns=["rate"], ordered=True, tolerance=0),
+        ),
+        root.replace("/runs", "/cases"),
+    )
+    from test_eval_queries import isolate
+
+    from semantica_agent.modules.chat.models import ChatRun
+
+    for version in (None, "unbound", "dataset1"):
+        if version == "dataset1":
+            with factory() as db:
+                isolate(state.settings, db.scalar(select(ChatRun.user_id)), monkeypatch)
+        monkeypatch.setattr(state.settings, "evaluation_data_version", version)
+        url = (
+            root
+            + "/"
+            + data(client.post(root, json=dict(START, client_request_id=version or "none")))[
+                "run_id"
+            ]
+        )
+        assert process(client) == "succeeded"
+        report = data(client.get(url))
+        item = report["items"][0]
+        assert item["status"] == (
+            "pending_confirmation" if version == "dataset1" else "unauthorized"
+        ), str(item)
+        assert report["unauthorized"] == 1 and not calls
+    action = url + "/cases/" + case["case_id"]
+    assert client.post(action + "/confirm", json=dict(token="invalid")).status_code == 409
+    body = dict(token=item["query"]["token"])
+    for _ in range(2):
+        assert data(client.post(action + "/confirm", json=body))["items"][0]["status"] == "querying"
+    with factory() as db:
+        jobs = db.scalars(select(Execution.job_id)).all()
+    assert len(jobs) == 2
+    for job in jobs:
+        assert run_claimed_job(state.engine, job, settings=state.settings) == "succeeded"
+    assert process(client) == "succeeded"
+    final = data(client.get(url))
+    assert final["release_id"] == report["release_id"]
+    assert final["items"][0]["result_ok"] is False
+    assert final["consistency"] == dict(denominator=1, value=0)
+    assert client.post(action + "/retry").status_code == 409
+    assert len(calls) == 2
+
+
+def test_promoted_ticket_not_in_evaluation_and_two_pinned_releases(chat, monkeypatch):
+    from test_agent_runners_and_probes import _seed_user
+    from test_chat_runs import publish
+    from test_tickets import ROOT as tickets
+    from test_tickets import prepare
+
+    from semantica_agent.modules.chat import sandbox
+
+    client, _, vote = prepare(chat)
+    url = tickets + "/" + data(client.post(vote))["ticket_id"]
+    data(client.post(url + "/approve"))
+    key = data(client.post(url + "/promote-to-eval"))["case_id"]
+    data(client.put(URL + "/" + key, json=dict(expected_revision=1, action="approve")))
+    state = client.app.state
+    contexts = []
+
+    def stream(req):
+        yield {"type": "ready"}
+        contexts.append((yield {"type": "search"}))
+        yield {"type": "text", "text": "已出票"}
+        yield {"type": "completed"}
+
+    state.chat_sandbox.stream = stream
+    monkeypatch.setattr(sandbox, "for_gateway", lambda *a, **kw: state.chat_sandbox)
+    peer = _seed_user(chat[1], user_id="peer", username="peer", role_id="admin")
+    reports = []
+    for n in range(2):
+        if n:
+            publish(client, chat[1], "新版")
+        rid = data(client.post(ROOT, json=dict(START, client_request_id=str(n))))["run_id"]
+        assert process(client) == "succeeded"
+        path = ROOT + "/" + rid
+        assert client.get(path, headers=peer).status_code == 404
+        response = client.get(path)
+        assert response.headers["cache-control"] == "no-store"
+        reports.append(data(response))
+        assert reports[-1]["items"][0]["case_id"] == key
+    assert len(contexts) == 2 and all(not ctx["similar_tickets"] for ctx in contexts)
+    assert reports[0]["release_id"] != reports[1]["release_id"]
+    assert data(client.get(ROOT + "/" + reports[0]["run_id"])) == reports[0]
+
+
+def test_carrier_options_are_offered_before_answering(card, monkeypatch):
+    from semantica_agent.modules.chat import sandbox
+    from semantica_agent.modules.chat.models import ChatEvent
+    from semantica_agent.modules.query.execution import Execution
+
+    client, _, _, factory = card
+    with factory() as db:
+        prior = db.scalar(select(ChatEvent).where(ChatEvent.event == "hitl.clarification"))
+        titles = [o["title"] for o in prior.payload["options"]]
+    assert len(set(titles)) == 2
+    state = client.app.state
+    monkeypatch.setattr(sandbox, "for_gateway", lambda *a, **kw: state.chat_sandbox)
+    root = ROOT.replace("kb_gamma", "proj_dw")
+    approve(
+        client,
+        dict(
+            question="按承运人统计上月安卓端净销售额", references=["carrier"], clarifications=titles
+        ),
+        root.replace("/runs", "/cases"),
+    )
+    run = data(client.post(root, json=START))
+    assert process(client) == "succeeded"
+    report = data(client.get(root + "/" + run["run_id"]))
+    assert report["clarification"] == dict(denominator=1, value=1), report["items"]
+    with factory() as db:
+        assert db.scalar(select(Execution)) is None

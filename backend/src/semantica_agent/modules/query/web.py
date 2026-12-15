@@ -37,6 +37,7 @@ def revalidate(state, actor, sid, mid, payload, pid=None):
             plan = db.get(QueryPlan, web_slot(sid, mid), with_for_update=True)
             if (
                 not plan
+                or sid.startswith("eval_")
                 or (pid and pid != plan.project_id)
                 or (plan.user_id, plan.chat_session, plan.message_id)
                 != (

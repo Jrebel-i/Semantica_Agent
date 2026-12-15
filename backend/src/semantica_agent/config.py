@@ -134,6 +134,12 @@ class Settings(BaseSettings):
     infra_allowed_host_patterns: str = ""
     infra_health_stale_seconds: int = Field(default=600, ge=10, le=86400)
     model_capability_stale_seconds: int = Field(default=3600, ge=10, le=604800)
+    evaluation_user_id: str | None = Field(default=None, min_length=1, max_length=64)
+    evaluation_gateway_env: int | None = Field(default=None, ge=1, le=99)
+    evaluation_gateway_url: str | None = Field(default=None, min_length=1, max_length=512)
+    evaluation_data_version: str | None = Field(
+        default=None, min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_.-]+$"
+    )
     chat_sandbox: ChatSandboxSettings | None = None
     runner_verifier_url: str | None = Field(default=None, max_length=512)
     zone_a_snapshot_root: Path | None = None

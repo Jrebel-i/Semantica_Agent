@@ -16,6 +16,9 @@ from . import choices, clarifications, grants
 from .journal import append, find
 from .models import ChatRun, ChatSession
 
+MAPPING_UNAVAILABLE = "EVAL_MAPPING_UNAVAILABLE"
+JOIN_FANOUT = "EVAL_JOIN_FANOUT"
+
 
 def citations(state, ctx, data):
     anchors = {
@@ -137,6 +140,7 @@ def produce(state, req, kind, trace=None):
                 elapsed_ms=int((time.monotonic() - started) * 1000),
                 summary=f"命中 {len(refs)} 条证据。{notice}",
                 citations=refs,
+                **({"ranked_refs": ctx.ranked_refs} if is_evaluation else {}),
                 **call,
             )
             if (
@@ -145,6 +149,21 @@ def produce(state, req, kind, trace=None):
                 or (result["ambiguity_candidates"] and not decision.options)
             ):
                 if is_evaluation:
+                    # A missing source or ambiguous question is not a verified mapping refusal.
+                    if (
+                        kind == "warehouse"
+                        and decision.reason
+                        and (
+                            decision.reason
+                            in (
+                                "当前数据集缺少唯一有效的口径绑定，不能生成 SQL。",
+                                "缺少可验证的口径绑定。",
+                            )
+                            or decision.reason.endswith("已隔离，不能生成 SQL。")
+                        )
+                    ):
+                        emit("run.failed", code=MAPPING_UNAVAILABLE)
+                        return
                     error = "EVIDENCE_INSUFFICIENT"
                     raise ValueError
                 stream.close()
@@ -219,6 +238,19 @@ def produce(state, req, kind, trace=None):
                     with trace.tool("validate_sql") if trace else nullcontext():
                         checked = evaluate(state, plan, frame["sql"], dialect)
                         if not checked["valid"]:
+                            # Only credit a specific S09 rejection, never a generic parser
+                            # failure, missing JOIN proof or an earlier partial answer.
+                            if (
+                                is_evaluation
+                                and not length
+                                and checked["errors"]
+                                in (
+                                    ["fanout_grain_check · 右侧度量可能重复，请按公共键预聚合"],
+                                    ["fanout_grain_check · 跨事实表请在两端先按完整公共键聚合"],
+                                )
+                            ):
+                                emit("run.failed", code=JOIN_FANOUT)
+                                return
                             raise ValueError
                     with factory.begin() as db:
                         run = authorized(db)

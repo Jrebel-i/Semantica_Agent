@@ -257,3 +257,13 @@ def test_turn_tool_parity_and_sdk():
         "tests/test_mcp_validation_parity.py",
     } <= plan.backend
     assert "tests/test_mcp_sdk.py" in select_tests(["backend/tests/mcp_sdk_client.py"]).backend
+
+
+def test_evaluation_runs_cover_dispatch_confirmation_and_report():
+    plan = select_tests([
+        "backend/src/semantica_agent/modules/evaluation/run_worker.py",
+        "web/src/components/EvaluationReport.tsx",
+    ])
+    assert {"tests/test_eval_runs.py", "tests/test_eval_queries.py", "tests/test_jobs.py",
+            "tests/test_query_worker.py", "tests/test_pg_retention.py"} <= plan.backend
+    assert "src/components/EvaluationFlow.test.tsx" in plan.web

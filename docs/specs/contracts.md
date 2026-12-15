@@ -1,6 +1,6 @@
 # 路由与验收归属
 
-基于[契约 §2–3](../../init/Semantica%20Api%20And%20Mcp%20Contracts.md)的分工快照。REST 路径均省略 `/api/v1`，基线 88 条，含本表扩展共 111 条，含流式与文件响应。每条只指定一个对外入口负责人，跨模块业务写入交数据所有者。建议新增的操作见[总览](README.md)，不计入本表。S01 和 S14 负责工程与部署，不新增业务路由。
+基于[契约 §2–3](../../init/Semantica%20Api%20And%20Mcp%20Contracts.md)的分工快照。REST 路径均省略 `/api/v1`，基线 88 条，含本表扩展共 114 条，含流式与文件响应。每条只指定一个对外入口负责人，跨模块业务写入交数据所有者。建议新增的操作见[总览](README.md)，不计入本表。S01 和 S14 负责工程与部署，不新增业务路由。
 
 [快照差异](../snapshot-alignment.md)沿用 S05 的批次信息、S07 的构建读视图和 S11 的修订记录。BZoneDiffReport 是内部协作契约，S08 和 S09 共享查询准入与禁用判定。
 
@@ -226,7 +226,7 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 
 执行与审校要求 `distill:manage`。从业务文档选择范围、主动发起迁移或打开原文还核对 `knowledge:assets` 与来源授权。无权时不泄露名称、路径和计数。每次请求及恢复复查当前权限，归档项目禁写。A → C 用独立任务来源标识，接入现有队列时显式扩展来源校验及筛选，保持原四个通道。
 
-## [S12](12-evaluation.md) · 11 项
+## [S12](12-evaluation.md) · 14 项
 
 | 方法 | 路径 | 入口权限 |
 | --- | --- | --- |
@@ -234,8 +234,11 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 | GET | `/eval/{project_id}/cases` | `eval:manage` |
 | POST | `/eval/{project_id}/cases` | `eval:manage` |
 | PUT | `/eval/{project_id}/cases/{case_id}` | `eval:manage` |
+| GET | `/eval/{project_id}/runs` | `eval:manage` |
 | POST | `/eval/{project_id}/runs` | `eval:manage` |
 | GET | `/eval/{project_id}/runs/{run_id}` | `eval:manage` |
+| POST | `/eval/{project_id}/runs/{run_id}/cases/{case_id}/confirm` | `eval:manage` 和 `ask:chat` |
+| POST | `/eval/{project_id}/runs/{run_id}/cases/{case_id}/retry` | `eval:manage` 和 `ask:chat` |
 | GET | `/tickets/{project_id}` | `eval:manage` |
 | POST | `/tickets/{project_id}/{ticket_id}/approve` | `eval:manage` |
 | POST | `/tickets/{project_id}/{ticket_id}/send-to-evolution` | `eval:manage` 和 `distill:manage` |

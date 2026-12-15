@@ -170,7 +170,7 @@ class _RequestContext:
             if message["type"] == "http.response.start":
                 status = message["status"]
                 headers = MutableHeaders(scope=message)
-                if scope["path"].startswith("/api/v1/chat/"):
+                if scope["path"].startswith(("/api/v1/chat/", "/api/v1/eval/")):
                     headers["Cache-Control"] = "no-store"
                 headers[HEADER_REQUEST_ID] = request_id
                 headers[HEADER_BUILD_ID] = request.app.state.build_id

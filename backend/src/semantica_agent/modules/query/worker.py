@@ -111,7 +111,7 @@ def _submit(state, job, client, plan):
     with _locked(state.engine, job) as (db, row):
         if row.status != "queued" or row.query_key:
             raise _LeaseLost
-        plans.verify_submission(db, state.settings, active_plan(db, row))
+        plans.verify_submission(db, state.settings, active_plan(db, row, state.settings))
         key = _credential(state, row)
         sql = row.validation["sql"]
         source = {"doris": "doris_ai", "presto": "presto"}[row.validation["dialect"].lower()]
@@ -142,7 +142,13 @@ def _submit(state, job, client, plan):
 
 
 def _authorize_poll(state, db, row):
-    plan = db.get(plans.QueryPlan, row.slot, with_for_update=True)
+    plan = db.get(plans.QueryPlan, row.slot)
+    if plan and (plan.chat_session or "").startswith("eval_"):
+        plans.verify_submission(
+            db, state.settings, active_plan(db, row, state.settings, polling=True)
+        )
+        return _credential(state, row)
+    plan = db.get(plans.QueryPlan, row.slot, with_for_update=True, populate_existing=True)
     if not plan or (plan.user_id, plan.project_id) != (row.user_id, row.project_id):
         raise plans.stale()
     plans.require_active(db, plan)
@@ -259,7 +265,7 @@ def _run(state, job):
             return _finish(db, row, "unknown", "QUERY_SUBMIT_UNKNOWN")
         if row.status not in {"queued", "polling"}:
             return _outcome(row)
-        plan = active_plan(db, row) if row.status == "queued" else None
+        plan = active_plan(db, row, state.settings) if row.status == "queued" else None
     age = max(0, (_utc_now() - _as_utc(row.created_at)).total_seconds())
     state.deadline = time.monotonic() + state.settings.dtb_pull_deadline_seconds - age
     _remaining(state, job)

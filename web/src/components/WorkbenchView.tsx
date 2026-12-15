@@ -1,5 +1,5 @@
 import { AuditPanel } from './AuditPanel';
-import {CasePanel} from './CasePanel';
+import {EvaluationPanel} from './EvaluationPanel';
 import {TicketPanel} from './TicketPanel';
 import {
   CheckCircle2,
@@ -121,7 +121,9 @@ export function WorkbenchView({
   const draftScope = JSON.stringify([session?.user.user_id, session?.session_id, route.projectId]);
   const hasKey = !!session?.credential_status?.litellm_sk_bound;
   const canLoadModels = hasViewAccess && !route.isUnknownPath &&
-    (route.view === 'settings' || (route.view === 'ask' && hasKey)) &&
+    (route.view === 'settings' || (route.view === 'ask' && hasKey) ||
+      (route.view === 'evaluation' && hasKey && activeProjectStatus==='active' &&
+        hasAnyPermission(session,['ask:chat'],route.projectId))) &&
     canAccessView(session, 'settings', route.projectId);
   const modelScope = canLoadModels ? JSON.stringify([
     draftScope, hasKey, session?.credential_status?.litellm_sk_masked, session?.credential_status?.litellm_base_url,
@@ -316,7 +318,9 @@ export function WorkbenchView({
         </section>
       ) : route.view === 'evaluation' ? (
         activeProject && session && activeProject.project_id === route.projectId ? (
-          <CasePanel project={activeProject} key={draftScope} onUnauthorized={onUnauthorized} />
+          <EvaluationPanel project={activeProject} key={draftScope} onUnauthorized={onUnauthorized} models={models}
+            ask={hasAnyPermission(session,['ask:chat'],activeProject.project_id)} workspace={canAccessView(session,'settings',activeProject.project_id)} hasKey={hasKey}
+            bound={!!session?.credential_status?.dtb_dev_key_bound}/>
         ) : <p>请选择项目查看评测题库。</p>
       ) : route.view === 'tickets' ? (
         activeProject && session && activeProject.project_id === route.projectId ? (

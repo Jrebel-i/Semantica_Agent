@@ -8,7 +8,7 @@ import {AccessibleModal} from './AccessibleModal';
 
 type Item=components['schemas']['CaseItem'];
 type Page=components['schemas']['PaginatedData_CaseItem_'];
-type Props={project:components['schemas']['ProjectItem'];onUnauthorized?:ApiRequestOptions['onUnauthorized']};
+type Props={selection?:{ids:string[];change:(ids:string[])=>void};project:components['schemas']['ProjectItem'];onUnauthorized?:ApiRequestOptions['onUnauthorized']};
 type Action='approve'|'disable'|'enable'|'edit';
 const labels={pending_review:'待审未启用',approved:'已启用',disabled:'已停用'};
 const control='rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 disabled:opacity-50';
@@ -18,7 +18,7 @@ export function CasePanel(props:Props){
   return <CaseList key={props.project.project_id} {...props}/>;
 }
 
-function CaseList({project,onUnauthorized}:Props){
+function CaseList({project,onUnauthorized,selection}:Props){
   const base='/api/v1/eval/'+encodeURIComponent(project.project_id)+'/cases';
   const writable=project.status==='active';
   const warehouse=project.type==='warehouse';
@@ -104,6 +104,7 @@ function CaseList({project,onUnauthorized}:Props){
     if(!result.ok || !row || row.project_id!==project.project_id || row.case_id!==item.case_id || row.revision<=item.revision){
       return setProblem('操作未确认，请刷新题库核对。');
     }
+    selection?.change(selection.ids.filter(id=>id!==row.case_id));
     setEditing(false);
     // A changed question may leave the search, and updated_at determines page order.
     if(query.status || query.keyword || (page && page.total_pages>1)){
@@ -150,14 +151,19 @@ function CaseList({project,onUnauthorized}:Props){
     {!item && problem && <p role="alert">{problem}</p>}
     {page && <>
       {!page.items.length && <p role="status">没有符合条件的题目。</p>}
-      {page.items.map(row=><button key={row.case_id} className="flex w-full flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-4 text-left hover:bg-[var(--hover)]"
+      {page.items.map(row=><div key={row.case_id} className="flex items-center gap-3">
+        {selection && row.status==='approved' && <input className="size-4 shrink-0 accent-[var(--primary)]" type="checkbox"
+          aria-label={'选择 '+row.case_id} checked={selection.ids.includes(row.case_id)}
+          disabled={selection.ids.length>=100 && !selection.ids.includes(row.case_id)}
+          onChange={e=>selection.change(e.target.checked?[...selection.ids,row.case_id]:selection.ids.filter(id=>id!==row.case_id))}/>}
+        <button className="flex w-full flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-4 text-left hover:bg-[var(--hover)]"
         onClick={()=>{setItem(row);setNotice('');}}>
         <span className="min-w-0">
           <span className="text-xs text-[var(--muted)]">{row.case_id} · 修订 {row.revision} · {row.ticket_id?'工单 '+row.ticket_id:'人工录入'}</span>
           <strong className="mt-1 block text-[15px]">{row.gold.question}</strong>
         </span>
         <span className="text-[var(--accent)]">{labels[row.status]} ›</span>
-      </button>)}
+      </button></div>)}
       <div className="flex flex-wrap items-center gap-3 text-xs">
         共 {page.total} 题{page.total_pages>0 && ' · 第 '+page.page+' / '+page.total_pages+' 页'}
         <button className={control} disabled={page.page<=1} onClick={()=>setQuery({...query,page:String(page.page-1)})}>上一页</button>

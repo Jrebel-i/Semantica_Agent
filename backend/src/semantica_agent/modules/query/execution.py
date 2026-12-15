@@ -22,7 +22,7 @@ from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import _as_utc, _record_audit, _utc_now
 from semantica_agent.modules.jobs.usecases import SubmitJobInput, submit_job_in_session
 
-from .plans import QueryPlan, recheck, require_active, stale, web_slot
+from .plans import QueryPlan, evaluation_run, recheck, require_active, stale, web_slot
 from .web import ValidationResult
 
 
@@ -206,7 +206,13 @@ def _view(settings, row):
 
 def _owned_plan(db, uid, slot, pid=None, *, lock=False):
     plan = db.get(QueryPlan, slot, with_for_update=lock)
-    if not plan or plan.user_id != uid or not plan.chat_session or (pid and pid != plan.project_id):
+    if (
+        not plan
+        or plan.user_id != uid
+        or not plan.chat_session
+        or plan.chat_session.startswith("eval_")
+        or (pid and pid != plan.project_id)
+    ):
         raise AppError(status_code=404, code="QUERY_MESSAGE_NOT_FOUND", message="查询消息不存在")
     run = db.scalar(
         select(ChatRun).where(
@@ -223,7 +229,39 @@ def _owned_plan(db, uid, slot, pid=None, *, lock=False):
     return plan
 
 
-def active_plan(db, row):
+def evaluation_target(settings, uid):
+    if (
+        not settings
+        or not settings.evaluation_data_version
+        or settings.evaluation_user_id != uid
+        or settings.evaluation_gateway_url != settings.dtb_gateway_base_url
+        or settings.evaluation_gateway_env != settings.dtb_gateway_env
+    ):
+        return None
+    return digest(f"{uid}|{settings.dtb_gateway_base_url}|{settings.dtb_gateway_env}")
+
+
+def require_evaluation(db, settings, plan):
+    run = evaluation_run(db, plan)
+    version = getattr(settings, "evaluation_data_version", None)
+    if (
+        not version
+        or not (target := evaluation_target(settings, run.user_id))
+        or (run.context_manifest or {}).get("evaluation_target") != target
+        or not version.strip()
+        or (run.context_manifest or {}).get("evaluation_data_version") != version
+        or run.status != "completed"
+        or not plan.validation
+        or plan.validation["dialect"] != run.dialect
+        or plan.validation["release_id"] != run.release_id
+        or plan.validation["sha256"] != digest(plan.validation["sql"])
+        or plan.validation["selected_refs"] != plan.selected_refs
+    ):
+        raise stale()
+    return run
+
+
+def active_plan(db, row, settings=None, *, polling=False):
     from semantica_agent.modules.projects.models import Project
 
     db.get(Project, row.project_id, with_for_update=True)
@@ -232,6 +270,14 @@ def active_plan(db, row):
         from .cli_plans import check_grant
 
         check_grant(db, plan, row)
+    elif plan and (plan.chat_session or "").startswith("eval_"):
+        run = require_evaluation(db, settings, plan)
+        if (row.user_id, row.project_id, row.release_id) != (
+            run.user_id,
+            run.project_id,
+            run.release_id,
+        ):
+            raise stale()
     else:
         plan = _owned_plan(db, row.user_id, row.slot, row.project_id, lock=True)
     require_active(db, plan)
@@ -239,7 +285,7 @@ def active_plan(db, row):
         not plan.validation
         or plan.validation != row.validation
         or plan.validation["version"] != row.version
-        or plan.validation["expires_at"] <= _utc_now().timestamp()
+        or (not polling and plan.validation["expires_at"] <= _utc_now().timestamp())
     ):
         raise stale()
     return plan
@@ -327,7 +373,7 @@ def confirm(state, actor, sid, mid, pid, payload):
         return _view(state.settings, enqueue(db, live, marker))
 
 
-def enqueue(db, plan, marker):
+def enqueue(db, plan, marker, *, evaluation_settings=None):
     uid = plan.user_id
     now = _utc_now()
     row = Execution(
@@ -344,7 +390,7 @@ def enqueue(db, plan, marker):
         created_at=now,
         updated_at=now,
     )
-    active_plan(db, row)
+    active_plan(db, row, evaluation_settings)
     job = submit_job_in_session(
         db,
         SubmitJobInput(

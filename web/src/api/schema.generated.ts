@@ -1384,6 +1384,75 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/eval/{project_id}/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** History */
+        get: operations["history_api_v1_eval__project_id__runs_get"];
+        put?: never;
+        /** Start */
+        post: operations["start_api_v1_eval__project_id__runs_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/eval/{project_id}/runs/{run_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Detail */
+        get: operations["detail_api_v1_eval__project_id__runs__run_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/eval/{project_id}/runs/{run_id}/cases/{case_id}/confirm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Confirm */
+        post: operations["confirm_api_v1_eval__project_id__runs__run_id__cases__case_id__confirm_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/eval/{project_id}/runs/{run_id}/cases/{case_id}/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Retry */
+        post: operations["retry_api_v1_eval__project_id__runs__run_id__cases__case_id__retry_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/iam/dingtalk-grants": {
         parameters: {
             query?: never;
@@ -3260,6 +3329,18 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[EvalReport] */
+        ApiEnvelope_EvalReport_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["EvalReport"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[FeedbackItem] */
         ApiEnvelope_FeedbackItem_: {
             /** Code */
@@ -3457,6 +3538,18 @@ export interface components {
             /** Code */
             code: string;
             data?: components["schemas"]["PaginatedData_ChatSessionItem_"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[PaginatedData[EvalSummary]] */
+        ApiEnvelope_PaginatedData_EvalSummary__: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["PaginatedData_EvalSummary_"] | null;
             /** Message */
             message: string;
             /** Request Id */
@@ -4803,6 +4896,11 @@ export interface components {
             /** Tolerance */
             tolerance: number;
         };
+        /** Confirm */
+        Confirm: {
+            /** Token */
+            token: string;
+        };
         /** ConfirmSnapshot */
         ConfirmSnapshot: {
             /** Manifest Sha256 */
@@ -6020,6 +6118,134 @@ export interface components {
             /** Sql */
             sql: string;
         };
+        /** EvalConfirmation */
+        EvalConfirmation: {
+            /** Candidate Sql */
+            candidate_sql: string;
+            /** Dialect */
+            dialect: string;
+            /** Expires At */
+            expires_at: string;
+            /** Gold Sql */
+            gold_sql: string;
+            /** Token */
+            token: string;
+        };
+        /** EvalMetric */
+        EvalMetric: {
+            /** Denominator */
+            denominator: number;
+            /** Value */
+            value: number | null;
+        };
+        /** EvalReport */
+        EvalReport: {
+            /** Agent Runner */
+            agent_runner: string;
+            /** Backend */
+            backend: string;
+            clarification: components["schemas"]["EvalMetric"];
+            consistency: components["schemas"]["EvalMetric"];
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Data Version */
+            data_version: string;
+            /** Failed */
+            failed: number;
+            /** Items */
+            items: components["schemas"]["EvalResult"][];
+            /** K */
+            k: number;
+            /** Model Id */
+            model_id: string;
+            /** Project Id */
+            project_id: string;
+            recall: components["schemas"]["EvalMetric"];
+            /** Release Id */
+            release_id: string;
+            /** Run Id */
+            run_id: string;
+            /** Total */
+            total: number;
+            /** Unauthorized */
+            unauthorized: number;
+            /** Unfinished */
+            unfinished: number;
+        };
+        /** EvalResult */
+        EvalResult: {
+            /** Answer Ok */
+            answer_ok: boolean | null;
+            /** Case Id */
+            case_id: string;
+            /** Clarification Denominator */
+            clarification_denominator: number;
+            /** Clarification Ok */
+            clarification_ok: boolean | null;
+            /** Consistency Denominator */
+            consistency_denominator: number;
+            /** Error Code */
+            error_code: string | null;
+            /** Missing Choices */
+            missing_choices: string[];
+            /** Missing Refs */
+            missing_refs: string[];
+            query: components["schemas"]["EvalConfirmation"] | null;
+            /** Query Exec Ids */
+            query_exec_ids: string[];
+            /** Question */
+            question: string;
+            /** Recall */
+            recall: number | null;
+            /** Recall Denominator */
+            recall_denominator: number;
+            /** Result Ok */
+            result_ok: boolean | null;
+            /** Retryable */
+            retryable: boolean;
+            /** Revision */
+            revision: number;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "queued" | "running" | "failed" | "unauthorized" | "pending_confirmation" | "querying" | "completed";
+        };
+        /** EvalSummary */
+        EvalSummary: {
+            /** Agent Runner */
+            agent_runner: string;
+            /** Backend */
+            backend: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Data Version */
+            data_version: string;
+            /** Failed */
+            failed: number;
+            /** K */
+            k: number;
+            /** Model Id */
+            model_id: string;
+            /** Project Id */
+            project_id: string;
+            /** Release Id */
+            release_id: string;
+            /** Run Id */
+            run_id: string;
+            /** Total */
+            total: number;
+            /** Unauthorized */
+            unauthorized: number;
+            /** Unfinished */
+            unfinished: number;
+        };
         /**
          * EvidenceAnchorInput
          * @description Versioned evidence anchor frozen into an S11 proposal revision.
@@ -6882,6 +7108,19 @@ export interface components {
         PaginatedData_ChatSessionItem_: {
             /** Items */
             items: components["schemas"]["ChatSessionItem"][];
+            /** Page */
+            page: number;
+            /** Page Size */
+            page_size: number;
+            /** Total */
+            total: number;
+            /** Total Pages */
+            total_pages: number;
+        };
+        /** PaginatedData[EvalSummary] */
+        PaginatedData_EvalSummary_: {
+            /** Items */
+            items: components["schemas"]["EvalSummary"][];
             /** Page */
             page: number;
             /** Page Size */
@@ -8644,6 +8883,17 @@ export interface components {
             terms: string[];
             /** Version Id */
             version_id: string;
+        };
+        /** Start */
+        Start: {
+            /** Agent Runner */
+            agent_runner: string;
+            /** Case Ids */
+            case_ids?: string[] | null;
+            /** Client Request Id */
+            client_request_id: string;
+            /** Model Id */
+            model_id: string;
         };
         /** StopMessage */
         StopMessage: {
@@ -13547,6 +13797,177 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_CaseItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    history_api_v1_eval__project_id__runs_get: {
+        parameters: {
+            query?: {
+                page?: number;
+                page_size?: number;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_PaginatedData_EvalSummary__"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    start_api_v1_eval__project_id__runs_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Start"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_EvalReport_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    detail_api_v1_eval__project_id__runs__run_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_EvalReport_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    confirm_api_v1_eval__project_id__runs__run_id__cases__case_id__confirm_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                run_id: string;
+                case_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Confirm"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_EvalReport_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    retry_api_v1_eval__project_id__runs__run_id__cases__case_id__retry_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                run_id: string;
+                case_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_EvalReport_"];
                 };
             };
             /** @description Validation Error */

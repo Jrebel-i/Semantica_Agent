@@ -34,6 +34,7 @@ from semantica_agent.modules.documents.migrator import HttpPlatformDualModelClie
 from semantica_agent.modules.documents.router import router as documents_router
 from semantica_agent.modules.evaluation.case_router import router as case_router
 from semantica_agent.modules.evaluation.router import router as ticket_router
+from semantica_agent.modules.evaluation.run_router import router as evaluation_run_router
 from semantica_agent.modules.iam.dingtalk import HttpDingTalkClient
 from semantica_agent.modules.iam.router import router as iam_router
 from semantica_agent.modules.iam.usecases import ensure_builtin_roles
@@ -244,6 +245,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(scan_router)
     app.include_router(ticket_router)
     app.include_router(case_router)
+    app.include_router(evaluation_run_router)
     app.include_router(workspace_router)
     _register_api_and_mcp_fallbacks(app)
     _register_static_spa_routes(app, resolved_settings.static_dir)

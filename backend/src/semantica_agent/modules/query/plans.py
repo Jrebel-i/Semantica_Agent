@@ -65,6 +65,32 @@ def message_plan(chat, message_id, release_id, selected_refs):
     )
 
 
+def gold_slot(run_id):
+    return digest("eval-gold:" + run_id)
+
+
+def evaluation_run(db, plan):
+    """Only these two server-owned slots belong to an isolated evaluation question."""
+    run = db.scalar(
+        select(ChatRun).where(
+            ChatRun.message_id == plan.message_id,
+            ChatRun.session_id == plan.chat_session,
+            ChatRun.user_id == plan.user_id,
+            ChatRun.project_id == plan.project_id,
+            ChatRun.release_id == plan.release_id,
+            ChatRun.is_evaluation.is_(True),
+        )
+    )
+    if (
+        not run
+        or plan.mcp_session
+        or not run.session_id.startswith("eval_")
+        or plan.slot not in (web_slot(run.session_id, run.message_id), gold_slot(run.run_id))
+    ):
+        raise stale()
+    return run
+
+
 def require_active(db, plan):
     actor = resolve_job_actor(db, user_id=plan.user_id, job_id=plan.slot)
     require_permission(actor, "ask:chat", project_id=plan.project_id)
@@ -94,9 +120,15 @@ def require_active(db, plan):
             raise stale()
     else:
         chat = db.get(ChatSession, plan.chat_session)
+        evaluation = plan.chat_session.startswith("eval_")
+        if evaluation:
+            require_permission(actor, "eval:manage", project_id=plan.project_id)
+            run = evaluation_run(db, plan)
+            if run.status not in ("running", "completed"):
+                raise stale()
         if (
             not chat
-            or chat.lifecycle != "active"
+            or chat.lifecycle != ("evaluation" if evaluation else "active")
             or (chat.owner_user_id, chat.project_id) != (plan.user_id, plan.project_id)
         ):
             raise stale()

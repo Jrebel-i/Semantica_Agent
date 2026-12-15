@@ -117,6 +117,17 @@ def search(state, actor, context, args):
                 restricted = True
             else:
                 evidence[hit.ref] = dict(zone="C", file_path=path)
+    if getattr(context, "is_evaluation", False):
+        # Keep actual retrieval order, before grouping and any clarification supplements.
+        context.ranked_refs = [
+            chunks[h.ref]["doc_id"]
+            if h.zone == "A"
+            else nodes[h.ref]["payload"]["table_fqn"]
+            if h.zone == "B"
+            else h.ref
+            for h in hits
+            if h.zone in zones
+        ]
     if "C" in zones:
         data["ambiguity_candidates"] = ambiguities(
             query, nodes, view["evidence"], actor.project_type == "warehouse"

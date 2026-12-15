@@ -103,7 +103,9 @@ def _project(db: Session, actor: SessionData, pid: str, *, write=False):
 
 def _owned(db: Session, actor: SessionData, sid: str, pid: str | None, *, write=False):
     query = select(ChatSession).where(
-        ChatSession.session_id == sid, ChatSession.owner_user_id == actor.user.user_id
+        ChatSession.session_id == sid,
+        ChatSession.owner_user_id == actor.user.user_id,
+        ChatSession.lifecycle != "evaluation",
     )
     row = db.scalar(query.with_for_update() if write else query)
     if row is None or (pid is not None and row.project_id != pid):

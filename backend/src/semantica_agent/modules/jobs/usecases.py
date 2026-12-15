@@ -161,6 +161,7 @@ class JobExecutionOutcome:
 
 JobDispatcher = Callable[[str], bool | None]
 BUSINESS_KINDS = {
+    "evaluation.case",
     "distillation.regenerate",
     "query.execute",
     "feedback.draft",
@@ -584,6 +585,8 @@ def run_claimed_job(
 
     if row.kind in ("distillation.regenerate", "query.execute", "feedback.draft"):
         lease_seconds = max(lease_seconds, 120)
+    if row.kind == "evaluation.case":
+        lease_seconds = max(lease_seconds, 360)
     claimed = claim_job(engine, job_id, lease_seconds=lease_seconds, now=now_fn())
     if claimed is None:
         return "not_claimed"
@@ -619,9 +622,13 @@ def run_claimed_job(
             "zone_c_commit",
             "s07_build",
             "feedback.draft",
+            "evaluation.case",
         }:
-            detail = get_job_detail(engine, claimed.job_id)
-            committed = detail.state == "succeeded" and detail.attempt == claimed.attempt
+            with create_session_factory(engine)() as db:
+                detail = db.get(BackgroundJob, claimed.job_id)
+                committed = bool(
+                    detail and detail.state == "succeeded" and detail.attempt == claimed.attempt
+                )
         return "succeeded" if committed else "stale_lease_rejected"
 
     if outcome.status == "unknown_external":
@@ -823,7 +830,7 @@ def list_jobs(
     page_size: int = 10,
 ) -> PaginatedData[JobItem]:
     """List background jobs with server-side pagination and business effect counts."""
-    filters = [BackgroundJob.kind != "query.execute"]
+    filters = [BackgroundJob.kind.not_in(("query.execute", "evaluation.case"))]
     if project_id:
         filters.append(BackgroundJob.project_id == project_id)
     if state:
@@ -877,7 +884,7 @@ def get_job_detail(
     try:
         with session_factory() as session:
             row = session.scalar(select(BackgroundJob).where(BackgroundJob.job_id == job_id))
-            if row is None or row.kind == "query.execute":
+            if row is None or row.kind in ("query.execute", "evaluation.case"):
                 raise AppError(
                     status_code=404,
                     code="NOT_FOUND",

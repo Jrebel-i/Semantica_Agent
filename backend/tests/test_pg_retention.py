@@ -22,10 +22,10 @@ stores = store.stores
 pytestmark = store.pytestmark
 
 
-def _versions(stores):
+def _versions(stores, count=11):
     pid, _, reader, builder = stores
     versions = []
-    for index in range(11):
+    for index in range(count):
         data = store._build(stores, model=f"v{index}")
         write_candidate(builder, *data, lambda _: [[1, 0]])
         store._publish(stores, *data)
@@ -130,6 +130,51 @@ def test_unversioned_chat_active_build_and_historical_rollback_each_block_retire
             )
         )
     assert not retire()
+
+
+def test_evaluation_keeps_only_the_release_used_for_its_answer(stores):
+    from uuid import uuid4
+
+    from semantica_agent.modules.chat.models import ChatRun, ChatSession
+    from semantica_agent.modules.iam.usecases import _utc_now
+
+    pid, owner, reader, builder = stores
+    versions = _versions(stores, count=12)
+    held, unrelated = versions[0][1], versions[1][1]
+    now = _utc_now()
+    turn = uuid4().hex
+    chat = dict(session_id="eval_" + turn, project_id=pid, agent_runner="pi", model_id="test")
+    with Session(reader) as s, s.begin():
+        s.add(
+            ChatSession(
+                **chat, owner_user_id=owner, title="评测", lifecycle="evaluation", updated_at=now
+            )
+        )
+        s.flush()
+        s.add(
+            ChatRun(
+                **chat,
+                run_id=turn,
+                message_id=uuid4().hex,
+                is_evaluation=True,
+                user_id=owner,
+                login_session_id=uuid4().hex,
+                client_request_id=turn,
+                fingerprint=turn,
+                content="订单口径",
+                release_id=held,
+                backend="postgresql",
+                mcp_hash=uuid4().hex,
+                model_hash=uuid4().hex,
+                status="completed",
+                created_at=now,
+                expires_at=now,
+            )
+        )
+    age = timedelta(microseconds=1)
+    assert not retire_release(builder, owner, pid, held, retain_for=age)
+    assert retire_release(builder, owner, pid, unrelated, retain_for=age)
+    verify_release(reader, owner, pid, held, versions[0][2])
 
 
 def test_holder_permissions_and_cross_project_rejection(stores, sandbox_pg):

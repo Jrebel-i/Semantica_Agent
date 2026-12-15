@@ -39,6 +39,10 @@ def ready(engine: Engine, row: BackgroundJob, settings: Settings | None) -> bool
             from semantica_agent.modules.distillation import regeneration
 
             return regeneration.ready(session, row, payload)
+        if row.kind == "evaluation.case":
+            from semantica_agent.modules.evaluation.run_worker import ready as eval_ready
+
+            return eval_ready(session, row, payload)
         if row.kind == "query.execute":
             from semantica_agent.modules.query.execution import Execution
 
@@ -126,6 +130,10 @@ def execute(
         from semantica_agent.modules.distillation import regeneration
 
         return regeneration.execute(engine, settings, job)
+    if job.kind == "evaluation.case":
+        from semantica_agent.modules.evaluation.run_worker import execute as eval_execute
+
+        return eval_execute(engine, settings, job)
     if job.kind == "query.execute":
         from semantica_agent.modules.query.worker import execute as execute_query
 

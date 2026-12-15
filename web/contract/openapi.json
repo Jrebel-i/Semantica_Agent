@@ -1887,6 +1887,50 @@
         "title": "ApiEnvelope[DtbPullOverviewData]",
         "type": "object"
       },
+      "ApiEnvelope_EvalReport_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EvalReport"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[EvalReport]",
+        "type": "object"
+      },
       "ApiEnvelope_FeedbackItem_": {
         "properties": {
           "code": {
@@ -2633,6 +2677,50 @@
           "request_id"
         ],
         "title": "ApiEnvelope[PaginatedData[ChatSessionItem]]",
+        "type": "object"
+      },
+      "ApiEnvelope_PaginatedData_EvalSummary__": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PaginatedData_EvalSummary_"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[PaginatedData[EvalSummary]]",
         "type": "object"
       },
       "ApiEnvelope_PaginatedData_IamUserItem__": {
@@ -7165,6 +7253,22 @@
         "title": "Comparison",
         "type": "object"
       },
+      "Confirm": {
+        "additionalProperties": false,
+        "properties": {
+          "token": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Token",
+            "type": "string"
+          }
+        },
+        "required": [
+          "token"
+        ],
+        "title": "Confirm",
+        "type": "object"
+      },
       "ConfirmSnapshot": {
         "properties": {
           "manifest_sha256": {
@@ -10545,6 +10649,384 @@
         "title": "EditSQL",
         "type": "object"
       },
+      "EvalConfirmation": {
+        "properties": {
+          "candidate_sql": {
+            "title": "Candidate Sql",
+            "type": "string"
+          },
+          "dialect": {
+            "title": "Dialect",
+            "type": "string"
+          },
+          "expires_at": {
+            "title": "Expires At",
+            "type": "string"
+          },
+          "gold_sql": {
+            "title": "Gold Sql",
+            "type": "string"
+          },
+          "token": {
+            "title": "Token",
+            "type": "string"
+          }
+        },
+        "required": [
+          "candidate_sql",
+          "gold_sql",
+          "dialect",
+          "token",
+          "expires_at"
+        ],
+        "title": "EvalConfirmation",
+        "type": "object"
+      },
+      "EvalMetric": {
+        "properties": {
+          "denominator": {
+            "title": "Denominator",
+            "type": "integer"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Value"
+          }
+        },
+        "required": [
+          "value",
+          "denominator"
+        ],
+        "title": "EvalMetric",
+        "type": "object"
+      },
+      "EvalReport": {
+        "properties": {
+          "agent_runner": {
+            "title": "Agent Runner",
+            "type": "string"
+          },
+          "backend": {
+            "title": "Backend",
+            "type": "string"
+          },
+          "clarification": {
+            "$ref": "#/components/schemas/EvalMetric"
+          },
+          "consistency": {
+            "$ref": "#/components/schemas/EvalMetric"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "data_version": {
+            "title": "Data Version",
+            "type": "string"
+          },
+          "failed": {
+            "title": "Failed",
+            "type": "integer"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/EvalResult"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "k": {
+            "title": "K",
+            "type": "integer"
+          },
+          "model_id": {
+            "title": "Model Id",
+            "type": "string"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "recall": {
+            "$ref": "#/components/schemas/EvalMetric"
+          },
+          "release_id": {
+            "title": "Release Id",
+            "type": "string"
+          },
+          "run_id": {
+            "title": "Run Id",
+            "type": "string"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          },
+          "unauthorized": {
+            "title": "Unauthorized",
+            "type": "integer"
+          },
+          "unfinished": {
+            "title": "Unfinished",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "run_id",
+          "project_id",
+          "release_id",
+          "backend",
+          "data_version",
+          "agent_runner",
+          "model_id",
+          "created_at",
+          "k",
+          "total",
+          "failed",
+          "unfinished",
+          "unauthorized",
+          "items",
+          "recall",
+          "clarification",
+          "consistency"
+        ],
+        "title": "EvalReport",
+        "type": "object"
+      },
+      "EvalResult": {
+        "properties": {
+          "answer_ok": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Answer Ok"
+          },
+          "case_id": {
+            "title": "Case Id",
+            "type": "string"
+          },
+          "clarification_denominator": {
+            "title": "Clarification Denominator",
+            "type": "integer"
+          },
+          "clarification_ok": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Clarification Ok"
+          },
+          "consistency_denominator": {
+            "title": "Consistency Denominator",
+            "type": "integer"
+          },
+          "error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code"
+          },
+          "missing_choices": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Missing Choices",
+            "type": "array"
+          },
+          "missing_refs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Missing Refs",
+            "type": "array"
+          },
+          "query": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EvalConfirmation"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "query_exec_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Query Exec Ids",
+            "type": "array"
+          },
+          "question": {
+            "title": "Question",
+            "type": "string"
+          },
+          "recall": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Recall"
+          },
+          "recall_denominator": {
+            "title": "Recall Denominator",
+            "type": "integer"
+          },
+          "result_ok": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Result Ok"
+          },
+          "retryable": {
+            "title": "Retryable",
+            "type": "boolean"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "status": {
+            "enum": [
+              "queued",
+              "running",
+              "failed",
+              "unauthorized",
+              "pending_confirmation",
+              "querying",
+              "completed"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "case_id",
+          "revision",
+          "question",
+          "status",
+          "error_code",
+          "recall_denominator",
+          "clarification_denominator",
+          "consistency_denominator",
+          "recall",
+          "missing_refs",
+          "missing_choices",
+          "clarification_ok",
+          "answer_ok",
+          "result_ok",
+          "query",
+          "query_exec_ids",
+          "retryable"
+        ],
+        "title": "EvalResult",
+        "type": "object"
+      },
+      "EvalSummary": {
+        "properties": {
+          "agent_runner": {
+            "title": "Agent Runner",
+            "type": "string"
+          },
+          "backend": {
+            "title": "Backend",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "data_version": {
+            "title": "Data Version",
+            "type": "string"
+          },
+          "failed": {
+            "title": "Failed",
+            "type": "integer"
+          },
+          "k": {
+            "title": "K",
+            "type": "integer"
+          },
+          "model_id": {
+            "title": "Model Id",
+            "type": "string"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "release_id": {
+            "title": "Release Id",
+            "type": "string"
+          },
+          "run_id": {
+            "title": "Run Id",
+            "type": "string"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          },
+          "unauthorized": {
+            "title": "Unauthorized",
+            "type": "integer"
+          },
+          "unfinished": {
+            "title": "Unfinished",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "run_id",
+          "project_id",
+          "release_id",
+          "backend",
+          "data_version",
+          "agent_runner",
+          "model_id",
+          "created_at",
+          "k",
+          "total",
+          "failed",
+          "unfinished",
+          "unauthorized"
+        ],
+        "title": "EvalSummary",
+        "type": "object"
+      },
       "EvidenceAnchorInput": {
         "description": "Versioned evidence anchor frozen into an S11 proposal revision.",
         "properties": {
@@ -12878,6 +13360,42 @@
           "total_pages"
         ],
         "title": "PaginatedData[ChatSessionItem]",
+        "type": "object"
+      },
+      "PaginatedData_EvalSummary_": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/EvalSummary"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "page": {
+            "title": "Page",
+            "type": "integer"
+          },
+          "page_size": {
+            "title": "Page Size",
+            "type": "integer"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          },
+          "total_pages": {
+            "title": "Total Pages",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "page",
+          "page_size",
+          "total",
+          "total_pages"
+        ],
+        "title": "PaginatedData[EvalSummary]",
         "type": "object"
       },
       "PaginatedData_IamUserItem_": {
@@ -17561,6 +18079,51 @@
           "terms"
         ],
         "title": "SourceReview",
+        "type": "object"
+      },
+      "Start": {
+        "additionalProperties": false,
+        "properties": {
+          "agent_runner": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Agent Runner",
+            "type": "string"
+          },
+          "case_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 100,
+                "minItems": 1,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Case Ids"
+          },
+          "client_request_id": {
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "title": "Client Request Id",
+            "type": "string"
+          },
+          "model_id": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Model Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "agent_runner",
+          "model_id",
+          "client_request_id"
+        ],
+        "title": "Start",
         "type": "object"
       },
       "StopMessage": {
@@ -27914,6 +28477,303 @@
           }
         },
         "summary": "Change Case",
+        "tags": [
+          "evaluation"
+        ]
+      }
+    },
+    "/api/v1/eval/{project_id}/runs": {
+      "get": {
+        "operationId": "history_api_v1_eval__project_id__runs_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "default": 1,
+              "maximum": 1000000,
+              "minimum": 1,
+              "title": "Page",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Page Size",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_PaginatedData_EvalSummary__"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "History",
+        "tags": [
+          "evaluation"
+        ]
+      },
+      "post": {
+        "operationId": "start_api_v1_eval__project_id__runs_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Start"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_EvalReport_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Start",
+        "tags": [
+          "evaluation"
+        ]
+      }
+    },
+    "/api/v1/eval/{project_id}/runs/{run_id}": {
+      "get": {
+        "operationId": "detail_api_v1_eval__project_id__runs__run_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "title": "Run Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_EvalReport_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Detail",
+        "tags": [
+          "evaluation"
+        ]
+      }
+    },
+    "/api/v1/eval/{project_id}/runs/{run_id}/cases/{case_id}/confirm": {
+      "post": {
+        "operationId": "confirm_api_v1_eval__project_id__runs__run_id__cases__case_id__confirm_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "title": "Run Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "case_id",
+            "required": true,
+            "schema": {
+              "title": "Case Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Confirm"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_EvalReport_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Confirm",
+        "tags": [
+          "evaluation"
+        ]
+      }
+    },
+    "/api/v1/eval/{project_id}/runs/{run_id}/cases/{case_id}/retry": {
+      "post": {
+        "operationId": "retry_api_v1_eval__project_id__runs__run_id__cases__case_id__retry_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "title": "Run Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "case_id",
+            "required": true,
+            "schema": {
+              "title": "Case Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_EvalReport_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Retry",
         "tags": [
           "evaluation"
         ]
