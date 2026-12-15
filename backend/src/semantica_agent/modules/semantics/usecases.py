@@ -2856,6 +2856,7 @@ def commit_zone_c_file_baseline(
             yaml_content=yaml_content,
             project_type=project.project_type,
             peer_docs=peer_docs,
+            resolve_documents=_ScenarioDocuments(session, project_id, None),
         )
         if (
             not val.valid

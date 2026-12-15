@@ -1175,6 +1175,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/knowledge/{project_id}/zone-c/entities/scenarios": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Scenarios
+         * @description Search, inspect or reverse-filter visible scenarios at one C commit and A snapshot.
+         */
+        get: operations["get_scenarios_api_v1_knowledge__project_id__zone_c_entities_scenarios_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/knowledge/{project_id}/zone-c/files": {
         parameters: {
             query?: never;
@@ -2688,6 +2708,18 @@ export interface components {
             /** Code */
             code: string;
             data?: components["schemas"]["RollbackPreview"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[ScenarioCatalog] */
+        ApiEnvelope_ScenarioCatalog_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["ScenarioCatalog"] | null;
             /** Message */
             message: string;
             /** Request Id */
@@ -5199,6 +5231,19 @@ export interface components {
             /** Total Pages */
             total_pages: number;
         };
+        /** PaginatedData[ScenarioDetail] */
+        PaginatedData_ScenarioDetail_: {
+            /** Items */
+            items: components["schemas"]["ScenarioDetail"][];
+            /** Page */
+            page: number;
+            /** Page Size */
+            page_size: number;
+            /** Total */
+            total: number;
+            /** Total Pages */
+            total_pages: number;
+        };
         /** PaginatedData[SystemEventItem] */
         PaginatedData_SystemEventItem_: {
             /** Items */
@@ -6032,6 +6077,74 @@ export interface components {
             run_id?: string | null;
             /** Target Key Version */
             target_key_version?: string | null;
+        };
+        /** ScenarioCatalog */
+        ScenarioCatalog: {
+            /** A Snapshot Ref */
+            a_snapshot_ref: string;
+            /** Build State */
+            build_state: string | null;
+            /** Commit Sha */
+            commit_sha: string;
+            /** Is Head */
+            is_head: boolean;
+            items: components["schemas"]["PaginatedData_ScenarioDetail_"];
+            /** Project Id */
+            project_id: string;
+            /** Published */
+            published: boolean;
+        };
+        /** ScenarioDetail */
+        ScenarioDetail: {
+            /** Concepts */
+            concepts: components["schemas"]["ScenarioTarget"][];
+            /** Description */
+            description: string;
+            /** Display Name */
+            display_name: string;
+            /** Documents */
+            documents: components["schemas"]["ScenarioDocument"][];
+            /** Groups */
+            groups: components["schemas"]["ScenarioGroup"][];
+            /** Metric Count */
+            metric_count: number;
+            /** Overview */
+            overview: components["schemas"]["ScenarioTarget"][];
+            /** Questions */
+            questions: string[];
+            /** Ref */
+            ref: string;
+            /** Unavailable */
+            unavailable: boolean;
+        };
+        /** ScenarioDocument */
+        ScenarioDocument: {
+            /** Doc Id */
+            doc_id: string;
+            /** Name */
+            name: string;
+            /** Version Id */
+            version_id: string;
+        };
+        /** ScenarioGroup */
+        ScenarioGroup: {
+            /** Metrics */
+            metrics: components["schemas"]["ScenarioTarget"][];
+            /** Name */
+            name: string;
+        };
+        /** ScenarioTarget */
+        ScenarioTarget: {
+            /** Description */
+            description: string;
+            /** Name */
+            name: string;
+            /** Ref */
+            ref: string;
+            /** Tables */
+            tables: string[];
+            /** Unit */
+            unit: string | null;
         };
         /** SearchHit */
         SearchHit: {
@@ -10396,6 +10509,47 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_ZoneCEntitiesData_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_scenarios_api_v1_knowledge__project_id__zone_c_entities_scenarios_get: {
+        parameters: {
+            query?: {
+                commit_sha?: string | null;
+                a_snapshot_ref?: string | null;
+                scenario_ref?: string | null;
+                target_ref?: string | null;
+                doc_id?: string | null;
+                version_id?: string | null;
+                search?: string;
+                page?: number;
+                page_size?: number;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_ScenarioCatalog_"];
                 };
             };
             /** @description Validation Error */

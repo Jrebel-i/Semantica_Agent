@@ -239,3 +239,23 @@ export function previewOssie(projectId: string, signal: AbortSignal) {
 export function downloadOssie(projectId: string, releaseId: string, signal: AbortSignal) {
   return requestZip(`${ossiePath(projectId)}?release_id=${encodeURIComponent(releaseId)}`, signal);
 }
+
+export type ScenarioCatalog = components['schemas']['ScenarioCatalog'];
+export type ScenarioDetail = components['schemas']['ScenarioDetail'];
+export type ScenarioTarget = components['schemas']['ScenarioTarget'];
+export type ScenarioDocument = components['schemas']['ScenarioDocument'];
+
+export function fetchScenarios(
+  projectId: string,
+  params: Record<string, string | undefined>,
+  signal: AbortSignal,
+) {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value) query.set(key, value);
+  }
+  return apiRequest<ScenarioCatalog>(
+    `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-c/entities/scenarios?${query}`,
+    { method: 'GET', signal },
+  );
+}

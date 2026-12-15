@@ -42,6 +42,7 @@ from semantica_agent.modules.semantics.usecases import (
 )
 
 from . import ossie
+from .catalog import ScenarioCatalog, browse
 from .mapping_types import MappingChange, MappingLedger, MappingPreview
 
 router = APIRouter(tags=["zone-c-semantics"])
@@ -431,4 +432,43 @@ def export_ossie(
             "Cache-Control": "no-store",
             "Content-Disposition": f'attachment; filename="{filename}"',
         },
+    )
+
+
+@router.get("/api/v1/knowledge/{project_id}/zone-c/entities/scenarios")
+def get_scenarios(
+    request: Request,
+    project_id: str,
+    commit_sha: Annotated[str | None, Query(min_length=1, max_length=64)] = None,
+    a_snapshot_ref: Annotated[str | None, Query(min_length=1, max_length=104)] = None,
+    scenario_ref: Annotated[str | None, Query(min_length=1, max_length=192)] = None,
+    target_ref: Annotated[str | None, Query(min_length=1, max_length=192)] = None,
+    doc_id: Annotated[str | None, Query(min_length=1, max_length=64)] = None,
+    version_id: Annotated[str | None, Query(min_length=1, max_length=64)] = None,
+    search: Annotated[str, Query(max_length=120)] = "",
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=50)] = 10,
+) -> ApiEnvelope[ScenarioCatalog]:
+    """Search, inspect or reverse-filter visible scenarios at one C commit and A snapshot."""
+    data = browse(
+        request.app.state.engine,
+        project_id,
+        actor=_require_actor(request),
+        git_root=request.app.state.settings.resolved_zone_c_git_root,
+        commit_sha=commit_sha,
+        a_snapshot_ref=a_snapshot_ref,
+        scenario_ref=scenario_ref,
+        target_ref=target_ref,
+        doc_id=doc_id,
+        version_id=version_id,
+        search=search,
+        page=page,
+        page_size=page_size,
+    )
+    return make_envelope(
+        code="OK",
+        message="success",
+        request_id=get_request_id(request),
+        trace_id=get_trace_id(request),
+        data=data,
     )

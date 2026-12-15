@@ -1,3 +1,4 @@
+import { ScenarioPanel, ScenarioReverse } from './ScenarioPanel';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -42,7 +43,7 @@ import { ZoneCOssieExport } from './ZoneCOssieExport';
 import { AccessibleModal } from './AccessibleModal';
 import { RequestStateView } from './RequestStateView';
 
-type ZoneCTab = 'rules' | 'segments' | 'concepts' | 'metrics' | 'mapping' | 'contracts';
+type ZoneCTab = 'scenarios' | 'rules' | 'segments' | 'concepts' | 'metrics' | 'mapping' | 'contracts';
 type EditorMode = 'form' | 'yaml';
 
 interface ZoneCSemanticsPanelProps {
@@ -412,6 +413,7 @@ function ProjectSemantics({
   const initialTab = useMemo<ZoneCTab>(() => {
     const qp = searchParams.get('tab');
     if (!isKnowledgeOnly && searchParams.has('commit_sha') && searchParams.has('entity_ref')) return 'mapping';
+    if (qp === 'scenarios') return qp;
     if (qp === 'rules' || (qp === 'segments' && !isKnowledgeOnly) || qp === 'concepts' || qp === 'metrics' || qp === 'contracts') {
       return qp;
     }
@@ -592,7 +594,7 @@ function ProjectSemantics({
 
   useEffect(() => {
     const guard = entitiesGuardRef.current;
-    if (activeTab !== 'contracts' && activeTab !== 'mapping') void loadEntities();
+    if (activeTab !== 'contracts' && activeTab !== 'mapping' && activeTab !== 'scenarios') void loadEntities();
     return () => guard.abort();
   }, [activeTab, loadEntities]);
 
@@ -870,7 +872,7 @@ function ProjectSemantics({
           {!isKnowledgeOnly && (
             <ZoneCOssieExport key={project.status} projectId={projectId} disabled={isArchived} onUnauthorized={onUnauthorized} />
           )}
-          {activeTab !== 'mapping' && (
+          {activeTab !== 'mapping' && activeTab !== 'scenarios' && (
             <>
               <button
                 type="button"
@@ -916,6 +918,7 @@ function ProjectSemantics({
             ...(!isKnowledgeOnly
               ? [{ id: 'mapping' as const, label: '映射台账 (Mapping v1)' }]
               : []),
+            { id: 'scenarios', label: '业务场景' },
             { id: 'contracts', label: '契约与目录树' },
           ] as Array<{ id: ZoneCTab; label: string }>
         ).map((tab) => {
@@ -932,7 +935,7 @@ function ProjectSemantics({
                 setPage(1);
                 setSelectedEntityRef(null);
                 setMobileDetailOpen(false);
-                syncQuery({ tab: tab.id, page: '1', entity_ref: null, commit_sha: null, batch_id: null });
+                syncQuery({ tab: tab.id, page: '1', a_snapshot_ref: null, entity_ref: null, commit_sha: null, batch_id: null });
               }}
               className={`rounded-lg border px-3 py-1.5 text-[13px] transition-colors ${
                 active
@@ -945,6 +948,11 @@ function ProjectSemantics({
           );
         })}
       </div>
+
+      {activeTab === 'scenarios' && (
+        <ScenarioPanel projectId={projectId} warehouse={!isKnowledgeOnly} onUnauthorized={onUnauthorized}
+          commit={commitSha ?? undefined} snapshot={searchParams.get('a_snapshot_ref') ?? undefined} />
+      )}
 
       {/* Mapping Workbench View (Warehouse only) */}
       {activeTab === 'mapping' && !isKnowledgeOnly && (
@@ -1086,7 +1094,7 @@ function ProjectSemantics({
       )}
 
       {/* Concepts & Metrics Catalog Split View */}
-      {(activeTab !== 'contracts' && activeTab !== 'mapping') && (
+      {(activeTab !== 'contracts' && activeTab !== 'mapping' && activeTab !== 'scenarios') && (
         <div className="grid gap-4 lg:grid-cols-12">
           {/* Left Index Pane */}
           <div
@@ -1278,6 +1286,10 @@ function ProjectSemantics({
                   </div>
 
                   <p className="text-[13px] leading-relaxed">{selectedEntity.description}</p>
+                  {selectedEntity.tree_commit_sha && ['concept', 'metric'].includes(selectedEntity.entity_kind) && (
+                    <ScenarioReverse key={selectedEntity.entity_ref} projectId={projectId} warehouse={!isKnowledgeOnly}
+                      commit={selectedEntity.tree_commit_sha} target={selectedEntity.entity_ref} onUnauthorized={onUnauthorized} />
+                  )}
 
                   {/* Metric SQL / Dependencies / Variants / Filters */}
                   <section className="space-y-1 break-all rounded-xl bg-[var(--rail)] p-3 text-xs">

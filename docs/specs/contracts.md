@@ -114,7 +114,7 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 
 | 交互 | 入口与责任 | 验收 |
 | --- | --- | --- |
-| 场景校验、目录、详情、反向引用 | S06 的 `validate`、`validate-batch` 接受可选的 `a_snapshot_ref` 基准，返回 `a_snapshot_ref` 与 `document_versions`。场景引用只在本项目核验，错误定位到文件与字段。后续扩展 `zone-c/files`、`zone-c/entities` 查询。按项目和版本解析 S04 文档与 C 区目标，返回可见引用和字段错误 | S15-A1、A2 |
+| 场景校验、目录、详情、反向引用 | S06 的 `validate`、`validate-batch` 接受可选的 `a_snapshot_ref` 基准，返回 `a_snapshot_ref` 与 `document_versions`。场景引用只在本项目核验，错误定位到文件与字段。`GET /knowledge/{project_id}/zone-c/entities/scenarios` 沿用 `knowledge:assets`。按 `commit_sha`、`a_snapshot_ref` 固定版本，支持 `page`、`page_size`、`search` 及详情 `scenario_ref`，用 `target_ref` 或 `doc_id` 和 `version_id` 反查可见场景。列表及详情返回可见目标、去重数量与版本状态。反查可见文档但原文无法核验时返回 409 `SCENARIO_SOURCE_UNAVAILABLE`，已撤回或不可见文档不返回所属场景 | S15-A1、A2 |
 | 编辑、送审、裁决 | S06 场景草稿复用 S11 手工稿。编辑核对 `knowledge:assets`，裁决另验 `distill:manage`，按修订返回冲突与裁决结果。沿用手工入口，不增加蒸馏通道 | S15-A1 至 A3 |
 | 原子提交、状态与兼容性 | S06 核验获批内容并提交，S11 跟踪构建请求，S07 提供实际发布与回滚状态。沿用 S06 导出约束 | S15-A3、A4 |
 

@@ -2760,6 +2760,50 @@
         "title": "ApiEnvelope[RollbackPreview]",
         "type": "object"
       },
+      "ApiEnvelope_ScenarioCatalog_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScenarioCatalog"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[ScenarioCatalog]",
+        "type": "object"
+      },
       "ApiEnvelope_ServiceAccountListData_": {
         "properties": {
           "code": {
@@ -9924,6 +9968,42 @@
         "title": "PaginatedData[JobItem]",
         "type": "object"
       },
+      "PaginatedData_ScenarioDetail_": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ScenarioDetail"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "page": {
+            "title": "Page",
+            "type": "integer"
+          },
+          "page_size": {
+            "title": "Page Size",
+            "type": "integer"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          },
+          "total_pages": {
+            "title": "Total Pages",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "page",
+          "page_size",
+          "total",
+          "total_pages"
+        ],
+        "title": "PaginatedData[ScenarioDetail]",
+        "type": "object"
+      },
       "PaginatedData_SystemEventItem_": {
         "properties": {
           "items": {
@@ -12097,6 +12177,215 @@
           }
         },
         "title": "RotateCredentialsInput",
+        "type": "object"
+      },
+      "ScenarioCatalog": {
+        "properties": {
+          "a_snapshot_ref": {
+            "title": "A Snapshot Ref",
+            "type": "string"
+          },
+          "build_state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Build State"
+          },
+          "commit_sha": {
+            "title": "Commit Sha",
+            "type": "string"
+          },
+          "is_head": {
+            "title": "Is Head",
+            "type": "boolean"
+          },
+          "items": {
+            "$ref": "#/components/schemas/PaginatedData_ScenarioDetail_"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "published": {
+            "title": "Published",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "project_id",
+          "commit_sha",
+          "a_snapshot_ref",
+          "is_head",
+          "build_state",
+          "published",
+          "items"
+        ],
+        "title": "ScenarioCatalog",
+        "type": "object"
+      },
+      "ScenarioDetail": {
+        "properties": {
+          "concepts": {
+            "items": {
+              "$ref": "#/components/schemas/ScenarioTarget"
+            },
+            "title": "Concepts",
+            "type": "array"
+          },
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "display_name": {
+            "title": "Display Name",
+            "type": "string"
+          },
+          "documents": {
+            "items": {
+              "$ref": "#/components/schemas/ScenarioDocument"
+            },
+            "title": "Documents",
+            "type": "array"
+          },
+          "groups": {
+            "items": {
+              "$ref": "#/components/schemas/ScenarioGroup"
+            },
+            "title": "Groups",
+            "type": "array"
+          },
+          "metric_count": {
+            "title": "Metric Count",
+            "type": "integer"
+          },
+          "overview": {
+            "items": {
+              "$ref": "#/components/schemas/ScenarioTarget"
+            },
+            "title": "Overview",
+            "type": "array"
+          },
+          "questions": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Questions",
+            "type": "array"
+          },
+          "ref": {
+            "title": "Ref",
+            "type": "string"
+          },
+          "unavailable": {
+            "title": "Unavailable",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ref",
+          "display_name",
+          "description",
+          "documents",
+          "overview",
+          "groups",
+          "concepts",
+          "questions",
+          "metric_count",
+          "unavailable"
+        ],
+        "title": "ScenarioDetail",
+        "type": "object"
+      },
+      "ScenarioDocument": {
+        "properties": {
+          "doc_id": {
+            "title": "Doc Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "version_id": {
+            "title": "Version Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "doc_id",
+          "version_id",
+          "name"
+        ],
+        "title": "ScenarioDocument",
+        "type": "object"
+      },
+      "ScenarioGroup": {
+        "properties": {
+          "metrics": {
+            "items": {
+              "$ref": "#/components/schemas/ScenarioTarget"
+            },
+            "title": "Metrics",
+            "type": "array"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "metrics"
+        ],
+        "title": "ScenarioGroup",
+        "type": "object"
+      },
+      "ScenarioTarget": {
+        "properties": {
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "ref": {
+            "title": "Ref",
+            "type": "string"
+          },
+          "tables": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Tables",
+            "type": "array"
+          },
+          "unit": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unit"
+          }
+        },
+        "required": [
+          "ref",
+          "name",
+          "description",
+          "unit",
+          "tables"
+        ],
+        "title": "ScenarioTarget",
         "type": "object"
       },
       "SearchHit": {
@@ -21515,6 +21804,191 @@
           }
         },
         "summary": "Get Knowledge Zone C Entities",
+        "tags": [
+          "zone-c-semantics"
+        ]
+      }
+    },
+    "/api/v1/knowledge/{project_id}/zone-c/entities/scenarios": {
+      "get": {
+        "description": "Search, inspect or reverse-filter visible scenarios at one C commit and A snapshot.",
+        "operationId": "get_scenarios_api_v1_knowledge__project_id__zone_c_entities_scenarios_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "commit_sha",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Commit Sha"
+            }
+          },
+          {
+            "in": "query",
+            "name": "a_snapshot_ref",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 104,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "A Snapshot Ref"
+            }
+          },
+          {
+            "in": "query",
+            "name": "scenario_ref",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 192,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Scenario Ref"
+            }
+          },
+          {
+            "in": "query",
+            "name": "target_ref",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 192,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Target Ref"
+            }
+          },
+          {
+            "in": "query",
+            "name": "doc_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Doc Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "version_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Version Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "search",
+            "required": false,
+            "schema": {
+              "default": "",
+              "maxLength": 120,
+              "title": "Search",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "default": 1,
+              "minimum": 1,
+              "title": "Page",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "default": 10,
+              "maximum": 50,
+              "minimum": 1,
+              "title": "Page Size",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_ScenarioCatalog_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Scenarios",
         "tags": [
           "zone-c-semantics"
         ]
