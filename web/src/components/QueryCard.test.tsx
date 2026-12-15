@@ -466,3 +466,135 @@ it('dismisses late CLI confirmations after closing and reopening the list',async
   expect(screen.getByText(/sa_b/)).toBeVisible();
   expect(screen.queryByText(/已授权/)).toBeNull();
 });
+
+const total={
+  query_exec_id:'exec_b',status:'completed',total_rows:123,error_code:null,
+  columns:[
+    {name:'城市',count:123,nulls:0,sum:null,min:null,max:null,mean:null},
+    {name:'净额',count:120,nulls:3,sum:'9007199254740993.2400',min:'-13.0000',max:'9007199254740993.1200',mean:'75059993789508.277'},
+  ],
+};
+const history={...exec,query_exec_id:'exec_b',version:'v0',row_count:123,result,sql:'SELECT * FROM dw.sales.old LIMIT 123'};
+it('analyzes only the chosen complete execution and keeps its summary distinct from the preview',async()=>{
+  const calls:unknown[]=[];
+  const user=await open((path,init)=>{
+    if(path==='queries?project_id=proj_dw') return response({plan,executions:[{...exec,result},history]});
+    const options=init as RequestInit;
+    calls.push([options.method,path,options.body,options.cache]);
+    return response(total);
+  });
+  await user.click(await screen.findByText(/取数 v0/));
+  const old=within(screen.getByRole('region',{name:'查询结果 exec_b'}));
+  expect(calls).toEqual([]);
+  await user.click(old.getByText('分析完整结果'));
+  expect(calls).toEqual([['POST',exportPath+'exec_b/analyze?project_id=proj_dw',undefined,'no-store']]);
+  const table=within(await old.findByRole('table',{name:/全量统计 · 123 行/}));
+  expect(table.getByRole('cell',{name:'9007199254740993.2400'})).toBeVisible();
+  expect(table.getByRole('cell',{name:'75059993789508.277'})).toBeVisible();
+  expect(table.getByRole('cell',{name:'120'})).toBeVisible();
+  expect(table.getByRole('cell',{name:'3'})).toBeVisible();
+  expect(old.getByText(/本次 SQL.*完整结果/)).toBeVisible();
+  expect(old.queryByText('分析完整结果')).toBeNull();
+  await user.click(old.getByText('预览图'));
+  expect(old.getByText(/不代表全量统计/)).toBeVisible();
+  expect(within(screen.getByRole('region',{name:'查询结果 exec_a'})).queryByText(total.columns[1].sum!)).toBeNull();
+  await user.click(screen.getByText(/取数 v0/));
+  await user.click(screen.getByText(/取数 v0/));
+  expect(screen.getByText('9007199254740993.2400')).toBeVisible();
+  expect(calls).toHaveLength(1);
+});
+
+const waiting={query_exec_id:'exec_b',status:'running',total_rows:123,columns:[],error_code:null};
+it('refreshes running analysis and retries interrupted analysis without a second query',async()=>{
+  const calls:string[]=[];
+  const user=await open(path=>{
+    calls.push(path);
+    if(calls.length===1) return response({plan,executions:[{...history,analysis:waiting}]});
+    if(calls.length===2) return response({...waiting,status:'failed',error_code:'ANALYSIS_INTERRUPTED'});
+    return response(total);
+  });
+  await user.click(await screen.findByText('刷新分析状态'));
+  expect(await screen.findByText(/分析中断/)).toBeVisible();
+  await user.click(screen.getByText('重试分析'));
+  expect(await screen.findByText('全量统计 · 123 行')).toBeVisible();
+  const endpoint=exportPath+'exec_b/analyze?project_id=proj_dw';
+  expect(calls).toEqual(['queries?project_id=proj_dw',endpoint,endpoint]);
+});
+it.each(['project','session'] as const)('restores completed analysis but blocks starting analysis on archived %s',async archived=>{
+  const user=await open(()=>response({plan,executions:[{...exec,result},{...history,analysis:total}]}),true,{},archived);
+  await user.click(await screen.findByText(/取数 v0/));
+  expect(screen.getByText('全量统计 · 123 行')).toBeVisible();
+  expect(screen.getByText(/归档后无法发起分析/)).toBeVisible();
+  expect(screen.queryByText('分析完整结果')).toBeNull();
+});
+
+it.each([
+  {query_exec_id:'exec_a'}, {total_rows:3}, {columns:total.columns.slice(1)},
+  {columns:[total.columns[0],{...total.columns[1],count:119}]},
+])('rejects a full analysis from a different execution or scope %#',async changes=>{
+  const user=await open(path=>path.startsWith(exportPath)?response({...total,...changes}):response({plan,executions:[history]}));
+  await user.click(await screen.findByText('分析完整结果'));
+  expect(await screen.findByText(/分析摘要核验失败/)).toBeVisible();
+  expect(screen.queryByText('9007199254740993.2400')).toBeNull();
+  expect(screen.getByText('下载 CSV')).toBeEnabled();
+});
+
+it.each([
+  [409,'QUERY_RESULT_INVALID','结果完整性校验失败',true],
+  [410,'QUERY_RESULT_EXPIRED','结果已过期',true],
+  [409,'CHAT_ARCHIVED','归档后无法发起分析',false],
+  [504,'TIMEOUT','暂时无法确认分析状态',false],
+] as const)('handles analysis error %s %s separately from execution failure',async(status,code,hint,closed)=>{
+  const user=await open(path=>path.startsWith(exportPath)?response(null,status,code):response({plan,executions:[history]}));
+  await user.click(await screen.findByText('分析完整结果'));
+  expect(await screen.findByText(new RegExp(hint))).toBeVisible();
+  expect(!!screen.queryByText('下载 CSV')).toBe(!closed);
+  expect(screen.queryByText('分析完整结果')).toBeNull();
+  if(status===504) expect(screen.getByText('刷新分析状态')).toBeEnabled();
+  await user.click(screen.getByText(/取数 v0/));
+  await user.click(screen.getByText(/取数 v0/));
+  expect(screen.queryByText('分析完整结果')).toBeNull();
+});
+it.each([403,404])('clears private history on analysis denial %s',async status=>{
+  const user=await open(path=>path.startsWith(exportPath)?response(null,status):response({plan,executions:[history]}));
+  await user.click(await screen.findByText('分析完整结果'));
+  await waitFor(()=>expect(screen.queryByText('查安卓销量')).toBeNull());
+});
+it('cancels pending analysis when leaving the session and blocks late results',async()=>{
+  let resolve!:(r:Response)=>void;
+  const delayed=new Promise<Response>(done=>{resolve=done;});
+  let signal:AbortSignal|undefined;
+  const user=await open((path,init)=>{
+    if(!path.startsWith(exportPath)) return response({plan,executions:[history]});
+    signal=(init as RequestInit).signal!;
+    return delayed;
+  });
+  await user.click(await screen.findByText('分析完整结果'));
+  expect(screen.getByText('正在分析完整结果…')).toBeDisabled();
+  await user.click(screen.getByText('新建问数'));
+  expect(signal?.aborted).toBe(true);
+  await act(async()=>resolve(response(total)));
+  expect(screen.queryByText('9007199254740993.2400')).toBeNull();
+});
+
+it('allows a timed out analysis to refresh and ignores its late reply',async()=>{
+  let finish!:(r:Response)=>void;
+  const delayed=new Promise<Response>(resolve=>{finish=resolve;});
+  let calls=0;
+  const user=await open(path=>{
+    if(!path.startsWith(exportPath)) return response({plan,executions:[history]});
+    return ++calls===1?delayed:response(total);
+  });
+  const button=await screen.findByText('分析完整结果');
+  vi.useFakeTimers();
+  try{
+    act(()=>button.click());
+    await act(()=>vi.advanceTimersByTimeAsync(61_000));
+    expect(screen.getByText('刷新分析状态')).toBeEnabled();
+  }finally{vi.useRealTimers();}
+  await user.click(screen.getByText('刷新分析状态'));
+  await screen.findByText('全量统计 · 123 行');
+  await act(async()=>finish(response(waiting)));
+  expect(screen.getByText('全量统计 · 123 行')).toBeVisible();
+  expect(calls).toBe(2);
+});

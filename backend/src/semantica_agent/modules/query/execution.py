@@ -1,7 +1,7 @@
 """Personal query confirmation. The only external submitter is the leased worker."""
 
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -55,6 +55,7 @@ class Execution(Base):
     status: Mapped[str] = mapped_column(String(16))
     query_key: Mapped[str | None] = mapped_column(String(128))
     error_code: Mapped[str | None] = mapped_column(String(64))
+    analysis: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
     result_manifest: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
     result_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     row_count: Mapped[int | None] = mapped_column(BigInteger)
@@ -74,7 +75,39 @@ class ResultPreview(BaseModel):
     expires_at: datetime
 
 
+NumberText = Annotated[str, Field(pattern=r"^-?[0-9]+(?:\.[0-9]+)?$", max_length=512)]
+
+
+class Aggregate(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    name: str
+    count: int = Field(ge=0)
+    nulls: int = Field(ge=0)
+    sum: NumberText | None
+    min: NumberText | None
+    max: NumberText | None
+    mean: NumberText | None
+
+
+class QueryAnalysis(BaseModel):
+    query_exec_id: str
+    total_rows: int
+    status: Literal["running", "failed", "completed"]
+    columns: list[Aggregate]
+    error_code: str | None
+
+
+def analysis_view(row):
+    if not row.analysis:
+        return None
+    data = QueryAnalysis.model_validate(row.analysis)
+    if data.status == "running" and _utc_now().timestamp() - row.analysis["started"] >= 600:
+        return data.model_copy(update=dict(status="failed", error_code="ANALYSIS_INTERRUPTED"))
+    return data
+
+
 class QueryExecution(BaseModel):
+    analysis: QueryAnalysis | None = None
     result: ResultPreview | None = None
     query_exec_id: str
     version: str
@@ -113,7 +146,19 @@ def audit(db, row, stage, outcome):
     db.flush()
 
 
-def _view(row):
+def verified_analysis(settings, row):
+    from . import result_store
+
+    current = analysis_view(row)
+    if current and current.status == "completed":
+        with result_store.verified_file(
+            settings, row.query_exec_id, row.result_manifest, "parquet"
+        ):
+            pass
+    return current
+
+
+def _view(settings, row):
     created = _as_utc(row.created_at)
     preview = None
     if (
@@ -127,8 +172,13 @@ def _view(row):
             preview=row.result_manifest["preview"][:20],
             expires_at=_as_utc(row.result_expires_at),
         )
+    try:
+        analysis = verified_analysis(settings, row) if preview else None
+    except (AppError, OSError, ValueError):
+        analysis = preview = None
     return QueryExecution(
         result=preview,
+        analysis=analysis,
         query_exec_id=row.query_exec_id,
         version=row.version,
         status=row.status,
@@ -198,7 +248,9 @@ def history(state, actor, sid, mid, pid):
     with create_session_factory(state.engine)() as db:
         plan = _owned_plan(db, actor.user.user_id, web_slot(sid, mid), pid)
         require_permission(actor, "ask:chat", project_id=plan.project_id)
-        result = Queries(plan=None, executions=[_view(r) for r in db.scalars(_history(plan))])
+        result = Queries(
+            plan=None, executions=[_view(state.settings, r) for r in db.scalars(_history(plan))]
+        )
         v = plan.validation
         if v and "checks" in v:
             result.plan = ValidationResult(
@@ -212,13 +264,13 @@ def history(state, actor, sid, mid, pid):
         return result
 
 
-def _prior(db, plan, payload):
+def _prior(settings, db, plan, payload):
     rows = list(db.scalars(_history(plan)))
     for row in rows:
         if row.version == payload.version:
             if row.validation["sha256"] != payload.sha256:
                 raise stale()
-            return _view(row)
+            return _view(settings, row)
     for row in rows:
         if row.status == "unknown":
             raise AppError(
@@ -243,7 +295,7 @@ def confirm(state, actor, sid, mid, pid, payload):
     with factory() as db:
         plan = _owned_plan(db, uid, slot, pid)
         require_permission(actor, "ask:chat", project_id=plan.project_id)
-        if prior := _prior(db, plan, payload):
+        if prior := _prior(state.settings, db, plan, payload):
             return prior
         db.expunge(plan)
     recheck(state, plan)
@@ -257,9 +309,9 @@ def confirm(state, actor, sid, mid, pid, payload):
 
         db.get(Project, plan.project_id, with_for_update=True)
         live = _owned_plan(db, uid, slot, pid, lock=True)
-        if prior := _prior(db, live, payload):
+        if prior := _prior(state.settings, db, live, payload):
             return prior
-        return _view(enqueue(db, live, marker))
+        return _view(state.settings, enqueue(db, live, marker))
 
 
 def enqueue(db, plan, marker):

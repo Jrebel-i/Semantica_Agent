@@ -239,6 +239,7 @@ def update_chat_session(
     state = request.app.state
     factory = create_session_factory(state.engine)
     stopped = None
+    analyses = []
     pool = None
     if payload.configuration is not None:
         # Release the preflight read before S03 opens its own connection. Recheck
@@ -255,6 +256,9 @@ def update_chat_session(
             action = "chat_shared"
         elif payload.lifecycle:
             if payload.lifecycle == "archived":
+                from .analysis import interrupt
+
+                analyses = interrupt(db, session_id)
                 stopped = journal.cancel(db, session_id)
             row.lifecycle = payload.lifecycle
             action = "chat_archived" if row.lifecycle == "archived" else "chat_restored"
@@ -277,6 +281,8 @@ def update_chat_session(
         result = ChatSessionItem.model_validate(row)
         result.shares = shares.owned(db, row)
     cancel_runtime(state, stopped)
+    for attempt in analyses:
+        cancel_runtime(state, attempt)
     return _reply(request, result)
 
 
@@ -288,11 +294,16 @@ def delete_chat_session(
     with create_session_factory(request.app.state.engine).begin() as db:
         row, _ = _owned(db, actor, session_id, project_id, write=True)
         stopped = journal.cancel(db, session_id)
+        from .analysis import interrupt
+
+        analyses = interrupt(db, session_id)
         files = execution.check_session_deletion(db, session_id)
         db.delete(row)
         _audit(db, actor, request, "chat_deleted", row)
     from semantica_agent.modules.query.result_export import cleanup
 
+    for attempt in analyses:
+        cancel_runtime(request.app.state, attempt)
     if files:
         cleanup(request.app.state.engine, request.app.state.settings, files)
     cancel_runtime(request.app.state, stopped)

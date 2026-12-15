@@ -111,7 +111,10 @@ def execute(request, pid, args):
         check_grant(db, live)
         plans.verify_submission(db, state.settings, live)
         prior = execution._prior(
-            db, live, execution.Confirmation(version=v["version"], sha256=v["sha256"])
+            state.settings,
+            db,
+            live,
+            execution.Confirmation(version=v["version"], sha256=v["sha256"]),
         )
         row = (
             db.get(execution.Execution, prior.query_exec_id)
@@ -149,7 +152,7 @@ def execute(request, pid, args):
         )
         if not audit_id:
             raise result_store.invalid()
-        view = execution._view(row)
+        view = execution._view(state.settings, row)
         m = row.result_manifest
         return dict(
             status="succeeded",

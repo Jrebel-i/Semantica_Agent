@@ -1,3 +1,4 @@
+import {QueryAnalysis,type AnalysisState} from './QueryAnalysis';
 import {useEffect,useRef,useState} from 'react';
 import {requestQueryExport,RequestGenerationGuard,type ExportFormat} from '../lib/apiClient';
 import type {Execution} from '../lib/queryPlan';
@@ -62,6 +63,7 @@ export function QueryResultView({latest,row,projectId,archived}:Props & {latest:
   const data=row.status==='completed'?row.result:null;
   const [open,setOpen]=useState(latest && !!data);
   const [issue,setIssue]=useState<Issue|null>(null);
+  const [analysis,save]=useState<AnalysisState>();
   const problem=data && !usablePreview(data,row.row_count)?'invalid':
     data && Date.parse(data.expires_at)<=Date.now()?'expired':issue;
   const status=problem==='invalid'?'文件校验失败':problem==='expired'?'文件过期':statuses[row.status];
@@ -73,12 +75,15 @@ export function QueryResultView({latest,row,projectId,archived}:Props & {latest:
     {row.error_code && <p>错误码 {row.error_code}</p>}
     <pre className="whitespace-pre-wrap rounded-lg bg-[var(--paper)] p-3 text-[13px]">{row.sql}</pre>
     {open && row.status==='completed' && (problem?<p role="status">{issues[problem]}</p>:data?
-      <Result row={row} data={data} projectId={projectId} archived={archived} invalidate={setIssue}/>:
+      <Result row={row} data={data} projectId={projectId} archived={archived} invalidate={setIssue}>
+        <QueryAnalysis row={row} data={data} projectId={projectId} archived={archived}
+          state={analysis} save={save} invalidate={setIssue}/>
+      </Result>:
       <p>暂无可用文件，历史结果可能已过期。</p>)}
   </details>;
 }
 
-function Result({row,data,projectId,archived,invalidate}:Props & {data:QueryResult;invalidate:(issue:Issue)=>void}){
+function Result({row,data,projectId,archived,invalidate,children}:Props & {children:React.ReactNode;data:QueryResult;invalidate:(issue:Issue)=>void}){
   const {pending,runs,onUnauthorized}=useChatSessions();
   const [chart,setChart]=useState(false);
   const [busy,setBusy]=useState<ExportFormat|null>(null);
@@ -140,5 +145,6 @@ function Result({row,data,projectId,archived,invalidate}:Props & {data:QueryResu
         onClick={()=>void download(f)}>下载 {f.toUpperCase()}</button>)}
     </div>}
     {(busy || notice) && <p role="status">{busy?'正在下载并核验 '+busy.toUpperCase()+'…':notice}</p>}
+    {children}
   </section>;
 }

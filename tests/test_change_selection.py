@@ -225,3 +225,14 @@ def test_cli_execution_selects_plans_mcp_and_browser():
     assert {"tests/test_cli_execution.py","tests/test_query_plans.py",
             "tests/test_project_mcp.py","tests/test_query_worker.py"} <= plan.backend
     assert "src/components/QueryCard.test.tsx" in plan.web
+
+
+def test_analysis_selects_sandbox_full_results_and_previews():
+    plan = select_tests([
+        "backend/src/semantica_agent/modules/chat/analysis.py",
+        "web/src/components/QueryResultView.tsx",
+    ])
+    assert plan.contract and plan.parallel
+    assert {"tests/test_result_analysis.py","tests/test_analyze_result.py",
+            "tests/test_chat_sandbox.py","tests/test_query_results.py"} <= plan.backend
+    assert "src/components/QueryCard.test.tsx" in plan.web

@@ -198,6 +198,7 @@ def expire(engine, settings):
         for row in rows:
             schedule_removal(db, row.query_exec_id, row.result_manifest)
             row.result_manifest = None
+            row.analysis = None
     cleanup(engine, settings)
 
 

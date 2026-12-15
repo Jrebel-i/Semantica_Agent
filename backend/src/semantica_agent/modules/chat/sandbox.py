@@ -200,6 +200,11 @@ class PodSandbox:
         if args[0] == "get":
             return json.loads(result.stdout)
 
+    def analysis_pipe(self, name, header, stream):
+        from .analysis_pod import analysis_pipe
+
+        return analysis_pipe(self, name, header, stream)
+
     def _execute(self, name: str, payload: dict, *, stage: bool = False) -> Iterator[dict]:
         with subprocess.Popen(
             [

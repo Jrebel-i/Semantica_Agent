@@ -21,6 +21,7 @@ from semantica_agent.core.request_context import (
 from semantica_agent.db.engine import create_db_engine
 from semantica_agent.db.migrate import get_expected_migration_head
 from semantica_agent.modules.builds.router import router as builds_router
+from semantica_agent.modules.chat.analysis import router as analysis_router
 from semantica_agent.modules.chat.grants import router as grant_router
 from semantica_agent.modules.chat.router import router as chat_router
 from semantica_agent.modules.chat.router import share_router
@@ -222,6 +223,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(mcp_router)
     app.include_router(cli_clarifications_router)
     app.include_router(chat_router)
+    app.include_router(analysis_router)
     app.include_router(share_router)
     app.include_router(cli_plan_router)
     app.include_router(result_router)

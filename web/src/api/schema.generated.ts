@@ -622,6 +622,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/chat/queries/{query_exec_id}/analyze": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Analyze */
+        post: operations["analyze_api_v1_chat_queries__query_exec_id__analyze_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/chat/queries/{query_exec_id}/export": {
         parameters: {
             query?: never;
@@ -2772,6 +2789,23 @@ export interface components {
             /** Selectable Count */
             selectable_count: number;
         };
+        /** Aggregate */
+        Aggregate: {
+            /** Count */
+            count: number;
+            /** Max */
+            max: string | null;
+            /** Mean */
+            mean: string | null;
+            /** Min */
+            min: string | null;
+            /** Name */
+            name: string;
+            /** Nulls */
+            nulls: number;
+            /** Sum */
+            sum: string | null;
+        };
         /** AlignmentItem */
         AlignmentItem: {
             /**
@@ -3593,6 +3627,18 @@ export interface components {
             /** Code */
             code: string;
             data?: components["schemas"]["Queries"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[QueryAnalysis] */
+        ApiEnvelope_QueryAnalysis_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["QueryAnalysis"] | null;
             /** Message */
             message: string;
             /** Request Id */
@@ -7517,8 +7563,25 @@ export interface components {
             executions: components["schemas"]["QueryExecution"][];
             plan: components["schemas"]["ValidationResult"] | null;
         };
+        /** QueryAnalysis */
+        QueryAnalysis: {
+            /** Columns */
+            columns: components["schemas"]["Aggregate"][];
+            /** Error Code */
+            error_code: string | null;
+            /** Query Exec Id */
+            query_exec_id: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "running" | "failed" | "completed";
+            /** Total Rows */
+            total_rows: number;
+        };
         /** QueryExecution */
         QueryExecution: {
+            analysis?: components["schemas"]["QueryAnalysis"] | null;
             /**
              * Created At
              * Format: date-time
@@ -11629,6 +11692,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_CliPlan_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    analyze_api_v1_chat_queries__query_exec_id__analyze_post: {
+        parameters: {
+            query?: {
+                project_id?: string | null;
+            };
+            header?: never;
+            path: {
+                query_exec_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_QueryAnalysis_"];
                 };
             };
             /** @description Validation Error */

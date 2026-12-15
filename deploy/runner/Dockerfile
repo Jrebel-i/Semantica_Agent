@@ -23,6 +23,7 @@ FROM python:3.12.9-slim AS runtime
 COPY --from=package /usr/local/bin/node /usr/local/bin/node
 COPY --from=package /opt/agent /opt/agent
 COPY backend/src/semantica_agent/modules/chat/pi_runner.py /opt/pi_runner.py
+COPY backend/src/semantica_agent/modules/chat/analyze_result.py /opt/analyze_result.py
 COPY backend/src/semantica_agent/modules/chat/cli_bridge.py backend/src/semantica_agent/modules/chat/claude_cli.py backend/src/semantica_agent/modules/chat/codex_cli.py /opt/
 ENV PATH=/opt/agent/bin:$PATH
 
@@ -37,6 +38,8 @@ LABEL org.opencontainers.image.title="semantica-agent-runner" \
 
 RUN apt-get update && apt-get install -y --no-install-recommends libstdc++6 \
     && rm -rf /var/lib/apt/lists/* && node --version
+RUN python -m pip install --no-cache-dir --only-binary=:all: pyarrow==26.0.1 \
+    && python -I -c "import pyarrow.parquet"
 
 RUN groupadd --gid 10002 runner \
     && useradd --uid 10002 --gid 10002 --create-home --home-dir /home/runner --shell /usr/sbin/nologin runner \
@@ -54,6 +57,7 @@ fi
 test -d /workspace && test -w /workspace
 test -x "/opt/agent/bin/$(cat /opt/agent/kind)"
 test -r /opt/pi_runner.py
+test -r /opt/analyze_result.py
 test -r /opt/cli_bridge.py
 cat /etc/semantica-runner-build.json
 EOF
