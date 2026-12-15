@@ -3951,6 +3951,87 @@
         "title": "BatchIssueModel",
         "type": "object"
       },
+      "BatchProgress": {
+        "properties": {
+          "context": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Context",
+            "type": "array"
+          },
+          "end_line": {
+            "title": "End Line",
+            "type": "integer"
+          },
+          "end_offset": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "End Offset"
+          },
+          "number": {
+            "title": "Number",
+            "type": "integer"
+          },
+          "page_number": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Page Number"
+          },
+          "paragraph_index": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Paragraph Index"
+          },
+          "stage": {
+            "title": "Stage",
+            "type": "string"
+          },
+          "start_line": {
+            "title": "Start Line",
+            "type": "integer"
+          },
+          "start_offset": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Start Offset"
+          }
+        },
+        "required": [
+          "number",
+          "stage",
+          "start_line",
+          "end_line",
+          "context"
+        ],
+        "title": "BatchProgress",
+        "type": "object"
+      },
       "BindDtbDevKeyInput": {
         "description": "Payload for PUT /api/v1/me/credentials/dtb-dev-key.",
         "properties": {
@@ -14118,6 +14199,17 @@
             "title": "End Line",
             "type": "integer"
           },
+          "end_offset": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "End Offset"
+          },
           "matched_entity_ref": {
             "anyOf": [
               {
@@ -14163,6 +14255,17 @@
           "start_line": {
             "title": "Start Line",
             "type": "integer"
+          },
+          "start_offset": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Start Offset"
           },
           "statement_type": {
             "default": "",
@@ -14538,6 +14641,13 @@
             "title": "Attempt Count",
             "type": "integer"
           },
+          "batches": {
+            "items": {
+              "$ref": "#/components/schemas/BatchProgress"
+            },
+            "title": "Batches",
+            "type": "array"
+          },
           "candidate_manifest_sha256": {
             "anyOf": [
               {
@@ -14623,6 +14733,17 @@
             "default": false,
             "title": "Legacy Baseline",
             "type": "boolean"
+          },
+          "outstanding_call_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Outstanding Call Id"
           },
           "project_id": {
             "title": "Project Id",
@@ -20343,6 +20464,24 @@
             "schema": {
               "title": "Task Id",
               "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "reconciled_call_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Reconciled Call Id"
             }
           }
         ],

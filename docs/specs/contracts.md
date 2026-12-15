@@ -81,8 +81,8 @@ S10 负责按轮次持久化、推送和恢复下列 8 种事件。S08 关联工
 | GET | `/knowledge/{project_id}/zone-a/tree` | `knowledge:assets` |
 | POST | `/knowledge/{project_id}/zone-a/documents` | `knowledge:assets` |
 | GET | `/knowledge/{project_id}/zone-a/documents/{doc_id}` | `knowledge:assets` |
-| GET | `/knowledge/{project_id}/zone-a/migration-tasks` | `knowledge:assets` |
-| POST | `/knowledge/{project_id}/zone-a/migration-tasks/{task_id}/retry` | `knowledge:assets` |
+| GET | `/knowledge/{project_id}/zone-a/migration-tasks` | `knowledge:assets`，返回分片进度、锚点、失败阶段及待核对的 `outstanding_call_id` |
+| POST | `/knowledge/{project_id}/zone-a/migration-tasks/{task_id}/retry` | `knowledge:assets`，结果未知时核对后通过查询参数 `reconciled_call_id` 指定本次调用，失配或活跃时返回 409 |
 
 ## [S05](05-warehouse.md) · 6 项
 

@@ -1,0 +1,393 @@
+"""Deterministic physical source windows shared by generation and verification."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from collections import Counter
+from dataclasses import dataclass
+from typing import Any
+
+from semantica_agent.request_budget import BudgetError, ModelBudget
+
+from .migrator import PROMPTS, DualModelCallError, serialize_request, valid_mention
+from .parser import _MD_TABLE_SEP_RE
+
+Record = dict[str, Any]
+PLAN_VERSION = "physical-v1"
+EMPTY = {"candidates": [], "mentions": [], "pending_verification_items": []}
+
+
+@dataclass(frozen=True)
+class Model:
+    name: str
+    budget: ModelBudget
+
+    def check(self, stage: str, data: Record, reserve: int = 0) -> None:
+        request = serialize_request(stage, self.name, self.budget, **data)
+        try:
+            self.budget.check(request + b" " * reserve)
+        except BudgetError as exc:
+            raise DualModelCallError(
+                stage=stage, code="MODEL_WINDOW_EXCEEDED", message=str(exc)
+            ) from exc
+
+
+@dataclass(frozen=True)
+class Piece:
+    lines: list[Record]
+    context: list[Record]
+
+    def anchor(self) -> Record:
+        first, last = self.lines[0], self.lines[-1]
+        return dict(
+            start_line=first["line_no"],
+            end_line=last["line_no"],
+            start_offset=first.get("start_offset"),
+            end_offset=last.get("end_offset"),
+            page_number=first.get("page_number"),
+            paragraph_index=first.get("paragraph_index"),
+            context=[{k: v for k, v in row.items() if k != "text"} for row in self.context],
+        )
+
+    def payload(self, source: Record) -> Record:
+        return dict(**source, lines=self.lines, context=self.context)
+
+
+def plan_digest(
+    source: Record,
+    parser: str,
+    digest: str,
+    endpoint: str,
+    models: list[Model],
+    pieces: list[Piece],
+) -> str:
+    identity = [
+        PLAN_VERSION,
+        PROMPTS,
+        source,
+        parser,
+        digest,
+        endpoint,
+        [(model.name, model.budget.model_dump()) for model in models],
+    ]
+    state = hashlib.sha256(json.dumps(identity, sort_keys=True).encode())
+    for piece in pieces:
+        state.update(json.dumps(piece.payload({}), sort_keys=True, ensure_ascii=False).encode())
+    return state.hexdigest()
+
+
+def _context(
+    lines: list[Record],
+    headings: dict[int, int],
+    start: int,
+    breadcrumbs: list[Record],
+    header: Record | None,
+    offset: int,
+) -> list[Record]:
+    refs = {
+        row["line_no"]: dict(row, kind="breadcrumb")
+        for row in breadcrumbs
+        if row["line_no"] <= start and headings[row["line_no"]] < headings.get(start + 1, 99)
+    }
+    if header and "|" in lines[start]["text"] and header["line_no"] <= start:
+        refs[header["line_no"]] = dict(header, kind="table_header")
+    if offset or start:
+        prior = lines[start if offset else start - 1]
+        if not offset and not prior["text"].strip():
+            prior = next(
+                (lines[i] for i in range(start - 2, -1, -1) if lines[i]["text"].strip()), prior
+            )
+        end = offset or len(prior["text"])
+        begin = max(0, end - 128)
+        if end and prior["line_no"] not in refs:
+            refs[prior["line_no"]] = dict(
+                prior,
+                kind="premise",
+                text=prior["text"][begin:end],
+                start_offset=begin,
+                end_offset=end,
+            )
+    return list(refs.values())
+
+
+def _largest_fit(upper, make, check):
+    """Bound work by the local window, even on multi-megabyte single lines."""
+    lo, hi = 0, 1
+    while hi <= upper:
+        try:
+            check(make(hi))
+        except DualModelCallError:
+            break
+        lo, hi = hi, hi * 2
+    hi = min(upper + 1, hi)
+    while hi - lo > 1:
+        mid = (hi + lo) // 2
+        try:
+            check(make(mid))
+        except DualModelCallError:
+            hi = mid
+        else:
+            lo = mid
+    return lo
+
+
+def plan(
+    source: Record, lines: list[Record], sections: list[Record], generate: Model, verify: Model
+) -> list[Piece]:
+    if (
+        not lines
+        or not isinstance(lines, list)
+        or not isinstance(sections, list)
+        or not sections
+        or any(
+            not isinstance(row, dict)
+            or row.get("line_no") != n
+            or not isinstance(row.get("text"), str)
+            for n, row in enumerate(lines, 1)
+        )
+    ):
+        raise DualModelCallError(
+            stage="generate", code="SOURCE_INCOMPLETE", message="原文行号不完整"
+        )
+
+    def check(piece: Piece):
+        payload = piece.payload(source)
+        generate.check("generate", payload)
+        # Leave room for candidate JSON. Check the actual serialized output again
+        # immediately before verification, including JSON string escaping.
+        verify.check(
+            "verify",
+            dict(**payload, generated_payload=EMPTY),
+            min(generate.budget.output, verify.budget.window // 4),
+        )
+
+    headings = {s["start_line"]: s["level"] for s in sections if s["title"] != "正文"}
+    breadcrumbs = []
+    header = None
+    pieces = []
+    start = 0
+    while start < len(lines):
+        context = _context(lines, headings, start, breadcrumbs, header, 0)
+
+        def whole(count, start=start, context=context):
+            return Piece(lines[start : start + count], context)
+
+        count = _largest_fit(len(lines) - start, whole, check)
+        if count:
+            end = start + count
+            if end < len(lines):
+                # Prefer section and paragraph boundaries, then complete table rows.
+                cuts = range(end, start, -1)
+                section = next((n for n in cuts if n + 1 in headings), None)
+                paragraph = next((n for n in cuts if not lines[n - 1]["text"].strip()), None)
+                end = section or paragraph or end
+            pieces.append(whole(end - start))
+        else:
+            line = lines[start]
+            offset = 0
+            text = line["text"]
+            if not text:
+                check(whole(1))
+            while offset < len(text):
+                context = _context(lines, headings, start, breadcrumbs, header, offset)
+
+                def fragment(size, line=line, offset=offset, text=text, context=context):
+                    return Piece(
+                        [
+                            dict(
+                                line,
+                                text=text[offset : offset + size],
+                                start_offset=offset,
+                                end_offset=offset + size,
+                            )
+                        ],
+                        context,
+                    )
+
+                size = _largest_fit(len(text) - offset, fragment, check)
+                if not size:
+                    check(fragment(1))
+                pieces.append(fragment(size))
+                offset += size
+            end = start + 1
+        for idx in range(start, end):
+            row = lines[idx]
+            if idx + 1 in headings:
+                while breadcrumbs and headings[breadcrumbs[-1]["line_no"]] >= headings[idx + 1]:
+                    breadcrumbs.pop()
+                breadcrumbs.append(row)
+            if "|" not in row["text"]:
+                header = None
+            elif idx and _MD_TABLE_SEP_RE.match(row["text"]) and "|" in lines[idx - 1]["text"]:
+                header = lines[idx - 1]
+        start = end
+    return pieces
+
+
+# A local verifier cannot authorize a non-local exception. Keep the linked
+# evidence for review instead of silently promoting a contradictory rule.
+_EXCEPTION = re.compile(
+    r"不(?:含|包|适用|计|得|再|应|能|可|是|等于|纳入|成立)|非(?:此|本|以上)|禁止|不得|除外|例外|排除|除非|另有|但|否定|豁免|除.{1,64}以外|"
+    r"\b(?:not|except|unless|excluding|never|however)\b",
+    re.I,
+)
+
+
+def _boundary_issues(
+    left: tuple[Piece, Record, Record], right: tuple[Piece, Record, Record]
+) -> dict[str, str]:
+    """Compare source and both sets of claims, retaining distinct physical occurrences."""
+    codes = {}
+    previous, current = left[0], right[0]
+    if right[2].get("boundary_status") != "ok":
+        codes["BOUNDARY_UNCONFIRMED"] = "核验未确认相邻分片的条件、重复和遗漏"
+    tail = next((row["text"] for row in reversed(previous.lines) if row["text"].strip()), "")
+    head = next((row["text"] for row in current.lines if row["text"].strip()), "")
+    if _EXCEPTION.search(tail.rstrip() + head.lstrip()) or any(
+        _EXCEPTION.search(row["text"]) or row["text"].strip().startswith(("=", "+", "×", "÷"))
+        for piece in (previous, current)
+        for row in piece.lines
+    ):
+        codes["CROSS_BATCH_EXCEPTION"] = "需结合相邻分片核对否定、公式或例外"
+
+    claims: dict[str, set[str]] = {}
+    for piece, generated, verified in (left, right):
+        if not generated.get("mentions") and any(row["text"].strip() for row in piece.lines):
+            codes["BOUNDARY_UNCONFIRMED"] = "非空分片缺少提及及跳过分类，无法排除遗漏"
+        for response, field in (
+            (generated, "candidates"),
+            (generated, "mentions"),
+            (verified, "verified_mentions"),
+        ):
+            items = response.get(field)
+            if not isinstance(items, list):
+                codes["BOUNDARY_UNCONFIRMED"] = "相邻分片缺少候选或核验结果"
+                continue
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                term = item.get("term" if field == "candidates" else "normalized_term")
+                claim = item.get("summary" if field == "candidates" else "summary_claim")
+                if (
+                    not isinstance(term, str)
+                    or not term.strip()
+                    or not isinstance(claim, str)
+                    or not claim.strip()
+                ):
+                    codes["BOUNDARY_UNCONFIRMED"] = "相邻分片的陈述不完整"
+                    continue
+                claims.setdefault(term.strip(), set()).add(claim.strip())
+                if _EXCEPTION.search(claim):
+                    codes["CROSS_BATCH_EXCEPTION"] = "相邻分片的陈述含否定或例外，需复核"
+    if any(len(values) > 1 for values in claims.values()):
+        codes["MENTION_COVERAGE_MISMATCH"] = "相邻分片同一术语的候选与核验陈述不一致"
+    return codes
+
+
+def combine(results: list[tuple[Piece, Record, Record]]) -> tuple[Record, Record, set[int]]:
+    generated = {k: [] for k in EMPTY}
+    verification = dict(
+        status="ok", verification_diffs=[], verified_mentions=[], pending_verification_items=[]
+    )
+    warnings = set()
+    for number, (piece, gen, verified) in enumerate(results, 1):
+        codes = {}
+        anchor = piece.anchor()
+        first, last = anchor["start_line"], anchor["end_line"]
+        if (
+            verified.get("status") != "ok"
+            or verified.get("verification_diffs")
+            or (gen.get("pending_verification_items") or verified.get("pending_verification_items"))
+        ):
+            codes["BATCH_WARNING"] = "本片存在未决差异"
+        if len(results) > 1:
+            expected = {
+                field: anchor[field]
+                for field in ("start_line", "end_line", "start_offset", "end_offset")
+            }
+            if verified.get("covered_ranges") != [expected]:
+                codes["SOURCE_COVERAGE_MISMATCH"] = "核验范围缺失、重叠或未覆盖本片原文"
+        if number > 1:
+            codes.update(_boundary_issues(results[number - 2], results[number - 1]))
+        candidates = set()
+        coverage = []
+        for target, raw in ((generated, gen), (verification, verified)):
+            for key in target:
+                if key == "status":
+                    continue
+                items = raw.get(key)
+                if (
+                    raw.get("truncated")
+                    or not isinstance(items, list)
+                    or any(not isinstance(i, dict) for i in items)
+                ):
+                    codes["INCOMPLETE_RESPONSE"] = "模型响应不完整"
+                    continue
+                if key not in {"mentions", "verified_mentions", "candidates"}:
+                    target[key].extend(items)
+                    continue
+                found = Counter()
+                for item in items:
+                    start, end = item.get("start_line"), item.get("end_line")
+                    if (
+                        type(start) is not int
+                        or type(end) is not int
+                        or not first <= start <= end <= last
+                        or item.get("section_id") != piece.lines[start - first]["section_id"]
+                    ):
+                        codes["BATCH_ANCHOR_INVALID"] = "证据不在本片原文范围内"
+                        continue
+                    if key != "candidates" and not valid_mention(item):
+                        codes["INVALID_MENTION"] = "提及缺少术语、陈述或有效分类"
+                        continue
+                    if any(
+                        item.get(field) not in (None, anchor[field])
+                        for field in ("start_offset", "end_offset")
+                    ):
+                        codes["DUPLICATE_EVIDENCE"] = "证据偏移越过本片范围或重复计入上下文"
+                        continue
+                    item = dict(item)
+                    for field in ("start_offset", "end_offset"):
+                        item.pop(field, None)
+                        if anchor[field] is not None:
+                            item[field] = anchor[field]
+                    term = str(
+                        item.get("term" if key == "candidates" else "normalized_term") or ""
+                    ).strip()
+                    identity = (start, end, term)
+                    if key == "candidates":
+                        candidates.add(identity)
+                    found[identity] += 1
+                    if found[identity] > 1:
+                        codes["DUPLICATE_EVIDENCE"] = "同一出处重复计入"
+                        continue
+                    target[key].append(item)
+                if key != "candidates":
+                    coverage.append(found)
+        if (
+            len(coverage) != 2
+            or coverage[0] != coverage[1]
+            or (len(results) > 1 and not candidates.issubset(coverage[0]))
+        ):
+            codes["MENTION_COVERAGE_MISMATCH"] = "生成与核验的提及覆盖不一致"
+        if codes:
+            warnings.add(number)
+        for code, message in codes.items():
+            verification["verification_diffs"].append(
+                dict(
+                    code=code,
+                    diff_id=f"batch_{number}_{code}",
+                    severity="warning",
+                    section_id=piece.lines[0]["section_id"],
+                    start_line=first,
+                    end_line=last,
+                    message=message,
+                    batch_number=number,
+                    previous_range=results[number - 2][0].anchor() if number > 1 else None,
+                    current_range=anchor,
+                    linked_line=results[number - 2][0].lines[-1]["line_no"] if number > 1 else None,
+                )
+            )
+    return generated, verification, warnings

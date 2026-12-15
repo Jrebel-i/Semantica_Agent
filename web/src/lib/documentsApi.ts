@@ -133,9 +133,11 @@ export async function runZoneAMigrationTask(
 export async function retryZoneAMigrationTask(
   projectId: string,
   taskId: string,
+  reconciledCallId?: string,
 ): Promise<ApiResult<ZoneAMigrationTaskItem>> {
+  const suffix = reconciledCallId ? `?reconciled_call_id=${encodeURIComponent(reconciledCallId)}` : '';
   return apiRequest<ZoneAMigrationTaskItem>(
-    `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-a/migration-tasks/${encodeURIComponent(taskId)}/retry`,
+    `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-a/migration-tasks/${encodeURIComponent(taskId)}/retry${suffix}`,
     { method: 'POST' },
   );
 }

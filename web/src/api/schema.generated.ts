@@ -3034,6 +3034,29 @@ export interface components {
              */
             unedited_downstream: boolean;
         };
+        /** BatchProgress */
+        BatchProgress: {
+            /** Context */
+            context: {
+                [key: string]: unknown;
+            }[];
+            /** End Line */
+            end_line: number;
+            /** End Offset */
+            end_offset?: number | null;
+            /** Number */
+            number: number;
+            /** Page Number */
+            page_number?: number | null;
+            /** Paragraph Index */
+            paragraph_index?: number | null;
+            /** Stage */
+            stage: string;
+            /** Start Line */
+            start_line: number;
+            /** Start Offset */
+            start_offset?: number | null;
+        };
         /**
          * BindDtbDevKeyInput
          * @description Payload for PUT /api/v1/me/credentials/dtb-dev-key.
@@ -6834,6 +6857,8 @@ export interface components {
             effective_to?: string | null;
             /** End Line */
             end_line: number;
+            /** End Offset */
+            end_offset?: number | null;
             /** Matched Entity Ref */
             matched_entity_ref?: string | null;
             /** Mention Id */
@@ -6850,6 +6875,8 @@ export interface components {
             source_authority?: string | null;
             /** Start Line */
             start_line: number;
+            /** Start Offset */
+            start_offset?: number | null;
             /**
              * Statement Type
              * @default
@@ -6999,6 +7026,8 @@ export interface components {
         ZoneAMigrationTaskItem: {
             /** Attempt Count */
             attempt_count: number;
+            /** Batches */
+            batches?: components["schemas"]["BatchProgress"][];
             /** Candidate Manifest Sha256 */
             candidate_manifest_sha256?: string | null;
             /** Completed Stages */
@@ -7022,6 +7051,8 @@ export interface components {
              * @default false
              */
             legacy_baseline: boolean;
+            /** Outstanding Call Id */
+            outstanding_call_id?: string | null;
             /** Project Id */
             project_id: string;
             /**
@@ -9934,7 +9965,9 @@ export interface operations {
     };
     post_retry_zone_a_migration_task_api_v1_knowledge__project_id__zone_a_migration_tasks__task_id__retry_post: {
         parameters: {
-            query?: never;
+            query?: {
+                reconciled_call_id?: string | null;
+            };
             header?: never;
             path: {
                 project_id: string;

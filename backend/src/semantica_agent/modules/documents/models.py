@@ -12,7 +12,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
 )
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from semantica_agent.db.base import Base
 
@@ -161,6 +161,28 @@ class ZoneAMigrationTask(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
+    outstanding_call_id: Mapped[str | None] = mapped_column(String(64))
+    batch_plan_sha256: Mapped[str | None] = mapped_column(String(64))
+    batches: Mapped[list["ZoneAMigrationBatch"]] = relationship(
+        order_by="ZoneAMigrationBatch.number"
+    )
+
+
+class ZoneAMigrationBatch(Base):
+    """Source anchor and stage results, scoped by the immutable owner task."""
+
+    __tablename__ = "zone_a_migration_batches"
+    task_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("zone_a_migration_tasks.task_id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    number: Mapped[int] = mapped_column(Integer, primary_key=True)
+    anchor_json: Mapped[str] = mapped_column(Text)
+    stage: Mapped[str] = mapped_column(String(32))
+    generated_json: Mapped[str | None] = mapped_column(Text, deferred=True)
+    verified_json: Mapped[str | None] = mapped_column(Text, deferred=True)
+
 
 class ZoneAConceptMention(Base):
     """Extracted and verified concept/rule mention anchored to an immutable A-zone version."""
@@ -191,6 +213,8 @@ class ZoneAConceptMention(Base):
     section_id: Mapped[str] = mapped_column(String(64), nullable=False)
     start_line: Mapped[int] = mapped_column(Integer, nullable=False)
     end_line: Mapped[int] = mapped_column(Integer, nullable=False)
+    start_offset: Mapped[int | None] = mapped_column(Integer)
+    end_offset: Mapped[int | None] = mapped_column(Integer)
     normalized_term: Mapped[str] = mapped_column(String(256), nullable=False)
     triage_category: Mapped[str] = mapped_column(String(32), nullable=False)
     mention_role: Mapped[str] = mapped_column(String(48), nullable=False)

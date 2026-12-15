@@ -174,3 +174,25 @@ kubectl --context "<test-cluster-context>" -n semantica-agent-test rollout statu
    的绝对目录，确保对应服务器已安装上述扩展文件。在 backend 运行
    `python -m pytest tests/test_postgres_projects.py -q`。用例创建独立临时实例，
    仅用私有 Unix socket，未指定工具目录时跳过。此检查不替代隔离集群演练。
+
+## A 区长文档迁移（S04.4）
+
+升级至 0031 前排空旧任务，保留历史原文与快照。后台生成和核验沿用平台凭据。
+API 和 worker 使用相同的 `SEMANTICA_PLATFORM_MODEL_BUDGETS` 配置。配置为以模型名
+为键的 JSON 对象，逐个填写整数 `window`（上下文总量）、`output`（输出预留）、
+`margin`（含网关封装的安全余量）。仅在确认模型分词的 token 数不超过请求 UTF-8
+字节数时使用。按部署实际限额填写，缺少可信窗口会在请求前停止。
+以下数值仅演示结构。
+
+```json
+{
+  "generator-example": {"window": 32000, "output": 4096, "margin": 1024},
+  "verifier-example": {"window": 64000, "output": 4096, "margin": 2048}
+}
+```
+
+阅读器按原文行、字符范围及页码或段落核对失败片段。重试沿用已冻结计划和成功阶段。
+网关超时或执行结果未知时，先按调用号核对网关记录和费用，再决定是否重新发起。
+活跃调用有 120 秒保护期。超过保护期只允许人工核对，不代表上游已停止。
+模型、提示、解析器、窗口或端点变更后须先恢复原配置才能复用旧检查点。
+跨片否定、例外、覆盖缺口和证据冲突会阻止整篇交接，保留上一已同步版本。

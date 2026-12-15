@@ -1,0 +1,448 @@
+"""S04.4 public upload, execution, import and reader contracts."""
+
+import pytest
+from test_document_migration import _FakeDualModelClient
+from test_document_snapshots import ZONE, confirm, stage
+from test_document_snapshots import kb as kb
+
+
+def test_missing_verifier_window_stops_before_generation(kb):
+    client, settings = kb
+    settings.platform_model_budgets.pop("qwen-max")
+    result = stage(client)
+    assert result["status"] == "failed"
+    assert result["error_code"] == "MODEL_WINDOW_UNKNOWN"
+    assert not client.app.state.zone_a_migration_client.generate_calls
+
+
+def test_short_document_sends_numbered_text_once_with_independent_reserves(kb, monkeypatch):
+    import io
+    import json
+
+    from semantica_agent.modules.documents.migrator import HttpPlatformDualModelClient
+
+    client, settings = kb
+    gateway = client.app.state.zone_a_migration_client
+    requests = []
+
+    def complete(request, **_):
+        requests.append(request.data)
+        body = json.loads(request.data)
+        data = json.loads(body["messages"][1]["content"])
+        reply = (
+            gateway.generate_structured_candidates(**data)
+            if len(requests) == 1
+            else gateway.verify_structured_candidates(**data)
+        )
+        return io.BytesIO(
+            json.dumps(
+                dict(choices=[dict(message=dict(content=json.dumps(reply)), finish_reason="stop")])
+            ).encode()
+        )
+
+    monkeypatch.setattr("urllib.request.urlopen", complete)
+    client.app.state.zone_a_migration_client = HttpPlatformDualModelClient()
+    assert stage(client)["stage"] == "staged_candidate"
+    assert len(requests) == 2
+    for request in requests:
+        body = json.loads(request)
+        assert request.decode().count("有效订单需已出票且非测试单。") == 1
+        assert body["max_tokens"] == settings.platform_model_budgets[body["model"]].output
+        settings.platform_model_budgets[body["model"]].check(request)
+    assert len(requests[1]) > len(requests[0])
+
+
+def test_exact_window_includes_output_and_safety_margin():
+    from semantica_agent.request_budget import BudgetError, ModelBudget
+
+    limits = ModelBudget(window=13, output=6, margin=4)
+    assert limits.check("字".encode()) == 3
+    with pytest.raises(BudgetError):
+        limits.check("字!".encode())
+
+
+class Batches(_FakeDualModelClient):
+    def verify_structured_candidates(self, **kwargs):
+        result = super().verify_structured_candidates(**kwargs)
+        rows = kwargs["lines"]
+        result["boundary_status"] = "ok"
+        result["covered_ranges"] = [
+            dict(
+                start_line=rows[0]["line_no"],
+                end_line=rows[-1]["line_no"],
+                start_offset=rows[0].get("start_offset"),
+                end_offset=rows[-1].get("end_offset"),
+            )
+        ]
+        return result
+
+    def generate_structured_candidates(self, **kwargs):
+        self.generate_calls.append(kwargs)
+        line = kwargs["lines"][-1]
+        anchor = dict(
+            section_id=line["section_id"], start_line=line["line_no"], end_line=line["line_no"]
+        )
+        return dict(
+            candidates=[dict(term="订单", summary="已出票", **anchor)],
+            mentions=[
+                dict(
+                    normalized_term="订单",
+                    summary_claim="已出票",
+                    triage_category="DEFINITIONAL",
+                    **anchor,
+                )
+            ],
+            pending_verification_items=[],
+        )
+
+
+def test_large_table_resumes_only_failed_verification_and_locates_each_source(kb):
+    from fastapi.testclient import TestClient
+
+    from semantica_agent.app import create_app
+    from semantica_agent.request_budget import ModelBudget
+
+    client, settings = kb
+    settings.platform_model_budgets["qwen-max"] = ModelBudget(window=5500, output=1024, margin=512)
+    gateway = client.app.state.zone_a_migration_client = Batches()
+    gateway.fail_verify = True
+    text = (
+        "\n\n## 对照\n|状态码|含义|\n|---|---|\n"
+        + "|ISSUED|已出票|\n" * 30
+        + "|LONG|"
+        + "订单" * 1600
+        + "|"
+    )
+    task = stage(client, text)
+    assert task["status"] == "failed"
+    assert len(task.get("batches", [])) > 4
+    assert task["batches"][0]["stage"] == "verify_failed"
+    url = f"{ZONE}/migration-tasks/{task['task_id']}"
+    assert client.post(url + "/confirm", json=dict(manifest_sha256="a" * 64)).status_code == 409
+    with TestClient(create_app(settings), headers=dict(client.headers)) as resumed:
+        gateway.fail_verify = False
+        resumed.app.state.zone_a_migration_client = gateway
+        assert resumed.post(url + "/retry").status_code == 200
+        done = resumed.post(url + "/run").json()["data"]
+        assert done["stage"] == "staged_candidate", done
+        assert len(gateway.generate_calls) == len(done["batches"]) == len(gateway.verify_calls) - 1
+        assert all(row["stage"] == "verified" for row in done["batches"])
+        confirm(resumed, settings, done)
+        detail = resumed.get(f"{ZONE}/documents/{task['doc_id']}").json()["data"]
+    calls = gateway.generate_calls
+    assert any(
+        c["kind"] == "table_header" and c["line_no"] == 5 for call in calls for c in call["context"]
+    )
+    assert any(c["kind"] == "breadcrumb" for call in calls for c in call["context"])
+    assert all("normalized_text" not in call for call in calls)
+    assert all(len(call["generated_payload"]["mentions"]) == 1 for call in gateway.verify_calls)
+    large = [ln for call in calls for ln in call["lines"] if ln["line_no"] == 37]
+    assert len(large) > 1
+    assert "".join(line["text"] for line in large) == detail["lines"][36]["text"]
+    assert large[0]["start_offset"] == 0 and large[-1]["end_offset"] == len(
+        detail["lines"][36]["text"]
+    )
+    assert all(x["end_offset"] == y["start_offset"] for x, y in zip(large, large[1:], strict=False))
+
+
+def test_uncertain_call_requires_reconciliation_and_prior_attempt_cannot_overwrite(kb):
+    client, settings = kb
+
+    class Timeout(Batches):
+        def verify_structured_candidates(self, **kwargs):
+            raise TimeoutError("private response data")
+
+    client.app.state.zone_a_migration_client = Timeout()
+    task = stage(client)
+    assert task["error_code"] == "MODEL_RESULT_UNKNOWN"
+    assert "private" not in task["error_detail"]
+    call_id = task.get("outstanding_call_id")
+    assert call_id and len(call_id) == 32
+    url = f"{ZONE}/migration-tasks/{task['task_id']}"
+    assert client.post(url + "/retry").status_code == 409
+    assert client.post(url + "/run").json()["data"] == task
+    assert client.post(url + "/retry?reconciled_call_id=" + "a" * 32).status_code == 409
+    assert client.post(url + "/retry?reconciled_call_id=" + call_id).status_code == 200
+    gateway = client.app.state.zone_a_migration_client = Batches()
+    assert client.post(url + "/run").json()["data"]["stage"] == "staged_candidate"
+    assert len(gateway.generate_calls) == 0 and len(gateway.verify_calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("case", "code"),
+    [
+        ("但上述订单不包括赠票。", "CROSS_BATCH_EXCEPTION"),
+        ("遗漏", "MENTION_COVERAGE_MISMATCH"),
+        ("空洞", "SOURCE_COVERAGE_MISMATCH"),
+        ("重复", "DUPLICATE_EVIDENCE"),
+        ("越界", "BATCH_ANCHOR_INVALID"),
+        ("警告", "BATCH_WARNING"),
+    ],
+)
+def test_document_gate_never_publishes_partial_results(kb, case, code):
+    from semantica_agent.request_budget import ModelBudget
+
+    client, settings = kb
+    baseline = confirm(client, settings, stage(client))
+    settings.platform_model_budgets["qwen-max"] = ModelBudget(window=5500, output=1024, margin=512)
+
+    class BadBatch(Batches):
+        def verify_structured_candidates(self, **kwargs):
+            result = super().verify_structured_candidates(**kwargs)
+            if len(self.verify_calls) == 2:
+                mentions = result["verified_mentions"]
+                if case == "空洞":
+                    result.pop("covered_ranges")
+                if case == "遗漏":
+                    result["verified_mentions"] = []
+                elif case == "重复":
+                    result["verified_mentions"] = mentions * 2
+                elif case == "越界":
+                    result["verified_mentions"] = [dict(mentions[0], start_line=1, end_line=1)]
+                elif case == "警告":
+                    result["status"] = "warning"
+            return result
+
+    client.app.state.zone_a_migration_client = BadBatch()
+    task = stage(client, "\n\n## 对照\n" + "|ISSUED|已出票|\n" * 30 + case)
+    assert task["status"] == "verify_warning"
+    assert not task["candidate_manifest_sha256"]
+    detail = client.get(f"{ZONE}/documents/{task['doc_id']}").json()["data"]
+    assert detail["published_version_id"] == baseline["version_id"]
+    assert code in [d["code"] for d in detail["verification_diffs"]]
+    assert any(batch["stage"] == "verify_warning" for batch in task["batches"])
+
+
+def test_frozen_window_change_rejected_and_unprivileged_retry_forbidden(kb):
+    from test_zone_c_git_commit import _seed_user_headers
+
+    from semantica_agent.request_budget import ModelBudget
+
+    client, settings = kb
+    gateway = client.app.state.zone_a_migration_client
+    gateway.fail_verify = True
+    task = stage(client)
+    url = f"{ZONE}/migration-tasks/{task['task_id']}"
+    viewer = _seed_user_headers(settings, user_id="usr_other", username="viewer", role_id="user")
+    assert (
+        client.post(url + "/retry?reconciled_call_id=" + "a" * 32, headers=viewer).status_code
+        == 403
+    )
+    assert client.get(ZONE + "/migration-tasks", headers=viewer).status_code == 403
+    original = settings.platform_model_budgets["qwen-plus"]
+    settings.platform_model_budgets["qwen-plus"] = ModelBudget(
+        window=65536, output=4096, margin=512
+    )
+    assert client.post(url + "/retry").status_code == 200
+    assert client.post(url + "/run").json()["data"]["error_code"] == "BATCH_PLAN_CHANGED"
+    assert len(gateway.generate_calls) == len(gateway.verify_calls) == 1
+    settings.platform_model_budgets["qwen-plus"] = original
+    gateway.fail_verify = False
+    assert client.post(url + "/retry").status_code == 200
+    assert client.post(url + "/run").json()["data"]["stage"] == "staged_candidate"
+    assert len(gateway.generate_calls) == 1 and len(gateway.verify_calls) == 2
+
+
+@pytest.mark.parametrize("kind", ["pdf", "docx"])
+def test_page_and_paragraph_offsets_survive_historical_import(kb, kind):
+    from test_documents import _build_docx_bytes, _build_pdf_bytes
+
+    from semantica_agent.request_budget import ModelBudget
+
+    client, settings = kb
+    settings.platform_model_budgets["qwen-max"] = ModelBudget(window=5500, output=1024, margin=512)
+    client.app.state.zone_a_migration_client = Batches()
+    text = "净结算金额以清分账单为准。" * 100
+    if kind == "pdf":
+        raw = _build_pdf_bytes([["1. 总则"], [text]])
+        field = "page_number"
+    else:
+        raw = _build_docx_bytes([("Heading1", "Word 结算规章"), (None, text)])
+        field = "paragraph_index"
+    upload = client.post(ZONE + "/documents", files=[("files", ("rules." + kind, raw))]).json()[
+        "data"
+    ]["items"][0]
+    task = client.post(f"{ZONE}/migration-tasks/{upload['task_id']}/run").json()["data"]
+    confirm(client, settings, task)
+    data = client.get(
+        f"{ZONE}/documents/{task['doc_id']}", params={"version_id": task["version_id"]}
+    ).json()["data"]
+    assert data["lines"][1][field] == 2
+    pieces = [item for item in data["latest_task"]["batches"] if item["start_line"] == 2]
+    assert len(pieces) > 1 and all(item[field] == 2 for item in pieces)
+    assert any(item["end_offset"] == len(text) for item in data["mentions"])
+
+
+def test_oversize_generation_never_sent_to_verifier(kb):
+    from semantica_agent.request_budget import ModelBudget
+
+    client, settings = kb
+    settings.platform_model_budgets["qwen-max"] = ModelBudget(window=5500, output=1024, margin=512)
+
+    class Large(Batches):
+        def generate_structured_candidates(self, **kwargs):
+            generated = super().generate_structured_candidates(**kwargs)
+            generated["candidates"][0]["summary"] = "订单" * 1000
+            return generated
+
+    gateway = client.app.state.zone_a_migration_client = Large()
+    task = stage(client)
+    assert task["error_code"] == "MODEL_WINDOW_EXCEEDED" and task["failure_stage"] == "verify"
+    assert not gateway.verify_calls
+
+
+def test_truncated_generation_does_not_become_a_reusable_success(kb):
+    client, _ = kb
+
+    class Truncated(Batches):
+        def generate_structured_candidates(self, **kwargs):
+            return dict(super().generate_structured_candidates(**kwargs), truncated=True)
+
+    gateway = client.app.state.zone_a_migration_client = Truncated()
+    item = stage(client)
+    assert item["status"] == "failed" and item["failure_stage"] == "generate"
+    assert not gateway.verify_calls
+    tasks = client.get(
+        ZONE + "/migration-tasks", params={"doc_id": item["doc_id"], "page_size": 1}
+    ).json()["data"]
+    assert tasks["items"][0]["batches"][0]["stage"] == "generate_failed"
+    assert tasks["total"] == 1
+    url = f"{ZONE}/migration-tasks/{item['task_id']}"
+    assert client.post(url + "/retry").status_code == 200
+    fresh = client.app.state.zone_a_migration_client = Batches()
+    assert client.post(url + "/run").json()["data"]["stage"] == "staged_candidate"
+    assert len(fresh.generate_calls) == 1
+
+
+def test_gateway_timeout_requires_manual_reconciliation(kb, monkeypatch):
+    import urllib.error
+
+    from semantica_agent.modules.documents.migrator import HttpPlatformDualModelClient
+
+    client, _ = kb
+
+    def timeout(request, **_):
+        raise urllib.error.HTTPError(request.full_url, 504, "Gateway Timeout", {}, None)
+
+    monkeypatch.setattr("urllib.request.urlopen", timeout)
+    client.app.state.zone_a_migration_client = HttpPlatformDualModelClient()
+    task = stage(client)
+    assert task["error_code"] == "MODEL_RESULT_UNKNOWN"
+    assert task["outstanding_call_id"]
+    assert client.post(f"{ZONE}/migration-tasks/{task['task_id']}/retry").status_code == 409
+
+
+def test_live_gateway_call_cannot_be_taken_over(kb):
+    client, _ = kb
+    attempts = []
+
+    class Live(Batches):
+        def generate_structured_candidates(self, **kwargs):
+            tasks = client.get(ZONE + "/migration-tasks").json()["data"]["items"]
+            task = tasks[0]
+            url = f"{ZONE}/migration-tasks/{task['task_id']}/retry"
+            result = client.post(url, params={"reconciled_call_id": kwargs["call_id"]})
+            attempts.append((result.status_code, task["outstanding_call_id"]))
+            return super().generate_structured_candidates(**kwargs)
+
+    client.app.state.zone_a_migration_client = Live()
+    task = stage(client)
+    assert attempts == [(409, None)]
+    assert task["stage"] == "staged_candidate"
+
+
+@pytest.mark.parametrize("side", ["generate", "verify"])
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("summary_claim", None),
+        ("summary_claim", "  "),
+        ("summary_claim", 123),
+        ("triage_category", None),
+        ("triage_category", "unsupported"),
+    ],
+)
+def test_incomplete_mention_cannot_become_a_definition(kb, side, field, value):
+    client, _ = kb
+
+    class Invalid(_FakeDualModelClient):
+        def corrupt(self, item):
+            if value is None:
+                item.pop(field)
+            else:
+                item[field] = value
+
+        def generate_structured_candidates(self, **kwargs):
+            result = super().generate_structured_candidates(**kwargs)
+            if side == "generate":
+                self.corrupt(result["mentions"][0])
+            return result
+
+        def verify_structured_candidates(self, **kwargs):
+            result = super().verify_structured_candidates(**kwargs)
+            if side == "verify":
+                item = dict(result["verified_mentions"][0])
+                self.corrupt(item)
+                result["verified_mentions"] = [item]
+            return result
+
+    client.app.state.zone_a_migration_client = Invalid()
+    task = stage(client)
+    assert task["status"] in {"failed", "verify_warning"}
+    assert not task["candidate_manifest_sha256"]
+    assert not client.get(f"{ZONE}/documents/{task['doc_id']}").json()["data"]["mentions"]
+
+
+@pytest.mark.parametrize(
+    ("case", "code"),
+    [
+        ("left_negation", "CROSS_BATCH_EXCEPTION"),
+        ("missing_review", "BOUNDARY_UNCONFIRMED"),
+        ("lost_claim", "MENTION_COVERAGE_MISMATCH"),
+        ("empty_result", "BOUNDARY_UNCONFIRMED"),
+        ("changed_claim", "MENTION_COVERAGE_MISMATCH"),
+        ("copied_context", "DUPLICATE_EVIDENCE"),
+    ],
+)
+def test_boundary_compares_both_sources_and_claims(kb, case, code):
+    from semantica_agent.request_budget import ModelBudget
+
+    client, settings = kb
+    settings.platform_model_budgets["qwen-max"] = ModelBudget(window=5500, output=1024, margin=512)
+
+    class Boundary(Batches):
+        def generate_structured_candidates(self, **kwargs):
+            result = super().generate_structured_candidates(**kwargs)
+            if kwargs["lines"][0].get("start_offset") and case == "empty_result":
+                result["mentions"] = []
+                result["candidates"] = []
+            if kwargs["lines"][0].get("start_offset") and case == "lost_claim":
+                result["mentions"] = []
+            if kwargs["lines"][0].get("start_offset") and case == "copied_context":
+                for item in result["mentions"] + result["candidates"]:
+                    item.update(start_offset=0, end_offset=1)
+            return result
+
+        def verify_structured_candidates(self, **kwargs):
+            result = super().verify_structured_candidates(**kwargs)
+            if kwargs["lines"][0].get("start_offset"):
+                if case == "missing_review":
+                    result.pop("boundary_status", None)
+                if case == "changed_claim":
+                    result["verified_mentions"] = [
+                        dict(result["verified_mentions"][0], summary_claim="未出票")
+                    ]
+            return result
+
+    client.app.state.zone_a_migration_client = Boundary()
+    prefix = "以下均不适用：" if case == "left_negation" else "普通订单"
+    task = stage(client, prefix + "有效订单" * 800)
+    assert task["status"] == "verify_warning"
+    detail = client.get(f"{ZONE}/documents/{task['doc_id']}").json()["data"]
+    diff = next(
+        d
+        for d in detail["verification_diffs"]
+        if d["code"] == code and d["current_range"]["start_offset"]
+    )
+    assert diff["previous_range"]["end_line"] == diff["current_range"]["start_line"] == 2
+    assert diff["previous_range"]["end_offset"] == diff["current_range"]["start_offset"]

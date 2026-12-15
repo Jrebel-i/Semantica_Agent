@@ -91,6 +91,7 @@ def candidate_bytes(session: Session, project_id: str, task_id: str) -> bytes:
             c.name: getattr(row, c.name)
             for c in ZoneAConceptMention.__table__.columns
             if c.name != "created_at"
+            and not (c.name in {"start_offset", "end_offset"} and getattr(row, c.name) is None)
         }
         item["unresolved_terms"] = json.loads(item.pop("unresolved_terms_json"))
         mentions.append(item)

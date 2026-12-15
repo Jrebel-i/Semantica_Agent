@@ -16,6 +16,7 @@ import {
   confirmZoneAImport,
   createZoneAFolder,
   fetchZoneADocumentDetail,
+  fetchZoneAMigrationTasks,
   fetchZoneATree,
   retryZoneAMigrationTask,
   runZoneAMigrationTask,
@@ -25,8 +26,10 @@ import {
   type ZoneADocumentDetailData,
   type ZoneAFolderNode,
   type ZoneATreeData,
+  type ZoneAMigrationTaskItem,
 } from '../lib/documentsApi';
 import type { ProjectItem } from '../lib/projectsApi';
+import { DocumentBatchProgress, SourceLine, type SourceRange } from './DocumentBatchProgress';
 import { AccessibleModal } from './AccessibleModal';
 import { RequestStateView } from './RequestStateView';
 
@@ -103,7 +106,7 @@ function ProjectDocuments({ project, onUnauthorized }: ZoneADocumentsPanelProps)
     requestId: string | null;
   } | null>(null);
   const [readerTab, setReaderTab] = useState<'original' | 'candidates' | 'diffs'>('original');
-  const [jumpRange, setJumpRange] = useState<{ start_line: number; end_line: number } | null>(null);
+  const [jumpRange, setJumpRange] = useState<SourceRange | null>(null);
   const [taskActionPending, setTaskActionPending] = useState(false);
   const [taskActionError, setTaskActionError] = useState<string | null>(null);
 
@@ -143,8 +146,9 @@ function ProjectDocuments({ project, onUnauthorized }: ZoneADocumentsPanelProps)
   }, []);
 
   useEffect(() => {
-    firstHighlightedLine.current?.scrollIntoView?.({ block: 'nearest' });
-  }, [docDetail, readerTab]);
+    const line = firstHighlightedLine.current;
+    (line?.querySelector('mark') ?? line)?.scrollIntoView?.({ block: 'nearest' });
+  }, [docDetail?.lines, readerTab]);
 
   const loadTree = useCallback(
     async (opts?: { overrideFolder?: string; overridePage?: number }) => {
@@ -281,11 +285,11 @@ function ProjectDocuments({ project, onUnauthorized }: ZoneADocumentsPanelProps)
     setMobileReading(true);
   };
 
-  const handleJumpToLines = (startLine: number, endLine: number) => {
+  const handleJumpToLines = (startLine: number, endLine: number, range?: SourceRange) => {
     if (!docDetail) return;
     setSelectedVersionId(docDetail.active_version.version_id);
     setSelectedSectionId(null);
-    setJumpRange({ start_line: startLine, end_line: endLine });
+    setJumpRange(range ?? { start_line: startLine, end_line: endLine });
     setReaderTab('original');
   };
 
@@ -328,6 +332,51 @@ function ProjectDocuments({ project, onUnauthorized }: ZoneADocumentsPanelProps)
   const manifest = staged ? task.candidate_manifest_sha256 : null;
   const migrationLabel = restaging ? '待重新核验' : staged ? '待核对导入' : null;
 
+  const uncertain = Boolean(task?.outstanding_call_id);
+
+  useEffect(() => {
+    if (!task || staged || restaging || task.stale_ignored ||
+        (!taskActionPending && task.status !== 'pending' && task.status !== 'migrating')) return;
+    const guard = new RequestGenerationGuard();
+    let timer: number;
+    const poll = async () => {
+      const { generation, signal } = guard.next();
+      let next: ZoneAMigrationTaskItem | undefined;
+      let pages = 1;
+      for (let page = 1; page <= pages; page++) {
+        const result = await fetchZoneAMigrationTasks(projectId, { docId: task.doc_id, page }, signal);
+        if (!guard.isCurrent(generation)) return;
+        if (result.kind === 'unauthorized' || result.kind === 'forbidden') {
+          setDocDetail(null);
+          setDocError({ code: result.code, message: result.message, requestId: result.requestId });
+          if (result.kind === 'unauthorized') onUnauthorized?.(result);
+          return;
+        }
+        if (!result.ok || !result.data) break;
+        if (page === 1) pages = result.data.total_pages;
+        next = result.data.items.find((entry) =>
+          entry.project_id === projectId && entry.doc_id === task.doc_id &&
+          entry.version_id === task.version_id && entry.task_id === task.task_id);
+        if (next) break;
+      }
+      if (!next) {
+        timer = window.setTimeout(poll, 2000);
+        return;
+      }
+      if (!taskActionPending && (next.stage === 'staged_candidate' ||
+          (next.status !== 'migrating' && next.status !== 'pending'))) {
+        await loadDocDetail(task.doc_id, task.version_id, selectedSectionId);
+      } else {
+        setDocDetail((current) => current?.latest_task === task ? { ...current, latest_task: next } : current);
+      }
+    };
+    timer = window.setTimeout(poll, 2000);
+    return () => {
+      window.clearTimeout(timer);
+      guard.abort();
+    };
+  }, [task, staged, restaging, taskActionPending, projectId, loadDocDetail, selectedSectionId, onUnauthorized]);
+
   const handleMigration = async (operation: 'run' | 'confirm') => {
     if (!docDetail || !task || isArchived || taskActionPending) return;
     if ((restaging || staged) && docDetail.is_deprecated) return;
@@ -354,11 +403,16 @@ function ProjectDocuments({ project, onUnauthorized }: ZoneADocumentsPanelProps)
   };
 
   const handleRetryMigration = async () => {
-    if (!docDetail?.latest_task || isArchived) return;
+    if (!docDetail?.latest_task || isArchived || taskActionPending) return;
+    if (uncertain && !window.confirm(
+      `请核对后台模型网关记录（${task?.outstanding_call_id}），确认调用已停止且没有可恢复的结果。重复调用可能产生费用。已核对并重试？`
+    )) return;
     const { generation } = actionGuardRef.current.next();
     setTaskActionPending(true);
     setTaskActionError(null);
-    const retryRes = await retryZoneAMigrationTask(projectId, docDetail.latest_task.task_id);
+    const retryRes = await retryZoneAMigrationTask(
+      projectId, docDetail.latest_task.task_id, docDetail.latest_task.outstanding_call_id ?? undefined,
+    );
     if (!actionGuardRef.current.isCurrent(generation)) return;
     if (retryRes.kind === 'unauthorized') {
       setTaskActionPending(false);
@@ -954,7 +1008,7 @@ function ProjectDocuments({ project, onUnauthorized }: ZoneADocumentsPanelProps)
                           </button>
                         )}
                         {(docDetail.latest_task.status === 'failed' ||
-                          docDetail.latest_task.status === 'verify_warning') && (
+                          docDetail.latest_task.status === 'verify_warning' || uncertain) && (
                           <button
                             type="button"
                             disabled={isArchived || taskActionPending}
@@ -962,13 +1016,19 @@ function ProjectDocuments({ project, onUnauthorized }: ZoneADocumentsPanelProps)
                             onClick={() => void handleRetryMigration()}
                             className="rounded-lg border border-[var(--line)] bg-[var(--sheet)] px-2.5 py-1 text-[11px] font-medium hover:bg-[var(--hover)] disabled:opacity-50"
                           >
-                            重试迁移 (v{docDetail.active_version.version_number})
+                            {uncertain ? '核对后重试' : '重试迁移'} (v{docDetail.active_version.version_number})
                           </button>
                         )}
                       </div>
                     )}
                   </div>
 
+                  {task?.batches && task.batches.length > 0 && (
+                    <DocumentBatchProgress
+                      batches={task.batches}
+                      onJump={(range) => handleJumpToLines(range.start_line, range.end_line, range)}
+                    />
+                  )}
                   {(restaging || staged) && (
                     <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--tint)] p-2">
                       <span>
@@ -1105,7 +1165,7 @@ function ProjectDocuments({ project, onUnauthorized }: ZoneADocumentsPanelProps)
                             <button
                               type="button"
                               data-testid={`btn-jump-mention-${m.mention_id}`}
-                              onClick={() => handleJumpToLines(m.start_line, m.end_line)}
+                              onClick={() => handleJumpToLines(m.start_line, m.end_line, m)}
                               className="shrink-0 rounded border border-[var(--line)] bg-[var(--paper)] px-2 py-1 text-[11px] font-medium hover:bg-[var(--hover)]"
                             >
                               跳转原文 L{m.start_line}–{m.end_line}
@@ -1214,7 +1274,7 @@ function ProjectDocuments({ project, onUnauthorized }: ZoneADocumentsPanelProps)
                           {ln.paragraph_index ? ` · ¶${ln.paragraph_index}` : ''}
                         </span>
                         <span className="min-w-0 flex-1 whitespace-pre-wrap break-words">
-                          {ln.text}
+                          <SourceLine text={ln.text} range={hl ? jumpRange : null} />
                         </span>
                       </div>
                     );

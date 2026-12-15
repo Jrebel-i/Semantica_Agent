@@ -5,15 +5,15 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import asdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from math import ceil
 from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import Engine, delete, select
+from sqlalchemy import Engine, delete, func, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer, selectinload
 
 from semantica_agent.config import Settings
 from semantica_agent.core.envelope import PaginatedData
@@ -52,7 +52,8 @@ from semantica_agent.modules.jobs.usecases import SubmitJobInput, submit_job_in_
 from semantica_agent.modules.operations.models import PlatformModelConfig
 from semantica_agent.modules.projects.models import Project
 
-from . import snapshots
+from . import batches, snapshots
+from .checkpoints import Checkpoints, Superseded
 
 MigrationStatus = Literal["synced", "migrating", "verify_warning", "pending", "failed"]
 
@@ -204,6 +205,8 @@ class ZoneAConceptMentionItem(BaseModel):
     section_id: str
     start_line: int
     end_line: int
+    start_offset: int | None = None
+    end_offset: int | None = None
     normalized_term: str
     triage_category: str
     mention_role: str
@@ -225,6 +228,18 @@ class UpdateDocumentFlagsInput(BaseModel):
     is_frozen: bool | None = None
 
 
+class BatchProgress(BaseModel):
+    number: int
+    stage: str
+    start_line: int
+    end_line: int
+    start_offset: int | None = None
+    end_offset: int | None = None
+    page_number: int | None = None
+    paragraph_index: int | None = None
+    context: list[dict[str, Any]]
+
+
 class ZoneAMigrationTaskItem(BaseModel):
     """Serialized Zone A migration task tracking execution stage & retry count."""
 
@@ -237,6 +252,8 @@ class ZoneAMigrationTaskItem(BaseModel):
     stage: str
     attempt_count: int
     failure_stage: str | None = None
+    outstanding_call_id: str | None = None
+    batches: list[BatchProgress] = Field(default_factory=list)
     completed_stages: list[str] = Field(default_factory=list)
     generate_model: str | None = None
     verify_model: str | None = None
@@ -956,6 +973,7 @@ def get_zone_a_document_detail(
                 )
         version_task = session.scalar(
             select(ZoneAMigrationTask)
+            .options(selectinload(ZoneAMigrationTask.batches))
             .where(
                 ZoneAMigrationTask.project_id == project_id,
                 ZoneAMigrationTask.version_id == active.version_id,
@@ -1072,6 +1090,8 @@ def get_zone_a_document_detail(
                 start_line=int(m.start_line),
                 end_line=int(m.end_line),
                 normalized_term=m.normalized_term,
+                start_offset=m.start_offset,
+                end_offset=m.end_offset,
                 triage_category=m.triage_category,
                 mention_role=m.mention_role,
                 summary_claim=m.summary_claim,
@@ -1105,6 +1125,17 @@ def _safe_json_obj(raw: str | None, fallback: Any) -> Any:
         return fallback
 
 
+def _call_is_active(task: ZoneAMigrationTask, now: datetime) -> bool:
+    # Allow a full gateway timeout plus a grace period for a lost worker.
+    # Legacy calls have no plan and already require operator reconciliation.
+    return bool(
+        task.outstanding_call_id
+        and task.batch_plan_sha256
+        and task.stage in {"generating", "verifying"}
+        and now < _utc_now(task.updated_at) + timedelta(seconds=120)
+    )
+
+
 def _serialize_task(row: ZoneAMigrationTask) -> ZoneAMigrationTaskItem:
     completed = _safe_json_obj(row.completed_stages_json, [])
     return ZoneAMigrationTaskItem(
@@ -1117,6 +1148,11 @@ def _serialize_task(row: ZoneAMigrationTask) -> ZoneAMigrationTaskItem:
         stage=row.stage,
         attempt_count=int(row.attempt_count),
         failure_stage=row.failure_stage,
+        outstanding_call_id=None if _call_is_active(row, _utc_now()) else row.outstanding_call_id,
+        batches=[
+            BatchProgress(number=b.number, stage=b.stage, **json.loads(b.anchor_json))
+            for b in row.batches
+        ],
         completed_stages=[str(x) for x in completed] if isinstance(completed, list) else [],
         generate_model=row.generate_model,
         verify_model=row.verify_model,
@@ -1146,23 +1182,29 @@ def list_zone_a_migration_tasks(
     session_factory = create_session_factory(engine)
     with session_factory() as session:
         _require_zone_a_project(session, project_id, require_writable=False)
-        stmt = select(ZoneAMigrationTask).where(ZoneAMigrationTask.project_id == project_id)
+        filters = [ZoneAMigrationTask.project_id == project_id]
         if status:
-            stmt = stmt.where(ZoneAMigrationTask.status == status)
+            filters.append(ZoneAMigrationTask.status == status)
         if doc_id:
-            stmt = stmt.where(ZoneAMigrationTask.doc_id == doc_id)
-        rows = list(
-            session.scalars(
-                stmt.order_by(
-                    ZoneAMigrationTask.updated_at.desc(), ZoneAMigrationTask.task_id.asc()
-                )
-            ).all()
+            filters.append(ZoneAMigrationTask.doc_id == doc_id)
+        total = session.scalar(select(func.count(ZoneAMigrationTask.task_id)).where(*filters))
+        # Progress polling needs anchors for this page only, never model payloads.
+        stmt = (
+            select(ZoneAMigrationTask)
+            .options(
+                selectinload(ZoneAMigrationTask.batches),
+                defer(ZoneAMigrationTask.generated_payload_json),
+                defer(ZoneAMigrationTask.verification_payload_json),
+            )
+            .where(*filters)
+            .order_by(ZoneAMigrationTask.updated_at.desc(), ZoneAMigrationTask.task_id.asc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
         )
-    total = len(rows)
+        rows = session.scalars(stmt).all()
     total_pages = ceil(total / page_size) if total > 0 else 0
-    start = (page - 1) * page_size
     return PaginatedData(
-        items=[_serialize_task(r) for r in rows[start : start + page_size]],
+        items=[_serialize_task(r) for r in rows],
         page=page,
         page_size=page_size,
         total=total,
@@ -1176,6 +1218,7 @@ def retry_zone_a_migration_task(
     task_id: str,
     *,
     actor: SessionData,
+    reconciled_call_id: str | None = None,
     request_id: str,
     now: datetime | None = None,
 ) -> ZoneAMigrationTaskItem:
@@ -1199,12 +1242,25 @@ def retry_zone_a_migration_task(
                 code="DOC_VERSION_NOT_FOUND",
                 message="Document version for migration task is missing",
             )
+        if _call_is_active(task, ts):
+            raise AppError(status_code=409, code="MODEL_CALL_ACTIVE", message="模型调用尚在进行")
+        if reconciled_call_id is not None and reconciled_call_id != task.outstanding_call_id:
+            raise AppError(
+                status_code=409, code="STALE_RECONCILIATION", message="任务已更新，请重新核对"
+            )
         if task.status == "pending" and _ensure_migration_job(
             session, task, version, user_id=actor.user.user_id, now=ts, repair=True
         ):
             session.commit()
             return _serialize_task(task)
-        if task.status not in {"failed", "verify_warning"}:
+        uncertain = task.outstanding_call_id is not None
+        if uncertain and reconciled_call_id != task.outstanding_call_id:
+            raise AppError(
+                status_code=409,
+                code="MODEL_RESULT_UNKNOWN",
+                message="请先核对本次网关调用结果，再确认是否重试",
+            )
+        if task.status not in {"failed", "verify_warning"} and not uncertain:
             raise AppError(
                 status_code=409,
                 code="TASK_NOT_RETRYABLE",
@@ -1212,6 +1268,30 @@ def retry_zone_a_migration_task(
             )
         completed = _safe_json_obj(task.completed_stages_json, [])
         has_generated = isinstance(completed, list) and "generated" in completed
+        for batch in task.batches:
+            if batch.stage in {
+                "generating",
+                "verifying",
+                "generate_failed",
+                "verify_failed",
+                "verify_warning",
+            }:
+                batch.stage = "generated" if batch.generated_json else "pending"
+                batch.verified_json = None
+        if uncertain:
+            _record_audit(
+                session,
+                action="zone_a_call_reconciled",
+                outcome="retry",
+                request_id=request_id,
+                now=ts,
+                actor_user_id=actor.user.user_id,
+                actor_username=actor.user.username,
+                session_id=actor.session_id,
+                reason_code=f"{project_id}:{task_id}:{reconciled_call_id}",
+            )
+            task.outstanding_call_id = None
+        task.completed_stages_json = json.dumps(["generated"] if has_generated else [])
         task.attempt_count = int(task.attempt_count) + 1
         task.status = "pending"
         task.stage = "generated" if has_generated else "queued"
@@ -1331,13 +1411,22 @@ def execute_zone_a_migration_task(
                 code="NOT_FOUND",
                 message=f"Migration task '{task_id}' not found in project '{project_id}'",
             )
-        if _completed(task):
+        if (
+            _completed(task)
+            or task.status in {"failed", "verify_warning"}
+            or task.stage in {"generating", "verifying"}
+        ):
             return _serialize_task(task)
         # Old checkpoints do not prove that the verifier returned its own
         # mention list. Reuse generation only and verify the original again.
         version = session.get(ZoneADocumentVersion, task.version_id)
         doc = session.get(ZoneADocument, task.doc_id)
-        if version is None or doc is None:
+        if (
+            version is None
+            or doc is None
+            or version.doc_id != doc.doc_id
+            or (version.project_id != project_id or doc.project_id != project_id)
+        ):
             raise AppError(
                 status_code=404,
                 code="DOC_VERSION_NOT_FOUND",
@@ -1349,21 +1438,13 @@ def execute_zone_a_migration_task(
         version_id = version.version_id
         version_number = int(version.version_number)
         filename = doc.filename
-        title = doc.title
+        attempt = task.attempt_count
         content_sha256 = version.content_sha256
         parser_version = version.parser_version
         normalized_text = version.normalized_text
         raw_lines = _safe_json_obj(version.lines_json, [])
-        raw_sections = _safe_json_obj(version.sections_json, [])
-        outbound_hints = _safe_json_obj(version.outbound_hints_json, [])
-        parser_warnings = _safe_json_obj(version.parser_warnings_json, [])
-        completed_stages = _safe_json_obj(task.completed_stages_json, [])
-        if not isinstance(completed_stages, list):
-            completed_stages = []
-        if task.stage == "awaiting_restage":
-            completed_stages = [stage for stage in completed_stages if stage != "verified"]
-        existing_generated = _safe_json_obj(task.generated_payload_json, None)
-
+        raw_sections = _safe_json_obj(version.sections_json, None)
+        parser_warnings = _safe_json_obj(version.parser_warnings_json, None)
         model_cfg = session.get(PlatformModelConfig, "default")
         base_url = (model_cfg.base_url if model_cfg else "").strip()
         gen_model = ((model_cfg.default_distill_model if model_cfg else "") or "qwen-plus").strip()
@@ -1382,7 +1463,7 @@ def execute_zone_a_migration_task(
     except AppError as exc:
         with session_factory() as session:
             t_fail = session.get(ZoneAMigrationTask, task_id, with_for_update=True)
-            if _completed(t_fail):
+            if _completed(t_fail) or t_fail.attempt_count != attempt or t_fail.outstanding_call_id:
                 return _serialize_task(t_fail)
             v_fail = session.get(ZoneADocumentVersion, version_id)
             d_fail = session.get(ZoneADocument, doc_id)
@@ -1404,7 +1485,7 @@ def execute_zone_a_migration_task(
     if not base_url:
         with session_factory() as session:
             t_fail = session.get(ZoneAMigrationTask, task_id, with_for_update=True)
-            if _completed(t_fail):
+            if _completed(t_fail) or t_fail.attempt_count != attempt or t_fail.outstanding_call_id:
                 return _serialize_task(t_fail)
             if t_fail is not None:
                 t_fail.status = "failed"
@@ -1420,138 +1501,101 @@ def execute_zone_a_migration_task(
             message="Platform model gateway base_url must be configured by admin before migration",
         )
 
-    # --- Stage 1: Generate structured candidates (skipped cleanly if checkpointed) ---
-    if "generated" in completed_stages and isinstance(existing_generated, dict):
-        generated_payload = existing_generated
-    else:
-        with session_factory() as session:
-            t_row = session.get(ZoneAMigrationTask, task_id, with_for_update=True)
-            if _completed(t_row):
-                return _serialize_task(t_row)
-            d_row = session.get(ZoneADocument, doc_id)
-            v_row = session.get(ZoneADocumentVersion, version_id)
-            if t_row is not None:
-                t_row.status = "migrating"
-                t_row.stage = "generating"
-                t_row.failure_stage = None
-                t_row.error_code = None
-                t_row.error_detail = None
-                t_row.updated_at = ts
-            if v_row is not None:
-                v_row.migration_status = "migrating"
-            if d_row is not None and int(d_row.latest_version_number) == version_number:
-                d_row.migration_status = "migrating"
-                d_row.updated_at = ts
-            session.commit()
-
-        try:
-            generated_payload = migration_client.generate_structured_candidates(
-                base_url=base_url,
-                api_key=platform_sk,
-                model=gen_model,
-                project_id=project_id,
-                project_type=project_type,
-                doc_id=doc_id,
-                version_id=version_id,
-                filename=filename,
-                title=title,
-                normalized_text=normalized_text,
-                lines=raw_lines if isinstance(raw_lines, list) else [],
-                sections=raw_sections if isinstance(raw_sections, list) else [],
-                parser_warnings=parser_warnings if isinstance(parser_warnings, list) else [],
-                outbound_hints=outbound_hints if isinstance(outbound_hints, list) else [],
-            )
-        except (DualModelCallError, Exception) as exc:
-            err_code = (
-                exc.code if isinstance(exc, DualModelCallError) else "MIGRATION_GENERATE_ERROR"
-            )
-            err_msg = exc.message if isinstance(exc, DualModelCallError) else str(exc)[:300]
-            with session_factory() as session:
-                t_row = session.get(ZoneAMigrationTask, task_id, with_for_update=True)
-                if _completed(t_row):
-                    return _serialize_task(t_row)
-                v_row = session.get(ZoneADocumentVersion, version_id)
-                d_row = session.get(ZoneADocument, doc_id)
-                if t_row is not None:
-                    t_row.status = "failed"
-                    t_row.stage = "failed"
-                    t_row.failure_stage = "generate"
-                    t_row.error_code = err_code
-                    t_row.error_detail = err_msg
-                    t_row.updated_at = _utc_now(now)
-                if v_row is not None:
-                    v_row.migration_status = "failed"
-                if d_row is not None and int(d_row.latest_version_number) == version_number:
-                    d_row.migration_status = "failed"
-                    d_row.updated_at = _utc_now(now)
-                session.commit()
-                assert t_row is not None
-                return _serialize_task(t_row)
-
-        if "generated" not in completed_stages:
-            completed_stages.append("generated")
-        with session_factory() as session:
-            t_row = session.get(ZoneAMigrationTask, task_id, with_for_update=True)
-            if _completed(t_row):
-                return _serialize_task(t_row)
-            if t_row is not None:
-                t_row.stage = "generated"
-                t_row.generate_model = gen_model
-                t_row.completed_stages_json = json.dumps(completed_stages)
-                t_row.generated_payload_json = json.dumps(generated_payload, ensure_ascii=False)
-                t_row.updated_at = _utc_now(now)
-                session.commit()
-
-    # --- Stage 2: Independent Verification & Server Audit ---
-    with session_factory() as session:
-        t_row = session.get(ZoneAMigrationTask, task_id, with_for_update=True)
-        if _completed(t_row):
-            return _serialize_task(t_row)
-        if t_row is not None:
-            t_row.status = "migrating"
-            t_row.stage = "verifying"
-            t_row.updated_at = _utc_now(now)
-            session.commit()
-
+    source = dict(
+        project_id=project_id,
+        project_type=project_type,
+        doc_id=doc_id,
+        version_id=version_id,
+        filename=filename,
+    )
+    number = None
     try:
-        raw_verify = migration_client.verify_structured_candidates(
-            base_url=base_url,
-            api_key=platform_sk,
-            model=ver_model,
-            project_id=project_id,
-            project_type=project_type,
-            doc_id=doc_id,
-            version_id=version_id,
-            filename=filename,
-            normalized_text=normalized_text,
-            lines=raw_lines if isinstance(raw_lines, list) else [],
-            sections=raw_sections if isinstance(raw_sections, list) else [],
-            generated_payload=generated_payload,
+        models = []
+        for stage, name in (("generate", gen_model), ("verify", ver_model)):
+            budget = settings.platform_model_budgets.get(name)
+            if not budget:
+                raise DualModelCallError(
+                    stage=stage,
+                    code="MODEL_WINDOW_UNKNOWN",
+                    message="未配置可信的后台模型窗口、输出或安全余量",
+                )
+            models.append(batches.Model(name, budget))
+        generate, verify = models
+        if not isinstance(parser_warnings, list) or not all(
+            isinstance(w, dict) for w in parser_warnings
+        ):
+            raise DualModelCallError(
+                stage="plan", code="SOURCE_INCOMPLETE", message="解析器状态不完整"
+            )
+        pieces = batches.plan(source, raw_lines, raw_sections, generate, verify)
+        if "\n".join(line["text"] for line in raw_lines) != normalized_text:
+            raise DualModelCallError(
+                stage="plan", code="SOURCE_INCOMPLETE", message="原文和行索引不符"
+            )
+        digest = batches.plan_digest(
+            source, parser_version, content_sha256, base_url, models, pieces
         )
-    except (DualModelCallError, Exception) as exc:
-        err_code = exc.code if isinstance(exc, DualModelCallError) else "MIGRATION_VERIFY_ERROR"
-        err_msg = exc.message if isinstance(exc, DualModelCallError) else str(exc)[:300]
+        checkpoints = Checkpoints(session_factory, task_id, attempt, digest)
+        checkpoints.freeze(pieces, generate, verify)
+        results = []
+        for number, piece in enumerate(pieces, 1):
+            payload = piece.payload(source)
+            gen = checkpoints.invoke(
+                number,
+                number == len(pieces),
+                "generate",
+                generate,
+                payload,
+                lambda call_id, payload=payload: migration_client.generate_structured_candidates(
+                    base_url=base_url,
+                    api_key=platform_sk,
+                    call_id=call_id,
+                    model=gen_model,
+                    budget=generate.budget,
+                    **payload,
+                ),
+            )
+            verify_payload = dict(
+                **payload, generated_payload={key: gen.get(key) for key in batches.EMPTY}
+            )
+            verified = checkpoints.invoke(
+                number,
+                number == len(pieces),
+                "verify",
+                verify,
+                verify_payload,
+                lambda call_id, data=verify_payload: migration_client.verify_structured_candidates(
+                    base_url=base_url,
+                    api_key=platform_sk,
+                    call_id=call_id,
+                    model=ver_model,
+                    budget=verify.budget,
+                    **data,
+                ),
+            )
+            results.append((piece, gen, verified))
+        generated_payload, raw_verify, warning_batches = batches.combine(results)
+    except (DualModelCallError, Superseded) as exc:
         with session_factory() as session:
-            t_row = session.get(ZoneAMigrationTask, task_id, with_for_update=True)
-            if _completed(t_row):
-                return _serialize_task(t_row)
-            v_row = session.get(ZoneADocumentVersion, version_id)
-            d_row = session.get(ZoneADocument, doc_id)
-            if t_row is not None:
-                t_row.status = "failed"
-                t_row.stage = "failed"
-                t_row.failure_stage = "verify"
-                t_row.error_code = err_code
-                t_row.error_detail = err_msg
-                t_row.updated_at = _utc_now(now)
-            if v_row is not None:
-                v_row.migration_status = "failed"
-            if d_row is not None and int(d_row.latest_version_number) == version_number:
-                d_row.migration_status = "failed"
-                d_row.updated_at = _utc_now(now)
+            row = session.get(ZoneAMigrationTask, task_id, with_for_update=True)
+            if isinstance(exc, Superseded) or _completed(row) or row.attempt_count != attempt:
+                return _serialize_task(row)
+            row.status = row.stage = "failed"
+            row.failure_stage = exc.stage
+            row.error_code = exc.code
+            if exc.code != "MODEL_RESULT_UNKNOWN":
+                row.outstanding_call_id = None
+            row.error_detail = exc.message
+            row.updated_at = _utc_now(now)
+            if number:
+                row.batches[number - 1].stage = f"{exc.stage}_failed"
+            version = session.get(ZoneADocumentVersion, version_id)
+            doc = session.get(ZoneADocument, doc_id, with_for_update=True)
+            version.migration_status = "failed"
+            if doc.latest_version_id == version_id:
+                doc.migration_status = "failed"
             session.commit()
-            assert t_row is not None
-            return _serialize_task(t_row)
+            return _serialize_task(row)
 
     audited = audit_dual_model_outputs(
         project_id=project_id,
@@ -1567,8 +1611,7 @@ def execute_zone_a_migration_task(
         generated_payload=generated_payload,
         verification_payload=raw_verify,
     )
-    if "verified" not in completed_stages:
-        completed_stages.append("verified")
+    completed_stages = ["generated", "verified"]
 
     end_ts = _utc_now(now)
     final_status = str(audited["final_status"])
@@ -1581,7 +1624,7 @@ def execute_zone_a_migration_task(
         d_row = session.get(ZoneADocument, doc_id, with_for_update=True)
         assert t_row is not None and v_row is not None and d_row is not None
 
-        if v_row.snapshot_sha256:
+        if v_row.snapshot_sha256 or t_row.attempt_count != attempt or t_row.status != "migrating":
             return _serialize_task(t_row)
         # Replace mentions strictly for this version
         session.execute(
@@ -1602,6 +1645,8 @@ def execute_zone_a_migration_task(
                     start_line=int(m["start_line"]),
                     end_line=int(m["end_line"]),
                     normalized_term=m["normalized_term"],
+                    start_offset=m.get("start_offset"),
+                    end_offset=m.get("end_offset"),
                     triage_category=m["triage_category"],
                     mention_role=m["mention_role"],
                     summary_claim=m["summary_claim"],
@@ -1618,6 +1663,13 @@ def execute_zone_a_migration_task(
                 )
             )
 
+        if final_status == "verify_warning":
+            if not warning_batches:
+                warning_batches.update(range(1, len(pieces) + 1))
+            for batch in t_row.batches:
+                if batch.number in warning_batches:
+                    batch.stage = "verify_warning"
+        t_row.generated_payload_json = json.dumps(generated_payload, ensure_ascii=False)
         t_row.verify_model = ver_model
         t_row.completed_stages_json = json.dumps(completed_stages)
         t_row.verification_payload_json = json.dumps(audited, ensure_ascii=False)

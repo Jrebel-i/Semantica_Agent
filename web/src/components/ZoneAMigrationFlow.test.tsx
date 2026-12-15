@@ -38,13 +38,14 @@ describe('ZoneAMigrationFlow', () => {
     vi.unstubAllGlobals();
   });
 
-  it.each(['verify_warning', 'awaiting_restage'])(
+  it.each(['verify_warning', 'awaiting_restage', 'failed', 'verifying'])(
     'keeps the synced baseline until import matches after %s',
     async (initialStage) => {
       let stage = initialStage;
       let deprecated = false;
       let imported = false;
-      let taskStatus: 'verify_warning' | 'migrating' | 'synced' =
+      let taskStatus: 'verify_warning' | 'migrating' | 'synced' | 'failed' =
+        stage === 'failed' ? 'failed' :
         stage === 'verify_warning' ? 'verify_warning' : 'migrating';
       const baseline = initialStage === 'verify_warning' ? 'ver_1' : null;
 
@@ -134,6 +135,13 @@ describe('ZoneAMigrationFlow', () => {
           status: taskStatus,
           stage,
           attempt_count: 1,
+          outstanding_call_id: stage === 'failed' ? 'request_2' : null,
+          batches: [
+            { number: 1, start_line: 1, end_line: 2, stage: 'verified', context: [] },
+            { number: 2, start_line: 3, end_line: 3, start_offset: 3, end_offset: 5,
+              stage: taskStatus === 'failed' ? 'verify_failed' : taskStatus === 'verify_warning' ? 'verify_warning' : 'verified',
+              context: [{ kind: 'table_header', line_no: 1 }] },
+          ],
           failure_stage: taskStatus === 'verify_warning' ? 'verify' : null,
           completed_stages: ['generated', 'verified'],
           generate_model: 'qwen-plus',
@@ -167,8 +175,10 @@ describe('ZoneAMigrationFlow', () => {
             mention_id: 'men_1',
             parser_version: 'zone_a_parser_v2',
             section_id: 'sec_1',
-            start_line: 2,
+            start_line: 3,
             end_line: 3,
+            start_offset: 0,
+            end_offset: 3,
             normalized_term: '有效订单',
             triage_category: 'DEFINITIONAL',
             mention_role: 'primary_def',
@@ -188,9 +198,23 @@ describe('ZoneAMigrationFlow', () => {
         editable: false,
       });
 
+      let offline = true;
       const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = typeof input === 'string' ? input : input.toString();
         const method = init?.method ?? 'GET';
+        if (url.includes('/zone-a/migration-tasks?')) {
+          if (offline) {
+            offline = false;
+            throw new Error('offline');
+          }
+          const page = Number(new URL(url, 'https://local.test').searchParams.get('page'));
+          if (page === 2) stage = 'staged_candidate';
+          const item = detailPayload().latest_task;
+          return jsonResponse({
+            code: 'OK', message: 'ok', request_id: 'rp',
+            data: { page, total_pages: 2, items: page === 2 ? [item] : [{ ...item, task_id: 'other' }] },
+          });
+        }
         if (url.includes('/zone-a/tree')) {
           return jsonResponse({ code: 'OK', message: 'success', request_id: 'r1', data: treePayload() });
         }
@@ -244,18 +268,39 @@ describe('ZoneAMigrationFlow', () => {
       });
 
       await user.click(screen.getByTestId('open-doc-doc_1'));
-      if (initialStage === 'awaiting_restage') {
+      if (initialStage === 'verifying') {
+        await screen.findByRole('button', { name: '核对导入清单' }, { timeout: 7500 });
+      } else if (initialStage === 'awaiting_restage') {
         const restage = await screen.findByRole('button', { name: '重新核验并暂存' });
         rerender(<ZoneADocumentsPanel project={{ ...KB_PROJECT, status: 'archived' }} />);
         expect(restage).toBeDisabled();
         expect(screen.queryByRole('button', { name: '核对导入清单' })).toBeNull();
         rerender(<ZoneADocumentsPanel project={KB_PROJECT} />);
         await user.click(restage);
+      } else if (initialStage === 'failed') {
+        const confirmCall = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
+        vi.stubGlobal('confirm', confirmCall);
+        const retry = await screen.findByRole('button', { name: /核对后重试/ });
+        expect(screen.getByText(/第 2 片.*核验失败/)).toBeVisible();
+        await user.click(retry);
+        expect(confirmCall).toHaveBeenCalledWith(expect.stringContaining('request_2'));
+        expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/retry'))).toBe(false);
+        await user.click(retry);
+        expect(fetchMock.mock.calls.some(([url]) =>
+          String(url).endsWith('/retry?reconciled_call_id=request_2'))).toBe(true);
       } else {
         await waitFor(() => {
           expect(screen.getByTestId('zone-a-migration-tasks')).toHaveTextContent('ver_1');
         });
 
+        expect(screen.getByText('已核验 1 / 2 片')).toBeVisible();
+        await user.click(screen.getByRole('button', { name: /第 2 片.*核验警告.*L3/ }));
+        await waitFor(() => expect(screen.getByTestId('doc-line-3').querySelector('mark')).toHaveTextContent('除外'));
+        await user.click(screen.getByRole('button', { name: /表头 L1/ }));
+        await waitFor(() => expect(screen.getByTestId('doc-line-1')).toHaveAttribute('data-highlighted', 'true'));
+        await user.click(screen.getByTestId('tab-doc-candidates'));
+        await user.click(screen.getByTestId('btn-jump-mention-men_1'));
+        await waitFor(() => expect(screen.getByTestId('doc-line-3').querySelector('mark')).toHaveTextContent('测试单'));
         // Toggle `已废弃` independently from `verify_warning`
         await user.click(screen.getByTestId('btn-toggle-deprecated'));
         await waitFor(() => {

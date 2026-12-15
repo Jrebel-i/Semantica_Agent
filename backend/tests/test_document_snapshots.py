@@ -236,7 +236,11 @@ def test_upgrade_rechecks_legacy_mentions_and_can_recover_previous_version(kb, w
         assert latest["active_version"]["migration_status"] == "verify_warning"
 
 
-def test_late_worker_failure_does_not_reopen_confirmed_import(kb):
+def test_late_worker_failure_does_not_reopen_confirmed_import(kb, monkeypatch):
+    from datetime import timedelta
+
+    from semantica_agent.modules.documents import usecases
+
     client, settings = kb
     committed = []
 
@@ -245,6 +249,27 @@ def test_late_worker_failure_does_not_reopen_confirmed_import(kb):
             client.app.state.zone_a_migration_client = _FakeDualModelClient()
             detail = client.get(f"{ZONE}/documents/{kwargs['doc_id']}").json()["data"]
             url = f"{ZONE}/migration-tasks/{detail['latest_task']['task_id']}/run"
+            # A second worker cannot blindly repeat an outstanding external call.
+            assert client.post(url).json()["data"]["stage"] == "verifying"
+            retry = url.removesuffix("/run") + "/retry"
+            assert (
+                client.post(retry, params={"reconciled_call_id": kwargs["call_id"]}).status_code
+                == 409
+            )
+            # Advance the operator clock beyond the active call grace period.
+            utc = usecases._utc_now
+            monkeypatch.setattr(
+                usecases,
+                "_utc_now",
+                lambda now=None: utc(now) if now else utc() + timedelta(minutes=5),
+            )
+            stalled = client.get(f"{ZONE}/documents/{kwargs['doc_id']}").json()["data"]
+            assert stalled["latest_task"]["outstanding_call_id"] == kwargs["call_id"]
+            assert client.post(retry).status_code == 409
+            assert (
+                client.post(retry, params={"reconciled_call_id": kwargs["call_id"]}).status_code
+                == 200
+            )
             early = client.post(url).json()["data"]
             committed.append(confirm(client, settings, early))
             raise TimeoutError("delayed verification")

@@ -9,6 +9,8 @@ from urllib.parse import urlparse
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from semantica_agent.request_budget import ModelBudget
+
 ALLOWED_DATABASE_SCHEMES = frozenset(
     {"postgresql", "postgresql+psycopg", "sqlite", "sqlite+pysqlite"}
 )
@@ -60,6 +62,7 @@ class Settings(BaseSettings):
         default="https://litellm-gateway.internal.corp/v1", min_length=1
     )
     approved_litellm_base_urls: str = "https://litellm-gateway.internal.corp/v1"
+    platform_model_budgets: dict[str, ModelBudget] = Field(default_factory=dict)
     zone_a_max_upload_bytes: int = Field(default=10 * 1024 * 1024, ge=1024, le=100 * 1024 * 1024)
     zone_a_max_uncompressed_bytes: int = Field(
         default=30 * 1024 * 1024, ge=4096, le=200 * 1024 * 1024

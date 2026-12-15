@@ -31,6 +31,10 @@ def migrated_settings_factory(tmp_path: Path) -> Callable[..., tuple[Settings, P
         database_url = f"sqlite:///{db_path}"
         settings = Settings(
             app_env="test",
+            platform_model_budgets={
+                name: dict(window=32000, output=4096, margin=1024)
+                for name in ("qwen-plus", "qwen-max")
+            },
             app_version=app_version,
             git_sha=git_sha,
             database_url=database_url,

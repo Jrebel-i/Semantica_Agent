@@ -217,6 +217,7 @@ def post_retry_zone_a_migration_task(
     request: Request,
     project_id: str,
     task_id: str,
+    reconciled_call_id: Annotated[str | None, Query(min_length=1, max_length=64)] = None,
 ) -> ApiEnvelope[ZoneAMigrationTaskItem]:
     """Retry a failed Zone A migration task cleanly."""
     actor = _require_actor(request)
@@ -226,6 +227,7 @@ def post_retry_zone_a_migration_task(
         project_id,
         task_id,
         actor=actor,
+        reconciled_call_id=reconciled_call_id,
         request_id=request_id,
     )
     return make_envelope(
