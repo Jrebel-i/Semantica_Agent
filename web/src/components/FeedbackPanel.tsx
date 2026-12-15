@@ -1,0 +1,199 @@
+import {useCallback, useEffect, useRef, useState, type ReactNode} from 'react';
+import type {components} from '../api/schema.generated';
+import {apiRequest, RequestGenerationGuard, type ApiRequestOptions} from '../lib/apiClient';
+
+type Feedback = components['schemas']['FeedbackItem'];
+type Page = components['schemas']['FeedbackPage'];
+type Props = {
+  project: components['schemas']['ProjectItem'];
+  channel: Feedback['channel'];
+  canRetry: boolean;
+  onUnauthorized?: ApiRequestOptions['onUnauthorized'];
+  renderProposal: (id:string, deny:()=>void)=>ReactNode;
+};
+
+const labels:Record<string,string> = {
+  open:'已入队', RESOLVED:'已解决', CONFLICTED:'存在冲突', UNRESOLVED:'未解决',
+  BUDGET_EXHAUSTED:'预算耗尽', SOURCE_UNAVAILABLE:'来源不可用',
+};
+const control='rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 disabled:opacity-50';
+const action='rounded-lg bg-[var(--primary)] px-3 py-2 text-white disabled:opacity-50';
+const limit=20;
+
+export function FeedbackPanel({project,channel,canRetry,onUnauthorized,renderProposal}:Props) {
+  const root='/api/v1/distillation/'+encodeURIComponent(project.project_id)+'/'+channel+'/items';
+  const [keyword,setKeyword]=useState('');
+  const [query,setQuery]=useState({keyword:'',status:'',offset:0});
+  const [page,setPage]=useState<Page|null>(null);
+  const [selected,setSelected]=useState('');
+  const [item,setItem]=useState<Feedback|null>(null);
+  const [loading,setLoading]=useState(false);
+  const [error,setError]=useState('');
+  const [hint,setHint]=useState('');
+  const [expanded,setExpanded]=useState<boolean|null>(null);
+  const [mobileDetail,setMobileDetail]=useState(false);
+  const activeButton=useRef<HTMLButtonElement>(null);
+  const backButton=useRef<HTMLButtonElement>(null);
+  useEffect(()=>{
+    if(mobileDetail) backButton.current?.focus();
+    else activeButton.current?.focus({preventScroll:true});
+  },[mobileDetail]);
+  const guard=useRef(new RequestGenerationGuard());
+  const deny=useCallback(()=>{
+    guard.current.abort();
+    setLoading(false);
+    setMobileDetail(false);
+    setPage(null);
+    setItem(null);
+    setSelected('');
+    setHint('');
+    setError('当前无权访问此来源，请检查项目权限。');
+  },[]);
+  useEffect(()=>{
+    const requests=guard.current;
+    const {signal}=requests.next();
+    setLoading(true);
+    setMobileDetail(false);
+    setPage(null);
+    setSelected('');
+    setItem(null);
+    setHint('');
+    setError('');
+    const params=new URLSearchParams({...query,offset:String(query.offset),limit:String(limit)});
+    void apiRequest<Page>(root+'?'+params,{signal,onUnauthorized,cache:'no-store'}).then(result=>{
+      if(signal.aborted) return;
+      setLoading(false);
+      if(result.httpStatus===403 || result.httpStatus===401) return deny();
+      if(!result.ok || !result.data || result.data.items.some(row=>row.channel!==channel)) {
+        return setError('列表加载失败，请刷新重试。');
+      }
+      setPage(result.data);
+    });
+    return ()=>requests.abort();
+  },[root,channel,query,deny,onUnauthorized]);
+
+  async function inspect(id:string,retry=false){
+    if(retry && (loading || !canRetry)) return;
+    if(!retry && item?.item_id===id) return setMobileDetail(true);
+    const {signal}=guard.current.next();
+    setSelected(id);
+    setLoading(true);
+    setError('');
+    setExpanded(null);
+    if(!retry) setItem(null);
+    const result=await apiRequest<Feedback>(root+'/'+encodeURIComponent(id)+(retry?'/retry':''),{
+      signal,onUnauthorized,cache:'no-store',
+      ...(retry && {method:'POST',body:{expert_hint:hint.trim()} satisfies components['schemas']['Retry']}),
+    });
+    if(signal.aborted) return;
+    setLoading(false);
+    if(result.httpStatus===403 || result.httpStatus===401) return deny();
+    const row=result.data;
+    if(!result.ok || !row || row.channel!==channel || row.item_id!==id) {
+      if(result.httpStatus===409) return setError('任务已入队或已有初稿，请刷新查看。');
+      return setError(retry?'重试失败，请检查专家提示或稍后再试。':'详情加载失败，请重新选择问题。');
+    }
+    if(query.status && row.status!==query.status) {
+      setQuery({...query,offset:0});
+      return;
+    }
+    setPage(prev=>prev && {...prev,items:prev.items.map(old=>old.item_id===id?row:old)});
+    setItem(row);
+    if(!retry) setMobileDetail(true);
+    setHint(row.expert_hint);
+  }
+
+  const offset=query.offset;
+  return <section className="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-4 text-[14px] [overflow-wrap:anywhere]">
+    <h2 className="text-base font-semibold">{channel==='gaps'?'知识缺口':'用户纠错'} · {project.name}</h2>
+    <form className="flex flex-wrap gap-2" onSubmit={e=>{
+      e.preventDefault();
+      setQuery({...query,keyword:keyword.trim(),offset:0});
+    }}>
+      <input className={control+' min-w-0 grow'} aria-label="问题或编号" placeholder="搜索问题或编号"
+        maxLength={120} value={keyword} onChange={e=>setKeyword(e.target.value)}/>
+      <select className={control} aria-label="验证状态" value={query.status}
+        onChange={e=>setQuery({keyword:keyword.trim(),status:e.target.value,offset:0})}>
+        <option value="">全部验证状态</option>
+        {Object.entries(labels).map(([code,label])=><option key={code} value={code}>{label}</option>)}
+      </select>
+      <button className={action}>搜索</button>
+      <button type="button" className={control} onClick={()=>setQuery({...query})}>刷新</button>
+    </form>
+    {error && <p role="alert">{error}</p>}
+    {loading && <p role="status">请求处理中…</p>}
+    {page && <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]">
+      <div className={mobileDetail && item ? 'hidden space-y-2 lg:block' : 'space-y-2'}>
+        {!page.items.length && <p role="status">没有符合条件的问题。</p>}
+        <div className="max-h-60 space-y-2 overflow-y-auto lg:max-h-[65vh]">
+          {page.items.map(row=><button key={row.item_id} ref={selected===row.item_id?activeButton:null} aria-pressed={selected===row.item_id}
+            className={control+' block w-full text-left aria-pressed:border-[var(--accent)]'}
+            onClick={()=>void inspect(row.item_id)}>
+            <span className="block font-medium">{row.question}</span>
+            <span className="text-xs text-[var(--muted)]">{labels[row.status]} · <span>触发 {row.trigger_count} 次</span></span>
+          </button>)}
+        </div>
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          共 {page.total} 项{page.total_pages>1 && ` · 第 ${page.page} / ${page.total_pages} 页`}
+          <button className={control} disabled={!offset} onClick={()=>setQuery({...query,offset:offset-limit})}>上一页</button>
+          <button className={control} disabled={offset+limit>=page.total} onClick={()=>setQuery({...query,offset:offset+limit})}>下一页</button>
+        </div>
+      </div>
+      {item && <article className={'min-w-0 space-y-3 '+(mobileDetail?'':'hidden lg:block')}>
+        <button ref={backButton} type="button" className={control+' lg:hidden'}
+          onClick={()=>setMobileDetail(false)}>返回问题列表</button>
+        <h3 className="font-semibold">{item.question}</h3>
+        <p className="text-xs text-[var(--muted)]">{item.item_id} · 发布版本 {item.release_id} · {labels[item.status]} · 触发 {item.trigger_count} 次</p>
+        <dl className="space-y-2">
+          <Field title="目标引用" value={item.target_entity_ref}/>
+          <Field title={channel==='gaps'?'登记原因':'纠错原因'} value={item.reason}/>
+          <Field title="期望定义" value={item.expected_definition}/>
+          <Field title="有冲突的其他期望定义" value={item.alternatives}/>
+          <Field title="缺失概念" value={item.missing_concepts}/>
+          <Field title="已检索范围" value={item.searched_scope}/>
+          {project.type==='warehouse' && <Field title="候选 B 区表" value={item.candidate_b_tables}/>}
+          <Field title="待核实" value={item.remaining}/>
+          <Field title="已有专家提示" value={item.expert_hint}/>
+        </dl>
+        <details>
+          <summary className="cursor-pointer text-[var(--accent)]">查看证据与补证预算</summary>
+          <p>已用 {item.rounds} / 4 轮 · {item.calls} / 12 次调用 · {item.elapsed_ms/1000} / 90 秒</p>
+          <dl><Field title="证据来源" value={item.evidence_refs}/></dl>
+          {item.evidence_items?.map((anchor,index)=>{
+            if(project.type==='knowledge_only' && anchor.source_type==='zone_b') return null;
+            const lines=anchor.start_line ? 'L'+anchor.start_line+
+              (anchor.end_line && anchor.end_line!==anchor.start_line ? '–L'+anchor.end_line : '') : '';
+            return <blockquote key={index} className="mt-2 border-l-2 border-[var(--line)] pl-3">
+              <p className="text-xs text-[var(--muted)]">
+                {[anchor.doc_id,anchor.target_ref,anchor.version_id,lines].filter(Boolean).join(' · ')}
+              </p>
+              <p className="whitespace-pre-wrap">{anchor.excerpt}</p>
+            </blockquote>;
+          })}
+        </details>
+        {item.proposal_id ? <button className={control} aria-expanded={!!expanded}
+          onClick={()=>setExpanded(!expanded)}>{expanded?'收起':'查看'}候选定义与修订</button>
+        : item.status==='open' ? <p>正在等待初稿，请稍后刷新。</p>
+        : !canRetry ? <p>重试需要同时具备问数与审校权限。</p>
+        : project.status==='active' && <form className="space-y-2" onSubmit={e=>{
+          e.preventDefault();
+          void inspect(item.item_id,true);
+        }}>
+          <label>专家提示<textarea rows={3} className={control+' mt-1 block w-full'} maxLength={400} value={hint}
+            placeholder="选填，最多 400 字。请勿填写结果行、附件内容或凭据。"
+            disabled={loading} onChange={e=>setHint(e.target.value)}/></label>
+          <button className={action} disabled={loading}>重试生成初稿</button>
+        </form>}
+      </article>}
+    </div>}
+    {item?.proposal_id && expanded!==null && <div hidden={!expanded} className={expanded && !mobileDetail?'hidden lg:block':undefined}>{renderProposal(item.proposal_id,deny)}</div>}
+  </section>;
+}
+
+function Field({title,value}:{title:string;value?:string|string[]}) {
+  if(!value?.length) return null;
+  return <div className="grid gap-1 sm:grid-cols-[9rem_1fr]">
+    <dt className="text-[var(--muted)]">{title}</dt>
+    <dd className="whitespace-pre-wrap">{Array.isArray(value)?value.join('、'):value}</dd>
+  </div>;
+}

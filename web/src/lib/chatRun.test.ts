@@ -27,3 +27,13 @@ it.each([
     dialect:'Presto',ready_to_execute:true,checks}});
   expect(result.sql).toEqual(valid?{text:'SELECT 1',dialect:'Presto'}:undefined);
 });
+
+it('removes previously validated SQL on a reported gap and ignores any later SQL',()=>{
+  const validated = (seq:number)=>({event:'sql.validated',data:{...data,seq,sql:'SELECT 1',
+    dialect:'Presto',ready_to_execute:true,checks:{syntax_readonly:pass,catalog_schema:pass,partition_filter:pass}}});
+  const query=append(ready,'s1',validated(2));
+  expect(query.sql).toBeDefined();
+  const gap=append(query,'s1',{event:'gap.reported',data:{...data,seq:3,gap_id:'g1'}});
+  expect(gap.sql).toBeUndefined();
+  expect(append(gap,'s1',validated(4)).sql).toBeUndefined();
+});

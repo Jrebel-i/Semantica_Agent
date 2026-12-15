@@ -877,6 +877,7 @@ it('aborts a shared read when changing project and never forwards its query to t
     return url.pathname===sharedPath?wait:ok({items:[],total:0});
   },undefined,true,'?share=share-1');
   await screen.findByText('正在读取分享…');
+  await waitFor(()=>expect(urls.some(url=>url.pathname===sharedPath)).toBe(true));
   const first = vi.mocked(fetch).mock.calls.find(([url])=>String(url).startsWith(sharedPath));
   expect(first?.[1]?.cache).toBe('no-store');
   await user.click(screen.getByTestId('header-project-context'));
@@ -969,4 +970,60 @@ it('keeps a hidden snapshot masked until foreground authorization succeeds again
   } finally {
     hidden.mockRestore();
   }
+});
+
+it('submits only the correction and a cited target against its own completed message',async ()=>{
+  const writes:unknown[] = [];
+  const user = start((url,method,body)=>{
+    if (url.pathname===root) return ok(page);
+    if (method==='POST') {
+      writes.push([url.pathname+url.search,body]);
+      return ok({item_id:'fix_01',channel:'correction',auto_draft_triggered:false});
+    }
+    return ok({...item,runs:[completed]});
+  });
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await screen.findByRole('button',{name:'就地提纠错'}));
+  expect(screen.getByRole('button',{name:'提交纠错'})).toBeDisabled();
+  expect(screen.queryByRole('option',{name:/policy.md/})).toBeNull();
+  await user.selectOptions(screen.getByLabelText('纠错目标'),'metric:air__net_sales_amt');
+  await user.type(screen.getByLabelText('纠错原因'),'未考虑退票');
+  await user.type(screen.getByLabelText('期望定义'),'排除退票');
+  await user.dblClick(screen.getByRole('button',{name:'提交纠错'}));
+  expect(await screen.findByText(/fix_01/)).toHaveTextContent('未触发');
+  expect(writes).toEqual([[root+'/s1/corrections?project_id=kb_gamma',{
+    message_id:'m1',target_entity_ref:'metric:air__net_sales_amt',reason:'未考虑退票',expected_definition:'排除退票',
+  }]]);
+});
+
+it('restores a reported gap without creating a second record or exposing tool payloads',async ()=>{
+  const writes:string[] = [];
+  const gap = frame(4,'gap.reported',{gap_id:'GAP-24',missing_terms:['联运分摊毛利'],message:'private tool payload'});
+  const run = {...active,status:'completed',events:[...evidence.slice(0,3),gap,frame(5,'run.completed')]};
+  const user = start((url,method)=>{
+    if (method!=='GET') writes.push(method);
+    return ok(url.pathname===root?page:{...item,runs:[run]});
+  });
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  expect(await screen.findByText(/知识缺口 GAP-24/)).toBeVisible();
+  expect(screen.queryByText('private tool payload')).toBeNull();
+  expect(writes).toEqual([]);
+});
+
+it('keeps correction fields on validation failure and does not assume a target',async()=>{
+  const writes:unknown[]=[];
+  const user=start((url,method,body)=>{
+    if(method!=='POST') return ok(url.pathname===root?page:{...item,runs:[completed]});
+    writes.push(body);
+    return new Response('',{status:422});
+  });
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await screen.findByRole('button',{name:'就地提纠错'}));
+  await user.type(screen.getByLabelText('纠错原因'),'原定义不准确');
+  await user.type(screen.getByLabelText('期望定义'),'排除退票');
+  await user.click(screen.getByRole('button',{name:'提交纠错'}));
+  expect(await screen.findByText('请检查纠错内容与目标。')).toBeVisible();
+  expect(screen.getByLabelText('期望定义')).toHaveValue('排除退票');
+  expect(screen.queryByText(/已登记纠错/)).toBeNull();
+  expect(writes).toEqual([{message_id:'m1',reason:'原定义不准确',expected_definition:'排除退票'}]);
 });

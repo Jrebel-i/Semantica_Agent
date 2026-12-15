@@ -39,3 +39,7 @@ GRANT SELECT ON public.chat_sessions, public.knowledge_rollbacks,
 GRANT SELECT (sa_id, project_id, release_id) ON public.mcp_sessions TO semantica_builder;
 GRANT SELECT (sa_id, expires_at, revoked_at) ON public.mcp_service_accounts TO semantica_builder;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.mcp_sessions TO semantica_runtime;
+
+-- Retention uses identifiers and workflow state only, never questions or evidence.
+GRANT SELECT (project_id, release_id, status) ON public.feedback_items TO semantica_builder;
+GRANT SELECT (project_id, release_id, backend) ON public.chat_runs TO semantica_builder;

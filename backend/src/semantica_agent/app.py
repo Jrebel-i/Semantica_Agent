@@ -25,6 +25,7 @@ from semantica_agent.modules.chat.grants import router as grant_router
 from semantica_agent.modules.chat.router import router as chat_router
 from semantica_agent.modules.chat.router import share_router
 from semantica_agent.modules.credentials.router import router as credentials_router
+from semantica_agent.modules.distillation.feedback_router import router as feedback_router
 from semantica_agent.modules.distillation.router import router as distillation_router
 from semantica_agent.modules.documents.migrator import HttpPlatformDualModelClient
 from semantica_agent.modules.documents.router import router as documents_router
@@ -218,6 +219,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(warehouse_router)
     app.include_router(operations_router)
     app.include_router(distillation_router)
+    app.include_router(feedback_router)
     app.include_router(workspace_router)
     _register_api_and_mcp_fallbacks(app)
     _register_static_spa_routes(app, resolved_settings.static_dir)

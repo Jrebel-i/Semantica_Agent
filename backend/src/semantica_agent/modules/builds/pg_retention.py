@@ -128,6 +128,8 @@ _ELIGIBLE = text("""
                         JOIN public.mcp_service_accounts a ON a.sa_id=m.sa_id
                         WHERE m.project_id=:pid AND m.release_id=:rid
                         AND a.revoked_at IS NULL AND a.expires_at>CURRENT_TIMESTAMP)
+       AND NOT EXISTS (SELECT FROM public.feedback_items
+                        WHERE project_id=:pid AND release_id=:rid AND status='open')
        AND NOT EXISTS (SELECT FROM public.chat_runs
                         WHERE project_id=:pid AND release_id=:rid AND backend='postgresql')
        AND NOT EXISTS (SELECT FROM public.chat_sessions

@@ -16,6 +16,7 @@ class McpSession(Base):
     )
     protocol: Mapped[str] = mapped_column(String(16))
     initialized: Mapped[bool]
+    searched_release: Mapped[str | None] = mapped_column(String(32))
     release_id: Mapped[str | None] = mapped_column(String(32))
     backend: Mapped[str | None] = mapped_column(String(16))
     evidence: Mapped[dict] = mapped_column(JSON)

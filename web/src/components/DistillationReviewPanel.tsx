@@ -1,3 +1,4 @@
+import {FeedbackPanel} from './FeedbackPanel';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -65,6 +66,7 @@ function toErrorState(res: ApiResult<unknown>): ErrorBannerState {
 interface DistillationReviewPanelProps {
   project: ProjectItem;
   subView: string | null;
+  canRetryFeedback?: boolean;
   onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
 }
 
@@ -88,11 +90,21 @@ function defaultSourceForSubView(subView: string | null): string {
   return '';
 }
 
-export function DistillationReviewPanel({
+export function DistillationReviewPanel(props: DistillationReviewPanelProps) {
+  const channel = props.subView;
+  if (channel !== 'gaps' && channel !== 'correction') return <ProposalReviewPanel {...props} />;
+  return <FeedbackPanel key={props.project.project_id + ':' + channel} project={props.project}
+    channel={channel} canRetry={!!props.canRetryFeedback} onUnauthorized={props.onUnauthorized}
+    renderProposal={(id, onDenied) => <ProposalReviewPanel key={id} {...props} fixedId={id} onDenied={onDenied} />} />;
+}
+
+function ProposalReviewPanel({
+  fixedId,
+  onDenied,
   project,
   subView,
   onUnauthorized,
-}: DistillationReviewPanelProps) {
+}: DistillationReviewPanelProps & { fixedId?: string; onDenied?: () => void }) {
   const [sourceFilter, setSourceFilter] = useState<string>(() => defaultSourceForSubView(subView));
   const [statusFilter, setStatusFilter] = useState<string>('');
   const [items, setItems] = useState<DistillationProposalSummary[]>([]);
@@ -102,7 +114,7 @@ export function DistillationReviewPanel({
   const [selection, setSelection] = useState<{ projectId: string; proposalId: string } | null>(
     null,
   );
-  const selectedId = selection?.projectId === project.project_id ? selection.proposalId : null;
+  const selectedId = fixedId ?? (selection?.projectId === project.project_id ? selection.proposalId : null);
   const [mobileShowDetail, setMobileShowDetail] = useState<boolean>(false);
   const [activeTab, setActiveTab] = useState<ReviewTabKey>('overview');
   const [detail, setDetail] = useState<DistillationProposalDetail | null>(null);
@@ -211,11 +223,12 @@ export function DistillationReviewPanel({
     setActionNotice(null);
     setActionError(null);
     setListError(toErrorState(result));
+    onDenied?.();
     if (result.httpStatus === 401) {
       const { code, message, requestId } = result;
       onUnauthorized?.({ code, message, requestId });
     }
-  }, [onUnauthorized]);
+  }, [onUnauthorized, onDenied]);
 
   const syncDraftBuffers = useCallback((loaded: DistillationProposalDetail) => {
     const yamlMap: Record<string, string> = {};
@@ -242,6 +255,7 @@ export function DistillationReviewPanel({
 
   const loadQueue = useCallback(
     async (preferProposalId?: string | null) => {
+      if (fixedId) return;
       const { generation, signal } = queueGuardRef.current.next();
       setListLoading(true);
       setListError(null);
@@ -280,7 +294,7 @@ export function DistillationReviewPanel({
         return firstId ? { projectId: project.project_id, proposalId: firstId } : null;
       });
     },
-    [denyReview, project.project_id, sourceFilter, statusFilter],
+    [denyReview, fixedId, project.project_id, sourceFilter, statusFilter],
   );
 
   const loadDetail = useCallback(
@@ -299,10 +313,16 @@ export function DistillationReviewPanel({
         setActionError(toErrorState(res));
         return;
       }
+      if (fixedId && (res.data.proposal_id !== fixedId || res.data.project_id !== project.project_id ||
+          res.data.source !== subView)) {
+        setDetail(null);
+        setActionError(toErrorState({...res, code:'PROPOSAL_MISMATCH', message:'关联提案与当前来源不符'}));
+        return;
+      }
       setDetail(res.data);
       syncDraftBuffers(res.data);
     },
-    [denyReview, project.project_id, syncDraftBuffers],
+    [denyReview, fixedId, project.project_id, subView, syncDraftBuffers],
   );
 
   useEffect(() => {
@@ -601,6 +621,7 @@ export function DistillationReviewPanel({
       data-testid="distillation-review-panel"
       className="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-5"
     >
+      {!fixedId && <>
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <div className="flex items-center gap-2">
@@ -673,6 +694,7 @@ export function DistillationReviewPanel({
         </label>
       </div>
 
+      </>}
       {listError ? (
         <RequestStateView
           state={
@@ -683,7 +705,7 @@ export function DistillationReviewPanel({
         />
       ) : (
         <div className="grid gap-4 lg:grid-cols-12">
-          <div
+          {!fixedId && <div
             className={`space-y-2 lg:col-span-4 ${mobileShowDetail ? 'hidden lg:block' : 'block'}`}
             data-testid="distill-queue-list"
           >
@@ -762,10 +784,10 @@ export function DistillationReviewPanel({
                 );
               })
             )}
-          </div>
+          </div>}
 
           <div
-            className={`lg:col-span-8 ${mobileShowDetail ? 'block' : 'hidden lg:block'}`}
+            className={fixedId ? 'lg:col-span-12 min-w-0' : `lg:col-span-8 ${mobileShowDetail ? 'block' : 'hidden lg:block'}`}
             data-testid="distill-detail-panel"
           >
             {mobileShowDetail && (
@@ -822,7 +844,7 @@ export function DistillationReviewPanel({
               </div>
             ) : !detail || detail.project_id !== project.project_id || !activeView ? (
               <div className="rounded-xl border border-dashed border-[var(--line)] bg-[var(--paper)] p-5 text-[13px] text-[var(--muted)]">
-                请从左侧选择一条审校提案查看多文件 Manifest、证据与影响范围。
+                {fixedId ? <button type="button" onClick={() => void loadDetail(fixedId)}>重新加载关联提案</button> : '请从左侧选择一条审校提案查看多文件 Manifest、证据与影响范围。'}
               </div>
             ) : (
               <div className="space-y-4 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-4">

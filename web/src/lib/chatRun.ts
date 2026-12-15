@@ -13,6 +13,7 @@ export type Turn = Omit<StoredRun, 'events'> & {
   tools:Map<string, Tool>;
   citations:Citation[];
   code?:string;
+  gapId?:string;
   sql?:{text:string; dialect:string};
 };
 
@@ -65,7 +66,10 @@ export function append(turn:Turn, sessionId:string, {event,data}:RunEvent):Turn 
       }
     }
     next.tools = new Map(turn.tools).set(call_id,tool);
-  } else if (event==='sql.validated' && data.ready_to_execute===true &&
+  } else if (event==='gap.reported' && typeof data.gap_id==='string') {
+    next.gapId = data.gap_id;
+    next.sql = undefined;
+  } else if (event==='sql.validated' && !turn.gapId && data.ready_to_execute===true &&
       typeof data.sql==='string' && (data.dialect==='Presto' || data.dialect==='Doris')) {
     const checks = data.checks as Record<string,{passed?:boolean}> | undefined;
     if (['syntax_readonly','catalog_schema','partition_filter'].every(key=>checks?.[key]?.passed===true)) {

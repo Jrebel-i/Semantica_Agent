@@ -160,7 +160,7 @@ class JobExecutionOutcome:
 
 
 JobDispatcher = Callable[[str], bool | None]
-BUSINESS_KINDS = {"zone_a.migrate", "zone_c_commit", "s07_build"}
+BUSINESS_KINDS = {"feedback.draft", "zone_a.migrate", "zone_c_commit", "s07_build"}
 JobHandler = Callable[[ClaimedJob], JobExecutionOutcome]
 
 
@@ -432,47 +432,53 @@ def complete_job(
 ) -> bool:
     """Atomically finalize job and commit business effect only if lease is still valid."""
     ts = _utc_now(now)
-    session_factory = create_session_factory(engine)
-    with session_factory() as session:
-        res = session.execute(
-            update(BackgroundJob)
-            .where(
-                BackgroundJob.job_id == job_id,
-                BackgroundJob.state == "running",
-                BackgroundJob.lease_token == lease_token,
-                BackgroundJob.attempt == attempt,
-                BackgroundJob.lease_until > ts,
-            )
-            .values(
-                state="succeeded",
-                lease_token=None,
-                lease_until=None,
-                result_json=json.dumps(result_payload, ensure_ascii=False),
-                error_code=None,
-                error_message=None,
-                updated_at=ts,
+    with create_session_factory(engine).begin() as session:
+        return complete_in_session(
+            session, job_id, lease_token, attempt, result_payload, ts, effect_payload
+        )
+
+
+def complete_in_session(
+    session, job_id, lease_token, attempt, result_payload, ts, effect_payload=None
+):
+    """Finish inside the transaction holding the authoritative business effect."""
+    res = session.execute(
+        update(BackgroundJob)
+        .where(
+            BackgroundJob.job_id == job_id,
+            BackgroundJob.state == "running",
+            BackgroundJob.lease_token == lease_token,
+            BackgroundJob.attempt == attempt,
+            BackgroundJob.lease_until > ts,
+        )
+        .values(
+            state="succeeded",
+            lease_token=None,
+            lease_until=None,
+            result_json=json.dumps(result_payload, ensure_ascii=False),
+            error_code=None,
+            error_message=None,
+            updated_at=ts,
+        )
+    )
+    if res.rowcount != 1:
+        return False
+
+    if effect_payload is not None:
+        row = session.scalar(select(BackgroundJob).where(BackgroundJob.job_id == job_id))
+        assert row is not None
+        session.add(
+            JobBusinessEffect(
+                effect_id=f"eff_{uuid4().hex[:12]}",
+                job_id=row.job_id,
+                project_id=row.project_id,
+                kind=row.kind,
+                dedupe_key=row.dedupe_key,
+                outcome_json=json.dumps(effect_payload, ensure_ascii=False),
+                committed_at=ts,
             )
         )
-        if res.rowcount != 1:
-            session.rollback()
-            return False
-
-        if effect_payload is not None:
-            row = session.scalar(select(BackgroundJob).where(BackgroundJob.job_id == job_id))
-            assert row is not None
-            session.add(
-                JobBusinessEffect(
-                    effect_id=f"eff_{uuid4().hex[:12]}",
-                    job_id=row.job_id,
-                    project_id=row.project_id,
-                    kind=row.kind,
-                    dedupe_key=row.dedupe_key,
-                    outcome_json=json.dumps(effect_payload, ensure_ascii=False),
-                    committed_at=ts,
-                )
-            )
-        session.commit()
-        return True
+    return True
 
 
 def fail_job(
@@ -569,6 +575,8 @@ def run_claimed_job(
         assert settings is not None
         registry[row.kind] = lambda job: business.execute(engine, settings, job, migration_client)
 
+    if row.kind == "feedback.draft":
+        lease_seconds = max(lease_seconds, 120)
     claimed = claim_job(engine, job_id, lease_seconds=lease_seconds, now=now_fn())
     if claimed is None:
         return "not_claimed"
@@ -599,7 +607,7 @@ def run_claimed_job(
             now=finish_now,
         )
         # Git commits and build publications finalize their outbox rows atomically.
-        if not committed and claimed.kind in {"zone_c_commit", "s07_build"}:
+        if not committed and claimed.kind in {"zone_c_commit", "s07_build", "feedback.draft"}:
             detail = get_job_detail(engine, claimed.job_id)
             committed = detail.state == "succeeded" and detail.attempt == claimed.attempt
         return "succeeded" if committed else "stale_lease_rejected"
@@ -744,6 +752,14 @@ def scan_and_recover_jobs(
                     updated_at=ts,
                 )
             )
+            if res.rowcount == 1 and row.kind == "feedback.draft":
+                from semantica_agent.modules.distillation.feedback import Feedback
+
+                session.execute(
+                    update(Feedback)
+                    .where(Feedback.job_id == row.job_id, Feedback.status == "open")
+                    .values(status="SOURCE_UNAVAILABLE")
+                )
             session.commit()
             if res.rowcount == 1:
                 marked_failed += 1

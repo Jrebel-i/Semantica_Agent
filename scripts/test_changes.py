@@ -20,7 +20,7 @@ BACKEND = {
     "projects": "projects project_pg postgres_projects pg_* migrations auth rbac build* retrieval*",
     "query": "sample_* query_* project_mcp pg_mcp join_proofs chat_sessions",
     "mcp": (
-        "query_* project_mcp mcp_metadata pg_mcp pg_retention service_accounts "
+        "feedback* query_* project_mcp mcp_metadata pg_mcp pg_retention service_accounts "
         "retrieval* build_sources spa_deeplinks"
     ),
     "retrieval": "project_mcp pg_* retrieval* build* snapshot_*",
@@ -41,13 +41,14 @@ BACKEND = {
         "multifile_revision_freeze snapshot_approval build*"
     ),
     "distillation": (
-        "join_proofs distillation_* multifile_revision_freeze zone_c_git_commit "
+        "feedback* frozen_sources investigation join_proofs distillation_* "
+        "multifile_revision_freeze zone_c_git_commit "
         "mapping_ledger build*"
     ),
     "chat": "chat* personal_* model_gateway migrations",
     "workspace": "chat* workspace personal_* model_gateway service_accounts credentials",
     "operations": "operations_* agent_runners_* personal_model_pool document_migration build*",
-    "jobs": "jobs document_migration zone_c_git_commit system_events build*",
+    "jobs": "jobs feedback* document_migration zone_c_git_commit system_events build*",
     "system": "system_events probes_and_version spa_deeplinks",
 }
 # Component and API prefixes -> test name prefixes.
@@ -57,7 +58,7 @@ FRONTEND = {
     "dtbpull warehouse zoneb": "DtbPull ZoneB MappingLedger",
     "zonea documents": "ZoneA DistillationMultifile",
     "zonec semantics mapping": "ZoneC MappingLedger DistillationGit semanticsApi",
-    "distillation joinevidence": "Distillation MappingLedger",
+    "distillation joinevidence feedback": "FeedbackPanel Distillation MappingLedger",
     "chat usechat useattachments": (
         "ChatSessionsFlow Personal WorkbenchShell chatRun sseParser "
         "apiClient"
@@ -120,7 +121,7 @@ def select_tests(paths):
                         str(f.relative_to(BACK))
                         for f in (BACK / "tests").glob(f"test_{pattern}.py")
                     )
-            if path.name in {"router.py", "app.py", "openapi_export.py"}:
+            if path.name in {"router.py", "app.py", "openapi_export.py"} or path.name.endswith("_router.py"):
                 plan.contract = True
                 if module in {"query", "mcp"}:
                     plan.web.update({

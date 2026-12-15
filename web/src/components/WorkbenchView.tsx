@@ -491,8 +491,11 @@ export function WorkbenchView({
           {route.view === 'builds' && route.subView === 'dtb-pull' && activeProject && (
             <DtbPullPanel project={activeProject} onUnauthorized={onUnauthorized} />
           )}
-          {route.view === 'distillation' && activeProject && (
+          {route.view === 'distillation' && activeProject && activeProject.project_id === route.projectId && (
             <DistillationReviewPanel
+              key={draftScope}
+              canRetryFeedback={(['ask:chat', 'distill:manage'] as const)
+                .every(code => hasAnyPermission(session, [code], activeProject.project_id))}
               project={activeProject}
               subView={route.subView}
               onUnauthorized={onUnauthorized}

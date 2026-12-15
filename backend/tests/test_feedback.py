@@ -1,0 +1,201 @@
+"""S11 source registration via Web and CLI, against a real local publication."""
+
+from test_agent_runners_and_probes import _seed_user
+from test_chat_runs import BODY, events, setup
+from test_chat_sessions import chat as chat
+from test_chat_sessions import data
+from test_project_mcp import account, call, initialize
+
+ROOT = "/api/v1/distillation/kb_gamma"
+MCP = "/mcp/kb_gamma"
+GAP = dict(
+    user_question="有效订单如何计算", missing_concepts=["有效订单"], searched_scope="订单口径"
+)
+
+
+def test_correction_is_bound_to_owner_and_release(chat):
+    client, _, path = setup(chat)
+    message = events(client.post(path + "/messages", json=BODY))[0]
+    payload = dict(
+        message_id=message["message_id"], reason="未考虑退票", expected_definition="排除退票"
+    )
+    url = path + "/corrections"
+    peer = _seed_user(chat[1], user_id="peer", username="peer", role_id="admin")
+    assert client.post(url, json=payload, headers=peer).status_code == 404
+    receipt = data(client.post(url, json=payload))
+    assert data(client.post(url, json=payload)) == receipt
+    assert receipt["channel"] == "correction" and receipt["auto_draft_triggered"]
+    items = data(client.get(ROOT + "/correction/items"))["items"]
+    assert len(items) == 1 and items[0]["trigger_count"] == 1
+    assert items[0]["release_id"] == message["release_id"]
+    assert not data(client.get(ROOT + "/gaps/items"))["items"]
+
+
+def test_gap_requires_search_and_replay_is_stable(chat):
+    client, _, _ = setup(chat)
+    h = initialize(client, account(client, project="kb_gamma")[0], MCP)
+
+    def report(**changes):
+        return call(client, h, "report_knowledge_gap", MCP, **dict(GAP, **changes))
+
+    assert report()["isError"]
+    assert not call(client, h, url=MCP, query="订单口径")["isError"]
+    assert report(candidate_b_tables=["warehouse.orders"])["isError"]
+    receipt = report()["structuredContent"]
+    assert receipt["status"] == "open" and receipt["auto_draft_triggered"]
+    assert report()["structuredContent"] == receipt
+    items = data(client.get(ROOT + "/gaps/items"))["items"]
+    assert len(items) == 1 and items[0]["trigger_count"] == 1
+    assert items[0]["item_id"] == receipt["gap_id"]
+
+
+def test_budget_retry_preserves_evidence_and_only_creates_review(chat, monkeypatch):
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+
+    from semantica_agent.modules.distillation import investigation
+    from semantica_agent.modules.distillation.feedback import Feedback
+    from semantica_agent.modules.distillation.usecases import (
+        CreateProposalRequest,
+        EvidenceAnchorInput,
+    )
+    from semantica_agent.modules.jobs.usecases import run_claimed_job
+    from semantica_agent.modules.semantics.models import ZoneCFile
+
+    client, _, path = setup(chat)
+    engine = client.app.state.engine
+    first = events(client.post(path + "/messages", json=BODY))
+    payload = dict(
+        message_id=first[0]["message_id"], reason="未考虑退票", expected_definition="排除退票"
+    )
+    key = data(client.post(path + "/corrections", json=payload))["item_id"]
+    url = ROOT + "/correction/items/" + key
+    anchor = EvidenceAnchorInput(target_ref="orders.md", excerpt="有效订单")
+
+    def generate(engine, settings, **kwargs):
+        assert kwargs["release_id"] == first[0]["release_id"]
+        assert not {"attachments", "events", "model_id", "sql", "credentials"}.intersection(kwargs)
+        if not kwargs["expert_hint"]:
+            return investigation.InvestigationResult(
+                "BUDGET_EXHAUSTED", evidence=[anchor], calls=12
+            )
+        concept = dict(
+            ref="concept:review__order",
+            display_name="有效订单",
+            description="已出票",
+            origin="distillation",
+            concept_type="ValueType",
+            extends="String",
+        )
+        draft = CreateProposalRequest(
+            source="correction",
+            title="有效订单",
+            evidence_items=[anchor],
+            evidence_refs=[key],
+            files=[
+                dict(
+                    file_path="ontology/order.yaml",
+                    operation="create",
+                    structured_doc=dict(layer="ontology", template_version=3, concepts=[concept]),
+                )
+            ],
+        )
+        return investigation.InvestigationResult("RESOLVED", proposal=draft, evidence=[anchor])
+
+    monkeypatch.setattr(investigation, "investigate", generate)
+
+    def execute():
+        with Session(engine) as db:
+            job_id = db.get(Feedback, key).job_id
+        assert run_claimed_job(engine, job_id, settings=chat[1]) == "succeeded"
+        return data(client.get(url))
+
+    stopped = execute()
+    assert stopped["status"] == "BUDGET_EXHAUSTED" and stopped["evidence_refs"]
+    assert stopped["evidence_items"][0]["excerpt"] == "有效订单"
+    hint = {"expert_hint": "以出票为准"}
+    assert data(client.post(url + "/retry", json=hint))["evidence_refs"] == stopped["evidence_refs"]
+    assert client.post(url + "/retry", json=hint).status_code == 409
+    item = execute()
+    assert item["proposal_id"] and item["status"] == "RESOLVED"
+    assert data(client.get(ROOT + "/items/" + item["proposal_id"]))["status"] == "pending_review"
+    amended = dict(payload, expected_definition="计入退票")
+    assert data(client.post(path + "/corrections", json=amended))["item_id"] == key
+    changed = data(client.get(url))
+    assert changed["status"] == "open" and not changed["proposal_id"]
+    decision = client.post(
+        ROOT + "/items/" + item["proposal_id"] + "/decide",
+        json=dict(action="approve", expected_revision=1),
+    )
+    assert decision.status_code == 409 and decision.json()["code"] == "FEEDBACK_CHANGED"
+    with Session(engine) as db:
+        assert not db.scalar(select(ZoneCFile))
+
+
+def test_cli_gap_to_review_with_real_release_and_fake_platform(chat, monkeypatch):
+    from sqlalchemy.orm import Session
+    from test_agent_runners_and_probes import PLAT_LITELLM_SECRET
+
+    from semantica_agent.modules.distillation.feedback import Feedback
+    from semantica_agent.modules.distillation.investigation import HttpInvestigator
+    from semantica_agent.modules.jobs.usecases import run_claimed_job
+
+    client, _, _ = setup(chat)
+    h = initialize(client, account(client, project="kb_gamma")[0], MCP)
+    assert not call(client, h, url=MCP, query="订单口径")["isError"]
+    key = call(client, h, "report_knowledge_gap", MCP, **GAP)["structuredContent"]["gap_id"]
+    engine = client.app.state.engine
+    seen = []
+
+    def complete(self, **kwargs):
+        seen.append(kwargs["api_key"] == PLAT_LITELLM_SECRET)
+        assert kwargs["api_key"].encode() not in kwargs["request"]
+        return dict(definition="有效订单需已出票且非测试单。初版", citations=[1])
+
+    monkeypatch.setattr(HttpInvestigator, "complete", complete)
+    with Session(engine) as db:
+        job_id = db.get(Feedback, key).job_id
+    assert run_claimed_job(engine, job_id, settings=chat[1]) == "succeeded"
+    outcome = data(client.get(ROOT + "/gaps/items/" + key))
+    assert seen == [True] and outcome["proposal_id"], outcome
+    proposal = data(client.get(ROOT + "/items/" + outcome["proposal_id"]))
+    assert proposal["source"] == "gaps" and proposal["status"] == "pending_review"
+
+
+def test_lost_worker_and_conflicting_feedback(chat):
+    from datetime import timedelta
+
+    from sqlalchemy.orm import Session
+
+    from semantica_agent.modules.distillation.feedback import Feedback
+    from semantica_agent.modules.jobs.usecases import claim_job, scan_and_recover_jobs
+
+    client, _, path = setup(chat)
+    first = events(client.post(path + "/messages", json=BODY))
+    payload = dict(
+        message_id=first[0]["message_id"], reason="未考虑退票", expected_definition="排除退票"
+    )
+    url = path + "/corrections"
+    for extra in (
+        dict(reason="姓名：测试，编号：321"),
+        dict(target_entity_ref="imaginary"),
+        dict(attachments=[]),
+    ):
+        assert client.post(url, json=dict(payload, **extra)).status_code == 422
+    key = data(client.post(url, json=payload))["item_id"]
+    alt = dict(payload, expected_definition="计入退票")
+    assert data(client.post(url, json=alt))["item_id"] == key
+    item_url = ROOT + "/correction/items/" + key
+    item = data(client.get(item_url))
+    assert item["alternatives"] == ["计入退票"] and item["trigger_count"] == 2
+    assert not data(client.get(ROOT + "/correction/items?keyword=missing"))["items"]
+    assert client.get(ROOT + "/gaps/items/" + key).status_code == 404
+    engine = client.app.state.engine
+    with Session(engine) as db:
+        job_id = db.get(Feedback, key).job_id
+    claim = claim_job(engine, job_id)
+    scan_and_recover_jobs(
+        engine, lambda _: False, settings=chat[1], now=claim.lease_until + timedelta(seconds=1)
+    )
+    assert data(client.get(item_url))["status"] == "SOURCE_UNAVAILABLE"
+    assert data(client.post(item_url + "/retry", json={"expert_hint": ""}))["status"] == "open"

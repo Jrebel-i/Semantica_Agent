@@ -1,3 +1,4 @@
+import {ChatCorrection} from './ChatCorrection';
 import {ShareMessage} from './ChatShares';
 import { useState } from 'react';
 import type { Turn } from '../lib/chatRun';
@@ -33,6 +34,7 @@ function ChatTurn({turn,warehouse}: {turn:Turn; warehouse:boolean}) {
       </div>
     </details>
     <p className="whitespace-pre-wrap text-[15px] leading-7">{turn.answer}</p>
+    {turn.gapId && <p role="status">已登记知识缺口 {turn.gapId}</p>}
     {warehouse && turn.status==='completed' && turn.sql && <details className="rounded-xl border border-[var(--line)] p-3">
       <summary className="cursor-pointer">{turn.sql.dialect} SQL · 已通过只读、表字段和分区校验</summary>
       <pre className="mt-2 whitespace-pre-wrap">{turn.sql.text}</pre>
@@ -43,6 +45,7 @@ function ChatTurn({turn,warehouse}: {turn:Turn; warehouse:boolean}) {
     {!!turn.citations.length && <button type="button" className="font-medium text-[var(--accent)] underline" onClick={()=>setOpen(true)}>
       查看引用（{turn.citations.length}）
     </button>}
+    {turn.status==='completed' && <ChatCorrection turn={turn}/>}
     {turn.status==='completed' && <ShareMessage messageId={turn.message_id} release={turn.release}/>}
     <AccessibleModal open={open} title="本轮引用" onClose={()=>setOpen(false)} maxWidthClass="ml-auto max-w-lg">
       <p className="font-medium">{turn.content}</p>

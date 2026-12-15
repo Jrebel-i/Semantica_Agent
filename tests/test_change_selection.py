@@ -121,3 +121,15 @@ def test_chat_context_and_recovery_hooks_keep_targeted_parallel_checks():
             "src/lib/chatRun.test.ts",
             "src/lib/sseParser.test.ts",
         } <= plan.web
+
+
+def test_feedback_consumers_and_contract():
+    plan = select_tests([
+        "backend/src/semantica_agent/modules/distillation/feedback_router.py",
+        "web/src/components/FeedbackPanel.tsx",
+    ])
+    assert plan.contract and plan.parallel
+    assert {"tests/test_investigation.py", "tests/test_feedback_pg.py",
+            "tests/test_frozen_sources.py", "tests/test_feedback.py"} <= plan.backend
+    assert "src/components/FeedbackPanel.test.tsx" in plan.web
+    assert not plan.all_web and not plan.all_backend

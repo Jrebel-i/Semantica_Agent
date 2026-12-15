@@ -1470,7 +1470,7 @@ def _create_frozen_proposal_record(
         session_id=actor.session_id,
         reason_code=f"{proposal_id}:{source}",
     )
-    session.commit()
+    session.flush()
     return _build_proposal_detail(session, proposal)
 
 
@@ -1486,49 +1486,54 @@ def create_distillation_proposal(
     """Create a multi-file review proposal with frozen snapshots and evidence."""
     require_permission(actor, "distill:manage", project_id=project_id)
     ts = _utc_now(now)
-    with create_session_factory(engine)() as session:
+    with create_session_factory(engine).begin() as session:
         project = _require_zone_c_project(session, project_id, require_writable=True)
-        if payload.source == "b_zone_alignment" and project.project_type == "knowledge_only":
-            raise AppError(
-                status_code=422,
-                code="PROJECT_NO_WAREHOUSE_ZONE",
-                message="Pure knowledge projects cannot submit b_zone_alignment proposals",
-            )
+        return _register_draft(session, project, actor, payload, request_id, ts)
 
-        prepared_files, base_commits, manifest_sha256, impact_summary = _validate_and_prepare_files(
-            session=session,
-            project=project,
-            manual=payload.source == "manual",
-            actor=actor,
-            file_inputs=payload.files,
+
+def _register_draft(session, project, actor, payload, request_id, ts):
+    """Register a validated draft in the caller's existing transaction."""
+    if payload.source == "b_zone_alignment" and project.project_type == "knowledge_only":
+        raise AppError(
+            status_code=422,
+            code="PROJECT_NO_WAREHOUSE_ZONE",
+            message="Pure knowledge projects cannot submit b_zone_alignment proposals",
         )
-        field_pairs = [fp.model_dump() for fp in payload.field_pairs]
-        ambiguities, clarifications, _unresolved = _normalize_ambiguities_and_clarifications(
-            raw_ambiguities=list(payload.ambiguous_candidates),
-            raw_clarifications=payload.clarifications,
-        )
-        return _create_frozen_proposal_record(
-            session,
-            project=project,
-            actor=actor,
-            request_id=request_id,
-            ts=ts,
-            source=payload.source,
-            title=payload.title,
-            summary=payload.summary,
-            prepared_files=prepared_files,
-            base_commits=base_commits,
-            manifest_sha256=manifest_sha256,
-            impact_summary=impact_summary,
-            evidence_refs=list(payload.evidence_refs),
-            evidence_items=[ev.model_dump() for ev in payload.evidence_items],
-            pending_items=[pi.model_dump() for pi in payload.pending_items],
-            conflicts=[cf.model_dump() for cf in payload.conflicts],
-            field_pairs=field_pairs,
-            ambiguities=ambiguities,
-            clarifications=clarifications,
-            decision_rationale=payload.decision_rationale,
-        )
+
+    prepared_files, base_commits, manifest_sha256, impact_summary = _validate_and_prepare_files(
+        session=session,
+        project=project,
+        manual=payload.source == "manual",
+        actor=actor,
+        file_inputs=payload.files,
+    )
+    field_pairs = [fp.model_dump() for fp in payload.field_pairs]
+    ambiguities, clarifications, _unresolved = _normalize_ambiguities_and_clarifications(
+        raw_ambiguities=list(payload.ambiguous_candidates),
+        raw_clarifications=payload.clarifications,
+    )
+    return _create_frozen_proposal_record(
+        session,
+        project=project,
+        actor=actor,
+        request_id=request_id,
+        ts=ts,
+        source=payload.source,
+        title=payload.title,
+        summary=payload.summary,
+        prepared_files=prepared_files,
+        base_commits=base_commits,
+        manifest_sha256=manifest_sha256,
+        impact_summary=impact_summary,
+        evidence_refs=list(payload.evidence_refs),
+        evidence_items=[ev.model_dump() for ev in payload.evidence_items],
+        pending_items=[pi.model_dump() for pi in payload.pending_items],
+        conflicts=[cf.model_dump() for cf in payload.conflicts],
+        field_pairs=field_pairs,
+        ambiguities=ambiguities,
+        clarifications=clarifications,
+        decision_rationale=payload.decision_rationale,
+    )
 
 
 def convert_legacy_import_to_proposal(
@@ -1543,7 +1548,7 @@ def convert_legacy_import_to_proposal(
     """Convert legacy dual templates into a fresh S11 multi-file proposal with S11 manifest."""
     require_permission(actor, "distill:manage", project_id=project_id)
     ts = _utc_now(now)
-    with create_session_factory(engine)() as session:
+    with create_session_factory(engine).begin() as session:
         project = _require_project(session, project_id)
         existing_rows = list(
             session.scalars(select(ZoneCFile).where(ZoneCFile.project_id == project_id)).all()
@@ -2014,6 +2019,27 @@ def decide_distillation_item(
             )
 
         if payload.action == "approve":
+            if proposal.source in {"correction", "gaps"}:
+                from .feedback import Feedback
+
+                initial_refs = session.scalar(
+                    select(DistillationRevision.evidence_refs_json).where(
+                        DistillationRevision.proposal_id == proposal_id,
+                        DistillationRevision.revision == 1,
+                    )
+                )
+                for ref in _parse_json_list(initial_refs):
+                    if isinstance(ref, str) and ref.startswith(("GAP-", "COR-")):
+                        source = session.get(Feedback, ref)
+                        if source and (
+                            source.project_id != project_id
+                            or source.details["proposal_id"] != proposal_id
+                        ):
+                            raise AppError(
+                                status_code=409,
+                                code="FEEDBACK_CHANGED",
+                                message="已收到新反馈，请审阅最新候选",
+                            )
             if payload.expected_manifest_sha256 is None:
                 raise AppError(
                     status_code=422,

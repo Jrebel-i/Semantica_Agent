@@ -1,0 +1,142 @@
+import {act, cleanup, render, screen} from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import {afterEach, expect, it, vi} from 'vitest';
+import type {components} from '../api/schema.generated';
+import {DistillationReviewPanel} from './DistillationReviewPanel';
+
+const project = {project_id:'proj_dw',type:'warehouse',status:'active'} as components['schemas']['ProjectItem'];
+const gap:components['schemas']['FeedbackItem'] = {
+  channel:'gaps',item_id:'g1',question:'有效订单如何计算',reason:'信息不全',expected_definition:'',
+  target_entity_ref:'',release_id:'v2',expert_hint:'',status:'BUDGET_EXHAUSTED',created_at:'2026-12-14T10:00:00Z',
+  missing_concepts:['有效订单'],searched_scope:['订单口径'],candidate_b_tables:['orders'],
+  evidence_refs:['v2#orders'],remaining:['缺少日期'],proposal_id:null,trigger_count:4,rounds:4,calls:10,elapsed_ms:78000,
+};
+function reply(data:unknown,status=200){
+  return new Response(JSON.stringify({data,code:status===200?'OK':'ERROR',message:'test',request_id:'r'}),{status});
+}
+afterEach(()=>{cleanup();vi.unstubAllGlobals();});
+
+it('loads gap evidence and retries once with a hint, keeping evidence on failure',async()=>{
+  const user = userEvent.setup();
+  const base='/api/v1/distillation/proj_dw/gaps/items';
+  const writes:unknown[]=[];
+  vi.stubGlobal('fetch',vi.fn(async(path:string,init:RequestInit)=>{
+    if(path===base+'?keyword=&status=&offset=0&limit=20') return reply({items:[gap],total:1});
+    if(path===base+'/g1') return reply(gap);
+    if(path===base+'/g1/retry' && init.method==='POST'){
+      writes.push(JSON.parse(String(init.body)));
+      return writes.length===1?reply(null,503):reply({...gap,status:'open',trigger_count:5});
+    }
+    return reply(null,404);
+  }));
+  render(<DistillationReviewPanel canRetryFeedback project={project} subView="gaps"/>);
+  await user.click(await screen.findByRole('button',{name:/有效订单如何计算/}));
+  expect(await screen.findByText('有效订单')).toBeVisible();
+  await user.click(screen.getByText('查看证据与补证预算'));
+  for(const value of ['订单口径','orders','缺少日期','v2#orders']) expect(screen.getByText(value)).toBeVisible();
+  const hint=screen.getByLabelText('专家提示');
+  await user.type(hint,' 排除退票 ');
+  const retry=screen.getByRole('button',{name:'重试生成初稿'});
+  await user.click(retry);
+  expect(await screen.findByRole('alert')).toHaveTextContent('重试');
+  expect(hint).toHaveValue(' 排除退票 ');
+  expect(screen.getByText('v2#orders')).toBeVisible();
+  await user.dblClick(retry);
+  expect(await screen.findByText('触发 5 次')).toBeVisible();
+  expect(screen.queryByLabelText('专家提示')).toBeNull();
+  expect(writes).toEqual([{expert_hint:'排除退票'},{expert_hint:'排除退票'}]);
+});
+
+it('filters corrections and opens only the linked revision, preserving it until filters clear the detail',async()=>{
+  const user=userEvent.setup();
+  const row={...gap,channel:'correction',status:'CONFLICTED',reason:'未考虑退票',
+    expected_definition:'排除退票',alternatives:['包括退票'],proposal_id:'p1'};
+  const paths:string[]=[];
+  vi.stubGlobal('fetch',vi.fn(async(path:string)=>{
+    paths.push(path);
+    if(path.endsWith('/correction/items/g1')) return reply(row);
+    if(path.endsWith('/proj_dw/items/p1')) return reply({
+      project_id:'proj_dw',source:'correction',proposal_id:'p1',title:'候选订单口径',status:'pending_review',
+      current_revision:1,manifest_sha256:'abc',base_commits:{},file_count:0,files:[],file_paths:[],
+      revisions:[],decisions:[],field_pairs:[],evidence_refs:[],affected_metrics:[],ambiguous_candidates:[],
+    });
+    if(path.includes('/correction/items?keyword=empty&status=CONFLICTED&offset=0&limit=20')) return reply({items:[],total:0});
+    if(path.includes('/correction/items?')) return reply({items:[row],total:1});
+    return reply(null,404);
+  }));
+  render(<DistillationReviewPanel project={{...project,type:'knowledge_only'}} subView="correction"/>);
+  await user.selectOptions(screen.getByLabelText('验证状态'),'CONFLICTED');
+  await user.click(await screen.findByRole('button',{name:/有效订单如何计算/}));
+  expect(await screen.findByText('包括退票')).toBeVisible();
+  expect(screen.getByText('排除退票')).toBeVisible();
+  expect(screen.getByText('未考虑退票')).toBeVisible();
+  expect(screen.queryByText('orders')).toBeNull();
+  expect(screen.queryByLabelText('专家提示')).toBeNull();
+  expect(paths.some(path=>path.includes('/proj_dw/items'))).toBe(false);
+  await user.click(screen.getByText('查看候选定义与修订'));
+  const title=await screen.findByText('候选订单口径');
+  expect(title).toBeVisible();
+  await user.click(screen.getByText('收起候选定义与修订'));
+  expect(title).toBeInTheDocument();
+  expect(title).not.toBeVisible();
+  await user.click(screen.getByText('查看候选定义与修订'));
+  expect(paths.filter(path=>path.includes('/proj_dw/items'))).toEqual(['/api/v1/distillation/proj_dw/items/p1']);
+  await user.type(screen.getByLabelText('问题或编号'),'empty{Enter}');
+  expect(await screen.findByText('没有符合条件的问题。')).toBeVisible();
+  expect(screen.queryByText('包括退票')).toBeNull();
+  expect(screen.queryByText('候选订单口径')).toBeNull();
+});
+
+it('clears all sources and evidence when retry loses project permission',async()=>{
+  const user=userEvent.setup();
+  vi.stubGlobal('fetch',vi.fn(async(path:string)=>{
+    if(path.endsWith('/retry')) return reply(null,403);
+    if(path.endsWith('/g1')) return reply(gap);
+    return reply({items:[gap],total:1});
+  }));
+  render(<DistillationReviewPanel canRetryFeedback project={project} subView="gaps"/>);
+  await user.click(await screen.findByRole('button',{name:/有效订单如何计算/}));
+  await user.click(await screen.findByText('重试生成初稿'));
+  expect(await screen.findByRole('alert')).toHaveTextContent('无权');
+  expect(screen.queryByText('有效订单如何计算')).toBeNull();
+  expect(screen.queryByText('v2#orders')).toBeNull();
+});
+
+it('ignores a late gap detail after switching projects',async()=>{
+  const user=userEvent.setup();
+  let finish!:(reply:Response)=>void;
+  const waiting=new Promise<Response>(resolve=>{finish=resolve;});
+  vi.stubGlobal('fetch',vi.fn(async(path:string)=>{
+    if(path.endsWith('/g1')) return waiting;
+    if(path.includes('/other/')) return reply({items:[],total:0});
+    return reply({items:[gap],total:1});
+  }));
+  const view=render(<DistillationReviewPanel canRetryFeedback project={project} subView="gaps"/>);
+  await user.click(await screen.findByRole('button',{name:/有效订单如何计算/}));
+  view.rerender(<DistillationReviewPanel project={{...project,project_id:'other'}} subView="gaps"/>);
+  expect(await screen.findByText('没有符合条件的问题。')).toBeVisible();
+  await act(async()=>finish(reply(gap)));
+  expect(screen.queryByText('有效订单如何计算')).toBeNull();
+  expect(screen.queryByText('v2#orders')).toBeNull();
+});
+
+it('restores focus and filters after inspecting timeout evidence without retry rights',async()=>{
+  const user=userEvent.setup();
+  const detail={...gap,evidence_items:[
+    {source_type:'zone_a',doc_id:'doc-2',target_ref:'订单',version_id:'version-3',start_line:9,end_line:11,excerpt:'按支付完成时间计算'},
+    {source_type:'zone_b',target_ref:'restricted',excerpt:'内部表结构'},
+  ]};
+  vi.stubGlobal('fetch',vi.fn(async(path:string)=>reply(path.endsWith('/g1')?detail:{items:[gap],total:1})));
+  render(<DistillationReviewPanel project={{...project,type:'knowledge_only'}} subView="gaps"/>);
+  await user.type(screen.getByLabelText('问题或编号'),'订单{Enter}');
+  const trigger=await screen.findByRole('button',{name:/有效订单如何计算/});
+  await user.click(trigger);
+  await user.click(await screen.findByText('查看证据与补证预算'));
+  expect(screen.getByText('按支付完成时间计算')).toBeVisible();
+  expect(screen.getByText(/doc-2/)).toHaveTextContent('version-3 · L9–L11');
+  expect(screen.queryByText('内部表结构')).toBeNull();
+  expect(screen.queryByText('重试生成初稿')).toBeNull();
+  await user.click(screen.getByRole('button',{name:'返回问题列表'}));
+  expect(trigger).toHaveFocus();
+  expect(screen.getByLabelText('问题或编号')).toHaveValue('订单');
+});

@@ -231,6 +231,36 @@ def call_tool(request, session, context, actor, rid, params):
         or (name == "lookup_dim_values" and ("table_fqn" in args or "column_name" in args))
     ):
         return tool_result(rid, "PROJECT_NO_WAREHOUSE_ZONE", True)
+    if name == "report_knowledge_gap":
+        from semantica_agent.modules.distillation.feedback import gap
+
+        try:
+            # Replays do not mutate search state. Keep the session live through registration.
+            active = session.scalar(
+                select(McpSession.session_hash)
+                .where(
+                    McpSession.session_hash == context.session_hash,
+                    McpSession.release_id == context.release_id,
+                    McpSession.searched_release == context.searched_release,
+                )
+                .with_for_update()
+            )
+            if not active:
+                return tool_result(rid, "MCP_SESSION_CHANGED", True)
+            if context.backend == "postgresql" and context.release_id:
+                pin_release(
+                    session,
+                    context.user_id,
+                    context.project_id,
+                    context.release_id,
+                    permission="ask:chat",
+                )
+            data = gap(session, context, args)
+            session.commit()
+            return tool_result(rid, data, notice=data["user_facing_notice"])
+        except AppError as exc:
+            session.rollback()
+            return tool_result(rid, exc.code + " · 请先检索并提供脱敏缺口", True)
     if (
         name not in {"search_knowledge", "read_knowledge_doc", "validate_sql", "sample_table_data"}
         and name not in metadata.TOOLS
@@ -241,6 +271,7 @@ def call_tool(request, session, context, actor, rid, params):
     try:
         if name == "search_knowledge":
             data, notice = evidence.search(request.app.state, actor, context, args)
+            context.searched_release = context.release_id
         elif name == "sample_table_data":
             from semantica_agent.core.request_context import get_request_id
             from semantica_agent.modules.query.sample import SampleOptions, sample

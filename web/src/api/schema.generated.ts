@@ -626,6 +626,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/chat/sessions/{session_id}/corrections": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Correct */
+        post: operations["correct_api_v1_chat_sessions__session_id__corrections_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/chat/sessions/{session_id}/messages": {
         parameters: {
             query?: never;
@@ -900,6 +917,57 @@ export interface paths {
          * @description Convert legacy dual-template YAML into a verified multi-file S11 proposal.
          */
         post: operations["post_distillation_convert_legacy_import_api_v1_distillation__project_id__proposals_from_legacy_import_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/distillation/{project_id}/{channel}/items": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Sources */
+        get: operations["list_sources_api_v1_distillation__project_id___channel__items_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/distillation/{project_id}/{channel}/items/{item_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Detail */
+        get: operations["detail_api_v1_distillation__project_id___channel__items__item_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/distillation/{project_id}/{channel}/items/{item_id}/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Retry */
+        post: operations["retry_api_v1_distillation__project_id___channel__items__item_id__retry_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2550,6 +2618,42 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[FeedbackItem] */
+        ApiEnvelope_FeedbackItem_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["FeedbackItem"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[FeedbackPage] */
+        ApiEnvelope_FeedbackPage_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["FeedbackPage"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[FeedbackReceipt] */
+        ApiEnvelope_FeedbackReceipt_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["FeedbackReceipt"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[HealthData] */
         ApiEnvelope_HealthData_: {
             /** Code */
@@ -3780,6 +3884,17 @@ export interface components {
             /** Title */
             title: string;
         };
+        /** Correction */
+        Correction: {
+            /** Expected Definition */
+            expected_definition: string;
+            /** Message Id */
+            message_id: string;
+            /** Reason */
+            reason: string;
+            /** Target Entity Ref */
+            target_entity_ref?: string | null;
+        };
         /**
          * CreateAgentRunnerInput
          * @description Payload for POST /api/v1/admin/agent-runners (free commands forbidden).
@@ -4982,6 +5097,84 @@ export interface components {
              * @default
              */
             target_ref: string;
+        };
+        /** FeedbackItem */
+        FeedbackItem: {
+            /** Alternatives */
+            alternatives?: string[];
+            /** Calls */
+            calls: number;
+            /** Candidate B Tables */
+            candidate_b_tables: string[];
+            /**
+             * Channel
+             * @enum {string}
+             */
+            channel: "correction" | "gaps";
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Elapsed Ms */
+            elapsed_ms: number;
+            /** Evidence Items */
+            evidence_items?: components["schemas"]["EvidenceAnchorInput"][];
+            /** Evidence Refs */
+            evidence_refs: string[];
+            /** Expected Definition */
+            expected_definition: string;
+            /** Expert Hint */
+            expert_hint: string;
+            /** Item Id */
+            item_id: string;
+            /** Missing Concepts */
+            missing_concepts: string[];
+            /** Proposal Id */
+            proposal_id: string | null;
+            /** Question */
+            question: string;
+            /** Reason */
+            reason: string;
+            /** Release Id */
+            release_id: string;
+            /** Remaining */
+            remaining: string[];
+            /** Rounds */
+            rounds: number;
+            /** Searched Scope */
+            searched_scope: string[];
+            /** Status */
+            status: string;
+            /** Target Entity Ref */
+            target_entity_ref: string;
+            /** Trigger Count */
+            trigger_count: number;
+        };
+        /** FeedbackPage */
+        FeedbackPage: {
+            /** Items */
+            items: components["schemas"]["FeedbackItem"][];
+            /** Page */
+            page: number;
+            /** Page Size */
+            page_size: number;
+            /** Total */
+            total: number;
+            /** Total Pages */
+            total_pages: number;
+        };
+        /** FeedbackReceipt */
+        FeedbackReceipt: {
+            /** Auto Draft Triggered */
+            auto_draft_triggered: boolean;
+            /**
+             * Channel
+             * @enum {string}
+             */
+            channel: "correction" | "gaps";
+            /** Item Id */
+            item_id: string;
         };
         /**
          * FieldPairInput
@@ -6476,6 +6669,11 @@ export interface components {
              * @enum {string}
              */
             reconcile_action: "continue_poll" | "mark_failed_to_retry";
+        };
+        /** Retry */
+        Retry: {
+            /** Expert Hint */
+            expert_hint: string;
         };
         /** RevisionDelivery */
         RevisionDelivery: {
@@ -10359,6 +10557,43 @@ export interface operations {
             };
         };
     };
+    correct_api_v1_chat_sessions__session_id__corrections_post: {
+        parameters: {
+            query?: {
+                project_id?: string | null;
+            };
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Correction"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_FeedbackReceipt_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     send_api_v1_chat_sessions__session_id__messages_post: {
         parameters: {
             query?: {
@@ -10907,6 +11142,113 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_DistillationProposalDetail_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_sources_api_v1_distillation__project_id___channel__items_get: {
+        parameters: {
+            query?: {
+                keyword?: string;
+                status?: string | null;
+                offset?: number;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+                channel: "correction" | "gaps";
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_FeedbackPage_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    detail_api_v1_distillation__project_id___channel__items__item_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                channel: "correction" | "gaps";
+                item_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_FeedbackItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    retry_api_v1_distillation__project_id___channel__items__item_id__retry_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                channel: "correction" | "gaps";
+                item_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Retry"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_FeedbackItem_"];
                 };
             };
             /** @description Validation Error */
