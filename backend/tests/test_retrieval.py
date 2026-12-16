@@ -363,3 +363,33 @@ def test_table_search_shows_late_matching_column_to_reranker_and_keeps_evidence(
             None, None, release, request.model_copy(update={"evidence_ref": hit.ref})
         )
         assert "dummy_0" in evidence.hits[0].evidence and "net_amount" in evidence.hits[0].evidence
+
+
+def test_table_rerank_keeps_multi_channel_evidence_in_shortlist(monkeypatch):
+    from types import SimpleNamespace
+
+    from semantica_agent.modules.retrieval import ranking
+    from semantica_agent.modules.retrieval.schemas import DebugSearch
+
+    refs = [f"table:hive.dw.source_{i}" for i in range(10)]
+    graph = [
+        dict(id=ref, zone="B", kind="table", payload={}, sources=[], reverse_refs=[])
+        for ref in refs
+    ]
+    release = SimpleNamespace(
+        manifest=dict(graph=graph, mentions=[], chunks=[]),
+        vectors=None,
+        project_id="test",
+        release_id="a" * 32,
+        storage_backend="postgresql",
+        a_recall_enabled=True,
+    )
+    channels = dict(lexical={ref: 10 - i for i, ref in enumerate(refs)}, vector={refs[0]: 1})
+    monkeypatch.setattr(ranking, "candidates", lambda *args: channels)
+    monkeypatch.setattr(ranking, "rerank", lambda *args: list(range(-10, 0)))
+    request = DebugSearch(query="订单销售额", channels=["lexical", "vector"], zones=["B"])
+    result = ranking.rank(None, None, release, request)
+    assert result.hits[0].ref == refs[0]
+    assert result.hits[0].rerank_score == -10
+    assert result.hits[0].ranks == {"lexical": 1, "vector": 1}
+    assert not result.degraded

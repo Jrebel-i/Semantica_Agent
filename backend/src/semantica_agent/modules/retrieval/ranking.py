@@ -26,6 +26,7 @@ from .postgres import CHANNEL_LIMIT, candidates
 from .schemas import DebugResults, SearchHit
 
 _ORDER = {"C": 0, "A": 1, "B": 2}
+_RRF_K = 60
 
 
 def tokens(text):
@@ -266,7 +267,8 @@ def rank(engine, settings, release, request, *, user_id=None, permission="retrie
                 scores=scores.get(ref, {}),
                 ranks=ranks.get(ref, {}),
                 score=sum(
-                    (1.5 if k == "exact" else 1) / (60 + r) for k, r in ranks.get(ref, {}).items()
+                    (1.5 if k == "exact" else 1) / (_RRF_K + r)
+                    for k, r in ranks.get(ref, {}).items()
                 ),
                 rerank_score=None,
                 supplemental=ref in more,
@@ -293,7 +295,21 @@ def rank(engine, settings, release, request, *, user_id=None, permission="retrie
             )
             for h, value in zip(batch, values, strict=True):
                 h.rerank_score = value
-            hits[: len(batch)] = sorted(batch, key=order)
+            # Table snippets describe only a subset of the schema. Treat their
+            # reranker as another ranked list, preserving full-index signals.
+            ordered = sorted(batch, key=order)
+            position = 0
+            last = None
+            for hit in ordered:
+                if hit.zone == "B":
+                    if hit.rerank_score != last:
+                        position += 1
+                        last = hit.rerank_score
+                    hit.score += 1 / (_RRF_K + position)
+            hits[: len(batch)] = sorted(
+                ordered,
+                key=lambda h: (_ORDER["B"], -h.score, h.ref) if h.zone == "B" else order(h),
+            )
         except (AppError, ValueError, KeyError, OSError, TypeError):
             degraded.append("重排不可用，已保留初排")
     if request.evidence_ref:
