@@ -47,6 +47,9 @@ def test_short_document_sends_numbered_text_once_with_independent_reserves(kb, m
     for request in requests:
         body = json.loads(request)
         assert request.decode().count("有效订单需已出票且非测试单。") == 1
+        instruction = body["messages"][0]["content"]
+        assert "direct fields" in instruction and "nested evidence" in instruction
+        assert "start_line" in instruction and "end_line" in instruction
         assert body["max_tokens"] == settings.platform_model_budgets[body["model"]].output
         settings.platform_model_budgets[body["model"]].check(request)
     assert len(requests[1]) > len(requests[0])
@@ -501,3 +504,23 @@ def test_gateway_allows_slow_reply_and_distinguishes_truncation(monkeypatch):
         )
     assert err.value.code == "MIGRATION_MODEL_OUTPUT_LIMIT"
     assert 49 < observed[0] < 120
+
+
+def test_frozen_plan_preserves_original_instructions():
+    from semantica_agent.modules.documents import batches
+    from semantica_agent.request_budget import ModelBudget
+
+    models = [
+        batches.Model(name, ModelBudget(window=16000, output=1024, margin=512))
+        for name in ("g", "v")
+    ]
+    lines = [dict(line_no=1, text="标题", section_id="s")]
+    sections = [dict(title="标题", start_line=1, level=1)]
+    source = {"filename": "input.md"}
+    pieces = batches.plan(source, lines, sections, *models)
+    old = batches.plan_digest(source, "v", "sha", "url", models, pieces)
+    args = (source, lines, sections, "v", "sha", "url", models)
+    assert batches.plan_for_task(*args, old) == (source, pieces, old)
+    current = batches.plan_for_task(*args, None)
+    assert current[2] != old
+    assert batches.plan_for_task(*args, current[2]) == current

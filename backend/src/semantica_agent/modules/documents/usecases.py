@@ -1458,6 +1458,7 @@ def execute_zone_a_migration_task(
         version_id = version.version_id
         version_number = int(version.version_number)
         filename = doc.filename
+        frozen_digest = task.batch_plan_sha256
         attempt = task.attempt_count
         content_sha256 = version.content_sha256
         parser_version = version.parser_version
@@ -1549,13 +1550,19 @@ def execute_zone_a_migration_task(
             raise DualModelCallError(
                 stage="plan", code="SOURCE_INCOMPLETE", message="解析器状态不完整"
             )
-        pieces = batches.plan(source, raw_lines, raw_sections, generate, verify)
         if "\n".join(line["text"] for line in raw_lines) != normalized_text:
             raise DualModelCallError(
                 stage="plan", code="SOURCE_INCOMPLETE", message="原文和行索引不符"
             )
-        digest = batches.plan_digest(
-            source, parser_version, content_sha256, base_url, models, pieces
+        source, pieces, digest = batches.plan_for_task(
+            source,
+            raw_lines,
+            raw_sections,
+            parser_version,
+            content_sha256,
+            base_url,
+            models,
+            frozen_digest,
         )
         checkpoints = Checkpoints(session_factory, task_id, attempt, digest)
         checkpoints.freeze(pieces, generate, verify)

@@ -11,7 +11,7 @@ from typing import Any
 
 from semantica_agent.request_budget import BudgetError, ModelBudget
 
-from .migrator import PROMPTS, DualModelCallError, serialize_request, valid_mention
+from .migrator import ANCHOR_RULE, PROMPTS, DualModelCallError, serialize_request, valid_mention
 from .parser import _MD_TABLE_SEP_RE
 
 Record = dict[str, Any]
@@ -391,3 +391,16 @@ def combine(results: list[tuple[Piece, Record, Record]]) -> tuple[Record, Record
                 )
             )
     return generated, verification, warnings
+
+
+def plan_for_task(source, lines, sections, parser, content_hash, endpoint, models, frozen_digest):
+    """Resume only an exact frozen plan, including plans predating the flat anchor rule."""
+    if frozen_digest:
+        previous = plan(source, lines, sections, *models)
+        digest = plan_digest(source, parser, content_hash, endpoint, models, previous)
+        if digest == frozen_digest:
+            return source, previous, digest
+    source = dict(source, anchor_rule=ANCHOR_RULE)
+    pieces = plan(source, lines, sections, *models)
+    digest = plan_digest(source, parser, content_hash, endpoint, models, pieces)
+    return source, pieces, digest
