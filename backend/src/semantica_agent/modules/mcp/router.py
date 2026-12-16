@@ -248,6 +248,10 @@ def dispatch(request, raw, actor):
             with request.state.observation.tool(tool["name"]) as status:
                 response = call_tool(request, session, context, actor, rid, params, tool)
                 status["failed"] = getattr(response, "rpc_failed", False)
+                if status["failed"] and model is TurnSession:
+                    # Early error returns bypass the success path's final turn check.
+                    session.rollback()
+                    authenticate(request, actor.project_id)
                 return response
         return error(-32601, "Method not found", 200, rid)
 

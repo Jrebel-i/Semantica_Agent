@@ -1,3 +1,4 @@
+import pytest
 from test_chat_runs import BODY, setup
 from test_chat_runs import chat as chat
 from test_project_mcp import account, call, initialize, rpc
@@ -77,3 +78,77 @@ def test_online_grant_bound_to_live_turn_release_and_session(chat):
     assert not saved["read"]["isError"]
     assert "PROJECT_NO_WAREHOUSE_ZONE" in str(saved["physical"])
     assert rpc(client, saved["web"], "ping", url=URL).status_code == 401
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    ["success", "unavailable", "io_error", "request_clarification", "report_knowledge_gap"],
+)
+def test_stop_rejects_inflight_tool_response(chat, monkeypatch, outcome):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from test_chat_runs import data
+    from test_feedback import GAP
+
+    from semantica_agent.modules.mcp import evidence, router
+
+    client, pi, path = setup(chat)
+    ready, release = Event(), Event()
+    saved = {}
+    search = evidence.search
+    call_tool = router.call_tool
+    followups = {
+        "report_knowledge_gap": GAP,
+        "request_clarification": dict(
+            question="口径",
+            options=[dict(key=k, title=k, description=k, evidence_ref=k) for k in ("出发", "到达")],
+        ),
+    }
+
+    def pause_followup(request, session, context, actor, rid, params, tool):
+        if tool["name"] == outcome:
+            ready.set()
+            assert release.wait(15)
+        return call_tool(request, session, context, actor, rid, params, tool)
+
+    def delayed(state, actor, ctx, args):
+        result = search(state, actor, ctx, args)
+        if args["query"] == "取消测试":
+            ready.set()
+            assert release.wait(15)
+            if outcome == "unavailable":
+                raise evidence.unavailable()
+            if outcome == "io_error":
+                raise OSError("storage unavailable")
+        return result
+
+    def probe(req):
+        yield {"type": "ready"}
+        yield {"type": "search"}
+        saved["id"] = req.run_id
+        auth = {"Authorization": "Bearer " + req.mcp_token, "X-Semantica-Run-Id": req.run_id}
+        saved["live"] = initialize(client, auth, URL)
+        params = dict(name="search_knowledge", arguments={"query": "取消测试"})
+        if outcome in followups:
+            assert not call(client, saved["live"], url=URL, query=BODY["content"])["isError"]
+            params = dict(name=outcome, arguments=followups[outcome])
+        saved["late"] = rpc(client, saved["live"], "tools/call", params, url=URL)
+        yield {"type": "text", "text": "迟到回复"}
+        yield {"type": "completed"}
+
+    monkeypatch.setattr(router, "call_tool", pause_followup)
+    monkeypatch.setattr(evidence, "search", delayed)
+    pi.stream = probe
+    with ThreadPoolExecutor() as worker:
+        pending = worker.submit(client.post, path + "/messages", json=BODY)
+        try:
+            assert ready.wait(12)
+            stopped = data(client.post(path + "/stop", json={"run_id": saved["id"]}))
+            assert stopped["status"] == "cancelled"
+        finally:
+            release.set()
+        assert "迟到回复" not in pending.result(timeout=15).text
+    assert saved["late"].status_code == 401
+    assert rpc(client, saved["live"], "ping", url=URL).status_code == 401
+    assert saved["id"] in pi.cancelled
