@@ -43,14 +43,6 @@ function semanticaBuildMetaPlugin(): Plugin {
   const appVersion = process.env.SEMANTICA_APP_VERSION?.trim() || readPackageVersion();
   const gitSha = process.env.SEMANTICA_GIT_SHA?.trim() || 'dev';
   const buildId = process.env.SEMANTICA_BUILD_ID?.trim() || `${appVersion}+${gitSha}`;
-  let latestManifest: {
-    app_version: string;
-    git_sha: string;
-    build_id: string;
-    bundle_hash: string;
-    built_at: string;
-    entry_files: string[];
-  } | null = null;
 
   return {
     name: 'semantica-build-meta',
@@ -70,26 +62,21 @@ function semanticaBuildMetaPlugin(): Plugin {
         return html;
       },
     },
-    generateBundle(_options, bundle) {
+    writeBundle(options, bundle) {
+      // Later output plugins can still transform chunks during generateBundle.
+      const outDir = options.dir ? path.resolve(options.dir) : path.resolve(__dirname, 'dist');
       const entryFiles = Object.keys(bundle)
         .filter((file) => file.startsWith('assets/') && (file.endsWith('.js') || file.endsWith('.css')))
         .sort();
 
       const hasher = createHash('sha256');
       for (const fileName of entryFiles) {
-        const item = bundle[fileName];
         hasher.update(fileName);
-        if (item.type === 'chunk') {
-          hasher.update(item.code);
-        } else if (item.type === 'asset') {
-          hasher.update(
-            typeof item.source === 'string' ? item.source : Buffer.from(item.source),
-          );
-        }
+        hasher.update(fs.readFileSync(path.join(outDir, fileName)));
       }
 
       const bundleHash = hasher.digest('hex').slice(0, 12);
-      latestManifest = {
+      const manifest = {
         app_version: appVersion,
         git_sha: gitSha,
         build_id: buildId,
@@ -98,28 +85,13 @@ function semanticaBuildMetaPlugin(): Plugin {
         entry_files: entryFiles,
       };
 
-      this.emitFile({
-        type: 'asset',
-        fileName: 'build-meta.json',
-        source: JSON.stringify(latestManifest, null, 2),
-      });
-    },
-    writeBundle(options) {
-      if (!latestManifest) {
-        return;
-      }
-      const outDir = options.dir ? path.resolve(options.dir) : path.resolve(__dirname, 'dist');
+      fs.writeFileSync(path.join(outDir, 'build-meta.json'), JSON.stringify(manifest, null, 2));
       const indexPath = path.join(outDir, 'index.html');
-      if (fs.existsSync(indexPath)) {
-        const html = fs.readFileSync(indexPath, 'utf-8');
-        if (html.includes('<!--SEMANTICA_BUILD_META-->')) {
-          fs.writeFileSync(
-            indexPath,
-            html.replace('<!--SEMANTICA_BUILD_META-->', buildMetaTags(latestManifest)),
-            'utf-8',
-          );
-        }
+      const html = fs.readFileSync(indexPath, 'utf-8');
+      if (!html.includes('<!--SEMANTICA_BUILD_META-->')) {
+        throw new Error('Missing build metadata placeholder in index.html');
       }
+      fs.writeFileSync(indexPath, html.replace('<!--SEMANTICA_BUILD_META-->', buildMetaTags(manifest)));
     },
   };
 }

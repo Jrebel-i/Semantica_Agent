@@ -84,7 +84,7 @@ export REPORT_DIR="./release-reports"
 3. 调用 `render-manifests.sh` 生成渲染清单并做静态校验（无残留占位符、无 `:latest`/可变 tag、无明文 `Secret`）。
 4. 确认命名空间内已存在带外 `semantica-app-secrets`，先执行 `semantica-migrate-<RUN_ID>` Job 并等待 `condition=complete`。
 5. 执行 `kubectl diff -k` 与 `kubectl apply -k`，等待 `semantica-api` 和 `semantica-worker` 就绪，并逐 Pod 核对运行容器 `imageID` 与发布摘要一致。
-6. 调用 `smoke.sh` 验证 `/healthz`、`/readyz`、`/api/v1/system/version`（`build_aligned: true`）、`/build-meta.json` 与 `/`、`/p/air-dw/knowledge/semantics` HTML `<meta name="semantica-bundle-hash">` 完全一致。
+6. 按排序后的 `entry_files` 逐项读取 JS、CSS，将每个文件名的 UTF-8 字节和响应原始字节依次送入 SHA-256，前 12 位十六进制必须与 `bundle_hash` 相同。回退到 #113 之前的制品时，使用该版本配套的检查脚本，旧标签不代表最终文件摘要。调用 `smoke.sh` 验证 `/healthz`、`/readyz`、`/api/v1/system/version`（`build_aligned: true`）、`/build-meta.json` 与 `/`、`/p/air-dw/knowledge/semantics` HTML `<meta name="semantica-bundle-hash">` 完全一致。
 
 ### 步骤 C：按运行编号清理临时资源
 

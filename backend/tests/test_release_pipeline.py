@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -195,18 +196,30 @@ def _live_uvicorn_server(
     *,
     app_version: str = "0.1.0",
     git_sha: str = "abc1234",
-    bundle_hash: str = "deadbeef1234",
 ) -> tuple[str, Path, str]:
+    assets = {"assets/index-1234.js": b"console.log(42);", "assets/styles.css": b"body{}"}
+    bundle_hash = hashlib.sha256(b"".join(k.encode() + v for k, v in assets.items())).hexdigest()[
+        :12
+    ]
     dist_dir = static_dist_factory(
         app_version=app_version,
         git_sha=git_sha,
         bundle_hash=bundle_hash,
     )
+    for name, content in assets.items():
+        (dist_dir / name).write_bytes(content)
+    manifest = dist_dir / "build-meta.json"
+    meta = json.loads(manifest.read_text())
+    meta["entry_files"] = list(assets)
+    manifest.write_text(json.dumps(meta))
     (dist_dir / "index.html").write_text(
         (
             "<!doctype html><html><head>"
             f'<meta name="semantica-app-version" content="{app_version}" />'
             f'<meta name="semantica-bundle-hash" content="{bundle_hash}" />'
+            f"<script>window.__SEMANTICA_BUILD__ = {json.dumps(meta)};</script>"
+            '<script type="module" src="/assets/index-1234.js"></script>'
+            '<link rel="stylesheet" href="/assets/styles.css">'
             "</head><body><div id='root'></div></body></html>"
         ),
         encoding="utf-8",
@@ -468,7 +481,6 @@ def test_smoke_script_validates_live_server_and_rejects_mismatches(
         static_dist_factory,
         app_version="0.1.0",
         git_sha="abc1234",
-        bundle_hash="bead1234cafe",
     ) as (base_url, db_path, migration_head):
         smoke_report = tmp_path / "smoke.json"
         env = _base_env(
@@ -490,7 +502,34 @@ def test_smoke_script_validates_live_server_and_rejects_mismatches(
         assert ok_proc.returncode == 0, ok_proc.stderr
         parsed = json.loads(smoke_report.read_text(encoding="utf-8"))
         assert parsed["status"] == "passed"
-        assert parsed["bundle_hash"] == "bead1234cafe"
+        dist = tmp_path / "dist"
+        assert (
+            parsed["bundle_hash"]
+            == json.loads((dist / "build-meta.json").read_text())["bundle_hash"]
+        )
+        for asset in (dist / "assets").iterdir():
+            original = asset.read_bytes()
+            asset.write_bytes(original + b" ")
+            changed = subprocess.run(
+                [str(SCRIPTS_DIR / "smoke.sh")], env=env, capture_output=True, text=True
+            )
+            assert changed.returncode != 0 and "asset digest mismatch" in changed.stderr
+            asset.write_bytes(original)
+
+        index = dist / "index.html"
+        html = index.read_text()
+        for old, new in [
+            ("abc1234", "old1234"),
+            ('src="/assets/index-1234.js"', 'src="/assets/old.js"'),
+            ('href="/assets/styles.css"', 'href="/assets/old.css"'),
+        ]:
+            assert old in html
+            index.write_text(html.replace(old, new))
+            changed = subprocess.run(
+                [str(SCRIPTS_DIR / "smoke.sh")], env=env, capture_output=True, text=True
+            )
+            assert changed.returncode != 0 and "SPA build mismatch" in changed.stderr
+            index.write_text(html)
 
         # Mismatched git_sha fails immediately.
         wrong_sha_env = env.copy()
@@ -541,7 +580,6 @@ def test_release_pipeline_stubbed_ssh_happy_path_and_failure_gates(
         static_dist_factory,
         app_version="0.1.0",
         git_sha=head_sha,
-        bundle_hash="face99887766",
     ) as (base_url, _db_path, _head):
         # 1. Happy path: preflight -> remote-build -> render -> migrate -> apply -> smoke.
         ok_bin = tmp_path / "ok_bin"
