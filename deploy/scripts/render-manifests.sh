@@ -59,6 +59,12 @@ replacements = {
 }
 checksum_file = Path(sys.argv[10])
 
+base = k8s_root / "base"
+(base / "migration-config.yaml").write_text(
+    (base / "configmap.yaml").read_text(encoding="utf-8").replace("name: semantica-app-config", "name: semantica-migrate-__RUN_ID__"),
+    encoding="utf-8",
+)
+
 yaml_files = sorted(k8s_root.rglob("*.yaml"))
 checksum_lines: list[str] = []
 

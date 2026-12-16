@@ -155,9 +155,14 @@ if " apply -k " in cmd:
     (state_dir / "deployments_applied").write_text("1", encoding="utf-8")
     sys.exit(0)
 
-if "get pods " in cmd and "imageID" in cmd:
-    print(f"semantica-api-0=docker-pullable://{actual_pod_digest}")
-    print(f"semantica-worker-0=docker-pullable://{actual_pod_digest}")
+if "get pods " in cmd and " -o json" in cmd:
+    import json
+    rows = []
+    for role in ("api","worker"):
+        labels = dict([("app.kubernetes.io/component",role)])
+        main = dict(name=role,ready=True,imageID="docker-pullable://{actual_pod_digest}")
+        rows.append(dict(metadata=dict(name=role,labels=labels),status=dict(containerStatuses=[main])))
+    print(json.dumps(dict(items=rows)))
     sys.exit(0)
 
 sys.exit(0)
@@ -402,6 +407,9 @@ def test_render_manifests_enforces_pinned_digests_security_and_no_plaintext_secr
 
     kinds = {doc.get("kind") for _, doc in parsed_docs}
     assert "Secret" not in kinds
+    assert (out_dir / "k8s" / "base" / "migration-config.yaml").is_file()
+    worker = yaml.safe_load((out_dir / "k8s/base/deployment-worker.yaml").read_text())
+    assert worker["spec"]["minReadySeconds"] >= 30
     assert {"Deployment", "Service", "Ingress", "NetworkPolicy", "Job"} <= kinds
 
     for name, doc in parsed_docs:
@@ -417,6 +425,20 @@ def test_render_manifests_enforces_pinned_digests_security_and_no_plaintext_secr
                 assert sc["allowPrivilegeEscalation"] is False
                 assert sc["readOnlyRootFilesystem"] is True
                 assert "ALL" in sc["capabilities"]["drop"]
+        if name in ("migration-job.yaml", "deployment-worker.yaml", "deployment-api.yaml"):
+            refs = doc["spec"]["template"]["spec"]["containers"][0]["envFrom"]
+            secrets = {item["secretRef"]["name"] for item in refs if "secretRef" in item}
+            assert (
+                secrets
+                == {
+                    "migration-job.yaml": {"semantica-migrate-secrets"},
+                    "deployment-worker.yaml": {
+                        "semantica-app-secrets",
+                        "semantica-builder-secrets",
+                    },
+                    "deployment-api.yaml": {"semantica-app-secrets"},
+                }[name]
+            )
         if name == "deployment-api.yaml":
             api_container = doc["spec"]["template"]["spec"]["containers"][0]
             assert api_container["readinessProbe"]["httpGet"]["path"] == "/readyz"

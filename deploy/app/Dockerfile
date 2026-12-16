@@ -46,6 +46,7 @@ COPY backend/migrations ./migrations
 COPY backend/src ./src
 
 RUN uv sync --frozen --no-dev --python 3.12
+RUN .venv/bin/python -c "import kombu.transport.redis"
 
 COPY --from=web-builder /src/web/dist /app/web/dist
 

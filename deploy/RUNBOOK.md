@@ -27,6 +27,8 @@
 | `REMOTE_DOCKER_CMD` | 可选，远端 Docker 命令前缀（默认 `sudo -n docker`） | `sudo -n docker` |
 | `TEST_URL` | 可选，冒烟地址（默认 `https://$TEST_DOMAIN`） | `https://<test.semantica.example.invalid>` |
 
+首装迁移前创建应用服务账号并单独发布当前迁移 Job 的 ConfigMap。升级仅在迁移成功后替换工作负载配置。worker 至少连续就绪 30 秒，随后分别核对 API 与 worker 镜像摘要。
+
 ## 3. 发布前带外准备（一次性）
 
 在目标命名空间预先由密钥管理流程创建外部 `Secret`（模板见 `deploy/k8s/base/secret.example.yaml`，该文件不纳入 Kustomize）：
@@ -38,8 +40,11 @@ kubectl --context "<test-cluster-context>" create namespace semantica-agent-test
 kubectl --context "<test-cluster-context>" -n semantica-agent-test create secret generic semantica-app-secrets \
   --from-literal=SEMANTICA_DATABASE_URL="postgresql+psycopg://<user>:<password>@<pg-host>:5432/<db>" \
   --from-literal=SEMANTICA_REDIS_URL="redis://:<password>@<redis-host>:6379/0" \
+  --from-literal=SEMANTICA_CREDENTIAL_MASTER_KEYS="v1:<external-key-material>" \
   --from-literal=SEMANTICA_AUTH_SECRET_KEY="<at-least-32-char-random-secret>"
 ```
+
+迁移 Job 使用独立的 `semantica-migrate-secrets`，含迁移角色的 `SEMANTICA_DATABASE_URL` 及独立的 `SEMANTICA_AUTH_SECRET_KEY` 和 `SEMANTICA_CREDENTIAL_MASTER_KEYS`（含 v1）。迁移前只安装服务账号及按 RUN_ID 隔离的 ConfigMap。API 和 worker 的 `semantica-app-secrets` 只含运行角色，另外向 worker 注入 `semantica-builder-secrets` 中的 `SEMANTICA_BUILDER_DATABASE_URL`。预先授予迁移所有者创建新表和序列时的运行角色默认权限，升级后复核检索表及构建角色的最小授权。
 
 首次空库部署完成后，通过一次受控 Job 或运维会话执行管理员初始化（无默认口令）：
 
@@ -88,7 +93,7 @@ export RUN_ID="$(python3 -c 'import json; print(json.load(open("./release-report
 ./deploy/scripts/cleanup.sh
 ```
 
-`cleanup.sh` 仅删除本 `RUN_ID` 对应的远端临时目录与已完成的迁移 Job，不会触碰 Secret、PVC、命名空间或既有业务数据。
+`cleanup.sh` 仅删除本 `RUN_ID` 对应的远端临时目录、迁移配置和已完成的迁移 Job，不会触碰 Secret、PVC、命名空间或既有业务数据。
 
 ## 5. 故障定位与回滚
 

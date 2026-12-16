@@ -16,7 +16,7 @@ TARGET_COMMIT="${TARGET_COMMIT:-HEAD}"
 GIT_SHA_FULL="$(git -C "${REPO_ROOT}" rev-parse --verify "${TARGET_COMMIT}^{commit}")"
 GIT_SHA_SHORT="$(git -C "${REPO_ROOT}" rev-parse --short=7 "${GIT_SHA_FULL}")"
 APP_VERSION_RESOLVED="$(read_app_version "${REPO_ROOT}")"
-EXPECTED_MIGRATION_HEAD="$(resolve_expected_migration_head "${REPO_ROOT}")"
+EXPECTED_MIGRATION_HEAD="$(resolve_expected_migration_head "${RELEASE_SNAPSHOT:-${REPO_ROOT}}")"
 RUN_ID="${RUN_ID:-$(date -u +%Y%m%d%H%M%S)-${GIT_SHA_SHORT}}"
 REMOTE_DOCKER_CMD="${REMOTE_DOCKER_CMD:-sudo -n docker}"
 

@@ -20,24 +20,28 @@ validate_test_domain "${TEST_DOMAIN}"
 TARGET_COMMIT="${TARGET_COMMIT:-HEAD}"
 GIT_SHA_FULL="$(git -C "${REPO_ROOT}" rev-parse --verify "${TARGET_COMMIT}^{commit}")"
 GIT_SHA_SHORT="$(git -C "${REPO_ROOT}" rev-parse --short=7 "${GIT_SHA_FULL}")"
-APP_VERSION_RESOLVED="$(read_app_version "${REPO_ROOT}")"
-BUILD_ID="${BUILD_ID:-${APP_VERSION_RESOLVED}+${GIT_SHA_SHORT}}"
-EXPECTED_MIGRATION_HEAD="$(resolve_expected_migration_head "${REPO_ROOT}")"
-RUN_ID="${RUN_ID:-$(date -u +%Y%m%d%H%M%S)-${GIT_SHA_SHORT}}"
-
 WORK_DIR="$(mktemp -d)"
 cleanup_local_tmp() {
   rm -rf "${WORK_DIR}"
 }
 trap cleanup_local_tmp EXIT
 
-REPORT_DIR="${REPORT_DIR:-${WORK_DIR}/reports}"
+TARGET_COMMIT="${GIT_SHA_FULL}"
+SNAPSHOT="${WORK_DIR}/source"
+mkdir -p "${SNAPSHOT}"
+git -C "${REPO_ROOT}" archive "${TARGET_COMMIT}" backend/pyproject.toml backend/migrations deploy/k8s | tar -x -C "${SNAPSHOT}"
+APP_VERSION_RESOLVED="$(read_app_version "${SNAPSHOT}")"
+BUILD_ID="${BUILD_ID:-${APP_VERSION_RESOLVED}+${GIT_SHA_SHORT}}"
+EXPECTED_MIGRATION_HEAD="$(resolve_expected_migration_head "${SNAPSHOT}")"
+RUN_ID="${RUN_ID:-$(date -u +%Y%m%d%H%M%S)-${GIT_SHA_SHORT}}"
+
+REPORT_DIR="${REPORT_DIR:-$(mktemp -d)}"
 mkdir -p "${REPORT_DIR}"
 
 export TARGET_COMMIT RUN_ID REPORT_DIR APP_VERSION="${APP_VERSION_RESOLVED}" BUILD_ID REPO_ROOT
 
 log_info "Step 1/7: Preflight verification (run_id=${RUN_ID})..."
-"${SCRIPT_DIR}/preflight.sh"
+RELEASE_SNAPSHOT="${SNAPSHOT}" "${SCRIPT_DIR}/preflight.sh"
 
 log_info "Step 2/7: Remote build & push over SSH on ${BUILD_HOST}..."
 "${SCRIPT_DIR}/remote-build.sh"
@@ -56,7 +60,7 @@ APP_VERSION="${APP_VERSION_RESOLVED}" \
 GIT_SHA="${GIT_SHA_SHORT}" \
 BUILD_ID="${BUILD_ID}" \
 RUN_ID="${RUN_ID}" \
-OUT_DIR="${RENDER_DIR}" \
+REPO_ROOT="${SNAPSHOT}" OUT_DIR="${RENDER_DIR}" \
 "${SCRIPT_DIR}/render-manifests.sh"
 
 REMOTE_DEPLOY_ROOT="${REMOTE_DEPLOY_ROOT:-/tmp/semantica-remote-deploy}"
@@ -71,8 +75,8 @@ run_remote_ssh "${DEPLOY_HOST}" \
   "kubectl --context '${CLUSTER_CONTEXT}' apply -f '${REMOTE_DEPLOY_DIR}/k8s/base/namespace.yaml' >/dev/null"
 
 if ! run_remote_ssh "${DEPLOY_HOST}" \
-  "kubectl --context '${CLUSTER_CONTEXT}' -n '${APP_NAMESPACE}' get secret semantica-app-secrets >/dev/null 2>&1"; then
-  log_error "Out-of-band Secret 'semantica-app-secrets' missing in namespace '${APP_NAMESPACE}'. Halting before migration/deploy."
+  "kubectl --context '${CLUSTER_CONTEXT}' -n '${APP_NAMESPACE}' get secret semantica-app-secrets semantica-migrate-secrets semantica-builder-secrets >/dev/null 2>&1"; then
+  log_error "Required Secret missing in namespace '${APP_NAMESPACE}'. Halting before migration/deploy."
   exit 1
 fi
 
@@ -83,12 +87,18 @@ fi
 
 log_info "Step 6/7: Running single migration Job 'semantica-migrate-${RUN_ID}' before updating workloads..."
 run_remote_ssh "${DEPLOY_HOST}" \
-  "kubectl --context '${CLUSTER_CONTEXT}' apply -f '${REMOTE_DEPLOY_DIR}/k8s/base/migration-job.yaml' >/dev/null"
+  "kubectl --context '${CLUSTER_CONTEXT}' apply -f '${REMOTE_DEPLOY_DIR}/k8s/base/serviceaccount.yaml' -f '${REMOTE_DEPLOY_DIR}/k8s/base/migration-config.yaml' -f '${REMOTE_DEPLOY_DIR}/k8s/base/migration-job.yaml' >/dev/null"
 if ! run_remote_ssh "${DEPLOY_HOST}" \
   "kubectl --context '${CLUSTER_CONTEXT}' -n '${APP_NAMESPACE}' wait --for=condition=complete 'job/semantica-migrate-${RUN_ID}' --timeout='${MIGRATION_TIMEOUT:-300}s'"; then
   log_error "Migration Job 'semantica-migrate-${RUN_ID}' failed; stopping BEFORE touching Deployments."
   exit 1
 fi
+
+log_info "Checking application credentials and migration head before rollout..."
+run_remote_ssh "${DEPLOY_HOST}" \
+  "kubectl --context '${CLUSTER_CONTEXT}' apply -f '${REMOTE_DEPLOY_DIR}/k8s/base/runtime-check.yaml' >/dev/null"
+run_remote_ssh "${DEPLOY_HOST}" \
+  "kubectl --context '${CLUSTER_CONTEXT}' -n '${APP_NAMESPACE}' wait --for=condition=complete 'job/semantica-check-${RUN_ID}' --timeout='${MIGRATION_TIMEOUT:-300}s'"
 
 log_info "Inspecting kustomize diff and applying workloads..."
 DIFF_RC=0
@@ -108,27 +118,26 @@ run_remote_ssh "${DEPLOY_HOST}" \
   "kubectl --context '${CLUSTER_CONTEXT}' -n '${APP_NAMESPACE}' rollout status deployment/semantica-worker --timeout=600s"
 
 log_info "Verifying running Pod imageIDs match ${APP_DIGEST_SHA}..."
-POD_IMAGES="$(
-  run_remote_ssh "${DEPLOY_HOST}" \
-    "kubectl --context '${CLUSTER_CONTEXT}' -n '${APP_NAMESPACE}' get pods -l app.kubernetes.io/part-of=semantica-agent -o jsonpath='{range .items[*]}{.metadata.name}={.status.containerStatuses[*].imageID}{\"\\n\"}{end}'"
-)"
+run_remote_ssh "${DEPLOY_HOST}" \
+    "kubectl --context '${CLUSTER_CONTEXT}' -n '${APP_NAMESPACE}' get pods -l 'app.kubernetes.io/part-of=semantica-agent,app.kubernetes.io/component in (api,worker)' -o json" >"${WORK_DIR}/pods.json"
 
-"${PYTHON_BIN}" - "${POD_IMAGES}" "${APP_DIGEST_SHA}" <<'PYEOF'
+"${PYTHON_BIN}" - "${WORK_DIR}/pods.json" "${APP_DIGEST_SHA}" <<'PYEOF'
+import json
 import sys
 
-raw = sys.argv[1].strip()
-expected_sha = sys.argv[2].strip()
-lines = [line.strip() for line in raw.splitlines() if line.strip()]
-if not lines:
-    sys.stderr.write("[semantica-release][ERROR] No running pods returned for imageID check.\n")
-    sys.exit(1)
-
-for line in lines:
-    if expected_sha not in line:
-        sys.stderr.write(
-            f"[semantica-release][ERROR] Pod imageID mismatch (expected {expected_sha}): {line}\n"
-        )
-        sys.exit(1)
+seen = set()
+for pod in json.load(open(sys.argv[1]))["items"]:
+    meta = pod["metadata"]
+    if meta.get("deletionTimestamp"):
+        continue
+    role = meta["labels"]["app.kubernetes.io/component"]
+    containers = pod["status"].get("containerStatuses", [])
+    main = next((c for c in containers if c["name"] == role), None)
+    if not main or not main["ready"] or main["imageID"].split("@")[-1] != sys.argv[2]:
+        sys.exit(f"Pod imageID mismatch or container not ready: {meta['name']}")
+    seen.add(role)
+if seen != {"api", "worker"}:
+    sys.exit("Missing API or worker")
 PYEOF
 
 log_info "Step 7/7: Running HTTP smoke verification against ${TEST_URL:-https://${TEST_DOMAIN}}..."

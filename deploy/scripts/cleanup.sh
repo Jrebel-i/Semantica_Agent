@@ -21,6 +21,15 @@ REMOTE_DEPLOY_ROOT="${REMOTE_DEPLOY_ROOT:-/tmp/semantica-remote-deploy}"
 REMOTE_BUILD_DIR="${REMOTE_BUILD_ROOT}/${RUN_ID}"
 REMOTE_DEPLOY_DIR="${REMOTE_DEPLOY_ROOT}/${RUN_ID}"
 
+for prefix in semantica-migrate semantica-check; do
+  state=$(run_remote_ssh "${DEPLOY_HOST}" \
+    "kubectl --context '${CLUSTER_CONTEXT}' -n '${APP_NAMESPACE}' get job '${prefix}-${RUN_ID}' --ignore-not-found -o jsonpath='{.metadata.name}:{.status.conditions[?(@.status==\"True\")].type}'")
+  case "$state" in
+    ''|*:Complete|*:Failed|*' Complete'|*' Failed') ;;
+    *) log_error "Job still running or state unknown; cleanup stopped."; exit 1 ;;
+  esac
+done
+
 log_info "Cleaning remote build directory ${REMOTE_BUILD_DIR} on ${BUILD_HOST}..."
 run_remote_ssh "${BUILD_HOST}" "rm -rf '${REMOTE_BUILD_DIR}'"
 
@@ -29,7 +38,9 @@ run_remote_ssh "${DEPLOY_HOST}" "rm -rf '${REMOTE_DEPLOY_DIR}'"
 
 log_info "Removing completed migration Job semantica-migrate-${RUN_ID} in namespace ${APP_NAMESPACE}..."
 run_remote_ssh "${DEPLOY_HOST}" \
-  "kubectl --context '${CLUSTER_CONTEXT}' -n '${APP_NAMESPACE}' delete job 'semantica-migrate-${RUN_ID}' --ignore-not-found=true >/dev/null"
+  "kubectl --context '${CLUSTER_CONTEXT}' -n '${APP_NAMESPACE}' delete job 'semantica-migrate-${RUN_ID}' 'semantica-check-${RUN_ID}' --ignore-not-found=true >/dev/null"
+run_remote_ssh "${DEPLOY_HOST}" \
+  "kubectl --context '${CLUSTER_CONTEXT}' -n '${APP_NAMESPACE}' delete configmap 'semantica-migrate-${RUN_ID}' --ignore-not-found=true >/dev/null"
 
 if [[ -n "${REPORT_DIR:-}" ]]; then
   mkdir -p "${REPORT_DIR}"

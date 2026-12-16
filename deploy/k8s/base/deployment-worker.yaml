@@ -9,6 +9,7 @@ metadata:
     app.kubernetes.io/part-of: semantica-agent
 spec:
   replicas: 1
+  minReadySeconds: 30
   revisionHistoryLimit: 5
   selector:
     matchLabels:
@@ -36,11 +37,27 @@ spec:
           image: __APP_IMAGE_DIGEST__
           imagePullPolicy: IfNotPresent
           command: ["semantica-worker"]
+          readinessProbe:
+            exec:
+              command:
+                - python
+                - -c
+                - |
+                  import socket
+                  from semantica_agent.modules.jobs.celery_app import create_celery_app
+                  name = "celery@" + socket.gethostname()
+                  replies = create_celery_app().control.ping(destination=[name], timeout=3)
+                  raise SystemExit(0 if {name: {"ok": "pong"}} in replies else 1)
+            initialDelaySeconds: 5
+            periodSeconds: 20
+            timeoutSeconds: 12
           envFrom:
             - configMapRef:
                 name: semantica-app-config
             - secretRef:
                 name: semantica-app-secrets
+            - secretRef:
+                name: semantica-builder-secrets
           securityContext:
             runAsNonRoot: true
             runAsUser: 10001

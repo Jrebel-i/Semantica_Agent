@@ -37,9 +37,9 @@ spec:
           command: ["semantica-migrate"]
           envFrom:
             - configMapRef:
-                name: semantica-app-config
+                name: semantica-migrate-__RUN_ID__
             - secretRef:
-                name: semantica-app-secrets
+                name: semantica-migrate-secrets
           securityContext:
             runAsNonRoot: true
             runAsUser: 10001
