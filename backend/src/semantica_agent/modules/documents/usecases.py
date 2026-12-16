@@ -1286,6 +1286,37 @@ def retry_zone_a_migration_task(
             )
         completed = _safe_json_obj(task.completed_stages_json, [])
         has_generated = isinstance(completed, list) and "generated" in completed
+        if (
+            not uncertain
+            and task.error_code == "MIGRATION_MODEL_OUTPUT_LIMIT"
+            and task.failure_stage == "generate"
+            and task.batch_plan_sha256
+            and completed == []
+            and task.generated_payload_json is None
+            and task.verification_payload_json is None
+            and len(task.batches) == 1
+            and task.batches[0].stage == "generate_failed"
+            and task.batches[0].generated_json is None
+            and task.batches[0].verified_json is None
+        ):
+            # Only an explicit retry with no reusable work may adopt the new plan.
+            _record_audit(
+                session,
+                action="zone_a_replan",
+                outcome="retry",
+                request_id=request_id,
+                now=ts,
+                actor_user_id=actor.user.user_id,
+                actor_username=actor.user.username,
+                session_id=actor.session_id,
+                project_id=project_id,
+                target_id=task_id,
+                reason_code=task.batch_plan_sha256,
+            )
+            session.delete(task.batches[0])
+            session.flush()
+            session.expire(task, ["batches"])
+            task.batch_plan_sha256 = None
         for batch in task.batches:
             if batch.stage in {
                 "generating",

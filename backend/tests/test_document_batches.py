@@ -49,6 +49,7 @@ def test_short_document_sends_numbered_text_once_with_independent_reserves(kb, m
         assert request.decode().count("有效订单需已出票且非测试单。") == 1
         instruction = body["messages"][0]["content"]
         assert "direct fields" in instruction and "nested evidence" in instruction
+        assert "compact JSON" in instruction and "missing external" in instruction
         assert "start_line" in instruction and "end_line" in instruction
         assert body["max_tokens"] == settings.platform_model_budgets[body["model"]].output
         settings.platform_model_budgets[body["model"]].check(request)
@@ -521,6 +522,31 @@ def test_frozen_plan_preserves_original_instructions():
     old = batches.plan_digest(source, "v", "sha", "url", models, pieces)
     args = (source, lines, sections, "v", "sha", "url", models)
     assert batches.plan_for_task(*args, old) == (source, pieces, old)
+    flat = dict(source, anchor_rule=batches.ANCHOR_RULE)
+    prior = batches.plan_digest(flat, "v", "sha", "url", models, pieces)
+    assert batches.plan_for_task(*args, prior) == (flat, pieces, prior)
     current = batches.plan_for_task(*args, None)
-    assert current[2] != old
+    assert current[2] not in (old, prior)
     assert batches.plan_for_task(*args, current[2]) == current
+
+
+def test_retry_first_generation_limit_replans_without_partial_results(kb):
+    from semantica_agent.modules.documents.migrator import DualModelCallError
+
+    class Limited(_FakeDualModelClient):
+        def generate_structured_candidates(self, **kwargs):
+            raise DualModelCallError(
+                stage="generate", code="MIGRATION_MODEL_OUTPUT_LIMIT", message="limit"
+            )
+
+    client, settings = kb
+    gateway = client.app.state.zone_a_migration_client
+    client.app.state.zone_a_migration_client = Limited()
+    task = stage(client)
+    assert task["error_code"] == "MIGRATION_MODEL_OUTPUT_LIMIT"
+    url = f"{ZONE}/migration-tasks/{task['task_id']}"
+    client.app.state.zone_a_migration_client = gateway
+    retry = client.post(url + "/retry").json()["data"]
+    assert retry["batches"] == []
+    assert client.post(url + "/run").json()["data"]["stage"] == "staged_candidate"
+    assert len(gateway.generate_calls) == 1
