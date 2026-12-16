@@ -71,5 +71,5 @@
 cd backend && uv run ruff check . && uv run ruff format --check . && uv run pytest -v
 
 # 前端测试、类型检查与全量构建
-cd web && pnpm vitest run && pnpm tsc --noEmit && pnpm build
+cd web && pnpm vitest run && pnpm check:contract && pnpm typecheck && pnpm build
 ```

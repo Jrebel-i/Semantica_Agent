@@ -18,6 +18,12 @@
 
 ## 验证
 
+**用一条确定有错的输入验证类型检查覆盖了目标项目。**
+- 证据　[#112](https://github.com/Jrebel-i/Semantica_Agent/issues/112) 在临时副本改名事件响应字段并重生成类型后，原检查仍成功。根配置只引用两个子项目，`tsc --noEmit` 没有检查组件。
+- 修复　`pnpm typecheck` 用与构建一致的 `tsc -b` 遍历引用。应用及工具配置均保留 `noEmit`。
+- 怎么提前发现　运行 `cd web && pnpm check:typecheck`，在两份临时项目中分别注入错误，核对报错路径、错误编号和修复后恢复。接口变动另跑 `pnpm check:contract`。
+- Seen 0×（S01 单票记录 · 2026-12-16，待 S01 整体复盘）
+
 **动手前先列出受影响的用例。开发中并行跑相互隔离的局部检查，发布时串行跑全量。**
 - 证据　[#41](https://github.com/Jrebel-i/Semantica_Agent/issues/41) 沿用交接文件里的逐票双时区全量做法，UTC 和洛杉矶两轮后端分别用了 348 秒和 318 秒。前端等同一把锁，弹窗还在改动时又提前跑了一轮。
 - 修复　[#99](https://github.com/Jrebel-i/Semantica_Agent/issues/99) 提供[选测命令](scripts/README.md)，列出模块、关联消费者和测试文件。任何一侧失败都要返回失败。

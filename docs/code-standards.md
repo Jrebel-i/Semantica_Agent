@@ -10,11 +10,11 @@
 | 运行单个测试文件（后端） | `cd backend && uv run pytest <file> -x` |
 | 运行单个测试文件（前端） | `cd web && pnpm vitest run <file>` |
 | 格式化与 lint（后端） | `cd backend && uv run ruff check . && uv run ruff format .` |
-| 类型检查（前端） | `cd web && pnpm tsc --noEmit` |
+| 类型检查（前端） | `cd web && pnpm typecheck` |
 | 前端全量编译（含跨文件类型检查） | `cd web && pnpm build` |
 | 全量套件（只在发布级验收时跑） | `cd backend && uv run pytest && cd ../web && pnpm vitest run` |
 
-> **注意**：前端票的验收必须含 `pnpm build`（`tsc -b` 全量编译）——`vitest` 只跑被测文件、`tsc --noEmit` 只做契约漂移比对，`tsc -b` 的跨文件类型错误两者都抓不到。
+前端票验收包含 `pnpm build`。`pnpm typecheck` 使用 `tsc -b` 检查应用和 Node 两个引用项目，两者的配置均启用 `noEmit`。根配置只列项目引用，单独运行 `tsc --noEmit` 会漏检。改动检查命令或项目配置时，运行 `pnpm check:typecheck` 验证两类错误均会被拦截。另用 `pnpm check:contract` 比对 OpenAPI 和生成类型。
 
 ## 平台与环境矩阵
 
