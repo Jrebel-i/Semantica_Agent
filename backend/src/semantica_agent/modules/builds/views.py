@@ -24,7 +24,7 @@ class ReleaseView:
     release_id: str
     manifest: dict
     vectors: dict[str, list[float]] | None = None
-    storage_backend: str = "legacy"
+    storage_backend: str = "postgresql"
     manifest_digest: str = ""
     member_count: int | None = None
     a_recall_enabled: bool = True
@@ -45,8 +45,8 @@ def current_for_export(
     return _read(engine, settings, pid, user_id, expected, permission="knowledge:assets")
 
 
-def read_for_search(engine, settings, pid, user_id, release_id, *, permission, backend=None):
-    if permission not in {"retrieval:debug", "ask:chat"} or (permission == "ask:chat" and backend):
+def read_for_search(engine, settings, pid, user_id, release_id, *, permission):
+    if permission not in {"retrieval:debug", "ask:chat"}:
         raise AppError(status_code=403, code="RETRIEVAL_FORBIDDEN", message="没有检索权限")
     return _read(
         engine,
@@ -55,7 +55,6 @@ def read_for_search(engine, settings, pid, user_id, release_id, *, permission, b
         user_id,
         release_id,
         permission=permission,
-        backend=backend,
         search=True,
     )
 
@@ -68,7 +67,6 @@ def _read(
     release_id,
     *,
     permission,
-    backend=None,
     search=False,
     source_only=False,
 ) -> ReleaseView:
@@ -123,19 +121,18 @@ def _read(
         if inputs["b_version"]:
             check_scope(session, settings, pid, inputs)
         published = build.storage_backend
-        selected = backend or published
-        if selected != published and not (selected == "postgresql" and inputs.get("pg_shadow")):
+        if published != "postgresql":
             raise AppError(
                 status_code=409,
                 code="RELEASE_BACKEND_UNAVAILABLE",
-                message="该发布没有所选后端的副本",
+                message="发布存储类型无效",
             )
         fingerprint = build.published_digest
         member_count = len(inputs["chunks"]) + len(inputs["graph"])
     try:
         # The PG search adapter verifies the seal and authorization in its query transaction.
         vectors = None
-        if not source_only and (not search or selected != "postgresql"):
+        if not source_only and (not search or engine.dialect.name == "sqlite"):
             vectors = verify_published(
                 engine, settings, project, user_id, version, inputs, permission, search=search
             )
@@ -158,7 +155,7 @@ def _read(
         version,
         inputs,
         vectors,
-        selected,
+        published,
         fingerprint,
         member_count,
         a_recall_enabled,

@@ -9,7 +9,7 @@ import type { ProjectItem } from '../lib/projectsApi';
 import { DistillationReviewPanel } from './DistillationReviewPanel';
 
 const WAREHOUSE_PROJECT: ProjectItem = {
-  storage_backend: 'legacy',
+  storage_backend: 'postgresql',
   project_id: 'proj_air',
   name: '航旅数仓',
   type: 'warehouse',
@@ -20,15 +20,13 @@ const WAREHOUSE_PROJECT: ProjectItem = {
   dtb_pull_configured: false,
   git_repo_url: '',
   members_version: 1,
-  neo4j_db: 'neo4j_proj_air',
-  milvus_collection: 'col_proj_air',
-  provision_state: { graph_db: 'done', vector_collection: 'done' },
+  provision_state: { postgresql: 'done' },
   created_at_utc: '2026-12-14T10:00:00Z',
   updated_at_utc: '2026-12-14T10:00:00Z',
 };
 
 const KNOWLEDGE_PROJECT: ProjectItem = {
-  storage_backend: 'legacy',
+  storage_backend: 'postgresql',
   project_id: 'proj_kb',
   name: '纯知识工程',
   type: 'knowledge_only',
@@ -39,9 +37,7 @@ const KNOWLEDGE_PROJECT: ProjectItem = {
   dtb_pull_configured: false,
   git_repo_url: '',
   members_version: 1,
-  neo4j_db: 'neo4j_proj_kb',
-  milvus_collection: 'col_proj_kb',
-  provision_state: { graph_db: 'done', vector_collection: 'done' },
+  provision_state: { postgresql: 'done' },
   created_at_utc: '2026-12-14T10:00:00Z',
   updated_at_utc: '2026-12-14T10:00:00Z',
 };

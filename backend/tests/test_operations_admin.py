@@ -291,11 +291,18 @@ def test_platform_operations_rbac_password_platform_sk_and_infra_probes(
         assert [s["service_id"] for s in svcs] == [
             "embedding",
             "rerank",
-            "neo4j",
-            "milvus",
             "langfuse",
         ]
         assert all(s["health_status"] == "unconfigured" for s in svcs)
+
+        for retired in ("neo4j", "milvus"):
+            path = f"/api/v1/admin/infra/services/{retired}"
+            update = client.put(
+                path, headers=admin_h1, json={"endpoint": "", "expected_version": 1}
+            )
+            assert update.status_code == 404
+            assert client.post(path + "/healthcheck", headers=admin_h1).status_code == 404
+        assert not fake_checker.calls
 
         # Reject disallowed host or embedded userinfo URL
         bad_host = client.put(
@@ -323,13 +330,29 @@ def test_platform_operations_rbac_password_platform_sk_and_infra_probes(
         )
         assert embedded_creds.status_code == 422
 
+        # Registration must pin a model version even before a project exists.
+        for invalid in ({"dim": 1024}, {"dim": 16001, "model_version": "v1"}):
+            rejected = client.put(
+                "/api/v1/admin/infra/services/embedding",
+                headers=admin_h1,
+                json={
+                    "endpoint": "http://tei.internal.corp:8080/embed",
+                    "params": invalid,
+                    "secret_action": "replace",
+                    "access_secret": INFRA_SECRET_VAL,
+                    "expected_version": 1,
+                },
+            )
+            assert rejected.status_code == 422
+        assert not fake_checker.calls
+
         # Valid candidate verifies via healthcheck before saving + records isolated probe cleanup
         good_emb = client.put(
             "/api/v1/admin/infra/services/embedding",
             headers=admin_h1,
             json={
                 "endpoint": "http://tei.internal.corp:8080/embed",
-                "params": {"model": "BAAI/bge-m3", "dim": 1024},
+                "params": {"model": "BAAI/bge-m3", "model_version": "v1", "dim": 1024},
                 "secret_action": "replace",
                 "access_secret": INFRA_SECRET_VAL,
                 "expected_version": 1,
@@ -358,7 +381,7 @@ def test_platform_operations_rbac_password_platform_sk_and_infra_probes(
             headers=admin_h1,
             json={
                 "endpoint": "http://bad-tei.internal.corp:8080/embed",
-                "params": {"model": "broken", "dim": 512},
+                "params": {"model": "broken", "model_version": "v1", "dim": 512},
                 "secret_action": "replace",
                 "access_secret": INFRA_BAD_CANDIDATE_SECRET,
                 "expected_version": 2,
@@ -384,7 +407,7 @@ def test_platform_operations_rbac_password_platform_sk_and_infra_probes(
             headers=admin_h1,
             json={
                 "endpoint": "http://tei.internal.corp:8080/embed",
-                "params": {"model": "BAAI/bge-m3", "dim": 1536},
+                "params": {"model": "BAAI/bge-m3", "model_version": "v1", "dim": 1536},
                 "secret_action": "keep",
                 "expected_version": 2,
             },
@@ -518,7 +541,7 @@ def test_http_infra_health_checker_live_probes() -> None:
         port = server.server_address[1]
         checker = HttpInfraHealthChecker(timeout_seconds=3.0)
         ok_res = checker.probe_service(
-            service_id="embedding",
+            service_id="rerank",
             endpoint=f"http://127.0.0.1:{port}/health",
             params={},
             secret="probe-secret-123",
@@ -526,12 +549,12 @@ def test_http_infra_health_checker_live_probes() -> None:
         assert ok_res.ok is True
         assert ok_res.status == "healthy"
         assert ok_res.cleaned_up is True
-        assert mode["seen_probe"].startswith("test_hc_embedding_")
+        assert mode["seen_probe"].startswith("test_hc_rerank_")
         assert mode["seen_auth"] == "Bearer probe-secret-123"
 
         mode["status"] = 503
         fail_res = checker.probe_service(
-            service_id="embedding",
+            service_id="rerank",
             endpoint=f"http://127.0.0.1:{port}/health",
             params={},
             secret="probe-secret-123",

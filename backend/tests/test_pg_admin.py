@@ -24,6 +24,18 @@ def _publish(stores, model):
     return data[1]
 
 
+def test_readyz_checks_postgres_even_before_first_publication(sandbox_pg):
+    client, admin, *_ = sandbox_pg
+    assert client.get("/readyz").status_code == 200
+    with admin.begin() as db:
+        db.execute(text("GRANT CREATE ON SCHEMA semantica_search TO semantica_runtime"))
+    try:
+        assert client.get("/readyz").status_code == 503
+    finally:
+        with admin.begin() as db:
+            db.execute(text("REVOKE CREATE ON SCHEMA semantica_search FROM semantica_runtime"))
+
+
 def test_live_release_selects_backend_and_preflight_without_legacy_services(sandbox_pg, stores):
     client, admin, url, user, _ = sandbox_pg
     pid, owner, reader, builder = stores
@@ -44,6 +56,7 @@ def test_live_release_selects_backend_and_preflight_without_legacy_services(sand
         return next(row for row in data["search_backends"] if row["project_id"] == pid)
 
     current = profile()
+    assert "shadow" not in current
     assert current["release_id"] == newer
     assert current["model_version"] == "v2" and current["backend"] == "postgresql"
     assert current["required_services"] == ["embedding", "postgresql"]
@@ -86,7 +99,7 @@ def test_live_release_selects_backend_and_preflight_without_legacy_services(sand
 
 
 def test_embedding_changes_are_validated_before_probe_and_rebuild(sandbox_pg, stores, monkeypatch):
-    from semantica_agent.modules.builds.indexes import pg_config
+    from semantica_agent.modules.builds.indexes import index_config
     from semantica_agent.modules.projects.models import Project
 
     client, *_ = sandbox_pg
@@ -131,7 +144,7 @@ def test_embedding_changes_are_validated_before_probe_and_rebuild(sandbox_pg, st
     with Session(reader) as session:
         project = session.get(Project, pid)
         session.expunge(project)
-    original = pg_config(client.app.state.settings, reader, project)
+    original = index_config(client.app.state.settings, reader, project)
 
     def current():
         return next(
@@ -157,17 +170,17 @@ def test_embedding_changes_are_validated_before_probe_and_rebuild(sandbox_pg, st
     pin(original)
     assert save(base, 2).is_success
     assert current()["requires_rebuild"]
-    pin(pg_config(client.app.state.settings, reader, project))
+    pin(index_config(client.app.state.settings, reader, project))
     assert not current()["requires_rebuild"]
     assert save(base, 3, access_secret="new-private-value", secret_action="replace").is_success
     assert current()["requires_rebuild"]
     changed = save(base | dict(dictionary_version="dict-2"), 4)
     assert changed.is_success and changed.json()["data"]["requires_rebuild"]
     assert current()["requires_rebuild"]
-    updated = pg_config(client.app.state.settings, reader, project)
+    updated = index_config(client.app.state.settings, reader, project)
     assert updated["tokenizer_version"] != original["tokenizer_version"]
     assert save(base | dict(preprocessing_version="v2", model_version="v3"), 5).is_success
-    cfg = pg_config(client.app.state.settings, reader, project)
+    cfg = index_config(client.app.state.settings, reader, project)
     assert cfg["preprocessing_version"] == "v2" and cfg["model_version"] == "v3"
     assert current()["model_version"] == "v1"
     with reader.begin() as db:
@@ -183,39 +196,21 @@ def test_embedding_changes_are_validated_before_probe_and_rebuild(sandbox_pg, st
     assert failed["health_status"] == "unhealthy" and len(checker.calls) == before
 
 
-def test_legacy_pointer_retains_legacy_requirements_with_shadow(sandbox_pg, stores):
-    import json
-
+def test_unverifiable_release_blocks_health_and_embedding_changes(sandbox_pg, stores):
     from semantica_agent.modules.builds.models import Build
-    from semantica_agent.modules.builds.policy import digest
 
     client, *_ = sandbox_pg
     pid, _, reader, _ = stores
     live = _publish(stores, "v2")
-    job, older, manifest = store._build(stores, model="v1")
-    manifest["pg_shadow"] = manifest["index_config"]
-    manifest["index_config"] = dict(backend="remote", model="legacy-sample", dim=4)
-    with Session(reader) as s, s.begin():
-        build = s.get(Build, job.job_id)
-        build.storage_backend = "legacy"
-        build.stage = "published"
-        build.release_id = older
-        build.manifest = json.dumps(manifest)
-        build.published_digest = digest(build.manifest)
-        s.get(CurrentRelease, pid).release_id = older
+    damaged = _publish(stores, "v1")
 
     def profile():
         return next(
             p for p in client.get(BASE).json()["data"]["search_backends"] if p["project_id"] == pid
         )
 
-    legacy = profile()
-    assert legacy["backend"] == "legacy"
-    assert legacy["dim"] == 4 and legacy["model"] == "legacy-sample"
-    assert legacy["shadow"]["model_version"] == "v1" and legacy["shadow"]["dim"] == 2
-    assert legacy["required_services"] == ["embedding", "neo4j", "milvus"]
     with Session(reader) as s, s.begin():
-        s.get(Build, job.job_id).manifest = "{}"
+        s.scalar(select(Build).where(Build.release_id == damaged)).manifest = "{}"
     assert profile()["backend"] == "unknown"
     result = client.post(BASE + "/postgresql/healthcheck").json()["data"]
     assert result["health_status"] == "unhealthy" and "清单" in result["last_error"]
@@ -251,7 +246,7 @@ def test_rotated_credentials_never_reach_a_stale_target(sandbox_pg, monkeypatch)
     )
     checker = FakeInfraHealthChecker()
     monkeypatch.setitem(client.app.state._state, "infra_health_checker", checker)
-    url = BASE + "/neo4j"
+    url = BASE + "/rerank"
 
     def save(version, endpoint, **kwargs):
         return client.put(url, json=dict(endpoint=endpoint, expected_version=version, **kwargs))
@@ -264,7 +259,7 @@ def test_rotated_credentials_never_reach_a_stale_target(sandbox_pg, monkeypatch)
         version = next(
             row["version"]
             for row in client.get(BASE).json()["data"]["items"]
-            if row["service_id"] == "neo4j"
+            if row["service_id"] == "rerank"
         )
         assert save(
             version, "https://rotated.invalid", access_secret="new-secret", secret_action="replace"

@@ -75,7 +75,6 @@ def assess(
     compatible = previous is not None and comparable(session, previous, inputs)
     if mode == "incremental" and (
         not compatible
-        or previous.get("pg_shadow") != inputs.get("pg_shadow")
         or any(previous[k] != inputs[k] for k in ("parser_versions", "index_config"))
         # Optional management manifests never contribute graph nodes or embeddings.
         or ({"scenario": 1} | previous["templates"]) != ({"scenario": 1} | inputs["templates"])

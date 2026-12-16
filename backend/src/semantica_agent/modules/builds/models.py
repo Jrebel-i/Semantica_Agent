@@ -2,7 +2,7 @@
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, String, Text, UniqueConstraint
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, deferred, mapped_column
 
 from semantica_agent.db.base import Base
@@ -10,12 +10,15 @@ from semantica_agent.db.base import Base
 
 class Build(Base):
     __tablename__ = "knowledge_builds"
-    __table_args__ = (UniqueConstraint("project_id", "published_digest"),)
+    __table_args__ = (
+        CheckConstraint("storage_backend = 'postgresql'", name="storage_backend"),
+        UniqueConstraint("project_id", "published_digest"),
+    )
 
     job_id: Mapped[str] = mapped_column(ForeignKey("background_jobs.job_id"), primary_key=True)
     project_id: Mapped[str] = mapped_column(ForeignKey("projects.project_id"), index=True)
     storage_backend: Mapped[str] = mapped_column(
-        String(16), default="legacy", server_default="legacy"
+        String(16), default="postgresql", server_default="postgresql"
     )
     document_mode: Mapped[str | None] = mapped_column(String(16))
     online_recall: Mapped[bool | None]

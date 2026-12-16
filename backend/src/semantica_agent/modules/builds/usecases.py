@@ -163,29 +163,16 @@ def compile_manifest(
     mode: str,
     change=None,
     actor_id=None,
-    *,
-    promote=False,
 ) -> tuple[str, dict | None]:
-    from .indexes import index_config, pg_config
+    from .indexes import index_config
     from .sources import compile_sources
 
     try:
         previous = baseline(session, project.project_id, base) if base else None
         inputs = compile_sources(session, settings, project, allow_stale=bool(previous))
-        using_pg = previous and previous["index_config"]["backend"] == "postgresql"
-        inputs["index_config"] = (
-            pg_config(settings, engine, project)
-            if using_pg
-            else index_config(settings, engine, project)
-        )
+        inputs["index_config"] = index_config(settings, engine, project)
         inputs["project_id"] = project.project_id
-        if (
-            not using_pg
-            and project.storage_backend == "legacy"
-            and project.project_id in settings.pg_shadow_project_ids
-        ):
-            inputs["pg_shadow"] = pg_config(settings, engine, project)
-        if inputs["index_config"]["backend"] == "postgresql" or "pg_shadow" in inputs:
+        if inputs["index_config"]["backend"] == "postgresql":
             inputs["a_policy"] = {"mode": "bootstrap", "online_recall": True}
             inputs["dictionary"] = sorted(
                 {
@@ -203,12 +190,6 @@ def compile_manifest(
 
         apply_policy(inputs, previous, change, actor_id)
         delta = assess(session, project, previous, inputs, mode, settings.build_strict_isolation)
-        if promote:
-            # Only the index adapter may change. No document policy or source
-            # edits can ride along with a cutover.
-            if inputs != previous or not inputs.get("pg_shadow") or mode != "full" or change:
-                raise ValueError("Shadow no longer matches")
-            inputs["index_config"] = inputs.pop("pg_shadow")
         if change and not change.online_recall:
             check_coverage(previous, inputs)
         return json.dumps(
@@ -252,11 +233,6 @@ def submit_build(
         project = project_for(session, pid, actor, write=True)
         _available(session, pid)
         base = current_id(session, pid)
-        promotion = payload.promote_shadow_release
-        if promotion:
-            from .cutover import check
-
-            check(settings, pid, actor, base, promotion)
         if payload.mode == "incremental" and not base:
             raise AppError(
                 status_code=409, code="FULL_BUILD_REQUIRED", message="首次请执行全量构建"
@@ -275,7 +251,6 @@ def submit_build(
             payload.mode,
             change,
             actor.user.user_id,
-            promote=bool(promotion),
         )
         fingerprint = digest(manifest)
         prior = (
@@ -287,10 +262,6 @@ def submit_build(
             if base and payload.mode == "full"
             else None
         )
-    if promotion:
-        from .cutover import verify_pair
-
-        verify_pair(engine, settings, project, actor.user.user_id, promotion)
     inputs = json.loads(manifest)
     rebuild = (
         prior
@@ -307,20 +278,6 @@ def submit_build(
                 resolve_job_actor(session, user_id=actor.user.user_id, job_id=request_id), pid
             )
             validate(session, live, change)
-        if promotion:
-            from semantica_agent.modules.iam.usecases import resolve_job_actor
-
-            check(
-                settings,
-                pid,
-                resolve_job_actor(session, user_id=actor.user.user_id, job_id=request_id),
-                current_id(session, pid),
-                promotion,
-            )
-        if "pg_shadow" in inputs:
-            from semantica_agent.modules.projects.pg_scope import register
-
-            register(session, live)
         _available(session, pid)
         existing = session.execute(
             _history(pid).where(Build.published_digest == fingerprint)
@@ -369,9 +326,7 @@ def submit_build(
         build = Build(
             document_mode=inputs.get("a_policy", {}).get("mode", "bootstrap"),
             online_recall=inputs.get("a_policy", {}).get("online_recall", True),
-            storage_backend="postgresql"
-            if inputs["index_config"]["backend"] == "postgresql"
-            else "legacy",
+            storage_backend="postgresql",
             job_id=job.job_id,
             project_id=pid,
             trigger_reason=payload.trigger_reason,

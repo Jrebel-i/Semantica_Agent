@@ -1,6 +1,6 @@
 # 0002 A 区生命周期与 PostgreSQL 混合检索
 
-2026-12-15 按 [ADR 0002](../docs/adr/0002-pg-hybrid-retrieval.md) 采纳修订方案。本文是目标设计，代码与集群尚未切换。[交付与依赖](../docs/specs/tickets.md)沿用 S02–S14 现有模块。A 区归档独立于检索后端选择。
+> 2026-12-16 更新。本文保留最初设计背景。按 [ADR 0002](../docs/adr/0002-pg-hybrid-retrieval.md)，新系统只用 PostgreSQL + pgvector。文中的旧库兼容、双写、对照试切及退役顺序已取消。A 区归档独立执行。
 
 ## 1. 已有实现和改造边界
 

@@ -166,7 +166,7 @@ def test_import_fences_before_dispatch_strict_blocks_then_isolated_release(wareh
         with factory() as s:
             project = s.get(Project, "proj_dw")
         reader = open_reader(state.settings, state.engine, project, view.manifest["index_config"])
-        return view.manifest, reader.stores.get("vector_collection", view.release_id)["rows"]
+        return view.manifest, reader.stores.get("vectors", view.release_id)["rows"]
 
     original = state.engine
     try:

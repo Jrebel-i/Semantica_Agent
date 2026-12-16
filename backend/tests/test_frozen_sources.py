@@ -27,7 +27,7 @@ def publish(client, pid="proj_kb"):
         user_id=user,
         project_id=pid,
         release_id=release,
-        backend="legacy",
+        backend="postgresql",
     )
 
 
@@ -39,7 +39,7 @@ def test_freeze_rejects_unpublished_and_wrong_backend(kb):
     assert frozen.get("a_snapshot_ref") and frozen["b_snapshot_ref"] is None
     assert frozen["base_c_commit"] == "empty_tree"
     for change in (
-        {"backend": "postgresql"},
+        {"backend": "other"},
         {"release_id": None},
         {"release_id": "missing"},
         {"user_id": "absent"},

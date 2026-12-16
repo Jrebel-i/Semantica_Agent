@@ -6,11 +6,11 @@ import type { ProjectItem } from '../lib/projectsApi';
 import { ZoneCSemanticsPanel } from './ZoneCSemanticsPanel';
 
 const project: ProjectItem = {
-  storage_backend: "legacy",
+  storage_backend: 'postgresql',
   project_id: 'proj_dw', name: '航线数仓', type: 'warehouse', status: 'active',
   description: '', dtb_pull_configured: true, b_table_count: 3, members_version: 1,
-  git_repo_url: '', neo4j_db: 'sda_proj_dw', milvus_collection: 'sda_proj_dw_chunks',
-  created_at_utc: '', updated_at_utc: '', provision_state: { graph_db: 'done', vector_collection: 'done' },
+  git_repo_url: '',
+  created_at_utc: '', updated_at_utc: '', provision_state: { postgresql: 'done' },
 };
 
 function panel(overrides: Partial<ProjectItem> = {}) {

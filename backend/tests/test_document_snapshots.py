@@ -197,7 +197,9 @@ def test_truncated_manifest_and_corrupt_payload_cannot_be_confirmed(kb):
 
 @pytest.mark.parametrize("warning", [False, True])
 def test_upgrade_rechecks_legacy_mentions_and_can_recover_previous_version(kb, warning):
-    from alembic import command
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from alembic.script import ScriptDirectory
 
     from semantica_agent.db.migrate import build_alembic_config
 
@@ -210,8 +212,17 @@ def test_upgrade_rechecks_legacy_mentions_and_can_recover_previous_version(kb, w
         fake.force_temporal_warning = False
     calls = len(fake.generate_calls)
     cfg = build_alembic_config(settings.database_url)
-    command.downgrade(cfg, "0022_scrub_b3_previews")
-    with client.app.state.engine.begin() as conn:
+    # Replay only the document revisions. Downgrading past project registration
+    # would also erase the project's storage identity.
+    scripts = ScriptDirectory.from_config(cfg)
+    snapshots = scripts.get_revision("0023_zone_a_snapshots").module
+    batches = scripts.get_revision("0031_document_batches").module
+    with (
+        client.app.state.engine.begin() as conn,
+        Operations.context(MigrationContext.configure(conn)),
+    ):
+        batches.downgrade()
+        snapshots.downgrade()
         conn.exec_driver_sql(
             "UPDATE zone_a_documents SET published_version_id=?, "
             "migration_status=CASE WHEN latest_version_id=? THEN 'synced' "
@@ -224,7 +235,8 @@ def test_upgrade_rechecks_legacy_mentions_and_can_recover_previous_version(kb, w
         conn.exec_driver_sql(
             "UPDATE zone_a_migration_tasks SET status='synced' WHERE stage='staged_candidate'"
         )
-    command.upgrade(cfg, "head")
+        snapshots.upgrade()
+        batches.upgrade()
     doc = ZONE + "/documents/" + task["doc_id"]
     data = client.get(doc, params={"version_id": task["version_id"]}).json()["data"]
     assert data["published_version_id"] is None

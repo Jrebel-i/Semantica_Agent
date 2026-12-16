@@ -8,11 +8,11 @@ import type { ProjectItem } from '../lib/projectsApi';
 import { ZoneCSemanticsPanel } from './ZoneCSemanticsPanel';
 
 const project: ProjectItem = {
-  storage_backend: 'legacy',
+  storage_backend: 'postgresql',
   project_id: ledger.project_id, name: '航线数仓', type: 'warehouse', status: 'active',
   description: '', dtb_pull_configured: true, b_table_count: 3, members_version: 1,
-  git_repo_url: '', neo4j_db: 'sda_proj_air', milvus_collection: 'sda_proj_air_chunks',
-  created_at_utc: '', updated_at_utc: '', provision_state: { graph_db: 'done', vector_collection: 'done' },
+  git_repo_url: '',
+  created_at_utc: '', updated_at_utc: '', provision_state: { postgresql: 'done' },
 };
 const android = 'concept:channel__android_native_client';
 const table = 'hive.air_dw.dws_air_ticket_sales_1d';

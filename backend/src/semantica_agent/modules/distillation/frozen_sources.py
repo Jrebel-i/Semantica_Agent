@@ -23,7 +23,7 @@ def _unavailable():
 
 
 def _read(engine, settings, project_id, user_id, release_id, backend, *, source_only=False):
-    if not release_id or backend not in ("legacy", "postgresql"):
+    if not release_id or backend != "postgresql":
         raise _unavailable()
     if source_only:
         # Only used to scan the sealed manifest without consulting its search index.

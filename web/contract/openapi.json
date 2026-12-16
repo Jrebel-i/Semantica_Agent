@@ -6790,18 +6790,6 @@
             "title": "Mode",
             "type": "string"
           },
-          "promote_shadow_release": {
-            "anyOf": [
-              {
-                "pattern": "^[a-f0-9]{32}$",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Promote Shadow Release"
-          },
           "trigger_reason": {
             "maxLength": 200,
             "minLength": 1,
@@ -6957,19 +6945,9 @@
             "type": "string"
           },
           "storage_backend": {
-            "anyOf": [
-              {
-                "enum": [
-                  "legacy",
-                  "postgresql"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Storage Backend"
+            "const": "postgresql",
+            "title": "Storage Backend",
+            "type": "string"
           },
           "trigger_reason": {
             "title": "Trigger Reason",
@@ -6977,6 +6955,7 @@
           }
         },
         "required": [
+          "storage_backend",
           "job_id",
           "mode",
           "trigger_reason",
@@ -8152,11 +8131,8 @@
             "type": "string"
           },
           "storage_backend": {
-            "default": "legacy",
-            "enum": [
-              "legacy",
-              "postgresql"
-            ],
+            "const": "postgresql",
+            "default": "postgresql",
             "title": "Storage Backend",
             "type": "string"
           },
@@ -8812,10 +8788,7 @@
             "type": "string"
           },
           "storage_backend": {
-            "enum": [
-              "legacy",
-              "postgresql"
-            ],
+            "const": "postgresql",
             "title": "Storage Backend",
             "type": "string"
           }
@@ -8833,21 +8806,6 @@
       "DebugSearch": {
         "additionalProperties": false,
         "properties": {
-          "backend": {
-            "anyOf": [
-              {
-                "enum": [
-                  "legacy",
-                  "postgresql"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Backend"
-          },
           "channels": {
             "items": {
               "enum": [
@@ -8855,13 +8813,11 @@
                 "lexical",
                 "vector",
                 "c_graph",
-                "neo4j_bm25",
-                "milvus_vector",
                 "dim_values"
               ],
               "type": "string"
             },
-            "maxItems": 7,
+            "maxItems": 5,
             "minItems": 1,
             "title": "Channels",
             "type": "array"
@@ -13801,72 +13757,6 @@
         "title": "ModelCapabilityProbeResultData",
         "type": "object"
       },
-      "ModelSnapshot": {
-        "properties": {
-          "dictionary_version": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Dictionary Version"
-          },
-          "dim": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Dim"
-          },
-          "model": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Model"
-          },
-          "model_version": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Model Version"
-          },
-          "preprocessing_version": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Preprocessing Version"
-          },
-          "requires_rebuild": {
-            "default": false,
-            "title": "Requires Rebuild",
-            "type": "boolean"
-          }
-        },
-        "title": "ModelSnapshot",
-        "type": "object"
-      },
       "OssieIssue": {
         "properties": {
           "reason": {
@@ -15723,31 +15613,9 @@
             "title": "Members Version",
             "type": "integer"
           },
-          "milvus_collection": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Milvus Collection"
-          },
           "name": {
             "title": "Name",
             "type": "string"
-          },
-          "neo4j_db": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Neo4J Db"
           },
           "project_id": {
             "title": "Project Id",
@@ -15767,10 +15635,7 @@
             "type": "string"
           },
           "storage_backend": {
-            "enum": [
-              "legacy",
-              "postgresql"
-            ],
+            "const": "postgresql",
             "title": "Storage Backend",
             "type": "string"
           },
@@ -15795,8 +15660,6 @@
           "git_repo_url",
           "dtb_pull_configured",
           "storage_backend",
-          "neo4j_db",
-          "milvus_collection",
           "status",
           "provision_state",
           "created_at_utc",
@@ -16184,40 +16047,14 @@
       "ProvisionStepState": {
         "description": "Per-step provisioning status for resumable project creation.",
         "properties": {
-          "graph_db": {
-            "default": "pending",
-            "enum": [
-              "pending",
-              "done",
-              "failed"
-            ],
-            "title": "Graph Db",
-            "type": "string"
-          },
           "postgresql": {
-            "anyOf": [
-              {
-                "enum": [
-                  "pending",
-                  "done",
-                  "failed"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Postgresql"
-          },
-          "vector_collection": {
             "default": "pending",
             "enum": [
               "pending",
               "done",
               "failed"
             ],
-            "title": "Vector Collection",
+            "title": "Postgresql",
             "type": "string"
           }
         },
@@ -16738,19 +16575,9 @@
             "title": "Reused Chunks"
           },
           "storage_backend": {
-            "anyOf": [
-              {
-                "enum": [
-                  "legacy",
-                  "postgresql"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Storage Backend"
+            "const": "postgresql",
+            "title": "Storage Backend",
+            "type": "string"
           },
           "vector_version": {
             "title": "Vector Version",
@@ -16758,6 +16585,7 @@
           }
         },
         "required": [
+          "storage_backend",
           "release_id",
           "a_version",
           "b_version",
@@ -17936,7 +17764,6 @@
         "properties": {
           "backend": {
             "enum": [
-              "legacy",
               "postgresql",
               "unknown"
             ],
@@ -18035,16 +17862,6 @@
             "default": false,
             "title": "Requires Rebuild",
             "type": "boolean"
-          },
-          "shadow": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/ModelSnapshot"
-              },
-              {
-                "type": "null"
-              }
-            ]
           }
         },
         "required": [
@@ -21144,28 +20961,6 @@
             ],
             "title": "Git Head"
           },
-          "milvus_collection": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Milvus Collection"
-          },
-          "neo4j_db": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Neo4J Db"
-          },
           "project_id": {
             "title": "Project Id",
             "type": "string"
@@ -21177,10 +20972,7 @@
             "type": "string"
           },
           "storage_backend": {
-            "enum": [
-              "legacy",
-              "postgresql"
-            ],
+            "const": "postgresql",
             "title": "Storage Backend",
             "type": "string"
           }
@@ -21189,8 +20981,6 @@
           "project_id",
           "default_dialect",
           "storage_backend",
-          "neo4j_db",
-          "milvus_collection",
           "dtb_pull_configured",
           "b_table_count"
         ],
@@ -34320,7 +34110,7 @@
         ]
       },
       "post": {
-        "description": "Create a physically isolated warehouse or pure-knowledge project.",
+        "description": "Create a project-scoped warehouse or pure-knowledge project.",
         "operationId": "post_project_api_v1_projects_post",
         "requestBody": {
           "content": {

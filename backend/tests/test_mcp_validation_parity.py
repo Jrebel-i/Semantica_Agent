@@ -195,12 +195,12 @@ def test_run_grant_and_personal_sa_enforce_the_same_checks(warehouse):
 
 
 @store.pytestmark
-def test_pg_and_legacy_return_the_same_sql_diagnostics(warehouse, pg_warehouse, monkeypatch):
-    legacy = compare_clients(warehouse)
+def test_pg_and_sqlite_return_the_same_sql_diagnostics(warehouse, pg_warehouse, monkeypatch):
+    fixture = compare_clients(warehouse)
     monkeypatch.setattr(
         indexes, "open_embedder", lambda *args: lambda texts: [[1, 2, 3] for _ in texts]
     )
-    assert compare_clients(pg_warehouse) == legacy
+    assert compare_clients(pg_warehouse) == fixture
 
 
 def test_online_clarification_only_uses_registered_turn_choices(warehouse):

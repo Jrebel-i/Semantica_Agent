@@ -360,7 +360,9 @@ def call_tool(request, session, context, actor, rid, params, tool):
             )
             if not active:
                 return tool_result(rid, "MCP_SESSION_CHANGED", True)
-            if context.backend == "postgresql" and context.release_id:
+            if context.release_id:
+                if context.backend != "postgresql":
+                    return tool_result(rid, "MCP_SESSION_CHANGED", True)
                 pin_release(
                     session,
                     context.user_id,
@@ -436,7 +438,9 @@ def call_tool(request, session, context, actor, rid, params, tool):
         turn.check(session, request, context)
     else:
         authenticate(request, actor.project_id)
-    if context.backend == "postgresql":
+    if context.release_id:
+        if context.backend != "postgresql":
+            return tool_result(rid, "MCP_SESSION_CHANGED", True)
         pin_release(
             session, context.user_id, context.project_id, context.release_id, permission="ask:chat"
         )

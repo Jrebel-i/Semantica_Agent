@@ -1,7 +1,6 @@
 """Application configuration with strict validation."""
 
 import json
-import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -82,11 +81,6 @@ class Settings(BaseSettings):
     git_sha: str = Field(default="dev", min_length=1, max_length=64)
     build_id: str | None = Field(default=None, max_length=128)
     database_url: str = DEV_DEFAULT_DATABASE_URL
-    legacy_test_project_id: str | None = Field(
-        default=None, max_length=32, pattern=r"^test_[a-z0-9]+(_[a-z0-9]+)*$"
-    )
-    legacy_test_endpoints: dict[str, str] = Field(default_factory=dict)
-    pg_shadow_project_ids: list[str] = Field(default_factory=list)
     builder_database_url: str | None = Field(default=None, repr=False, exclude=True)
     redis_url: str = DEV_DEFAULT_REDIS_URL
     job_lease_seconds: int = Field(default=30, ge=5, le=3600)
@@ -261,34 +255,14 @@ class Settings(BaseSettings):
         return cleaned
 
     @model_validator(mode="after")
-    def _validate_legacy_pilot(self) -> "Settings":
-        endpoints = self.legacy_test_endpoints
-        if self.legacy_test_project_id is None and not endpoints:
-            return self
-        if self.app_env != "test" or not self.legacy_test_project_id:
-            raise ValueError("Legacy pilot requires an isolated test project")
-        if set(endpoints) != {"neo4j", "milvus", "embedding"} or len(set(endpoints.values())) != 3:
-            raise ValueError("Legacy pilot requires three separate service origins")
-        for endpoint in endpoints.values():
-            # Only a namespace-local Kubernetes service with an explicitly pinned port.
-            if not re.fullmatch(r"https?://[a-z](?:[a-z0-9-]*[a-z0-9])?:[1-9][0-9]{0,4}", endpoint):
-                raise ValueError("Invalid test service origin")
-            url = urlparse(endpoint)
-            if not url.port or url.hostname not in self.parsed_infra_allowed_host_patterns:
-                raise ValueError("Test service must be explicitly allowed")
-        return self
-
-    @model_validator(mode="after")
     def _validate_cross_fields(self) -> "Settings":
         if self.build_id is None:
             self.build_id = f"{self.app_version}+{self.git_sha}"
-        if (
-            self.app_env in {"staging", "production"}
-            and self.database_url == DEV_DEFAULT_DATABASE_URL
-        ):
-            raise ValueError(
-                "SEMANTICA_DATABASE_URL must be explicitly set outside development/test"
-            )
+        if self.app_env in {"staging", "production"} and self.database_scheme not in {
+            "postgresql",
+            "postgresql+psycopg",
+        }:
+            raise ValueError("SEMANTICA_DATABASE_URL must use PostgreSQL outside development/test")
         if (
             self.app_env in {"staging", "production"}
             and self.auth_secret_key == DEV_DEFAULT_AUTH_SECRET

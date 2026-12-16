@@ -6,7 +6,7 @@ from test_document_snapshots import kb as kb
 from test_zone_b_publication import warehouse as warehouse
 
 API = "/api/v1/retrieval/proj_kb/debug-search"
-PARAMS = dict(query="初版", channels=["neo4j_bm25"], rerank_enabled=False)
+PARAMS = dict(query="初版", channels=["lexical"], rerank_enabled=False)
 
 
 def search(client, url=API, **options):
@@ -113,9 +113,7 @@ def test_quarantine_explains_without_execution_and_rerank_degrades(warehouse, mo
     api = API.replace("proj_kb", "proj_dw")
 
     def query(ref, **opts):
-        return search(
-            client, api, query=ref, channels=["c_graph", "neo4j_bm25", "milvus_vector"], **opts
-        )
+        return search(client, api, query=ref, channels=["c_graph", "lexical", "vector"], **opts)
 
     assert query(REFUND)["hits"][0]["sql_eligible"]
     codes = search(client, api, query="android", channels=["dim_values"])
@@ -168,7 +166,7 @@ def test_fusion_four_channels_and_rerank_preserve_authority(warehouse, monkeypat
     monkeypatch.setattr(ranking, "rerank", rerank)
     options = dict(
         query="票证航司",
-        channels=["c_graph", "neo4j_bm25", "dim_values", "milvus_vector"],
+        channels=["c_graph", "lexical", "dim_values", "vector"],
         top_k=20,
     )
     api = API.replace("proj_kb", "proj_dw")
@@ -272,12 +270,10 @@ def test_debug_only_custom_role_and_single_vector_read(kb, monkeypatch):
         return get(self, kind, version)
 
     monkeypatch.setattr(LocalStores, "get", count)
-    result = client.post(
-        API, json={**PARAMS, "channels": ["neo4j_bm25", "milvus_vector"]}, headers=user
-    )
+    result = client.post(API, json={**PARAMS, "channels": ["lexical", "vector"]}, headers=user)
     assert result.is_success, result.text
-    assert reads.count("vector_collection") == 1
-    assert reads.count("graph_db") == 1
+    assert reads.count("vectors") == 1
+    assert reads.count("graph") == 1
 
 
 def test_graph_cache_respects_narrowed_visibility():
@@ -306,7 +302,7 @@ def test_graph_cache_respects_narrowed_visibility():
         result = rank(
             None,
             None,
-            ReleaseView("project", "release", data),
+            ReleaseView("project", "release", data, vectors={}),
             DebugSearch(query="术语", channels=["c_graph"], zones=zones, rerank_enabled=False),
         )
         return [(h.ref, h.paths) for h in result.hits]

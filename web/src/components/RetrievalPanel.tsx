@@ -10,10 +10,9 @@ const channels = [
   ['exact', '精确术语'], ['lexical', '全文关键词'],
   ['vector', '语义向量'], ['c_graph', '语义图谱'], ['dim_values', '维值'],
 ] as const;
-const backendLabels = { legacy: 'Neo4j + Milvus', postgresql: 'PostgreSQL' };
 const channelLabels = new Map<string, string>([
   ['explanation_bm25', '隔离资产说明（BM25）'],
-  ...channels, ['neo4j_bm25', '全文关键词'], ['milvus_vector', '语义向量'],
+  ...channels,
 ]);
 const zones = [['C', '已审语义'], ['A', '业务文档'], ['B', '数仓元数据']] as const;
 const field = 'min-w-0 rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2';
@@ -29,7 +28,6 @@ export function RetrievalPanel({ project, onUnauthorized }: {
   const sources = zones.filter(([zone]) => zone !== 'B' || project.type === 'warehouse');
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<(Results & { request: DebugSearch }) | null>(null);
-  const otherBackend = results?.storage_backend === 'postgresql' ? 'legacy' : 'postgresql';
   const [source, setSource] = useState<{ ref: string; text: string | null } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<{ message: string; retry?: DebugSearch } | null>(null);
@@ -37,9 +35,7 @@ export function RetrievalPanel({ project, onUnauthorized }: {
   useEffect(() => () => guard.abort(), [guard]);
 
   function search(form: FormData) {
-    const backend = form.get('backend');
     const body: DebugSearch = {
-      ...(backend === 'postgresql' || backend === 'legacy' ? { backend } : {}),
       query: query.trim(),
       channels: channels.map(([key]) => key).filter(key => form.has(key)),
       zones: sources.map(([key]) => key).filter(key => form.has(key)),
@@ -67,8 +63,7 @@ export function RetrievalPanel({ project, onUnauthorized }: {
     if (!guard.isCurrent(generation)) return;
     setLoading(false);
     const data = response.data;
-    const mismatched = data && ((body.backend && data.storage_backend !== body.backend) ||
-      (body.release_id && data.release_id !== body.release_id));
+    const mismatched = data && body.release_id && data.release_id !== body.release_id;
     if (response.ok && data && !mismatched) {
       if (!ref) {
         setResults({ ...data, request: body });
@@ -89,14 +84,12 @@ export function RetrievalPanel({ project, onUnauthorized }: {
       setError({ message: '无权访问此项目的检索结果，请核对当前权限。' });
     } else {
       const expired = response.httpStatus === 404 && body.release_id;
-      const retry = ref ? results?.request : body;
       const message = expired ? '版本或出处已失效，请按当前版本重新检索。'
-        : response.code === 'RELEASE_BACKEND_UNAVAILABLE' ? '该发布在所选后端没有可用副本，请选择其他后端。'
         : response.httpStatus === 503 ? '检索来源不可用，请稍后重试。'
-        : response.ok && mismatched ? '无法核对发布版本或检索后端，请重新检索。'
+        : response.ok && mismatched ? '无法核对发布版本，请重新检索。'
         : response.ok ? '无法核对版本或出处，请重新检索。'
         : response.message;
-      setError({ message, retry: expired && retry ? { ...retry, release_id: undefined } : retry });
+      setError({ message, retry: ref ? results?.request : body });
     }
   }
 
@@ -110,13 +103,6 @@ export function RetrievalPanel({ project, onUnauthorized }: {
         <div className="flex flex-wrap gap-3">
           <input className={field + ' grow basis-64'} aria-label="检索内容" maxLength={512} value={query}
             onChange={event => setQuery(event.target.value)} placeholder="输入业务问题或资产名称" />
-          <label className="flex items-center gap-2">检索后端
-            <select className={field} name="backend" defaultValue="">
-              <option value="">跟随发布</option>
-              <option value="legacy">{backendLabels.legacy}</option>
-              <option value="postgresql">{backendLabels.postgresql}</option>
-            </select>
-          </label>
           <label className="flex items-center gap-2">结果上限
             <input className={field + ' w-20'} type="number" name="limit" defaultValue={8} min={1} max={20} required />
           </label>
@@ -156,18 +142,10 @@ export function RetrievalPanel({ project, onUnauthorized }: {
             <span className="text-xs text-[var(--muted)]">发布版本 · {results.release_id}</span>
           </div>
           <div className="flex flex-wrap gap-x-5 gap-y-1 rounded-lg bg-[var(--rail)] px-3 py-2 text-[13px]">
-            <span>实际后端 · {backendLabels[results.storage_backend] ?? '未提供'}</span>
+            <span>实际后端 · {results.storage_backend === 'postgresql' ? 'PostgreSQL' : '未提供'}</span>
             <span>实际通道 · {results.channels
               ? results.channels.map(key => channelLabels.get(key) ?? key).join('、') || '无'
               : '未提供'}</span>
-            {results.storage_backend && (
-              <button className="font-semibold text-[var(--accent)] hover:underline"
-                onClick={() => void request({
-                  ...results.request, release_id: results.release_id, backend: otherBackend,
-                })}>
-                同版检索 · {backendLabels[otherBackend]}
-              </button>
-            )}
           </div>
           {results.degraded.length > 0 && (
             <p role="status" className="rounded-lg bg-amber-500/10 p-3">检索降级 · {results.degraded.join('；')}</p>
@@ -197,7 +175,7 @@ export function RetrievalPanel({ project, onUnauthorized }: {
                     : '查看来源 · ' + hit.title}
                   onClick={() => void request({
                     ...results.request, release_id: results.release_id,
-                    backend: results.storage_backend, evidence_ref: hit.ref,
+                    evidence_ref: hit.ref,
                   })}>
                   查看来源
                 </button>

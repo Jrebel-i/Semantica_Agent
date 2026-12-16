@@ -29,7 +29,7 @@ def chunks(**items):
 
 
 def vectors(indexes, version):
-    return indexes.stores.get("vector_collection", version)["rows"]
+    return indexes.stores.get("vectors", version)["rows"]
 
 
 def test_matches_full_in_candidate_order_without_embedding_unchanged(indexes, monkeypatch):
@@ -64,9 +64,17 @@ def test_invalid_base_cannot_seed_a_new_index(indexes, fault):
     if fault != "missing":
         indexes.write_vectors(base, previous)
     if fault == "corruption":
-        payload = indexes.stores.get("vector_collection", base)
+        payload = indexes.stores.get("vectors", base)
         payload["rows"][0]["vector"][0] += 1
-        indexes.stores.put("vector_collection", base, payload)
+        import json
+
+        from sqlalchemy import text
+
+        with indexes.stores.engine.begin() as db:
+            db.execute(
+                text("UPDATE fixture_indexes SET payload=:data WHERE version=:v"),
+                dict(data=json.dumps(payload), v=base),
+            )
     if fault == "model":
         indexes.config["model"] = "different"
     with pytest.raises(ValueError):

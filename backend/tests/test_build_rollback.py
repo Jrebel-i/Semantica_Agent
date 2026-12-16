@@ -162,8 +162,9 @@ def test_rollback_requires_valid_credentials_on_both_endpoints(kb):
 
 
 def test_missing_historical_index_allows_clean_full_rebuild(kb):
+    from sqlalchemy import text
+
     from semantica_agent.db.engine import create_session_factory
-    from semantica_agent.modules.projects.models import ProjectStoreRecord
 
     client, settings = kb
     publish_version(client, settings)
@@ -175,7 +176,13 @@ def test_missing_historical_index_allows_clean_full_rebuild(kb):
     path = URL.removesuffix("/jobs") + f"/snapshots/{old}/rollback"
     assert client.post(path, json=dict(expected_release_id=new)).is_success
     with create_session_factory(client.app.state.engine).begin() as session:
-        session.delete(session.get(ProjectStoreRecord, ("graph_db", "sda_proj_kb", new)))
+        session.execute(
+            text(
+                "DELETE FROM fixture_indexes "
+                "WHERE project_id=:pid AND kind=:kind AND version=:version"
+            ),
+            dict(pid="proj_kb", kind="graph", version=new),
+        )
     assert client.get(path.replace(old, new)).status_code == 409
     rebuild = submit(client, "full")
     assert current(client) == old

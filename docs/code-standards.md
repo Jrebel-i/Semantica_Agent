@@ -20,7 +20,7 @@
 
 - **后端**：Python 3.12+，包管理用 `uv`，依赖声明在 `backend/pyproject.toml`
 - **前端**：Node 20+，包管理用 `pnpm`，构建工具 Vite，框架 React + TypeScript + Tailwind CSS
-- **数据库**：PostgreSQL（pgvector、pg_trgm、Alembic）。过渡期保留 Neo4j 5 与 Milvus 2.4 测试适配
+- **数据库**：PostgreSQL（pgvector、pg_trgm、Alembic）。SQLite 仅供开发和逻辑测试，检索隔离和发布以真实 PostgreSQL 验证。
 - **队列与异步**：Celery 调度与执行，Redis 作为消息代理，PostgreSQL 持久化任务状态
 - **模型网关**：LiteLLM；可观测：Langfuse v3
 - **容器**：本地开发直接启动进程，无需安装 Docker。所有 Docker 操作通过 SSH 在获授权的远程构建节点执行。Kubernetes 部署流程见 [S14](specs/14-release.md)。
@@ -40,8 +40,6 @@
 
 - **PostgreSQL**　只用隔离测试实例和授权角色。SQLite 仅验证业务逻辑，禁止据此宣布 RLS、向量、并发或性能通过。
 
-- **Neo4j**：测试使用独立测试实例（`NEO4J_TEST_URI` 环境变量），禁止连接生产 `sda_*` 数据库。
-- **Milvus**：测试使用独立集合（前缀 `test_`），每次测试后清理。
 - **LiteLLM / DTB**：涉及真实模型调用或数仓取数的 e2e 测试，使用测试账号凭据，不使用生产 `Platform SK` 或个人 DTB Dev Key。
 - **禁止碰的生产资源**：生产 Neo4j 数据库（`sda_<project_id>`，非 `test_` 前缀）、生产 Milvus 集合、生产 DTB 数据仓库。
 - **凭据**：测试所需的密钥从环境变量或 `.env.test` 读取，不硬编码。上传任何文档进知识库前，先正则扫描凭据并脱敏（参照 DataAgent LESSONS.md 相关条目）。
@@ -53,7 +51,7 @@
 - **MCP 工具集**：10 个标准 MCP 工具的接口契约见 `init/Semantica Api And Mcp Contracts.md`，接口变更须由维护者批准。
 - **双轨凭据隔离**：个人问数凭据（LiteLLM SK、DTB Dev Key）与平台管理员凭据（Platform SK）严格分离，任何代码改动不得混用这两轨凭据。
 - **C 区唯一可写**：A 区和 B 区只读，C 区（`c_zone/`）通过人工审校批准入库的 Git Commit 写入，程序代码不得直接写 A/B 区。
-- **项目隔离**　PostgreSQL 检索强制 RLS 及写入策略。运行角色非所有者，不得绕过 RLS。项目作用域在事务内授权，当前权限与固定发布同时校验。真实 PG 复验错项目、漏过滤、连接复用及撤权。旧轨保留每项目独立 Neo4j 库和 Milvus 集合。MCP 路径强绑定。
+- **项目隔离**　PostgreSQL 检索强制 RLS 及写入策略。运行角色非所有者，不得绕过 RLS。项目作用域在事务内授权，当前权限与固定发布同时校验。真实 PG 复验错项目、漏过滤、连接复用及撤权。MCP 路径强绑定。
 - **已应用的历史迁移文件不可改**：`migrations/versions/` 目录只允许新增文件，不得修改任何既有 revision 文件（含其中的种子数据）。需要补种子用新迁移幂等合并。
 
 ## 存量失败基线

@@ -27,11 +27,6 @@ interface ProjectsPanelProps {
   onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
 }
 
-const BACKEND_LABEL = {
-  legacy: 'Neo4j + Milvus',
-  postgresql: 'PostgreSQL',
-};
-
 const PROVISION_ERRORS: Partial<Record<string, string>> = {
   PROJECT_PG_UNAVAILABLE: '当前环境无法开通 PostgreSQL，请联系管理员检查部署配置。',
   PROJECT_PG_CHECK_FAILED: 'PostgreSQL 开通检查失败，请检查存储配置后按原 ID 续建。',
@@ -69,7 +64,6 @@ export function ProjectsPanel({
   const [nameInput, setNameInput] = useState('');
   const [descriptionInput, setDescriptionInput] = useState('');
   const [typeInput, setTypeInput] = useState<ProjectType>('warehouse');
-  const [backend, setBackend] = useState<ProjectItem['storage_backend']>('legacy');
   const [dialectInput, setDialectInput] = useState<SqlDialect>('Doris');
   const [gitRepoInput, setGitRepoInput] = useState('');
   const [dtbSecretInput, setDtbSecretInput] = useState('');
@@ -90,7 +84,6 @@ export function ProjectsPanel({
     setNameInput('');
     setDescriptionInput('');
     setTypeInput('warehouse');
-    setBackend('legacy');
     setDialectInput('Doris');
     setGitRepoInput('');
     setDtbSecretInput('');
@@ -123,7 +116,7 @@ export function ProjectsPanel({
             ...(dtbSecretInput.trim() ? { dtb_pull_secret: dtbSecretInput } : {}),
           };
 
-    const res = await createProject({ ...payload, storage_backend: backend });
+    const res = await createProject({ ...payload, storage_backend: 'postgresql' });
     setSubmitting(false);
 
     if (res.kind === 'unauthorized') {
@@ -137,7 +130,7 @@ export function ProjectsPanel({
     if (res.ok && res.data) {
       setActionBanner({
         kind: 'ok',
-        text: `项目 ${res.data.project_id} 创建完成，${BACKEND_LABEL[res.data.storage_backend ?? 'legacy']} · ${STATUS_LABEL[res.data.status]}`,
+        text: `项目 ${res.data.project_id} 创建完成，PostgreSQL · ${STATUS_LABEL[res.data.status]}`,
       });
       setModalOpen(false);
       resetCreateForm();
@@ -164,7 +157,7 @@ export function ProjectsPanel({
     if (res.ok && res.data) {
       setActionBanner({
         kind: 'ok',
-        text: `项目 ${res.data.project_id} 续建完成，${BACKEND_LABEL[res.data.storage_backend ?? 'legacy']} · ${STATUS_LABEL[res.data.status]}`,
+        text: `项目 ${res.data.project_id} 续建完成，PostgreSQL · ${STATUS_LABEL[res.data.status]}`,
       });
     } else {
       setActionBanner({
@@ -340,8 +333,7 @@ export function ProjectsPanel({
                       </Link>
                     )}
 
-                    {canManageProjects && (proj.status === 'init_failed' ||
-                      (proj.storage_backend === 'postgresql' && proj.status === 'provisioning')) && (
+                    {canManageProjects && (proj.status === 'init_failed' || proj.status === 'provisioning') && (
                       <button
                         type="button"
                         data-testid={`btn-retry-provision-${proj.project_id}`}
@@ -383,29 +375,12 @@ export function ProjectsPanel({
                 </div>
 
                 <dl className="mt-3 grid gap-2 border-t border-[var(--line)] pt-3 text-[12px] sm:grid-cols-2 lg:grid-cols-4">
-                  {proj.storage_backend === 'postgresql' ? (
-                    <div className="sm:col-span-2">
-                      <dt className="text-[var(--muted)]">检索后端</dt>
-                      <dd className="mt-0.5 font-medium">
-                        PostgreSQL · {pgStep ? STEP_LABEL[pgStep] : '开通状态未知'}
-                      </dd>
-                    </div>
-                  ) : (
-                    <>
-                      <div>
-                        <dt className="text-[var(--muted)]">物理图库 (Neo4j)</dt>
-                        <dd className="mt-0.5 font-mono font-medium">
-                          {proj.neo4j_db || '未提供'} ({STEP_LABEL[proj.provision_state.graph_db]})
-                        </dd>
-                      </div>
-                      <div>
-                        <dt className="text-[var(--muted)]">向量集合 (Milvus)</dt>
-                        <dd className="mt-0.5 font-mono font-medium">
-                          {proj.milvus_collection || '未提供'} ({STEP_LABEL[proj.provision_state.vector_collection]})
-                        </dd>
-                      </div>
-                    </>
-                  )}
+                  <div className="sm:col-span-2">
+                    <dt className="text-[var(--muted)]">检索后端</dt>
+                    <dd className="mt-0.5 font-medium">
+                      PostgreSQL · {pgStep ? STEP_LABEL[pgStep] : '开通状态未知'}
+                    </dd>
+                  </div>
                   <div>
                     <dt className="text-[var(--muted)]">数仓与 DTB 配置</dt>
                     <dd className="mt-0.5 font-medium">
@@ -440,7 +415,7 @@ export function ProjectsPanel({
       <AccessibleModal
         open={modalOpen}
         title="新建隔离项目"
-        description="选择检索后端并初始化项目隔离。项目标识不支持自动替换非法字符。"
+        description="使用 PostgreSQL 初始化项目隔离。项目标识不支持自动替换非法字符。"
         onClose={() => setModalOpen(false)}
       >
         <form onSubmit={(e) => void handleCreateSubmit(e)} className="space-y-3.5">
@@ -517,26 +492,6 @@ export function ProjectsPanel({
                 纯知识项目 (knowledge_only)
               </button>
             </div>
-          </div>
-
-          <div>
-            <label htmlFor="create-project-backend" className="block text-[13px] font-medium">
-              检索后端
-            </label>
-            <select
-              id="create-project-backend"
-              value={backend}
-              onChange={(e) => setBackend(e.target.value as ProjectItem['storage_backend'])}
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-2 text-[13px]"
-            >
-              <option value="legacy">{BACKEND_LABEL.legacy}</option>
-              <option value="postgresql">{BACKEND_LABEL.postgresql}</option>
-            </select>
-            {backend === 'postgresql' && (
-              <p role="status" className="mt-1 text-[13px] text-amber-800 dark:text-amber-200">
-                PostgreSQL 已支持构建，在线检索尚未开放。
-              </p>
-            )}
           </div>
 
           {typeInput === 'warehouse' && (

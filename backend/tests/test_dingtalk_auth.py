@@ -394,6 +394,9 @@ def test_dingtalk_first_login_pending_approval_isolation_and_revocation(
                 "proj_alpha"
             ]
 
+            (summary,) = sess_res.json()["data"]["authorized_projects"]
+            assert summary["storage_backend"] == "postgresql"
+            assert {"neo4j_db", "milvus_collection"}.isdisjoint(summary)
             proj_list = client.get("/api/v1/projects", headers=alice_headers)
             assert proj_list.status_code == 200
             assert [p["project_id"] for p in proj_list.json()["data"]["items"]] == ["proj_alpha"]

@@ -24,13 +24,12 @@ const rollbackErrors: Partial<Record<string, string>> = {
   ROLLBACK_UNAVAILABLE: '目标发布索引不完整，无法回滚。请检查索引或选择其他版本。',
 };
 const integrityLabels = { verified: '已通过', pending: '待校验', failed: '校验失败' };
-const backendLabels = { legacy: 'Neo4j + Milvus', postgresql: 'PostgreSQL' };
 
 function ReleaseChecks({ release }: { release: BuildItem | RollbackPreview['target'] }) {
   return (
     <>
       <p>A 区 · {policyLabel(release.document_mode, release.online_recall)}</p>
-      <p>检索后端 · {release.storage_backend ? backendLabels[release.storage_backend] : '未记录'}</p>
+      <p>检索后端 · {release.storage_backend === 'postgresql' ? 'PostgreSQL' : '未记录'}</p>
       <p>复用向量 {release.reused_chunks ?? '未记录'}</p>
       <p>完整性 · {release.integrity ? integrityLabels[release.integrity] : '未记录'}</p>
     </>
@@ -144,9 +143,7 @@ export function BuildPanel({ project, canGovernDocuments, onUnauthorized }: Prop
     }
   }, [focusId, history]);
 
-  // Older legacy previews have no integrity field. Their server still validates at rollback.
-  const targetUnavailable = preview && preview.target.integrity !== 'verified' &&
-    (preview.target.storage_backend === 'postgresql' || preview.target.integrity != null);
+  const targetUnavailable = preview && (preview.target.integrity !== 'verified' || preview.target.storage_backend !== 'postgresql');
   const policyMismatch = preview && (preview.current.document_mode !== preview.target.document_mode ||
     preview.current.online_recall !== preview.target.online_recall);
   const locked = project.status !== 'active' || !!history?.active_job_id || submitting || checking || !!problem;

@@ -192,10 +192,9 @@ def read_page(
         except AppError as exc:
             if tool != SEARCH or exc.code != "RELEASE_UNAVAILABLE":
                 raise
-            if frozen["backend"] == "postgresql":
-                from semantica_agent.modules.builds.pg_retention import pin_release
+            from semantica_agent.modules.builds.pg_retention import pin_release
 
-                pin_release(db, user_id, pid, frozen["release_id"], permission="ask:chat")
+            pin_release(db, user_id, pid, frozen["release_id"], permission="ask:chat")
             degraded = True
             binding, view = frozen_sources._read(*args, source_only=True)
         if binding != frozen or zone == "B" and not binding["b_snapshot_ref"]:

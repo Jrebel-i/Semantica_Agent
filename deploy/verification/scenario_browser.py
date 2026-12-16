@@ -87,15 +87,19 @@ def seed(c, settings, uid):
         },
     )
     assert r.status_code == 200, r.json().get("code")
-    for pid, kind in [("proj_kb", "knowledge_only"), ("proj_air", "warehouse")]:
+    for pid, kind, name in [
+        ("proj_kb", "knowledge_only", "知识库"),
+        ("proj_air", "warehouse", "机票"),
+        ("proj_empty", "knowledge_only", "空项目"),
+    ]:
         r = c.post(
             "/api/v1/projects",
             json={
                 "id": pid,
-                "name": "知识库" if pid == "proj_kb" else "机票",
+                "name": name,
                 "type": kind,
                 "initial_members": []
-                if pid == "proj_kb"
+                if kind == "knowledge_only"
                 else [{"user_id": uid, "role_id": "user"}],
             },
         )
@@ -128,7 +132,6 @@ def seed(c, settings, uid):
     for path, body in docs.items():
         commit(c, settings, "proj_air", path, body)
     assert read(c, DW)["items"]["total"] == 0
-    assert c.post("/api/v1/projects/old/provision/retry").status_code == 200
     return air, kb, docs
 
 
@@ -504,7 +507,7 @@ def run(browser, host, c, settings, admin, member, uid, air, kb, docs):
             btn(page, "返回场景").press("Enter")
             expect(page.get_by_role("button", name="航司二字码")).to_be_focused()
             assert not page.get_by_test_id("warehouse-binding-detail").count()
-            page.goto(host + "/p/old/knowledge/semantics?tab=scenarios")
+            page.goto(host + "/p/proj_empty/knowledge/semantics?tab=scenarios")
             expect(page.get_by_label("场景目录")).to_contain_text(
                 "当前版本暂无业务场景"
             )
@@ -513,10 +516,11 @@ def run(browser, host, c, settings, admin, member, uid, air, kb, docs):
     assert not errors, errors
     assert snapshot() == persisted
     with admin.connect() as db:
-        legacy = db.execute(
+        empty = db.execute(
             text(
-                "SELECT storage_backend,status,release_id FROM projects JOIN knowledge_current USING(project_id) WHERE project_id='old'"
+                "SELECT storage_backend,status,release_id FROM projects "
+                "LEFT JOIN knowledge_current USING(project_id) WHERE project_id='proj_empty'"
             )
         ).one()
-        assert tuple(legacy) == ("legacy", "active", "old_v1")
-    print("PASS state unchanged", persisted, "legacy status and release preserved")
+        assert tuple(empty) == ("postgresql", "active", None)
+    print("PASS state unchanged", persisted, "empty project remains unpublished")

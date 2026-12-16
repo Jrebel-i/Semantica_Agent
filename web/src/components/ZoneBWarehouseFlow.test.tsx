@@ -14,7 +14,7 @@ function jsonResponse(payload: unknown, status = 200): Response {
 }
 
 const WAREHOUSE_PROJECT: ProjectItem = {
-  storage_backend: 'legacy',
+  storage_backend: 'postgresql',
   project_id: 'proj_dw',
   name: '数仓甲',
   description: '',
@@ -25,9 +25,7 @@ const WAREHOUSE_PROJECT: ProjectItem = {
   dtb_pull_configured: true,
   git_repo_url: '',
   members_version: 1,
-  neo4j_db: 'neo4j_proj_dw',
-  milvus_collection: 'col_proj_dw',
-  provision_state: { graph_db: 'done', vector_collection: 'done' },
+  provision_state: { postgresql: 'done' },
   created_at_utc: '2026-12-14T10:00:00Z',
   updated_at_utc: '2026-12-14T10:00:00Z',
 };

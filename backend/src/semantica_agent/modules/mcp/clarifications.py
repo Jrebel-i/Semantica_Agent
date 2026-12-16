@@ -244,7 +244,9 @@ def _authorize(db, ctx):
     required = json.loads(sa.required_permissions_json)
     if "ask:chat" not in required or not set(required) <= set(permissions):
         raise stale()
-    if ctx.backend == "postgresql":
+    if ctx.backend != "postgresql":
+        raise stale()
+    if ctx.release_id:
         pin_release(db, ctx.user_id, ctx.project_id, ctx.release_id, permission="ask:chat")
 
 

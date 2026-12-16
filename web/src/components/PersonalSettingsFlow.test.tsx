@@ -75,7 +75,7 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
     const writes: unknown[] = [];
     const failures = { stale: false, read: false, save: false, sync: false };
     const warehouseProj: ProjectItem = {
-      storage_backend: 'legacy',
+      storage_backend: 'postgresql',
       project_id: 'proj_dw',
       name: '数仓甲',
       description: '',
@@ -83,10 +83,8 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
       default_dialect: 'Doris',
       git_repo_url: '',
       dtb_pull_configured: false,
-      neo4j_db: 'sda_proj_dw',
-      milvus_collection: 'sda_proj_dw_chunks',
       status: 'active',
-      provision_state: { graph_db: 'done', vector_collection: 'done' },
+      provision_state: { postgresql: 'done' },
       last_error: null,
       git_head: null,
       b_table_count: 0,
@@ -198,8 +196,7 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
               data: {
                 project_id: 'proj_dw',
                 default_dialect: 'Doris',
-                neo4j_db: 'sda_proj_dw',
-                milvus_collection: 'sda_proj_dw_chunks',
+                storage_backend: 'postgresql',
                 dtb_pull_configured: false,
                 b_table_count: 0,
                 git_head: null,

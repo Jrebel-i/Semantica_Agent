@@ -8,7 +8,6 @@ from semantica_agent.core.envelope import PaginatedData
 
 
 class BuildInput(BaseModel):
-    promote_shadow_release: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
     mode: Literal["full", "incremental"]
     trigger_reason: str = Field(min_length=1, max_length=200)
@@ -17,7 +16,7 @@ class BuildInput(BaseModel):
 class BuildItem(BaseModel):
     document_mode: Literal["bootstrap", "continuous", "frozen"] | None = None
     online_recall: bool | None = None
-    storage_backend: Literal["legacy", "postgresql"] | None = None
+    storage_backend: Literal["postgresql"]
     integrity: Literal["verified", "pending", "failed"] | None = None
     job_id: str
     mode: str
@@ -78,7 +77,7 @@ class BuildPage(PaginatedData[BuildItem]):
 class ReleaseSummary(BaseModel):
     document_mode: str = "bootstrap"
     online_recall: bool = True
-    storage_backend: Literal["legacy", "postgresql"] | None = None
+    storage_backend: Literal["postgresql"]
     integrity: Literal["verified", "pending", "failed"] | None = None
     reused_chunks: int | None = None
     release_id: str

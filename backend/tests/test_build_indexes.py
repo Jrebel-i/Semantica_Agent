@@ -9,23 +9,11 @@ from sqlalchemy.orm import Session
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_db_engine
 from semantica_agent.modules.builds.indexes import index_config, open_indexes, open_reader
-from semantica_agent.modules.projects.models import Project, ProjectStoreRecord
-from semantica_agent.modules.projects.provisioner import DatabaseBackedStorageProvisioner
+from semantica_agent.modules.projects.models import Project
 
 
 def provision(engine, name):
-    project = Project(
-        project_id=name,
-        neo4j_db=f"sda_{name}",
-        milvus_collection=f"sda_{name}_chunks",
-        owner_token=uuid4().hex,
-    )
-    stores = DatabaseBackedStorageProvisioner(engine)
-    stores.provision_graph_db(project.neo4j_db, project_id=name, owner_token=project.owner_token)
-    stores.provision_vector_collection(
-        project.milvus_collection, project_id=name, owner_token=project.owner_token
-    )
-    return project
+    return Project(project_id=name, storage_backend="postgresql")
 
 
 @pytest.fixture
@@ -75,24 +63,29 @@ def test_wrong_content_and_corrupt_vector_cannot_publish(setup):
     target.verify(version, [], chunks)
     with pytest.raises(ValueError):
         target.verify(version, [], [{"id": "one", "text": "另一口径"}])
-    with Session(engine) as session:
-        row = session.get(
-            ProjectStoreRecord, ("vector_collection", project.milvus_collection, version)
+
+    data = target.stores.get("vectors", version)
+    data["rows"][0]["vector"][0] += 0.5
+    from sqlalchemy import text
+
+    with engine.begin() as db:
+        db.execute(
+            text(
+                "UPDATE fixture_indexes SET payload=:payload "
+                "WHERE version=:version AND kind='vectors'"
+            ),
+            dict(payload=json.dumps(data), version=version),
         )
-        data = json.loads(row.payload_json)
-        data["rows"][0]["vector"][0] += 0.5
-        row.payload_json = json.dumps(data)
-        session.commit()
     with pytest.raises(ValueError):
         target.verify(version, [], chunks)
 
 
-def test_drift_and_wrong_ownership_block_open(setup):
+def test_drift_and_wrong_backend_block_open(setup):
     config = index_config(*setup)
     with pytest.raises(ValueError):
         open_indexes(*setup, {**config, "model": "changed"})
-    setup[2].owner_token = uuid4().hex
-    with pytest.raises(AppError):
+    setup[2].storage_backend = "legacy"
+    with pytest.raises(ValueError):
         open_indexes(*setup, config)
 
 
@@ -116,6 +109,14 @@ def test_platform_services_pinned_and_allowed_before_resolving_secrets(setup, mo
         for row in _ensure_default_infra_services(session, ts=datetime.now(UTC)):
             row.endpoint = f"https://{row.service_id}.invalid"
         session.commit()
+
+    from semantica_agent.modules.operations.models import InfraService
+
+    with Session(engine) as db, db.begin():
+        db.get(InfraService, "embedding").params_json = json.dumps(
+            dict(model="test", model_version="v1", dim=3, batch_size=4)
+        )
+    settings.app_env = "staging"
     calls = []
 
     def fake_resolve(*args, **kwargs):
@@ -127,31 +128,26 @@ def test_platform_services_pinned_and_allowed_before_resolving_secrets(setup, mo
     monkeypatch.setattr(indexes, "resolve_credential_secret", fake_resolve)
     config = index_config(*setup)
     assert ".invalid" not in json.dumps(config)
-    assert config["services"] == {"neo4j": 1, "milvus": 1, "embedding": 1}
-    open_indexes(*setup, config)
-    assert sorted(calls) == ["infra:embedding", "infra:milvus", "infra:neo4j"]
-    calls.clear()
-    from semantica_agent.modules.operations.models import InfraService
 
-    with Session(engine) as session:
-        session.delete(session.get(InfraService, "embedding"))
-        session.commit()
-    indexes.open_reader(*setup, config)
-    assert sorted(calls) == ["infra:milvus", "infra:neo4j"]
+    assert config["services"] == {"embedding": 1}
+    indexes.open_embedder(*setup, config)
+    assert calls == ["infra:embedding"]
     calls.clear()
-    with pytest.raises(ValueError):
-        open_indexes(*setup, config)
     settings.infra_allowed_host_patterns = "restricted.invalid"
     with pytest.raises(AppError):
-        indexes.open_reader(*setup, config)
+        indexes.open_embedder(*setup, config)
     assert calls == []
+    with Session(engine) as session, session.begin():
+        session.delete(session.get(InfraService, "embedding"))
+    with pytest.raises(ValueError):
+        indexes.open_embedder(*setup, config)
 
 
 def test_pg_embedding_rejects_service_reporting_a_different_model_revision(monkeypatch):
-    from semantica_agent.modules.builds.index_http import RemoteStores
+    from semantica_agent.modules.builds.index_http import ModelClient
 
     config = {"backend": "postgresql", "model": "fixture", "model_version": "stable"}
-    service = RemoteStores(Project(), config, {}, {})
+    service = ModelClient(config, {}, {})
     response = {"model_version": "other", "data": [{"index": 0, "embedding": [1, 2]}]}
     monkeypatch.setattr(service, "_post", lambda *args: response)
     with pytest.raises(ValueError, match="revision"):

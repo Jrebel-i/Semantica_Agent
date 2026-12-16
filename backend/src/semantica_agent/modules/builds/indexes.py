@@ -6,10 +6,11 @@ import re
 import struct
 from itertools import batched
 
-from sqlalchemy import Engine, select
+from sqlalchemy import Engine, select, text
 from sqlalchemy.orm import Session
 
 from semantica_agent.config import Settings
+from semantica_agent.core.errors import AppError
 from semantica_agent.modules.credentials.usecases import resolve_credential_secret
 from semantica_agent.modules.operations.embedding import embedding_config
 from semantica_agent.modules.operations.models import InfraService
@@ -18,90 +19,73 @@ from semantica_agent.modules.operations.usecases import (
     validate_infra_endpoint,
 )
 from semantica_agent.modules.projects.models import Project
-from semantica_agent.modules.projects.provisioner import (
-    DatabaseBackedStorageProvisioner,
-    StoreKind,
-    legacy_store_names,
-)
 
-_SERVICES = ("embedding", "neo4j", "milvus")
+from .index_http import ModelClient
+from .local_fixture import fixture_config
 
 
-def _configuration(
-    settings: Settings,
-    engine: Engine,
-    project: Project,
-    *,
-    reading: bool = False,
-    pg: bool | None = None,
-):
-    if pg is None:
-        pg = project.storage_backend == "postgresql"
-    names = ("embedding",) if pg else ("neo4j", "milvus") if reading else _SERVICES
-    pilot = settings.legacy_test_project_id
-    if not pg and (
-        not re.fullmatch("[a-z][a-z0-9_]{1,31}", project.project_id)
-        or (pilot and (settings.app_env != "test" or project.project_id != pilot))
-        or (project.neo4j_db, project.milvus_collection)
-        != legacy_store_names(settings, project.project_id)
-    ):
-        raise ValueError("Invalid project index binding")
+def _configuration(settings: Settings, engine: Engine, project: Project):
+    if project.storage_backend != "postgresql":
+        raise ValueError("Unsupported project storage")
+    if engine.dialect.name == "sqlite" and settings.app_env in {"development", "test"}:
+        return fixture_config(), None
     with Session(engine) as session:
-        services = {
-            row.service_id: row
-            for row in session.scalars(
-                select(InfraService).where(InfraService.service_id.in_(names))
-            )
-        }
-    versions = {key: row.version for key, row in services.items()}
-    if (
-        not pg
-        and not pilot
-        and settings.app_env in {"development", "test"}
-        and engine.dialect.name == "sqlite"
-        and not any(row.endpoint for row in services.values())
-    ):
-        return {"backend": "local", "model": "local-sha256-v1", "dim": 32, "services": {}}, {}
-    if pg and (reading or "embedding" not in services or not services["embedding"].endpoint):
-        raise ValueError("PostgreSQL builds require an embedding service")
-    if any(key not in services or not services[key].endpoint for key in names):
-        raise ValueError("Project index services are not configured")
-    for key, row in services.items():
-        if pilot and settings.legacy_test_endpoints.get(key) != row.endpoint:
-            raise ValueError("Unexpected legacy pilot endpoint")
-        validate_infra_endpoint(key, row.endpoint, settings)
-    if reading:
-        return {"backend": "remote", "services": versions}, services
-    params = json.loads(services["embedding"].params_json)
-    if not isinstance(params, dict):
-        raise ValueError("Invalid embedding settings")
-    return embedding_config(params, versions, pg=pg), services
+        service = session.get(InfraService, "embedding")
+        if not service or not service.endpoint:
+            raise ValueError("PostgreSQL builds require an embedding service")
+        validate_infra_endpoint("embedding", service.endpoint, settings)
+        params = json.loads(service.params_json)
+        if not isinstance(params, dict):
+            raise ValueError("Invalid embedding settings")
+        return embedding_config(params, {"embedding": service.version}), service
 
 
 def index_config(settings: Settings, engine: Engine, project: Project) -> dict:
     return _configuration(settings, engine, project)[0]
 
 
-def pg_config(settings, engine, project):
-    return _configuration(settings, engine, project, pg=True)[0]
+def lock_versions(session, config):
+    versions = config["services"]
+
+    if versions:
+        services = session.scalars(
+            select(InfraService)
+            .where(InfraService.service_id.in_(versions))
+            .order_by(InfraService.service_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if {row.service_id: row.version for row in services} != versions:
+            raise AppError(status_code=409, code="BUILD_CONFIG_CHANGED", message="索引配置已变化")
 
 
 class LocalStores:
-    """SQLite development fixture using the project provisioner's two separate stores."""
+    """SQLite fixture only. Production candidates always live in the PG search schema."""
 
-    def __init__(self, stores: DatabaseBackedStorageProvisioner, project: Project):
-        self.stores = stores
-        self.names = {"graph_db": project.neo4j_db, "vector_collection": project.milvus_collection}
+    def __init__(self, engine, project_id):
+        self.engine = engine
+        self.project_id = project_id
 
-    def put(self, kind: StoreKind, version: str, payload: dict):
-        self.stores.put_record(
-            store_kind=kind, resource_name=self.names[kind], record_key=version, payload=payload
-        )
+    def put(self, kind: str, version: str, payload: dict):
+        with self.engine.begin() as db:
+            db.execute(
+                text(
+                    "INSERT INTO fixture_indexes(project_id,version,kind,payload)"
+                    " VALUES (:pid,:version,:kind,:payload)"
+                ),
+                dict(pid=self.project_id, version=version, kind=kind, payload=json.dumps(payload)),
+            )
 
-    def get(self, kind: StoreKind, version: str):
-        return self.stores.get_record(
-            store_kind=kind, resource_name=self.names[kind], record_key=version
-        )
+    def get(self, kind: str, version: str):
+        with self.engine.connect() as db:
+            data = db.scalar(
+                text(
+                    "SELECT payload FROM fixture_indexes "
+                    "WHERE project_id=:pid AND version=:version AND kind=:kind"
+                ),
+                dict(pid=self.project_id, version=version, kind=kind),
+            )
+            return json.loads(data) if data else None
 
     def embed(self, texts: list[str]):
         return [[(b - 128) / 128 for b in hashlib.sha256(text.encode()).digest()] for text in texts]
@@ -127,7 +111,6 @@ def _digest(version: str, config: dict, rows: list[dict]) -> str:
                 )
             ):
                 raise ValueError("Invalid embedding")
-            # Milvus persists float32; compare the same precision on readback.
             fmt = f"<{len(vector)}f"
             packed = struct.pack(fmt, *vector)
             if not any(struct.unpack(fmt, packed)):
@@ -145,7 +128,7 @@ class IndexReader:
         self.stores = stores
         self.config = config
 
-    def _records(self, kind: StoreKind, version: str) -> list[dict]:
+    def _records(self, kind: str, version: str) -> list[dict]:
         _check_version(version)
         payload = self.stores.get(kind, version)
         if payload is None or payload == {"digest": None, "rows": []}:
@@ -155,18 +138,18 @@ class IndexReader:
         return payload["rows"]
 
     def read_graph(self, version: str) -> list[dict]:
-        return [row["source"] for row in self._records("graph_db", version)]
+        return [row["source"] for row in self._records("graph", version)]
 
     def verified_vectors(
         self, version: str, graph: list[dict], chunks: list[dict]
     ) -> dict[str, list[float]]:
-        records = self._records("vector_collection", version)
+        records = self._records("vectors", version)
         if self.read_graph(version) != graph or [r["source"] for r in records] != chunks:
             raise ValueError("Search index does not match release")
         return {r["source"]["id"]: r["vector"] for r in records}
 
     def read_vectors(self, version: str) -> list[dict]:
-        return [row["source"] for row in self._records("vector_collection", version)]
+        return [row["source"] for row in self._records("vectors", version)]
 
     def verify(self, version: str, graph: list[dict], chunks: list[dict]):
         if self.read_graph(version) != graph or self.read_vectors(version) != chunks:
@@ -178,21 +161,19 @@ class Indexes(IndexReader):
         """Build a standalone vector index from the worker's verified, compatible base."""
         if version == base_version:
             raise ValueError("Cannot overwrite the base index")
-        base = self._records("vector_collection", base_version)
+        base = self._records("vectors", base_version)
         by_id = {record["source"]["id"]: record for record in base}
         if len(by_id) != len(base):
             raise ValueError("Duplicate base identifier")
-        return self._write("vector_collection", version, rows, by_id)
+        return self._write("vectors", version, rows, by_id)
 
-    def _write(
-        self, kind: StoreKind, version: str, rows: list[dict], base: dict | None = None
-    ) -> int:
+    def _write(self, kind: str, version: str, rows: list[dict], base: dict | None = None) -> int:
         _check_version(version)
         if len({row["id"] for row in rows}) != len(rows):
             raise ValueError("Duplicate index identifier")
         records = [{"source": row} for row in rows]
         reused = 0
-        if kind == "vector_collection":
+        if kind == "vectors":
             if base:
                 for record in records:
                     source = record["source"]
@@ -212,75 +193,57 @@ class Indexes(IndexReader):
         return reused
 
     def write_graph(self, version: str, rows: list[dict]):
-        self._write("graph_db", version, rows)
+        self._write("graph", version, rows)
 
     def write_vectors(self, version: str, rows: list[dict]):
-        self._write("vector_collection", version, rows)
-
-
-def _open(settings: Settings, engine: Engine, project: Project, config: dict, *, reading: bool):
-    pg = config["backend"] == "postgresql"
-    current, services = _configuration(settings, engine, project, reading=reading, pg=pg)
-    expected = config
-    if reading and config["backend"] == "remote":
-        expected = {
-            "backend": "remote",
-            "services": {key: config["services"][key] for key in ("neo4j", "milvus")},
-        }
-    # Lexical tokenization does not change the embedding service or its input.
-    if pg and config.get("tokenizer_version") == "identifiers-v1":
-        expected = dict(config, tokenizer_version=current["tokenizer_version"])
-    if expected != current:
-        raise ValueError("Index configuration changed")
-    if config["backend"] != "postgresql":
-        provisioner = DatabaseBackedStorageProvisioner(engine)
-        provisioner.verify_ownership(
-            neo4j_db=project.neo4j_db,
-            milvus_collection=project.milvus_collection,
-            project_id=project.project_id,
-            owner_token=project.owner_token,
-        )
-    if services:
-        from .index_http import RemoteStores
-
-        secrets = {
-            name: resolve_credential_secret(
-                engine,
-                settings,
-                owner_type="platform",
-                owner_id=f"infra:{name}",
-                purpose=PURPOSE_PLATFORM_INFRA_SECRET,
-            ).secret
-            for name in services
-        }
-        # A rotated credential must never be sent to a stale endpoint.
-        if _configuration(settings, engine, project, reading=reading, pg=pg)[0] != current:
-            raise ValueError("Index configuration changed")
-        return RemoteStores(project, config, services, secrets)
-    if config["backend"] == "postgresql":
-        raise ValueError("Embedding service unavailable")
-    return LocalStores(provisioner, project)
+        self._write("vectors", version, rows)
 
 
 def open_embedder(settings: Settings, engine: Engine, project: Project, config: dict):
-    if config["backend"] != "postgresql":
+    current, service = _configuration(settings, engine, project)
+    if not service or config["backend"] != "postgresql":
         raise ValueError("Expected PostgreSQL index configuration")
-    return _open(settings, engine, project, config, reading=False).embed
+    expected = config
+    # Lexical tokenization does not change the embedding service or its input.
+    if config.get("tokenizer_version") == "identifiers-v1":
+        expected = dict(config, tokenizer_version=current["tokenizer_version"])
+    if expected != current:
+        raise ValueError("Index configuration changed")
+
+    secret = resolve_credential_secret(
+        engine,
+        settings,
+        owner_type="platform",
+        owner_id="infra:embedding",
+        purpose=PURPOSE_PLATFORM_INFRA_SECRET,
+    ).secret
+    if index_config(settings, engine, project) != current:
+        raise ValueError("Index configuration changed")
+    return ModelClient(config, {"embedding": service}, {"embedding": secret}).embed
+
+
+def _fixture(settings, engine, project, config):
+    if (
+        engine.dialect.name != "sqlite"
+        or config["backend"] != "local"
+        or index_config(settings, engine, project) != config
+    ):
+        raise ValueError("Invalid SQLite fixture configuration")
+    return LocalStores(engine, project.project_id)
 
 
 def open_indexes(settings: Settings, engine: Engine, project: Project, config: dict) -> Indexes:
-    return Indexes(_open(settings, engine, project, config, reading=False), config)
+    return Indexes(_fixture(settings, engine, project, config), config)
 
 
 def open_reader(settings: Settings, engine: Engine, project: Project, config: dict) -> IndexReader:
     """Read a pinned release without requiring its embedding service to remain active."""
-    return IndexReader(_open(settings, engine, project, config, reading=True), config)
+    return IndexReader(_fixture(settings, engine, project, config), config)
 
 
 def verify_published(
     engine, settings, project, user_id, version, inputs, permission="builds:manage", *, search=False
 ):
-    """Use the backend frozen by this release even while a second copy is being built."""
     if inputs["index_config"]["backend"] == "postgresql":
         from .pg_store import verify_release
 

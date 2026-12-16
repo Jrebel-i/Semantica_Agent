@@ -116,9 +116,6 @@ def _publish(engine: Engine, job: ClaimedJob, version: str, inputs: dict, settin
                 raise AppError(
                     status_code=409, code="JOIN_REPORT_INVALID", message="关联证明失效，请重新构建"
                 )
-        from .cutover import promoting
-
-        switching = promoting(session, settings, build, actor)
         transition = _transition(session, project, build, job, actor)
         policy = inputs.get("a_policy", {})
         if (build.document_mode, build.online_recall) != (
@@ -128,12 +125,9 @@ def _publish(engine: Engine, job: ClaimedJob, version: str, inputs: dict, settin
             raise AppError(
                 status_code=409, code="BUILD_INPUT_CHANGED", message="文档治理策略已变化"
             )
-        from .cutover import lock_versions
+        from .indexes import lock_versions
 
-        configs = [inputs["index_config"]]
-        if switching:
-            configs.append(baseline(session, pid, build.base_release)["index_config"])
-        lock_versions(session, *configs)
+        lock_versions(session, inputs["index_config"])
         _fence(
             session,
             job,
@@ -154,7 +148,7 @@ def _publish(engine: Engine, job: ClaimedJob, version: str, inputs: dict, settin
         build.published_digest = job.input_version
         build.stage = "published"
         session.flush()
-        if inputs["index_config"]["backend"] == "postgresql" or "pg_shadow" in inputs:
+        if inputs["index_config"]["backend"] == "postgresql":
             from .pg_store import publish
 
             publish(session, job, version, inputs)
@@ -164,9 +158,7 @@ def _publish(engine: Engine, job: ClaimedJob, version: str, inputs: dict, settin
         complete_covered(session, build)
         _record_audit(
             session,
-            action="backend_promoted"
-            if switching
-            else ("zone_a_policy_published" if transition else "build_published"),
+            action="zone_a_policy_published" if transition else "build_published",
             outcome="success",
             request_id=job.job_id,
             actor_user_id=actor.user.user_id,
@@ -197,9 +189,6 @@ def _check_inputs(session, settings, engine, project, job):
         raise AppError(status_code=409, code="BUILD_BASE_CHANGED", message="生效基准已变化")
     actor = resolve_job_actor(session, user_id=job.user_id, job_id=job.job_id)
     transition = _transition(session, project, build, job, actor)
-    from .cutover import promoting
-
-    switching = promoting(session, settings, build, actor)
     manifest, delta = compile_manifest(
         session,
         settings,
@@ -209,7 +198,6 @@ def _check_inputs(session, settings, engine, project, job):
         build.mode,
         transition,
         job.user_id,
-        promote=switching,
     )
     if (
         (delta and delta["gate"] == "blocked")
@@ -218,7 +206,6 @@ def _check_inputs(session, settings, engine, project, job):
         or (settings.build_strict_isolation and json.loads(manifest)["quarantine"])
     ):
         raise AppError(status_code=409, code="BUILD_INPUT_CHANGED", message="构建输入已变更")
-    return switching
 
 
 def execute_build(engine: Engine, settings: Settings, job: ClaimedJob) -> JobExecutionOutcome:
@@ -236,17 +223,13 @@ def execute_build(engine: Engine, settings: Settings, job: ClaimedJob) -> JobExe
                     or digest(build.manifest) != job.input_version
                 ):
                     raise ValueError("Invalid build input")
-                switching = _check_inputs(session, settings, engine, project, job)
+                _check_inputs(session, settings, engine, project, job)
                 inputs = json.loads(build.manifest)
                 previous = (
                     baseline(session, job.project_id, build.base_release)
                     if build.mode == "incremental"
                     else None
                 )
-            if switching:
-                from .cutover import verify_pair
-
-                verify_pair(engine, settings, project, job.user_id, build.base_release)
             if inputs["index_config"]["backend"] == "postgresql":
                 _execute_pg(
                     engine, settings, job, version, project, inputs, previous, build.base_release
@@ -265,14 +248,9 @@ def execute_build(engine: Engine, settings: Settings, job: ClaimedJob) -> JobExe
                 reused = 0
             _progress(engine, job, "verify", reused)
             stores.verify(version, inputs["graph"], inputs["chunks"])
-            if "pg_shadow" in inputs:
-                _execute_pg(
-                    engine, settings, job, version, project, inputs, previous, build.base_release
-                )
-                return JobExecutionOutcome(status="succeeded", result={"release_id": version})
             with create_session_factory(engine)() as session:
                 project = project_for(session, job.project_id, actor, write=True)
-                switching = _check_inputs(session, settings, engine, project, job)
+                _check_inputs(session, settings, engine, project, job)
             _publish(engine, job, version, inputs, settings)
         return JobExecutionOutcome(status="succeeded", result={"release_id": version})
     except AppError as exc:
@@ -304,9 +282,7 @@ def _execute_pg(engine, settings, job, version, project, inputs, previous, base_
         ) or builder.dialect.name != "postgresql":
             raise ValueError("Builder must target the application database")
         _progress(engine, job, "graph")
-        embed = open_embedder(
-            settings, engine, project, inputs.get("pg_shadow", inputs["index_config"])
-        )
+        embed = open_embedder(settings, engine, project, inputs["index_config"])
         _progress(engine, job, "vectors")
         reused = write_candidate(builder, job, version, inputs, embed)
         _progress(engine, job, "verify", reused)

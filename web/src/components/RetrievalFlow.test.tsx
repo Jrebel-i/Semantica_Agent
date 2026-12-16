@@ -10,11 +10,11 @@ const created = '2026-12-15T02:00:00Z';
 function view(id = 'kb', allowed = true,
   type: ProjectItem['type'] = 'knowledge_only') {
   const project: ProjectItem = {
-    storage_backend: 'legacy',
+    storage_backend: 'postgresql',
     project_id: id, type, name: id, status: 'active', description: '', b_table_count: 0,
     created_at_utc: created, updated_at_utc: created, dtb_pull_configured: false,
-    git_repo_url: '', members_version: 1, milvus_collection: '', neo4j_db: '',
-    provision_state: { graph_db: 'done', vector_collection: 'done' },
+    git_repo_url: '', members_version: 1,
+    provision_state: { postgresql: 'done' },
   };
   return (
     <MemoryRouter>
@@ -43,9 +43,9 @@ afterEach(() => {
 
 function results(hits: components['schemas']['SearchHit'][] = [], degraded: string[] = [],
   release_id = '1234567890abcdef1234567890abcdef',
-  metadata?: Pick<components['schemas']['DebugResults'], 'storage_backend' | 'channels'>) {
+  channels = ['exact', 'lexical', 'vector', 'c_graph', 'dim_values']) {
   return Response.json({ code: 'OK', message: 'OK', request_id: 'req_search',
-    data: { release_id, hits, degraded, ...metadata } });
+    data: { release_id, hits, degraded, storage_backend: 'postgresql', channels } });
 }
 
 it('requires project debug permission and searches knowledge sources without B', async () => {
@@ -83,7 +83,7 @@ const metric: components['schemas']['SearchHit'] = {
 const doc: components['schemas']['SearchHit'] = {
   ...metric, zone: 'A', kind: 'document', title: '退款通知', ref: 'refund#L3',
   source: 'refund.md:3', snippet: '退款以到账日为准', reasons: [], supplemental: true,
-  paths: ['净销售额 → 退款通知'], scores: { neo4j_bm25: 1 }, ranks: { neo4j_bm25: 1 },
+  paths: ['净销售额 → 退款通知'], scores: { lexical: 1 }, ranks: { lexical: 1 },
 };
 
 async function submit(user: ReturnType<typeof userEvent.setup>) {
@@ -109,7 +109,7 @@ it('explains quarantined metrics and opens supplemental evidence using the origi
   expect(within(second).getByText(/有效绑定/)).toBeVisible();
   expect(screen.getAllByText(/直接命中/)).toHaveLength(2);
   expect(screen.getByText(/补充出处/)).toBeVisible();
-  expect(screen.getByText('实际后端 · 未提供')).toBeVisible();
+  expect(screen.getByText('实际后端 · PostgreSQL')).toBeVisible();
   const supplement = within(screen.getAllByRole('article')[2]);
   await user.click(supplement.getByText('检索路径与得分'));
   expect(supplement.getByText('全文关键词 · 1 · 第 1 名')).toBeVisible();
@@ -210,19 +210,20 @@ it('rejects late evidence for a previous release even when a new search returns 
   expect(screen.queryByText('旧版原文')).toBeNull();
 });
 
-const pg = { storage_backend: 'postgresql' as const, channels: ['exact', 'lexical', 'vector'] };
 const pgHit = {
   ...metric, scores: { exact: 1, lexical: 0.7, vector: 0.86 },
   ranks: { exact: 1, lexical: 3, vector: 2 },
 };
 
 it('reports the actual backend, executed channels and per-channel scores independently of form selections', async () => {
-  const fetch = vi.fn().mockResolvedValueOnce(results([pgHit], ['重排超时，已保留初排'], undefined, pg));
+  const fetch = vi.fn().mockResolvedValueOnce(results([pgHit], ['重排超时，已保留初排'], undefined, ["exact", "lexical", "vector"]));
   vi.stubGlobal('fetch', fetch);
   const user = userEvent.setup();
   render(view());
   await submit(user);
   expect(await screen.findByText('实际后端 · PostgreSQL')).toBeVisible();
+  expect(screen.queryByRole('combobox', { name: '检索后端' })).toBeNull();
+  expect(screen.queryByRole('button', { name: /同版检索/ })).toBeNull();
   expect(screen.getByText('实际通道 · 精确术语、全文关键词、语义向量')).toBeVisible();
   expect(screen.getByRole('status')).toHaveTextContent('重排超时，已保留初排');
   await user.click(screen.getByText('检索路径与得分'));
@@ -231,82 +232,19 @@ it('reports the actual backend, executed channels and per-channel scores indepen
   expect(screen.getByText('语义向量 · 0.86 · 第 2 名')).toBeVisible();
 });
 
-const legacy = { storage_backend: 'legacy' as const, channels: ['neo4j_bm25', 'milvus_vector'] };
-
-it('repeats the original query on the other backend at the same release after edits', async () => {
-  const fetch = vi.fn().mockResolvedValueOnce(results([pgHit], [], undefined, pg))
-    .mockResolvedValueOnce(results([], [], undefined, legacy));
-  vi.stubGlobal('fetch', fetch);
-  const user = userEvent.setup();
-  render(view());
-  const backend = screen.getByLabelText('检索后端');
-  expect(backend).toHaveValue('');
-  await user.selectOptions(backend, 'postgresql');
-  await submit(user);
-  const original = JSON.parse(fetch.mock.calls[0][1].body);
-  expect(original.backend).toBe('postgresql');
-  await user.type(screen.getByLabelText('检索内容'), '改动');
-  await user.click(screen.getByLabelText('语义向量'));
-  await user.click(screen.getByRole('button', { name: '同版检索 · Neo4j + Milvus' }));
-  expect(JSON.parse(fetch.mock.calls[1][1].body)).toEqual({
-    ...original, backend: 'legacy', release_id: '1234567890abcdef1234567890abcdef',
-  });
-  expect(await screen.findByText('实际后端 · Neo4j + Milvus')).toBeVisible();
-  expect(screen.getByText('实际通道 · 全文关键词、语义向量')).toBeVisible();
-  expect(screen.getByText(/未命中/)).toBeVisible();
-  expect(screen.getByRole('button', { name: '同版检索 · PostgreSQL' })).toBeEnabled();
-});
-
-it.each([pg, legacy])('pins evidence to the returned backend and rejects a mismatch ($storage_backend)', async metadata => {
-  const fetch = vi.fn().mockResolvedValueOnce(results([pgHit], [], undefined, pg))
-    .mockResolvedValueOnce(results([{ ...pgHit, evidence: '销售额定义原文' }], [], undefined, metadata));
+it('rejects evidence for the wrong release', async () => {
+  const fetch = vi.fn().mockResolvedValueOnce(results([pgHit]))
+    .mockResolvedValueOnce(results([{ ...pgHit, evidence: '销售额定义原文' }], [], 'abcdef1234567890abcdef1234567890'));
   vi.stubGlobal('fetch', fetch);
   const user = userEvent.setup();
   render(view());
   await submit(user);
-  await user.selectOptions(screen.getByLabelText('检索后端'), 'legacy');
   await user.click(await screen.findByRole('button', { name: /查看来源/ }));
   expect(JSON.parse(fetch.mock.calls[1][1].body)).toMatchObject({
-    backend: 'postgresql', release_id: '1234567890abcdef1234567890abcdef', evidence_ref: 'metric:net',
+    release_id: '1234567890abcdef1234567890abcdef', evidence_ref: 'metric:net',
   });
-  if (metadata.storage_backend === 'postgresql') {
-    expect(await screen.findByText('销售额定义原文')).toBeVisible();
-  } else {
-    expect(await screen.findByRole('alert')).toHaveTextContent('无法核对发布版本或检索后端');
-    expect(screen.queryByText('销售额定义原文')).toBeNull();
-  }
-});
-
-it('distinguishes an unavailable backend copy from empty results without switching back silently', async () => {
-  const fetch = vi.fn().mockResolvedValueOnce(results([pgHit], [], undefined, pg))
-    .mockResolvedValueOnce(Response.json({
-      code: 'RELEASE_BACKEND_UNAVAILABLE', message: 'unavailable', request_id: 'req_debug', data: null,
-    }, { status: 409 }));
-  vi.stubGlobal('fetch', fetch);
-  const user = userEvent.setup();
-  render(view());
-  await submit(user);
-  await user.click(await screen.findByRole('button', { name: /同版检索/ }));
-  expect(await screen.findByRole('alert')).toHaveTextContent('该发布在所选后端没有可用副本');
-  expect(screen.queryByText(/未命中|净销售额/)).toBeNull();
-  expect(fetch).toHaveBeenCalledTimes(2);
-});
-
-it('retries an expired comparison on the current release while keeping the chosen backend', async () => {
-  const fetch = vi.fn().mockResolvedValueOnce(results([pgHit], [], undefined, pg))
-    .mockResolvedValueOnce(failure(404))
-    .mockResolvedValueOnce(results([], [], 'abcdef1234567890abcdef1234567890', legacy));
-  vi.stubGlobal('fetch', fetch);
-  const user = userEvent.setup();
-  render(view());
-  await submit(user);
-  await user.click(await screen.findByRole('button', { name: /同版检索/ }));
-  expect(await screen.findByRole('alert')).toHaveTextContent('请按当前版本重新检索');
-  await user.click(screen.getByRole('button', { name: '重新检索' }));
-  expect(JSON.parse(fetch.mock.calls[2][1].body)).toEqual({
-    ...JSON.parse(fetch.mock.calls[0][1].body), backend: 'legacy',
-  });
-  expect(await screen.findByText('发布版本 · abcdef1234567890abcdef1234567890')).toBeVisible();
+  expect(await screen.findByRole('alert')).toHaveTextContent('无法核对发布版本');
+  expect(screen.queryByText('销售额定义原文')).toBeNull();
 });
 
 it('distinguishes three same-title documents by version and original lines when reading evidence', async () => {
@@ -320,9 +258,9 @@ it('distinguishes three same-title documents by version and original lines when 
     paths: index ? [documents[0][1] + ' → 有效订单 · 机票 · 运营订单 → ' + ref] : [],
     snippet: '# 订单口径\n有效订单需已出票且非测试单。' + rule + '\n详见规则。',
   }));
-  const fetch = vi.fn().mockResolvedValueOnce(results(hits, [], undefined, legacy));
+  const fetch = vi.fn().mockResolvedValueOnce(results(hits));
   for (const hit of hits) {
-    fetch.mockResolvedValueOnce(results([{ ...hit, evidence: hit.snippet }], [], undefined, legacy));
+    fetch.mockResolvedValueOnce(results([{ ...hit, evidence: hit.snippet }]));
   }
   vi.stubGlobal('fetch', fetch);
   const user = userEvent.setup();
@@ -338,7 +276,7 @@ it('distinguishes three same-title documents by version and original lines when 
     expect((await card.findByRole('status')).textContent).toBe(hits[index].snippet);
     expect(screen.getAllByRole('status')).toHaveLength(1);
     expect(JSON.parse(fetch.mock.calls[index + 1][1].body)).toMatchObject({
-      query: '初版', backend: 'legacy', release_id: '1234567890abcdef1234567890abcdef', evidence_ref: ref,
+      query: '初版', release_id: '1234567890abcdef1234567890abcdef', evidence_ref: ref,
     });
   }
 });

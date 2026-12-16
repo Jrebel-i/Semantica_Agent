@@ -34,6 +34,9 @@ def pin_release(
     permission: SearchPermission = "builds:manage",
 ) -> None:
     """Protect a rollback or holder registration through its transaction's commit."""
+    if session.get_bind().dialect.name == "sqlite":
+        # The SQLite fixture has no retention worker or candidate partitions.
+        return
     authorize_scope(
         session,
         user_id=user_id,

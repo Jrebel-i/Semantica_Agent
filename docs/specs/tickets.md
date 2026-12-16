@@ -31,7 +31,7 @@
 
 **规模化扩展**　#78 承接 #34。[#79](https://github.com/Jrebel-i/Semantica_Agent/issues/79) 与 #80 同受以下表中 15 项前置阻塞，主票的依赖不重复计数。#80 至 #85 顺序交付，由 #85 汇总 [L14](acceptance.md)。S15 保持独立。
 
-**[ADR 0002](../adr/0002-pg-hybrid-retrieval.md)**　#100–#109 为独立增量。已合入任务保留原交付与验收描述，包含 #22、#42、#45 的旧存储记录。现行要求见新任务和 L15。#48 等待 #102，#50 等待 #105，#62 等待 #106，#67 等待 #107，#69 等待 #108，#70 等待 #109。S15、S16 沿用原前置清单。
+**[ADR 0002](../adr/0002-pg-hybrid-retrieval.md)**　#100–#109 为独立增量。已合入任务保留原交付与验收描述，包含 #22、#42、#45 的旧存储记录。现行要求见新任务和 L15。#48 等待 #102，#50 等待 #105，#62 等待 #106，#67 等待 #107，#108 已取消，#70 等待 #109。S15、S16 沿用原前置清单。
 
 先用空库启动工作台（[#15](https://github.com/Jrebel-i/Semantica_Agent/issues/15)）。随后可并行处理请求状态（[#16](https://github.com/Jrebel-i/Semantica_Agent/issues/16)）、任务恢复（[#17](https://github.com/Jrebel-i/Semantica_Agent/issues/17)）和最小部署（[#18](https://github.com/Jrebel-i/Semantica_Agent/issues/18)）。S01–S14 由 [#70](https://github.com/Jrebel-i/Semantica_Agent/issues/70) 汇总同一候选版本的集群验收与回滚证据。S15 独立执行 L13，由 [#76](https://github.com/Jrebel-i/Semantica_Agent/issues/76) 汇总。
 
@@ -91,7 +91,7 @@
 | 52 | [#66](https://github.com/Jrebel-i/Semantica_Agent/issues/66) S13.4 查询审计台账并核对脱敏链路 | [S09.5](https://github.com/Jrebel-i/Semantica_Agent/issues/63) | 按请求追溯权限变更、执行和下载，验证授权归属并定位异常 |
 | 53 | [#67](https://github.com/Jrebel-i/Semantica_Agent/issues/67) S08.4 对齐 Web 与 CLI 的十项 MCP 工具 | [S09.2](https://github.com/Jrebel-i/Semantica_Agent/issues/52)、[S09.4](https://github.com/Jrebel-i/Semantica_Agent/issues/64)、[S04.5](https://github.com/Jrebel-i/Semantica_Agent/issues/107) | 在真实客户端验证全工具集的调用与限制，让不同入口遵循同一契约 |
 | 54 | [#68](https://github.com/Jrebel-i/Semantica_Agent/issues/68) S12.3 运行固定版本的评测并比较逐题结果 | [S12.2](https://github.com/Jrebel-i/Semantica_Agent/issues/60)、[S10.5](https://github.com/Jrebel-i/Semantica_Agent/issues/65) | 对比两次运行的召回、澄清和结果一致率，用可核查证据判断版本效果 |
-| 55 | [#69](https://github.com/Jrebel-i/Semantica_Agent/issues/69) S14.4 验证真实规模构建与故障恢复 | [S07.3](https://github.com/Jrebel-i/Semantica_Agent/issues/46)、[S10.5](https://github.com/Jrebel-i/Semantica_Agent/issues/65)、[S08.4](https://github.com/Jrebel-i/Semantica_Agent/issues/67)、[S14.6](https://github.com/Jrebel-i/Semantica_Agent/issues/108) | 在隔离集群执行并发、重启和完整版本回滚，掌握容量和恢复边界 |
+| 55 | [#69](https://github.com/Jrebel-i/Semantica_Agent/issues/69) S14.4 验证真实规模构建与故障恢复 | [S07.3](https://github.com/Jrebel-i/Semantica_Agent/issues/46)、[S10.5](https://github.com/Jrebel-i/Semantica_Agent/issues/65)、[S08.4](https://github.com/Jrebel-i/Semantica_Agent/issues/67) | 在隔离集群执行并发、重启和完整版本回滚，掌握容量和恢复边界 |
 | 56 | [#70](https://github.com/Jrebel-i/Semantica_Agent/issues/70) S14.5 完成候选版全链路验收和应用回滚 | [S14.4](https://github.com/Jrebel-i/Semantica_Agent/issues/69)、[S02.4](https://github.com/Jrebel-i/Semantica_Agent/issues/24)、[S06.4](https://github.com/Jrebel-i/Semantica_Agent/issues/44)、[S10.4](https://github.com/Jrebel-i/Semantica_Agent/issues/53)、[S10.6](https://github.com/Jrebel-i/Semantica_Agent/issues/54)、[S11.4](https://github.com/Jrebel-i/Semantica_Agent/issues/62)、[S12.3](https://github.com/Jrebel-i/Semantica_Agent/issues/68)、[S13.3](https://github.com/Jrebel-i/Semantica_Agent/issues/57)、[S13.4](https://github.com/Jrebel-i/Semantica_Agent/issues/66)、[S14.7](https://github.com/Jrebel-i/Semantica_Agent/issues/109) | 核对同一候选版本的全部链路并演练恢复，根据可复查的集群证据决定是否发布 |
 | 57 | [#72](https://github.com/Jrebel-i/Semantica_Agent/issues/72) S15.1 校验业务场景清单并定位引用错误 | [S06.1](https://github.com/Jrebel-i/Semantica_Agent/issues/27)、[S06.2](https://github.com/Jrebel-i/Semantica_Agent/issues/38)、[S06.3](https://github.com/Jrebel-i/Semantica_Agent/issues/36)、[S06.4](https://github.com/Jrebel-i/Semantica_Agent/issues/44)、[S07.1](https://github.com/Jrebel-i/Semantica_Agent/issues/42)、[S07.2](https://github.com/Jrebel-i/Semantica_Agent/issues/45)、[S07.3](https://github.com/Jrebel-i/Semantica_Agent/issues/46) | 校验 ADP 清单并在编辑器定位无效引用 |
 | 58 | [#73](https://github.com/Jrebel-i/Semantica_Agent/issues/73) S15.2 浏览业务场景并反查文档、概念与指标 | [S15.1](https://github.com/Jrebel-i/Semantica_Agent/issues/72) | 从场景逐级查看口径与出处并从指标反查所属场景 |
@@ -114,8 +114,8 @@
 | 75 | [#105](https://github.com/Jrebel-i/Semantica_Agent/issues/105) S06.6 按完整关联证明核准 JOIN 并阻止错误聚合 | [S05.3](https://github.com/Jrebel-i/Semantica_Agent/issues/37)、[S06.2](https://github.com/Jrebel-i/Semantica_Agent/issues/38)、[S06.5](https://github.com/Jrebel-i/Semantica_Agent/issues/104) | 在审批时核对关联方向、时间对齐与唯一性，避免重复计算金额 |
 | 76 | [#106](https://github.com/Jrebel-i/Semantica_Agent/issues/106) S11.6 按文件和语义依赖复核并发批准与 Git 提交 | [S06.3](https://github.com/Jrebel-i/Semantica_Agent/issues/36)、[S11.5](https://github.com/Jrebel-i/Semantica_Agent/issues/77)、[S06.5](https://github.com/Jrebel-i/Semantica_Agent/issues/104) | 让无关编辑可以依次提交，同时阻止已改变计算前提的旧批准 |
 | 77 | [#107](https://github.com/Jrebel-i/Semantica_Agent/issues/107) S04.5 按发布版本管理 A 区冷启动、持续治理与冻结归档 | [S04.3](https://github.com/Jrebel-i/Semantica_Agent/issues/39)、[S06.5](https://github.com/Jrebel-i/Semantica_Agent/issues/104)、[S07.4](https://github.com/Jrebel-i/Semantica_Agent/issues/101)、[S08.5](https://github.com/Jrebel-i/Semantica_Agent/issues/102) | 在不丢历史证据的前提下决定哪些文档参与问数和日常治理 |
-| 78 | [#108](https://github.com/Jrebel-i/Semantica_Agent/issues/108) S14.6 在隔离集群对照新旧检索并演练按项目切换 | [S14.2](https://github.com/Jrebel-i/Semantica_Agent/issues/20)、[S08.5](https://github.com/Jrebel-i/Semantica_Agent/issues/102)、[S13.5](https://github.com/Jrebel-i/Semantica_Agent/issues/103)、[S04.5](https://github.com/Jrebel-i/Semantica_Agent/issues/107) | 通过同一批金标和故障演练确认 PostgreSQL 能否接管检索 |
-| 79 | [#109](https://github.com/Jrebel-i/Semantica_Agent/issues/109) S14.7 在 PostgreSQL 验收后移除应用对旧双库的强依赖 | [S14.6](https://github.com/Jrebel-i/Semantica_Agent/issues/108)、[S14.4](https://github.com/Jrebel-i/Semantica_Agent/issues/69)、[S08.4](https://github.com/Jrebel-i/Semantica_Agent/issues/67)、[S11.6](https://github.com/Jrebel-i/Semantica_Agent/issues/106) | 从空库和旧环境升级后，仅依赖目标检索后端完成问数与回滚 |
+| 78 | [#108](https://github.com/Jrebel-i/Semantica_Agent/issues/108) S14.6 取消旧库试切 | — | 见 ADR 0002 |
+| 79 | [#109](https://github.com/Jrebel-i/Semantica_Agent/issues/109) S14.7 新项目仅使用 PostgreSQL 检索 | #100–#103 | 移除双库依赖，保留同库回滚 |
 
 ## 子任务验收标准
 
@@ -168,7 +168,7 @@
 
 - [ ] 验证 PostgreSQL 与检索扩展、Redis、LiteLLM、Embedding、Rerank、Langfuse 的独立配置。
 - [ ] 两项目强制 RLS 隔离与模型兼容性有实测记录，失败不得改用旧实例。
-- [ ] ADR 0002 · 在隔离 PostgreSQL 实测 vector、pg_trgm、RLS 角色和备份恢复条件。旧检索资源仅用于过渡对照，不把旧集群作为依赖。应用策略与切换验收交 #100、#108。
+- [ ] ADR 0002 · 在隔离 PostgreSQL 实测 vector、pg_trgm、RLS 角色和备份恢复条件。应用策略与单库验收交 #100、#109。
 
 ### 7. S14.3 交付只读快照与隔离会话的集群运行条件
 
@@ -602,7 +602,7 @@
 - [ ] 在隔离集群中变更映射、模拟字段漂移并回滚，核对增量与全量一致，记录受影响指标和恢复后的绑定版本。
 - [ ] 实测截断和影响未知时阻断，局部缺列时仅受损路径停用。比对增量与全量的实体、引用、隔离集与检索结果，记录重解析和向量重建数、耗时与资源峰值。
 - [ ] 在隔离 K8s 用同一批脱敏 Markdown 对照全量及增量的证据、依赖与引用。记录文档和切片规模、读取范围、检索耗时、资源峰值与回滚结果。
-- [ ] ADR 0002 · 承接 #108。在真实负载下测量 PG 构建与检索对事务任务的影响，核对缓存复用、资源峰值、GC、旧会话固定、撤权与回退。保留完整 L15 故障记录。
+- [ ] ADR 0002 · 在真实负载下测量 PG 构建与检索对事务任务的影响，核对缓存复用、资源峰值、GC、旧会话固定、撤权与回退。保留完整 L15 故障记录。
 
 ### 56. S14.5 完成候选版全链路验收和应用回滚
 
@@ -802,18 +802,13 @@
 - [ ] 从固定发布或获准引用精确解析版本与物理行。歧义不得猜最新版。区分归档、无匹配和来源不可用。兼容 #78 与 S16，授权后台补证不等于重跑文档迁移。
 - [ ] 按 ADR 0002、所属模块 A1–A4 和 L15 核对适用项。交付正反例测试和脱敏记录，运行 AGENTS.md 16,000 字节守护。接口改动同步 OpenAPI 和前端类型，前端改动运行组件、契约、类型检查与 pnpm build。区分本地验证与待集群实测。
 
-### 78. S14.6 在隔离集群对照新旧检索并演练按项目切换
+### 78. S14.6 取消旧库试切
+
+维护者于 2026-12-16 取消双库对照。新项目直接使用 PostgreSQL，保留同库版本回滚。
+
+### 79. S14.7 新项目仅使用 PostgreSQL 检索
 
 对应 ADR 0002 与 L15，核对 S14-A1 至 A4 的适用场景。
 
-- [ ] 本票只验收 L15 的隔离环境单项目试切，涵盖隔离、检索、归档、切换与回退。两侧使用同一组获准输入、模型及金标。分别验证存储替换和 A 区策略变化。登记指标门槛，记录语义召回、维值、歧义、历史引用、物理禁用、P95、发布、回滚与资源峰值，不预填性能结果。
-- [ ] 真实 PG 验证 RLS、跨项目读写、缓存隔离、模型升级和版本回收。授权远端 SSH 构建，项目级切换需核对候选完整、旧读者、租约和回退点。前端显示生效后端与实际发布。未通过保留旧轨，不销毁资源。
-- [ ] 按 ADR 0002、所属模块 A1–A4 和 L15 核对适用项。交付正反例测试和脱敏记录，运行 AGENTS.md 16,000 字节守护。接口改动同步 OpenAPI 和前端类型，前端改动运行组件、契约、类型检查与 pnpm build。区分本地验证与待集群实测。
-
-### 79. S14.7 在 PostgreSQL 验收后移除应用对旧双库的强依赖
-
-对应 ADR 0002 与 L15，核对 S14-A1 至 A4 的适用场景。
-
-- [ ] 补验 L15 的 JOIN 证明、并发审校、Web 与 CLI 一致性及负载恢复。仅在前述联验与 #108 对照通过、保留版本已迁移核验、历史引用可用、旧读者排空、备份恢复演练通过后移除应用的旧写入器、配置要求、探针和部署依赖。保留必要读兼容与可回退的上一应用制品。未达条件继续兼容。
-- [ ] 复测无 Neo4j/Milvus 的空环境、存量升级、重启、回滚、管理页、Web/CLI 和纯知识项目。同步应用说明、契约、部署模板、监控和测试。禁止删除旧集群、旧库、卷或凭据，实际资源销毁须独立授权。
+- [ ] 移除旧读写、配置、探针、部署依赖和前端选择。验证新库与仅含 PostgreSQL 项目的升级、拒绝非空旧存储、真实 RLS、重启和同库回滚。保留旧系统资源。L15 业务链路交 #70，规模负载交 #69。
 - [ ] 按 ADR 0002、所属模块 A1–A4 和 L15 核对适用项。交付正反例测试和脱敏记录，运行 AGENTS.md 16,000 字节守护。接口改动同步 OpenAPI 和前端类型，前端改动运行组件、契约、类型检查与 pnpm build。区分本地验证与待集群实测。

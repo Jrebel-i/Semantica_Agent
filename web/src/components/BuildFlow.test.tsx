@@ -10,6 +10,7 @@ import { WorkbenchView } from './WorkbenchView';
 type BuildItem = components['schemas']['BuildItem'];
 const created = '2026-12-15T02:00:00Z';
 const running: BuildItem = {
+  storage_backend: 'postgresql',
   job_id: 'job_a', mode: 'full', trigger_reason: '更新口径', status: 'running',
   stage: 'vectors', created_at: created, graph_count: 4, graph_total: 4, chunk_count: 2,
   chunk_total: 7, reused_chunks: 0, a_version: 'docs_a', b_version: null, c_commit: 'commit_a',
@@ -18,6 +19,7 @@ const running: BuildItem = {
 const published: BuildItem = {
   ...running, job_id: 'job_previous', status: 'succeeded', stage: 'published',
   chunk_count: 7, release_id: 'release_previous', c_commit: 'commit_previous',
+  storage_backend: 'postgresql', integrity: 'verified',
 };
 function response(data: unknown, status = 200, code = 'OK') {
   return Response.json({ code, request_id: 'req_build', message: code, data }, { status });
@@ -34,11 +36,11 @@ function page(items: BuildItem[] = [], current: BuildItem | null = null,
 function view(id = 'kb', status: ProjectItem['status'] = 'active', allowed = true,
   tab = 'pipeline', type: ProjectItem['type'] = 'knowledge_only', permissions = ['builds:manage']) {
   const project: ProjectItem = {
-    storage_backend: 'legacy',
+    storage_backend: 'postgresql',
     project_id: id, type, name: id, status, description: '', b_table_count: 0,
     created_at_utc: created, updated_at_utc: created, dtb_pull_configured: false,
-    git_repo_url: '', members_version: 1, milvus_collection: '', neo4j_db: '',
-    provision_state: { graph_db: 'done', vector_collection: 'done' },
+    git_repo_url: '', members_version: 1,
+    provision_state: { postgresql: 'done' },
   };
   return (
     <MemoryRouter>
@@ -297,11 +299,13 @@ const previous = { ...published, b_version: 'snapshot_previous' };
 const preview = {
   current: {
     document_mode: 'bootstrap', online_recall: true,
+    storage_backend: 'postgresql', integrity: 'verified',
     release_id: current.release_id, a_version: current.a_version, b_version: current.b_version,
     c_commit: current.c_commit, mapping_sha256: 'mapping_new', graph_version: 'graph_new', vector_version: 'vector_new',
   },
   target: {
     document_mode: 'bootstrap', online_recall: true,
+    storage_backend: 'postgresql', integrity: 'verified',
     release_id: 'release_previous', a_version: 'docs_a', b_version: 'snapshot_previous', c_commit: 'commit_previous',
     mapping_sha256: 'mapping_previous', graph_version: 'graph_previous', vector_version: 'vector_previous',
   },
@@ -397,18 +401,14 @@ it('keeps the confirmed rollback target visible when reloading history fails', a
 });
 
 it('reports storage, integrity and vector reuse per release, including a full build with zero reuse', async () => {
-  const pg: BuildItem = {
-    ...current, storage_backend: 'postgresql', integrity: 'verified', reused_chunks: 0,
-  };
-  const legacy: BuildItem = {
-    ...previous, storage_backend: 'legacy', integrity: 'verified', mode: 'incremental', reused_chunks: 6,
-  };
-  vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(page([legacy], pg)));
+  const full: BuildItem = { ...current, reused_chunks: 0 };
+  const incremental: BuildItem = { ...previous, mode: 'incremental', reused_chunks: 6 };
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(page([incremental], full)));
   render(view());
-  expect(await screen.findByText('检索后端 · PostgreSQL')).toBeVisible();
+  expect(await screen.findAllByText('检索后端 · PostgreSQL')).toHaveLength(2);
   expect(screen.getByText('复用向量 0')).toBeVisible();
   const oldBuild = screen.getByRole('article');
-  expect(oldBuild).toHaveTextContent('检索后端 · Neo4j + Milvus');
+  expect(oldBuild).toHaveTextContent('检索后端 · PostgreSQL');
   expect(oldBuild).toHaveTextContent('复用向量 6');
   expect(oldBuild).toHaveTextContent('完整性 · 已通过');
   await userEvent.click(screen.getByRole('button', { name: '增量构建' }));
@@ -416,15 +416,16 @@ it('reports storage, integrity and vector reuse per release, including a full bu
 });
 
 it.each([
-  ['verified', '已通过'],
-  ['pending', '待校验'],
-  ['failed', '校验失败'],
-  [undefined, '未记录'],
-] as const)('shows rollback checks for both releases and gates a %s PostgreSQL target', async (integrity, label) => {
-  const comparison: components['schemas']['RollbackPreview'] = {
+  ['verified', '已通过', 'postgresql'],
+  ['pending', '待校验', 'postgresql'],
+  ['failed', '校验失败', 'postgresql'],
+  [undefined, '未记录', 'postgresql'],
+  ['verified', '已通过', undefined],
+] as const)('checks rollback integrity %s (%s) for storage %s', async (integrity, label, storage_backend) => {
+  const comparison = {
     ...preview,
-    current: { ...preview.current, storage_backend: 'legacy', reused_chunks: 0, integrity: 'verified' },
-    target: { ...preview.target, storage_backend: 'postgresql', reused_chunks: 4, integrity },
+    current: { ...preview.current, reused_chunks: 0 },
+    target: { ...preview.target, storage_backend, reused_chunks: 4, integrity },
   };
   const fetch = vi.fn().mockResolvedValueOnce(page([previous], current))
     .mockResolvedValueOnce(response(comparison));
@@ -432,11 +433,12 @@ it.each([
   render(view('dw', 'active', true, 'pipeline', 'warehouse'));
   await userEvent.click(await screen.findByRole('button', { name: '对比并回滚' }));
   const dialog = await screen.findByRole('dialog');
-  expect(dialog).toHaveTextContent(/当前生效 · release_new.*Neo4j \+ Milvus.*复用向量 0.*完整性 · 已通过/);
-  expect(dialog).toHaveTextContent(/回滚目标 · release_previous.*PostgreSQL.*复用向量 4/);
+  expect(dialog).toHaveTextContent(/当前生效 · release_new.*PostgreSQL.*复用向量 0.*完整性 · 已通过/);
+  expect(dialog).toHaveTextContent(/回滚目标 · release_previous.*复用向量 4/);
+  expect(dialog).toHaveTextContent(new RegExp('回滚目标.*检索后端 · ' + (storage_backend ? 'PostgreSQL' : '未记录')));
   expect(dialog).toHaveTextContent(`完整性 · ${label}`);
   const confirm = screen.getByRole('button', { name: '确认回滚' });
-  if (integrity === 'verified') {
+  if (integrity === 'verified' && storage_backend) {
     expect(confirm).toBeEnabled();
   } else {
     expect(dialog).toHaveTextContent('回滚目标不可用');

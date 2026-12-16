@@ -14,7 +14,7 @@ const item={project_id:'proj_a',case_id:'Q1',revision:3,status:'approved',gold};
 const question={case_id:'Q1',revision:3,question:title,status:'completed',error_code:null,recall:0.5,recall_denominator:2,clarification_denominator:1,consistency_denominator:0,
   missing_refs:['concept:carrier'],missing_choices:['执飞'],clarification_ok:false,answer_ok:true,
   result_ok:null,query:null,query_exec_ids:[],retryable:false};
-const report={run_id:'run-current',project_id:'proj_a',release_id:'rel-a',backend:'legacy',data_version:'test-v4',
+const report={run_id:'run-current',project_id:'proj_a',release_id:'rel-a',backend:'postgresql',data_version:'test-v4',
   agent_runner:'pi',model_id:'qa',created_at:'2026-12-10T12:00:00Z',k:8,total:1,failed:0,unfinished:0,unauthorized:0,
   items:[question],recall:{value:0.5,denominator:1},clarification:{value:0,denominator:1},consistency:{value:null,denominator:0}};
 const page={items:[report],page:1,page_size:20,total:1,total_pages:1};

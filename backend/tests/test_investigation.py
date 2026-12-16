@@ -51,7 +51,7 @@ def worker(kb, monkeypatch):
 
     state = SimpleNamespace(items=[section()], requests=[], reads=[], settings=settings, web=web)
     frozen = dict(
-        project_id="proj_kb", release_id="v1", backend="legacy", project_type="knowledge_only"
+        project_id="proj_kb", release_id="v1", backend="postgresql", project_type="knowledge_only"
     )
     state.frozen = frozen
 

@@ -1,4 +1,4 @@
-"""Tests for project creation, physical isolation, resumable provisioning, and lifecycle gating."""
+"""Tests for project creation, project isolation, resumable provisioning, and lifecycle gating."""
 
 from __future__ import annotations
 
@@ -16,10 +16,6 @@ from semantica_agent.db.engine import create_db_engine, create_session_factory
 from semantica_agent.modules.iam.models import AuthSession, IamUser
 from semantica_agent.modules.iam.security import hash_password, issue_session_jwt
 from semantica_agent.modules.iam.usecases import bootstrap_admin_user
-from semantica_agent.modules.projects.provisioner import (
-    DatabaseBackedStorageProvisioner,
-    StoreKind,
-)
 
 
 def _setup_admin_and_member(settings: Settings) -> tuple[dict[str, str], dict[str, str], str]:
@@ -141,7 +137,7 @@ def test_create_two_project_types_rejects_invalid_and_disallowed_config(
         assert resp_forbidden.status_code == 403
         assert resp_forbidden.json()["code"] == "IAM_PERMISSION_DENIED"
 
-        # Valid warehouse project creation succeeds with isolated sda_<id> bindings.
+        # Valid warehouse project creation uses PostgreSQL by default.
         resp_dw = client.post(
             "/api/v1/projects",
             headers=admin_headers,
@@ -158,8 +154,9 @@ def test_create_two_project_types_rejects_invalid_and_disallowed_config(
         assert resp_dw.status_code == 201
         dw = resp_dw.json()["data"]
         assert dw["project_id"] == "dw_alpha"
-        assert dw["neo4j_db"] == "sda_dw_alpha"
-        assert dw["milvus_collection"] == "sda_dw_alpha_chunks"
+        assert dw["storage_backend"] == "postgresql"
+        assert dw["provision_state"] == {"postgresql": "done"}
+        assert {"neo4j_db", "milvus_collection"}.isdisjoint(dw)
         assert dw["default_dialect"] == "Presto"
         assert dw["dtb_pull_configured"] is True
         assert dw["status"] == "active"
@@ -176,8 +173,9 @@ def test_create_two_project_types_rejects_invalid_and_disallowed_config(
         )
         assert resp_kb.status_code == 201
         kb = resp_kb.json()["data"]
-        assert kb["neo4j_db"] == "sda_kb_gamma"
-        assert kb["milvus_collection"] == "sda_kb_gamma_chunks"
+        assert kb["storage_backend"] == "postgresql"
+        assert kb["provision_state"] == {"postgresql": "done"}
+        assert {"neo4j_db", "milvus_collection"}.isdisjoint(kb)
         assert kb["default_dialect"] is None
         assert kb["dtb_pull_configured"] is False
 
@@ -212,111 +210,7 @@ def test_create_two_project_types_rejects_invalid_and_disallowed_config(
     assert secret_dtb_token not in raw_dump
 
 
-def test_partial_provision_failure_resumes_only_missing_step_and_refuses_foreign_takeover(
-    migrated_settings_factory: Callable[..., tuple[Settings, Path]],
-) -> None:
-    settings, _ = migrated_settings_factory()
-    admin_headers, _, _ = _setup_admin_and_member(settings)
-
-    class FailOnceVectorProvisioner(DatabaseBackedStorageProvisioner):
-        def __init__(self, engine, *, fail_vector: bool = True) -> None:  # type: ignore[no-untyped-def]
-            super().__init__(engine)
-            self.fail_vector = fail_vector
-            self.graph_calls = 0
-            self.vector_calls = 0
-
-        def provision_graph_db(
-            self,
-            resource_name: str,
-            *,
-            project_id: str,
-            owner_token: str,
-        ) -> None:
-            self.graph_calls += 1
-            super().provision_graph_db(
-                resource_name, project_id=project_id, owner_token=owner_token
-            )
-
-        def provision_vector_collection(
-            self,
-            resource_name: str,
-            *,
-            project_id: str,
-            owner_token: str,
-        ) -> None:
-            self.vector_calls += 1
-            if self.fail_vector:
-                raise RuntimeError("Milvus timeout")
-            super().provision_vector_collection(
-                resource_name,
-                project_id=project_id,
-                owner_token=owner_token,
-            )
-
-    app = create_app(settings)
-    with TestClient(app) as client:
-        prov = FailOnceVectorProvisioner(app.state.engine, fail_vector=True)
-        app.state.project_provisioner = prov
-
-        # Graph succeeds, vector fails -> returns 502 and persists init_failed.
-        create_resp = client.post(
-            "/api/v1/projects",
-            headers=admin_headers,
-            json={"id": "dw_retry", "name": "续建项目", "type": "warehouse"},
-        )
-        assert create_resp.status_code == 502
-        assert create_resp.json()["code"] == "PROJECT_PROVISION_FAILED"
-        assert prov.graph_calls == 1
-        assert prov.vector_calls == 1
-
-        # Incomplete project is inaccessible on operational endpoints (409 PROJECT_NOT_READY).
-        assert (
-            client.get(
-                "/api/v1/projects/dw_retry/warehouse-overview", headers=admin_headers
-            ).status_code
-            == 409
-        )
-        assert (
-            client.post(
-                "/api/v1/system/events",
-                headers=admin_headers,
-                json={
-                    "project_id": "dw_retry",
-                    "category": "note",
-                    "title": "blocked",
-                    "detail": "blocked until provisioning completes",
-                },
-            ).status_code
-            == 409
-        )
-
-        # Resume on same project_id must NOT re-run graph_db; only provisions vector_collection.
-        prov.fail_vector = False
-        retry_resp = client.post(
-            "/api/v1/projects/dw_retry/provision/retry",
-            headers=admin_headers,
-        )
-        assert retry_resp.status_code == 200
-        assert retry_resp.json()["data"]["status"] == "active"
-        assert prov.graph_calls == 1
-        assert prov.vector_calls == 2
-
-        # Foreign pre-existing store with different owner_token must NOT be hijacked.
-        prov.provision_graph_db(
-            "sda_dw_hijack",
-            project_id="foreign_owner",
-            owner_token="own_foreign_xyz",
-        )
-        hijack_resp = client.post(
-            "/api/v1/projects",
-            headers=admin_headers,
-            json={"id": "dw_hijack", "name": "Attempt Hijack", "type": "warehouse"},
-        )
-        assert hijack_resp.status_code == 409
-        assert hijack_resp.json()["code"] == "PROJECT_RESOURCE_OWNERSHIP_CONFLICT"
-
-
-def test_cross_project_store_rest_and_job_isolation_and_archive_restore_lifecycle(
+def test_cross_project_rest_and_job_isolation_and_archive_restore_lifecycle(
     migrated_settings_factory: Callable[..., tuple[Settings, Path]],
 ) -> None:
     settings, _ = migrated_settings_factory()
@@ -324,8 +218,6 @@ def test_cross_project_store_rest_and_job_isolation_and_archive_restore_lifecycl
 
     app = create_app(settings)
     with TestClient(app) as client:
-        for pid, name in (("dw_甲", "Invalid"),):  # sanity guard: ensure test uses clean IDs
-            assert pid and name
         assert (
             client.post(
                 "/api/v1/projects",
@@ -352,33 +244,6 @@ def test_cross_project_store_rest_and_job_isolation_and_archive_restore_lifecycl
             ).status_code
             == 201
         )
-
-        # Store same-named entity with different values in proj_a vs proj_b isolated stores.
-        prov: DatabaseBackedStorageProvisioner = app.state.project_provisioner
-        for kind in ("graph_db", "vector_collection"):
-            store_kind: StoreKind = kind  # type: ignore[assignment]
-            res_a = "sda_proj_a" if kind == "graph_db" else "sda_proj_a_chunks"
-            res_b = "sda_proj_b" if kind == "graph_db" else "sda_proj_b_chunks"
-            prov.put_record(
-                store_kind=store_kind,
-                resource_name=res_a,
-                record_key="net_revenue",
-                payload={"formula": "gross - refund_a", "project": "proj_a"},
-            )
-            prov.put_record(
-                store_kind=store_kind,
-                resource_name=res_b,
-                record_key="net_revenue",
-                payload={"formula": "gross - tax_b", "project": "proj_b"},
-            )
-            rec_a = prov.get_record(
-                store_kind=store_kind, resource_name=res_a, record_key="net_revenue"
-            )
-            rec_b = prov.get_record(
-                store_kind=store_kind, resource_name=res_b, record_key="net_revenue"
-            )
-            assert rec_a is not None and rec_a["formula"] == "gross - refund_a"
-            assert rec_b is not None and rec_b["formula"] == "gross - tax_b"
 
         # REST events & jobs created inside proj_a cannot be read from proj_b scope.
         ev_a = client.post(
@@ -462,7 +327,7 @@ def test_cross_project_store_rest_and_job_isolation_and_archive_restore_lifecycl
         assert blocked_job.status_code == 409
         assert blocked_job.json()["code"] == "PROJECT_ARCHIVED"
 
-        # Restore re-checks store ownership & resumes allowing writes.
+        # Restoring the project resumes writes.
         restore_resp = client.patch(
             "/api/v1/projects/proj_a",
             headers=admin_headers,

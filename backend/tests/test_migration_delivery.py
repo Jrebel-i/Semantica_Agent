@@ -334,7 +334,7 @@ def test_delivery(warehouse, source, monkeypatch):
         client,
         "/api/v1/retrieval/proj_dw/debug-search",
         query="metric:air__net_sales_amt",
-        channels=["c_graph", "neo4j_bm25"],
+        channels=["c_graph", "lexical"],
         zones=["C"],
     )
     assert retrieved["release_id"] == current["release_id"]

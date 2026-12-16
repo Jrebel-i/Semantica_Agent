@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import logging
 import re
 from datetime import UTC, datetime
 from typing import Literal
@@ -26,22 +25,15 @@ from semantica_agent.modules.iam.usecases import (
     lock_membership_writes,
 )
 from semantica_agent.modules.projects.models import Project, ProjectMember
-from semantica_agent.modules.projects.provisioner import (
-    DatabaseBackedStorageProvisioner,
-    ProjectStorageProvisioner,
-    legacy_store_names,
-)
 
 from .pg_scope import register
-
-logger = logging.getLogger("semantica_agent.projects")
 
 ProjectType = Literal["warehouse", "knowledge_only"]
 SqlDialect = Literal["Doris", "Presto"]
 ProjectStatus = Literal["provisioning", "active", "init_failed", "archived"]
 
 _STRICT_PROJECT_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
-_RESERVED_PROJECT_IDS = frozenset({"platform", "system", "default", "neo4j", "admin", "all", "new"})
+_RESERVED_PROJECT_IDS = frozenset({"platform", "system", "default", "admin", "all", "new"})
 
 
 class InitialMemberInput(BaseModel):
@@ -51,13 +43,13 @@ class InitialMemberInput(BaseModel):
     role_id: str = Field(min_length=1, max_length=64)
 
 
-StorageBackend = Literal["legacy", "postgresql"]
+StorageBackend = Literal["postgresql"]
 
 
 class CreateProjectInput(BaseModel):
     """Payload for POST /api/v1/projects."""
 
-    storage_backend: StorageBackend = "legacy"
+    storage_backend: StorageBackend = "postgresql"
     id: str = Field(min_length=1, max_length=48)
     name: str = Field(min_length=1, max_length=128)
     description: str = Field(default="", max_length=500)
@@ -83,9 +75,7 @@ class UpdateProjectInput(BaseModel):
 class ProvisionStepState(BaseModel):
     """Per-step provisioning status for resumable project creation."""
 
-    postgresql: Literal["pending", "done", "failed"] | None = None
-    graph_db: Literal["pending", "done", "failed"] = "pending"
-    vector_collection: Literal["pending", "done", "failed"] = "pending"
+    postgresql: Literal["pending", "done", "failed"] = "pending"
 
 
 class ProjectItem(BaseModel):
@@ -99,8 +89,6 @@ class ProjectItem(BaseModel):
     git_repo_url: str
     dtb_pull_configured: bool
     storage_backend: StorageBackend
-    neo4j_db: str | None
-    milvus_collection: str | None
     status: ProjectStatus
     provision_state: ProvisionStepState
     last_error: str | None = None
@@ -160,8 +148,6 @@ class WarehouseOverviewData(BaseModel):
     project_type: Literal["warehouse"] = "warehouse"
     default_dialect: SqlDialect
     storage_backend: StorageBackend
-    neo4j_db: str | None
-    milvus_collection: str | None
     dtb_pull_configured: bool
     b_table_count: int
     git_head: str | None = None
@@ -222,8 +208,6 @@ def _serialize_project(row: Project) -> ProjectItem:
         git_repo_url=row.git_repo_url,
         dtb_pull_configured=bool(row.dtb_pull_configured),
         storage_backend=row.storage_backend,
-        neo4j_db=row.neo4j_db,
-        milvus_collection=row.milvus_collection,
         status=row.status,  # type: ignore[arg-type]
         provision_state=_parse_provision_state(row.provision_state_json),
         last_error=row.last_error,
@@ -340,9 +324,20 @@ def require_project_access(
         return _serialize_project(project)
 
 
-def _execute_provisioning_steps(
+def _requires_registration(engine: Engine, settings: Settings) -> bool:
+    if engine.dialect.name == "postgresql":
+        return True
+    # Local SQLite supports project lifecycle tests only, without a search schema.
+    if engine.dialect.name == "sqlite" and settings.app_env in {"development", "test"}:
+        return False
+    raise AppError(
+        status_code=503, code="PROJECT_PG_UNAVAILABLE", message="当前环境未配置 PostgreSQL"
+    )
+
+
+def _provision_project(
     engine: Engine,
-    provisioner: ProjectStorageProvisioner,
+    settings: Settings,
     *,
     project_id: str,
     actor: SessionData,
@@ -360,140 +355,36 @@ def _execute_provisioning_steps(
                 code="NOT_FOUND",
                 message=f"Project '{project_id}' not found",
             )
-        if project.storage_backend == "postgresql":
-            session.refresh(project, with_for_update=True)
-            if project.status not in ("provisioning", "init_failed"):
-                return _serialize_project(project)
-            state = _parse_provision_state(project.provision_state_json)
-            project.updated_at = ts
-            try:
-                # Roll back a failed registration without releasing the project lock.
+        session.refresh(project, with_for_update=True)
+        if project.status not in ("provisioning", "init_failed"):
+            return _serialize_project(project)
+        state = _parse_provision_state(project.provision_state_json)
+        project.updated_at = ts
+        try:
+            # Roll back a failed registration without releasing the project lock.
+            if _requires_registration(engine, settings):
                 with session.begin_nested():
                     register(session, project)
-            except AppError as exc:
-                state.postgresql = "failed"
-                project.status = "init_failed"
-                project.last_error = f"postgresql: {exc.code}"
-                project.provision_state_json = state.model_dump_json()
-                _record_project_audit(
-                    session,
-                    action="project_provision_failed",
-                    outcome="failed",
-                    request_id=request_id,
-                    now=ts,
-                    actor=actor,
-                    reason_code=f"{project_id}:{exc.code}",
-                )
-                session.commit()
-                raise
-            state.postgresql = "done"
-            project.status = "active"
+        except AppError as exc:
+            state.postgresql = "failed"
+            project.status = "init_failed"
+            project.last_error = f"postgresql: {exc.code}"
             project.provision_state_json = state.model_dump_json()
-            project.last_error = None
             _record_project_audit(
                 session,
-                action="project_provision_resumed" if is_retry else "project_created",
-                outcome="success",
+                action="project_provision_failed",
+                outcome="failed",
                 request_id=request_id,
                 now=ts,
                 actor=actor,
-                reason_code=project_id,
+                reason_code=f"{project_id}:{exc.code}",
             )
             session.commit()
-            return _serialize_project(project)
-        state = _parse_provision_state(project.provision_state_json)
-        neo4j_db = project.neo4j_db
-        milvus_collection = project.milvus_collection
-        owner_token = project.owner_token
-
-    steps: list[tuple[Literal["graph_db", "vector_collection"], str]] = [
-        ("graph_db", neo4j_db),
-        ("vector_collection", milvus_collection),
-    ]
-
-    for step_key, resource_name in steps:
-        current_step_status = getattr(state, step_key)
-        if current_step_status == "done":
-            continue
-        try:
-            if step_key == "graph_db":
-                provisioner.provision_graph_db(
-                    resource_name,
-                    project_id=project_id,
-                    owner_token=owner_token,
-                )
-            else:
-                provisioner.provision_vector_collection(
-                    resource_name,
-                    project_id=project_id,
-                    owner_token=owner_token,
-                )
-            setattr(state, step_key, "done")
-            with session_factory() as session:
-                project = session.get(Project, project_id)
-                if project is not None:
-                    project.provision_state_json = state.model_dump_json()
-                    project.updated_at = ts
-                    session.commit()
-        except AppError as exc:
-            setattr(state, step_key, "failed")
-            with session_factory() as session:
-                project = session.get(Project, project_id)
-                if project is not None:
-                    project.status = "init_failed"
-                    project.provision_state_json = state.model_dump_json()
-                    project.last_error = f"{step_key}: {exc.code}"
-                    project.updated_at = ts
-                    _record_project_audit(
-                        session,
-                        action="project_provision_failed",
-                        outcome="failed",
-                        request_id=request_id,
-                        now=ts,
-                        actor=actor,
-                        reason_code=f"{project_id}:{exc.code}",
-                    )
-                    session.commit()
             raise
-        except Exception as exc:
-            setattr(state, step_key, "failed")
-            safe_err = f"{step_key}: {type(exc).__name__}"
-            logger.warning(
-                "Project %s provisioning step %s failed (%s)", project_id, step_key, safe_err
-            )
-            with session_factory() as session:
-                project = session.get(Project, project_id)
-                if project is not None:
-                    project.status = "init_failed"
-                    project.provision_state_json = state.model_dump_json()
-                    project.last_error = safe_err
-                    project.updated_at = ts
-                    _record_project_audit(
-                        session,
-                        action="project_provision_failed",
-                        outcome="failed",
-                        request_id=request_id,
-                        now=ts,
-                        actor=actor,
-                        reason_code=f"{project_id}:PROVISION_FAILED",
-                    )
-                    session.commit()
-            raise AppError(
-                status_code=502,
-                code="PROJECT_PROVISION_FAILED",
-                message=(
-                    f"Project '{project_id}' initialization failed at step '{step_key}'; "
-                    "retry with the same project_id to resume remaining steps"
-                ),
-            ) from exc
-
-    with session_factory() as session:
-        project = session.get(Project, project_id)
-        assert project is not None
+        state.postgresql = "done"
         project.status = "active"
         project.provision_state_json = state.model_dump_json()
         project.last_error = None
-        project.updated_at = ts
         _record_project_audit(
             session,
             action="project_provision_resumed" if is_retry else "project_created",
@@ -509,19 +400,16 @@ def _execute_provisioning_steps(
 
 def create_project(
     engine: Engine,
-    provisioner: ProjectStorageProvisioner | None,
     payload: CreateProjectInput,
     *,
     actor: SessionData,
     request_id: str,
-    settings: Settings | None = None,
+    settings: Settings,
     now: datetime | None = None,
 ) -> ProjectItem:
-    """Create a `warehouse` or `knowledge_only` project with isolated store bindings."""
-    from semantica_agent.config import get_settings
+    """Create a `warehouse` or `knowledge_only` project with PostgreSQL search."""
     from semantica_agent.modules.credentials.usecases import save_project_dtb_pull_key_in_session
 
-    resolved_settings = settings or get_settings()
     require_platform_admin(actor)
     ts = _utc_now(now)
     project_id = validate_strict_project_id(payload.id)
@@ -546,33 +434,17 @@ def create_project(
         resolved_dialect = payload.default_dialect or "Doris"
         dtb_configured = bool(has_dtb_secret or payload.dtb_pull_configured)
 
-    pg = payload.storage_backend == "postgresql"
-    if pg and engine.dialect.name != "postgresql":
-        raise AppError(
-            status_code=503, code="PROJECT_PG_UNAVAILABLE", message="当前环境未配置 PostgreSQL"
-        )
-    neo4j_db, milvus_collection = (
-        (None, None) if pg else legacy_store_names(resolved_settings, project_id)
-    )
+    _requires_registration(engine, settings)
     owner_token = f"own_{uuid4().hex}"
-    resolved_provisioner = provisioner or DatabaseBackedStorageProvisioner(engine)
     session_factory = create_session_factory(engine)
 
     try:
         with session_factory() as session:
-            condition = Project.project_id == project_id
-            if not pg:
-                condition = (
-                    condition
-                    | (Project.neo4j_db == neo4j_db)
-                    | (Project.milvus_collection == milvus_collection)
-                )
-            conflict = session.scalar(select(Project).where(condition))
-            if conflict is not None:
+            if session.get(Project, project_id) is not None:
                 raise AppError(
                     status_code=409,
                     code="PROJECT_ID_CONFLICT",
-                    message=f"Project '{project_id}' or its isolated store names already exist",
+                    message=f"Project '{project_id}' already exists",
                 )
 
             seen_users: set[str] = set()
@@ -608,12 +480,8 @@ def create_project(
                 git_repo_url=payload.git_repo_url.strip(),
                 dtb_pull_configured=dtb_configured,
                 storage_backend=payload.storage_backend,
-                neo4j_db=neo4j_db,
-                milvus_collection=milvus_collection,
                 status="provisioning",
-                provision_state_json=ProvisionStepState(
-                    postgresql="pending" if pg else None
-                ).model_dump_json(),
+                provision_state_json=ProvisionStepState().model_dump_json(),
                 last_error=None,
                 owner_token=owner_token,
                 git_head=None,
@@ -627,7 +495,7 @@ def create_project(
             if payload.type == "warehouse" and has_dtb_secret and payload.dtb_pull_secret:
                 save_project_dtb_pull_key_in_session(
                     session,
-                    settings=resolved_settings,
+                    settings=settings,
                     project=project,
                     raw_secret=payload.dtb_pull_secret,
                     actor=actor,
@@ -655,9 +523,9 @@ def create_project(
             message="Database dependency unavailable while creating project",
         ) from exc
 
-    return _execute_provisioning_steps(
+    return _provision_project(
         engine,
-        resolved_provisioner,
+        settings,
         project_id=project_id,
         actor=actor,
         request_id=request_id,
@@ -668,7 +536,7 @@ def create_project(
 
 def resume_project_provisioning(
     engine: Engine,
-    provisioner: ProjectStorageProvisioner | None,
+    settings: Settings,
     project_id: str,
     *,
     actor: SessionData,
@@ -677,7 +545,6 @@ def resume_project_provisioning(
 ) -> ProjectItem:
     """Resume incomplete provisioning steps for an `init_failed` project."""
     require_platform_admin(actor)
-    resolved_provisioner = provisioner or DatabaseBackedStorageProvisioner(engine)
     session_factory = create_session_factory(engine)
     with session_factory() as session:
         project = session.get(Project, project_id)
@@ -696,9 +563,9 @@ def resume_project_provisioning(
                 message=f"Project '{project_id}' is archived; restore instead of provisioning",
             )
 
-    return _execute_provisioning_steps(
+    return _provision_project(
         engine,
-        resolved_provisioner,
+        settings,
         project_id=project_id,
         actor=actor,
         request_id=request_id,
@@ -758,23 +625,19 @@ def get_project_detail(
 
 def update_project(
     engine: Engine,
-    provisioner: ProjectStorageProvisioner | None,
     project_id: str,
     payload: UpdateProjectInput,
     *,
     actor: SessionData,
     request_id: str,
-    settings: Settings | None = None,
+    settings: Settings,
     now: datetime | None = None,
 ) -> ProjectItem:
     """Update project metadata or transition between `active` and `archived`."""
-    from semantica_agent.config import get_settings
     from semantica_agent.modules.credentials.usecases import save_project_dtb_pull_key_in_session
 
-    resolved_settings = settings or get_settings()
     require_platform_admin(actor)
     ts = _utc_now(now)
-    resolved_provisioner = provisioner or DatabaseBackedStorageProvisioner(engine)
     session_factory = create_session_factory(engine)
 
     with session_factory() as session:
@@ -826,7 +689,7 @@ def update_project(
                     code="PROJECT_NOT_READY",
                     message="Use provision retry endpoint to finish initializing failed project",
                 )
-            # Re-verify administrator/member authorizations and isolated store ownership on restore.
+            # Re-verify administrator/member authorizations and PostgreSQL registration on restore.
             admin_users = session.scalars(
                 select(IamUser).where(IamUser.role_id == "admin", IamUser.status == "active")
             ).all()
@@ -853,15 +716,8 @@ def update_project(
                         code="PROJECT_RESTORE_CHECK_FAILED",
                         message=(f"Member '{member.user_id}' authorization is invalid for restore"),
                     )
-            if project.storage_backend == "postgresql":
+            if _requires_registration(engine, settings):
                 register(session, project, restore=True)
-            else:
-                resolved_provisioner.verify_ownership(
-                    neo4j_db=project.neo4j_db,
-                    milvus_collection=project.milvus_collection,
-                    project_id=project.project_id,
-                    owner_token=project.owner_token,
-                )
             project.status = "active"
             project.archived_at = None
             _record_project_audit(
@@ -888,7 +744,7 @@ def update_project(
             if has_dtb_secret and payload.dtb_pull_secret:
                 save_project_dtb_pull_key_in_session(
                     session,
-                    settings=resolved_settings,
+                    settings=settings,
                     project=project,
                     raw_secret=payload.dtb_pull_secret,
                     actor=actor,
@@ -929,8 +785,6 @@ def get_warehouse_overview(
         project_id=verified.project_id,
         default_dialect=verified.default_dialect or "Doris",
         storage_backend=verified.storage_backend,
-        neo4j_db=verified.neo4j_db,
-        milvus_collection=verified.milvus_collection,
         dtb_pull_configured=verified.dtb_pull_configured,
         b_table_count=verified.b_table_count,
         git_head=verified.git_head,

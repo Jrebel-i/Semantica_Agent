@@ -44,7 +44,7 @@ kubectl --context "<test-cluster-context>" -n semantica-agent-test create secret
   --from-literal=SEMANTICA_AUTH_SECRET_KEY="<at-least-32-char-random-secret>"
 ```
 
-迁移 Job 使用独立的 `semantica-migrate-secrets`，含迁移角色的 `SEMANTICA_DATABASE_URL` 及独立的 `SEMANTICA_AUTH_SECRET_KEY` 和 `SEMANTICA_CREDENTIAL_MASTER_KEYS`（含 v1）。迁移前只安装服务账号及按 RUN_ID 隔离的 ConfigMap。API 和 worker 的 `semantica-app-secrets` 只含运行角色，另外向 worker 注入 `semantica-builder-secrets` 中的 `SEMANTICA_BUILDER_DATABASE_URL`。预先授予迁移所有者创建新表和序列时的运行角色默认权限，升级后复核检索表及构建角色的最小授权。
+部署前先核对下文「PostgreSQL 项目开通验证」的扩展、角色和升级条件。迁移 Job 使用独立的 `semantica-migrate-secrets`，含迁移角色的 `SEMANTICA_DATABASE_URL` 及独立的 `SEMANTICA_AUTH_SECRET_KEY` 和 `SEMANTICA_CREDENTIAL_MASTER_KEYS`（含 v1）。迁移前只安装服务账号及按 RUN_ID 隔离的 ConfigMap。API 和 worker 的 `semantica-app-secrets` 只含运行角色，另外向 worker 注入 `semantica-builder-secrets` 中的 `SEMANTICA_BUILDER_DATABASE_URL`。预先授予迁移所有者创建新表和序列时的运行角色默认权限，升级后复核检索表及构建角色的最小授权。
 
 首次空库部署完成后，通过一次受控 Job 或运维会话执行管理员初始化（无默认口令）：
 
@@ -145,26 +145,37 @@ kubectl --context "<test-cluster-context>" -n semantica-agent-test rollout statu
 
 ## 9. 全量、增量构建与发布
 
-1. 升级至 0028，核对 API、worker 的项目 Git 仓库与只读快照根目录一致。原有自动构建请求保留待处理，首次在「构建与同步 → 双轨构建」手动提交全量。数仓项目先完成第 8 节，纯知识项目跳过 B 区。
-2. 在平台基础设施配置中登记受信的 Neo4j、Milvus、embedding 服务根地址和各自的独立平台凭据。Neo4j 使用 Basic 认证，凭据格式为用户名和密码以英文冒号连接。Milvus 与 embedding 使用 Bearer 认证。embedding 须支持 `/v1/embeddings`，参数中填入 `model`、`dim` 和 `batch_size`。仅开发或测试环境的 SQLite 在未配置服务时使用本地替身。
-3. 按项目预置独立图库及已加载的强一致向量集合。图库对 KnowledgeItem 的 (version, ordinal) 和 (version, item_id) 建索引。向量集合使用非自增主键 pk VARCHAR(64)、version VARCHAR(32)、ordinal INT64、payload VARCHAR(65535)、vector FLOAT_VECTOR(dim)。两库的 ordinal = -1 保存完整性标记，业务查询限定版本且 ordinal ≥ 0。启用前核对实例支持项目资源名、Neo4j 事务 HTTP 接口和 Milvus v2 读写接口。
+1. 完成下文 PostgreSQL 项目开通验证，核对 API、worker 的项目 Git 仓库与只读快照根目录一致。数仓项目先完成第 8 节，纯知识项目跳过 B 区。
+2. 在平台基础设施配置中登记受信的 Embedding 服务根地址和独立平台凭据。服务须支持 Bearer 认证和 `/v1/embeddings`，返回模型版本及指定维度的向量。参数要求见下文「PostgreSQL 候选发布」。
+3. 核对管理页 PostgreSQL 预检及 Embedding 探测结果。在「构建与同步」手动提交首次全量构建，核对生效版本。
 4. 启动 Celery worker 后，使用 [构建调度模板](k8s/build-dispatch.yaml) 配置命名空间、镜像摘要和 Git 卷 `semantica-zone-c`，核对只读挂载的仓库和 `semantica-zone-a` 与 worker 一致。模板默认暂停且独立于基础部署。核对数据库及 Redis 连接后解除暂停，每分钟合并已确认的数仓导入及审批提交请求，扫描全量和增量构建、本人已确认的查询及过期租约。也可单次运行 `python -m semantica_agent.modules.builds.dispatch`。只向队列传递作业编号。
 5. 有基线后可手动增量构建。范围、解析器或索引配置变化时重新全量构建。数仓项目从作业进入「查看快照差异」，按风险等级核对证据与影响路径。来源未核验时不得推断删除。
 6. 默认允许隔离已定位的受损引用。严格模式下在 API、调度器和 worker 统一设置 `SEMANTICA_BUILD_STRICT_ISOLATION=true`。若出现 `BUILD_POLICY_BLOCKED`，检查影响范围和隔离清单，修复来源并重建。旧发布仍受运行时禁用约束。
-5. 在隔离环境记录提交前后生效版本、两库数量、阶段、耗时和资源峰值。首库写完中断 worker 时旧指针应保留，租约过期后接管应使用全新版本。发布事务提交后重启不得重复发布。若输入已变更或核验失败，检查授权、来源交付和平台配置，再提交全量。失败的候选不参与检索，保留现场待排查。
+7. 在隔离环境记录提交前后生效版本、检索条目数、阶段、耗时和资源峰值。候选写入后、发布前中断 worker 时旧指针应保留，租约过期后接管应使用全新版本。发布事务提交后重启不得重复发布。若输入已变更或核验失败，检查授权、来源交付和平台配置，再提交全量。失败的候选不参与检索，保留现场待排查。
 
 ### 恢复历史发布
 
-在双轨构建历史中选择「对比并回滚」，核对 A、B、C、Mapping 摘要、依赖、禁用项及两侧索引版本。当前指针变更后需重新预览。目标索引不完整时禁止切换。若恢复后需要重新应用较新发布，也从历史中选择该版本。回滚不会恢复已撤销的权限或解除较新的禁用项。
+在构建历史中选择「对比并回滚」，核对 A、B、C、Mapping 摘要、依赖、禁用项及目标发布的索引版本。当前指针变更后需重新预览。目标索引不完整时禁止切换。若恢复后需要重新应用较新发布，也从历史中选择该版本。回滚不会恢复已撤销的权限或解除较新的禁用项。
 
 核对当前版本和 `knowledge_rollbacks` 的前后版本记录。保留全部发布及其索引，使用旧发布的请求可继续读取。旧自动请求暂停为 `ROLLBACK_PAUSED`，新来源仍能触发构建。确认需发布已保留的新来源时，按当前基线手动构建。
 
 ## PostgreSQL 项目开通验证（S02.5）
 
-升级顺序为迁移、客户端、受限账号核验、隔离项目试开通。历史项目和省略
-`storage_backend` 的请求继续使用 `legacy`。选择 `postgresql` 仅供新项目隔离验证。
-此阶段尚未开放 PG 构建和检索，不会自动切流。已有 PG 项目时禁止降级到要求
-旧库字段非空的版本。保留旧后端与已有发布，切换前须完成 L15。
+新系统只使用 PostgreSQL 检索。使用独立业务库，禁止指向旧站数据库。迁移 0059
+遇到非 PostgreSQL 项目、非 PostgreSQL 构建或非空旧资源表时会停止。保留原数据和
+旧站服务，核对部署目标，禁止通过修改后端标记或清空资源表绕过检查。
+预发布与生产环境的数据库连接必须指向 PostgreSQL。
+
+**0058 升至 0059 需要维护窗口。** 新版本移除了旧 ORM 读取的列。构建制品后、
+启动迁移 Job 前，停止接入新请求和任务，确认没有活动会话和未完成作业，
+排空 API 与 worker 并停止两个工作负载。记录原副本数、镜像摘要、服务账号和发布指针，
+备份关系库和 Git 引用并验证可恢复。运行迁移和运行身份检查，使用新镜像恢复副本，
+确认就绪、版本、项目及凭据状态后恢复流量。如果运行检查或新部署失败，保持停服，
+先修复授权或新镜像并复验。必须退回旧镜像时，先恢复已验证的升级前数据库快照，
+核对迁移版本和发布指针，最后恢复旧镜像和流量。不要让旧实例连接已升级的数据库。
+
+**首次安装或授权不全时**，在执行 `release.sh` 前先独立完成下列第 1、2 步。
+脚本中的迁移 Job 会重复检查版本，随后直接检查运行权限，期间不会等待手工授权。
 
 1. 在隔离业务库由数据库管理员将 vector、pg_trgm 安装到 public。独立迁移账号
    拥有业务表和新建 schema。运行和构建分别以 semantica_runtime、semantica_builder
@@ -173,7 +184,8 @@ kubectl --context "<test-cluster-context>" -n semantica-agent-test rollout statu
 2. 迁移账号在线升级至 head 后执行 [检索授权](postgres/search-grants.sql)。
    另按职责配置 public 业务表权限。运行账号需要项目、成员及审计等业务读写，
    构建授权核验需要读取用户、角色、项目、成员和发布记录。禁止应用使用迁移凭据。
-3. 工作台选择 PostgreSQL。若扩展、身份、策略或权限不符，修正配置后用原 ID 续建。
+3. 即使尚无生效发布，`/readyz` 也会预检 PostgreSQL 检索能力。核对就绪后从工作台创建项目。
+   若扩展、身份、策略或权限不符，修正配置后用原 ID 续建。
    归属冲突时核查原项目，禁止重写归属或关闭策略绕过核验。
 4. 本地用非 root 账号指定 `SEMANTICA_TEST_PG_BIN` 为含 initdb、pg_ctl 和 psql
    的绝对目录，确保对应服务器已安装上述扩展文件。在 backend 运行
@@ -204,10 +216,6 @@ API 和 worker 使用相同的 `SEMANTICA_PLATFORM_MODEL_BUDGETS` 配置。配�
 
 ## PostgreSQL 候选发布（S07.4）
 
-0032 在 0031 后执行。升级后由迁移所有者重新运行 [授权脚本](postgres/search-grants.sql)。
-前述 S02.5 的构建限制仅适用于升级前。PG 新项目可在隔离环境验证构建、发布和回滚。
-旧项目仍走原后端，线上检索、双轨对照与切换另行验收。
-
 - API 和作业控制面使用运行账号。仅给构建 worker 注入
   `SEMANTICA_BUILDER_DATABASE_URL`，用 semantica_builder 直接连接同一主机、端口和业务库。
   构建身份另需读取 public 中项目、成员、用户与角色、作业和发布、快照版本与范围、
@@ -220,30 +228,17 @@ API 和 worker 使用相同的 `SEMANTICA_PLATFORM_MODEL_BUDGETS` 配置。配�
   未发布候选。已发布历史及共享缓存保留。回滚先核对目标和受影响依赖，
   当前指针已变更时重新预览。没有已审批关联证明时保持 JOIN 隔离。
 - 在 S02.5 的隔离实例测试条件下，运行
-  `python -m pytest tests/test_pg_store.py tests/test_pg_publication.py tests/test_postgres_projects.py -q`。
+  `python -m pytest tests/test_pg_store.py tests/test_pg_publication.py tests/test_postgres_projects.py tests/test_pg_admin.py -q`。
   模型输出使用测试替身。真实嵌入服务、集群故障和容量验证见 L15。
 
-### 旧项目对照与保留
-
-默认不双写。仅在隔离环境由运行端和 worker 同步配置
-`SEMANTICA_PG_SHADOW_PROJECT_IDS`（项目 ID 的 JSON 数组），在已核对的 Git、
-只读快照和相同 A 策略上执行全量。该项目仍用旧后端读，PG 影子候选与原索引
-都验证成功才切换发布指针。关闭对照后重新全量。切换检索后端须另行完成 L15。
-
-#### 单项目试切
-
-独立测试实例可在 `SEMANTICA_APP_ENV=test` 显式配置 `SEMANTICA_LEGACY_TEST_PROJECT_ID`，仅支持 `test_` 开头的单个项目。另以 `SEMANTICA_LEGACY_TEST_ENDPOINTS` 指定 neo4j、milvus、embedding 三个独立集群内服务的完整来源，每项包含协议、短服务名和端口，主机还须列入基础设施白名单。新建项目时将下划线替换为连字符用作独立图数据库名，集合名为项目 ID 加 `_chunks`。旧绑定不自动重命名。使用全新测试库和凭据，避免在共享数据上切换此配置。
-
-1. 按 L15 冻结问题、模型、范围、预算、质量门槛与回退点。指定同一发布 ID 分别调试 legacy 和 postgresql，检查权限、引用、禁用项及差异。当前接口只核验版本与完整性，质量和资源门槛须在操作前另行复核。
-2. 仅在 test 环境对同时匹配独立试点项目 ID 和影子名单的项目提交构建，`mode` 取 `full`，`promote_shadow_release` 取当前双轨发布 ID，`trigger_reason` 填写依据。操作者需项目管理授权、知识资产与构建权限。源文件、模型或 A 策略有变化时先重新对照。首切期间不提交策略变更。确认构建完成和新发布号，核对 `backend_promoted` 审计。
-3. 以构建历史中当前发布的后端为准。项目保留旧物理绑定供旧读者与回退使用。后续构建继承当前后端。失败保留旧指针。回退按第 9 节操作，跨后端要求三项权限，重新转向 PG 还需试点名单。不可仅通过移除试点配置实施回滚。保留当前禁用、归档与实时权限。
+### 历史发布保留
 
 `pg_retention.retire_release` 仅供显式运维，默认不调度。保留最近十个 PG 发布，
 未明确正保留时长、仍有事务读者、活跃未归档会话或构建及历史引用时不回收。
 跨事务会话、批准、回答、导出、构建和回滚交付前由调用方通过 `hold_release`
 登记，结束后由同一身份 `release_hold`。启用前须确认全部持有方完成登记。
 仅释放已过期、无引用的版本成员和孤立内容，保留原始证据和发布清单。
-旧后端及影子版本不参与此操作。回收验证见 `tests/test_pg_retention.py`。
+回收验证见 `tests/test_pg_retention.py`。
 
 ### S11 批量审校与恢复
 

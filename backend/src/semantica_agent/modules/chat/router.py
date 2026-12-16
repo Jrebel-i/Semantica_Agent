@@ -385,8 +385,7 @@ def _start(request, sid, pid, payload):
                 journal.expire(db, active)
                 if active.active_slot:
                     raise _busy()
-            if view.storage_backend == "postgresql":
-                pin_release(db, uid, pid, view.release_id, permission="ask:chat")
+            pin_release(db, uid, pid, view.release_id, permission="ask:chat")
             config = _configuration(pool, project, payload)
             now = _utc_now()
             chat.updated_at = now

@@ -52,7 +52,6 @@ from semantica_agent.modules.operations.probing import (
 )
 from semantica_agent.modules.operations.router import router as operations_router
 from semantica_agent.modules.operations.traces import TraceQueue
-from semantica_agent.modules.projects.provisioner import DatabaseBackedStorageProvisioner
 from semantica_agent.modules.projects.router import router as projects_router
 from semantica_agent.modules.query.cli_execution import router as cli_plan_router
 from semantica_agent.modules.query.result_export import router as result_router
@@ -174,7 +173,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             app_instance.state.chat_sandbox = for_gateway(
                 engine, **resolved_settings.chat_sandbox.model_dump()
             )
-        app_instance.state.project_provisioner = DatabaseBackedStorageProvisioner(engine)
         try:
             readiness = check_readiness(
                 engine,

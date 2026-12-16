@@ -115,7 +115,7 @@ describe('PlatformAdminFlow integration', () => {
         display_name: 'Embedding 向量化服务',
         component: 'TEI',
         endpoint: '',
-        params: { model: 'BAAI/bge-m3', dim: 1024 },
+        params: { model: 'BAAI/bge-m3', model_version: 'v7', dim: 1024 },
         secret_bound: false,
         secret_masked: null as string | null,
         key_version: null as string | null,
@@ -172,8 +172,8 @@ describe('PlatformAdminFlow integration', () => {
                 { project_id: 'north', release_id: 'north-3', backend: 'postgresql',
                   required_services: ['embedding', 'postgresql'], model_version: 'v7', dim: 768,
                   requires_rebuild: true },
-                { project_id: 'south', release_id: 'south-1', backend: 'legacy',
-                  required_services: ['embedding', 'milvus', 'neo4j'], model: 'old', dim: 384, shadow: {model: 'trial', model_version: 'new-v1', dim: 1024} },
+                { project_id: 'south', release_id: 'south-1', backend: 'postgresql',
+                  required_services: ['embedding', 'postgresql'], model: 'bge', model_version: 'v1', dim: 384 },
               ],
             },
           });
@@ -279,13 +279,11 @@ describe('PlatformAdminFlow integration', () => {
       expect(north).toHaveTextContent('v7');
       expect(north).toHaveTextContent('768');
       expect(north).toHaveTextContent('需重建');
-      expect(north).not.toHaveTextContent('Neo4j');
-      expect(screen.getByTestId('search-backend-south')).toHaveTextContent('Neo4j');
-      expect(screen.getByTestId('search-backend-south')).toHaveTextContent('影子');
-      expect(screen.getByTestId('search-backend-south')).toHaveTextContent('old');
-      expect(screen.getByTestId('search-backend-south')).toHaveTextContent('384');
-      expect(screen.getByTestId('search-backend-south')).toHaveTextContent('trial new-v1');
-      expect(screen.getByTestId('search-backend-south')).toHaveTextContent('1024');
+      expect(north).toHaveTextContent('Embedding · PostgreSQL');
+      const south = screen.getByTestId('search-backend-south');
+      expect(south).toHaveTextContent('Embedding · PostgreSQL');
+      expect(south).toHaveTextContent('生效版本 bge v1 · 384 维');
+      expect(south).not.toHaveTextContent('需重建');
       expect(screen.queryByTestId('btn-edit-infra-postgresql')).not.toBeInTheDocument();
       expect(screen.getByTestId('infra-error-postgresql')).toHaveTextContent('pg_trgm');
 

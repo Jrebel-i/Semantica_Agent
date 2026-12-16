@@ -63,7 +63,7 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
     let latestReturned = false;
     const ranges: string[] = [];
     const kbProj: ProjectItem = {
-      storage_backend: 'legacy',
+      storage_backend: 'postgresql',
       project_id: 'proj_kb',
       name: '纯知识甲',
       description: '',
@@ -71,10 +71,8 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
       default_dialect: null,
       git_repo_url: '',
       dtb_pull_configured: false,
-      neo4j_db: 'sda_proj_kb',
-      milvus_collection: 'sda_proj_kb_chunks',
       status: 'active',
-      provision_state: { graph_db: 'done', vector_collection: 'done' },
+      provision_state: { postgresql: 'done' },
       last_error: null,
       git_head: null,
       b_table_count: 0,
@@ -89,8 +87,6 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
       name: '数仓乙',
       type: 'warehouse',
       default_dialect: 'Doris',
-      neo4j_db: 'sda_proj_dw',
-      milvus_collection: 'sda_proj_dw_chunks',
     };
 
     let uploadedDocCreated = false;
@@ -155,8 +151,7 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
               data: {
                 project_id: 'proj_dw',
                 default_dialect: 'Doris',
-                neo4j_db: 'sda_proj_dw',
-                milvus_collection: 'sda_proj_dw_chunks',
+                storage_backend: 'postgresql',
                 dtb_pull_configured: false,
                 b_table_count: 0,
                 git_head: null,

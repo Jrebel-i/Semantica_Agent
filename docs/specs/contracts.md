@@ -12,9 +12,9 @@ S01 运维入口沿用工作台平台管理权限。系统事件和任务的列�
 
 | 入口 | 归属与升级约束 |
 | --- | --- |
-| 项目列表、创建、恢复 | S02 #100 记录真实后端与开通结果。历史 neo4j_db、milvus_collection 在旧项目保留，PG 新项目允许无值，先升级客户端再开放创建。不能把项目 ID 冒充已开通的物理资源 |
+| 项目列表、创建、恢复 | S02 开通 PostgreSQL 项目。storage_backend 默认为 postgresql 且仅允许此值。返回开通状态，移除外部图数据库和集合名 |
 | `GET /builds/{project_id}/zone-a-policy` 和同路径 POST | S04 #107 同时检查项目内 `iam:grant_users`、`knowledge:assets`、`builds:manage`。GET 返回当前发布、预览摘要、逐版本依据和阻塞项。POST 提交预期发布、摘要、模式、召回选择与理由。关闭召回还须逐版本确认承接或背景，并填写人工金标题回归依据和差异数。预览变化、存在缺口或未单独授权解冻时返回 409。作业成功发布后生效，回滚不可跨模式或切换召回 |
-| 构建、回滚和调试 | S07 #101 沿用构建、回滚及同版读视图。S08 #102 保留 c_graph、dim_values，兼容 neo4j_bm25、milvus_vector 输入别名，新增后端无关的 lexical、vector、exact。返回实际后端、分路与降级说明，不能伪报旧算法的分数。仅调试可选 backend（legacy 或 postgresql），省略时用发布主后端。对照和证据请求固定 release_id 与后端，无对应副本返回 409，必要检索来源不可用返回 503 |
+| 构建、回滚和调试 | S07 在同一项目内按发布回滚。S08 支持 exact、lexical、vector、c_graph、dim_values，返回 postgresql、分路与降级说明。证据请求固定 release_id，拒绝 backend 和旧通道别名，必要来源不可用返回 503 |
 | 关联证明 | S06 台账展示证明，S11 审批前复验，`POST /distillation/{project_id}/items/{proposal_id}/revoke-join` 需要 `distill:manage`，详见[授权报告与撤销](../join-proofs.md) |
 | 平台健康与 MCP | S13 #103 检查实际后端。S08 #48 由真实路径、锚点及本轮清单解析历史证据。S09 #50 独立复核可执行资格，MCP 既有响应不扩充调试字段 |
 
@@ -126,7 +126,7 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 | 方法 | 路径 | 入口权限 |
 | --- | --- | --- |
 | GET | `/builds/{project_id}/jobs` | `builds:manage` |
-| POST | `/builds/{project_id}/jobs` | `builds:manage`。可选 `promote_shadow_release` 仅限全量及当前双轨发布 ID，额外要求项目内 `iam:grant_users`、`knowledge:assets` 和 test 环境的单项目试点及影子名单。跨后端回滚也复核三项权限，转向 PG 仍须在名单内 |
+| POST | `/builds/{project_id}/jobs` | `builds:manage`。提交 full 或 incremental 和 trigger_reason，不接受影子发布参数 |
 | POST | `/builds/{project_id}/snapshots/{snapshot_id}/rollback` | `builds:manage` |
 
 ## [S08](08-retrieval-mcp.md) · 1 项

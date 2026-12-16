@@ -31,14 +31,6 @@ def test_every_relation_requires_forced_rls_and_detects_policy_drift(sandbox_pg)
               AND relkind='r'
         """)
         ).all()
-        assert (
-            db.scalar(
-                text("""
-            SELECT storage_backend FROM public.knowledge_builds WHERE release_id='old_v1'
-        """)
-            )
-            == "legacy"
-        )
     assert {name for name, secure in rows if secure} >= {
         "knowledge_release_items",
         "knowledge_search_cards",

@@ -608,8 +608,6 @@ def _resolve_principal(
             "status": proj.status,
             "default_dialect": proj.default_dialect,
             "storage_backend": proj.storage_backend,
-            "neo4j_db": proj.neo4j_db,
-            "milvus_collection": proj.milvus_collection,
             "project_role_id": role_id,
             "effective_permissions": permissions,
         }

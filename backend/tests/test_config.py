@@ -50,3 +50,15 @@ def test_require_static_dir_rejects_missing_directory(tmp_path: Path) -> None:
             static_dir=missing,
             require_static_dir=True,
         )
+
+
+@pytest.mark.parametrize("environment", ["staging", "production"])
+@pytest.mark.parametrize("scheme", ["sqlite", "sqlite+pysqlite"])
+def test_deployed_database_cannot_bypass_postgres_preflight(environment, scheme):
+    with pytest.raises(ValidationError, match="PostgreSQL"):
+        Settings(
+            app_env=environment,
+            database_url=f"{scheme}:///./local_test.sqlite3",
+            auth_secret_key="x" * 32,
+            credential_master_keys="v1:" + "y" * 32,
+        )

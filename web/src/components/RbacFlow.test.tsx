@@ -164,7 +164,7 @@ describe('RBAC navigation, deep-link enforcement, and concurrent member editing'
     window.history.pushState({}, '', '/governance');
 
     const managedProj: ProjectItem = {
-      storage_backend: 'legacy',
+      storage_backend: 'postgresql',
       project_id: 'dw_alpha',
       name: '数仓甲',
       description: '',
@@ -172,10 +172,8 @@ describe('RBAC navigation, deep-link enforcement, and concurrent member editing'
       default_dialect: 'Doris',
       git_repo_url: '',
       dtb_pull_configured: false,
-      neo4j_db: 'sda_dw_alpha',
-      milvus_collection: 'sda_dw_alpha_chunks',
       status: 'active',
-      provision_state: { graph_db: 'done', vector_collection: 'done' },
+      provision_state: { postgresql: 'done' },
       last_error: null,
       git_head: null,
       b_table_count: 0,

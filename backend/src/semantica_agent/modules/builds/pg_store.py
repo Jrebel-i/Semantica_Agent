@@ -61,7 +61,7 @@ def _attempt(session, job, version, inputs, *, publishing=False):
             jid=job.job_id,
             attempt=job.attempt,
             fingerprint=job.input_version,
-            target="legacy" if "pg_shadow" in inputs else "postgresql",
+            target="postgresql",
             uid=job.user_id,
         ),
     ).one_or_none()
@@ -93,7 +93,7 @@ class _Projection:
 
 
 def _project(inputs: dict) -> _Projection:
-    cfg = inputs.get("pg_shadow", inputs["index_config"])
+    cfg = inputs["index_config"]
     if (
         cfg["backend"] != "postgresql"
         or type(cfg["dim"]) is not int
@@ -207,7 +207,7 @@ def write_candidate(
         )
     reused = sum(embedding in hashes for _, _, embedding in data.members.values())
     fresh = []
-    config = inputs.get("pg_shadow", inputs["index_config"])
+    config = inputs["index_config"]
     for keys in batched(sorted(data.embeddings.keys() - hashes.keys()), config["batch_size"]):
         texts = [data.cards[data.embeddings[k]["card_hash"]]["body"] for k in keys]
         for key, vector in zip(keys, embed(texts), strict=True):

@@ -134,7 +134,9 @@ def similar_tickets(engine, context, release, query, top_k):
     if not 1 <= top_k <= 20:
         raise ValueError("Invalid ticket limit")
     try:
-        if release.storage_backend == "postgresql":
+        if release.storage_backend != "postgresql":
+            raise ValueError("Unrecognized ticket backend")
+        if engine.dialect.name != "sqlite":
             with search_transaction(
                 engine,
                 user_id=context.user_id,
@@ -143,8 +145,6 @@ def similar_tickets(engine, context, release, query, top_k):
                 permission="ask:chat",
             ) as db:
                 return _examples(db, release, query, top_k, evaluation)
-        if release.storage_backend != "legacy":
-            raise ValueError("Unrecognized ticket backend")
         with Session(engine) as db, db.begin():
             actor = resolve_job_actor(db, user_id=context.user_id, job_id="ticket_recall")
             require_permission(actor, "ask:chat", project_id=release.project_id)

@@ -56,7 +56,7 @@ SELECT ref,channel,score FROM ranked WHERE position<=:channel_limit ORDER BY cha
 
 def candidates(engine, settings, release, user_id, permission, query, zones, channels):
     manifest = release.manifest
-    cfg = manifest.get("pg_shadow", manifest["index_config"])
+    cfg = manifest["index_config"]
     vector = None
     if "vector" in channels:
         with Session(engine, expire_on_commit=False) as session:

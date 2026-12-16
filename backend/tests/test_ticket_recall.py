@@ -52,7 +52,7 @@ def test_pinned_keyword_examples_and_case_exclusions(kb):
             ("other", "酒店价格", {}),
             ("wrong", "订单口径", dict(project_id="other")),
             ("version", "订单口径", dict(release_id="old")),
-            ("backend", "订单口径", dict(backend="postgresql")),
+            ("backend", "订单口径", dict(backend="other")),
             ("unknown", "订单口径", dict(references=["doc_not_published"])),
         ]:
             fields = (
@@ -62,7 +62,7 @@ def test_pinned_keyword_examples_and_case_exclusions(kb):
                     clarification="",
                     project_id=pid,
                     release_id=rid,
-                    backend="legacy",
+                    backend="postgresql",
                     references=[task["doc_id"]],
                     created_at=_utc_now(),
                 )
@@ -81,7 +81,7 @@ def test_pinned_keyword_examples_and_case_exclusions(kb):
             db.flush()
             db.add(Recall(**fields, variant_key=variant_key(fields["question"])))
     context = SimpleNamespace(
-        project_id=pid, user_id=user, release_id=rid, backend="legacy", evidence={}
+        project_id=pid, user_id=user, release_id=rid, backend="postgresql", evidence={}
     )
     actor = SimpleNamespace(project_type="knowledge_only")
 
@@ -101,7 +101,7 @@ def test_pinned_keyword_examples_and_case_exclusions(kb):
                 ticket_id=f"copy-{n}",
                 project_id=pid,
                 release_id=rid,
-                backend="legacy",
+                backend="postgresql",
                 created_at=_utc_now(),
                 references=[task["doc_id"]],
                 question="订单口径？",

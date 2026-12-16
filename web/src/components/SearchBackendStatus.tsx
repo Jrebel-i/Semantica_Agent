@@ -5,17 +5,12 @@ export type SearchBackends = NonNullable<InfraServicesListData['search_backends'
 const names: Record<string, string> = {
   embedding: 'Embedding',
   postgresql: 'PostgreSQL',
-  milvus: 'Milvus',
-  neo4j: 'Neo4j',
 };
 
-function ReleaseModel({ label, data }: {
-  label: string;
-  data: NonNullable<SearchBackends[number]['shadow']>;
-}) {
+function ReleaseModel({ data }: { data: SearchBackends[number] }) {
   return (
     <p className="text-[var(--muted)]">
-      {label}　{data.model} {data.model_version} · {data.dim ?? '未知'} 维
+      生效版本　{data.model} {data.model_version} · {data.dim ?? '未知'} 维
       {data.preprocessing_version && ` · 预处理 ${data.preprocessing_version}`}
       {data.dictionary_version && ` · 词典 ${data.dictionary_version}`}
       {data.requires_rebuild && (
@@ -46,10 +41,7 @@ export function SearchBackendStatus({ projects }: { projects: SearchBackends }) 
             <p>必需服务　{project.required_services.map((id) => names[id] ?? id).join(' · ')}</p>
           )}
           {project.release_id && !project.error && (
-            <ReleaseModel label="生效版本" data={project} />
-          )}
-          {project.shadow && (
-            <ReleaseModel label="PostgreSQL 影子版本 · 未切流" data={project.shadow} />
+            <ReleaseModel data={project} />
           )}
         </div>
       ))}

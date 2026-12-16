@@ -2,18 +2,15 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-Backend = Literal["legacy", "postgresql"]
-Channel = Literal[
-    "exact", "lexical", "vector", "c_graph", "neo4j_bm25", "milvus_vector", "dim_values"
-]
+Backend = Literal["postgresql"]
+Channel = Literal["exact", "lexical", "vector", "c_graph", "dim_values"]
 Zone = Literal["A", "B", "C"]
 
 
 class DebugSearch(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
     query: str = Field(min_length=1, max_length=512)
-    backend: Backend | None = None
-    channels: list[Channel] = Field(min_length=1, max_length=7)
+    channels: list[Channel] = Field(min_length=1, max_length=5)
     top_k: int = Field(default=8, ge=1, le=20)
     rerank_enabled: bool = True
     zones: list[Zone] = Field(default=["C", "A", "B"], min_length=1, max_length=3)

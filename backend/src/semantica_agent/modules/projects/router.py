@@ -58,13 +58,11 @@ def post_project(
     request: Request,
     payload: CreateProjectInput,
 ) -> ApiEnvelope[ProjectItem]:
-    """Create a physically isolated warehouse or pure-knowledge project."""
+    """Create a project-scoped warehouse or pure-knowledge project."""
     actor = _require_actor(request)
     request_id = get_request_id(request)
-    provisioner = getattr(request.app.state, "project_provisioner", None)
     data = create_project(
         request.app.state.engine,
-        provisioner,
         payload,
         actor=actor,
         request_id=request_id,
@@ -102,10 +100,8 @@ def patch_project(
     """Update metadata, archive, or restore an existing project."""
     actor = _require_actor(request)
     request_id = get_request_id(request)
-    provisioner = getattr(request.app.state, "project_provisioner", None)
     data = update_project(
         request.app.state.engine,
-        provisioner,
         project_id,
         payload,
         actor=actor,
@@ -132,10 +128,9 @@ def post_retry_project_provisioning(
     """Resume incomplete isolated storage provisioning for an `init_failed` project."""
     actor = _require_actor(request)
     request_id = get_request_id(request)
-    provisioner = getattr(request.app.state, "project_provisioner", None)
     data = resume_project_provisioning(
         request.app.state.engine,
-        provisioner,
+        request.app.state.settings,
         project_id,
         actor=actor,
         request_id=request_id,

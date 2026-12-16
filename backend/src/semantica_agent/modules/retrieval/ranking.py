@@ -10,7 +10,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from semantica_agent.core.errors import AppError
-from semantica_agent.modules.builds.index_http import RemoteStores
+from semantica_agent.modules.builds.index_http import ModelClient
 from semantica_agent.modules.builds.indexes import open_indexes
 from semantica_agent.modules.credentials.usecases import resolve_credential_secret
 from semantica_agent.modules.operations.models import InfraService
@@ -115,7 +115,7 @@ def vector_scores(engine, settings, release, units, query):
         cosine = math.fsum(a * b for a, b in zip(v, query_vector, strict=True)) / (
             norm * math.hypot(*v)
         )
-        if cosine > 0 and (view["index_config"]["backend"] != "local" or cosine > 0.999999):
+        if cosine > 0.999999:
             scores[ref] = max(scores.get(ref, 0), cosine)
     return scores
 
@@ -123,7 +123,6 @@ def vector_scores(engine, settings, release, units, query):
 def rerank(engine, settings, pid, query, texts):
     with Session(engine, expire_on_commit=False) as session:
         service = session.get(InfraService, "rerank")
-        project = session.get(Project, pid)
     if not service or not service.endpoint:
         raise ValueError("Reranker unavailable")
     validate_infra_endpoint("rerank", service.endpoint, settings)
@@ -138,7 +137,7 @@ def rerank(engine, settings, pid, query, texts):
         current = session.get(InfraService, "rerank")
         if not current or current.version != service.version:
             raise ValueError("Configuration changed")
-    client = RemoteStores(project, {}, {"rerank": service}, {"rerank": secret})
+    client = ModelClient({}, {"rerank": service}, {"rerank": secret})
     data = client.rerank(query, texts)
     rows = sorted(data, key=lambda row: row["index"])
     if [row["index"] for row in rows] != list(range(len(texts))) or not all(
@@ -146,9 +145,6 @@ def rerank(engine, settings, pid, query, texts):
     ):
         raise ValueError("Incomplete reranking")
     return [r["score"] for r in rows]
-
-
-_ALIASES = {"neo4j_bm25": "lexical", "milvus_vector": "vector"}
 
 
 def search(
@@ -164,7 +160,6 @@ def search(
             user_id,
             request.release_id,
             permission=permission,
-            backend=request.backend,
         )
         results = rank(engine, settings, release, request, user_id=user_id, permission=permission)
         return (results, release) if include_release else results
@@ -184,17 +179,14 @@ def rank(engine, settings, release, request, *, user_id=None, permission="retrie
     q = request.query.casefold()
     scores = {}
     ranks = {}
-    is_pg = release.storage_backend == "postgresql"
-    selected = {}
-    for key in request.channels:
-        canonical = _ALIASES.get(key, key)
-        selected.setdefault(canonical, canonical if is_pg else key)
+    is_pg = release.vectors is None
+    selected = dict.fromkeys(request.channels)
     if is_pg:
         channels = candidates(
             engine, settings, release, user_id, permission, request.query, sorted(zones), selected
         )
     by_channel = {}
-    for kind, channel in selected.items():
+    for kind in selected:
         if kind == "c_graph":
             results = graph(q, units, release)
         elif is_pg:
@@ -226,7 +218,7 @@ def rank(engine, settings, release, request, *, user_id=None, permission="retrie
                     code="RETRIEVAL_UNAVAILABLE",
                     message="向量检索不可用，请稍后重试",
                 ) from exc
-        by_channel[channel] = results
+        by_channel[kind] = results
     for channel, results in by_channel.items():
         for i, ref in enumerate(sorted(results, key=lambda k: (-results[k], k))[:CHANNEL_LIMIT], 1):
             scores.setdefault(ref, {})[channel] = results[ref]

@@ -78,20 +78,6 @@ _INFRA_SPECS: tuple[_InfraServiceSpec, ...] = (
         default_params={"model": "BAAI/bge-reranker-v2-m3", "top_n": 10},
     ),
     _InfraServiceSpec(
-        service_id="neo4j",
-        display_name="Neo4j 知识图谱库",
-        component="Neo4j Community / Enterprise",
-        allowed_schemes=("bolt", "neo4j", "neo4j+s", "http", "https"),
-        default_params={"database_prefix": "sda_"},
-    ),
-    _InfraServiceSpec(
-        service_id="milvus",
-        display_name="Milvus 向量检索引擎",
-        component="Milvus v2",
-        allowed_schemes=("http", "https", "grpc", "tcp"),
-        default_params={"collection_prefix": "sda_", "metric_type": "COSINE"},
-    ),
-    _InfraServiceSpec(
         service_id="langfuse",
         display_name="Langfuse v3 全链路观测",
         component="Langfuse Self-Hosted",
@@ -564,7 +550,12 @@ def _ensure_default_infra_services(
     *,
     ts: datetime,
 ) -> list[InfraService]:
-    existing = {row.service_id: row for row in session.scalars(select(InfraService)).all()}
+    existing = {
+        row.service_id: row
+        for row in session.scalars(
+            select(InfraService).where(InfraService.service_id.in_(_INFRA_SPEC_MAP))
+        )
+    }
     ordered: list[InfraService] = []
     for spec in _INFRA_SPECS:
         row = existing.get(spec.service_id)
@@ -634,14 +625,7 @@ def _infra_credential_owner_id(service_id: str) -> str:
 
 def _postgresql_check(session, profiles: list[SearchBackend], ts: datetime) -> InfraServiceItem:
     start = monotonic()
-    dims = sorted(
-        {
-            snapshot.dim
-            for row in profiles
-            for snapshot in [row if row.backend == "postgresql" else row.shadow]
-            if snapshot and snapshot.dim is not None
-        }
-    )
+    dims = sorted({row.dim for row in profiles if row.dim is not None})
     params = {"dimensions": dims}
     error = next((row.error for row in profiles if row.error), None)
     try:
@@ -690,6 +674,9 @@ def list_infra_services(
                     select(Credential).where(
                         Credential.owner_type == "platform",
                         Credential.purpose == PURPOSE_PLATFORM_INFRA_SECRET,
+                        Credential.owner_id.in_(
+                            [_infra_credential_owner_id(r.service_id) for r in rows]
+                        ),
                     )
                 ).all()
             }
@@ -719,9 +706,6 @@ def list_infra_services(
         ) from exc
 
 
-_INDEX_SERVICES = {"embedding", "neo4j", "milvus"}
-
-
 def _probe_version(
     engine: Engine,
     checker: InfraHealthChecker,
@@ -741,7 +725,7 @@ def _probe_version(
         raise AppError(
             status_code=409, code="CONFIG_VERSION_CONFLICT", message="服务配置已变更，请刷新后重试"
         )
-    if service_id in _INDEX_SERVICES and not secret:
+    if service_id == "embedding" and not secret:
         return InfraProbeResult(ok=False, status="unhealthy", message="检索服务缺少凭据")
     return checker.probe_service(
         service_id=service_id, endpoint=endpoint, params=params, secret=secret
@@ -803,7 +787,6 @@ def update_infra_service(
             message = embedding_error(
                 session,
                 merged_params,
-                settings.pg_shadow_project_ids,
                 enabled=bool(validated_endpoint),
             )
             if message:
@@ -889,7 +872,7 @@ def update_infra_service(
         probe_error = None
 
     # Every save advances the version pinned by _open, including credential-only changes.
-    rebuild_needed = bool(old_endpoint and service_id in _INDEX_SERVICES)
+    rebuild_needed = bool(old_endpoint and service_id == "embedding")
 
     try:
         with session_factory() as session:
@@ -1012,7 +995,7 @@ def run_infra_service_healthcheck(
         endpoint = row.endpoint
         params = _safe_json_dict(row.params_json)
         invalid = (
-            embedding_error(session, params, settings.pg_shadow_project_ids, enabled=True)
+            embedding_error(session, params, enabled=True)
             if service_id == "embedding" and endpoint
             else None
         )

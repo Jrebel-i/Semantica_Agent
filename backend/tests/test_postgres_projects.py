@@ -17,8 +17,8 @@ from test_projects import _setup_admin_and_member
 from semantica_agent.app import create_app
 from semantica_agent.config import Settings
 from semantica_agent.db.migrate import run_migrations
-from semantica_agent.modules.builds.models import Build, CurrentRelease
-from semantica_agent.modules.builds.policy import baseline, digest
+from semantica_agent.modules.builds.models import Build
+from semantica_agent.modules.builds.policy import digest
 from semantica_agent.modules.jobs.models import BackgroundJob
 
 pytestmark = pytest.mark.skipif(
@@ -101,8 +101,7 @@ def _sandbox(tmp_path_factory):
         admin = create_engine(url("migration"))
         with admin.connect() as db:
             assert db.scalar(text("SELECT inet_server_addr() IS NULL"))
-        command.upgrade(build_alembic_config(url("migration")), "0029_chat_sessions")
-        _seed_legacy(admin)
+        command.upgrade(build_alembic_config(url("migration")), "0058_synthesis_tasks")
         run_migrations(url("migration"))
         run_migrations(url("migration"))
         with admin.begin() as db:
@@ -188,16 +187,30 @@ def test_pg_provisioning_ownership_and_retry(pg):
     client, admin, _, _, _ = pg
     with admin.begin() as db:
         db.exec_driver_sql("ALTER TABLE semantica_search.projects NO FORCE ROW LEVEL SECURITY")
-    response = client.post(BASE, json=PAYLOAD)
+    response = client.post(
+        BASE, json={"id": "pg_one", "name": "隔离验收", "type": "knowledge_only"}
+    )
     assert response.status_code == 502
     assert response.json()["code"] == "PROJECT_PG_CHECK_FAILED"
     item = next(
         row for row in client.get(BASE).json()["data"]["items"] if row["project_id"] == "pg_one"
     )
-    assert item["status"] == "init_failed" and item["provision_state"]["postgresql"] == "failed"
+    assert item["status"] == "init_failed"
+    assert item["provision_state"] == {"postgresql": "failed"}
+    assert item["storage_backend"] == "postgresql"
+    assert {"neo4j_db", "milvus_collection"}.isdisjoint(item)
+    assert client.get(BASE + "/pg_one/warehouse-overview").status_code == 409
     assert (
-        item["storage_backend"] == "postgresql"
-        and item["neo4j_db"] is item["milvus_collection"] is None
+        client.post(
+            "/api/v1/system/events",
+            json={
+                "project_id": "pg_one",
+                "category": "note",
+                "title": "blocked",
+                "detail": "blocked",
+            },
+        ).status_code
+        == 409
     )
     with admin.begin() as db:
         db.exec_driver_sql("ALTER TABLE semantica_search.projects FORCE ROW LEVEL SECURITY")
@@ -362,17 +375,6 @@ def _release(s, pid, rid, owner):
     )
     s.flush()
     manifest = json.dumps({"id": rid})
-    if pid == "old":
-        s.execute(
-            text("""
-          INSERT INTO knowledge_builds
-            (job_id,project_id,trigger_reason,release_id,c_commit,manifest,published_digest,
-             stage,graph_total,graph_count,chunk_total,chunk_count)
-          VALUES (:rid,:pid,'test',:rid,'empty_tree',:manifest,:digest,'published',0,0,0,0)
-        """),
-            dict(rid=rid, pid=pid, manifest=manifest, digest=digest(manifest)),
-        )
-        return
     s.add(
         Build(
             storage_backend="postgresql",
@@ -392,31 +394,53 @@ def _release(s, pid, rid, owner):
     )
 
 
-def _seed_legacy(admin):
-    from sqlalchemy.orm import Session
+def test_pg_only_upgrade_preserves_registration_and_rejects_other_backends(pg):
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from alembic.script import ScriptDirectory
 
-    with Session(admin) as s, s.begin():
-        s.execute(
-            text("""
-            INSERT INTO projects (project_id,name,description,project_type,git_repo_url,
-              dtb_pull_configured,neo4j_db,milvus_collection,status,provision_state_json,
-              owner_token,b_table_count,members_version,created_at,updated_at)
-            VALUES ('old','old','','knowledge_only','',false,'sda_old','sda_old_chunks',
-              'init_failed','{}','old_owner',0,1,now(),now())
-        """)
-        )
-        _release(s, "old", "old_v1", "old_user")
-        s.flush()
-        s.add(CurrentRelease(project_id="old", release_id="old_v1"))
-
-
-def test_legacy_upgrade_preserves_bindings_failure_and_release(pg):
-    from sqlalchemy.orm import Session
+    from semantica_agent.db.base import Base
+    from semantica_agent.db.migrate import build_alembic_config
 
     client, admin, *_ = pg
-    row = next(i for i in client.get(BASE).json()["data"]["items"] if i["project_id"] == "old")
-    assert row["storage_backend"] == "legacy" and row["status"] == "init_failed"
-    assert (row["neo4j_db"], row["milvus_collection"]) == ("sda_old", "sda_old_chunks")
-    assert client.post(BASE + "/old/provision/retry").json()["data"]["status"] == "active"
-    with Session(admin) as s:
-        assert baseline(s, "old", s.get(CurrentRelease, "old").release_id) == {"id": "old_v1"}
+    assert client.post(BASE, json={**PAYLOAD, "id": "pg_upgrade"}).is_success
+    scripts = ScriptDirectory.from_config(build_alembic_config())
+    revision = scripts.get_revision("0059_pg_only").module
+    # Exercise populated-table DDL in a rollback-only transaction on the isolated server.
+    with (
+        admin.connect() as db,
+        Operations.context(MigrationContext.configure(db, opts={"target_metadata": Base.metadata})),
+    ):
+        owner = db.scalar(text("SELECT owner_token FROM projects WHERE project_id='pg_upgrade'"))
+        revision.downgrade()
+        db.execute(
+            text("""
+            UPDATE projects SET provision_state_json=:state WHERE project_id='pg_upgrade'
+        """),
+            {
+                "state": json.dumps(
+                    {"postgresql": "done", "graph_db": "pending", "vector_collection": "pending"}
+                )
+            },
+        )
+        with db.begin_nested() as savepoint:
+            db.exec_driver_sql("""
+                UPDATE projects SET storage_backend='legacy', neo4j_db='sda_old',
+                    milvus_collection='sda_old_chunks' WHERE project_id='pg_upgrade'
+            """)
+            with pytest.raises(RuntimeError, match="PostgreSQL"):
+                revision.upgrade()
+            savepoint.rollback()
+        revision.upgrade()
+        row = db.execute(
+            text("""
+            SELECT storage_backend, owner_token, provision_state_json
+            FROM projects WHERE project_id='pg_upgrade'
+        """)
+        ).one()
+        assert (row.storage_backend, row.owner_token) == ("postgresql", owner)
+        assert json.loads(row.provision_state_json) == {"postgresql": "done"}
+        with pytest.raises(DBAPIError, match="ck_projects_storage_backend"):
+            db.exec_driver_sql(
+                "UPDATE projects SET storage_backend='legacy' WHERE project_id='pg_upgrade'"
+            )

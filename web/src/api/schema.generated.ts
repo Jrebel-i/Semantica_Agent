@@ -2538,7 +2538,7 @@ export interface paths {
         put?: never;
         /**
          * Post Project
-         * @description Create a physically isolated warehouse or pure-knowledge project.
+         * @description Create a project-scoped warehouse or pure-knowledge project.
          */
         post: operations["post_project_api_v1_projects_post"];
         delete?: never;
@@ -4925,8 +4925,6 @@ export interface components {
              * @enum {string}
              */
             mode: "full" | "incremental";
-            /** Promote Shadow Release */
-            promote_shadow_release?: string | null;
             /** Trigger Reason */
             trigger_reason: string;
         };
@@ -4968,8 +4966,11 @@ export interface components {
             stage: string;
             /** Status */
             status: string;
-            /** Storage Backend */
-            storage_backend?: ("legacy" | "postgresql") | null;
+            /**
+             * Storage Backend
+             * @constant
+             */
+            storage_backend: "postgresql";
             /** Trigger Reason */
             trigger_reason: string;
         };
@@ -5388,10 +5389,10 @@ export interface components {
             name: string;
             /**
              * Storage Backend
-             * @default legacy
-             * @enum {string}
+             * @default postgresql
+             * @constant
              */
-            storage_backend: "legacy" | "postgresql";
+            storage_backend: "postgresql";
             /**
              * Type
              * @enum {string}
@@ -5639,16 +5640,14 @@ export interface components {
             release_id: string;
             /**
              * Storage Backend
-             * @enum {string}
+             * @constant
              */
-            storage_backend: "legacy" | "postgresql";
+            storage_backend: "postgresql";
         };
         /** DebugSearch */
         DebugSearch: {
-            /** Backend */
-            backend?: ("legacy" | "postgresql") | null;
             /** Channels */
-            channels: ("exact" | "lexical" | "vector" | "c_graph" | "neo4j_bm25" | "milvus_vector" | "dim_values")[];
+            channels: ("exact" | "lexical" | "vector" | "c_graph" | "dim_values")[];
             /** Evidence Ref */
             evidence_ref?: string | null;
             /** Query */
@@ -7431,24 +7430,6 @@ export interface components {
              */
             vision_status: "supported" | "unsupported" | "unknown";
         };
-        /** ModelSnapshot */
-        ModelSnapshot: {
-            /** Dictionary Version */
-            dictionary_version?: string | null;
-            /** Dim */
-            dim?: number | null;
-            /** Model */
-            model?: string | null;
-            /** Model Version */
-            model_version?: string | null;
-            /** Preprocessing Version */
-            preprocessing_version?: string | null;
-            /**
-             * Requires Rebuild
-             * @default false
-             */
-            requires_rebuild: boolean;
-        };
         /** OssieIssue */
         OssieIssue: {
             /** Reason */
@@ -8128,12 +8109,8 @@ export interface components {
              * @default 1
              */
             members_version: number;
-            /** Milvus Collection */
-            milvus_collection: string | null;
             /** Name */
             name: string;
-            /** Neo4J Db */
-            neo4j_db: string | null;
             /** Project Id */
             project_id: string;
             provision_state: components["schemas"]["ProvisionStepState"];
@@ -8144,9 +8121,9 @@ export interface components {
             status: "provisioning" | "active" | "init_failed" | "archived";
             /**
              * Storage Backend
-             * @enum {string}
+             * @constant
              */
-            storage_backend: "legacy" | "postgresql";
+            storage_backend: "postgresql";
             /**
              * Type
              * @enum {string}
@@ -8319,19 +8296,11 @@ export interface components {
          */
         ProvisionStepState: {
             /**
-             * Graph Db
+             * Postgresql
              * @default pending
              * @enum {string}
              */
-            graph_db: "pending" | "done" | "failed";
-            /** Postgresql */
-            postgresql?: ("pending" | "done" | "failed") | null;
-            /**
-             * Vector Collection
-             * @default pending
-             * @enum {string}
-             */
-            vector_collection: "pending" | "done" | "failed";
+            postgresql: "pending" | "done" | "failed";
         };
         /**
          * PutPersonalEnvVarsInput
@@ -8528,8 +8497,11 @@ export interface components {
             release_id: string;
             /** Reused Chunks */
             reused_chunks?: number | null;
-            /** Storage Backend */
-            storage_backend?: ("legacy" | "postgresql") | null;
+            /**
+             * Storage Backend
+             * @constant
+             */
+            storage_backend: "postgresql";
             /** Vector Version */
             vector_version: string;
         };
@@ -9002,7 +8974,7 @@ export interface components {
              * Backend
              * @enum {string}
              */
-            backend: "legacy" | "postgresql" | "unknown";
+            backend: "postgresql" | "unknown";
             /** Dictionary Version */
             dictionary_version?: string | null;
             /** Dim */
@@ -9026,7 +8998,6 @@ export interface components {
              * @default false
              */
             requires_rebuild: boolean;
-            shadow?: components["schemas"]["ModelSnapshot"] | null;
         };
         /** SearchHit */
         SearchHit: {
@@ -10159,10 +10130,6 @@ export interface components {
             dtb_pull_configured: boolean;
             /** Git Head */
             git_head?: string | null;
-            /** Milvus Collection */
-            milvus_collection: string | null;
-            /** Neo4J Db */
-            neo4j_db: string | null;
             /** Project Id */
             project_id: string;
             /**
@@ -10173,9 +10140,9 @@ export interface components {
             project_type: "warehouse";
             /**
              * Storage Backend
-             * @enum {string}
+             * @constant
              */
-            storage_backend: "legacy" | "postgresql";
+            storage_backend: "postgresql";
         };
         /**
          * WebBuildMeta
