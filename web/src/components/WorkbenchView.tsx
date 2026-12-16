@@ -73,6 +73,14 @@ interface WorkbenchViewProps {
   onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
 }
 
+function releaseHint(session: SessionData | null, projectId: string) {
+  const options = [];
+  if (canAccessView(session, 'builds', projectId)) options.push('在「双轨构建」查看当前版本');
+  if (canAccessView(session, 'retrieval', projectId)) options.push('在「检索调试」选择「跟随发布」');
+  const summary = '实际检索后端以生效发布为准。';
+  return options.length ? summary + '请' + options.join('，或') + '。' : summary;
+}
+
 function StorageSummary({ project }: { project: ProjectItem | WarehouseOverviewData }) {
   if (project.storage_backend === 'postgresql') return <>PostgreSQL</>;
   return (
@@ -589,8 +597,11 @@ export function WorkbenchView({
                     </dd>
                   </div>
                   <div className="sm:col-span-2">
-                    <dt className="text-[var(--muted)]">检索后端</dt>
-                    <dd className="mt-0.5"><StorageSummary project={warehouseOverview} /></dd>
+                    <dt className="text-[var(--muted)]">初始存储绑定</dt>
+                    <dd className="mt-0.5">
+                      <StorageSummary project={warehouseOverview} />
+                      <span className="mt-1 block text-[var(--muted)]">{releaseHint(session, activeProject.project_id)}</span>
+                    </dd>
                   </div>
                   <div>
                     <dt className="text-[var(--muted)]">DTB 拉取</dt>
@@ -614,7 +625,8 @@ export function WorkbenchView({
                     纯知识空间 · {activeProject.project_id}
                   </h2>
                   <p className="mt-1 text-[13px] text-[var(--muted)]">
-                    检索后端：<StorageSummary project={activeProject} /> · 无 DTB 配置与数仓绑定。
+                    初始存储绑定 · <StorageSummary project={activeProject} /> · 无 DTB 配置与数仓绑定。
+                    <span className="mt-1 block">{releaseHint(session, activeProject.project_id)}</span>
                   </p>
                 </div>
                 <div className="flex flex-wrap gap-2">

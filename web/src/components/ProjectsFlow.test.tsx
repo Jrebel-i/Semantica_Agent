@@ -337,7 +337,12 @@ describe('Projects lifecycle and pure-knowledge gating UI', () => {
     });
   });
 
-  it.each(['legacy', 'postgresql'] as const)('shows %s storage while switching to knowledge_only and clears warehouse detail', async (backend) => {
+  it.each([
+    { backend: 'legacy', warehouseAccess: ['builds:manage', 'retrieval:debug'], knowledgeAccess: [] },
+    { backend: 'postgresql', warehouseAccess: ['retrieval:debug'], knowledgeAccess: ['builds:manage'] },
+  ])('shows $backend storage and project-specific guidance when switching to knowledge_only', async ({
+    backend, warehouseAccess, knowledgeAccess,
+  }) => {
     const pg = backend === 'postgresql';
     // A pre-upgrade server omits storage_backend. A migrated project may retain old names.
     const storage = pg ? { storage_backend: backend } : {};
@@ -389,12 +394,30 @@ describe('Projects lifecycle and pure-knowledge gating UI', () => {
       },
     ];
 
+    const member = await sessionOk().json();
+    Object.assign(member.data.user, {
+      role_id: 'member', role_name: '成员',
+      permissions: ['knowledge:assets', 'builds:manage', 'retrieval:debug'],
+    });
+    member.data.authorized_projects = [
+      { project_id: 'dw_alpha', effective_permissions: ['knowledge:assets', ...warehouseAccess] },
+      { project_id: 'kb_gamma', effective_permissions: ['knowledge:assets', ...knowledgeAccess] },
+    ];
+
+    function checkGuidance(card: HTMLElement, access: string[]) {
+      expect(card).toHaveTextContent('初始存储绑定');
+      expect(card).toHaveTextContent('实际检索后端以生效发布为准。');
+      expect(card.textContent?.includes('双轨构建')).toBe(access.includes('builds:manage'));
+      expect(card.textContent?.includes('检索调试')).toBe(access.includes('retrieval:debug'));
+      expect(card.textContent?.includes('跟随发布')).toBe(access.includes('retrieval:debug'));
+    }
+
     vi.stubGlobal(
       'fetch',
       vi.fn().mockImplementation((input: RequestInfo | URL) => {
         const url = String(input);
         if (url.includes('/api/v1/auth/session')) {
-          return Promise.resolve(sessionOk());
+          return Promise.resolve(jsonResponse(member));
         }
         if (url.endsWith('/api/v1/projects')) {
           return Promise.resolve(
@@ -438,6 +461,7 @@ describe('Projects lifecycle and pure-knowledge gating UI', () => {
       );
     });
     const warehouse = screen.getByTestId('warehouse-binding-detail');
+    checkGuidance(warehouse, warehouseAccess);
     expect(warehouse).toHaveTextContent('Presto');
     if (pg) expect(warehouse).not.toHaveTextContent(/sda_|图库|向量集合/);
     expect(screen.getByTestId('btn-physical-export')).not.toBeDisabled();
@@ -451,6 +475,7 @@ describe('Projects lifecycle and pure-knowledge gating UI', () => {
       expect(screen.getByTestId('knowledge-only-gating-card')).toHaveTextContent('kb_gamma');
     });
     const knowledge = screen.getByTestId('knowledge-only-gating-card');
+    checkGuidance(knowledge, knowledgeAccess);
     expect(knowledge).toHaveTextContent(pg ? 'PostgreSQL' : /Neo4j.*sda_kb_gamma.*Milvus.*sda_kb_gamma_chunks/);
     if (pg) expect(knowledge).not.toHaveTextContent(/sda_|Neo4j|Milvus/);
     expect(screen.queryByTestId('warehouse-binding-detail')).not.toBeInTheDocument();
