@@ -54,6 +54,18 @@ interface MemberDraftRow {
   role_id: string;
 }
 
+async function listAllUsers(signal: AbortSignal) {
+  const first = await listUsers({}, signal);
+  if (!first.ok || !first.data || first.data.total_pages <= 1) return first;
+  const items = [...first.data.items];
+  for (let page = 2; page <= first.data.total_pages; page++) {
+    const next = await listUsers({ page }, signal);
+    if (!next.ok || !next.data) return next;
+    items.push(...next.data.items);
+  }
+  return { ...first, data: { ...first.data, items } };
+}
+
 export function RbacManagementPanel({
   session,
   projects,
@@ -117,7 +129,7 @@ export function RbacManagementPanel({
   const [addUserId, setAddUserId] = useState('');
   const [addRoleId, setAddRoleId] = useState('user');
   const [approvalDrafts, setApprovalDrafts] = useState<
-    Record<string, { roleId: string; projectIds: string[] }>
+    Record<string, { roleId: string; projectIds: string[]; status: string; updatedAt: string }>
   >({});
   const [grantBusyUserId, setGrantBusyUserId] = useState<string | null>(null);
 
@@ -141,7 +153,7 @@ export function RbacManagementPanel({
     const { generation, signal } = rolesGuardRef.current.next();
     setRolesLoading(true);
     setRolesError(null);
-    const [rolesRes, usersRes] = await Promise.all([listRoles(signal), listUsers({}, signal)]);
+    const [rolesRes, usersRes] = await Promise.all([listRoles(signal), listAllUsers(signal)]);
     if (!rolesGuardRef.current.isCurrent(generation) || rolesRes.aborted || usersRes.aborted) {
       return;
     }
@@ -159,6 +171,8 @@ export function RbacManagementPanel({
     }
     if (usersRes.ok && usersRes.data) {
       setUsers(usersRes.data.items);
+    } else {
+      setRolesError(`${usersRes.code}: ${usersRes.message}`);
     }
   }, [onUnauthorized]);
 
@@ -321,9 +335,11 @@ export function RbacManagementPanel({
     setAddUserId('');
   };
 
-  const pendingUsers = useMemo(
-    () => users.filter((u) => u.status === 'pending'),
-    [users],
+  const approvalUsers = useMemo(
+    () => users.filter((u) =>
+      u.status === 'pending' || (adminFlag && u.auth_method === 'dingtalk' && u.status === 'disabled'),
+    ),
+    [adminFlag, users],
   );
 
   const manageableActiveUsers = useMemo(
@@ -339,15 +355,17 @@ export function RbacManagementPanel({
 
   const getApprovalDraft = (u: IamUserItem) => {
     const existing = approvalDrafts[u.user_id];
-    if (existing) {
+    if (existing && existing.status === u.status && existing.updatedAt === u.updated_at_utc) {
       return existing;
     }
     const defaultRole = assignableRoles.some((r) => r.role_id === 'user')
       ? 'user'
-      : (assignableRoles[0]?.role_id ?? 'user');
+      : u.status === 'disabled' ? '' : (assignableRoles[0]?.role_id ?? 'user');
     return {
+      status: u.status,
+      updatedAt: u.updated_at_utc,
       roleId: defaultRole,
-      projectIds: selectedProjectId ? [selectedProjectId] : [],
+      projectIds: u.status === 'pending' && selectedProjectId ? [selectedProjectId] : [],
     };
   };
 
@@ -367,6 +385,11 @@ export function RbacManagementPanel({
       return;
     }
     if (res.ok && res.data) {
+      setApprovalDrafts((prev) => {
+        const next = { ...prev };
+        delete next[u.user_id];
+        return next;
+      });
       setSaveBanner({
         kind: 'ok',
         text: `已批准 ${u.display_name} 准入（角色：${res.data.role_name}，项目数：${res.data.authorized_projects.length}）。`,
@@ -799,23 +822,25 @@ export function RbacManagementPanel({
         <div className="flex items-center gap-2">
           <Clock className="h-4 w-4 text-[var(--accent)]" />
           <div>
-            <h2 className="text-[16px] font-semibold">钉钉待准入审批与账号撤权</h2>
+            <h2 className="text-[16px] font-semibold">钉钉准入审批与账号撤权</h2>
             <p className="text-[12px] text-[var(--muted)]">
               首次钉钉登录成员默认处于待准入状态；批准时指定平台角色与授权项目，撤销准入将即时注销其历史会话。
+              {adminFlag && '重新批准时请重新选择角色和项目，成员须重新登录。'}
             </p>
           </div>
         </div>
 
-        {pendingUsers.length === 0 ? (
+        {approvalUsers.length === 0 ? (
           <div
             data-testid="pending-admissions-empty"
             className="rounded-xl border border-dashed border-[var(--line)] px-4 py-4 text-[13px] text-[var(--muted)]"
           >
-            当前没有待准入审批的钉钉成员。
+            当前没有需要审批的钉钉成员。
           </div>
         ) : (
           <div className="space-y-3">
-            {pendingUsers.map((u) => {
+            {approvalUsers.map((u) => {
+              const revoked = u.status === 'disabled';
               const draft = getApprovalDraft(u);
               const busy = grantBusyUserId === u.user_id;
               return (
@@ -837,7 +862,7 @@ export function RbacManagementPanel({
                       )}
                     </div>
                     <span className="rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-200">
-                      待准入
+                      {revoked ? '已撤销' : '待准入'}
                     </span>
                   </div>
 
@@ -856,6 +881,7 @@ export function RbacManagementPanel({
                         }}
                         className="ml-1 rounded-[9px] border border-[var(--line)] bg-[var(--sheet)] px-2.5 py-1 text-[12px]"
                       >
+                        {!draft.roleId && <option value="" disabled>请选择角色</option>}
                         {assignableRoles.map((r) => (
                           <option key={r.role_id} value={r.role_id}>
                             {r.name} ({r.role_id})
@@ -895,13 +921,13 @@ export function RbacManagementPanel({
 
                     <button
                       type="button"
-                      disabled={busy}
+                      disabled={busy || !draft.roleId}
                       data-testid={`btn-approve-user-${u.user_id}`}
                       onClick={() => void handleApprovePendingUser(u)}
                       className="ml-auto inline-flex items-center gap-1.5 rounded-[9px] bg-[var(--primary)] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-60"
                     >
                       <CheckCircle2 className="h-3.5 w-3.5" />
-                      <span>{busy ? '处理中…' : '批准准入'}</span>
+                      <span>{busy ? '处理中…' : revoked ? '重新批准准入' : '批准准入'}</span>
                     </button>
                   </div>
                 </div>

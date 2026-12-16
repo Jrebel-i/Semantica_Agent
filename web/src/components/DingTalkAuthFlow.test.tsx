@@ -177,6 +177,22 @@ describe('DingTalk OAuth login, pending isolation, and admin approval UI', () =>
     expect(oauthRequests).toEqual(Array(2).fill('/api/v1/auth/dingtalk/start?return_to=%2F'));
   });
 
+  it('explains revoked admission without retrying login or storing a session', async () => {
+    window.history.pushState({}, '', '/login/callback?authCode=revoked&state=old');
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      if (String(input).includes('/auth/dingtalk/callback')) {
+        return jsonResponse({ code: 'AUTH_USER_DISABLED', message: 'disabled', request_id: 'req_revoked' }, 403);
+      }
+      return versionAndReady(String(input));
+    });
+    render(<App />);
+    const error = await screen.findByTestId('dingtalk-callback-error');
+    expect(error).toHaveTextContent('平台准入已撤销');
+    expect(error).toHaveTextContent('联系平台管理员');
+    expect(error).toHaveTextContent('req_revoked');
+    expect(localStorage.getItem(AUTH_TOKEN_STORAGE_KEY)).toBeNull();
+  });
+
   it('shows callback error on cross-corp/replay failure and enters scoped workbench when active', async () => {
     window.history.pushState({}, '', '/login/callback?authCode=code_foreign&state=state_replayed');
 
@@ -438,6 +454,15 @@ describe('DingTalk OAuth login, pending isolation, and admin approval UI', () =>
           );
         }
         if (url.includes('/api/v1/iam/users')) {
+          if (aliceStatus === 'disabled' && !url.includes('page=2')) {
+            return Promise.resolve(jsonResponse({
+              code: 'OK', message: 'success', request_id: 'req_local',
+              data: {
+                items: [{ user_id: 'local', auth_method: 'local', status: 'disabled' }],
+                page: 1, page_size: 1, total: 2, total_pages: 2,
+              },
+            }));
+          }
           return Promise.resolve(
             jsonResponse({
               code: 'OK',
@@ -480,6 +505,9 @@ describe('DingTalk OAuth login, pending isolation, and admin approval UI', () =>
         if (url.includes('/api/v1/iam/dingtalk-grants') && method === 'POST') {
           const parsed = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
           grantPayloads.push(parsed);
+          if (grantPayloads.length === 3) {
+            return Promise.resolve(jsonResponse({ code: 'SERVICE_NOT_READY', message: '暂不可用' }, 503));
+          }
           aliceStatus = parsed.status === 'disabled' ? 'disabled' : 'active';
           aliceProjects = Array.isArray(parsed.authorized_projects)
             ? parsed.authorized_projects.map(String)
@@ -515,6 +543,9 @@ describe('DingTalk OAuth login, pending isolation, and admin approval UI', () =>
     await waitFor(() => {
       expect(screen.getByTestId('pending-user-row-usr_dt_alice')).toBeInTheDocument();
     });
+    const project = screen.getByTestId('checkbox-approve-project-usr_dt_alice-proj_alpha');
+    await user.click(project);
+    await user.click(project);
     await user.click(screen.getByTestId('btn-approve-user-usr_dt_alice'));
 
     await waitFor(() => {
@@ -536,5 +567,20 @@ describe('DingTalk OAuth login, pending isolation, and admin approval UI', () =>
       authorized_projects: [],
       status: 'disabled',
     });
+    const restore = await screen.findByRole('button', { name: '重新批准准入' });
+    expect(screen.getByTestId('checkbox-approve-project-usr_dt_alice-proj_alpha')).not.toBeChecked();
+    expect(screen.getByTestId('select-approve-role-usr_dt_alice')).toHaveValue('user');
+    await user.click(restore);
+    expect(await screen.findByText(/暂不可用/)).toBeVisible();
+    expect(grantPayloads[2]).toMatchObject({ authorized_projects: [], status: 'active' });
+    await user.click(screen.getByTestId('checkbox-approve-project-usr_dt_alice-proj_alpha'));
+    await user.click(restore);
+    expect(await screen.findByTestId('active-user-row-usr_dt_alice')).toBeVisible();
+    expect(grantPayloads[3]).toMatchObject({
+      user_id: 'usr_dt_alice', role_id: 'user', authorized_projects: ['proj_alpha'], status: 'active',
+    });
+    await user.click(screen.getByTestId('btn-revoke-user-usr_dt_alice'));
+    await screen.findByRole('button', { name: '重新批准准入' });
+    expect(screen.getByTestId('checkbox-approve-project-usr_dt_alice-proj_alpha')).not.toBeChecked();
   });
 });

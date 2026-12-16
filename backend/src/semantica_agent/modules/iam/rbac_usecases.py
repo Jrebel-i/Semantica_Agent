@@ -461,6 +461,12 @@ def grant_user_access(
                 code="NOT_FOUND",
                 message=f"User '{payload.user_id}' not found",
             )
+        if user.status == "disabled" and not is_platform_admin:
+            raise AppError(
+                status_code=403,
+                code="IAM_PERMISSION_DENIED",
+                message="Only platform administrators can change revoked access",
+            )
         role = session.get(IamRole, payload.role_id)
         if role is None or not role.enabled:
             raise AppError(
@@ -502,6 +508,17 @@ def grant_user_access(
                     message="Cannot demote or disable the last active platform administrator",
                 )
 
+        # Also invalidate sessions left by interrupted revocations before this upgrade.
+        if payload.status != "active" or user.status != "active":
+            revoke_user_sessions(
+                session,
+                user.user_id,
+                reason="user_readmitted"
+                if payload.status == "active"
+                else f"user_{payload.status}",
+                request_id=request_id,
+                now=ts,
+            )
         user.role_id = role.role_id
         user.status = payload.status
         user.updated_at = ts
@@ -566,15 +583,6 @@ def grant_user_access(
             session.scalars(
                 select(ProjectMember.project_id).where(ProjectMember.user_id == user.user_id)
             ).all()
-        )
-
-    if payload.status in {"disabled", "pending"}:
-        revoke_user_sessions(
-            engine,
-            user.user_id,
-            reason=f"user_{payload.status}",
-            request_id=request_id,
-            now=ts,
         )
 
     return IamUserItem(

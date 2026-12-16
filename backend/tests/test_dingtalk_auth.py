@@ -406,15 +406,27 @@ def test_dingtalk_first_login_pending_approval_isolation_and_revocation(
             assert beta_check.json()["data"]["allowed"] is False
 
             # 3. Admin revokes Alice (status -> disabled) -> old JWT immediately rejected.
+            revoke_payload = {
+                "user_id": alice_id,
+                "role_id": "user",
+                "authorized_projects": [],
+                "status": "disabled",
+            }
+            with sqlite3.connect(db_path) as conn:
+                conn.execute(
+                    "CREATE TRIGGER fail_revocation BEFORE UPDATE OF revoked_at ON auth_sessions "
+                    "BEGIN SELECT RAISE(ABORT, 'simulated revocation failure'); END"
+                )
+            with TestClient(create_app(settings), raise_server_exceptions=False) as failing:
+                failed = failing.post(
+                    "/api/v1/iam/dingtalk-grants", headers=admin_headers, json=revoke_payload
+                )
+                assert failed.status_code >= 500
+            with sqlite3.connect(db_path) as conn:
+                conn.execute("DROP TRIGGER fail_revocation")
+            assert client.get("/api/v1/auth/session", headers=alice_headers).status_code == 200
             revoke_res = client.post(
-                "/api/v1/iam/dingtalk-grants",
-                headers=admin_headers,
-                json={
-                    "user_id": alice_id,
-                    "role_id": "user",
-                    "authorized_projects": [],
-                    "status": "disabled",
-                },
+                "/api/v1/iam/dingtalk-grants", headers=admin_headers, json=revoke_payload
             )
             assert revoke_res.status_code == 200
 
@@ -423,6 +435,33 @@ def test_dingtalk_first_login_pending_approval_isolation_and_revocation(
                 assert revoked_call.status_code == 401
                 assert revoked_call.json()["code"] == "AUTH_TOKEN_EXPIRED"
 
+            # Only a platform administrator may reverse a platform revocation.
+            retry = client.get("/api/v1/auth/dingtalk/start").json()["data"]
+            denied = client.post(
+                "/api/v1/auth/dingtalk/callback",
+                json={"auth_code": "code_alice_2", "state": retry["state"]},
+            )
+            assert denied.status_code == 403 and denied.json()["code"] == "AUTH_USER_DISABLED"
+            for status in ("active", "pending"):
+                restore = client.post(
+                    "/api/v1/iam/dingtalk-grants",
+                    headers=mgr_headers,
+                    json=dict(
+                        user_id=alice_id,
+                        role_id="user",
+                        authorized_projects=["proj_alpha"],
+                        status=status,
+                    ),
+                )
+                assert restore.status_code == 403
+                assert restore.json()["code"] == "IAM_PERMISSION_DENIED"
+
+            # Simulate a pre-upgrade interruption between disabling and session revocation.
+            with sqlite3.connect(db_path) as conn:
+                conn.execute(
+                    "UPDATE auth_sessions SET revoked_at=NULL, revoke_reason=NULL WHERE user_id=?",
+                    (alice_id,),
+                )
             # Even if Alice is re-approved later, the previously revoked JWT remains dead.
             assert (
                 client.post(

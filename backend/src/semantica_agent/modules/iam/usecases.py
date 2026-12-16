@@ -691,30 +691,27 @@ def logout_session(
 
 
 def revoke_user_sessions(
-    engine: Engine,
+    session: Session,
     user_id: str,
     *,
     reason: str,
     request_id: str,
     now: datetime | None = None,
 ) -> int:
-    """Revoke all active sessions for a user account."""
+    """Revoke sessions within the account status transaction."""
     ts = _utc_now(now)
-    session_factory = create_session_factory(engine)
-    with session_factory() as session:
-        res = session.execute(
-            update(AuthSession)
-            .where(AuthSession.user_id == user_id, AuthSession.revoked_at.is_(None))
-            .values(revoked_at=ts, revoke_reason=reason)
-        )
-        _record_audit(
-            session,
-            action="sessions_revoked",
-            outcome="success",
-            request_id=request_id,
-            now=ts,
-            actor_user_id=user_id,
-            reason_code=reason,
-        )
-        session.commit()
-        return int(res.rowcount or 0)
+    res = session.execute(
+        update(AuthSession)
+        .where(AuthSession.user_id == user_id, AuthSession.revoked_at.is_(None))
+        .values(revoked_at=ts, revoke_reason=reason)
+    )
+    _record_audit(
+        session,
+        action="sessions_revoked",
+        outcome="success",
+        request_id=request_id,
+        now=ts,
+        actor_user_id=user_id,
+        reason_code=reason,
+    )
+    return int(res.rowcount or 0)

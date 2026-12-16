@@ -175,8 +175,14 @@ export function DingTalkCallbackPage({
               <div className="flex items-start gap-2.5 text-red-700 dark:text-red-300">
                 <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0" />
                 <div className="min-w-0">
-                  <h1 className="text-[16px] font-semibold">钉钉登录校验未通过（{phase.code}）</h1>
-                  <p className="mt-1 text-[13px] text-[var(--muted)]">{phase.message}</p>
+                  <h1 className="text-[16px] font-semibold">
+                    {phase.code === 'AUTH_USER_DISABLED' ? '平台准入已撤销' : `钉钉登录校验未通过（${phase.code}）`}
+                  </h1>
+                  <p className="mt-1 text-[13px] text-[var(--muted)]">
+                    {phase.code === 'AUTH_USER_DISABLED'
+                      ? '请联系平台管理员重新批准准入，获批后返回登录页，重新使用钉钉登录。'
+                      : phase.message}
+                  </p>
                   {phase.requestId && (
                     <div className="mt-1 font-mono text-[12px] text-[var(--muted)]">
                       request_id: {phase.requestId}
