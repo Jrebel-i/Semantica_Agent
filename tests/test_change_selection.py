@@ -283,7 +283,7 @@ def test_synthesis_evidence_includes_approval_and_source_authorization():
     plan = select_tests(["backend/src/semantica_agent/modules/distillation/synthesis_router.py"])
     assert plan.contract
     assert {"tests/test_evidence_ledger.py", "tests/test_evidence_sources.py",
-            "tests/test_synthesis_tasks.py", "tests/test_synthesis_router.py", "tests/test_synthesis_pg.py",
+            "tests/test_migration_delivery.py", "tests/test_synthesis_tasks.py", "tests/test_synthesis_router.py", "tests/test_synthesis_pg.py",
             "tests/test_synthesis_checkpoints.py", "tests/test_synthesis_control.py",
             "tests/test_synthesis_worker.py", "tests/test_synthesis_preview.py", "tests/test_synthesis_draft.py",
             "tests/test_semantic_pipeline.py", "tests/test_semantic_extract.py",
