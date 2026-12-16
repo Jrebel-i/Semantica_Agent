@@ -149,6 +149,8 @@ kubectl --context "<test-cluster-context>" -n semantica-agent-test rollout statu
 2. 在平台基础设施配置中登记受信的 Embedding 服务根地址和独立平台凭据。服务须支持 Bearer 认证和 `/v1/embeddings`，返回模型版本及指定维度的向量。参数要求见下文「PostgreSQL 候选发布」。
 3. 核对管理页 PostgreSQL 预检及 Embedding 探测结果。在「构建与同步」手动提交首次全量构建，核对生效版本。
 4. 启动 Celery worker 后，使用 [构建调度模板](k8s/build-dispatch.yaml) 配置命名空间、镜像摘要和 Git 卷 `semantica-zone-c`，核对只读挂载的仓库和 `semantica-zone-a` 与 worker 一致。模板默认暂停且独立于基础部署。核对数据库及 Redis 连接后解除暂停，每分钟合并已确认的数仓导入及审批提交请求，扫描全量和增量构建、本人已确认的查询及过期租约。也可单次运行 `python -m semantica_agent.modules.builds.dispatch`。只向队列传递作业编号。
+
+   启用前对照 worker 核查快照子目录、只读 Git 卷、构建所需的配置引用和信任目录，并按下文将同一结果卷读写挂载到派发器。派发器会清理过期结果，目录不一致可能留下无法访问的文件。每次发布同步更新独立 CronJob 的镜像摘要。检查最近一次 Job 的完成状态，再用已确认的单行测试计划验证自动派发。若任务持续处于 `pending_dispatch`，先核对 CronJob 的存在、暂停状态和最近一次日志，避免重新提交取数。
 5. 有基线后可手动增量构建。范围、解析器或索引配置变化时重新全量构建。数仓项目从作业进入「查看快照差异」，按风险等级核对证据与影响路径。来源未核验时不得推断删除。
 6. 默认允许隔离已定位的受损引用。严格模式下在 API、调度器和 worker 统一设置 `SEMANTICA_BUILD_STRICT_ISOLATION=true`。若出现 `BUILD_POLICY_BLOCKED`，检查影响范围和隔离清单，修复来源并重建。旧发布仍受运行时禁用约束。
 7. 在隔离环境记录提交前后生效版本、检索条目数、阶段、耗时和资源峰值。候选写入后、发布前中断 worker 时旧指针应保留，租约过期后接管应使用全新版本。发布事务提交后重启不得重复发布。若输入已变更或核验失败，检查授权、来源交付和平台配置，再提交全量。失败的候选不参与检索，保留现场待排查。
