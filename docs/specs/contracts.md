@@ -186,6 +186,7 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 | POST | `/chat/sessions/{session_id}/corrections` | `ask:chat` |
 | GET | `/distillation/{project_id}/synthesis-runs/{synthesis_run_id}` | `distill:manage` + `knowledge:assets` + `ask:chat` |
 | GET | `/distillation/{project_id}/synthesis-runs/{synthesis_run_id}/evidence` | 同上 |
+| POST | `/distillation/{project_id}/synthesis-runs/{synthesis_run_id}/{pause,resume,reanalyze,cancel}` | 同上，执行版本与幂等键必填 |
 | GET | `/distillation/{project_id}/{channel}/items` | `distill:manage` |
 | GET | `/distillation/{project_id}/{channel}/items/{item_id}` | `distill:manage` |
 | POST | `/distillation/{project_id}/{channel}/items/{item_id}/retry` | `distill:manage` |
@@ -223,7 +224,7 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 | `POST /synthesis-tasks/preview`、`POST /synthesis-tasks` | 模式 full、incremental 或 selected，目标文件夹、文档或概念，增量基准和预算。服务端解析目标与取证范围，返回版本、预计规模或未知。发起核对预览版本及幂等键，返回任务 ID |
 | `GET /synthesis-tasks`、`GET /synthesis-tasks/{task_id}` | 按项目分页查看任务、概念执行、部分失败、累计消耗和剩余额度。无变更时明确显示零目标 |
 | `GET /synthesis-runs/{synthesis_run_id}`、同路径下 `GET /evidence` | 返回执行版本、阶段、统计、可用操作、可空提案及修订。按 status、page、page_size 分页获取授权锚点、规则指纹及阻塞原因。可带 expected_version，版本不符返回 409 |
-| `POST /synthesis-runs/{synthesis_run_id}/pause`、同级 `continue-scan`、`reanalyze`、`cancel` | 预期执行版本和幂等键。暂停或继续原执行，按最新版重分析返回新执行 ID，取消停止调度。没有提案也能操作。重复请求幂等，并发冲突返回 409 |
+| `POST /synthesis-runs/{synthesis_run_id}/pause`、同级 `resume`、`reanalyze`、`cancel` | 预期执行版本和幂等键。未确认回执须按请求 ID 对账，确认重试可能重复计费后传 `retry_uncertain=true`。暂停或继续原执行，按最新版重分析返回新执行 ID，取消停止调度。没有提案也能操作。重复请求幂等，并发冲突返回 409 |
 | 采纳与裁决 | 复用 S11 修订入口。核验执行、提案、预期修订和清单，拒绝过期、未核实与未解决冲突。采纳预览不表示批准 |
 
 执行与审校要求 `distill:manage`。从业务文档选择范围、主动发起迁移或打开原文还核对 `knowledge:assets` 与来源授权。无权时不泄露名称、路径和计数。每次请求及恢复复查当前权限，归档项目禁写。A → C 用独立任务来源标识，接入现有队列时显式扩展来源校验及筛选，保持原四个通道。

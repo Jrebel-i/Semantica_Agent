@@ -164,6 +164,7 @@ def patch_distillation_queue_item_draft(
     actor = _require_actor(request)
     detail = patch_distillation_draft(
         request.app.state.engine,
+        settings=request.app.state.settings,
         zone_c_git_root=request.app.state.settings.resolved_zone_c_git_root,
         project_id=project_id,
         proposal_id=proposal_id,

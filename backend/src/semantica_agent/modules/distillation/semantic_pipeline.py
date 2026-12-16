@@ -1,7 +1,6 @@
 """Two independent, bounded reads of each source group followed by one reduction layer."""
 
 import http.client
-from hashlib import sha256
 
 from sqlalchemy import select
 
@@ -12,8 +11,9 @@ from semantica_agent.request_budget import BudgetError
 
 from . import evidence_ledger as ledger
 from . import semantic_batches, semantic_extract, semantic_reduce
+from . import synthesis_records as records
 from .evidence_identity import evidence_fingerprint, semantic_fingerprint
-from .evidence_sources import iter_sources, reauthorize
+from .evidence_sources import iter_sources
 
 _FAILURES = (
     BudgetError,
@@ -29,43 +29,58 @@ _FAILURES = (
 )
 
 
-def _inputs(engine, settings, run):
+def _inputs(engine, settings, run, user_id):
     with create_session_factory(engine)() as db:
-        expected = {
-            row.fingerprint: row.status
+        pending = [
+            dict(id=row.fingerprint, anchor=row.anchor, mentions=row.mentions)
             for row in db.scalars(
-                select(ledger.Evidence).where(ledger.Evidence.run_id == run.run_id)
+                select(ledger.Evidence).filter_by(run_id=run.run_id, status="PENDING")
             )
-        }
-    sources = {}
-    for mention, anchor, text in iter_sources(
-        engine, settings, user_id=run.user_id, frozen=run.frozen, target=run.target
-    ):
-        key = evidence_fingerprint(anchor, text)
-        if key not in expected:
-            raise ledger.invalid()
-        if expected[key] != "PENDING":
-            continue
-        source = sources.setdefault(key, dict(id=key, anchor=anchor, text=text, mentions=[]))
-        source["mentions"].append(
-            {
-                name: mention.get(name)
-                for name in (
-                    "mention_id",
-                    "triage_category",
-                    "mention_role",
-                    "business_domain",
-                    "applicable_scope",
-                    "effective_from",
-                    "effective_to",
-                    "statement_type",
-                    "unresolved_terms",
-                )
-            }
-        )
-    if set(sources) != {k for k, v in expected.items() if v == "PENDING"}:
+        ]
+    pending.sort(key=semantic_batches.order)
+    if not pending:
+        return []
+    return _pending(engine, settings, run, user_id, pending)
+
+
+def _pending(engine, settings, run, user_id, pending):
+    rank = {
+        (s["anchor"]["doc_id"], m["mention_id"]): i
+        for i, s in enumerate(pending)
+        for m in s["mentions"]
+    }
+    stream = iter_sources(
+        engine, settings, user_id=user_id, frozen=run.frozen, target=run.target, rank=rank
+    )
+    for row in pending:
+        source = dict(id=row["id"], anchor=row["anchor"], mentions=[])
+        for _ in row["mentions"]:
+            item = next(stream, None)
+            if item is None:
+                raise ledger.invalid()
+            mention, anchor, text = item
+            if evidence_fingerprint(anchor, text) != row["id"]:
+                raise ledger.invalid()
+            source["text"] = text
+            source["mentions"].append(
+                {
+                    name: mention.get(name)
+                    for name in (
+                        "mention_id",
+                        "triage_category",
+                        "mention_role",
+                        "business_domain",
+                        "applicable_scope",
+                        "effective_from",
+                        "effective_to",
+                        "statement_type",
+                        "unresolved_terms",
+                    )
+                }
+            )
+        yield source
+    if next(stream, None) is not None:
         raise ledger.invalid()
-    return list(sources.values())
 
 
 def _extract(batch, target, calls):
@@ -106,26 +121,14 @@ def _links(rules, status, reason):
     }
 
 
-def _save(engine, settings, run, calls, rules, issues, blocker):
+def _save(engine, settings, run, calls, rules, issues, blocker, job):
     with create_session_factory(engine).begin() as db:
         live = db.get(ledger.Run, run.run_id, with_for_update=True)
-        if (
-            not live
-            or live.version != run.version
-            or live.phase != "discovered"
-            or live.proposal_id
-        ):
+        if not live or live.version != run.version or live.phase != run.phase:
             raise ledger.invalid()
-        reauthorize(db, user_id=live.user_id, frozen=live.frozen, settings=settings)
-        if calls:
+        user_id = records.authorize(db, live, settings, job)
+        if calls and calls.usage:
             live.usage = calls.usage
-            live.config = dict(
-                models=[
-                    dict(model=m.model, version=m.version, budget=m.window.version)
-                    for m in calls.models
-                ],
-                prompt=sha256(semantic_extract.MAP_SYSTEM.encode()).hexdigest(),
-            )
         db.flush()
         for status, reason in (
             ("EXTRACTED", "原文规则已提取"),
@@ -135,7 +138,9 @@ def _save(engine, settings, run, calls, rules, issues, blocker):
             eligible = {}
             for key, values in rules.items():
                 row = db.get(ledger.Evidence, (live.run_id, key))
-                if row.status == "CONFLICTED":
+                if row.status in ("CONFLICTED", "MERGED") or (
+                    row.status == "VERIFIED" and status != "MERGED"
+                ):
                     continue
                 if status == "MERGED" and (key in issues or blocker or row.status != "VERIFIED"):
                     continue
@@ -145,7 +150,7 @@ def _save(engine, settings, run, calls, rules, issues, blocker):
                     db,
                     live,
                     _links(eligible, status, reason),
-                    user_id=live.user_id,
+                    user_id=user_id,
                     expected_version=live.version,
                     settings=settings,
                 )
@@ -158,37 +163,59 @@ def _save(engine, settings, run, calls, rules, issues, blocker):
             if item.rules and reason == semantic_reduce._CONFLICT:
                 item.status = "CONFLICTED"
                 item.rules = [dict(link, status="CONFLICTED", reason=reason) for link in item.rules]
-            ledger._record(db, live, item, live.user_id)
+            ledger._record(db, live, item, user_id)
         db.flush()
         stats = ledger.coverage(db, live.run_id)
         live.blocker = blocker or ("仍有来源或规则待核实" if stats["blocked"] else None)
         live.phase = "blocked" if live.blocker else "merged"
         live.updated_at = _utc_now()
+        if job:
+            from .synthesis_worker import finish
+
+            if live.phase == "merged" and live.source == "migration":
+                from .synthesis_draft import materialize
+
+                db.flush()
+                materialize(db, live, settings=settings, user_id=user_id)
+            elif live.phase == "merged" and live.proposal_id:
+                from .synthesis_preview import refresh_evidence
+
+                db.flush()
+                refresh_evidence(db, live, settings=settings, user_id=user_id)
+
+            finish(db, job, live)
     return live
 
 
-def analyze(engine, settings, run_id, *, client=None):
-    """Internal operation on a newly discovered run. Never create or approve a proposal."""
-    with create_session_factory(engine)() as db:
-        run = db.get(ledger.Run, run_id)
-        if not run or run.phase != "discovered" or run.proposal_id:
+def analyze(engine, settings, run_id, *, client=None, job=None):
+    """Process at most six new Map batches. Keep verified results across job leases."""
+    with create_session_factory(engine).begin() as db:
+        run = db.get(ledger.Run, run_id, with_for_update=True)
+        if not run or run.phase != ("queued" if job else "discovered"):
             raise ledger.invalid()
-        reauthorize(db, user_id=run.user_id, frozen=run.frozen, settings=settings)
-    sources = _inputs(engine, settings, run)
-    rules = {}
+        user_id = records.authorize(db, run, settings, job)
+        rules = {
+            item.fingerprint: [records.Rule.model_validate(link["rule"]) for link in item.rules]
+            for item in db.scalars(select(ledger.Evidence).filter_by(run_id=run_id))
+            if item.status in ("VERIFIED", "MERGED")
+        }
+    sources = _inputs(engine, settings, run, user_id)
     issues = {}
     calls = None
     blocker = None
     try:
-        if not sources:
-            return _save(engine, settings, run, None, {}, {}, run.blocker or "没有待提取的可用证据")
-        calls = semantic_batches.Calls(engine, settings, run, client)
-        for index, batch in enumerate(semantic_batches.plan(run.target, sources, calls.models)):
-            if index >= 6:
+        if not sources and not rules:
+            return _save(
+                engine, settings, run, None, {}, {}, run.blocker or "没有待提取的可用证据", job
+            )
+        calls = semantic_batches.Calls(engine, settings, run, client, job)
+        journal = records.Journal(calls, job)
+        for batch in semantic_batches.plan(run.target, sources, calls.models):
+            try:
+                verified, pending = journal.extract(batch, _extract)
+            except records.BatchLimit:
                 blocker = "已达到本次六批额度，仍有证据待续扫"
                 break
-            try:
-                verified, pending = _extract(batch, run.target, calls)
             except BudgetError:
                 raise
             except _FAILURES:
@@ -199,7 +226,7 @@ def analyze(engine, settings, run_id, *, client=None):
         if rules and not blocker:
             model = calls.models[0]
             merged, review = semantic_reduce.reduce_rules(
-                rules, window=model.window, model=model.model, invoke=calls
+                rules, window=model.window, model=model.model, invoke=journal.reduce
             )
             issues.update(review)
             for key, values in rules.items():
@@ -210,4 +237,4 @@ def analyze(engine, settings, run_id, *, client=None):
         blocker = "窗口、输出或累计预算不足，请核对未完成的批次"
     except _FAILURES:
         blocker = "平台模型不可用或归并未完成"
-    return _save(engine, settings, run, calls, rules, issues, blocker)
+    return _save(engine, settings, run, calls, rules, issues, blocker, job)

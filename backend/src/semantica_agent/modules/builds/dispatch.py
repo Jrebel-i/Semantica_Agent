@@ -26,6 +26,7 @@ def dispatch(engine: Engine, settings: Settings):
         )
         | BackgroundJob.kind.in_(
             (
+                "synthesis",
                 "evaluation.case",
                 "query.execute",
                 "feedback.draft",

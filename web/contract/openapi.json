@@ -4307,6 +4307,50 @@
         "title": "ApiEnvelope[SnapshotHistory]",
         "type": "object"
       },
+      "ApiEnvelope_SynthesisControlResult_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SynthesisControlResult"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[SynthesisControlResult]",
+        "type": "object"
+      },
       "ApiEnvelope_SynthesisEvidencePage_": {
         "properties": {
           "code": {
@@ -18497,6 +18541,81 @@
         "title": "SynthesisAnchor",
         "type": "object"
       },
+      "SynthesisCommand": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_version": {
+            "minimum": 1.0,
+            "title": "Expected Version",
+            "type": "integer"
+          },
+          "idempotency_key": {
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9._:-]+$",
+            "title": "Idempotency Key",
+            "type": "string"
+          },
+          "retry_uncertain": {
+            "default": false,
+            "title": "Retry Uncertain",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "expected_version",
+          "idempotency_key"
+        ],
+        "title": "SynthesisCommand",
+        "type": "object"
+      },
+      "SynthesisControlResult": {
+        "properties": {
+          "job_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Id"
+          },
+          "phase": {
+            "title": "Phase",
+            "type": "string"
+          },
+          "previous_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Previous Id"
+          },
+          "synthesis_run_id": {
+            "title": "Synthesis Run Id",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "synthesis_run_id",
+          "version",
+          "phase",
+          "job_id",
+          "previous_id"
+        ],
+        "title": "SynthesisControlResult",
+        "type": "object"
+      },
       "SynthesisCoverage": {
         "properties": {
           "blocked": {
@@ -18796,12 +18915,29 @@
             "title": "Task Id",
             "type": "string"
           },
+          "uncertain_batches": {
+            "title": "Uncertain Batches",
+            "type": "integer"
+          },
+          "unconfirmed_request_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Unconfirmed Request Ids",
+            "type": "array"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/SynthesisUsage"
+          },
           "version": {
             "title": "Version",
             "type": "integer"
           }
         },
         "required": [
+          "unconfirmed_request_ids",
+          "uncertain_batches",
+          "usage",
           "synthesis_run_id",
           "task_id",
           "project_id",
@@ -18820,6 +18956,37 @@
           "blocker"
         ],
         "title": "SynthesisRunDetail",
+        "type": "object"
+      },
+      "SynthesisUsage": {
+        "properties": {
+          "batches": {
+            "default": 0,
+            "title": "Batches",
+            "type": "integer"
+          },
+          "input_tokens": {
+            "default": 0,
+            "title": "Input Tokens",
+            "type": "integer"
+          },
+          "output_tokens": {
+            "default": 0,
+            "title": "Output Tokens",
+            "type": "integer"
+          },
+          "requests": {
+            "default": 0,
+            "title": "Requests",
+            "type": "integer"
+          },
+          "unknown": {
+            "default": 0,
+            "title": "Unknown",
+            "type": "integer"
+          }
+        },
+        "title": "SynthesisUsage",
         "type": "object"
       },
       "SystemEventItem": {
@@ -28637,6 +28804,67 @@
         ]
       }
     },
+    "/api/v1/distillation/{project_id}/synthesis-runs/{synthesis_run_id}/cancel": {
+      "post": {
+        "operationId": "cancel_synthesis_run_api_v1_distillation__project_id__synthesis_runs__synthesis_run_id__cancel_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "synthesis_run_id",
+            "required": true,
+            "schema": {
+              "title": "Synthesis Run Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SynthesisCommand"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_SynthesisControlResult_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Cancel Synthesis Run",
+        "tags": [
+          "distillation"
+        ]
+      }
+    },
     "/api/v1/distillation/{project_id}/synthesis-runs/{synthesis_run_id}/evidence": {
       "get": {
         "operationId": "list_synthesis_evidence_api_v1_distillation__project_id__synthesis_runs__synthesis_run_id__evidence_get",
@@ -28749,6 +28977,189 @@
           }
         },
         "summary": "List Synthesis Evidence",
+        "tags": [
+          "distillation"
+        ]
+      }
+    },
+    "/api/v1/distillation/{project_id}/synthesis-runs/{synthesis_run_id}/pause": {
+      "post": {
+        "operationId": "pause_synthesis_run_api_v1_distillation__project_id__synthesis_runs__synthesis_run_id__pause_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "synthesis_run_id",
+            "required": true,
+            "schema": {
+              "title": "Synthesis Run Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SynthesisCommand"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_SynthesisControlResult_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Pause Synthesis Run",
+        "tags": [
+          "distillation"
+        ]
+      }
+    },
+    "/api/v1/distillation/{project_id}/synthesis-runs/{synthesis_run_id}/reanalyze": {
+      "post": {
+        "operationId": "reanalyze_synthesis_run_api_v1_distillation__project_id__synthesis_runs__synthesis_run_id__reanalyze_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "synthesis_run_id",
+            "required": true,
+            "schema": {
+              "title": "Synthesis Run Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SynthesisCommand"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_SynthesisControlResult_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Reanalyze Synthesis Run",
+        "tags": [
+          "distillation"
+        ]
+      }
+    },
+    "/api/v1/distillation/{project_id}/synthesis-runs/{synthesis_run_id}/resume": {
+      "post": {
+        "operationId": "resume_synthesis_run_api_v1_distillation__project_id__synthesis_runs__synthesis_run_id__resume_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "synthesis_run_id",
+            "required": true,
+            "schema": {
+              "title": "Synthesis Run Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SynthesisCommand"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_SynthesisControlResult_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Resume Synthesis Run",
         "tags": [
           "distillation"
         ]

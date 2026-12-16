@@ -155,9 +155,9 @@ def _record(db, run, item, user_id):
     )
 
 
-def discover(engine, settings, *, user_id, frozen, target, task_id, source="migration"):
+def gather(engine, settings, *, user_id, frozen, target):
     from .evidence_identity import classify, evidence_fingerprint
-    from .evidence_sources import iter_sources, reauthorize
+    from .evidence_sources import iter_sources
 
     gathered = {}
     for mention, anchor, text in iter_sources(
@@ -195,38 +195,60 @@ def discover(engine, settings, *, user_id, frozen, target, task_id, source="migr
                 )
             }
         )
+    return gathered
+
+
+def discover(engine, settings, *, user_id, frozen, target, task_id, source="migration"):
+    gathered = gather(engine, settings, user_id=user_id, frozen=frozen, target=target)
     with create_session_factory(engine).begin() as db:
-        reauthorize(db, user_id=user_id, settings=settings, frozen=frozen)
-        run = create(
-            db, user_id=user_id, task_id=task_id, frozen=frozen, target=target, source=source
+        return record_discovery(
+            db,
+            settings,
+            gathered,
+            user_id=user_id,
+            task_id=task_id,
+            frozen=frozen,
+            target=target,
+            source=source,
         )
-        for item in gathered.values():
-            item.run_id = run.run_id
-            db.add(item)
-        db.flush()
-        for item in gathered.values():
-            _record(db, run, item, user_id)
-        if not any(i.required for i in gathered.values()):
-            run.blocker = "无适用证据"
+
+
+def record_discovery(db, settings, gathered, *, user_id, task_id, frozen, target, source):
+    """Attach verified evidence in the same transaction as any downstream outbox entry."""
+    from .evidence_sources import reauthorize
+
+    reauthorize(db, user_id=user_id, settings=settings, frozen=frozen)
+    run = create(db, user_id=user_id, task_id=task_id, frozen=frozen, target=target, source=source)
+    for item in gathered.values():
+        item.run_id = run.run_id
+        db.add(item)
+    db.flush()
+    for item in gathered.values():
+        _record(db, run, item, user_id)
+    if not any(i.required for i in gathered.values()):
+        run.blocker = "无适用证据"
     return run
 
 
 def require_reviewed(db, proposal, user_id, settings=None):
     """Both individual and batch decisions pass through this fence."""
     from .evidence_sources import reauthorize
+    from .synthesis_preview import SynthesisPreview, current_runs
 
-    runs = list(
-        db.scalars(
-            select(Run)
-            .where(Run.project_id == proposal.project_id, Run.proposal_id == proposal.proposal_id)
-            .with_for_update()
-        )
-    )
+    runs = current_runs(db, proposal)
     if proposal.source == "migration" and not runs:
         raise invalid()
     for run in runs:
+        last = db.scalar(
+            select(SynthesisPreview)
+            .where(SynthesisPreview.run_id == run.run_id)
+            .order_by(SynthesisPreview.sequence.desc())
+            .limit(1)
+        )
         if (
             run.revision != proposal.current_revision
+            or run.phase != "merged"
+            or (last is not None and last.adopted_revision is None)
             or run.blocker
             or coverage(db, run.run_id)["blocked"]
         ):
@@ -239,7 +261,12 @@ def change(db, run, updates, *, user_id, expected_version, settings=None):
     from .evidence_sources import reauthorize
 
     live = db.get(Run, run.run_id, with_for_update=True, populate_existing=True)
-    if not live or live.version != expected_version or live.proposal_id or not updates:
+    if (
+        not live
+        or live.version != expected_version
+        or (live.proposal_id and live.phase != "queued")
+        or not updates
+    ):
         raise invalid()
     reauthorize(db, user_id=user_id, settings=settings, frozen=live.frozen)
     touched = {}

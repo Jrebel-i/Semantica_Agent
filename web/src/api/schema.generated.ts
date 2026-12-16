@@ -1298,6 +1298,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/distillation/{project_id}/synthesis-runs/{synthesis_run_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Cancel Synthesis Run */
+        post: operations["cancel_synthesis_run_api_v1_distillation__project_id__synthesis_runs__synthesis_run_id__cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/distillation/{project_id}/synthesis-runs/{synthesis_run_id}/evidence": {
         parameters: {
             query?: never;
@@ -1309,6 +1326,57 @@ export interface paths {
         get: operations["list_synthesis_evidence_api_v1_distillation__project_id__synthesis_runs__synthesis_run_id__evidence_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/distillation/{project_id}/synthesis-runs/{synthesis_run_id}/pause": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Pause Synthesis Run */
+        post: operations["pause_synthesis_run_api_v1_distillation__project_id__synthesis_runs__synthesis_run_id__pause_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/distillation/{project_id}/synthesis-runs/{synthesis_run_id}/reanalyze": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Reanalyze Synthesis Run */
+        post: operations["reanalyze_synthesis_run_api_v1_distillation__project_id__synthesis_runs__synthesis_run_id__reanalyze_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/distillation/{project_id}/synthesis-runs/{synthesis_run_id}/resume": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Resume Synthesis Run */
+        post: operations["resume_synthesis_run_api_v1_distillation__project_id__synthesis_runs__synthesis_run_id__resume_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4016,6 +4084,18 @@ export interface components {
             /** Code */
             code: string;
             data?: components["schemas"]["SnapshotHistory"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[SynthesisControlResult] */
+        ApiEnvelope_SynthesisControlResult_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["SynthesisControlResult"] | null;
             /** Message */
             message: string;
             /** Request Id */
@@ -9077,6 +9157,31 @@ export interface components {
             /** Version Id */
             version_id: string;
         };
+        /** SynthesisCommand */
+        SynthesisCommand: {
+            /** Expected Version */
+            expected_version: number;
+            /** Idempotency Key */
+            idempotency_key: string;
+            /**
+             * Retry Uncertain
+             * @default false
+             */
+            retry_uncertain: boolean;
+        };
+        /** SynthesisControlResult */
+        SynthesisControlResult: {
+            /** Job Id */
+            job_id: string | null;
+            /** Phase */
+            phase: string;
+            /** Previous Id */
+            previous_id: string | null;
+            /** Synthesis Run Id */
+            synthesis_run_id: string;
+            /** Version */
+            version: number;
+        };
         /** SynthesisCoverage */
         SynthesisCoverage: {
             /** Blocked */
@@ -9181,8 +9286,41 @@ export interface components {
             target: string;
             /** Task Id */
             task_id: string;
+            /** Uncertain Batches */
+            uncertain_batches: number;
+            /** Unconfirmed Request Ids */
+            unconfirmed_request_ids: string[];
+            usage: components["schemas"]["SynthesisUsage"];
             /** Version */
             version: number;
+        };
+        /** SynthesisUsage */
+        SynthesisUsage: {
+            /**
+             * Batches
+             * @default 0
+             */
+            batches: number;
+            /**
+             * Input Tokens
+             * @default 0
+             */
+            input_tokens: number;
+            /**
+             * Output Tokens
+             * @default 0
+             */
+            output_tokens: number;
+            /**
+             * Requests
+             * @default 0
+             */
+            requests: number;
+            /**
+             * Unknown
+             * @default 0
+             */
+            unknown: number;
         };
         /**
          * SystemEventItem
@@ -13840,6 +13978,42 @@ export interface operations {
             };
         };
     };
+    cancel_synthesis_run_api_v1_distillation__project_id__synthesis_runs__synthesis_run_id__cancel_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                synthesis_run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SynthesisCommand"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_SynthesisControlResult_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_synthesis_evidence_api_v1_distillation__project_id__synthesis_runs__synthesis_run_id__evidence_get: {
         parameters: {
             query?: {
@@ -13864,6 +14038,114 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_SynthesisEvidencePage_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    pause_synthesis_run_api_v1_distillation__project_id__synthesis_runs__synthesis_run_id__pause_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                synthesis_run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SynthesisCommand"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_SynthesisControlResult_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    reanalyze_synthesis_run_api_v1_distillation__project_id__synthesis_runs__synthesis_run_id__reanalyze_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                synthesis_run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SynthesisCommand"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_SynthesisControlResult_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    resume_synthesis_run_api_v1_distillation__project_id__synthesis_runs__synthesis_run_id__resume_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                synthesis_run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SynthesisCommand"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_SynthesisControlResult_"];
                 };
             };
             /** @description Validation Error */

@@ -57,7 +57,7 @@ def test_frozen_run_reports_unique_sources_and_empty_denominators(published):
     assert data["release_id"] == args["frozen"]["release_id"]
     assert data["phase"] == "discovered" and data["version"] == 1
     assert data["proposal_id"] is None and data["revision"] is None
-    assert data["available_actions"] == []
+    assert data["available_actions"] == ["resume", "reanalyze", "cancel"]
     counts = data["coverage"]
     assert counts["raw_mentions"] == counts["unique_sources"] == counts["denominator"] == 2
     assert counts["unique_rules"] == 0

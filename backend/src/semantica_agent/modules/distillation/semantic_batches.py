@@ -58,17 +58,22 @@ def _batch(target, sources, models, limit):
 
 def plan(target, sources, models):
     """Ordinary targets take one window. Split targets keep a stable ordering and no gaps."""
-    ordered = sorted(sources, key=order)
-    if not ordered:
-        return
-    if len(ordered) <= 20:
+    # Source order is fixed from the ledger before opening any document.
+    ordered = iter(sources)
+    buffered = []
+    for source in ordered:
+        buffered.append(source)
         try:
-            whole = _batch(target, ordered, models, 12_000)
+            whole = _batch(target, buffered, models, 12_000)
         except BudgetError:
-            pass
-        else:
+            break
+    else:
+        if buffered:
             yield whole
-            return
+        return
+    from itertools import chain
+
+    ordered = chain(buffered, ordered)
     current = None
     for source in ordered:
         if current:
@@ -89,22 +94,35 @@ def platform(engine, settings):
     )
 
 
+def request_id(run_id, token, stage):
+    return sha256(f"{run_id}:{token}:{stage}".encode()).hexdigest()
+
+
 class Calls:
     """Keep model calls outside the transactions that publish verified results."""
 
-    def __init__(self, engine, settings, run, client):
+    def __init__(self, engine, settings, run, client, job=None):
+        self.job = job
+        self.token = ""
         self.engine = engine
         self.settings = settings
         self.run = run
         self.client = client
         self.models = platform(engine, settings)
-        self.count = 0
+        self.received = False
         self.usage = {}
 
     def check(self):
-        with create_session_factory(self.engine)() as db:
+        with create_session_factory(self.engine).begin() as db:
+            if self.job:
+                from .synthesis_worker import guard
+
+                guard(db, self.job, self.run)
             reauthorize(
-                db, user_id=self.run.user_id, frozen=self.run.frozen, settings=self.settings
+                db,
+                user_id=self.job.user_id if self.job else self.run.user_id,
+                frozen=self.run.frozen,
+                settings=self.settings,
             )
         if self.models != platform(self.engine, self.settings):
             raise BudgetError("平台模型配置已变化")
@@ -121,8 +139,8 @@ class Calls:
             raise BudgetError("请求与模型配置不一致")
         investigation._check_data(json.loads(envelope["messages"][-1]["content"]), model.key)
         # Map and Reduce calls are independent of the four-round investigation allowance.
-        self.count += 1
-        key = sha256(f"{self.run.run_id}:{stage}:{self.count}".encode()).hexdigest()
+        self.received = False
+        key = request_id(self.run.run_id, self.token, stage)
         ledger = Ledger(self.engine, self.run.project_id, self.run.task_id, self.run.run_id, key)
         attempt = synthesis.Attempt(key, ledger)
         reserve = model.window.output_reserve
@@ -135,6 +153,7 @@ class Calls:
                     request=request,
                     timeout=timeout,
                 )
+                self.received = True
                 attempt.account(response, length, reserve)
                 if not isinstance(response, dict) or len(encoded(response)) > reserve:
                     raise BudgetError("响应超出预留")

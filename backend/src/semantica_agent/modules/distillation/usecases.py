@@ -1705,6 +1705,7 @@ def patch_distillation_draft(
     actor: SessionData,
     payload: PatchDraftRequest,
     reset: bool = False,
+    settings=None,
     request_id: str,
     zone_c_git_root: Path | None = None,
     now: datetime | None = None,
@@ -1751,6 +1752,12 @@ def patch_distillation_draft(
 
         verify_review_evidence(current_rev)
         reviewed_files(current_rev)
+        from .synthesis_preview import advance_review, current_runs
+
+        if proposal.status != "pending_review" and current_runs(session, proposal):
+            raise AppError(
+                status_code=409, code="DISTILL_PROPOSAL_NOT_PENDING", message="请先重开审校"
+            )
         preview_id = payload.preview_id
         if preview_id or reset:
             if proposal.status != "pending_review":
@@ -1765,7 +1772,15 @@ def patch_distillation_draft(
                         status_code=422, code="INVALID_PREVIEW", message="采纳时不能另附改动"
                     )
                 require_permission(actor, "ask:chat", project_id=project_id)
-                payload = validate_preview(session, project, proposal, current_rev, preview_id)
+                payload = validate_preview(
+                    session,
+                    project,
+                    proposal,
+                    current_rev,
+                    preview_id,
+                    user_id=actor.user.user_id,
+                    settings=settings,
+                )
             else:
                 from .batch import initial_draft
 
@@ -1886,13 +1901,27 @@ def patch_distillation_draft(
             )
         if preview_id:
             require_permission(actor, "ask:chat", project_id=project_id)
-            if payload != validate_preview(session, project, proposal, current_rev, preview_id):
+            if payload != validate_preview(
+                session,
+                project,
+                proposal,
+                current_rev,
+                preview_id,
+                user_id=actor.user.user_id,
+                settings=settings,
+                adopt=True,
+            ):
                 raise AppError(status_code=409, code="INVALID_PREVIEW", message="预览来源已变化")
         _require_reconciled(engine, project, proposal, zone_c_git_root)
         ctx = _resolve_frozen_project_context(session, project)
         # Editing a rationale or re-sending the same anchors must not refresh their snapshot.
         anchors = _zone_a_anchors(ev_refs, ev_items, conflicts)
-        if anchors and anchors == _zone_a_anchors(old_refs, old_items, old_conflicts):
+        synthesis = bool(preview_id and preview_id.startswith("synth_"))
+        if (
+            not synthesis
+            and anchors
+            and anchors == _zone_a_anchors(old_refs, old_items, old_conflicts)
+        ):
             ctx["a_snapshot_ref"] = current_rev.a_snapshot_ref
         evidence_sha256 = _compute_evidence_sha256(
             impact_summary=impact_summary,
@@ -1910,6 +1939,8 @@ def patch_distillation_draft(
             decision_rationale=rationale,
         )
 
+        if not synthesis:
+            advance_review(session, proposal, proposal.current_revision)
         next_revision = proposal.current_revision + 1
         affected_metrics = list(impact_summary.get("affected_metrics") or [])
 
@@ -2556,6 +2587,9 @@ def reopen_distillation_item(
         raw_files, _ = reviewed_files(current_rev)
         check_origin(session, project, proposal, actor)
         _recheck_dependencies(session, project, proposal, actor, current_rev, reviewed, raw_files)
+        from .synthesis_preview import advance_review
+
+        advance_review(session, proposal, proposal.current_revision)
         prior_rev_num = proposal.current_revision
         next_revision = prior_rev_num + 1
         proposal.current_revision = next_revision

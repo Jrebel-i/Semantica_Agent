@@ -16,6 +16,13 @@ from semantica_agent.modules.iam.authz import require_permission
 from .evidence_ledger import Evidence, Run, coverage
 from .evidence_sources import reauthorize
 from .router import _require_actor
+from .synthesis_control import (
+    SynthesisCommand,
+    SynthesisControlResult,
+    actions,
+    control,
+    visible_phase,
+)
 
 router = APIRouter(tags=["distillation"])
 ROOT = "/api/v1/distillation/{project_id}/synthesis-runs/{synthesis_run_id}"
@@ -29,14 +36,19 @@ def _version_changed():
     )
 
 
-@contextmanager
-def _read_run(request, project_id, run_id):
+def _actor(request, project_id):
     actor = _require_actor(request)
     resolve_project_scope(request, project_id)
     if any(value != project_id for value in request.query_params.getlist("project_id")):
         raise AppError(status_code=400, code="PROJECT_CONTEXT_CONFLICT", message="项目上下文不一致")
     for permission in ("distill:manage", "knowledge:assets", "ask:chat"):
         require_permission(actor, permission, project_id=project_id)
+    return actor
+
+
+@contextmanager
+def _read_run(request, project_id, run_id):
+    actor = _actor(request, project_id)
     with create_session_factory(request.app.state.engine).begin() as db:
         run = db.scalar(
             select(Run)
@@ -71,7 +83,18 @@ class SynthesisCoverage(BaseModel):
     blocked: bool
 
 
+class SynthesisUsage(BaseModel):
+    input_tokens: int = 0
+    output_tokens: int = 0
+    requests: int = 0
+    batches: int = 0
+    unknown: int = 0
+
+
 class SynthesisRunDetail(BaseModel):
+    unconfirmed_request_ids: list[str]
+    uncertain_batches: int
+    usage: SynthesisUsage
     synthesis_run_id: str
     task_id: str
     project_id: str
@@ -106,7 +129,18 @@ def get_synthesis_run_detail(
     request: Request, response: Response, project_id: str, synthesis_run_id: str
 ) -> ApiEnvelope[SynthesisRunDetail]:
     with _read_run(request, project_id, synthesis_run_id) as (db, run):
+        from .budget_ledger import _Scope
+        from .synthesis_records import BatchRecord, pending_requests
+
+        scope = db.get(_Scope, (run.project_id, run.task_id, run.run_id, ""))
+        uncertain = db.scalar(
+            select(func.count()).select_from(BatchRecord).filter_by(run_id=run.run_id, state="sent")
+        )
+        phase = visible_phase(db, run)
         detail = SynthesisRunDetail(
+            usage=SynthesisUsage.model_validate(scope.usage if scope else run.usage),
+            uncertain_batches=uncertain,
+            unconfirmed_request_ids=[key for key, _ in pending_requests(db, run)],
             synthesis_run_id=run.run_id,
             task_id=run.task_id,
             project_id=run.project_id,
@@ -116,9 +150,9 @@ def get_synthesis_run_detail(
             release_id=run.frozen["release_id"],
             backend=run.frozen["backend"],
             manifest_digest=run.frozen["manifest_digest"],
-            phase=run.phase,
+            phase=phase,
             coverage=coverage(db, run.run_id),
-            available_actions=[],
+            available_actions=actions(phase),
             proposal_id=run.proposal_id,
             revision=run.revision,
             previous_id=run.previous_id,
@@ -212,3 +246,61 @@ def list_synthesis_evidence(
             total_pages=(total + page_size - 1) // page_size,
         )
         return _reply(request, response, data)
+
+
+def _control(request, response, project_id, run_id, action, body):
+    actor = _actor(request, project_id)
+    result = control(
+        request.app.state.engine,
+        request.app.state.settings,
+        project_id=project_id,
+        run_id=run_id,
+        user_id=actor.user.user_id,
+        action=action,
+        body=body,
+    )
+    return _reply(request, response, result)
+
+
+@router.post(ROOT + "/pause")
+def pause_synthesis_run(
+    request: Request,
+    response: Response,
+    project_id: str,
+    synthesis_run_id: str,
+    body: SynthesisCommand,
+) -> ApiEnvelope[SynthesisControlResult]:
+    return _control(request, response, project_id, synthesis_run_id, "pause", body)
+
+
+@router.post(ROOT + "/resume")
+def resume_synthesis_run(
+    request: Request,
+    response: Response,
+    project_id: str,
+    synthesis_run_id: str,
+    body: SynthesisCommand,
+) -> ApiEnvelope[SynthesisControlResult]:
+    return _control(request, response, project_id, synthesis_run_id, "resume", body)
+
+
+@router.post(ROOT + "/reanalyze")
+def reanalyze_synthesis_run(
+    request: Request,
+    response: Response,
+    project_id: str,
+    synthesis_run_id: str,
+    body: SynthesisCommand,
+) -> ApiEnvelope[SynthesisControlResult]:
+    return _control(request, response, project_id, synthesis_run_id, "reanalyze", body)
+
+
+@router.post(ROOT + "/cancel")
+def cancel_synthesis_run(
+    request: Request,
+    response: Response,
+    project_id: str,
+    synthesis_run_id: str,
+    body: SynthesisCommand,
+) -> ApiEnvelope[SynthesisControlResult]:
+    return _control(request, response, project_id, synthesis_run_id, "cancel", body)

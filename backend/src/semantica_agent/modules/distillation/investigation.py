@@ -115,6 +115,7 @@ class HttpInvestigator:
                     headers={
                         "Authorization": "Bearer " + api_key,
                         "Content-Type": "application/json",
+                        **({"X-Request-ID": self.attempt.job_id} if self.attempt else {}),
                     },
                 )
                 with conn.getresponse() as response:

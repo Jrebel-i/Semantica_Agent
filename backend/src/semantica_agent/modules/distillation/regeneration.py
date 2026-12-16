@@ -61,7 +61,7 @@ def stale():
     )
 
 
-def context(db, pid, proposal_id, uid):
+def context(db, pid, proposal_id, uid, *, reading=False):
     from semantica_agent.modules.iam.authz import require_permission
     from semantica_agent.modules.iam.usecases import resolve_job_actor
 
@@ -82,7 +82,10 @@ def context(db, pid, proposal_id, uid):
         )
     )
     if prior:
-        verify_documents(db, pid, prior)
+        from .synthesis_preview import latest_preview
+
+        if not reading or not latest_preview(db, db.get(DistillationProposal, proposal_id)):
+            verify_documents(db, pid, prior)
     project = project_lock(db, pid, uid, "distill:manage", "ask:chat")
     proposal = db.scalar(
         select(DistillationProposal)
@@ -90,6 +93,7 @@ def context(db, pid, proposal_id, uid):
             DistillationProposal.project_id == pid, DistillationProposal.proposal_id == proposal_id
         )
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if not proposal:
         raise AppError(status_code=404, code="DISTILL_PROPOSAL_NOT_FOUND", message="未找到提案")
@@ -149,6 +153,14 @@ def start(
         project, proposal, rev = context(db, project_id, proposal_id, uid)
         if rev.revision != payload.expected_revision:
             raise stale()
+        from .synthesis_preview import latest_preview
+
+        if latest_preview(db, proposal):
+            raise AppError(
+                status_code=409,
+                code="SYNTHESIS_PREVIEW_PENDING",
+                message="当前修订已有知识归并预览，请先审阅",
+            )
         _, signature = source(db, project, proposal, rev)
         previous = latest(db, proposal)
         if previous and _view(db, previous).status == "queued":
@@ -184,14 +196,53 @@ def start(
 def get(request: Request, project_id: str, proposal_id: str) -> ApiEnvelope[Preview | None]:
     uid = authorized(request, project_id).user.user_id
     with create_session_factory(request.app.state.engine).begin() as db:
-        project, proposal, rev = context(db, project_id, proposal_id, uid)
+        project, proposal, rev = context(db, project_id, proposal_id, uid, reading=True)
+        from .synthesis_preview import checked_preview, latest_preview
+
+        synthesis = latest_preview(db, proposal)
+        if synthesis:
+            draft = checked_preview(
+                db,
+                proposal,
+                rev,
+                synthesis.preview_id,
+                user_id=uid,
+                settings=request.app.state.settings,
+            )
+            return reply(
+                request,
+                Preview(
+                    preview_id=synthesis.preview_id,
+                    revision=rev.revision,
+                    status="ready",
+                    draft=draft,
+                    error_code=None,
+                ),
+            )
         row = latest(db, proposal)
         if row and row.draft:
-            validate_preview(db, project, proposal, rev, row.preview_id)
+            validate_preview(
+                db,
+                project,
+                proposal,
+                rev,
+                row.preview_id,
+                user_id=uid,
+                settings=request.app.state.settings,
+            )
         return reply(request, _view(db, row) if row else None)
 
 
-def validate_preview(db, project, proposal, revision, preview_id) -> PatchDraftRequest:
+def validate_preview(
+    db, project, proposal, revision, preview_id, *, user_id, settings, adopt=False
+) -> PatchDraftRequest:
+    if preview_id.startswith("synth_"):
+        from .synthesis_preview import checked_preview
+
+        return checked_preview(
+            db, proposal, revision, preview_id, user_id=user_id, settings=settings, adopt=adopt
+        )
+
     from .regeneration_sources import source
 
     row = latest(db, proposal)

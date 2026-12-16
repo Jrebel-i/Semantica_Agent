@@ -135,7 +135,7 @@ def _original(mention, meta, data):
     return anchor, text
 
 
-def iter_sources(engine, settings, *, user_id, frozen, target):
+def iter_sources(engine, settings, *, user_id, frozen, target, mention_ids=None, rank=None):
     """Keep repeated anchors and all triage categories. Never hold a session over a yield."""
     pid = frozen["project_id"]
     with Session(engine) as db:
@@ -148,13 +148,18 @@ def iter_sources(engine, settings, *, user_id, frozen, target):
         raise frozen_sources._unavailable()
     term = target.strip().casefold()
     items = (
-        m for m in view.manifest["mentions"] if m["normalized_term"].strip().casefold() == term
+        m
+        for m in view.manifest["mentions"]
+        if (not rank or (m["doc_id"], m["mention_id"]) in rank)
+        and (mention_ids is None or m["mention_id"] in mention_ids)
+        and m["normalized_term"].strip().casefold() == term
     )
     originals = {}
     data = None
     for mention in sorted(
         items,
         key=lambda m: (
+            rank[m["doc_id"], m["mention_id"]] if rank else 0,
             m["doc_id"],
             m["start_line"],
             m.get("start_offset") or 0,

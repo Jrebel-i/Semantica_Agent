@@ -161,6 +161,7 @@ class JobExecutionOutcome:
 
 JobDispatcher = Callable[[str], bool | None]
 BUSINESS_KINDS = {
+    "synthesis",
     "evaluation.case",
     "distillation.regenerate",
     "query.execute",
@@ -583,7 +584,7 @@ def run_claimed_job(
         assert settings is not None
         registry[row.kind] = lambda job: business.execute(engine, settings, job, migration_client)
 
-    if row.kind in ("distillation.regenerate", "query.execute", "feedback.draft"):
+    if row.kind in ("synthesis", "distillation.regenerate", "query.execute", "feedback.draft"):
         lease_seconds = max(lease_seconds, 120)
     if row.kind == "evaluation.case":
         lease_seconds = max(lease_seconds, 360)
@@ -619,6 +620,7 @@ def run_claimed_job(
         # Git commits and build publications finalize their outbox rows atomically.
         if not committed and claimed.kind in {
             "distillation.regenerate",
+            "synthesis",
             "zone_c_commit",
             "s07_build",
             "feedback.draft",
@@ -645,7 +647,12 @@ def run_claimed_job(
         )
         return "needs_reconcile"
 
-    if outcome.error_code in ("REGENERATION_LEASE_LOST", "QUERY_LEASE_LOST", "BUILD_LEASE_LOST"):
+    if outcome.error_code in (
+        "SYNTHESIS_LEASE_LOST",
+        "REGENERATION_LEASE_LOST",
+        "QUERY_LEASE_LOST",
+        "BUILD_LEASE_LOST",
+    ):
         return "stale_lease_rejected"
     fail_job(
         engine,
@@ -754,6 +761,11 @@ def scan_and_recover_jobs(
             continue
 
         with session_factory() as session:
+            if row.kind == "synthesis":
+                from semantica_agent.modules.distillation.synthesis_worker import exhausted
+
+                # Run before job, as in the interactive pause and worker paths.
+                exhausted(session, row, ts)
             res = session.execute(
                 update(BackgroundJob)
                 .where(
@@ -771,7 +783,10 @@ def scan_and_recover_jobs(
                     updated_at=ts,
                 )
             )
-            if res.rowcount == 1 and row.kind == "query.execute":
+            if res.rowcount != 1:
+                session.rollback()
+                continue
+            if row.kind == "query.execute":
                 from semantica_agent.modules.query.execution import Execution, audit
 
                 execution = session.scalar(
@@ -786,7 +801,7 @@ def scan_and_recover_jobs(
                     )
                     execution.updated_at = ts
                     audit(session, execution, "fail", execution.status)
-            if res.rowcount == 1 and row.kind == "feedback.draft":
+            if row.kind == "feedback.draft":
                 from semantica_agent.modules.distillation.feedback import Feedback
 
                 session.execute(
@@ -795,8 +810,7 @@ def scan_and_recover_jobs(
                     .values(status="SOURCE_UNAVAILABLE")
                 )
             session.commit()
-            if res.rowcount == 1:
-                marked_failed += 1
+            marked_failed += 1
 
     return RecoverySummary(
         dispatched_pending=dispatched_pending,
@@ -830,7 +844,7 @@ def list_jobs(
     page_size: int = 10,
 ) -> PaginatedData[JobItem]:
     """List background jobs with server-side pagination and business effect counts."""
-    filters = [BackgroundJob.kind.not_in(("query.execute", "evaluation.case"))]
+    filters = [BackgroundJob.kind.not_in(("query.execute", "evaluation.case", "synthesis"))]
     if project_id:
         filters.append(BackgroundJob.project_id == project_id)
     if state:
@@ -884,7 +898,7 @@ def get_job_detail(
     try:
         with session_factory() as session:
             row = session.scalar(select(BackgroundJob).where(BackgroundJob.job_id == job_id))
-            if row is None or row.kind in ("query.execute", "evaluation.case"):
+            if row is None or row.kind in ("query.execute", "evaluation.case", "synthesis"):
                 raise AppError(
                     status_code=404,
                     code="NOT_FOUND",
