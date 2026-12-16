@@ -66,6 +66,7 @@ function makeMultifileDetail(opts: {
     (opts.pendingStatus === 'RESOLVED' ? 0 : 1);
 
   return {
+    synthesis_blocked: false,
     alignment_generated: false,
     proposal_id: 'prop_air_multi',
     project_id: 'proj_air',

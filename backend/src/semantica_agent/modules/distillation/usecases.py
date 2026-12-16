@@ -57,7 +57,7 @@ from semantica_agent.modules.semantics.validator import require_writable_zone_c_
 from semantica_agent.modules.warehouse.usecases import _resolve_target_succeeded_batch
 
 ALLOWED_PROPOSAL_SOURCES = frozenset(
-    {"conversation", "coldstart", "correction", "gaps", "manual", "b_zone_alignment"}
+    {"conversation", "coldstart", "correction", "gaps", "manual", "b_zone_alignment", "migration"}
 )
 EVIDENCE_REQUIRED_SOURCES = frozenset({"conversation", "coldstart", "correction", "gaps"})
 PendingVerificationStatus = Literal[
@@ -355,6 +355,7 @@ class DistillationProposalSummary(BaseModel):
 
 
 class DistillationProposalDetail(DistillationProposalSummary):
+    synthesis_blocked: bool = False
     """Full inspection view for S11 human review workbench."""
 
     alignment_generated: bool = False
@@ -971,7 +972,10 @@ def _build_proposal_detail(
         )
         is not None
     )
+    from .evidence_ledger import synthesis_blocked
+
     return DistillationProposalDetail(
+        synthesis_blocked=synthesis_blocked(session, proposal),
         alignment_generated=generated,
         join_reports=reports,
         **summary.model_dump(),

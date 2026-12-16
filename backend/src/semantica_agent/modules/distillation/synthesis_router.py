@@ -84,6 +84,8 @@ class SynthesisCoverage(BaseModel):
 
 
 class SynthesisUsage(BaseModel):
+    input_limit: int = 0
+    output_limit: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
     requests: int = 0
@@ -129,36 +131,44 @@ def get_synthesis_run_detail(
     request: Request, response: Response, project_id: str, synthesis_run_id: str
 ) -> ApiEnvelope[SynthesisRunDetail]:
     with _read_run(request, project_id, synthesis_run_id) as (db, run):
-        from .budget_ledger import _Scope
-        from .synthesis_records import BatchRecord, pending_requests
+        return _reply(request, response, run_detail(db, run))
 
-        scope = db.get(_Scope, (run.project_id, run.task_id, run.run_id, ""))
-        uncertain = db.scalar(
-            select(func.count()).select_from(BatchRecord).filter_by(run_id=run.run_id, state="sent")
-        )
-        phase = visible_phase(db, run)
-        detail = SynthesisRunDetail(
-            usage=SynthesisUsage.model_validate(scope.usage if scope else run.usage),
-            uncertain_batches=uncertain,
-            unconfirmed_request_ids=[key for key, _ in pending_requests(db, run)],
-            synthesis_run_id=run.run_id,
-            task_id=run.task_id,
-            project_id=run.project_id,
-            source=run.source,
-            target=run.target,
-            version=run.version,
-            release_id=run.frozen["release_id"],
-            backend=run.frozen["backend"],
-            manifest_digest=run.frozen["manifest_digest"],
-            phase=phase,
-            coverage=coverage(db, run.run_id),
-            available_actions=actions(phase),
-            proposal_id=run.proposal_id,
-            revision=run.revision,
-            previous_id=run.previous_id,
-            blocker=run.blocker,
-        )
-        return _reply(request, response, detail)
+
+def run_detail(db, run):
+    from .budget_ledger import _Scope
+    from .synthesis_records import BatchRecord, pending_requests
+
+    scope = db.get(_Scope, (run.project_id, run.task_id, run.run_id, ""))
+    uncertain = db.scalar(
+        select(func.count()).select_from(BatchRecord).filter_by(run_id=run.run_id, state="sent")
+    )
+    phase = visible_phase(db, run)
+    from .budget_ledger import _CONCEPT
+
+    usage = SynthesisUsage.model_validate(scope.usage if scope else run.usage)
+    usage.input_limit = scope.limits["input_tokens"] if scope else _CONCEPT.input_tokens
+    usage.output_limit = scope.limits["output_tokens"] if scope else _CONCEPT.output_tokens
+    return SynthesisRunDetail(
+        usage=usage,
+        uncertain_batches=uncertain,
+        unconfirmed_request_ids=[key for key, _ in pending_requests(db, run)],
+        synthesis_run_id=run.run_id,
+        task_id=run.task_id,
+        project_id=run.project_id,
+        source=run.source,
+        target=run.target,
+        version=run.version,
+        release_id=run.frozen["release_id"],
+        backend=run.frozen["backend"],
+        manifest_digest=run.frozen["manifest_digest"],
+        phase=phase,
+        coverage=coverage(db, run.run_id),
+        available_actions=actions(phase),
+        proposal_id=run.proposal_id,
+        revision=run.revision,
+        previous_id=run.previous_id,
+        blocker=run.blocker,
+    )
 
 
 EvidenceStatus = Literal[

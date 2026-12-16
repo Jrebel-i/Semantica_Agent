@@ -81,6 +81,9 @@ export function detectBlockingGate(detail: DistillationProposalDetail): {
   code: string;
   message: string;
 } {
+  if (detail.synthesis_blocked) return {
+    blocked: true, code: 'SYNTHESIS_BLOCKED', message: '跨篇依据尚未核实或版本已变化，请核对迁移任务和归并预览。',
+  };
   const issue = Object.values(detail.join_reports ?? {}).find(report => report.error);
   if (issue) return {blocked: true, code: 'JOIN_REPORT_INVALID', message: String(issue.error)};
   const conflicts = (detail.conflicts ?? []) as ConflictRecord[];

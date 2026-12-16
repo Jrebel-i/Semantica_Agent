@@ -1,0 +1,178 @@
+"""S16 active migration and project-scoped task history."""
+
+from datetime import datetime
+
+from fastapi import APIRouter, Query, Request, Response
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import func, select
+
+from semantica_agent.core.envelope import ApiEnvelope, PaginatedData
+from semantica_agent.core.errors import AppError
+from semantica_agent.db.engine import create_session_factory
+
+from .evidence_ledger import Run
+from .evidence_sources import reauthorize
+from .synthesis_router import ROOT as RUN_ROOT
+from .synthesis_router import SynthesisRunDetail, _actor, _reply, run_detail
+from .synthesis_tasks import (
+    MigrationPreview,
+    MigrationReceipt,
+    MigrationScope,
+    StartMigration,
+    Task,
+    authorize,
+    preview,
+    start,
+)
+
+router = APIRouter(tags=["distillation"])
+ROOT = "/api/v1/distillation/{project_id}/synthesis-tasks"
+
+
+class MigrationTaskSummary(BaseModel):
+    task_id: str
+    mode: str
+    release_id: str
+    total: int
+    merged: int
+    blocked: int
+    created_at: datetime
+
+
+def _args(request, project_id):
+    actor = _actor(request, project_id)
+    state = request.app.state
+    return state.engine, state.settings, project_id, actor.user.user_id
+
+
+@router.post(ROOT + "/preview")
+def preview_migration(
+    request: Request, response: Response, project_id: str, body: MigrationScope
+) -> ApiEnvelope[MigrationPreview]:
+    result, *_ = preview(*_args(request, project_id), body)
+    return _reply(request, response, result)
+
+
+@router.post(ROOT)
+def start_migration(
+    request: Request, response: Response, project_id: str, body: StartMigration
+) -> ApiEnvelope[MigrationReceipt]:
+    return _reply(request, response, start(*_args(request, project_id), body))
+
+
+def _page(db, stmt, page, size, project):
+    total = db.scalar(select(func.count()).select_from(stmt.subquery()))
+    items = [project(item) for item in db.scalars(stmt.offset((page - 1) * size).limit(size))]
+    return dict(
+        items=items, page=page, page_size=size, total=total, total_pages=(total + size - 1) // size
+    )
+
+
+@router.get(ROOT)
+def migration_tasks(
+    request: Request,
+    response: Response,
+    project_id: str,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+) -> ApiEnvelope[PaginatedData[MigrationTaskSummary]]:
+    engine, _, pid, user = _args(request, project_id)
+    with create_session_factory(engine).begin() as db:
+        authorize(db, pid, user)
+        stmt = select(Task).filter_by(project_id=pid).order_by(Task.created_at.desc(), Task.task_id)
+
+        def summary(task):
+            states = list(
+                db.scalars(select(Run.phase).filter_by(project_id=pid, task_id=task.task_id))
+            )
+            return MigrationTaskSummary(
+                task_id=task.task_id,
+                mode=task.mode,
+                release_id=task.frozen["release_id"],
+                total=len(states),
+                merged=states.count("merged"),
+                blocked=states.count("blocked"),
+                created_at=task.created_at,
+            )
+
+        return _reply(request, response, _page(db, stmt, page, page_size, summary))
+
+
+@router.get(ROOT + "/{task_id}")
+def migration_runs(
+    request: Request,
+    response: Response,
+    project_id: str,
+    task_id: str,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+) -> ApiEnvelope[PaginatedData[SynthesisRunDetail]]:
+    engine, settings, pid, user = _args(request, project_id)
+    with create_session_factory(engine).begin() as db:
+        authorize(db, pid, user)
+        task = db.scalar(select(Task).filter_by(project_id=pid, task_id=task_id))
+        if not task:
+            raise AppError(
+                status_code=404, code="SYNTHESIS_TASK_NOT_FOUND", message="未找到该迁移任务"
+            )
+        reauthorize(db, user_id=user, settings=settings, frozen=task.frozen)
+        stmt = (
+            select(Run)
+            .filter_by(project_id=pid, task_id=task_id)
+            .order_by(Run.target, Run.run_id)
+            .with_for_update(read=True)
+        )
+        result = _page(db, stmt, page, page_size, lambda run: run_detail(db, run))
+        return _reply(request, response, result)
+
+
+class RunReference(BaseModel):
+    synthesis_run_id: str
+    version: int
+
+
+class TaskReferences(BaseModel):
+    items: list[RunReference]
+
+
+@router.get(ROOT + "/{task_id}/references")
+def migration_references(
+    request: Request, response: Response, project_id: str, task_id: str
+) -> ApiEnvelope[TaskReferences]:
+    """Expose opaque IDs only, so an expired release can be replaced explicitly."""
+    engine, _, pid, user = _args(request, project_id)
+    with create_session_factory(engine).begin() as db:
+        authorize(db, pid, user)
+        rows = db.execute(
+            select(Run.run_id, Run.version)
+            .filter_by(project_id=pid, task_id=task_id)
+            .order_by(Run.run_id)
+        )
+        refs = [RunReference(synthesis_run_id=k, version=v) for k, v in rows]
+        if not refs:
+            raise AppError(
+                status_code=404, code="SYNTHESIS_TASK_NOT_FOUND", message="未找到该迁移任务"
+            )
+        return _reply(request, response, TaskReferences(items=refs))
+
+
+class ExcludeEvidence(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+    expected_version: int = Field(ge=1)
+    reason: str = Field(min_length=4, max_length=512)
+    idempotency_key: str = Field(pattern=r"^[a-zA-Z0-9._:-]{1,128}$")
+
+
+@router.post(RUN_ROOT + "/evidence/{fingerprint}/exclude")
+def exclude_evidence(
+    request: Request,
+    response: Response,
+    project_id: str,
+    synthesis_run_id: str,
+    fingerprint: str,
+    body: ExcludeEvidence,
+) -> ApiEnvelope[RunReference]:
+    from .synthesis_tasks import exclude
+
+    data = exclude(*_args(request, project_id), synthesis_run_id, fingerprint, body)
+    return _reply(request, response, RunReference.model_validate(data))

@@ -1,0 +1,388 @@
+"""Select targets from the published manifest. Evidence always spans the authorized release."""
+
+from datetime import datetime
+from typing import Literal
+from uuid import uuid4
+
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import JSON, DateTime, Index, String, UniqueConstraint, select
+from sqlalchemy.orm import Mapped, mapped_column
+
+from semantica_agent.core.errors import AppError
+from semantica_agent.db.base import Base
+from semantica_agent.db.engine import create_session_factory
+from semantica_agent.modules.documents.models import ZoneADocument
+from semantica_agent.modules.iam.usecases import _utc_now
+
+from . import evidence_ledger as ledger
+from . import frozen_sources
+from .evidence_sources import reauthorize
+from .models import DistillationProposal
+from .synthesis_control import _latest, _transition, project_lock
+from .synthesis_records import digest
+
+
+class Task(Base):
+    __tablename__ = "distillation_synthesis_tasks"
+    __table_args__ = (
+        UniqueConstraint("project_id", "user_id", "key"),
+        Index("ix_synthesis_created", "project_id", "created_at"),
+    )
+    task_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    project_id: Mapped[str] = mapped_column(String(64))
+    user_id: Mapped[str] = mapped_column(String(64))
+    key: Mapped[str] = mapped_column(String(128))
+    request_digest: Mapped[str] = mapped_column(String(64))
+    mode: Mapped[str] = mapped_column(String(16))
+    frozen: Mapped[dict] = mapped_column(JSON)
+    dependencies: Mapped[dict] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utc_now)
+
+
+class MigrationScope(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    mode: Literal["full", "incremental", "selected"]
+    doc_ids: list[str] = Field(default_factory=list, max_length=1000)
+    folder_path: str | None = Field(default=None, max_length=256)
+    target: str | None = Field(default=None, min_length=1, max_length=256)
+    baseline_task_id: str | None = Field(default=None, max_length=32)
+    proposal_id: str | None = Field(default=None, max_length=40)
+    expected_revision: int | None = Field(default=None, ge=1)
+
+
+class StartMigration(MigrationScope):
+    preview_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+    idempotency_key: str = Field(pattern=r"^[a-zA-Z0-9._:-]{1,128}$")
+
+
+class MigrationPreview(BaseModel):
+    preview_digest: str
+    release_id: str
+    backend: str
+    target_documents: int
+    evidence_documents: int
+    target_count: int
+    targets: list[str]
+    batch_limit: int = 6
+    input_limit: int
+    output_limit: int
+
+
+class MigrationReceipt(BaseModel):
+    task_id: str
+
+
+def conflict():
+    return AppError(
+        status_code=409,
+        code="SYNTHESIS_SCOPE_CHANGED",
+        message="范围或基准不可用，请重新预览或全量核对",
+    )
+
+
+def authorize(db, pid, user):
+    project_lock(db, pid, user)
+
+
+def linked(db, pid, scope):
+    if scope.proposal_id is None and scope.expected_revision is None:
+        return None
+    row = db.scalar(
+        select(DistillationProposal)
+        .filter_by(project_id=pid, proposal_id=scope.proposal_id)
+        .with_for_update()
+    )
+    if (
+        not row
+        or row.current_revision != scope.expected_revision
+        or row.status != "pending_review"
+        or not scope.target
+        or row.source not in {"correction", "conversation", "coldstart", "gaps", "b_zone_alignment"}
+    ):
+        raise conflict()
+    if db.scalar(
+        select(ledger.Run.run_id).filter_by(project_id=pid, proposal_id=row.proposal_id).limit(1)
+    ):
+        raise AppError(
+            status_code=409,
+            code="SYNTHESIS_ALREADY_LINKED",
+            message="提案已关联执行，请从迁移任务继续或重分析",
+        )
+    return row
+
+
+def select_targets(db, pid, scope, docs, frozen):
+    current = set(docs)
+    if scope.mode == "selected":
+        if scope.baseline_task_id is not None:
+            raise conflict()
+        selected = set(scope.doc_ids)
+        if not selected <= current:
+            raise conflict()
+        if scope.folder_path is not None:
+            folder = scope.folder_path.rstrip("/")
+            selected.update(
+                doc
+                for doc, path in db.execute(
+                    select(ZoneADocument.doc_id, ZoneADocument.folder_path).filter_by(
+                        project_id=pid
+                    )
+                )
+                if doc in current and (path == folder or path.startswith(folder + "/"))
+            )
+        if scope.target and not scope.doc_ids and scope.folder_path is None:
+            selected = current
+        if not selected:
+            raise conflict()
+    else:
+        if scope.doc_ids or scope.folder_path is not None or scope.target:
+            raise conflict()
+        selected = current
+    if scope.mode == "incremental":
+        prior = db.scalar(select(Task).filter_by(task_id=scope.baseline_task_id, project_id=pid))
+        if (
+            not prior
+            or prior.mode == "selected"
+            or any(
+                prior.frozen.get(field) != frozen[field]
+                for field in ("project_type", "base_c_commit", "b_snapshot_ref", "backend")
+            )
+            or db.scalar(
+                select(ledger.Run.run_id)
+                .filter_by(task_id=prior.task_id, project_id=pid)
+                .where(ledger.Run.phase != "merged")
+                .limit(1)
+            )
+        ):
+            raise conflict()
+        changed = {
+            k
+            for k in current | prior.dependencies.keys()
+            if docs.get(k) != prior.dependencies.get(k)
+        }
+        if not changed:
+            return 0, []
+        # A withdrawn name is not authorized by the current release. Never
+        # expose it in a preview or use it as the title of a new run.
+        names = {t.casefold(): t for doc in docs.values() for t in doc["terms"]}
+        if any(
+            t.casefold() not in names for doc in prior.dependencies.values() for t in doc["terms"]
+        ):
+            raise conflict()
+        # Cross-document dependencies may involve any live term.
+        return len(changed), sorted(names.values())
+    if scope.baseline_task_id is not None:
+        raise conflict()
+    terms = {t for k in selected for t in docs[k]["terms"]}
+    if scope.target:
+        terms = {t for t in terms if t.casefold() == scope.target.strip().casefold()}
+        if not terms:
+            raise conflict()
+    return len(selected), sorted(terms)
+
+
+def preview(engine, settings, pid, user, scope):
+    from .budget_ledger import _TASK
+
+    factory = create_session_factory(engine)
+    with factory.begin() as db:
+        authorize(db, pid, user)
+        release, backend = _latest(db, pid)
+    frozen, view = frozen_sources._read(engine, settings, pid, user, release, backend)
+    if not view.a_recall_enabled:
+        raise conflict()
+    docs = {
+        k: dict(version=v["version_id"], sha=v["snapshot_sha256"], terms=[])
+        for k, v in view.manifest["documents"].items()
+    }
+    canonical = {}
+    for mention in view.manifest["mentions"]:
+        term = mention["normalized_term"].strip()
+        docs[mention["doc_id"]]["terms"].append(canonical.setdefault(term.casefold(), term))
+    for doc in docs.values():
+        doc["terms"] = sorted(set(doc["terms"]))
+    with factory.begin() as db:
+        reauthorize(db, user_id=user, settings=settings, frozen=frozen)
+        proposal = linked(db, pid, scope)
+        if (
+            proposal
+            and proposal.source == "b_zone_alignment"
+            and frozen["project_type"] == "knowledge_only"
+        ):
+            raise conflict()
+        count, targets = select_targets(db, pid, scope, docs, frozen)
+    signature = digest(
+        [user, frozen, scope.model_dump(include=set(MigrationScope.model_fields)), count, targets]
+    )
+    data = MigrationPreview(
+        preview_digest=signature,
+        release_id=release,
+        backend=backend,
+        target_documents=count,
+        evidence_documents=len(docs),
+        target_count=len(targets),
+        targets=targets[:100],
+        input_limit=_TASK.input_tokens,
+        output_limit=_TASK.output_tokens,
+    )
+    return data, targets, docs, frozen
+
+
+def _existing(db, pid, user, body):
+    authorize(db, pid, user)
+    task = db.scalar(select(Task).filter_by(project_id=pid, user_id=user, key=body.idempotency_key))
+    if task and task.request_digest != digest(body.model_dump()):
+        raise conflict()
+    return task
+
+
+def start(engine, settings, pid, user, body):
+    factory = create_session_factory(engine)
+    with factory.begin() as db:
+        existing = _existing(db, pid, user, body)
+        if existing:
+            return MigrationReceipt(task_id=existing.task_id)
+    info, targets, docs, frozen = preview(engine, settings, pid, user, body)
+    if info.preview_digest != body.preview_digest or not targets:
+        raise conflict()
+    gathered = ledger.gather_many(engine, settings, user_id=user, frozen=frozen, targets=targets)
+    with factory.begin() as db:
+        if db.get_bind().dialect.name == "sqlite":
+            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        existing = _existing(db, pid, user, body)
+        if existing:
+            return MigrationReceipt(task_id=existing.task_id)
+        reauthorize(db, user_id=user, settings=settings, frozen=frozen)
+        proposal = linked(db, pid, body)
+        if select_targets(db, pid, body, docs, frozen) != (info.target_documents, targets):
+            raise conflict()
+        task = Task(
+            task_id=uuid4().hex,
+            project_id=pid,
+            user_id=user,
+            key=body.idempotency_key,
+            mode=body.mode,
+            request_digest=digest(body.model_dump()),
+            frozen=frozen,
+            dependencies=docs,
+        )
+        db.add(task)
+        for target, items in gathered.items():
+            run = ledger.attach_discovery(
+                db,
+                items,
+                user_id=user,
+                task_id=task.task_id,
+                frozen=frozen,
+                target=target,
+                source=proposal.source if proposal else "migration",
+            )
+            if proposal:
+                run.proposal_id = proposal.proposal_id
+                run.revision = proposal.current_revision
+            if run.blocker:
+                run.phase = "blocked"
+            else:
+                _transition(db, run, user, "resume")
+        return MigrationReceipt(task_id=task.task_id)
+
+
+def register_reanalysis(db, run):
+    # Slash separates internal keys from client-supplied idempotency keys.
+    db.add(
+        Task(
+            task_id=run.task_id,
+            project_id=run.project_id,
+            user_id=run.user_id,
+            key="reanalysis/" + run.run_id,
+            mode="selected",
+            request_digest=digest([run.previous_id, run.run_id]),
+            frozen=run.frozen,
+            dependencies={},
+        )
+    )
+
+
+def exclude(engine, settings, pid, user, rid, key, body):
+    from semantica_agent.modules.documents.parser import ParsedLine, scan_sensitive_content
+
+    from .evidence_identity import evidence_fingerprint
+    from .evidence_sources import iter_sources
+    from .synthesis_records import Operation
+
+    if scan_sensitive_content([ParsedLine(1, body.reason, "review")]):
+        raise AppError(status_code=422, code="INVALID_EXCLUSION", message="排除理由含敏感信息")
+    factory = create_session_factory(engine)
+    signature = digest([key, body.reason, body.expected_version])
+
+    def check(db):
+        authorize(db, pid, user)
+        run = db.scalar(select(ledger.Run).filter_by(project_id=pid, run_id=rid).with_for_update())
+        if not run:
+            raise ledger.invalid()
+        reauthorize(db, user_id=user, settings=settings, frozen=run.frozen)
+        old = db.scalar(
+            select(Operation).filter_by(run_id=rid, user_id=user, key=body.idempotency_key)
+        )
+        if old:
+            if old.action != "exclude" or old.result["signature"] != signature:
+                raise conflict()
+            return run, None, old.result["reference"]
+        item = db.get(ledger.Evidence, (rid, key))
+        if (
+            run.phase != "blocked"
+            or run.version != body.expected_version
+            or not item
+            or not item.required
+            or item.status not in {"PENDING", "VERIFIED", "FAILED", "CONFLICTED"}
+        ):
+            raise ledger.invalid()
+        return run, item, None
+
+    with factory.begin() as db:
+        run, item, replay = check(db)
+        if replay:
+            return replay
+    sources = iter_sources(
+        engine,
+        settings,
+        user_id=user,
+        frozen=run.frozen,
+        target=run.target,
+        rank={(item.anchor["doc_id"], m["mention_id"]): 0 for m in item.mentions},
+    )
+    matched = [evidence_fingerprint(anchor, text) for _, anchor, text in sources]
+    if not matched or matched != [key] * len(item.mentions):
+        raise ledger.invalid()
+    with factory.begin() as db:
+        if db.get_bind().dialect.name == "sqlite":
+            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        run, item, replay = check(db)
+        if replay:
+            return replay
+        run.version += 1
+        run.updated_at = _utc_now()
+        run.blocker = "排除已记录，请续扫以核对剩余证据"
+        if item.status == "CONFLICTED" and item.rules:
+            # Keep the prior conflicting rule set in Decision. Re-read survivors
+            # before resolving anything, including conflicts involving a third row.
+            for other in db.scalars(
+                select(ledger.Evidence).filter_by(run_id=rid, required=True, status="CONFLICTED")
+            ):
+                if other.fingerprint != key and other.rules:
+                    other.status, other.rules, other.reason = "PENDING", [], "排除后待重新核实"
+                    ledger._record(db, run, other, user)
+        item.status, item.required, item.reason = "EXCLUDED", False, body.reason
+        ledger._record(db, run, item, user)
+        reference = dict(synthesis_run_id=rid, version=run.version)
+        db.add(
+            Operation(
+                run_id=rid,
+                user_id=user,
+                key=body.idempotency_key,
+                action="exclude",
+                expected_version=body.expected_version,
+                result=dict(signature=signature, reference=reference),
+            )
+        )
+        return reference

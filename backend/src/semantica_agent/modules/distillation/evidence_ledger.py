@@ -156,13 +156,20 @@ def _record(db, run, item, user_id):
 
 
 def gather(engine, settings, *, user_id, frozen, target):
+    return gather_many(engine, settings, user_id=user_id, frozen=frozen, targets=[target])[target]
+
+
+def gather_many(engine, settings, *, user_id, frozen, targets):
+    """Read each source document once across all concepts in this task."""
     from .evidence_identity import classify, evidence_fingerprint
     from .evidence_sources import iter_sources
 
-    gathered = {}
+    names = {t.strip().casefold(): t for t in targets}
+    groups = {t: {} for t in targets}
     for mention, anchor, text in iter_sources(
-        engine, settings, user_id=user_id, frozen=frozen, target=target
+        engine, settings, user_id=user_id, frozen=frozen, target=targets
     ):
+        gathered = groups[names[mention["normalized_term"].strip().casefold()]]
         key = evidence_fingerprint(anchor, text)
         status, reason = classify(mention, text)
         item = gathered.setdefault(
@@ -195,7 +202,7 @@ def gather(engine, settings, *, user_id, frozen, target):
                 )
             }
         )
-    return gathered
+    return groups
 
 
 def discover(engine, settings, *, user_id, frozen, target, task_id, source="migration"):
@@ -218,6 +225,13 @@ def record_discovery(db, settings, gathered, *, user_id, task_id, frozen, target
     from .evidence_sources import reauthorize
 
     reauthorize(db, user_id=user_id, settings=settings, frozen=frozen)
+    return attach_discovery(
+        db, gathered, user_id=user_id, task_id=task_id, frozen=frozen, target=target, source=source
+    )
+
+
+def attach_discovery(db, gathered, *, user_id, task_id, frozen, target, source):
+    """Caller holds the project lock and has reauthorized this frozen release."""
     run = create(db, user_id=user_id, task_id=task_id, frozen=frozen, target=target, source=source)
     for item in gathered.values():
         item.run_id = run.run_id
@@ -233,9 +247,15 @@ def record_discovery(db, settings, gathered, *, user_id, task_id, frozen, target
 def require_reviewed(db, proposal, user_id, settings=None):
     """Both individual and batch decisions pass through this fence."""
     from .evidence_sources import reauthorize
+
+    for run in reviewed_runs(db, proposal, lock=True):
+        reauthorize(db, user_id=user_id, settings=settings, frozen=run.frozen)
+
+
+def reviewed_runs(db, proposal, *, lock=False):
     from .synthesis_preview import SynthesisPreview, current_runs
 
-    runs = current_runs(db, proposal)
+    runs = current_runs(db, proposal, lock=lock)
     if proposal.source == "migration" and not runs:
         raise invalid()
     for run in runs:
@@ -253,7 +273,15 @@ def require_reviewed(db, proposal, user_id, settings=None):
             or coverage(db, run.run_id)["blocked"]
         ):
             raise invalid()
-        reauthorize(db, user_id=user_id, settings=settings, frozen=run.frozen)
+    return runs
+
+
+def synthesis_blocked(db, proposal):
+    try:
+        reviewed_runs(db, proposal)
+    except AppError:
+        return True
+    return False
 
 
 def change(db, run, updates, *, user_id, expected_version, settings=None):
@@ -362,7 +390,7 @@ def _check_conflicts(db, run, touched, active):
     rules = {}
     sources = {}
     groups = {}
-    for row in db.scalars(select(Evidence).where(Evidence.run_id == run.run_id)):
+    for row in db.scalars(select(Evidence).filter_by(run_id=run.run_id, required=True)):
         for entry in row.rules:
             key = entry["fingerprint"]
             if key not in rules:

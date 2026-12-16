@@ -253,22 +253,20 @@ def checked_preview(db, proposal, revision, preview_id, *, user_id, settings, ad
     return draft
 
 
-def _linked_runs(db, proposal):
-    return {
-        run.run_id: run
-        for run in db.scalars(
-            select(Run)
-            .where(Run.project_id == proposal.project_id, Run.proposal_id == proposal.proposal_id)
-            .order_by(Run.run_id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
-    }
+def _linked_runs(db, proposal, *, lock=True):
+    stmt = (
+        select(Run)
+        .where(Run.project_id == proposal.project_id, Run.proposal_id == proposal.proposal_id)
+        .order_by(Run.run_id)
+    )
+    if lock:
+        stmt = stmt.with_for_update().execution_options(populate_existing=True)
+    return {run.run_id: run for run in db.scalars(stmt)}
 
 
-def current_runs(db, proposal):
+def current_runs(db, proposal, *, lock=True):
     """Keep each original binding until an explicit adoption supersedes its lineage."""
-    return _active_runs(db, proposal, _linked_runs(db, proposal))
+    return _active_runs(db, proposal, _linked_runs(db, proposal, lock=lock))
 
 
 def _active_runs(db, proposal, runs):

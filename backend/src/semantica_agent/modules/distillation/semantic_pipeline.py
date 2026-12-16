@@ -123,6 +123,10 @@ def _links(rules, status, reason):
 
 def _save(engine, settings, run, calls, rules, issues, blocker, job):
     with create_session_factory(engine).begin() as db:
+        # Publication and task controls also acquire the project before the run.
+        from semantica_agent.modules.warehouse.publication import lock_project
+
+        lock_project(db, run.project_id)
         live = db.get(ledger.Run, run.run_id, with_for_update=True)
         if not live or live.version != run.version or live.phase != run.phase:
             raise ledger.invalid()

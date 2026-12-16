@@ -1,3 +1,4 @@
+import { KnowledgeMigration } from './KnowledgeMigration';
 import { ScenarioReverse } from './ScenarioPanel';
 import {
   ArrowLeft,
@@ -64,6 +65,7 @@ function collectMatchingFolderPaths(nodes: ZoneAFolderNode[]): Record<string, bo
 }
 
 interface ZoneADocumentsPanelProps {
+  canMigrate?: boolean;
   project: ProjectItem;
   onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
 }
@@ -72,7 +74,7 @@ export function ZoneADocumentsPanel(props: ZoneADocumentsPanelProps) {
   return <ProjectDocuments key={props.project.project_id} {...props} />;
 }
 
-function ProjectDocuments({ project, onUnauthorized }: ZoneADocumentsPanelProps) {
+function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocumentsPanelProps) {
   const projectId = project.project_id;
   const isArchived = project.status === 'archived';
 
@@ -605,6 +607,10 @@ function ProjectDocuments({ project, onUnauthorized }: ZoneADocumentsPanelProps)
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {canMigrate && project.status === 'active' && (
+            <KnowledgeMigration projectId={projectId} documents={selectedDocIds} folder={selectedFolder}
+              onUnauthorized={onUnauthorized} />
+          )}
           <button
             type="button"
             disabled={isArchived}

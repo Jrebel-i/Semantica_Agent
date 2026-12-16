@@ -488,7 +488,10 @@ export function WorkbenchView({
         )
       ) : route.view === 'knowledge' && (route.subView === 'documents' || route.subView === null) ? (
         activeProject ? (
-          <ZoneADocumentsPanel project={activeProject} onUnauthorized={onUnauthorized} />
+          <ZoneADocumentsPanel key={draftScope}
+            canMigrate={(['ask:chat','knowledge:assets','distill:manage'] as const)
+              .every(code => hasAnyPermission(session,[code],activeProject.project_id))}
+            project={activeProject} onUnauthorized={onUnauthorized} />
         ) : (
           <RequestStateView
             state={{

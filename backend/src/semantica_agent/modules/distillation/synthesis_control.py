@@ -89,9 +89,7 @@ def _exhausted():
     )
 
 
-def _check(db, settings, pid, rid, uid, action, body):
-    from .synthesis_records import Operation
-
+def project_lock(db, pid, uid):
     project = db.get(Project, pid, with_for_update=True)
     actor = resolve_job_actor(db, user_id=uid, job_id="synthesis_control")
     for permission in ("distill:manage", "knowledge:assets", "ask:chat"):
@@ -100,6 +98,12 @@ def _check(db, settings, pid, rid, uid, action, body):
         raise AppError(
             status_code=409, code="PROJECT_INACTIVE", message="项目不可用，无法更改执行状态"
         )
+
+
+def _check(db, settings, pid, rid, uid, action, body):
+    from .synthesis_records import Operation
+
+    project_lock(db, pid, uid)
     run = db.scalar(select(ledger.Run).filter_by(project_id=pid, run_id=rid).with_for_update())
     if not run or run.frozen.get("project_id") != pid:
         raise AppError(status_code=404, code="SYNTHESIS_RUN_NOT_FOUND", message="未找到该执行")
@@ -144,11 +148,11 @@ def _latest(db, pid):
     return row
 
 
-def _transition(db, run, user_id, action, body):
+def _transition(db, run, user_id, action, *, retry_uncertain=False):
     if action == "resume":
         from .synthesis_records import reconcile
 
-        reconcile(db, run, ack=body.retry_uncertain)
+        reconcile(db, run, ack=retry_uncertain)
         _available(db, run)
     if run.phase == "queued":
         from .synthesis_worker import active_batch_job, cancel
@@ -243,6 +247,8 @@ def control(engine, settings, *, project_id, run_id, user_id, action, body):
         if replay:
             return replay
         if action == "reanalyze":
+            from .synthesis_tasks import register_reanalysis
+
             previous = run
             previous.version += 1
             previous.updated_at = _utc_now()
@@ -259,7 +265,8 @@ def control(engine, settings, *, project_id, run_id, user_id, action, body):
             run.previous_id = previous.run_id
             run.proposal_id = previous.proposal_id
             run.revision = previous.revision
-        result = _transition(db, run, user_id, action, body)
+            register_reanalysis(db, run)
+        result = _transition(db, run, user_id, action, retry_uncertain=body.retry_uncertain)
         db.add(
             Operation(
                 id=uuid4().hex,

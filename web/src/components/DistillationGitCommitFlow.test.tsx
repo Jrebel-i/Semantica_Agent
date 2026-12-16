@@ -41,6 +41,7 @@ function makeProposalDetail(opts: {
   commitErrorMessage?: string | null;
 }): DistillationProposalDetail {
   return {
+    synthesis_blocked: false,
     alignment_generated: false,
     proposal_id: 'prop_git_1',
     project_id: 'proj_air',

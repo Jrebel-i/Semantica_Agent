@@ -2459,6 +2459,94 @@
         "title": "ApiEnvelope[MappingPreview]",
         "type": "object"
       },
+      "ApiEnvelope_MigrationPreview_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MigrationPreview"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[MigrationPreview]",
+        "type": "object"
+      },
+      "ApiEnvelope_MigrationReceipt_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MigrationReceipt"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[MigrationReceipt]",
+        "type": "object"
+      },
       "ApiEnvelope_ModelCapabilitiesListData_": {
         "properties": {
           "code": {
@@ -2809,6 +2897,94 @@
           "request_id"
         ],
         "title": "ApiEnvelope[PaginatedData[JobItem]]",
+        "type": "object"
+      },
+      "ApiEnvelope_PaginatedData_MigrationTaskSummary__": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PaginatedData_MigrationTaskSummary_"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[PaginatedData[MigrationTaskSummary]]",
+        "type": "object"
+      },
+      "ApiEnvelope_PaginatedData_SynthesisRunDetail__": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PaginatedData_SynthesisRunDetail_"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[PaginatedData[SynthesisRunDetail]]",
         "type": "object"
       },
       "ApiEnvelope_PaginatedData_SystemEventItem__": {
@@ -3955,6 +4131,50 @@
         "title": "ApiEnvelope[RunItem]",
         "type": "object"
       },
+      "ApiEnvelope_RunReference_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RunReference"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[RunReference]",
+        "type": "object"
+      },
       "ApiEnvelope_SampleResult_": {
         "properties": {
           "code": {
@@ -4481,6 +4701,50 @@
           "request_id"
         ],
         "title": "ApiEnvelope[SystemEventItem]",
+        "type": "object"
+      },
+      "ApiEnvelope_TaskReferences_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TaskReferences"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[TaskReferences]",
         "type": "object"
       },
       "ApiEnvelope_TicketItem_": {
@@ -8924,7 +9188,6 @@
         "type": "object"
       },
       "DistillationProposalDetail": {
-        "description": "Full inspection view for S11 human review workbench.",
         "properties": {
           "a_snapshot_ref": {
             "anyOf": [
@@ -9368,6 +9631,11 @@
           "summary": {
             "title": "Summary",
             "type": "string"
+          },
+          "synthesis_blocked": {
+            "default": false,
+            "title": "Synthesis Blocked",
+            "type": "boolean"
           },
           "title": {
             "title": "Title",
@@ -11327,6 +11595,34 @@
         "title": "EvidenceConflictInput",
         "type": "object"
       },
+      "ExcludeEvidence": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_version": {
+            "minimum": 1.0,
+            "title": "Expected Version",
+            "type": "integer"
+          },
+          "idempotency_key": {
+            "pattern": "^[a-zA-Z0-9._:-]{1,128}$",
+            "title": "Idempotency Key",
+            "type": "string"
+          },
+          "reason": {
+            "maxLength": 512,
+            "minLength": 4,
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_version",
+          "reason",
+          "idempotency_key"
+        ],
+        "title": "ExcludeEvidence",
+        "type": "object"
+      },
       "FeedbackBudget": {
         "properties": {
           "calls": {
@@ -13040,6 +13336,212 @@
         "title": "MappingPreview",
         "type": "object"
       },
+      "MigrationPreview": {
+        "properties": {
+          "backend": {
+            "title": "Backend",
+            "type": "string"
+          },
+          "batch_limit": {
+            "default": 6,
+            "title": "Batch Limit",
+            "type": "integer"
+          },
+          "evidence_documents": {
+            "title": "Evidence Documents",
+            "type": "integer"
+          },
+          "input_limit": {
+            "title": "Input Limit",
+            "type": "integer"
+          },
+          "output_limit": {
+            "title": "Output Limit",
+            "type": "integer"
+          },
+          "preview_digest": {
+            "title": "Preview Digest",
+            "type": "string"
+          },
+          "release_id": {
+            "title": "Release Id",
+            "type": "string"
+          },
+          "target_count": {
+            "title": "Target Count",
+            "type": "integer"
+          },
+          "target_documents": {
+            "title": "Target Documents",
+            "type": "integer"
+          },
+          "targets": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Targets",
+            "type": "array"
+          }
+        },
+        "required": [
+          "preview_digest",
+          "release_id",
+          "backend",
+          "target_documents",
+          "evidence_documents",
+          "target_count",
+          "targets",
+          "input_limit",
+          "output_limit"
+        ],
+        "title": "MigrationPreview",
+        "type": "object"
+      },
+      "MigrationReceipt": {
+        "properties": {
+          "task_id": {
+            "title": "Task Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "task_id"
+        ],
+        "title": "MigrationReceipt",
+        "type": "object"
+      },
+      "MigrationScope": {
+        "additionalProperties": false,
+        "properties": {
+          "baseline_task_id": {
+            "anyOf": [
+              {
+                "maxLength": 32,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Baseline Task Id"
+          },
+          "doc_ids": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 1000,
+            "title": "Doc Ids",
+            "type": "array"
+          },
+          "expected_revision": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Revision"
+          },
+          "folder_path": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Folder Path"
+          },
+          "mode": {
+            "enum": [
+              "full",
+              "incremental",
+              "selected"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "proposal_id": {
+            "anyOf": [
+              {
+                "maxLength": 40,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proposal Id"
+          },
+          "target": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target"
+          }
+        },
+        "required": [
+          "mode"
+        ],
+        "title": "MigrationScope",
+        "type": "object"
+      },
+      "MigrationTaskSummary": {
+        "properties": {
+          "blocked": {
+            "title": "Blocked",
+            "type": "integer"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "merged": {
+            "title": "Merged",
+            "type": "integer"
+          },
+          "mode": {
+            "title": "Mode",
+            "type": "string"
+          },
+          "release_id": {
+            "title": "Release Id",
+            "type": "string"
+          },
+          "task_id": {
+            "title": "Task Id",
+            "type": "string"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "task_id",
+          "mode",
+          "release_id",
+          "total",
+          "merged",
+          "blocked",
+          "created_at"
+        ],
+        "title": "MigrationTaskSummary",
+        "type": "object"
+      },
       "ModelCapabilitiesListData": {
         "description": "Response payload for GET /api/v1/admin/litellm/models/capabilities.",
         "properties": {
@@ -13675,6 +14177,42 @@
         "title": "PaginatedData[JobItem]",
         "type": "object"
       },
+      "PaginatedData_MigrationTaskSummary_": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/MigrationTaskSummary"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "page": {
+            "title": "Page",
+            "type": "integer"
+          },
+          "page_size": {
+            "title": "Page Size",
+            "type": "integer"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          },
+          "total_pages": {
+            "title": "Total Pages",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "page",
+          "page_size",
+          "total",
+          "total_pages"
+        ],
+        "title": "PaginatedData[MigrationTaskSummary]",
+        "type": "object"
+      },
       "PaginatedData_ScenarioDetail_": {
         "properties": {
           "items": {
@@ -13709,6 +14247,42 @@
           "total_pages"
         ],
         "title": "PaginatedData[ScenarioDetail]",
+        "type": "object"
+      },
+      "PaginatedData_SynthesisRunDetail_": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/SynthesisRunDetail"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "page": {
+            "title": "Page",
+            "type": "integer"
+          },
+          "page_size": {
+            "title": "Page Size",
+            "type": "integer"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          },
+          "total_pages": {
+            "title": "Total Pages",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "page",
+          "page_size",
+          "total",
+          "total_pages"
+        ],
+        "title": "PaginatedData[SynthesisRunDetail]",
         "type": "object"
       },
       "PaginatedData_SystemEventItem_": {
@@ -16822,6 +17396,24 @@
         "title": "RunItem",
         "type": "object"
       },
+      "RunReference": {
+        "properties": {
+          "synthesis_run_id": {
+            "title": "Synthesis Run Id",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "synthesis_run_id",
+          "version"
+        ],
+        "title": "RunReference",
+        "type": "object"
+      },
       "SampleInput": {
         "additionalProperties": false,
         "properties": {
@@ -18400,6 +18992,106 @@
         "title": "Start",
         "type": "object"
       },
+      "StartMigration": {
+        "additionalProperties": false,
+        "properties": {
+          "baseline_task_id": {
+            "anyOf": [
+              {
+                "maxLength": 32,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Baseline Task Id"
+          },
+          "doc_ids": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 1000,
+            "title": "Doc Ids",
+            "type": "array"
+          },
+          "expected_revision": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Revision"
+          },
+          "folder_path": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Folder Path"
+          },
+          "idempotency_key": {
+            "pattern": "^[a-zA-Z0-9._:-]{1,128}$",
+            "title": "Idempotency Key",
+            "type": "string"
+          },
+          "mode": {
+            "enum": [
+              "full",
+              "incremental",
+              "selected"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "preview_digest": {
+            "pattern": "^[a-f0-9]{64}$",
+            "title": "Preview Digest",
+            "type": "string"
+          },
+          "proposal_id": {
+            "anyOf": [
+              {
+                "maxLength": 40,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proposal Id"
+          },
+          "target": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target"
+          }
+        },
+        "required": [
+          "mode",
+          "preview_digest",
+          "idempotency_key"
+        ],
+        "title": "StartMigration",
+        "type": "object"
+      },
       "StopMessage": {
         "properties": {
           "run_id": {
@@ -18965,9 +19657,19 @@
             "title": "Batches",
             "type": "integer"
           },
+          "input_limit": {
+            "default": 0,
+            "title": "Input Limit",
+            "type": "integer"
+          },
           "input_tokens": {
             "default": 0,
             "title": "Input Tokens",
+            "type": "integer"
+          },
+          "output_limit": {
+            "default": 0,
+            "title": "Output Limit",
             "type": "integer"
           },
           "output_tokens": {
@@ -19047,6 +19749,22 @@
           "created_at_utc"
         ],
         "title": "SystemEventItem",
+        "type": "object"
+      },
+      "TaskReferences": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/RunReference"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "TaskReferences",
         "type": "object"
       },
       "TicketItem": {
@@ -28982,6 +29700,76 @@
         ]
       }
     },
+    "/api/v1/distillation/{project_id}/synthesis-runs/{synthesis_run_id}/evidence/{fingerprint}/exclude": {
+      "post": {
+        "operationId": "exclude_evidence_api_v1_distillation__project_id__synthesis_runs__synthesis_run_id__evidence__fingerprint__exclude_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "synthesis_run_id",
+            "required": true,
+            "schema": {
+              "title": "Synthesis Run Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "fingerprint",
+            "required": true,
+            "schema": {
+              "title": "Fingerprint",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExcludeEvidence"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_RunReference_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Exclude Evidence",
+        "tags": [
+          "distillation"
+        ]
+      }
+    },
     "/api/v1/distillation/{project_id}/synthesis-runs/{synthesis_run_id}/pause": {
       "post": {
         "operationId": "pause_synthesis_run_api_v1_distillation__project_id__synthesis_runs__synthesis_run_id__pause_post",
@@ -29160,6 +29948,299 @@
           }
         },
         "summary": "Resume Synthesis Run",
+        "tags": [
+          "distillation"
+        ]
+      }
+    },
+    "/api/v1/distillation/{project_id}/synthesis-tasks": {
+      "get": {
+        "operationId": "migration_tasks_api_v1_distillation__project_id__synthesis_tasks_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "default": 1,
+              "minimum": 1,
+              "title": "Page",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Page Size",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_PaginatedData_MigrationTaskSummary__"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Migration Tasks",
+        "tags": [
+          "distillation"
+        ]
+      },
+      "post": {
+        "operationId": "start_migration_api_v1_distillation__project_id__synthesis_tasks_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartMigration"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_MigrationReceipt_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Start Migration",
+        "tags": [
+          "distillation"
+        ]
+      }
+    },
+    "/api/v1/distillation/{project_id}/synthesis-tasks/preview": {
+      "post": {
+        "operationId": "preview_migration_api_v1_distillation__project_id__synthesis_tasks_preview_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MigrationScope"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_MigrationPreview_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Preview Migration",
+        "tags": [
+          "distillation"
+        ]
+      }
+    },
+    "/api/v1/distillation/{project_id}/synthesis-tasks/{task_id}": {
+      "get": {
+        "operationId": "migration_runs_api_v1_distillation__project_id__synthesis_tasks__task_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "title": "Task Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "default": 1,
+              "minimum": 1,
+              "title": "Page",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Page Size",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_PaginatedData_SynthesisRunDetail__"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Migration Runs",
+        "tags": [
+          "distillation"
+        ]
+      }
+    },
+    "/api/v1/distillation/{project_id}/synthesis-tasks/{task_id}/references": {
+      "get": {
+        "description": "Expose opaque IDs only, so an expired release can be replaced explicitly.",
+        "operationId": "migration_references_api_v1_distillation__project_id__synthesis_tasks__task_id__references_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "title": "Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_TaskReferences_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Migration References",
         "tags": [
           "distillation"
         ]

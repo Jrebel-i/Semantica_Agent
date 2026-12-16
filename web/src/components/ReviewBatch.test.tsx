@@ -327,3 +327,36 @@ it('reads the frozen file in both modes for a historical revision with the same 
   await user.click(screen.getByTestId('btn-mode-form'));
   expect(screen.getByTestId('input-distill-form-display-name')).toHaveValue('名称2');
 });
+
+it.each(['correction','conversation','coldstart','gaps','b_zone_alignment'])('跨篇归并沿用 %s 的人工稿修订，预览不落稿',async source=>{
+  const item=proposal('a',source,3);
+  const writes:unknown[]=[];
+  const {user}=start((path,body)=>{
+    if(path.startsWith('items?')) return reply({items:[item],total:1});
+    if(path==='items/a') return reply(item);
+    if(path==='synthesis-tasks/preview'){
+      writes.push(body);
+      return reply({target_count:0,target_documents:0,evidence_documents:5,targets:[]});
+    }
+    if(path==='items/a/re-reason') return reply({revision:3,preview_id:'synth_a',status:'ready',
+      draft:{expected_revision:3,files:[{file_path:'ontology/a.yaml',operation:'update',yaml_content:'name: 归并结果'}],
+      evidence_items:[{doc_id:'doc2',version_id:'v2',start_line:2,end_line:4}]}});
+    return reply(null);
+  },'all',{canAlign:true});
+  await user.click(await screen.findByRole('button',{name:'跨篇归并'}));
+  await user.type(screen.getByLabelText('指定概念'),'订单');
+  await user.click(screen.getByText('预览范围'));
+  expect(await screen.findByText('范围内没有可迁移的概念')).toBeVisible();
+  expect(writes).toEqual([{mode:'selected',proposal_id:'a',expected_revision:3,target:'订单'}]);
+  await user.keyboard('{Escape}');
+  expect(await screen.findByText('name: 归并结果')).toBeVisible();
+  expect(screen.getByText(/doc2.*v2.*2–4/)).toBeVisible();
+  expect(screen.getByTestId('detail-current-revision')).toHaveTextContent('rev 3');
+});
+it('跨篇依据未完成时，单条和批量批准均不可用',async()=>{
+  const item={...proposal('a','migration'),synthesis_blocked:true};
+  const {user}=start(path=>reply(path.startsWith('items?')?{items:[item],total:1}:item));
+  await user.click(await screen.findByLabelText('已审阅整份修订，加入批量'));
+  expect(screen.getByTestId('btn-distill-approve')).toBeDisabled();
+  expect(screen.getByText('批量批准')).toBeDisabled();
+});

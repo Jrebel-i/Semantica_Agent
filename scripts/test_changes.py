@@ -58,9 +58,9 @@ FRONTEND = {
     "retrieval": "RetrievalFlow RbacFlow WorkbenchShell",
     "build": "BuildFlow DtbPull WorkbenchShell RbacFlow",
     "dtbpull warehouse zoneb": "DtbPull ZoneB MappingLedger",
-    "zonea documents": "ZoneA DistillationMultifile",
+    "zonea documents knowledgemigration migration usemigration": "ZoneA DistillationMultifile KnowledgeMigration",
     "zonec semantics mapping": "ZoneC MappingLedger DistillationGit semanticsApi",
-    "distillation joinevidence feedback reviewbatch reviewregenerate alignmentreview": "ReviewBatch FeedbackPanel FeedbackScan feedbackScan Distillation MappingLedger",
+    "distillation joinevidence feedback reviewbatch reviewregenerate alignmentreview": "KnowledgeMigration ReviewBatch FeedbackPanel FeedbackScan feedbackScan Distillation MappingLedger",
     "evaluation case goldform ticket": "EvaluationFlow CasePanel caseGold TicketFlow ChatSessionsFlow chatRun WorkbenchShell",
     "cliplans query usemessagequery chat usechat useattachments clarification cliclarification": (
         "QueryCard queryPlan queryPreview ChatSessionsFlow Personal WorkbenchShell chatRun sseParser "

@@ -283,10 +283,16 @@ def test_synthesis_evidence_includes_approval_and_source_authorization():
     plan = select_tests(["backend/src/semantica_agent/modules/distillation/synthesis_router.py"])
     assert plan.contract
     assert {"tests/test_evidence_ledger.py", "tests/test_evidence_sources.py",
-            "tests/test_synthesis_router.py", "tests/test_synthesis_pg.py",
+            "tests/test_synthesis_tasks.py", "tests/test_synthesis_router.py", "tests/test_synthesis_pg.py",
             "tests/test_synthesis_checkpoints.py", "tests/test_synthesis_control.py",
             "tests/test_synthesis_worker.py", "tests/test_synthesis_preview.py", "tests/test_synthesis_draft.py",
             "tests/test_semantic_pipeline.py", "tests/test_semantic_extract.py",
             "tests/test_semantic_reduce.py", "tests/test_synthesis_candidate.py",
             "tests/test_multifile_revision_freeze.py",
             "tests/test_review_batch.py"} <= plan.backend
+
+
+def test_migration_components_select_workflow_regression():
+    for module in ("MigrationEvidence.tsx", "useMigration.ts", "KnowledgeMigration.tsx"):
+        plan = select_tests([f"web/src/components/{module}"])
+        assert "src/components/KnowledgeMigration.test.tsx" in plan.web

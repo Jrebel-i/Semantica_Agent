@@ -185,6 +185,12 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 | --- | --- | --- |
 | POST | `/chat/sessions/{session_id}/corrections` | `ask:chat` |
 | GET | `/distillation/{project_id}/synthesis-runs/{synthesis_run_id}` | `distill:manage` + `knowledge:assets` + `ask:chat` |
+| POST | `/distillation/{project_id}/synthesis-tasks/preview` | 同上 |
+| POST | `/distillation/{project_id}/synthesis-tasks` | 同上，预览摘要与幂等键必填 |
+| GET | `/distillation/{project_id}/synthesis-tasks` | 同上 |
+| GET | `/distillation/{project_id}/synthesis-tasks/{task_id}` | 同上 |
+| GET | `/distillation/{project_id}/synthesis-tasks/{task_id}/references` | 同上，仅执行 ID 和版本 |
+| POST | `/distillation/{project_id}/synthesis-runs/{synthesis_run_id}/evidence/{fingerprint}/exclude` | 同上，版本、单条理由与幂等键必填 |
 | GET | `/distillation/{project_id}/synthesis-runs/{synthesis_run_id}/evidence` | 同上 |
 | POST | `/distillation/{project_id}/synthesis-runs/{synthesis_run_id}/{pause,resume,reanalyze,cancel}` | 同上，执行版本与幂等键必填 |
 | GET | `/distillation/{project_id}/{channel}/items` | `distill:manage` |
@@ -217,11 +223,11 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 
 ### [S16](16-scalable-knowledge-synthesis.md) · 主动迁移与续扫
 
-执行详情和出处分页已列入上表，其余为候选 REST 扩展，单独评审 OpenAPI 和前端类型，不改变 88 条基线及十项 MCP。相对路径以 `/distillation/{project_id}` 为根。S11 负责业务执行，S01 调度，S04 负责授权原文，S13 管理后台模型能力。
+以下 REST 扩展已纳入 OpenAPI 和前端类型，保留原 88 条基线及十项 MCP。相对路径以 `/distillation/{project_id}` 为根。S11 负责业务执行，S01 调度，S04 负责授权原文，S13 管理后台模型能力。
 
-| 候选操作 | 输入与结果 |
+| 操作 | 输入与结果 |
 | --- | --- |
-| `POST /synthesis-tasks/preview`、`POST /synthesis-tasks` | 模式 full、incremental 或 selected，目标文件夹、文档或概念，增量基准和预算。服务端解析目标与取证范围，返回版本、预计规模或未知。发起核对预览版本及幂等键，返回任务 ID |
+| `POST /synthesis-tasks/preview`、`POST /synthesis-tasks` | 模式 full、incremental 或 selected，目标文件夹、文档或概念，增量基准。服务端给出预算上限。服务端解析目标与取证范围，返回版本、预计规模或未知。发起核对预览版本及幂等键，返回任务 ID |
 | `GET /synthesis-tasks`、`GET /synthesis-tasks/{task_id}` | 按项目分页查看任务、概念执行、部分失败、累计消耗和剩余额度。无变更时明确显示零目标 |
 | `GET /synthesis-runs/{synthesis_run_id}`、同路径下 `GET /evidence` | 返回执行版本、阶段、统计、可用操作、可空提案及修订。按 status、page、page_size 分页获取授权锚点、规则指纹及阻塞原因。可带 expected_version，版本不符返回 409 |
 | `POST /synthesis-runs/{synthesis_run_id}/pause`、同级 `resume`、`reanalyze`、`cancel` | 预期执行版本和幂等键。未确认回执须按请求 ID 对账，确认重试可能重复计费后传 `retry_uncertain=true`。暂停或继续原执行，按最新版重分析返回新执行 ID，取消停止调度。没有提案也能操作。重复请求幂等，并发冲突返回 409 |

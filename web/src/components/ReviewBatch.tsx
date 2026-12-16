@@ -132,7 +132,7 @@ export function ReviewChoice({detail,dirty,comment}:{detail:Detail;dirty:boolean
   const {selected,choose}=useReview();
   const id=detail.proposal_id;
   const row=selected.get(id);
-  const stale=row && (row.detail.current_revision!==detail.current_revision ||
+  const stale=row && (row.detail.synthesis_blocked!==detail.synthesis_blocked || row.detail.current_revision!==detail.current_revision ||
     row.detail.evidence_sha256!==detail.evidence_sha256 || row.detail.manifest_sha256!==detail.manifest_sha256);
   useEffect(()=>{
     if(dirty || stale || detail.status!=='pending_review') choose(id);

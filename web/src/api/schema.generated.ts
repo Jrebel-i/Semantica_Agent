@@ -1332,6 +1332,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/distillation/{project_id}/synthesis-runs/{synthesis_run_id}/evidence/{fingerprint}/exclude": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Exclude Evidence */
+        post: operations["exclude_evidence_api_v1_distillation__project_id__synthesis_runs__synthesis_run_id__evidence__fingerprint__exclude_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/distillation/{project_id}/synthesis-runs/{synthesis_run_id}/pause": {
         parameters: {
             query?: never;
@@ -1377,6 +1394,78 @@ export interface paths {
         put?: never;
         /** Resume Synthesis Run */
         post: operations["resume_synthesis_run_api_v1_distillation__project_id__synthesis_runs__synthesis_run_id__resume_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/distillation/{project_id}/synthesis-tasks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Migration Tasks */
+        get: operations["migration_tasks_api_v1_distillation__project_id__synthesis_tasks_get"];
+        put?: never;
+        /** Start Migration */
+        post: operations["start_migration_api_v1_distillation__project_id__synthesis_tasks_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/distillation/{project_id}/synthesis-tasks/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Preview Migration */
+        post: operations["preview_migration_api_v1_distillation__project_id__synthesis_tasks_preview_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/distillation/{project_id}/synthesis-tasks/{task_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Migration Runs */
+        get: operations["migration_runs_api_v1_distillation__project_id__synthesis_tasks__task_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/distillation/{project_id}/synthesis-tasks/{task_id}/references": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Migration References
+         * @description Expose opaque IDs only, so an expired release can be replaced explicitly.
+         */
+        get: operations["migration_references_api_v1_distillation__project_id__synthesis_tasks__task_id__references_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -3587,6 +3676,30 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[MigrationPreview] */
+        ApiEnvelope_MigrationPreview_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["MigrationPreview"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[MigrationReceipt] */
+        ApiEnvelope_MigrationReceipt_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["MigrationReceipt"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[ModelCapabilitiesListData] */
         ApiEnvelope_ModelCapabilitiesListData_: {
             /** Code */
@@ -3676,6 +3789,30 @@ export interface components {
             /** Code */
             code: string;
             data?: components["schemas"]["PaginatedData_JobItem_"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[PaginatedData[MigrationTaskSummary]] */
+        ApiEnvelope_PaginatedData_MigrationTaskSummary__: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["PaginatedData_MigrationTaskSummary_"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[PaginatedData[SynthesisRunDetail]] */
+        ApiEnvelope_PaginatedData_SynthesisRunDetail__: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["PaginatedData_SynthesisRunDetail_"] | null;
             /** Message */
             message: string;
             /** Request Id */
@@ -3995,6 +4132,18 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[RunReference] */
+        ApiEnvelope_RunReference_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["RunReference"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[SampleResult] */
         ApiEnvelope_SampleResult_: {
             /** Code */
@@ -4132,6 +4281,18 @@ export interface components {
             /** Code */
             code: string;
             data?: components["schemas"]["SystemEventItem"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[TaskReferences] */
+        ApiEnvelope_TaskReferences_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["TaskReferences"] | null;
             /** Message */
             message: string;
             /** Request Id */
@@ -5612,10 +5773,7 @@ export interface components {
             /** Total Pages */
             total_pages: number;
         };
-        /**
-         * DistillationProposalDetail
-         * @description Full inspection view for S11 human review workbench.
-         */
+        /** DistillationProposalDetail */
         DistillationProposalDetail: {
             /** A Snapshot Ref */
             a_snapshot_ref?: string | null;
@@ -5766,6 +5924,11 @@ export interface components {
             status: string;
             /** Summary */
             summary: string;
+            /**
+             * Synthesis Blocked
+             * @default false
+             */
+            synthesis_blocked: boolean;
             /** Title */
             title: string;
             /** Unresolved Ambiguities Count */
@@ -6463,6 +6626,15 @@ export interface components {
              */
             target_ref: string;
         };
+        /** ExcludeEvidence */
+        ExcludeEvidence: {
+            /** Expected Version */
+            expected_version: number;
+            /** Idempotency Key */
+            idempotency_key: string;
+            /** Reason */
+            reason: string;
+        };
         /** FeedbackBudget */
         FeedbackBudget: {
             /** Calls */
@@ -7094,6 +7266,77 @@ export interface components {
             /** Yaml Content */
             yaml_content: string;
         };
+        /** MigrationPreview */
+        MigrationPreview: {
+            /** Backend */
+            backend: string;
+            /**
+             * Batch Limit
+             * @default 6
+             */
+            batch_limit: number;
+            /** Evidence Documents */
+            evidence_documents: number;
+            /** Input Limit */
+            input_limit: number;
+            /** Output Limit */
+            output_limit: number;
+            /** Preview Digest */
+            preview_digest: string;
+            /** Release Id */
+            release_id: string;
+            /** Target Count */
+            target_count: number;
+            /** Target Documents */
+            target_documents: number;
+            /** Targets */
+            targets: string[];
+        };
+        /** MigrationReceipt */
+        MigrationReceipt: {
+            /** Task Id */
+            task_id: string;
+        };
+        /** MigrationScope */
+        MigrationScope: {
+            /** Baseline Task Id */
+            baseline_task_id?: string | null;
+            /** Doc Ids */
+            doc_ids?: string[];
+            /** Expected Revision */
+            expected_revision?: number | null;
+            /** Folder Path */
+            folder_path?: string | null;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "full" | "incremental" | "selected";
+            /** Proposal Id */
+            proposal_id?: string | null;
+            /** Target */
+            target?: string | null;
+        };
+        /** MigrationTaskSummary */
+        MigrationTaskSummary: {
+            /** Blocked */
+            blocked: number;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Merged */
+            merged: number;
+            /** Mode */
+            mode: string;
+            /** Release Id */
+            release_id: string;
+            /** Task Id */
+            task_id: string;
+            /** Total */
+            total: number;
+        };
         /**
          * ModelCapabilitiesListData
          * @description Response payload for GET /api/v1/admin/litellm/models/capabilities.
@@ -7320,10 +7563,36 @@ export interface components {
             /** Total Pages */
             total_pages: number;
         };
+        /** PaginatedData[MigrationTaskSummary] */
+        PaginatedData_MigrationTaskSummary_: {
+            /** Items */
+            items: components["schemas"]["MigrationTaskSummary"][];
+            /** Page */
+            page: number;
+            /** Page Size */
+            page_size: number;
+            /** Total */
+            total: number;
+            /** Total Pages */
+            total_pages: number;
+        };
         /** PaginatedData[ScenarioDetail] */
         PaginatedData_ScenarioDetail_: {
             /** Items */
             items: components["schemas"]["ScenarioDetail"][];
+            /** Page */
+            page: number;
+            /** Page Size */
+            page_size: number;
+            /** Total */
+            total: number;
+            /** Total Pages */
+            total_pages: number;
+        };
+        /** PaginatedData[SynthesisRunDetail] */
+        PaginatedData_SynthesisRunDetail_: {
+            /** Items */
+            items: components["schemas"]["SynthesisRunDetail"][];
             /** Page */
             page: number;
             /** Page Size */
@@ -8501,6 +8770,13 @@ export interface components {
             status: "running" | "clarifying" | "planned" | "completed" | "cancelled" | "failed";
             ticket?: components["schemas"]["TicketReceipt"] | null;
         };
+        /** RunReference */
+        RunReference: {
+            /** Synthesis Run Id */
+            synthesis_run_id: string;
+            /** Version */
+            version: number;
+        };
         /** SampleInput */
         SampleInput: {
             /** Batch Id */
@@ -9093,6 +9369,30 @@ export interface components {
             /** Model Id */
             model_id: string;
         };
+        /** StartMigration */
+        StartMigration: {
+            /** Baseline Task Id */
+            baseline_task_id?: string | null;
+            /** Doc Ids */
+            doc_ids?: string[];
+            /** Expected Revision */
+            expected_revision?: number | null;
+            /** Folder Path */
+            folder_path?: string | null;
+            /** Idempotency Key */
+            idempotency_key: string;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "full" | "incremental" | "selected";
+            /** Preview Digest */
+            preview_digest: string;
+            /** Proposal Id */
+            proposal_id?: string | null;
+            /** Target */
+            target?: string | null;
+        };
         /** StopMessage */
         StopMessage: {
             /** Run Id */
@@ -9302,10 +9602,20 @@ export interface components {
              */
             batches: number;
             /**
+             * Input Limit
+             * @default 0
+             */
+            input_limit: number;
+            /**
              * Input Tokens
              * @default 0
              */
             input_tokens: number;
+            /**
+             * Output Limit
+             * @default 0
+             */
+            output_limit: number;
             /**
              * Output Tokens
              * @default 0
@@ -9349,6 +9659,11 @@ export interface components {
             severity: "info" | "warning" | "error";
             /** Title */
             title: string;
+        };
+        /** TaskReferences */
+        TaskReferences: {
+            /** Items */
+            items: components["schemas"]["RunReference"][];
         };
         /** TicketItem */
         TicketItem: {
@@ -14051,6 +14366,43 @@ export interface operations {
             };
         };
     };
+    exclude_evidence_api_v1_distillation__project_id__synthesis_runs__synthesis_run_id__evidence__fingerprint__exclude_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                synthesis_run_id: string;
+                fingerprint: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ExcludeEvidence"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_RunReference_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     pause_synthesis_run_api_v1_distillation__project_id__synthesis_runs__synthesis_run_id__pause_post: {
         parameters: {
             query?: never;
@@ -14146,6 +14498,177 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_SynthesisControlResult_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    migration_tasks_api_v1_distillation__project_id__synthesis_tasks_get: {
+        parameters: {
+            query?: {
+                page?: number;
+                page_size?: number;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_PaginatedData_MigrationTaskSummary__"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    start_migration_api_v1_distillation__project_id__synthesis_tasks_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StartMigration"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_MigrationReceipt_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    preview_migration_api_v1_distillation__project_id__synthesis_tasks_preview_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MigrationScope"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_MigrationPreview_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    migration_runs_api_v1_distillation__project_id__synthesis_tasks__task_id__get: {
+        parameters: {
+            query?: {
+                page?: number;
+                page_size?: number;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_PaginatedData_SynthesisRunDetail__"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    migration_references_api_v1_distillation__project_id__synthesis_tasks__task_id__references_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_TaskReferences_"];
                 };
             };
             /** @description Validation Error */

@@ -75,6 +75,7 @@ interface DistillationReviewPanelProps {
 }
 
 const SOURCE_LABELS: Record<string, string> = {
+  migration: '知识迁移',
   manual: '手工变更',
   b_zone_alignment: 'B 区对齐',
   conversation: '对话沉淀',
@@ -132,8 +133,10 @@ function ProposalReviewPanel({
   selectedRef.current=selected;
   const [page,setPage]=useState(cached?.page ?? 1);
   const [total,setTotal]=useState(0);
-  const [keyword,setKeyword]=useState(cached?.search ?? '');
-  const [search,setSearch]=useState(cached?.search ?? '');
+  const initialSearch=cached?.search ?? (subView==='all' && window.location.pathname==='/p/'+encodeURIComponent(project.project_id)+'/distillation/all'
+    ? new URLSearchParams(window.location.search).get('proposal') ?? '' : '');
+  const [keyword,setKeyword]=useState(initialSearch);
+  const [search,setSearch]=useState(initialSearch);
   const [layer,setLayer]=useState(cached?.layer ?? '');
   const [sourceFilter, setSourceFilter] = useState<string>(() => cached?.sourceFilter ?? defaultSourceForSubView(subView));
   const [statusFilter, setStatusFilter] = useState(cached?.statusFilter ?? '');
@@ -759,6 +762,7 @@ function ProposalReviewPanel({
             className="rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2 py-1 text-[12px]"
           >
             <option value="">全部渠道</option>
+            <option value="migration">知识迁移</option>
             <option value="manual">手工变更 (manual)</option>
             {project.type !== 'knowledge_only' && (
               <option value="b_zone_alignment">B 区对齐 (b_zone_alignment)</option>
@@ -1011,7 +1015,8 @@ function ProposalReviewPanel({
                   onClick={()=>syncDraftBuffers(detail)}>撤销未保存修改</button>}
                 {!isHistoricalView && detail.status==='pending_review' && project.status==='active' &&
                   <ReviewRegenerate key={detail.proposal_id+':'+detail.current_revision} detail={detail}
-                    canGenerate={!!canRetryFeedback} blocked={dirty || !!older} busy={submitting}
+                    canGenerate={!!canRetryFeedback} canMigrate={!!canRetryFeedback && !!canAlign &&
+                      (detail.source!=='b_zone_alignment' || project.type==='warehouse')} blocked={dirty || !!older} busy={submitting}
                     onDenied={denyReview} onBusy={setSubmitting} onSave={row=>{
                       choose(row.proposal_id);
                       setDetail(row);
@@ -1021,6 +1026,7 @@ function ProposalReviewPanel({
                     }}/>}
                 {activeTab==='evidence' && fileDirty && !isHistoricalView &&
                   <p role="status">保存证据时将同时保存本次文件修改，生成一份完整修订。</p>}
+                {!isHistoricalView && detail.synthesis_blocked && <p role="status">{detectBlockingGate(detail).message}</p>}
                 {/* 4 Detail Tabs */}
                 <div
                   role="tablist"
@@ -1179,7 +1185,7 @@ function ProposalReviewPanel({
                         <>
                           <button
                             type="button"
-                            disabled={submitting || dirty || !!older || assetsRequired || conflictStale}
+                            disabled={submitting || dirty || !!older || assetsRequired || conflictStale || detail.synthesis_blocked}
                             data-testid="btn-distill-approve"
                             onClick={() => void handleDecide('approve')}
                             className="inline-flex items-center gap-1 rounded-[9px] bg-[var(--primary)] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-50"

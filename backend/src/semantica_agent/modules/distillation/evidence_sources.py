@@ -144,15 +144,15 @@ def iter_sources(engine, settings, *, user_id, frozen, target, mention_ids=None,
     actual, view = frozen_sources._read(
         engine, settings, pid, user_id, frozen["release_id"], frozen["backend"]
     )
-    if actual != frozen or not view.a_recall_enabled or not target.strip():
+    terms = {t.strip().casefold() for t in ([target] if isinstance(target, str) else target)}
+    if actual != frozen or not view.a_recall_enabled or not terms or "" in terms:
         raise frozen_sources._unavailable()
-    term = target.strip().casefold()
     items = (
         m
         for m in view.manifest["mentions"]
         if (not rank or (m["doc_id"], m["mention_id"]) in rank)
         and (mention_ids is None or m["mention_id"] in mention_ids)
-        and m["normalized_term"].strip().casefold() == term
+        and m["normalized_term"].strip().casefold() in terms
     )
     originals = {}
     data = None

@@ -1,3 +1,4 @@
+import {KnowledgeMigration} from './KnowledgeMigration';
 import {useEffect,useRef,useState} from 'react';
 import type {components} from '../api/schema.generated';
 import {apiRequest,RequestGenerationGuard,type ApiResult} from '../lib/apiClient';
@@ -7,11 +8,13 @@ import {field,SavedFiles} from './ReviewBatch';
 
 type Preview=components['schemas']['Preview'];
 type Props={
-  detail:Detail;canGenerate:boolean;blocked:boolean;busy:boolean;
+  detail:Detail;canGenerate:boolean;canMigrate?:boolean;blocked:boolean;busy:boolean;
   onSave:(data:Detail)=>void;onBusy:(value:boolean)=>void;onDenied:(result:ApiResult<unknown>)=>void;
 };
-export function ReviewRegenerate({detail:d,canGenerate,blocked,busy,onSave,onBusy,onDenied}:Props){
+export function ReviewRegenerate({detail:d,canGenerate,canMigrate,blocked,busy,onSave,onBusy,onDenied}:Props){
   const eligible=canGenerate && ['correction','gaps','conversation','coldstart'].includes(d.source);
+  const canLink=canMigrate && (eligible || d.source==='b_zone_alignment');
+  const canRead=eligible || canLink || (canMigrate && d.source==='migration');
   const path='/api/v1/distillation/'+encodeURIComponent(d.project_id)+'/items/'+encodeURIComponent(d.proposal_id);
   const [preview,setPreview]=useState<Preview|null>(null);
   const [pending,setPending]=useState(false);
@@ -39,9 +42,9 @@ export function ReviewRegenerate({detail:d,canGenerate,blocked,busy,onSave,onBus
   }
   useEffect(()=>{
     const requests=guard.current;
-    if(eligible) void generate();
+    if(canRead) void generate();
     return ()=>requests.abort();
-  },[eligible,path,expected_revision]);
+  },[canRead,path,expected_revision]);
   useEffect(()=>{
     if(preview?.status!=='queued' || pending || busy) return;
     const timer=window.setTimeout(()=>void generate(),2000);
@@ -65,14 +68,17 @@ export function ReviewRegenerate({detail:d,canGenerate,blocked,busy,onSave,onBus
     }
     onSave(row);
   }
+  const synthesis=preview?.preview_id?.startsWith('synth_');
   const draft=preview?.status==='ready'?preview.draft:null;
   return <div className="space-y-2 text-xs">
     <div className="flex flex-wrap items-center gap-2">
-      {eligible && <>
+      {canLink && <KnowledgeMigration projectId={d.project_id} proposal={d} disabled={busy || pending || blocked}
+        onReview={()=>void generate()}/>}
+      {canRead && <button className={field} disabled={busy || pending} onClick={()=>void generate()}>刷新预览</button>}
+      {eligible && !synthesis && <>
         <input className={field+' flex-1'} value={hint} aria-label="重生成提示" placeholder="重生成提示（选填）"
           maxLength={400} disabled={busy || pending} onChange={e=>setHint(e.target.value)}/>
         <button className={field} disabled={busy || pending || preview?.status==='queued'} onClick={()=>void generate(true)}>重生成预览</button>
-        {error && <button className={field} disabled={busy || pending} onClick={()=>void generate()}>刷新预览</button>}
       </>}
       <button className={field} disabled={busy || pending || blocked} onClick={()=>setReset(true)}>恢复初稿</button>
     </div>
@@ -83,15 +89,16 @@ export function ReviewRegenerate({detail:d,canGenerate,blocked,busy,onSave,onBus
       <div className="grid gap-3 lg:grid-cols-2">
         <section className="min-w-0"><h4>已保存 rev {expected_revision}</h4>
           <p>{d.title} · {d.summary}</p><SavedFiles detail={d}/><p>{d.evidence_refs?.join('、')}</p>
+          {d.evidence_items?.map((item,i)=><p key={i}>{anchor(item)}</p>)}
         </section>
-        <section className="min-w-0"><h4>重生成预览 · 尚未保存</h4>
+        <section className="min-w-0"><h4>{synthesis?'跨篇归并预览':'重生成预览'} · 尚未保存</h4>
           <p>{draft.title} · {draft.summary}</p>
           {draft.files?.map(f=><div key={f.file_path}>
             <p>{f.operation} · {f.file_path}</p>
             <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all bg-[var(--sheet)] p-2">{f.yaml_content}</pre>
           </div>)}
           <p>{draft.evidence_refs?.join('、')}</p>
-          {draft.evidence_items?.map((item,i)=><blockquote key={i}>{item.target_ref} · {item.excerpt}</blockquote>)}
+          {draft.evidence_items?.map((item,i)=><blockquote key={i}>{anchor(item)} {item.target_ref} · {item.excerpt}</blockquote>)}
           <p>冲突 {draft.conflicts?.length ?? 0} · 待核实 {draft.pending_items?.length ?? 0}</p>
         </section>
       </div>
@@ -105,4 +112,9 @@ export function ReviewRegenerate({detail:d,canGenerate,blocked,busy,onSave,onBus
       <button className={field} disabled={blocked || busy} onClick={()=>void save()}>确认恢复为新修订</button>
     </AccessibleModal>
   </div>;
+}
+
+function anchor(item:Record<string,unknown>){
+  if(!item.doc_id) return '';
+  return String(item.doc_id)+' · '+String(item.version_id)+(item.start_line?' · '+item.start_line+'–'+item.end_line:'');
 }
