@@ -1,5 +1,6 @@
 """Stable per-channel rankings, reciprocal rank fusion and optional TEI reranking."""
 
+import json
 import math
 import re
 from collections import Counter
@@ -33,6 +34,29 @@ def tokens(text):
             yield from (word[i : i + 2] for i in range(len(word) - 1))
         else:
             yield word
+
+
+def _snippet(unit, query, terms):
+    """Show the matched table fields without changing the pinned source text."""
+    if unit.zone != "B" or unit.kind != "table":
+        return unit.text[:480]
+    table = json.loads(unit.text)
+    fields = []
+    for col in table.get("columns") or []:
+        if not isinstance(col, dict):
+            continue
+        name = str(col.get("name") or "")
+        comment = str(col.get("comment") or "")
+        text = f"{name} {comment}".strip()
+        overlap = len(terms.intersection(tokens(text)))
+        if overlap or query in text.casefold():
+            priority = (query == name.casefold(), query in text.casefold(), overlap)
+            fields.append((priority, text))
+    if not fields:
+        return unit.text[:480]
+    fields.sort(key=lambda pair: pair[0], reverse=True)
+    description = str(table.get("table_comment") or "")[:100]
+    return " · ".join(filter(None, [description, *(text for _, text in fields[:8])]))[:480]
 
 
 def bm25(query, units):
@@ -225,6 +249,7 @@ def rank(engine, settings, release, request, *, user_id=None, permission="retrie
             ranks.setdefault(ref, {})[channel] = i
     more = supplements(release.manifest, units, set(scores), datetime.now(UTC).date(), q)
     hits = []
+    terms = set(tokens(q))
     for ref in sorted(set(scores) | more.keys()):
         u = units[ref]
         paths = [f"{ref} → {link}" for link in u.links if link in units]
@@ -236,7 +261,7 @@ def rank(engine, settings, release, request, *, user_id=None, permission="retrie
                 kind=u.kind,
                 title=u.title,
                 source=u.source,
-                snippet=u.text[:480],
+                snippet=_snippet(u, q, terms),
                 paths=paths,
                 scores=scores.get(ref, {}),
                 ranks=ranks.get(ref, {}),

@@ -321,3 +321,45 @@ def test_historical_card_preserves_case_duplicates_and_dictionary_order():
         "退票",
         "票",
     ]
+
+
+def test_table_search_shows_late_matching_column_to_reranker_and_keeps_evidence(monkeypatch):
+    from types import SimpleNamespace
+
+    from semantica_agent.modules.retrieval import ranking
+    from semantica_agent.modules.retrieval.schemas import DebugSearch
+
+    columns = [dict(name=f"dummy_{n}", comment="其他字段") for n in range(60)]
+    columns.append(dict(name="net_amount", comment="净销售额", data_type="decimal"))
+    table = dict(
+        id="table:hive.dw.sales",
+        zone="B",
+        kind="table",
+        sources=[],
+        reverse_refs=[],
+        payload=dict(columns=columns, table_comment="订单明细"),
+    )
+    release = SimpleNamespace(
+        manifest=dict(graph=[table], mentions=[], chunks=[]),
+        vectors={},
+        project_id="test",
+        release_id="a" * 32,
+        storage_backend="postgresql",
+        a_recall_enabled=True,
+    )
+    seen = []
+
+    def rerank(engine, settings, pid, query, texts):
+        seen.extend(texts)
+        return [1.0]
+
+    monkeypatch.setattr(ranking, "rerank", rerank)
+    for query in ("净销售额", "NET_AMOUNT", "查询净销售额"):
+        request = DebugSearch(query=query, channels=["lexical"], zones=["B"])
+        hit = ranking.rank(None, None, release, request).hits[0]
+        assert "net_amount" in hit.snippet and "净销售额" in seen[-1]
+        assert len(hit.snippet) <= 480 and not hit.sql_eligible
+        evidence = ranking.rank(
+            None, None, release, request.model_copy(update={"evidence_ref": hit.ref})
+        )
+        assert "dummy_0" in evidence.hits[0].evidence and "net_amount" in evidence.hits[0].evidence
