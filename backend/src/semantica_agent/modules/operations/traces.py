@@ -19,6 +19,40 @@ from semantica_agent.modules.credentials.models import Credential
 from .models import InfraService
 
 
+def _queued_by_langfuse(receipt):
+    """Langfuse 3.227.1 returns the newly queued BullMQ job, not an OTLP count."""
+    match receipt:
+        case {
+            "name": "otel-ingestion-job",
+            "queueQualifiedName": "bull:otel-ingestion-queue",
+            "id": str(job_id),
+            "data": {
+                "name": "otel-ingestion-job",
+                "id": str(event_id),
+                "timestamp": str(event_time),
+                "payload": dict(),
+                **extra_data,
+            },
+            "opts": dict(),
+            "timestamp": int(timestamp),
+            "returnvalue": None,
+            "stacktrace": None,
+            **state,
+        }:
+            return (
+                not extra_data
+                and bool(event_id and event_time)
+                and bool(re.fullmatch(r"[1-9][0-9]*", job_id))
+                and type(timestamp) is int
+                and timestamp > 0
+                and state.keys()
+                == {"progress", "priority", "attemptsStarted", "attemptsMade", "stalledCounter"}
+                and all(type(value) is int and value == 0 for value in state.values())
+            )
+        case _:
+            return False
+
+
 def export(endpoint, secret, spans, *, test_mode=False, timeout=2):
     site = urlsplit(endpoint)
     if (
@@ -45,7 +79,12 @@ def export(endpoint, secret, spans, *, test_mode=False, timeout=2):
         with client.getresponse() as response:
             if response.status != 200:
                 raise ValueError
-            result = json.loads(response.read(8192))
+            body = response.read(8193)
+            if len(body) > 8192 or response.length not in (None, 0):
+                raise ValueError
+            result = json.loads(body)
+            if _queued_by_langfuse(result):
+                return 0
             if not isinstance(result, dict) or set(result) - {"partialSuccess"}:
                 raise ValueError
             partial = result.get("partialSuccess", {})

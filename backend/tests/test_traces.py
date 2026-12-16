@@ -50,6 +50,8 @@ def receiver():
                 sink.blocked.set()
                 sink.release.wait(3)
             self.send_response(status)
+            if getattr(sink, "incomplete", False):
+                self.send_header("Content-Length", str(len(reply) + 1))
             if status == 307:
                 self.send_header("Location", "/redirect")
             self.end_headers()
@@ -385,3 +387,88 @@ def test_stream_recheck_denied_reports_error_after_response_start(chat, receiver
     wait_for(lambda: client.get(path).json()["data"]["runs"][0]["status"] == "completed")
     root, _ = grouped(receiver, response)
     assert root["status"]["code"] == 2
+
+
+def _queue_receipt():
+    # Shape observed from Langfuse 3.227.1. Never retain live receipt contents.
+    return dict(
+        name="otel-ingestion-job",
+        data=dict(
+            id="synthetic", timestamp="2026-12-16T00:00:00Z", name="otel-ingestion-job", payload={}
+        ),
+        opts={},
+        id="12",
+        progress=0,
+        returnvalue=None,
+        stacktrace=None,
+        priority=0,
+        attemptsStarted=0,
+        attemptsMade=0,
+        stalledCounter=0,
+        timestamp=1797391284517,
+        queueQualifiedName="bull:otel-ingestion-queue",
+    )
+
+
+def test_v3_queue_receipt_accepts_empty_probe_and_observations(receiver):
+    from semantica_agent.modules.operations.traces import export
+
+    receiver.reply = json.dumps(_queue_receipt()).encode()
+    assert export(receiver.endpoint, receiver.secret, [], test_mode=True) == 0
+    spans = [{"name": "synthetic"}]
+    assert export(receiver.endpoint, receiver.secret, spans, test_mode=True) == 0
+    assert receiver.samples == spans
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"id": ""},
+        {"id": 12},
+        {"id": "0"},
+        {"id": "1!"},
+        {"name": "export"},
+        {"queueQualifiedName": "bull:other-queue"},
+        {"timestamp": True},
+        {"data": {}},
+        {"data": {**_queue_receipt()["data"], "name": "other"}},
+        {"data": {**_queue_receipt()["data"], "payload": None}},
+        {"data": {**_queue_receipt()["data"], "error": "failed"}},
+        {"opts": "wrong"},
+        {"attemptsMade": 1},
+        {"progress": False},
+        {"returnvalue": "error"},
+        {"stacktrace": ["failed"]},
+        {"failedReason": "rejected"},
+        {"partialSuccess": {"rejectedSpans": "1"}},
+    ],
+)
+def test_v3_queue_rejects_ambiguous_incomplete_or_failed_jobs(receiver, changes):
+    from semantica_agent.modules.operations.traces import export
+
+    receiver.reply = json.dumps(_queue_receipt() | changes).encode()
+    with pytest.raises(ValueError):
+        export(receiver.endpoint, receiver.secret, [{"name": "synthetic"}], test_mode=True)
+
+
+def test_v3_queue_only_accepts_complete_bounded_http_200_receipts(receiver):
+    from semantica_agent.modules.operations.traces import export
+
+    receiver.reply = json.dumps(_queue_receipt()).encode()
+    receiver.status = 500
+    with pytest.raises(ValueError):
+        export(receiver.endpoint, receiver.secret, [], test_mode=True)
+    receiver.status = 200
+    receiver.reply = receiver.reply.ljust(8192) + b"{}"
+    with pytest.raises(ValueError):
+        export(receiver.endpoint, receiver.secret, [], test_mode=True)
+    receiver.reply = b'{"partialSuccess":{"rejectedSpans":"1"}}'
+    assert export(receiver.endpoint, receiver.secret, [{"name": "synthetic"}], test_mode=True) == 1
+
+
+def test_short_http_body_cannot_acknowledge_even_valid_json(receiver):
+    from semantica_agent.modules.operations.traces import export
+
+    receiver.incomplete = True
+    with pytest.raises(ValueError):
+        export(receiver.endpoint, receiver.secret, [], test_mode=True)

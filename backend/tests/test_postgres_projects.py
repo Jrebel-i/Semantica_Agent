@@ -111,7 +111,17 @@ def _sandbox(tmp_path_factory):
                 "IN SCHEMA public TO semantica_runtime"
             )
             db.exec_driver_sql("GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO semantica_runtime")
-            db.exec_driver_sql("GRANT SELECT ON ALL TABLES IN SCHEMA public TO semantica_builder")
+            # Public business grants precede search-grants.sql in the isolated deployment.
+            db.exec_driver_sql("""
+                GRANT SELECT ON public.projects, public.project_members, public.iam_users,
+                    public.iam_roles, public.background_jobs, public.knowledge_builds,
+                    public.knowledge_current, public.knowledge_disables, public.zone_a_documents,
+                    public.zone_a_document_versions, public.zone_a_snapshot_events,
+                    public.dtb_pull_configs, public.dtb_pull_batches, public.zone_b_table_snapshots,
+                    public.infra_services, public.zone_c_commits, public.zone_c_files,
+                    public.zone_c_entities, public.zone_c_commit_runs, public.alembic_version
+                TO semantica_builder
+            """)
             db.exec_driver_sql(
                 Path(__file__).parents[2].joinpath("deploy/postgres/search-grants.sql").read_text()
             )
@@ -122,6 +132,52 @@ def _sandbox(tmp_path_factory):
         admin.dispose()
     finally:
         run("pg_ctl", "-D", "data", "-m", "immediate", "stop")
+
+
+@pytest.mark.parametrize(
+    ("table", "columns", "statement"),
+    [
+        (
+            "zone_a_migration_tasks",
+            {"project_id", "status"},
+            "SELECT count(*) FROM public.zone_a_migration_tasks "
+            "WHERE project_id = 'probe' AND status IN ('pending', 'migrating')",
+        ),
+        (
+            "distillation_decisions",
+            {"decision_id", "project_id", "action", "evidence_sha256"},
+            "SELECT decision_id FROM public.distillation_decisions "
+            "WHERE project_id = 'probe' AND action = 'revoke_join' AND evidence_sha256 = 'probe'",
+        ),
+    ],
+)
+def test_builder_can_check_publication_blockers_but_not_read_or_change_other_data(
+    pg, table, columns, statement
+):
+    _, _, url, *_ = pg
+    builder = create_engine(url("semantica_builder"))
+    try:
+        with builder.connect() as db:
+            db.exec_driver_sql(statement).all()
+            privileges = db.execute(
+                text("""
+                    SELECT column_name, privilege_type
+                    FROM information_schema.column_privileges
+                    WHERE table_schema = 'public' AND table_name = :table
+                      AND grantee IN (current_user, 'PUBLIC')
+                """),
+                {"table": table},
+            )
+            assert set(privileges) == {(column, "SELECT") for column in columns}
+            with pytest.raises(DBAPIError) as exc:
+                db.exec_driver_sql(
+                    "SELECT * FROM public.zone_a_migration_tasks LIMIT 0"
+                    if table == "zone_a_migration_tasks"
+                    else "SELECT * FROM public.distillation_decisions LIMIT 0"
+                )
+            assert exc.value.orig.sqlstate == "42501"
+    finally:
+        builder.dispose()
 
 
 def test_pg_provisioning_ownership_and_retry(pg):
