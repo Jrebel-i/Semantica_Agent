@@ -240,6 +240,11 @@ def load_sources(
             body = json.dumps(item, ensure_ascii=False)
             if scan_sensitive_content([ParsedLine(1, body, "evidence")]):
                 raise _unavailable()
+            if area == "C":
+                # The complete payload already carries the canonical text. Scan both
+                # representations above, then charge only what crosses the page.
+                del item["text"]
+                body = json.dumps(item, ensure_ascii=False)
             remaining -= len(body.encode()) + 2
             if remaining < 0 or len(items) == limit:
                 return dict(items=items, next_offset=i)

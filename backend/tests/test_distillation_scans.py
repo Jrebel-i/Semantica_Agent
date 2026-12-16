@@ -59,9 +59,11 @@ def test_explicit_owner_scan_withdrawal_and_replay(chat):
 
 
 def test_history_bounded_grouped_and_never_saved_raw(warehouse, monkeypatch):
+    import yaml
     from test_build_sources import prepare_warehouse
     from test_join_proofs import release
     from test_query_mapping import SALES
+    from test_zone_c_git_commit import _air_docs
 
     client, _, factory, _ = warehouse
     from test_agent_runners_and_probes import PLAT_LITELLM_SECRET
@@ -126,12 +128,18 @@ def test_history_bounded_grouped_and_never_saved_raw(warehouse, monkeypatch):
     from semantica_agent.modules.jobs.usecases import run_claimed_job
 
     seen = []
+    metrics = yaml.safe_load(_air_docs()["semantic/air.yaml"])["metrics"]
+    expected = next(m for m in metrics if m["ref"] == "metric:air__net_sales_amt")
+    received = []
 
     def answer(self, **kwargs):
         assert not any(v.encode() in kwargs["request"] for v in values)
         assert kwargs["api_key"] == PLAT_LITELLM_SECRET
         prompt = json.loads(json.loads(kwargs["request"])["messages"][1]["content"])
         seen.append([s["zone"] for s in prompt["sources"]])
+        received.extend(
+            json.loads(s["text"]) for s in prompt["sources"] if s["ref"] == expected["ref"]
+        )
         citations = [
             i for i, s in enumerate(prompt["sources"], 1) if s["zone"] == "A" and claim in s["text"]
         ]
@@ -141,6 +149,7 @@ def test_history_bounded_grouped_and_never_saved_raw(warehouse, monkeypatch):
     assert run_claimed_job(state.engine, job, settings=state.settings) == "succeeded"
     report = data(client.get(url + "/scans"))[1]
     assert seen and report["drafted"] == 1, (seen, report)
+    assert expected in received
     collision = [dict(r, sql=r["sql"].replace("SUM", "AVG")) for r in records]
     collision[1]["source_id"] = "unique"
     clash = data(client.post(url + "/scan", json=dict(body, min_frequency=2, records=collision)))

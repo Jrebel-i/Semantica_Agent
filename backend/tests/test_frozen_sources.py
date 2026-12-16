@@ -1,5 +1,7 @@
 """Exercise evidence through real S04 delivery and isolated S07 publication."""
 
+import json
+
 import pytest
 from test_build_incremental import URL, execute, submit
 from test_document_snapshots import kb as kb
@@ -107,6 +109,16 @@ def test_warehouse_reads_only_published_symbols_and_b1(warehouse):
         r["ref"] == "metric:air__net_sales_amt" and r["path"] == "semantic/air.yaml"
         for r in symbol["items"]
     )
+    bounded = load_sources(**read, query="metric:air__net_sales_amt", zone="C", max_bytes=2000)
+    assert bounded == symbol
+    assert len(json.dumps(bounded, ensure_ascii=False).encode()) <= 2000
+    metric = bounded["items"][0]
+    assert "text" not in metric
+    text = json.dumps(metric["payload"], ensure_ascii=False, sort_keys=True)
+    assert text[:400] == metric["anchor"]["excerpt"]
+    assert len(text) > 400
+    blocked = load_sources(**read, query="metric:air__net_sales_amt", zone="C", max_bytes=512)
+    assert not blocked["items"] and blocked["next_offset"] is not None
     assert not load_sources(**read, query="join:air__ticket_terminal", zone="C")["items"]
 
 

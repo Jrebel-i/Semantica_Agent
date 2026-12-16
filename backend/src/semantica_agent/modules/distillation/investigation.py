@@ -393,6 +393,9 @@ def investigate(
                 for item in page["items"]:
                     if item["zone"] != zone:
                         raise ValueError
+                    if zone == "C" and "payload" in item:
+                        text = json.dumps(item["payload"], ensure_ascii=False, sort_keys=True)
+                        item = dict(item, text=text)
                     _check_data(item, config.key)
                     anchor = EvidenceAnchorInput.model_validate(item["anchor"])
                     key = (zone, item["ref"], anchor.version_id, anchor.start_line, item["text"])
