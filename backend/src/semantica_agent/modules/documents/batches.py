@@ -15,6 +15,7 @@ from .migrator import (
     ANCHOR_RULE,
     COMPACT_RULE,
     PROMPTS,
+    VERIFY_RULE,
     DualModelCallError,
     serialize_request,
     valid_mention,
@@ -400,15 +401,42 @@ def combine(results: list[tuple[Piece, Record, Record]]) -> tuple[Record, Record
     return generated, verification, warnings
 
 
-def plan_for_task(source, lines, sections, parser, content_hash, endpoint, models, frozen_digest):
+def plan_for_task(
+    source,
+    lines,
+    sections,
+    parser,
+    content_hash,
+    endpoint,
+    models,
+    frozen_digest,
+    *,
+    renew_verifier=False,
+):
     """Only resume an exact historical plan. New tasks use compact output."""
     if frozen_digest:
-        for prior in (source, dict(source, anchor_rule=ANCHOR_RULE)):
+        for prior in (
+            source,
+            dict(source, anchor_rule=ANCHOR_RULE),
+            dict(source, anchor_rule=COMPACT_RULE),
+        ):
             previous = plan(prior, lines, sections, *models)
             digest = plan_digest(prior, parser, content_hash, endpoint, models, previous)
             if digest == frozen_digest:
+                if (
+                    renew_verifier
+                    and prior.get("anchor_rule") == COMPACT_RULE
+                    and len(previous) == 1
+                ):
+                    revised = dict(source, anchor_rule=VERIFY_RULE)
+                    if plan(revised, lines, sections, *models) == previous:
+                        return (
+                            revised,
+                            previous,
+                            plan_digest(revised, parser, content_hash, endpoint, models, previous),
+                        )
                 return prior, previous, digest
-    source = dict(source, anchor_rule=COMPACT_RULE)
+    source = dict(source, anchor_rule=VERIFY_RULE)
     pieces = plan(source, lines, sections, *models)
     digest = plan_digest(source, parser, content_hash, endpoint, models, pieces)
     return source, pieces, digest

@@ -50,6 +50,7 @@ def test_short_document_sends_numbered_text_once_with_independent_reserves(kb, m
         instruction = body["messages"][0]["content"]
         assert "direct fields" in instruction and "nested evidence" in instruction
         assert "compact JSON" in instruction and "missing external" in instruction
+        assert "normalized_term" in instruction and "summary_claim" in instruction
         assert "start_line" in instruction and "end_line" in instruction
         assert body["max_tokens"] == settings.platform_model_budgets[body["model"]].output
         settings.platform_model_budgets[body["model"]].check(request)
@@ -583,3 +584,24 @@ def test_text_pending_items_survive_both_stages_and_block_publication(kb, monkey
         {"reason": "口径冲突"},
         {"reason": "需人工核验"},
     ]
+
+
+def test_compact_verifier_upgrade_preserves_exact_generation_request():
+    from semantica_agent.modules.documents import batches
+    from semantica_agent.request_budget import ModelBudget
+
+    budget = ModelBudget(window=16000, output=1024, margin=512)
+    models = [batches.Model(name, budget) for name in ("g", "v")]
+    lines = [dict(line_no=1, text="标题", section_id="s")]
+    sections = [dict(title="标题", start_line=1, level=1)]
+    original = dict(anchor_rule=batches.COMPACT_RULE)
+    pieces = batches.plan(original, lines, sections, *models)
+    digest = batches.plan_digest(original, "v", "sha", "url", models, pieces)
+    args = ({}, lines, sections, "v", "sha", "url", models, digest)
+    assert batches.plan_for_task(*args) == (original, pieces, digest)
+    updated, windows, revised = batches.plan_for_task(*args, renew_verifier=True)
+    assert revised != digest and pieces == windows
+    assert batches.serialize_request("generate", "g", budget, **original) == (
+        batches.serialize_request("generate", "g", budget, **updated)
+    )
+    assert b"summary_claim" in batches.serialize_request("verify", "v", budget, **updated)

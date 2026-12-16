@@ -1490,6 +1490,13 @@ def execute_zone_a_migration_task(
         version_number = int(version.version_number)
         filename = doc.filename
         frozen_digest = task.batch_plan_sha256
+        renew_verifier = (
+            task.stage == "generated"
+            and task.status == "pending"
+            and not task.outstanding_call_id
+            and len(task.batches) == 1
+            and task.batches[0].stage == "generated"
+        )
         attempt = task.attempt_count
         content_sha256 = version.content_sha256
         parser_version = version.parser_version
@@ -1594,8 +1601,25 @@ def execute_zone_a_migration_task(
             base_url,
             models,
             frozen_digest,
+            renew_verifier=renew_verifier,
         )
         checkpoints = Checkpoints(session_factory, task_id, attempt, digest)
+        if renew_verifier and frozen_digest and digest != frozen_digest:
+            # Only an exact previous compact plan may carry generation forward.
+            original = dict(source, anchor_rule=batches.COMPACT_RULE)
+            if frozen_digest == batches.plan_digest(
+                original, parser_version, content_sha256, base_url, models, pieces
+            ):
+                prior = Checkpoints(session_factory, task_id, attempt, frozen_digest)
+                with session_factory.begin() as session:
+                    row = prior.lock(session)
+                    if (
+                        row.stage != "generated"
+                        or row.outstanding_call_id
+                        or row.batches[0].verified_json is not None
+                    ):
+                        raise Superseded
+                    row.batch_plan_sha256 = digest
         checkpoints.freeze(pieces, generate, verify)
         results = []
         for number, piece in enumerate(pieces, 1):
