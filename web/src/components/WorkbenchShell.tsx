@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
+import { trapTabFocus } from '../lib/focus';
 import {
   WORKBENCH_VIEWS,
   buildWorkbenchPath,
@@ -478,6 +479,9 @@ export function WorkbenchShell({
             aria-modal="true"
             aria-label="工作台导航"
             data-testid="mobile-nav-drawer"
+            onKeyDown={event => {
+              if (event.key === 'Tab' && !event.defaultPrevented) trapTabFocus(event.currentTarget, event);
+            }}
             className="relative z-10 h-full w-[264px] max-w-[85vw] border-r border-[var(--line)] bg-[var(--rail)] shadow-xl"
           >
             {renderNavContent(true)}

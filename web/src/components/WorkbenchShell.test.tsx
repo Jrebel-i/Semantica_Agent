@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
@@ -208,6 +208,16 @@ describe('WorkbenchShell & App integration', () => {
 
     const drawer = screen.getByTestId('mobile-nav-drawer');
     expect(drawer).toHaveAttribute('aria-modal', 'true');
+    const nav = within(drawer);
+    const first = nav.getByRole('link', { name: 'Semantica' });
+    const last = nav.getByTitle('打开个人设置');
+    expect(nav.getByRole('button', { name: '关闭导航抽屉' })).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(first).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(last).toHaveFocus();
+    await user.tab();
+    expect(first).toHaveFocus();
 
     await user.keyboard('{Escape}');
     expect(screen.queryByTestId('mobile-nav-drawer')).not.toBeInTheDocument();

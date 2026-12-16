@@ -1,5 +1,6 @@
 import { X } from 'lucide-react';
 import { useEffect, useId, useRef, type ReactNode } from 'react';
+import { getFocusableElements, trapTabFocus } from '../lib/focus';
 
 interface AccessibleModalProps {
   open: boolean;
@@ -9,21 +10,6 @@ interface AccessibleModalProps {
   children: ReactNode;
   maxWidthClass?: string;
   testId?: string;
-}
-
-const FOCUSABLE_SELECTOR = [
-  'a[href]',
-  'button:not([disabled])',
-  'input:not([disabled]):not([type="hidden"])',
-  'select:not([disabled])',
-  'textarea:not([disabled])',
-  '[tabindex]:not([tabindex="-1"])',
-].join(', ');
-
-function getFocusableElements(container: HTMLElement): HTMLElement[] {
-  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-    (el) => !el.hasAttribute('disabled') && el.getAttribute('aria-hidden') !== 'true',
-  );
 }
 
 export function AccessibleModal({
@@ -66,23 +52,7 @@ export function AccessibleModal({
         return;
       }
       if (event.key === 'Tab' && dialogRef.current) {
-        const focusables = getFocusableElements(dialogRef.current);
-        if (focusables.length === 0) {
-          event.preventDefault();
-          return;
-        }
-        const first = focusables[0];
-        const last = focusables[focusables.length - 1];
-        const active = document.activeElement;
-        if (event.shiftKey) {
-          if (active === first || !dialogRef.current.contains(active)) {
-            event.preventDefault();
-            last.focus();
-          }
-        } else if (active === last || !dialogRef.current.contains(active)) {
-          event.preventDefault();
-          first.focus();
-        }
+        trapTabFocus(dialogRef.current, event);
       }
     };
 
