@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -173,6 +173,24 @@ class Completion(BaseModel):
     messages: list[Message] = Field(min_length=1)
     max_tokens: int | None = Field(default=None, gt=0)
     stream_options: dict | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _pi_options(cls, value: object) -> object:
+        """Normalize pi RPC defaults without permitting storage or tool definitions."""
+        if not isinstance(value, dict):
+            return value
+        body = value.copy()
+        if body.get("store") is False:
+            del body["store"]
+        if body.get("tools") == []:
+            del body["tools"]
+        if "max_completion_tokens" in body:
+            limit = body.pop("max_completion_tokens")
+            if "max_tokens" in body or type(limit) is not int:
+                raise ValueError("Invalid completion token limit")
+            body["max_tokens"] = limit
+        return body
 
 
 def _check_images(payload: Completion, run: ChatRun, pool: PersonalModelPool):

@@ -435,3 +435,28 @@ def test_skill_grant_revoked_even_when_chat_remains_allowed(chat):
         require_permission(actor, "ask:chat", project_id="kb_gamma")
         with pytest.raises(AppError):
             verify(db, token, "mcp", "kb_gamma", "r1")
+
+
+def test_pi_rpc_wire_options_without_storage_or_tools(chat, gateway):
+    client, _ = chat
+    _, _, model = start(chat)
+    headers = {"Authorization": "Bearer " + model}
+    payload = dict(
+        BODY,
+        store=False,
+        tools=[],
+        max_completion_tokens=16384,
+        stream_options={"include_usage": True},
+    )
+    for override in (
+        dict(store=True),
+        dict(store=0),
+        dict(tools=[{"type": "function"}]),
+        dict(max_tokens=1024),
+        dict(max_completion_tokens=0),
+        dict(max_completion_tokens=True),
+    ):
+        assert client.post(ENDPOINT, headers=headers, json=payload | override).status_code == 422
+    assert not gateway[0]
+    assert client.post(ENDPOINT, headers=headers, json=payload).status_code == 200
+    assert gateway[0][0][2] == dict(BODY, max_tokens=16384, stream_options={"include_usage": True})
