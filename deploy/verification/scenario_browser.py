@@ -260,6 +260,17 @@ def run(browser, host, c, settings, admin, member, uid, air, kb, docs):
 
     cat = host + "/p/proj_air/knowledge/semantics?tab=scenarios"
 
+    sizes = ((1366, 800), (390, 844))
+
+    def themed_page(w, h, dark):
+        page = open_page(w, h, "proj_air")
+        if dark:
+            btn(page, "深色").click()
+        assert (
+            page.locator("html").evaluate("(el)=>el.classList.contains('dark')") == dark
+        )
+        return page
+
     def send(page):
         btn(page, "保存场景草稿").press("Enter")
         expect(page.get_by_label("送审预览")).to_be_visible()
@@ -335,19 +346,29 @@ def run(browser, host, c, settings, admin, member, uid, air, kb, docs):
     expect(p.get_by_test_id("btn-distill-approve")).to_be_visible()
     p.goto(cat)
     p.get_by_role("button", name="继续草稿").press("Enter")
-    stale = open_page(390, 844, "proj_air")
-    stale.get_by_role("button", name="继续草稿").press("Enter")
-    stale.get_by_label("场景说明").fill("保留本地修订")
+    # Open every editor before the accepted revision changes the shared draft.
+    editors = []
+    for w, h in sizes:
+        for dark in (False, True):
+            stale = themed_page(w, h, dark)
+            stale.get_by_role("button", name="继续草稿").press("Enter")
+            local = f"保留本地修订 {w}×{h} {'深色' if dark else '浅色'}"
+            stale.get_by_label("场景说明").fill(local)
+            editors.append((stale, w, h, dark, local))
     p.get_by_label("场景说明").fill("修订补充")
     res = send(p)
     assert res.status == 201, res.status
     print("PASS revised", res.json()["data"]["revision"])
     after_revision = snapshot()
-    assert send(stale).status == 409
-    expect(stale.get_by_label("场景说明")).to_have_value("保留本地修订")
-    expect(stale.get_by_test_id("scenario-editor")).to_contain_text("修订补充")
-    stale.close()
-    assert snapshot() == after_revision
+    for stale, w, h, dark, local in editors:
+        assert send(stale).status == 409
+        expect(stale.get_by_label("场景说明")).to_have_value(local)
+        editor = stale.get_by_test_id("scenario-editor")
+        expect(editor).to_contain_text("修订补充")
+        assert editor.evaluate("(el)=>el.scrollWidth<=el.clientWidth+1")
+        assert snapshot() == after_revision
+        print("PASS conflict 409, local and server text retained", w, h, dark)
+        stale.close()
     assert c.post(url + "/decide", json=superseded).status_code == 409
     assert snapshot() == after_revision
     print("PASS revision conflict preserved; stale decision rejected")
@@ -439,15 +460,9 @@ def run(browser, host, c, settings, admin, member, uid, air, kb, docs):
     print("PASS cross-project revision", denied.status_code)
     p.close()
     persisted = snapshot()
-    for w, h in ((1366, 800), (390, 844)):
+    for w, h in sizes:
         for dark in (False, True):
-            page = open_page(w, h, "proj_air")
-            if dark:
-                btn(page, "深色").click()
-            assert (
-                page.locator("html").evaluate("(el)=>el.classList.contains('dark')")
-                == dark
-            )
+            page = themed_page(w, h, dark)
             entry = page.get_by_role("button", name="机票 ADP").first
             entry.press("Enter")
             original = page.get_by_role("button", name="orders.md")
