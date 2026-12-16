@@ -446,3 +446,58 @@ def test_boundary_compares_both_sources_and_claims(kb, case, code):
     )
     assert diff["previous_range"]["end_line"] == diff["current_range"]["start_line"] == 2
     assert diff["previous_range"]["end_offset"] == diff["current_range"]["start_offset"]
+
+
+def test_migration_outlives_initial_job_lease(kb):
+    from time import sleep
+
+    from semantica_agent.modules.jobs.usecases import run_claimed_job
+
+    client, settings = kb
+    item = client.post(
+        ZONE + "/documents", files=[("files", ("slow.md", b"# title\nline\nend", "text/markdown"))]
+    ).json()["data"]["items"][0]
+
+    class Slow(_FakeDualModelClient):
+        def generate_structured_candidates(self, **kw):
+            sleep(1.5)
+            return super().generate_structured_candidates(**kw)
+
+    assert (
+        run_claimed_job(
+            client.app.state.engine,
+            item["job_id"],
+            settings=settings,
+            migration_client=Slow(),
+            lease_seconds=1,
+        )
+        == "succeeded"
+    )
+
+
+def test_gateway_allows_slow_reply_and_distinguishes_truncation(monkeypatch):
+    import io
+
+    from semantica_agent.modules.documents.migrator import (
+        DualModelCallError,
+        HttpPlatformDualModelClient,
+    )
+    from semantica_agent.request_budget import ModelBudget
+
+    observed = []
+
+    def complete(request, timeout):
+        observed.append(timeout)
+        return io.BytesIO(b'{"choices":[{"finish_reason":"length","message":{"content":"{}"}}]}')
+
+    monkeypatch.setattr("urllib.request.urlopen", complete)
+    with pytest.raises(DualModelCallError) as err:
+        HttpPlatformDualModelClient().generate_structured_candidates(
+            base_url="https://test.invalid",
+            api_key="fixture",
+            model="demo",
+            budget=ModelBudget(window=16000, output=1024, margin=512),
+            call_id="trial",
+        )
+    assert err.value.code == "MIGRATION_MODEL_OUTPUT_LIMIT"
+    assert 49 < observed[0] < 120

@@ -2,9 +2,11 @@
 
 import json
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from math import ceil
+from threading import Event, Thread
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -429,6 +431,34 @@ def renew_job_lease(
         return res.rowcount == 1
 
 
+@contextmanager
+def job_heartbeat(engine: Engine, job: ClaimedJob, seconds: int):
+    stop = Event()
+
+    def renew():
+        while not stop.wait(seconds / 3):
+            try:
+                if not renew_job_lease(
+                    engine,
+                    job.job_id,
+                    lease_token=job.lease_token,
+                    attempt=job.attempt,
+                    lease_seconds=seconds,
+                ):
+                    return
+            except SQLAlchemyError:
+                # The next conditional write still requires a live lease.
+                return
+
+    thread = Thread(target=renew, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join()
+
+
 def complete_job(
     engine: Engine,
     job_id: str,
@@ -605,7 +635,12 @@ def run_claimed_job(
         )
         return "failed"
 
-    outcome = handler(claimed)
+    if claimed.kind == "zone_a.migrate":
+        # Generation and verification can each outlive the original claim.
+        with job_heartbeat(engine, claimed, lease_seconds):
+            outcome = handler(claimed)
+    else:
+        outcome = handler(claimed)
     finish_now = now_fn()
     if outcome.status == "succeeded":
         committed = complete_job(

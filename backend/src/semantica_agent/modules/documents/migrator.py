@@ -121,7 +121,7 @@ def _extract_json_object(raw_text: str, *, stage: str) -> dict[str, Any]:
 class HttpPlatformDualModelClient:
     """OpenAI-compatible `/chat/completions` client exclusively using Platform SK."""
 
-    def __init__(self, *, timeout_seconds: float = 30.0) -> None:
+    def __init__(self, *, timeout_seconds: float = 90.0) -> None:
         self._timeout = timeout_seconds
 
     def _chat_completion_json(
@@ -170,13 +170,22 @@ class HttpPlatformDualModelClient:
         try:
             outer = json.loads(raw_resp)
             usage = outer.get("usage") or {}
-            if usage.get("completion_tokens", 0) > budget.output:
-                raise ValueError("Completion exceeded requested limit")
             choice = outer["choices"][0]
+            if (
+                choice.get("finish_reason") == "length"
+                or usage.get("completion_tokens", 0) > budget.output
+            ):
+                raise DualModelCallError(
+                    stage=stage,
+                    code="MIGRATION_MODEL_OUTPUT_LIMIT",
+                    message="模型输出达到长度上限，未采纳不完整结果",
+                )
             if choice.get("finish_reason") not in (None, "stop"):
                 raise ValueError("Incomplete model output")
             content = str(choice["message"]["content"])
-        except Exception as exc:
+        except DualModelCallError:
+            raise
+        except (ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
             raise DualModelCallError(
                 stage=stage,
                 code="MIGRATION_MODEL_INVALID_RESPONSE",

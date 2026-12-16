@@ -1,8 +1,6 @@
 """Write isolated candidates outside transactions and publish once under the job lease."""
 
 import json
-from contextlib import contextmanager
-from threading import Event, Thread
 from uuid import uuid4
 
 from sqlalchemy import Engine, update
@@ -15,7 +13,7 @@ from semantica_agent.db.engine import create_db_engine, create_session_factory
 from semantica_agent.modules.documents.snapshots import current_snapshot_ref
 from semantica_agent.modules.iam.usecases import _record_audit, _utc_now, resolve_job_actor
 from semantica_agent.modules.jobs.models import BackgroundJob
-from semantica_agent.modules.jobs.usecases import ClaimedJob, JobExecutionOutcome, renew_job_lease
+from semantica_agent.modules.jobs.usecases import ClaimedJob, JobExecutionOutcome, job_heartbeat
 from semantica_agent.modules.warehouse.publication import latest_success, lock_project
 
 from .events import complete_covered
@@ -23,34 +21,6 @@ from .indexes import open_embedder, open_indexes
 from .models import Build, CurrentRelease
 from .policy import baseline, clear_repaired
 from .usecases import check_scope, compile_manifest, current_id, digest, project_for
-
-
-@contextmanager
-def _heartbeat(engine: Engine, job: ClaimedJob, seconds: int):
-    stop = Event()
-
-    def renew():
-        while not stop.wait(seconds / 3):
-            try:
-                if not renew_job_lease(
-                    engine,
-                    job.job_id,
-                    lease_token=job.lease_token,
-                    attempt=job.attempt,
-                    lease_seconds=seconds,
-                ):
-                    return
-            except SQLAlchemyError:
-                # The next conditional write still requires a live lease.
-                return
-
-    thread = Thread(target=renew, daemon=True)
-    thread.start()
-    try:
-        yield
-    finally:
-        stop.set()
-        thread.join()
 
 
 def _fence(session: Session, job: ClaimedJob, **values) -> None:
@@ -212,7 +182,7 @@ def execute_build(engine: Engine, settings: Settings, job: ClaimedJob) -> JobExe
     # A recovered attempt never shares a write namespace with its predecessor.
     version = uuid4().hex
     try:
-        with _heartbeat(engine, job, settings.job_lease_seconds):
+        with job_heartbeat(engine, job, settings.job_lease_seconds):
             with create_session_factory(engine)() as session:
                 actor = resolve_job_actor(session, user_id=job.user_id, job_id=job.job_id)
                 project = project_for(session, job.project_id, actor, write=True)
