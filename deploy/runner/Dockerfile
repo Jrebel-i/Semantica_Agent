@@ -20,25 +20,10 @@ EOF
 
 FROM python:3.12.9-slim AS runtime
 
-COPY --from=package /usr/local/bin/node /usr/local/bin/node
-COPY --from=package /opt/agent /opt/agent
-COPY backend/src/semantica_agent/modules/chat/pi_runner.py /opt/pi_runner.py
-COPY backend/src/semantica_agent/modules/chat/analyze_result.py /opt/analyze_result.py
-COPY backend/src/semantica_agent/modules/chat/cli_bridge.py backend/src/semantica_agent/modules/chat/claude_cli.py backend/src/semantica_agent/modules/chat/codex_cli.py /opt/
-ENV PATH=/opt/agent/bin:$PATH
-
-ARG SEMANTICA_APP_VERSION
-ARG SEMANTICA_GIT_SHA
-
-RUN test -n "${SEMANTICA_APP_VERSION}" && test -n "${SEMANTICA_GIT_SHA}"
-
-LABEL org.opencontainers.image.title="semantica-agent-runner" \
-      org.opencontainers.image.version="${SEMANTICA_APP_VERSION}" \
-      org.opencontainers.image.revision="${SEMANTICA_GIT_SHA}"
-
 RUN apt-get update && apt-get install -y --no-install-recommends libstdc++6 \
-    && rm -rf /var/lib/apt/lists/* && node --version
-RUN python -m pip install --no-cache-dir --only-binary=:all: pyarrow==26.0.1 \
+    && rm -rf /var/lib/apt/lists/*
+RUN --mount=type=cache,id=semantica-pip312,target=/root/.cache/pip \
+    python -m pip install --only-binary=:all: pyarrow==26.0.1 \
     && python -I -c "import pyarrow.parquet"
 
 RUN groupadd --gid 10002 runner \
@@ -62,6 +47,23 @@ test -r /opt/cli_bridge.py
 cat /etc/semantica-runner-build.json
 EOF
 RUN chmod 0755 /usr/local/bin/semantica-runner-health
+
+COPY --from=package /usr/local/bin/node /usr/local/bin/node
+COPY --from=package /opt/agent /opt/agent
+RUN node --version
+COPY backend/src/semantica_agent/modules/chat/pi_runner.py /opt/pi_runner.py
+COPY backend/src/semantica_agent/modules/chat/analyze_result.py /opt/analyze_result.py
+COPY backend/src/semantica_agent/modules/chat/cli_bridge.py backend/src/semantica_agent/modules/chat/claude_cli.py backend/src/semantica_agent/modules/chat/codex_cli.py /opt/
+ENV PATH=/opt/agent/bin:$PATH
+
+ARG SEMANTICA_APP_VERSION
+ARG SEMANTICA_GIT_SHA
+
+RUN test -n "${SEMANTICA_APP_VERSION}" && test -n "${SEMANTICA_GIT_SHA}"
+
+LABEL org.opencontainers.image.title="semantica-agent-runner" \
+      org.opencontainers.image.version="${SEMANTICA_APP_VERSION}" \
+      org.opencontainers.image.revision="${SEMANTICA_GIT_SHA}"
 
 RUN printf '{"app_version":"%s","git_sha":"%s","uid":10002}\n' \
     "${SEMANTICA_APP_VERSION}" "${SEMANTICA_GIT_SHA}" > /etc/semantica-runner-build.json \

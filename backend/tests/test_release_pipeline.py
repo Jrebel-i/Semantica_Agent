@@ -652,3 +652,34 @@ def test_repeated_migration_runs_remain_idempotent(tmp_path: Path) -> None:
             assert len(rows) == 1
     finally:
         engine.dispose()
+
+
+def test_app_dependency_layers_survive_source_and_release_changes() -> None:
+    app = (DEPLOY_DIR / "app" / "Dockerfile").read_text(encoding="utf-8")
+    web, runtime = app.split(" AS runtime\n")
+    install = web.index("pnpm install --frozen-lockfile")
+    assert web.index("web/pnpm-lock.yaml") < install < web.index("COPY web/ ./")
+    assert "--mount=type=cache" in web[:install]
+    sync = "uv sync --frozen --no-dev --python 3.12"
+    dependencies = runtime.index(sync + " --no-install-project")
+    project = runtime.rindex(sync)
+    assert runtime.index("backend/uv.lock") < dependencies < runtime.index("backend/src") < project
+    assert runtime.index("backend/migrations") > dependencies
+    assert runtime.index("backend/alembic.ini") > dependencies
+    assert runtime.count("target=/root/.cache/uv") == 2
+    assert "chown -R 10001:10001 /app" not in runtime
+    for arg in ("SEMANTICA_APP_VERSION", "SEMANTICA_GIT_SHA", "SEMANTICA_BUILD_ID"):
+        assert install < web.index("ARG " + arg) < web.index("pnpm build")
+        assert project < runtime.index("ARG " + arg) < runtime.index("LABEL ")
+
+
+def test_runner_wheels_are_independent_of_agent_kind_sources_and_release() -> None:
+    runner = (DEPLOY_DIR / "runner" / "Dockerfile").read_text(encoding="utf-8")
+    _, runtime = runner.split(" AS runtime\n")
+    wheels = runtime.index("python -m pip install")
+    assert "target=/root/.cache/pip" in runtime[:wheels]
+    assert "--no-cache-dir" not in runtime
+    assert wheels < runtime.index("pyarrow==") < runtime.index("COPY --from=package")
+    assert wheels < runtime.index("backend/src")
+    for arg in ("SEMANTICA_APP_VERSION", "SEMANTICA_GIT_SHA"):
+        assert wheels < runtime.index("ARG " + arg) < runtime.index("LABEL ")
