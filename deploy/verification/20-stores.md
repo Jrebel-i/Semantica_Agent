@@ -13,7 +13,7 @@
 |Redis 认证和匿名探测，写读 TTL 30 秒合成键，检查持久化|认证后值一致，匿名拒绝，AOF 正常|7.4.12，PONG、NOAUTH，值一致，AOF 已开启且上次写入成功|
 |在 PostgreSQL Pod 内执行 `pg_dump -Fc`，单事务 `pg_restore` 到同实例临时库|迁移版本、表清单、检索权限与扩展结果一致|归档 283219 字节、642 个目录项。两库 86 张表的表名摘要一致，版本一致，两角色各 9 张检索表 RLS 有效，扩展结果 5 和 1|
 
-恢复复用了同一实例的角色，发生在补授下文六列之前。没有计时，也未逐行核对数据或验证跨节点恢复、快照恢复与 Redis 重启。重验时必须记录恢复耗时和数据差异。
+恢复复用了同一实例的角色，发生在补授当时所需六列之前。没有计时，也未逐行核对数据或验证跨节点恢复、快照恢复与 Redis 重启。重验时必须记录恢复耗时和数据差异。
 
 ## L02 项目与服务隔离
 
@@ -22,10 +22,10 @@
 |以迁移、运行、构建三个身份独立登录，核对角色和表归属|运行与构建角色不能绕过 RLS|三者均无超级、建库、建角色、复制和绕过 RLS 权限。迁移角色为库主。运行和构建角色的当前身份均与会话身份一致，均非检索表表主。9 张检索表均强制并实际启用 RLS|
 |运行角色在回滚事务中创建两个合成项目，依次绑定 A、B，读写 `semantica_search.projects`|未绑定不可见，双方只见自身，跨项目写入失败|未绑定 0 行，各自只见本项目，A 写 B 被 RLS 拒绝，SQLSTATE 42501，回滚后未绑定仍为 0 行|
 |运行身份复用单个数据库会话，两次事务分别设置不同项目|回滚和提交均清除本地项目上下文|读取 `current_setting`，依次为未设置、项目 A、未设置、项目 B、未设置|
-|构建角色核对迁移中任务和撤销的关联证明|可核验阻断条件，不授予读取完整记录的权限|迁移后发现权限不足。补授下文六列后两条查询通过，两表均无整表 SELECT|
+|构建角色核对迁移中任务和撤销的关联证明|可核验阻断条件，不授予读取完整记录的权限|迁移后发现权限不足。补授当时所需六列后两条查询通过，两表均无整表 SELECT|
 |检查不同会话 Pod 的 TCP 互访|策略拒绝双向连接|#21 的两个不同 Pod IP 可双向连接。当前环境仅有 Flannel，策略对象存在也未实现预期隔离。须先落实策略执行能力，再复验会话与服务的跨命名空间拒绝路径|
 
-按[运行手册](../RUNBOOK.md)配置基础业务权限，并在每次迁移到 head 后由迁移所有者执行[检索授权脚本](../postgres/search-grants.sql)。构建角色需要读取 `zone_a_migration_tasks` 的 `project_id`、`status`，以及 `distillation_decisions` 的 `decision_id`、`project_id`、`action`、`evidence_sha256`。已有宽授权需另行核对，追加列授权不会撤销既有权限。
+按[运行手册](../RUNBOOK.md)配置基础业务权限，并在每次迁移到 head 后由迁移所有者执行[检索授权脚本](../postgres/search-grants.sql)。构建角色需要读取 `zone_a_migration_tasks` 的 `project_id`、`status`、`doc_id`、`version_id`、`stage`（#111 增加后三列用于识别已被替代的终态候选），以及 `distillation_decisions` 的 `decision_id`、`project_id`、`action`、`evidence_sha256`。已有宽授权需另行核对，追加列授权不会撤销既有权限。
 
 可用[真实 PostgreSQL 测试](../../backend/tests/test_postgres_projects.py)复验。按手册指定本地 PostgreSQL 工具，在 backend 运行 `python -m pytest tests/test_postgres_projects.py -k publication_blockers`。测试使用私有 Unix socket，升级有旧数据的隔离库，重复运行迁移后执行授权，直接以构建账号检查两条查询、有效列权限和整表读取拒绝。
 

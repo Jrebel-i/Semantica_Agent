@@ -190,3 +190,39 @@ def test_only_reviewed_live_rules_count_for_coverage():
         check_coverage(view, candidate)
     with pytest.raises(AppError):
         check_coverage(view, dict(view, graph=[]))
+
+
+def test_only_confirmed_replacement_retires_finished_candidates(kb):
+    from test_document_snapshots import ZONE, confirm, deliver, stage
+
+    from semantica_agent.modules.documents.models import ZoneAMigrationTask
+
+    client, settings = kb
+    publish_version(client, settings)
+    execute(client, submit(client, "full"))
+    old = stage(client, "过渡版本")
+    digest = deliver(client, settings, old)
+    path = f"{ZONE}/migration-tasks/{old['task_id']}"
+    assert preview(client)["pending_tasks"] == 1
+    latest = stage(client, "最新版本")
+    factory = create_session_factory(client.app.state.engine)
+    with factory.begin() as db:
+        db.get(ZoneAMigrationTask, old["task_id"]).legacy_baseline = True
+    assert preview(client)["pending_tasks"] == 2
+    confirm(client, settings, latest)
+    assert client.post(path + "/confirm", json={"manifest_sha256": digest}).status_code == 409
+    assert client.post(path + "/run").json()["data"]["stage"] == "staged_candidate"
+    execute(client, submit(client, "full"))
+    state = preview(client)
+    assert state["pending_tasks"] == 0 and not state["blockers"]
+    for stage_name, count in [("generated", 1), ("stale_ignored", 0)]:
+        with factory.begin() as db:
+            task = db.get(ZoneAMigrationTask, old["task_id"])
+            task.stage = stage_name
+            task.stale_ignored = stage_name == "stale_ignored"
+        assert preview(client)["pending_tasks"] == count
+    result = client.post(API, json=change(state))
+    assert result.status_code == 200, result.text
+    execute(client, result.json()["data"]["job_id"])
+    assert preview(client)["mode"] == "frozen"
+    assert client.post(path + "/confirm", json={"manifest_sha256": digest}).status_code == 409

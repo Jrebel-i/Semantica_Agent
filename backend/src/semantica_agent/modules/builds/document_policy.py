@@ -123,6 +123,32 @@ def check_coverage(previous, candidate):
         raise conflict("文档承接规则已失效或被隔离，请先修复并重新发布")
 
 
+def pending_migrations(session, pid):
+    # A completed candidate can retain "migrating" after a newer version wins.
+    # An upload alone does not retire it: a legacy baseline may still be confirmable.
+    superseded = (
+        select(ZoneADocument.doc_id)
+        .where(
+            ZoneADocument.project_id == ZoneAMigrationTask.project_id,
+            ZoneADocument.doc_id == ZoneAMigrationTask.doc_id,
+            ZoneADocument.latest_version_id == ZoneADocument.published_version_id,
+            ZoneADocument.published_version_id != ZoneAMigrationTask.version_id,
+            ZoneAMigrationTask.status == "migrating",
+            ZoneAMigrationTask.stage.in_(["staged_candidate", "stale_ignored"]),
+        )
+        .exists()
+    )
+    return session.scalar(
+        select(func.count())
+        .select_from(ZoneAMigrationTask)
+        .where(
+            ZoneAMigrationTask.project_id == pid,
+            ZoneAMigrationTask.status.in_(["pending", "migrating"]),
+            ~superseded,
+        )
+    )
+
+
 def preview(session, project):
     pid = project.project_id
     current = session.get(CurrentRelease, pid)
@@ -136,14 +162,7 @@ def preview(session, project):
         or (project.git_head or "empty_tree") != view["c_commit"]
     ):
         blockers.append("文档或语义版本已变化，请先发布最新知识")
-    tasks = session.scalar(
-        select(func.count())
-        .select_from(ZoneAMigrationTask)
-        .where(
-            ZoneAMigrationTask.project_id == pid,
-            ZoneAMigrationTask.status.in_(["pending", "migrating"]),
-        )
-    )
+    tasks = pending_migrations(session, pid)
     if tasks:
         blockers.append("请先完成在途文档迁移")
     proposals = list(

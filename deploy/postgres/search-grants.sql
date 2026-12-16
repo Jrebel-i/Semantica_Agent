@@ -48,6 +48,7 @@ GRANT SELECT (project_id, release_id, backend) ON public.chat_runs TO semantica_
 GRANT SELECT, INSERT, DELETE ON public.ticket_recall TO semantica_runtime;
 
 -- Publication rechecks in-flight document migrations and revoked join evidence.
-GRANT SELECT (project_id, status) ON public.zone_a_migration_tasks TO semantica_builder;
+GRANT SELECT (project_id, status, doc_id, version_id, stage)
+    ON public.zone_a_migration_tasks TO semantica_builder;
 GRANT SELECT (decision_id, project_id, action, evidence_sha256)
     ON public.distillation_decisions TO semantica_builder;

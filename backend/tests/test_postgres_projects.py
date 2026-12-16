@@ -139,8 +139,8 @@ def _sandbox(tmp_path_factory):
     [
         (
             "zone_a_migration_tasks",
-            {"project_id", "status"},
-            "SELECT count(*) FROM public.zone_a_migration_tasks "
+            {"project_id", "status", "doc_id", "version_id", "stage"},
+            "SELECT doc_id, version_id, stage FROM public.zone_a_migration_tasks "
             "WHERE project_id = 'probe' AND status IN ('pending', 'migrating')",
         ),
         (
@@ -158,6 +158,10 @@ def test_builder_can_check_publication_blockers_but_not_read_or_change_other_dat
     builder = create_engine(url("semantica_builder"))
     try:
         with builder.connect() as db:
+            if table == "zone_a_migration_tasks":
+                from semantica_agent.modules.builds.document_policy import pending_migrations
+
+                assert pending_migrations(db, "probe") == 0
             db.exec_driver_sql(statement).all()
             privileges = db.execute(
                 text("""
