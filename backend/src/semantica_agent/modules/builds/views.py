@@ -166,11 +166,27 @@ def _read(
     )
 
 
-def _exclude_withdrawn(session, pid, inputs):
-    """Filter only search projections. Pinned evidence retains its original anchors."""
+def effective_document_versions(session, pid: str) -> dict[str, str]:
+    """Only the verified current release can mark a document version effective."""
+    version = current_id(session, pid)
+    if not version:
+        return {}
+    try:
+        documents = baseline(session, pid, version).get("documents", {})
+    except AppError as exc:
+        if exc.code != "BUILD_BASE_INVALID":
+            raise
+        # An unverifiable release cannot establish effectiveness or block source access.
+        return {}
+    blocked = _withdrawn_documents(session, pid, documents)
+    return {doc: meta["version_id"] for doc, meta in documents.items() if doc not in blocked}
+
+
+def _withdrawn_documents(session, pid, docs):
     from semantica_agent.modules.documents.models import ZoneASnapshotEvent
 
-    docs = inputs["documents"]
+    if not docs:
+        return set()
     earliest = min(meta.get("event_id", 0) for meta in docs.values())
     event = ZoneASnapshotEvent
     withdrawals = session.execute(
@@ -179,9 +195,12 @@ def _exclude_withdrawn(session, pid, inputs):
         .group_by(event.doc_id)
     )
     # Restoring a document only makes it searchable in a newly published snapshot.
-    blocked = {
-        doc for doc, last in withdrawals if doc in docs and last > docs[doc].get("event_id", 0)
-    }
+    return {doc for doc, last in withdrawals if doc in docs and last > docs[doc].get("event_id", 0)}
+
+
+def _exclude_withdrawn(session, pid, inputs):
+    """Filter only search projections. Pinned evidence retains its original anchors."""
+    blocked = _withdrawn_documents(session, pid, inputs["documents"])
     if not blocked:
         return frozenset()
     sections = frozenset(

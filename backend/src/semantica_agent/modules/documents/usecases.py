@@ -441,6 +441,12 @@ def _build_folder_tree(
     return [build_node(root_path) for root_path in children_by_parent.get("", [])]
 
 
+def _effective_versions(session: Session, project_id: str) -> dict[str, str]:
+    from semantica_agent.modules.builds.views import effective_document_versions
+
+    return effective_document_versions(session, project_id)
+
+
 def get_zone_a_tree(
     engine: Engine,
     project_id: str,
@@ -471,6 +477,7 @@ def get_zone_a_tree(
                     .order_by(ZoneADocument.updated_at.desc(), ZoneADocument.doc_id.asc())
                 ).all()
             )
+            effective = _effective_versions(session, project_id) if docs else {}
             latest_ver_ids = [d.latest_version_id for d in docs if d.latest_version_id]
             ver_text_map: dict[str, str] = {}
             if latest_ver_ids:
@@ -551,6 +558,7 @@ def get_zone_a_tree(
                 latest_version_id=d.latest_version_id or "",
                 latest_version_number=int(d.latest_version_number),
                 published_version_id=d.published_version_id,
+                effective_version_id=effective.get(d.doc_id),
                 migration_status=d.migration_status,  # type: ignore[arg-type]
                 is_deprecated=bool(d.is_deprecated),
                 is_frozen=bool(d.is_frozen),
@@ -964,6 +972,7 @@ def get_zone_a_document_detail(
         else:
             active = versions[0]
 
+        effective = _effective_versions(session, project_id)
         frozen = None
         if active.snapshot_sha256:
             frozen = snapshots.verified_payload(
@@ -1077,6 +1086,7 @@ def get_zone_a_document_detail(
         is_deprecated=bool(doc.is_deprecated),
         is_frozen=bool(doc.is_frozen),
         published_version_id=doc.published_version_id,
+        effective_version_id=effective.get(doc.doc_id),
         active_version=_serialize_version(active),
         versions=[_serialize_version(v) for v in versions],
         sections=sections,
@@ -1371,6 +1381,7 @@ def update_zone_a_document_flags(
         )
         session.commit()
         session.refresh(doc)
+        effective = _effective_versions(session, project_id)
         return ZoneADocumentListItem(
             doc_id=doc.doc_id,
             project_id=doc.project_id,
@@ -1381,6 +1392,7 @@ def update_zone_a_document_flags(
             latest_version_id=doc.latest_version_id or "",
             latest_version_number=int(doc.latest_version_number),
             published_version_id=doc.published_version_id,
+            effective_version_id=effective.get(doc.doc_id),
             migration_status=doc.migration_status,  # type: ignore[arg-type]
             is_deprecated=bool(doc.is_deprecated),
             is_frozen=bool(doc.is_frozen),

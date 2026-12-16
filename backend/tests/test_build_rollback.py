@@ -182,3 +182,74 @@ def test_missing_historical_index_allows_clean_full_rebuild(kb):
     execute(client, rebuild)
     assert current(client) not in (old, new)
     assert submit(client, "full") == rebuild
+
+
+def test_document_effective_version_tracks_release_not_latest_import(kb):
+    from test_document_snapshots import ZONE
+
+    client, settings = kb
+    first = publish_version(client, settings)
+    doc = ZONE + "/documents/" + first["doc_id"]
+    tree = ZONE + "/tree"
+
+    def check(synced, effective):
+        (item,) = client.get(tree).json()["data"]["items"]
+        detail = client.get(doc, params={"version_id": first["version_id"]}).json()["data"]
+        for view in (item, detail):
+            assert view["published_version_id"] == synced
+            assert view["effective_version_id"] == effective
+
+    v1 = first["version_id"]
+    check(v1, None)
+    execute(client, submit(client, "full"))
+    old = current(client)
+    check(v1, v1)
+    second = stage(client, "新版")
+    check(v1, v1)
+    confirm(client, settings, second)
+    v2 = second["version_id"]
+    check(v2, v1)
+    execute(client, submit(client))
+    check(v2, v2)
+    path = URL.removesuffix("/jobs") + f"/snapshots/{old}/rollback"
+    assert client.post(path, json=dict(expected_release_id=current(client))).is_success
+    check(v2, v1)
+    flags = client.patch(doc + "/flags", json={"is_frozen": True})
+    assert flags.json()["data"]["effective_version_id"] == v1
+    for deprecated in (True, False):
+        response = client.patch(doc + "/flags", json={"is_deprecated": deprecated})
+        assert response.json()["data"]["effective_version_id"] is None
+        check(v2, None)
+
+
+def test_document_effective_version_is_project_local_and_damage_preserves_read_access(kb):
+    from sqlalchemy import update
+    from test_document_snapshots import ZONE
+
+    from semantica_agent.modules.builds.models import Build
+
+    client, settings = kb
+    first = publish_version(client, settings)
+    execute(client, submit(client, "full"))
+    old = current(client)
+    other = "proj_other"
+    response = client.post(
+        "/api/v1/projects",
+        json=dict(id=other, name="另一项目", type="knowledge_only", initial_members=[]),
+    )
+    assert response.status_code == 201
+    second = publish_version(client, settings, "其他口径", other)
+    execute(client, submit(client, "full", URL.replace("proj_kb", other)))
+    doc = ZONE + "/documents/" + first["doc_id"]
+    assert client.get(doc).json()["data"]["effective_version_id"] == first["version_id"]
+    with client.app.state.engine.begin() as conn:
+        conn.execute(update(Build).where(Build.release_id == old).values(manifest="{}"))
+    response = client.patch(doc + "/flags", json={"is_deprecated": True})
+    assert response.status_code == 409 and response.json()["code"] == "BUILD_BASE_INVALID"
+    detail = client.get(doc).json()["data"]
+    assert not detail["is_deprecated"] and detail["effective_version_id"] is None
+    (item,) = client.get(ZONE + "/tree").json()["data"]["items"]
+    assert not item["is_deprecated"] and item["effective_version_id"] is None
+    other_tree = ZONE.replace("proj_kb", other) + "/tree"
+    (item,) = client.get(other_tree).json()["data"]["items"]
+    assert item["effective_version_id"] == second["version_id"]
