@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import {
   completeDingTalkCallback,
   fetchCurrentSession,
+  startDingTalkLogin,
   type SessionData,
   type SessionUser,
 } from '../lib/authApi';
@@ -46,9 +47,21 @@ export function DingTalkCallbackPage({
     const authCode = (params.get('authCode') || params.get('code') || '').trim();
     const state = (params.get('state') || '').trim();
 
-    // Immediately scrub single-use OAuth parameters from browser URL & history.
+    const pendingReturn = window.history.state?.pendingReturn;
+    // A pending identity has no token. Reload must start a new one-time exchange.
+    if (!search && typeof pendingReturn === 'string') {
+      void startDingTalkLogin(pendingReturn).then((res) => {
+        if (!mountedRef.current) return;
+        if (res.ok && res.data?.authorize_url) {
+          window.location.replace(res.data.authorize_url);
+        } else {
+          setPhase({ kind: 'error', code: res.code, message: res.message, requestId: res.requestId });
+        }
+      });
+      return;
+    }
+    // Scrub one-use parameters, but keep the pending page retryable if start failed.
     window.history.replaceState({}, '', '/login/callback');
-
     if (!authCode || !state) {
       setPhase({
         kind: 'error',
@@ -73,6 +86,7 @@ export function DingTalkCallbackPage({
         return;
       }
       if (res.data.status === 'pending') {
+        window.history.replaceState({ pendingReturn: res.data.return_to || '/' }, '', '/login/callback');
         setPhase({
           kind: 'pending',
           user: res.data.user,
@@ -144,6 +158,7 @@ export function DingTalkCallbackPage({
                 </div>
               </div>
 
+              <p className="text-[13px]">获批后刷新本页，重新验证钉钉身份。</p>
               <button
                 type="button"
                 data-testid="btn-back-to-login"

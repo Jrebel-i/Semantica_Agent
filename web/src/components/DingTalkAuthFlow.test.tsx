@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
@@ -92,7 +92,7 @@ describe('DingTalk OAuth login, pending isolation, and admin approval UI', () =>
     expect(screen.getByTestId('login-error-box')).toHaveTextContent('req_dt_unconf');
   });
 
-  it('scrubs callback query params and shows pending admission card without storing JWT', async () => {
+  it.each(['switch', 'retry'])('scrubs pending callback and handles %s without replay', async mode => {
     window.history.pushState({}, '', '/login/callback?authCode=code_pending_1&state=state_abc_1');
 
     vi.stubGlobal(
@@ -132,7 +132,7 @@ describe('DingTalk OAuth login, pending isolation, and admin approval UI', () =>
       }),
     );
 
-    render(<App />);
+    const view = render(<App />);
 
     await waitFor(() => {
       expect(screen.getByTestId('dingtalk-pending-card')).toBeInTheDocument();
@@ -140,6 +140,41 @@ describe('DingTalk OAuth login, pending isolation, and admin approval UI', () =>
     expect(window.location.search).toBe('');
     expect(window.localStorage.getItem(AUTH_TOKEN_STORAGE_KEY)).toBeNull();
     expect(screen.getByTestId('dingtalk-pending-card')).toHaveTextContent('钉钉待审成员');
+    expect(screen.getByTestId('dingtalk-pending-card')).toHaveTextContent('获批后刷新');
+    const oauthRequests: string[] = [];
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/auth/dingtalk/')) {
+        oauthRequests.push(url);
+        return jsonResponse({ code: 'AUTH_DINGTALK_UNAVAILABLE', message: '暂不可用' }, 503);
+      }
+      if (url.endsWith('/auth/session')) {
+        return jsonResponse({ code: 'OK', data: {
+          session_id: 'other', authorized_projects: [],
+          user: { user_id: 'other', display_name: '替换身份', status: 'active', permissions: [] },
+        }});
+      }
+      if (url.endsWith('/projects')) return jsonResponse({ code: 'OK', data: { items: [] } });
+      return versionAndReady(url);
+    });
+    if (mode === 'switch') {
+      localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, 'other');
+      fireEvent(window, new StorageEvent('storage', { key: AUTH_TOKEN_STORAGE_KEY }));
+      await waitFor(() => expect(window.location.pathname).toBe('/'));
+      expect(screen.queryByTestId('dingtalk-pending-card')).toBeNull();
+      expect(oauthRequests).toEqual([]);
+      return;
+    }
+    view.unmount();
+    for (let retry = 0; retry < 2; retry += 1) {
+      const reload = render(<App />);
+      expect(await screen.findByTestId('dingtalk-callback-error')).toHaveTextContent(
+        'AUTH_DINGTALK_UNAVAILABLE',
+      );
+      expect(window.localStorage.getItem(AUTH_TOKEN_STORAGE_KEY)).toBeNull();
+      reload.unmount();
+    }
+    expect(oauthRequests).toEqual(Array(2).fill('/api/v1/auth/dingtalk/start?return_to=%2F'));
   });
 
   it('shows callback error on cross-corp/replay failure and enters scoped workbench when active', async () => {
@@ -173,6 +208,7 @@ describe('DingTalk OAuth login, pending isolation, and admin approval UI', () =>
         'AUTH_DINGTALK_CORP_FORBIDDEN',
       );
     });
+    expect(screen.queryByText(/获批后刷新/)).toBeNull();
     expect(window.localStorage.getItem(AUTH_TOKEN_STORAGE_KEY)).toBeNull();
     unmount();
 

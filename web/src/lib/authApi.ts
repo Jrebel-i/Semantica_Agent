@@ -75,6 +75,6 @@ export async function logoutCurrentSession(): Promise<ApiResult<LogoutData>> {
   const res = await apiRequest<LogoutData>('/api/v1/auth/logout', {
     method: 'POST',
   });
-  clearStoredAccessToken();
+  if (!res.aborted) clearStoredAccessToken();
   return res;
 }

@@ -1,5 +1,6 @@
 export type ApiOutcomeKind = 'ok' | 'unauthorized' | 'forbidden' | 'validation_error' | 'error';
 
+export const RECHECK_ACCESS_EVENT = 'semantica:recheck-access';
 export const AUTH_TOKEN_STORAGE_KEY = 'semantica_access_token';
 
 export function getStoredAccessToken(): string | null {
@@ -148,11 +149,14 @@ async function request<T>(
     Accept: 'application/json',
     ...headers,
   };
-  if (includeAuth && !reqHeaders.Authorization) {
-    const token = getStoredAccessToken();
-    if (token) {
-      reqHeaders.Authorization = `Bearer ${token}`;
+  const token = getStoredAccessToken();
+  function checkCurrentRequest() {
+    if (signal?.aborted || token !== getStoredAccessToken()) {
+      throw new DOMException('Cancelled', 'AbortError');
     }
+  }
+  if (includeAuth && token && !reqHeaders.Authorization) {
+    reqHeaders.Authorization = `Bearer ${token}`;
   }
   let serializedBody: BodyInit | undefined;
   if (body instanceof FormData) {
@@ -175,6 +179,7 @@ async function request<T>(
     let parsed: ApiEnvelopeLike<T> | null = null;
     if (response.ok && decode) {
       const data = await decode(response);
+      checkCurrentRequest();
       if (data !== null) {
         return { kind: 'ok', ok: true, httpStatus: response.status, code: 'OK', message: '',
           requestId: headerRequestId, data, fieldErrors: [] };
@@ -188,7 +193,7 @@ async function request<T>(
     }
 
     // A cancelled response must not clear a later session's token.
-    if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+    checkCurrentRequest();
     if (!parsed || typeof parsed.code !== 'string') {
       const outcome: ApiResult<T> = {
         kind: response.status === 401 ? 'unauthorized' : response.status === 403 ? 'forbidden' : 'error',
@@ -200,7 +205,7 @@ async function request<T>(
         data: null,
         fieldErrors: [],
       };
-      if (outcome.kind === 'unauthorized') {
+      if (includeAuth && outcome.kind === 'unauthorized') {
         clearStoredAccessToken();
         onUnauthorized?.({
           code: outcome.code,
@@ -232,6 +237,9 @@ async function request<T>(
     }
 
     if (response.status === 403) {
+      if (includeAuth && parsed.code === 'IAM_PERMISSION_DENIED' && path !== '/api/v1/auth/session') {
+        window.dispatchEvent(new Event(RECHECK_ACCESS_EVENT));
+      }
       return {
         kind: 'forbidden',
         ok: false,
@@ -281,7 +289,8 @@ async function request<T>(
       fieldErrors: [],
     };
   } catch (error) {
-    const aborted = error instanceof DOMException && error.name === 'AbortError';
+    const aborted = token !== getStoredAccessToken() ||
+      (error instanceof DOMException && error.name === 'AbortError');
     return {
       kind: 'error',
       ok: false,

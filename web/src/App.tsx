@@ -7,7 +7,13 @@ import { canAccessView } from './lib/rbac';
 import { ThemeProvider } from './components/ThemeProvider';
 import { WorkbenchShell } from './components/WorkbenchShell';
 import { WorkbenchView } from './components/WorkbenchView';
-import { clearStoredAccessToken, getStoredAccessToken, RequestGenerationGuard } from './lib/apiClient';
+import {
+  AUTH_TOKEN_STORAGE_KEY,
+  RECHECK_ACCESS_EVENT,
+  clearStoredAccessToken,
+  getStoredAccessToken,
+  RequestGenerationGuard,
+} from './lib/apiClient';
 import {
   fetchCurrentSession,
   logoutCurrentSession,
@@ -103,16 +109,22 @@ function WorkbenchRouterContent() {
   }, [handleUnauthorized]);
 
   const activeUserId = session?.user?.user_id ?? null;
+  const grants = JSON.stringify([session?.user.permissions, session?.authorized_projects]);
+
+  // Route changes may reload projects without losing drafts in the current one.
+  useEffect(() => {
+    setProjects([]);
+  }, [activeUserId, grants]);
 
   useEffect(() => {
     if (!activeUserId) {
-      setProjects([]);
       setProjectsError(null);
       setProjectsLoading(false);
       return;
     }
     void loadProjects();
-  }, [activeUserId, loadProjects]);
+    return () => projectsGuardRef.current.abort();
+  }, [activeUserId, grants, loadProjects]);
 
   const activeProject = useMemo(
     () => (route.projectId ? projects.find((p) => p.project_id === route.projectId) ?? null : null),
@@ -143,51 +155,44 @@ function WorkbenchRouterContent() {
     return () => controller.abort();
   }, [loadStatus]);
 
-  useEffect(() => {
-    const token = getStoredAccessToken();
-    if (!token) {
-      setCheckingSession(false);
-      return;
-    }
-    const controller = new AbortController();
-    // Only the initial check blocks rendering. Revalidating on navigation must
-    // keep the authenticated workbench mounted so a settings visit retains drafts.
-    void fetchCurrentSession(controller.signal).then((res) => {
-      if (controller.signal.aborted) {
-        return;
-      }
-      setCheckingSession(false);
-      if (res.kind === 'ok' && res.data?.user) {
-        setSession(res.data);
-        setExpiredNotice(null);
-      } else if (res.kind === 'unauthorized') {
-        handleUnauthorized({
-          code: res.code,
-          message: res.message,
-          requestId: res.requestId,
-        });
-      }
-    });
-    return () => controller.abort();
-  }, [handleUnauthorized]);
-
+  const checks = useRef(new RequestGenerationGuard());
   const refreshSession = useCallback(async () => {
-    const token = getStoredAccessToken();
-    if (!token) {
+    if (!getStoredAccessToken()) {
+      setCheckingSession(false);
+      setSession(null);
       return;
     }
-    const res = await fetchCurrentSession();
-    if (res.kind === 'ok' && res.data?.user) {
+    const { signal } = checks.current.next();
+    const res = await fetchCurrentSession(signal);
+    if (signal.aborted || res.aborted) return;
+    setCheckingSession(false);
+    if (res.ok && res.data?.user) {
       setSession(res.data);
       setExpiredNotice(null);
-    } else if (res.kind === 'unauthorized') {
-      handleUnauthorized({
-        code: res.code,
-        message: res.message,
-        requestId: res.requestId,
-      });
+    } else if (res.kind === 'unauthorized' || res.kind === 'forbidden') {
+      handleUnauthorized(res);
     }
   }, [handleUnauthorized]);
+
+  useEffect(() => {
+    void refreshSession();
+    return () => checks.current.abort();
+  }, [refreshSession]);
+
+  useEffect(() => {
+    if (!activeUserId) return;
+    const recheck = () => {
+      if (!document.hidden) void refreshSession();
+    };
+    window.addEventListener('focus', recheck);
+    window.addEventListener(RECHECK_ACCESS_EVENT, recheck);
+    document.addEventListener('visibilitychange', recheck);
+    return () => {
+      window.removeEventListener('focus', recheck);
+      window.removeEventListener(RECHECK_ACCESS_EVENT, recheck);
+      document.removeEventListener('visibilitychange', recheck);
+    };
+  }, [activeUserId, refreshSession]);
 
   useEffect(() => {
     if (checkingSession) {
@@ -206,7 +211,9 @@ function WorkbenchRouterContent() {
   }, [checkingSession, location.pathname, location.search, location.state, navigate, session]);
 
   const handleLogout = async () => {
-    await logoutCurrentSession();
+    checks.current.abort();
+    const res = await logoutCurrentSession();
+    if (res.aborted) return;
     setSession(null);
     setProjects([]);
     setExpiredNotice(null);
@@ -302,9 +309,25 @@ function WorkbenchRouterContent() {
 }
 
 export function App() {
+  // A different tab authenticated or signed out. Drop all previous page state.
+  const [generation, setGeneration] = useState(0);
+  useEffect(() => {
+    const reset = (event: StorageEvent) => {
+      if (event.key === AUTH_TOKEN_STORAGE_KEY || event.key === null) {
+        // Discard the pending identity and any cached one-use callback query.
+        if (window.location.pathname === '/login/callback') {
+          window.history.replaceState({}, '', '/login');
+        }
+        setGeneration((value) => value + 1);
+      }
+    };
+    window.addEventListener('storage', reset);
+    return () => window.removeEventListener('storage', reset);
+  }, []);
+
   return (
     <ThemeProvider>
-      <BrowserRouter>
+      <BrowserRouter key={generation}>
         <WorkbenchRouterContent />
       </BrowserRouter>
     </ThemeProvider>

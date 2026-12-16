@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { RequestGenerationGuard, apiRequest } from './apiClient';
+import {
+  RequestGenerationGuard,
+  apiRequest,
+  clearStoredAccessToken,
+  getStoredAccessToken,
+  setStoredAccessToken,
+} from './apiClient';
 
 describe('RequestGenerationGuard', () => {
   it('invalidates older generations and aborts prior signal when next() is called', () => {
@@ -89,4 +95,22 @@ describe('apiRequest status mapping', () => {
       { loc: ['body', 'title'], msg: 'too short', type: 'string_too_short' },
     ]);
   });
+});
+
+it.each([200, 401])('discards stale %s responses when another tab changes identity', async status => {
+  setStoredAccessToken('old');
+  vi.stubGlobal('fetch', async () => {
+    setStoredAccessToken('new');
+    return new Response(JSON.stringify({ code: status === 401 ? 'AUTH_TOKEN_EXPIRED' : 'OK',
+      data: { name: 'previous' } }), { status });
+  });
+  try {
+    const result = await apiRequest('/api/v1/auth/session');
+    expect(result.aborted).toBe(true);
+    expect(result.data).toBeNull();
+    expect(getStoredAccessToken()).toBe('new');
+  } finally {
+    clearStoredAccessToken();
+    vi.unstubAllGlobals();
+  }
 });

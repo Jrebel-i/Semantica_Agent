@@ -1,8 +1,8 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
-import { AUTH_TOKEN_STORAGE_KEY } from '../lib/apiClient';
+import { apiRequest, AUTH_TOKEN_STORAGE_KEY } from '../lib/apiClient';
 import type { ProjectItem } from '../lib/projectsApi';
 
 function jsonResponse(payload: unknown, status = 200): Response {
@@ -55,6 +55,40 @@ describe('RBAC navigation, deep-link enforcement, and concurrent member editing'
 
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it.each(['focus', '403'])('rechecks access on %s and forgets the old user on cross-tab logout', async trigger => {
+    window.history.pushState({}, '', '/p/dw_alpha/knowledge/semantics');
+    let allowed = true;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/restricted')) return jsonResponse({code: 'IAM_PERMISSION_DENIED'}, 403);
+      if (url.includes('/auth/session')) {
+        return jsonResponse({ code: 'OK', data: {
+          session_id: 'active-session',
+          user: { user_id: 'alice', display_name: '合成成员', status: 'active',
+            permissions: ['knowledge:assets'] },
+          authorized_projects: allowed ? [{project_id: 'dw_alpha', name: '仅甲项目',
+            effective_permissions: ['knowledge:assets']}] : [],
+        }});
+      }
+      if (url.endsWith('/projects')) return jsonResponse({code: 'OK', data: {items: []}});
+      return versionAndReady(url);
+    });
+    render(<App />);
+    expect(await screen.findByRole('link', {name: '知识资产'})).toBeVisible();
+    allowed = false;
+    if (trigger === 'focus') {
+      fireEvent(window, new Event('focus'));
+    } else {
+      await apiRequest('/api/v1/restricted');
+    }
+    expect(await screen.findByTestId('state-forbidden')).toBeVisible();
+    expect(screen.queryByRole('link', {name: '知识资产'})).toBeNull();
+    window.localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+    fireEvent(window, new StorageEvent('storage', { key: AUTH_TOKEN_STORAGE_KEY }));
+    expect(await screen.findByTestId('btn-login-submit')).toBeVisible();
+    expect(screen.queryByTestId('state-forbidden')).toBeNull();
   });
 
   it('hides platform & engineering menus for ordinary user and blocks unauthorized deep links', async () => {
