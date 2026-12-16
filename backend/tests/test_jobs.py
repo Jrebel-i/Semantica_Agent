@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from test_projects import _setup_admin_and_member
 
 from semantica_agent.app import create_app
 from semantica_agent.config import Settings
@@ -319,7 +320,8 @@ def test_jobs_rest_api_pagination_lookup_and_project_isolation(
     migrated_settings_factory: Callable[..., tuple[Settings, Path]],
 ) -> None:
     settings, _ = migrated_settings_factory()
-    with TestClient(create_app(settings)) as client:
+    admin, _, _ = _setup_admin_and_member(settings)
+    with TestClient(create_app(settings), headers=admin) as client:
         # Submit deferred_outbox job, hit 409 on duplicate, then recover inline.
         created = client.post(
             "/api/v1/system/jobs",
@@ -398,7 +400,8 @@ def test_recovery_defers_unbound_business_jobs_and_rejects_unknown_kind(
     migrated_settings_factory: Callable[..., tuple[Settings, Path]],
 ) -> None:
     settings, _ = migrated_settings_factory()
-    with TestClient(create_app(settings)) as client:
+    admin, _, _ = _setup_admin_and_member(settings)
+    with TestClient(create_app(settings), headers=admin) as client:
         url = "/api/v1/system/jobs"
         ids = []
         for kind in ("zone_a.migrate", "zone_c_commit", "s07_build"):
@@ -496,7 +499,8 @@ def test_inline_document_job_waits_for_config_and_rechecks_permissions(
             == 0
         )
         assert all(
-            job["state"] == "pending_dispatch" for job in client.get(jobs).json()["data"]["items"]
+            job["state"] == "pending_dispatch"
+            for job in client.get(jobs, headers=headers).json()["data"]["items"]
         )
         assert (
             client.put(
@@ -515,12 +519,7 @@ def test_inline_document_job_waits_for_config_and_rechecks_permissions(
         )
         with sqlite3.connect(db_path) as conn:
             conn.execute("UPDATE iam_users SET role_id='user' WHERE user_id='usr_op'")
-        assert (
-            client.post(jobs + "/recover", json={"execute_inline": True}).json()["data"][
-                "executed_inline"
-            ]
-            == 0
-        )
+        assert client.post(jobs + "/recover", json={"execute_inline": True}).status_code == 401
         assert (
             client.post(
                 jobs + "/recover", headers=operator, json={"execute_inline": True}
@@ -534,7 +533,9 @@ def test_inline_document_job_waits_for_config_and_rechecks_permissions(
             ]["executed_inline"]
             == 1
         )
-        details = {job["user_id"]: job for job in client.get(jobs).json()["data"]["items"]}
+        details = {
+            job["user_id"]: job for job in client.get(jobs, headers=headers).json()["data"]["items"]
+        }
         assert details[uid]["state"] == "succeeded"
         assert details["usr_op"]["error_code"] == "IAM_PERMISSION_DENIED"
         assert len(fake.generate_calls) == len(fake.verify_calls) == 1
@@ -548,7 +549,7 @@ def test_inline_document_job_waits_for_config_and_rechecks_permissions(
         )
         failed_id = failed_upload.json()["data"]["items"][0]["job_id"]
         client.post(jobs + "/recover", headers=headers, json={"execute_inline": True})
-        failed = client.get(f"{jobs}/{failed_id}").json()["data"]
+        failed = client.get(f"{jobs}/{failed_id}", headers=headers).json()["data"]
         assert failed["state"] == "failed"
         assert failed["error_code"] == "MIGRATION_VERIFY_502"
 
@@ -593,11 +594,14 @@ def test_celery_commits_approved_revision_and_defers_build(
         assert worker.run(job_id) == "succeeded"
         assert worker.run(job_id) == "not_claimed"
         jobs = "/api/v1/system/jobs"
-        detail = client.get(f"{jobs}/{job_id}").json()["data"]
+        detail = client.get(f"{jobs}/{job_id}", headers=headers).json()["data"]
         assert detail["result"]["commit_sha"]
         build = detail["result"]["build_job_id"]
         assert worker.run(build) == "not_claimed"
-        assert client.get(f"{jobs}/{build}").json()["data"]["state"] == "pending_dispatch"
+        assert (
+            client.get(f"{jobs}/{build}", headers=headers).json()["data"]["state"]
+            == "pending_dispatch"
+        )
 
 
 def test_first_write_job_rolls_back_with_caller_transaction(

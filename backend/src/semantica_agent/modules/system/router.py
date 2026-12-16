@@ -7,11 +7,11 @@ from fastapi.responses import JSONResponse
 
 from semantica_agent.core.envelope import ApiEnvelope, PaginatedData, make_envelope
 from semantica_agent.core.request_context import (
-    check_optional_bearer_header,
     get_request_id,
     get_trace_id,
     resolve_project_scope,
 )
+from semantica_agent.modules.iam.dependencies import require_platform_session
 from semantica_agent.modules.projects.usecases import require_project_access
 from semantica_agent.modules.system.usecases import (
     CreateSystemEventInput,
@@ -95,7 +95,7 @@ def system_version(request: Request) -> ApiEnvelope[VersionData]:
 @router.get(
     "/api/v1/system/events",
     response_model=ApiEnvelope[PaginatedData[SystemEventItem]],
-    dependencies=[Depends(check_optional_bearer_header)],
+    dependencies=[Depends(require_platform_session)],
 )
 def get_system_events(
     request: Request,
@@ -127,7 +127,7 @@ def get_system_events(
 @router.get(
     "/api/v1/system/events/{event_id}",
     response_model=ApiEnvelope[SystemEventItem],
-    dependencies=[Depends(check_optional_bearer_header)],
+    dependencies=[Depends(require_platform_session)],
 )
 def get_system_event_detail(
     request: Request,
@@ -154,7 +154,7 @@ def get_system_event_detail(
     "/api/v1/system/events",
     status_code=201,
     response_model=ApiEnvelope[SystemEventItem],
-    dependencies=[Depends(check_optional_bearer_header)],
+    dependencies=[Depends(require_platform_session)],
 )
 def post_system_event(
     request: Request,

@@ -108,21 +108,6 @@ def extract_bearer_token(request: Request) -> str:
     return cleaned_token
 
 
-def check_optional_bearer_header(request: Request) -> None:
-    """Validate Bearer JWT & active session whenever an Authorization header is sent."""
-    auth_header = request.headers.get("Authorization")
-    if auth_header is None:
-        return
-    from semantica_agent.modules.iam.usecases import resolve_authenticated_session
-
-    token = extract_bearer_token(request)
-    resolve_authenticated_session(
-        request.app.state.engine,
-        request.app.state.settings,
-        token,
-    )
-
-
 def request_digest(key: str) -> str:
     return "req_h_" + sha256(key.encode()).hexdigest()[:32]
 

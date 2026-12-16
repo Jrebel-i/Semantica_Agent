@@ -7,14 +7,11 @@ from fastapi import APIRouter, Depends, Query, Request
 from semantica_agent.core.envelope import ApiEnvelope, PaginatedData, make_envelope
 from semantica_agent.core.errors import AppError
 from semantica_agent.core.request_context import (
-    check_optional_bearer_header,
-    extract_bearer_token,
     get_request_id,
     get_trace_id,
     resolve_project_scope,
 )
-from semantica_agent.modules.iam.authz import require_permission
-from semantica_agent.modules.iam.usecases import resolve_authenticated_session
+from semantica_agent.modules.iam.dependencies import require_platform_session
 from semantica_agent.modules.jobs.celery_app import dispatch_job_via_celery
 from semantica_agent.modules.jobs.usecases import (
     BUSINESS_KINDS,
@@ -39,7 +36,7 @@ router = APIRouter(tags=["jobs"])
 @router.get(
     "/api/v1/system/jobs",
     response_model=ApiEnvelope[PaginatedData[JobItem]],
-    dependencies=[Depends(check_optional_bearer_header)],
+    dependencies=[Depends(require_platform_session)],
 )
 def get_jobs(
     request: Request,
@@ -71,7 +68,7 @@ def get_jobs(
 @router.get(
     "/api/v1/system/jobs/{job_id}",
     response_model=ApiEnvelope[JobDetailItem],
-    dependencies=[Depends(check_optional_bearer_header)],
+    dependencies=[Depends(require_platform_session)],
 )
 def get_job(
     request: Request,
@@ -98,7 +95,7 @@ def get_job(
     "/api/v1/system/jobs",
     status_code=201,
     response_model=ApiEnvelope[JobDetailItem],
-    dependencies=[Depends(check_optional_bearer_header)],
+    dependencies=[Depends(require_platform_session)],
 )
 def post_job(
     request: Request,
@@ -151,7 +148,7 @@ def post_job(
 @router.post(
     "/api/v1/system/jobs/recover",
     response_model=ApiEnvelope[RecoverySummary],
-    dependencies=[Depends(check_optional_bearer_header)],
+    dependencies=[Depends(require_platform_session)],
 )
 def post_recover_jobs(
     request: Request,
@@ -161,11 +158,6 @@ def post_recover_jobs(
     engine = request.app.state.engine
     settings = request.app.state.settings
     opts = payload or RecoverJobsInput()
-    # Anonymous smoke recovery must never trigger a migration, build or Git write.
-    include_business = bool(request.headers.get("Authorization"))
-    if include_business:
-        actor = resolve_authenticated_session(engine, settings, extract_bearer_token(request))
-        require_permission(actor, "admin:platform")
 
     if opts.execute_inline:
         executed = 0
@@ -183,16 +175,13 @@ def post_recover_jobs(
                 executed += 1
             return outcome != "not_claimed"
 
-        summary = scan_and_recover_jobs(
-            engine, run_inline, settings=settings, include_business=include_business
-        )
+        summary = scan_and_recover_jobs(engine, run_inline, settings=settings)
         summary = summary.model_copy(update={"executed_inline": executed})
     else:
         summary = scan_and_recover_jobs(
             engine,
             lambda jid: dispatch_job_via_celery(settings, jid),
             settings=settings,
-            include_business=include_business,
         )
 
     return make_envelope(

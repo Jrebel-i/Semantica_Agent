@@ -6,6 +6,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+from test_projects import _setup_admin_and_member
 
 from semantica_agent.app import create_app
 from semantica_agent.config import Settings
@@ -16,7 +17,8 @@ def test_system_events_pagination_filters_and_persistence(
     migrated_settings_factory: Callable[..., tuple[Settings, Path]],
 ) -> None:
     settings, db_path = migrated_settings_factory()
-    with TestClient(create_app(settings)) as client:
+    admin, _, _ = _setup_admin_and_member(settings)
+    with TestClient(create_app(settings), headers=admin) as client:
         # Initial bootstrap row exists once.
         init_list = client.get("/api/v1/system/events", params={"page": 1, "page_size": 10})
         assert init_list.status_code == 200
@@ -79,7 +81,8 @@ def test_system_events_negative_validation_conflict_auth_and_isolation(
     migrated_settings_factory: Callable[..., tuple[Settings, Path]],
 ) -> None:
     settings, db_path = migrated_settings_factory()
-    with TestClient(create_app(settings)) as client:
+    admin, _, _ = _setup_admin_and_member(settings)
+    with TestClient(create_app(settings), headers=admin) as client:
         # 1. Invalid payload -> 422 VALIDATION_ERROR without persisting.
         bad_post = client.post(
             "/api/v1/system/events",
