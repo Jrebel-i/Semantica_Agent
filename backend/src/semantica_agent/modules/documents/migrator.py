@@ -216,7 +216,16 @@ class HttpPlatformDualModelClient:
                 code="MIGRATION_MODEL_INVALID_RESPONSE",
                 message=f"Malformed completion envelope from Platform gateway during {stage}",
             ) from exc
-        return _extract_json_object(content, stage=stage)
+        reply = _extract_json_object(content, stage=stage)
+        # Free-text concerns carry no authority. Keep each as a blocking warning,
+        # leaving malformed items and all evidence to the strict validators.
+        pending = reply.get("pending_verification_items")
+        if isinstance(pending, list):
+            reply["pending_verification_items"] = [
+                {"reason": item} if isinstance(item, str) and item.strip() else item
+                for item in pending
+            ]
+        return reply
 
     def generate_structured_candidates(self, **kwargs: Any) -> dict[str, Any]:
         return self._chat_completion_json(stage="generate", **kwargs)

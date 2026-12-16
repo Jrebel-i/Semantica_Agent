@@ -550,3 +550,36 @@ def test_retry_first_generation_limit_replans_without_partial_results(kb):
     assert retry["batches"] == []
     assert client.post(url + "/run").json()["data"]["stage"] == "staged_candidate"
     assert len(gateway.generate_calls) == 1
+
+
+def test_text_pending_items_survive_both_stages_and_block_publication(kb, monkeypatch):
+    import io
+    import json
+
+    from semantica_agent.modules.documents.migrator import HttpPlatformDualModelClient
+
+    client, _ = kb
+    gateway = client.app.state.zone_a_migration_client
+
+    def complete(request, **_):
+        data = json.loads(json.loads(request.data)["messages"][1]["content"])
+        if "generated_payload" not in data:
+            reply = gateway.generate_structured_candidates(**data)
+            reply["pending_verification_items"] = ["缺少适用范围", {"reason": "口径冲突"}]
+        else:
+            reply = gateway.verify_structured_candidates(**data)
+            reply["pending_verification_items"] = ["需人工核验"]
+        return io.BytesIO(
+            json.dumps({"choices": [{"message": {"content": json.dumps(reply)}}]}).encode()
+        )
+
+    monkeypatch.setattr("urllib.request.urlopen", complete)
+    client.app.state.zone_a_migration_client = HttpPlatformDualModelClient()
+    task = stage(client)
+    assert task["status"] == "verify_warning"
+    detail = client.get(f"{ZONE}/documents/{task['doc_id']}").json()["data"]
+    assert detail["pending_verification_items"] == [
+        {"reason": "缺少适用范围"},
+        {"reason": "口径冲突"},
+        {"reason": "需人工核验"},
+    ]
