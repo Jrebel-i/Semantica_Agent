@@ -42,7 +42,7 @@ BACKEND = {
         "multifile_revision_freeze snapshot_approval build*"
     ),
     "distillation": (
-        "synthesis_* evidence_* budget_ledger paged_tools alignment regeneration review_* jobs scenario_review feedback* conversation_sources sql_history chat_pg frozen_sources investigation join_proofs distillation_* "
+        "semantic_* multifile_revision_freeze synthesis_* evidence_* budget_ledger paged_tools alignment regeneration review_* jobs scenario_review feedback* conversation_sources sql_history chat_pg frozen_sources investigation join_proofs distillation_* "
         "multifile_revision_freeze zone_c_git_commit "
         "mapping_ledger build*"
     ),

@@ -198,12 +198,14 @@ class _Platform:
     window: ModelBudget
 
 
-def _platform(engine, settings):
+def _platform(engine, settings, *, verify=False):
     with create_session_factory(engine)() as db:
         cfg = db.get(PlatformModelConfig, "default")
         if not cfg:
             raise ValueError
         model = cfg.default_distill_model
+        if verify:
+            model = cfg.default_verify_model or model
         url = _validate_approved_gateway(cfg.base_url, settings)
         version = cfg.version
     key = resolve_credential_secret(

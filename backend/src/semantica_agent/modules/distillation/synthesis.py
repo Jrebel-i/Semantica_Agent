@@ -81,14 +81,19 @@ class Attempt:
                 self.ledger.settle(key, input_tokens=0, output_tokens=0)
 
     @contextmanager
-    def model(self, n, inputs, outputs, timeout):
+    def model(self, n, inputs, outputs, timeout, *, batches=0):
         key = f"{self.job_id}/model/{n}"
         self._actual = {}
         if self.ledger:
             timeout = min(
                 timeout,
                 self.ledger.reserve(
-                    key, rounds=1, input_tokens=inputs, output_tokens=outputs, timeout=timeout
+                    key,
+                    rounds=1,
+                    batches=batches,
+                    input_tokens=inputs,
+                    output_tokens=outputs,
+                    timeout=timeout,
                 ),
             )
         try:
