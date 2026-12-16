@@ -198,3 +198,62 @@ def test_unknown_multikey_binding_order_never_counts_as_evidence():
     binding.payload["composite_keys"].append("main_carrier")
     check_physical(items, _tables(rows), {})
     assert binding.status == "unverified" and not binding.sql_eligible
+
+
+@pytest.mark.parametrize(
+    ("logical", "physical", "eligible"),
+    [
+        ("Timestamp", "timestamp", True),
+        ("Timestamp", "timestamp(6)", True),
+        ("Timestamp", "date", False),
+        ("Date", "timestamp", False),
+        ("Timestamp", "timestamp(6) with time zone", False),
+    ],
+)
+def test_timestamp_binding_keeps_date_and_timezone_distinct(logical, physical, eligible):
+    path = "ontology/time.yaml"
+    doc = dict(
+        layer="ontology",
+        template_version=3,
+        concepts=[
+            dict(
+                ref="concept:air__finished_time",
+                concept_type="ValueType",
+                display_name="完成时间",
+                description="明细完成时间",
+                extends=logical,
+                origin="manual",
+            )
+        ],
+    )
+    assert validate_zone_c_document(file_path=path, structured_doc=doc, peer_docs={}).valid
+    table = "hive.dm.test_orders"
+    mapping = dict(
+        layer="mapping",
+        template_version=1,
+        ref="mapping:air__orders",
+        approval_policy="manual_required",
+        datasets=[
+            dict(
+                name="orders",
+                table_ref=table,
+                grain=["id"],
+                fields={k: dict(column=k) for k in ("id", "finished_time")},
+            )
+        ],
+        concept_mappings=[
+            dict(
+                ref="binding:air__finished_time",
+                concept_ref="concept:air__finished_time",
+                dataset="orders",
+                field="finished_time",
+            )
+        ],
+    )
+    items = build_assets({path: doc, PATH: mapping})
+    rows = [
+        dict(table_name=table, column_name="id", seq_no=1, data_type="BIGINT"),
+        dict(table_name=table, column_name="finished_time", seq_no=2, data_type=physical),
+    ]
+    check_physical(items, _tables(rows), {})
+    assert items["binding:air__finished_time"].sql_eligible is eligible

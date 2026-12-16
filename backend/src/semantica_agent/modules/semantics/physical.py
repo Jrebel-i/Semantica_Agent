@@ -1,6 +1,7 @@
 """Check logical fields against a pinned S05 snapshot, without reading any rows."""
 
 import json
+import re
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -23,6 +24,7 @@ _TYPES = {
     "Integer": _INTEGER,
     "Decimal": _NUMERIC,
     "Date": {"date"},
+    "Timestamp": {"timestamp"},
     "Boolean": {"bool", "boolean"},
 }
 
@@ -191,7 +193,10 @@ def _check_binding(
         if not value:
             _block(binding, "dangling", "未找到标识关系对应的值类型")
         elif source and source.sql_eligible:
-            base = types[source.ref].split("(")[0].strip()
+            physical = types[source.ref]
+            base = physical.split("(")[0].strip()
+            if base == "timestamp" and not re.fullmatch(r"timestamp(?:\s*\([0-9]+\))?", physical):
+                base = physical
             if base not in _TYPES.get(value.payload.get("extends"), set()):
                 _block(binding, "incompatible", f"{key} 的 B1 类型与概念值类型不匹配")
     binding.sql_eligible = binding.status == "valid"

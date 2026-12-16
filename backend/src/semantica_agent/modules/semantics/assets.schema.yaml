@@ -142,7 +142,7 @@ $defs:
       concept_type:
         enum: [EntityType, ValueType]
       extends:
-        enum: [String, Integer, Decimal, Date, Boolean]
+        enum: [String, Integer, Decimal, Date, Timestamp, Boolean]
       requires:
         type: object
         additionalProperties: false
