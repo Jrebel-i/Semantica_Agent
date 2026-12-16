@@ -16,7 +16,7 @@ from semantica_agent.modules.projects.pg_scope import SearchPermission, authoriz
 
 from .dimensions import binding_literal
 from .indexes import MissingIndex, _check_version
-from .lexicon import terms
+from .lexicon import compile_terms
 from .policy import baseline, digest
 
 
@@ -148,6 +148,9 @@ def _project(inputs: dict) -> _Projection:
         elif inputs["policy"]["project_type"] == "warehouse" and (value := binding_literal(node)):
             role = node["payload"].get("role_alias") or "default"
             result.dimensions.add((ref, role, value, value.casefold()))
+    if not inputs["chunks"]:
+        return result
+    tokenize = compile_terms(inputs["dictionary"], cfg["tokenizer_version"])
     for chunk in inputs["chunks"]:
         key = "chunk", chunk["id"]
         ref = chunk["source"]
@@ -156,7 +159,7 @@ def _project(inputs: dict) -> _Projection:
         kind, name, aliases = names[ref]
         body = chunk["text"]
         searchable = " ".join([name, ref, *aliases, body])
-        tokens = " ".join(terms(searchable, inputs["dictionary"], cfg["tokenizer_version"]))
+        tokens = " ".join(tokenize(searchable))
         card = dict(kind=kind, name=name, aliases=aliases, source_ref=ref, body=body, tokens=tokens)
         card_hash = _hash([cfg["card_version"], cfg["tokenizer_version"], card])
         result.cards[card_hash] = card

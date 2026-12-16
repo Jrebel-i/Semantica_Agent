@@ -1,10 +1,13 @@
 """Shared lexical normalization. Only the release's own vocabulary is consulted."""
 
 import re
+from collections.abc import Callable
+
+_LEGACY = "identifiers-v1"
 
 
 def terms(text: str, dictionary: list[str], version: str) -> list[str]:
-    if version == "identifiers-v1":
+    if version == _LEGACY:
         return [*re.findall(r"\w+", text), *(term for term in dictionary if term in text)]
     result = {}
     folded = text.casefold()
@@ -21,3 +24,30 @@ def terms(text: str, dictionary: list[str], version: str) -> list[str]:
         if term and term.casefold() in folded:
             result[term.casefold()] = None
     return list(result)
+
+
+def compile_terms(dictionary: list[str], version: str) -> Callable[[str], list[str]]:
+    """Index a single projection's vocabulary. Keep original positions for card hashing."""
+    legacy = version == _LEGACY
+    root: dict = {}
+    for position, term in enumerate(dictionary):
+        node = root
+        for char in term if legacy else term.casefold():
+            node = node.setdefault(char, {})
+        node.setdefault(None, []).append(position)
+
+    def tokenize(text: str) -> list[str]:
+        searchable = text if legacy else text.casefold()
+        # Empty entries match even the empty string in the legacy tokenizer.
+        positions = set(root.get(None, ()))
+        for start in range(len(searchable)):
+            node = root
+            for index in range(start, len(searchable)):
+                node = node.get(searchable[index])
+                if node is None:
+                    break
+                positions.update(node.get(None, ()))
+        matches = [dictionary[i] for i in sorted(positions)]
+        return terms(text, matches, version)
+
+    return tokenize
