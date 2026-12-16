@@ -660,3 +660,47 @@ def test_http_dtb_gateway_client_protocol_and_safety(tmp_path: Path) -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_doris_metadata_uses_catalog_type_and_scopes_tasks_by_output():
+    from semantica_agent.modules.warehouse.gateway import (
+        build_metadata_tables_sql,
+        build_metadata_tasks_sql,
+    )
+
+    tables = build_metadata_tables_sql(["hive.dm"], data_source="doris_ai")
+    tasks = build_metadata_tasks_sql(["hive.dm"], data_source="doris_ai")
+    for name, sql in (("tables", tables), ("tasks", tasks)):
+        assert_approved_metadata_template(f"metadata_{name}_v1", sql)
+        assert "t.catalog_type = 'HIVE'" in sql and "t.database_name = 'dm'" in sql
+        assert "t.status = '在用'" in sql and "is_deleted" not in sql
+    assert "c.column_type AS data_type" in tables and "AS catalog_name" in tables
+    assert "tv.task_type_id AS task_type" in tasks
+    assert "tv.modify_time AS modified_time" in tasks
+    assert "t.output_task_id" in tasks and "p.project_name IN" not in tasks
+    assert "t.catalog_name" in build_metadata_tables_sql(["hive.dm"])
+
+
+@pytest.mark.parametrize(
+    "case", ["intact", "duplicate", "missing", "conflict", "partial_pages", "truncated"]
+)
+def test_metadata_single_attachment_requires_complete_ordinals(case):
+    from semantica_agent.modules.warehouse.usecases import _verified_pages
+
+    rows = [dict(dtb_row_no=n, dtb_row_count=2) for n in (1, 2)]
+    if case == "duplicate":
+        rows[1]["dtb_row_no"] = 1
+    if case == "missing":
+        rows[1].pop("dtb_row_count")
+    poll = PollQueryResult(completed=True, progress=1, total_count=3 if case == "conflict" else 2)
+    artifact = DownloadedArtifact(
+        content_bytes=b"test",
+        sha256="test",
+        content_type="application/json",
+        content_disposition="attachment",
+        rows=rows,
+        total_count=2,
+        pages_expected=2 if case == "partial_pages" else None,
+        truncated=case == "truncated",
+    )
+    assert _verified_pages(poll, artifact)[0] == (case == "intact")

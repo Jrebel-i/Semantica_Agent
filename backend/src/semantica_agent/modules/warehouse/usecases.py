@@ -236,6 +236,22 @@ def _verified_pages(
 ) -> tuple[bool, int, int | None]:
     expected = {n for n in (poll.pages_expected, artifact.pages_expected) if n is not None}
     reports = [v for v in (poll.pages_received, artifact.pages_received) if v is not None]
+    if not expected and not reports:
+        # Non-paginated metadata export. The SQL window covers the entire result
+        # before the gateway applies limits. Require both independent totals too.
+        size = len(artifact.rows)
+        if (
+            size
+            and poll.completed
+            and not poll.truncated
+            and not artifact.truncated
+            and poll.total_count == artifact.total_count == size
+            and all(
+                str(row.get("dtb_row_no")) == str(n) and str(row.get("dtb_row_count")) == str(size)
+                for n, row in enumerate(artifact.rows, 1)
+            )
+        ):
+            return True, 1, 1
     if len(expected) != 1 or not reports:
         return False, 0, None
     total = expected.pop()
@@ -998,7 +1014,9 @@ def _execute_pull(
                     sub_tables = gateway_client.submit_async_query(
                         agent_key=agent_key,
                         template_id="metadata_tables_v1",
-                        sql=build_metadata_tables_sql(whitelist),
+                        sql=build_metadata_tables_sql(
+                            whitelist, data_source=settings.dtb_gateway_default_data_source
+                        ),
                         env_id=settings.dtb_gateway_env,
                         data_source=settings.dtb_gateway_default_data_source,
                         default_limit=0,
@@ -1248,7 +1266,9 @@ def _execute_pull(
                     sub_tasks = gateway_client.submit_async_query(
                         agent_key=agent_key,
                         template_id="metadata_tasks_v1",
-                        sql=build_metadata_tasks_sql(whitelist),
+                        sql=build_metadata_tasks_sql(
+                            whitelist, data_source=settings.dtb_gateway_default_data_source
+                        ),
                         env_id=settings.dtb_gateway_env,
                         data_source=settings.dtb_gateway_default_data_source,
                         default_limit=0,

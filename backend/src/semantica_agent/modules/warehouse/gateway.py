@@ -168,8 +168,41 @@ def _build_scope_predicate(catalog_whitelist: Sequence[str], *, table_alias: str
     return "(" + " OR ".join(clauses) + ")"
 
 
-def build_metadata_tables_sql(catalog_whitelist: Sequence[str]) -> str:
+def _doris_scope(entries: Sequence[str]) -> str:
+    """The Doris metadata catalog stores uppercase catalog types, not names."""
+    clauses = []
+    for entry in normalize_scope_entries(entries):
+        catalog, _, database = entry.partition(".")
+        clause = f"t.catalog_type = '{catalog.upper()}'"
+        if database:
+            clause += f" AND t.database_name = '{database}'"
+        clauses.append(f"({clause})")
+    if not clauses:
+        raise DtbGatewayError(
+            category="scope_invalid",
+            code="VALIDATION_ERROR",
+            message="Missing metadata scope",
+            status_code=422,
+        )
+    return "t.status = '在用' AND (" + " OR ".join(clauses) + ")"
+
+
+def build_metadata_tables_sql(
+    catalog_whitelist: Sequence[str], *, data_source: str = "presto"
+) -> str:
     """Build the approved metadata-only table & column extraction SQL template."""
+    if data_source == "doris_ai":
+        return (
+            "SELECT COUNT(*) OVER () AS dtb_row_count, "
+            "ROW_NUMBER() OVER (ORDER BY t.table_id, c.seq_no, c.column_name) AS dtb_row_no, "
+            "t.table_id, LOWER(t.catalog_type) AS catalog_name, t.database_name, "
+            "t.table_name, t.comment AS table_comment, t.output_task_id, c.column_name, "
+            "c.column_type AS data_type, c.column_comment, c.column_business_comment, c.seq_no "
+            "FROM mysql.data_tool_box_emr.metadata_table t "
+            "LEFT JOIN mysql.data_tool_box_emr.metadata_column c ON t.table_id = c.table_id "
+            f"WHERE {_doris_scope(catalog_whitelist)} "
+            "ORDER BY dtb_row_no"
+        )
     scope_sql = _build_scope_predicate(catalog_whitelist, table_alias="t")
     return (
         "SELECT t.table_id, t.catalog_name, t.database_name, t.table_name, "
@@ -183,7 +216,9 @@ def build_metadata_tables_sql(catalog_whitelist: Sequence[str]) -> str:
     )
 
 
-def build_metadata_tasks_sql(catalog_whitelist: Sequence[str]) -> str:
+def build_metadata_tasks_sql(
+    catalog_whitelist: Sequence[str], *, data_source: str = "presto"
+) -> str:
     """Build the approved task-version metadata SQL (rank before status=2 filter)."""
     entries = normalize_scope_entries(catalog_whitelist)
     if not entries:
@@ -192,6 +227,25 @@ def build_metadata_tasks_sql(catalog_whitelist: Sequence[str]) -> str:
             code="VALIDATION_ERROR",
             message="At least one authorized catalog or catalog.database scope is required",
             status_code=422,
+        )
+    if data_source == "doris_ai":
+        return (
+            "SELECT COUNT(*) OVER () AS dtb_row_count, "
+            "ROW_NUMBER() OVER (ORDER BY ranked.task_id) AS dtb_row_no, "
+            "ranked.task_id, ranked.version_id, ranked.task_name, ranked.task_type, "
+            "ranked.task_src, ranked.task_conf, ranked.upstream_tasks, ranked.output_table_name, "
+            "ranked.modified_time, p.project_name FROM ("
+            "SELECT tv.task_id, tv.version_id, tv.task_name, tv.task_type_id AS task_type, "
+            "tv.status, tv.task_src, tv.task_conf, tv.upstream_tasks, tv.output_table_name, "
+            "tv.modify_time AS modified_time, tv.project_id, "
+            "ROW_NUMBER() OVER (PARTITION BY tv.task_id ORDER BY "
+            "tv.modify_time DESC, tv.version_id DESC) AS rn "
+            "FROM mysql.data_tool_box_emr.task_version tv "
+            "WHERE tv.status <> 1 AND tv.task_type_id <> 4 AND tv.task_id IN ("
+            "SELECT t.output_task_id FROM mysql.data_tool_box_emr.metadata_table t "
+            f"WHERE {_doris_scope(entries)})) ranked "
+            "LEFT JOIN mysql.data_tool_box_emr.project p ON ranked.project_id = p.project_id "
+            "WHERE ranked.rn = 1 AND ranked.status = 2 ORDER BY ranked.task_id"
         )
     db_names = sorted({e.split(".", 1)[1] for e in entries if "." in e})
     catalog_names = sorted({e.split(".", 1)[0] for e in entries})
