@@ -224,7 +224,7 @@ def test_python_sdk_warehouse_session(warehouse, tmp_path, monkeypatch):
     rows = [dict(plating_carrier=f"test-{i:02d}") for i in range(24)]
 
     def submit_query(*, agent_key, sql, data_source, **kwargs):
-        assert agent_key == key and data_source == "presto"
+        assert agent_key == key and data_source == "presto-emr"
         executions.append(sql)
         return SubmitQueryResult(query_key="sdk")
 

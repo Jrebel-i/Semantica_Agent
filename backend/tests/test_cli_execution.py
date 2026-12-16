@@ -54,7 +54,7 @@ def setup(warehouse, monkeypatch):
     calls = []
 
     def submit(**kw):
-        assert kw["data_source"] == "presto"
+        assert kw["data_source"] == "presto-emr"
         calls.append(kw["sql"])
         return SubmitQueryResult(query_key="cli64")
 

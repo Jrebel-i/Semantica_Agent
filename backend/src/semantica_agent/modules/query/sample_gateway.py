@@ -8,7 +8,7 @@ from collections.abc import Callable
 from datetime import date
 from typing import Protocol
 
-from semantica_agent.config import Settings
+from semantica_agent.config import DTB_DATA_SOURCES, Settings
 from semantica_agent.modules.warehouse.gateway import (
     AGENT_KEY_PATTERN,
     QUERY_KEY_PATTERN,
@@ -47,12 +47,17 @@ def _partition_pattern(columns: list[str]) -> str:
     return "/".join(f"{column}={_VALUE}" for column in columns)
 
 
-def latest_partition_sql(fqn: str, columns: list[str]) -> str:
+def latest_partition_sql(fqn: str, columns: list[str], *, catalog_by_type: bool = False) -> str:
     """Prove a total order before MAX. Never discard malformed newer candidates."""
     parts = fqn.split(".")
     if len(parts) != 3 or not all(_IDENTIFIER.fullmatch(c) for c in parts):
         raise ValueError("Invalid partition table")
     catalog, database, table = parts
+    # Doris snapshots derive the catalog name from catalog_type. This metadata
+    # schema has neither catalog_name nor is_deleted.
+    if catalog_by_type and catalog.lower() != "hive":
+        raise ValueError("Expected a Hive metadata table")
+    scope = "" if catalog_by_type else f"t.catalog_name = '{catalog}' AND t.is_deleted = 0 AND "
     pattern = _partition_pattern(columns)
     checks = []
     for index in range(1, len(columns) + 1):
@@ -71,9 +76,9 @@ def latest_partition_sql(fqn: str, columns: list[str]) -> str:
         "SELECT MAX(p.partition_name) AS partition_name "
         "FROM mysql.data_tool_box_emr.metadata_table t "
         "LEFT JOIN mysql.data_tool_box_emr.metadata_partition p ON t.table_id = p.table_id "
-        f"WHERE t.catalog_name = '{catalog}' AND t.database_name = '{database}' "
+        f"WHERE {scope}t.database_name = '{database}' "
         f"AND t.table_name = '{table}' AND t.catalog_type = 'HIVE' "
-        "AND t.status = '在用' AND t.is_deleted = 0 "
+        "AND t.status = '在用' "
         "HAVING COUNT(DISTINCT t.table_id) = 1 "
         "AND COUNT(DISTINCT p.partition_name) = COUNT(*) "
         f"AND COUNT_IF(regexp_like(p.partition_name, '^{pattern}\\z')) = COUNT(*) "
@@ -126,7 +131,7 @@ def run_query(
     deadline: float,
 ) -> PollQueryResult:
     """Authorize each request separately. Never retry a submission with an unknown outcome."""
-    source = {"doris": "doris_ai", "presto": "presto"}[dialect]
+    source = DTB_DATA_SOURCES[dialect]
     query_key = None
     while True:
         _remaining(deadline)

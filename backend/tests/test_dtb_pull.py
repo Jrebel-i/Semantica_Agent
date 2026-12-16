@@ -617,7 +617,7 @@ def test_http_dtb_gateway_client_protocol_and_safety(tmp_path: Path) -> None:
                 template_id="metadata_tables_v1",
                 sql="SELECT * FROM hive.dimensions.city_dim",
                 env_id=2,
-                data_source="presto",
+                data_source="presto-emr",
             )
         assert tpl_exc.value.category == "template_violation"
 
@@ -626,7 +626,7 @@ def test_http_dtb_gateway_client_protocol_and_safety(tmp_path: Path) -> None:
             template_id="metadata_tables_v1",
             sql="SELECT t.table_name FROM mysql.data_tool_box_emr.metadata_table t",
             env_id=2,
-            data_source="presto",
+            data_source="presto-emr",
         )
         assert sub.query_key == "gw_k1"
         assert state["seen_key"] == PROJECT_PULL_SECRET

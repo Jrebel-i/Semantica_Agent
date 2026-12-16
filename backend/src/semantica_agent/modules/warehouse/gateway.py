@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from typing import Any, Protocol
 
-from semantica_agent.config import Settings
+from semantica_agent.config import DTB_DATA_SOURCES, Settings
 
 QUERY_KEY_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 SCOPE_ENTRY_PATTERN = re.compile(r"^[a-zA-Z0-9_]+(\.[a-zA-Z0-9_]+)?$")
@@ -188,7 +188,7 @@ def _doris_scope(entries: Sequence[str]) -> str:
 
 
 def build_metadata_tables_sql(
-    catalog_whitelist: Sequence[str], *, data_source: str = "presto"
+    catalog_whitelist: Sequence[str], *, data_source: str = DTB_DATA_SOURCES["presto"]
 ) -> str:
     """Build the approved metadata-only table & column extraction SQL template."""
     if data_source == "doris_ai":
@@ -217,7 +217,7 @@ def build_metadata_tables_sql(
 
 
 def build_metadata_tasks_sql(
-    catalog_whitelist: Sequence[str], *, data_source: str = "presto"
+    catalog_whitelist: Sequence[str], *, data_source: str = DTB_DATA_SOURCES["presto"]
 ) -> str:
     """Build the approved task-version metadata SQL (rank before status=2 filter)."""
     entries = normalize_scope_entries(catalog_whitelist)

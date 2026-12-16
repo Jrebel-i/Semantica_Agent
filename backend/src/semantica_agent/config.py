@@ -11,6 +11,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from semantica_agent.request_budget import ModelBudget
 
+DTB_DATA_SOURCES = {"presto": "presto-emr", "doris": "doris_ai"}
 ALLOWED_DATABASE_SCHEMES = frozenset(
     {"postgresql", "postgresql+psycopg", "sqlite", "sqlite+pysqlite"}
 )
@@ -125,7 +126,9 @@ class Settings(BaseSettings):
         min_length=1,
     )
     dtb_gateway_env: int = Field(default=2, ge=1, le=99)
-    dtb_gateway_default_data_source: str = Field(default="presto", min_length=1, max_length=32)
+    dtb_gateway_default_data_source: str = Field(
+        default=DTB_DATA_SOURCES["presto"], min_length=1, max_length=32
+    )
     dtb_pull_deadline_seconds: int = Field(default=300, ge=5, le=7200)
     dtb_pull_poll_interval_seconds: float = Field(default=0.5, ge=0.0, le=60.0)
     dtb_pull_max_sync_polls: int = Field(default=5, ge=1, le=200)
@@ -176,6 +179,11 @@ class Settings(BaseSettings):
                 raise ValueError("must not be empty")
             return stripped
         return value
+
+    @field_validator("dtb_gateway_default_data_source")
+    @classmethod
+    def _normalize_dtb_source(cls, value: str) -> str:
+        return DTB_DATA_SOURCES.get(value.lower(), value)
 
     @field_validator(
         "dingtalk_client_id",

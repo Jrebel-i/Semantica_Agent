@@ -297,7 +297,7 @@ def test_prevent_other_tabs_or_cross_project_confirmations(card, monkeypatch):
     calls = []
 
     def timeout(**kw):
-        assert kw["data_source"] == "presto"
+        assert kw["data_source"] == "presto-emr"
         calls.append(1)
         raise TimeoutError
 

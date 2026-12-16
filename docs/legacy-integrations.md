@@ -37,14 +37,14 @@
 
 | 步骤 | 相对路径 | 读取与判定 |
 | --- | --- | --- |
-| 提交 | `POST /async-execute` | JSON 体包含 `env`、`dataSource`、`sql`、`defaultLimit`。默认环境编号 2，引擎为 `doris_ai` 或 `presto`。先读响应 `data`，若含 `status` 则校验为 200 并优先读下一层对象 `data`。取非空 `queryKey`，兼容 `queryId` |
+| 提交 | `POST /async-execute` | JSON 体包含 `env`、`dataSource`、`sql`、`defaultLimit`。默认环境编号 2，引擎为 `doris_ai` 或 `presto-emr`。先读响应 `data`，若含 `status` 则校验为 200 并优先读下一层对象 `data`。取非空 `queryKey`，兼容 `queryId` |
 | 轮询 | `GET /result/{key}` | `data.status` 转字符串后必须为 `200`。查看 `data.data.errorMessage`，非空即失败。否则 `data.data.progress >= 1.0` 表示完成。读取内部 `columns`、`data` 及可选的 `totalCount` |
 | 下载 | `GET /download/{key}?format=csv` | 旧实现也使用 `json`、`xlsx`。确认存在 `Content-Disposition` 和非空附件，排除错误 JSON。只有 HTTP 200 不足以判定成功 |
 
-旧测试 `test_gateway_executor_protocol_headers_envelopes_and_download` 的报文节选如下。此例只说明协议，业务 SQL 还需走校验和用户确认。
+以下示例使用测试集群的 Presto 数据源名。此例只说明协议，业务 SQL 还需走校验和用户确认。
 
 ```json
-{"env":2,"dataSource":"presto","sql":"SELECT 42","defaultLimit":500}
+{"env":2,"dataSource":"presto-emr","sql":"SELECT 42","defaultLimit":500}
 ```
 
 ```json

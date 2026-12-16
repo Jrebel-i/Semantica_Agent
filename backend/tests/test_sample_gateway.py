@@ -228,3 +228,26 @@ def test_expired_and_revoked(settings):
             time.monotonic() + 5,
         )
     gateway.poll_query_result.assert_not_called()
+
+
+def test_emr_partition_metadata_matches_doris_snapshot_scope():
+    sql = latest_partition_sql("hive.dw.fact", ["dt", "hour"], catalog_by_type=True)
+    sqlglot.parse_one(sql, read="presto")
+    assert "t.catalog_type = 'HIVE'" in sql and "t.status = '在用'" in sql
+    assert "t.catalog_name" not in sql and "is_deleted" not in sql
+    assert "COUNT(DISTINCT p.partition_name) = COUNT(*)" in sql
+    assert "COUNT(DISTINCT t.table_id) = 1" in sql
+    assert "dt=" in sql and "/hour=" in sql
+    with pytest.raises(ValueError):
+        latest_partition_sql("other.dw.fact", ["dt"], catalog_by_type=True)
+
+
+def test_presto_uses_emr_data_source(settings):
+    assert settings.dtb_gateway_default_data_source == "presto-emr"
+    gateway = Mock()
+    gateway.submit_personal_query.return_value = SubmitQueryResult(query_key="sample")
+    gateway.poll_query_result.return_value = evidence()
+    run_query(
+        gateway, settings, "SELECT 1", "presto", 1, lambda _: "personal", time.monotonic() + 5
+    )
+    assert gateway.submit_personal_query.call_args.kwargs["data_source"] == "presto-emr"

@@ -218,7 +218,9 @@ def sample(state, pid, uid, table, options, request_id, authorize_actor, context
         gateway = state.dtb_gateway_client
         partitions = {}
         if keys:
-            metadata = latest_partition_sql(table, keys)
+            metadata = latest_partition_sql(
+                table, keys, catalog_by_type=settings.dtb_gateway_default_data_source == "doris_ai"
+            )
             result = run_query(gateway, settings, metadata, "presto", 1, authorize, deadline)
             partitions = resolve_latest(keys, result)
             if set(partitions) != set(keys):

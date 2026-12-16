@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 from sqlalchemy.exc import SQLAlchemyError
 
+from semantica_agent.config import DTB_DATA_SOURCES
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.iam.usecases import _as_utc, _utc_now
@@ -114,7 +115,7 @@ def _submit(state, job, client, plan):
         plans.verify_submission(db, state.settings, active_plan(db, row, state.settings))
         key = _credential(state, row)
         sql = row.validation["sql"]
-        source = {"doris": "doris_ai", "presto": "presto"}[row.validation["dialect"].lower()]
+        source = DTB_DATA_SOURCES[row.validation["dialect"].lower()]
         client = _bounded(client, _remaining(state, job))
         row.status = "submitting"
         row.updated_at = _utc_now()
