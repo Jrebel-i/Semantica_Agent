@@ -219,7 +219,7 @@ def test_legacy_shadow_failure_preserves_reader_and_retry_reuses_same_sources(
 
     client, admin, url, *_ = pg
     state = client.app.state
-    pid = "legacy_shadow"
+    pid = "test_legacy_shadow_long_project"
     endpoint = f"/api/v1/builds/{pid}/jobs"
     monkeypatch.setattr(state.settings, "zone_c_git_root", tmp_path / "shadow")
     assert client.post(BASE, json={**PAYLOAD, "id": pid, "storage_backend": "legacy"}).is_success
@@ -227,6 +227,25 @@ def test_legacy_shadow_failure_preserves_reader_and_retry_reuses_same_sources(
         uid = conn.scalar(
             text("SELECT created_by FROM projects WHERE project_id=:pid"), dict(pid=pid)
         )
+
+    def change_service(version, service="milvus"):
+        with Session(admin) as session, session.begin():
+            row = session.get(InfraService, service)
+            if row is None:
+                now = datetime.now(UTC)
+                row = InfraService(
+                    service_id=service,
+                    display_name="fixture",
+                    component="test",
+                    created_at=now,
+                    updated_at=now,
+                )
+                session.add(row)
+            row.version = version
+
+    change_service(1)
+
+    change_service(1, "embedding")
 
     def local(settings, engine, project, *, reading=False, pg=None):
         if pg:
@@ -241,7 +260,9 @@ def test_legacy_shadow_failure_preserves_reader_and_retry_reuses_same_sources(
                 tokenizer_version="v1",
                 card_version="v1",
             ), {}
-        return dict(backend="local", model="test", dim=2, services={}), {}
+        return dict(
+            backend="local", model="test", dim=2, services={"milvus": 1, "embedding": 1}
+        ), {}
 
     monkeypatch.setattr(indexes, "_configuration", local)
 
@@ -282,3 +303,85 @@ def test_legacy_shadow_failure_preserves_reader_and_retry_reuses_same_sources(
         assert response.is_success, response.text
         assert response.json()["data"]["storage_backend"] == backend
         assert response.json()["data"]["release_id"] == new.release_id
+
+    def promote(version, mode="full"):
+        return client.post(
+            endpoint,
+            json=dict(mode=mode, trigger_reason="试点核验通过", promote_shadow_release=version),
+        )
+
+    assert promote(new.release_id).status_code == 409
+    monkeypatch.setattr(state.settings, "legacy_test_project_id", pid)
+    monkeypatch.setattr(state.settings, "app_env", "test")
+    assert promote(original.release_id).status_code == 409
+    assert promote(new.release_id, "incremental").status_code == 409
+    response = promote(new.release_id)
+    assert response.is_success, response.text
+    trial = response.json()["data"]
+    assert trial["storage_backend"] == "postgresql"
+    assert read() == new
+    settings = state.settings.model_copy(update={"builder_database_url": url("semantica_builder")})
+    disabled = settings.model_copy(update={"pg_shadow_project_ids": []})
+    assert run_claimed_job(state.engine, trial["job_id"], settings=disabled) == "failed"
+    assert read() == new
+    publish = worker._publish
+
+    def rotate(*args):
+        change_service(2)
+        return publish(*args)
+
+    with monkeypatch.context() as m:
+        m.setattr(worker, "_publish", rotate)
+        clash = promote(new.release_id)
+        assert clash.is_success
+        assert (
+            run_claimed_job(state.engine, clash.json()["data"]["job_id"], settings=settings)
+            == "failed"
+        )
+        assert read() == new
+    change_service(1)
+    retry = promote(new.release_id)
+    assert retry.is_success, retry.text
+    assert (
+        run_claimed_job(state.engine, retry.json()["data"]["job_id"], settings=settings)
+        == "succeeded"
+    )
+    active = read()
+    assert active.storage_backend == "postgresql"
+    with admin.connect() as conn:
+        assert (
+            conn.scalar(
+                text(
+                    "SELECT count(*) FROM auth_audit_logs WHERE project_id=:pid "
+                    "AND release_id=:rid AND action='backend_promoted'"
+                ),
+                dict(pid=pid, rid=active.release_id),
+            )
+            == 1
+        )
+    assert active.release_id != new.release_id and read(new.release_id) == new
+    assert promote(active.release_id).status_code == 409
+    assert submit(client, "full", endpoint) == retry.json()["data"]["job_id"]
+    path = endpoint.removesuffix("/jobs") + f"/snapshots/{new.release_id}/rollback"
+    from semantica_agent.modules.builds import rollback
+
+    verify = rollback.verify_published
+
+    def late_rotation(*args):
+        verify(*args)
+        change_service(2)
+
+    with monkeypatch.context() as m:
+        m.setattr(rollback, "verify_published", late_rotation)
+        rejected = client.post(path, json=dict(expected_release_id=active.release_id))
+        assert rejected.status_code == 409 and rejected.json()["code"] == "BUILD_CONFIG_CHANGED"
+        assert read() == active
+    change_service(1)
+    change_service(2, "embedding")
+    assert client.post(path, json=dict(expected_release_id=active.release_id)).is_success
+    assert read() == new and read(active.release_id) == active
+    monkeypatch.setattr(state.settings, "pg_shadow_project_ids", [])
+    reverse = endpoint.removesuffix("/jobs") + f"/snapshots/{active.release_id}/rollback"
+    denied = client.post(reverse, json=dict(expected_release_id=new.release_id))
+    assert denied.status_code == 409
+    assert read() == new

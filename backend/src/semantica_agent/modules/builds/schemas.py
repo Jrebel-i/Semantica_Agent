@@ -8,6 +8,7 @@ from semantica_agent.core.envelope import PaginatedData
 
 
 class BuildInput(BaseModel):
+    promote_shadow_release: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
     mode: Literal["full", "incremental"]
     trigger_reason: str = Field(min_length=1, max_length=200)

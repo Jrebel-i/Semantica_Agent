@@ -124,7 +124,7 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 | 方法 | 路径 | 入口权限 |
 | --- | --- | --- |
 | GET | `/builds/{project_id}/jobs` | `builds:manage` |
-| POST | `/builds/{project_id}/jobs` | `builds:manage` |
+| POST | `/builds/{project_id}/jobs` | `builds:manage`。可选 `promote_shadow_release` 仅限全量及当前双轨发布 ID，额外要求项目内 `iam:grant_users`、`knowledge:assets` 和 test 环境的单项目试点及影子名单。跨后端回滚也复核三项权限，转向 PG 仍须在名单内 |
 | POST | `/builds/{project_id}/snapshots/{snapshot_id}/rollback` | `builds:manage` |
 
 ## [S08](08-retrieval-mcp.md) · 1 项

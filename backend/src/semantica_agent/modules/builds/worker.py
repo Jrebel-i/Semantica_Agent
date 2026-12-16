@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from threading import Event, Thread
 from uuid import uuid4
 
-from sqlalchemy import Engine, select, update
+from sqlalchemy import Engine, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -16,7 +16,6 @@ from semantica_agent.modules.documents.snapshots import current_snapshot_ref
 from semantica_agent.modules.iam.usecases import _record_audit, _utc_now, resolve_job_actor
 from semantica_agent.modules.jobs.models import BackgroundJob
 from semantica_agent.modules.jobs.usecases import ClaimedJob, JobExecutionOutcome, renew_job_lease
-from semantica_agent.modules.operations.models import InfraService
 from semantica_agent.modules.warehouse.publication import latest_success, lock_project
 
 from .events import complete_covered
@@ -117,6 +116,9 @@ def _publish(engine: Engine, job: ClaimedJob, version: str, inputs: dict, settin
                 raise AppError(
                     status_code=409, code="JOIN_REPORT_INVALID", message="关联证明失效，请重新构建"
                 )
+        from .cutover import promoting
+
+        switching = promoting(session, settings, build, actor)
         transition = _transition(session, project, build, job, actor)
         policy = inputs.get("a_policy", {})
         if (build.document_mode, build.online_recall) != (
@@ -126,18 +128,12 @@ def _publish(engine: Engine, job: ClaimedJob, version: str, inputs: dict, settin
             raise AppError(
                 status_code=409, code="BUILD_INPUT_CHANGED", message="文档治理策略已变化"
             )
-        versions = inputs["index_config"]["services"]
-        if versions:
-            services = session.scalars(
-                select(InfraService)
-                .where(InfraService.service_id.in_(versions))
-                .order_by(InfraService.service_id)
-                .with_for_update()
-            )
-            if {row.service_id: row.version for row in services} != versions:
-                raise AppError(
-                    status_code=409, code="BUILD_CONFIG_CHANGED", message="索引配置已变化"
-                )
+        from .cutover import lock_versions
+
+        configs = [inputs["index_config"]]
+        if switching:
+            configs.append(baseline(session, pid, build.base_release)["index_config"])
+        lock_versions(session, *configs)
         _fence(
             session,
             job,
@@ -168,13 +164,16 @@ def _publish(engine: Engine, job: ClaimedJob, version: str, inputs: dict, settin
         complete_covered(session, build)
         _record_audit(
             session,
-            action="zone_a_policy_published" if transition else "build_published",
+            action="backend_promoted"
+            if switching
+            else ("zone_a_policy_published" if transition else "build_published"),
             outcome="success",
             request_id=job.job_id,
             actor_user_id=actor.user.user_id,
             actor_username=actor.user.username,
             now=_utc_now(),
-            reason_code=f"project={pid};release={version}",
+            project_id=pid,
+            release_id=version,
         )
 
 
@@ -198,8 +197,19 @@ def _check_inputs(session, settings, engine, project, job):
         raise AppError(status_code=409, code="BUILD_BASE_CHANGED", message="生效基准已变化")
     actor = resolve_job_actor(session, user_id=job.user_id, job_id=job.job_id)
     transition = _transition(session, project, build, job, actor)
+    from .cutover import promoting
+
+    switching = promoting(session, settings, build, actor)
     manifest, delta = compile_manifest(
-        session, settings, engine, project, build.base_release, build.mode, transition, job.user_id
+        session,
+        settings,
+        engine,
+        project,
+        build.base_release,
+        build.mode,
+        transition,
+        job.user_id,
+        promote=switching,
     )
     if (
         (delta and delta["gate"] == "blocked")
@@ -208,6 +218,7 @@ def _check_inputs(session, settings, engine, project, job):
         or (settings.build_strict_isolation and json.loads(manifest)["quarantine"])
     ):
         raise AppError(status_code=409, code="BUILD_INPUT_CHANGED", message="构建输入已变更")
+    return switching
 
 
 def execute_build(engine: Engine, settings: Settings, job: ClaimedJob) -> JobExecutionOutcome:
@@ -225,13 +236,17 @@ def execute_build(engine: Engine, settings: Settings, job: ClaimedJob) -> JobExe
                     or digest(build.manifest) != job.input_version
                 ):
                     raise ValueError("Invalid build input")
-                _check_inputs(session, settings, engine, project, job)
+                switching = _check_inputs(session, settings, engine, project, job)
                 inputs = json.loads(build.manifest)
                 previous = (
                     baseline(session, job.project_id, build.base_release)
                     if build.mode == "incremental"
                     else None
                 )
+            if switching:
+                from .cutover import verify_pair
+
+                verify_pair(engine, settings, project, job.user_id, build.base_release)
             if inputs["index_config"]["backend"] == "postgresql":
                 _execute_pg(
                     engine, settings, job, version, project, inputs, previous, build.base_release
@@ -257,7 +272,7 @@ def execute_build(engine: Engine, settings: Settings, job: ClaimedJob) -> JobExe
                 return JobExecutionOutcome(status="succeeded", result={"release_id": version})
             with create_session_factory(engine)() as session:
                 project = project_for(session, job.project_id, actor, write=True)
-                _check_inputs(session, settings, engine, project, job)
+                switching = _check_inputs(session, settings, engine, project, job)
             _publish(engine, job, version, inputs, settings)
         return JobExecutionOutcome(status="succeeded", result={"release_id": version})
     except AppError as exc:

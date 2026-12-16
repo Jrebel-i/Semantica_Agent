@@ -27,6 +27,9 @@ FROM python:3.12.9-slim AS runtime
 
 COPY --from=uv-bin /uv /uvx /usr/local/bin/
 
+RUN apt-get update && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/*
+
 RUN groupadd --gid 10001 semantica \
     && useradd --uid 10001 --gid 10001 --create-home --home-dir /home/semantica --shell /usr/sbin/nologin semantica
 
@@ -71,6 +74,7 @@ ENV PATH="/app/backend/.venv/bin:${PATH}" \
     SEMANTICA_BUILD_ID="${SEMANTICA_BUILD_ID:-${SEMANTICA_APP_VERSION}+${SEMANTICA_GIT_SHA}}"
 
 USER 10001:10001
+RUN git --version
 
 EXPOSE 8000
 

@@ -4925,6 +4925,8 @@ export interface components {
              * @enum {string}
              */
             mode: "full" | "incremental";
+            /** Promote Shadow Release */
+            promote_shadow_release?: string | null;
             /** Trigger Reason */
             trigger_reason: string;
         };

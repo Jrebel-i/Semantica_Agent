@@ -18,7 +18,11 @@ from semantica_agent.modules.operations.usecases import (
     validate_infra_endpoint,
 )
 from semantica_agent.modules.projects.models import Project
-from semantica_agent.modules.projects.provisioner import DatabaseBackedStorageProvisioner, StoreKind
+from semantica_agent.modules.projects.provisioner import (
+    DatabaseBackedStorageProvisioner,
+    StoreKind,
+    legacy_store_names,
+)
 
 _SERVICES = ("embedding", "neo4j", "milvus")
 
@@ -34,11 +38,12 @@ def _configuration(
     if pg is None:
         pg = project.storage_backend == "postgresql"
     names = ("embedding",) if pg else ("neo4j", "milvus") if reading else _SERVICES
-    name = f"sda_{project.project_id}"
+    pilot = settings.legacy_test_project_id
     if not pg and (
         not re.fullmatch("[a-z][a-z0-9_]{1,31}", project.project_id)
-        or project.neo4j_db != name
-        or project.milvus_collection != f"{name}_chunks"
+        or (pilot and (settings.app_env != "test" or project.project_id != pilot))
+        or (project.neo4j_db, project.milvus_collection)
+        != legacy_store_names(settings, project.project_id)
     ):
         raise ValueError("Invalid project index binding")
     with Session(engine) as session:
@@ -51,6 +56,7 @@ def _configuration(
     versions = {key: row.version for key, row in services.items()}
     if (
         not pg
+        and not pilot
         and settings.app_env in {"development", "test"}
         and engine.dialect.name == "sqlite"
         and not any(row.endpoint for row in services.values())
@@ -61,6 +67,8 @@ def _configuration(
     if any(key not in services or not services[key].endpoint for key in names):
         raise ValueError("Project index services are not configured")
     for key, row in services.items():
+        if pilot and settings.legacy_test_endpoints.get(key) != row.endpoint:
+            raise ValueError("Unexpected legacy pilot endpoint")
         validate_infra_endpoint(key, row.endpoint, settings)
     if reading:
         return {"backend": "remote", "services": versions}, services

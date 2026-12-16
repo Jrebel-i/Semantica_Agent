@@ -8,11 +8,19 @@ from typing import Literal, Protocol
 
 from sqlalchemy import Engine
 
+from semantica_agent.config import Settings
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.projects.models import ProjectIsolatedStore, ProjectStoreRecord
 
 StoreKind = Literal["graph_db", "vector_collection"]
+
+
+def legacy_store_names(settings: Settings, project_id: str) -> tuple[str, str]:
+    """Hyphens cannot occur in project IDs, so the pilot mapping is reversible."""
+    if settings.app_env == "test" and settings.legacy_test_project_id == project_id:
+        return project_id.replace("_", "-"), f"{project_id}_chunks"
+    return f"sda_{project_id}", f"sda_{project_id}_chunks"
 
 
 class ProjectStorageProvisioner(Protocol):

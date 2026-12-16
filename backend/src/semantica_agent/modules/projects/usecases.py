@@ -29,6 +29,7 @@ from semantica_agent.modules.projects.models import Project, ProjectMember
 from semantica_agent.modules.projects.provisioner import (
     DatabaseBackedStorageProvisioner,
     ProjectStorageProvisioner,
+    legacy_store_names,
 )
 
 from .pg_scope import register
@@ -550,8 +551,9 @@ def create_project(
         raise AppError(
             status_code=503, code="PROJECT_PG_UNAVAILABLE", message="当前环境未配置 PostgreSQL"
         )
-    neo4j_db = None if pg else f"sda_{project_id}"
-    milvus_collection = None if pg else f"sda_{project_id}_chunks"
+    neo4j_db, milvus_collection = (
+        (None, None) if pg else legacy_store_names(resolved_settings, project_id)
+    )
     owner_token = f"own_{uuid4().hex}"
     resolved_provisioner = provisioner or DatabaseBackedStorageProvisioner(engine)
     session_factory = create_session_factory(engine)

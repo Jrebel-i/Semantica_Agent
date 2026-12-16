@@ -6790,6 +6790,18 @@
             "title": "Mode",
             "type": "string"
           },
+          "promote_shadow_release": {
+            "anyOf": [
+              {
+                "pattern": "^[a-f0-9]{32}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Promote Shadow Release"
+          },
           "trigger_reason": {
             "maxLength": 200,
             "minLength": 1,

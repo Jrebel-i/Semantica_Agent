@@ -100,6 +100,17 @@ def rollback(
             or (project.git_head or "empty_tree") != after["c_commit"]
             or (latest.batch_id if latest else None) != after["b_version"],
         )
+
+    def authorize_switch(identity):
+        if preview.current.storage_backend != preview.target.storage_backend:
+            from .cutover import check
+            from .document_policy import authorize
+
+            authorize(identity, pid)
+            if preview.target.storage_backend == "postgresql":
+                check(settings, pid, identity, current, expected or current)
+
+    authorize_switch(actor)
     try:
         verify_published(engine, settings, project, actor.user.user_id, target, after)
     except (ValueError, KeyError, TypeError, OSError, RuntimeError) as exc:
@@ -122,11 +133,23 @@ def rollback(
         lock_project(session, pid)
         live = resolve_job_actor(session, user_id=actor.user.user_id, job_id=request_id)
         project_for(session, pid, live, write=True)
+        authorize_switch(live)
         _available(session, pid)
         if current_id(session, pid) != expected or baseline(session, pid, target) != after:
             _changed()
         if after["b_version"]:
             check_scope(session, settings, pid, after)
+        if preview.current.storage_backend != preview.target.storage_backend:
+            from .cutover import lock_versions
+
+            # Legacy readers verify the two stores only. Frozen vectors remain
+            # readable after the embedding service has been rotated.
+            legacy = after if preview.target.storage_backend == "legacy" else before
+            versions = legacy["index_config"]["services"]
+            lock_versions(
+                session,
+                {"services": {k: v for k, v in versions.items() if k in {"neo4j", "milvus"}}},
+            )
         if after["index_config"]["backend"] == "postgresql":
             from .pg_retention import pin_release
 

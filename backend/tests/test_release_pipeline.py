@@ -683,3 +683,9 @@ def test_runner_wheels_are_independent_of_agent_kind_sources_and_release() -> No
     assert wheels < runtime.index("backend/src")
     for arg in ("SEMANTICA_APP_VERSION", "SEMANTICA_GIT_SHA"):
         assert wheels < runtime.index("ARG " + arg) < runtime.index("LABEL ")
+
+
+def test_runtime_can_commit_reviewed_files_as_nonroot():
+    runtime = (DEPLOY_DIR / "app" / "Dockerfile").read_text().split(" AS runtime\n")[1]
+    assert "apt-get install -y --no-install-recommends git" in runtime
+    assert runtime.index("USER 10001:10001") < runtime.index("RUN git --version")
