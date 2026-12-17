@@ -7729,9 +7729,7 @@
             "type": "string"
           },
           "plan_summary": {
-            "additionalProperties": true,
-            "title": "Plan Summary",
-            "type": "object"
+            "$ref": "#/components/schemas/PlanSummary"
           },
           "project_id": {
             "title": "Project Id",
@@ -15782,6 +15780,207 @@
         "title": "PersonalSkillsListData",
         "type": "object"
       },
+      "PhysicalScope": {
+        "additionalProperties": false,
+        "properties": {
+          "columns": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Columns",
+            "type": "array"
+          },
+          "table": {
+            "title": "Table",
+            "type": "string"
+          }
+        },
+        "required": [
+          "table",
+          "columns"
+        ],
+        "title": "PhysicalScope",
+        "type": "object"
+      },
+      "PlanSummary": {
+        "additionalProperties": false,
+        "properties": {
+          "batch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Batch"
+          },
+          "dependency_digest": {
+            "title": "Dependency Digest",
+            "type": "string"
+          },
+          "dialect": {
+            "enum": [
+              "Doris",
+              "Presto"
+            ],
+            "title": "Dialect",
+            "type": "string"
+          },
+          "expires_at": {
+            "title": "Expires At",
+            "type": "integer"
+          },
+          "filters": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Filters",
+            "type": "array"
+          },
+          "mapping_commit": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mapping Commit"
+          },
+          "origin_digest": {
+            "title": "Origin Digest",
+            "type": "string"
+          },
+          "partitions": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Partitions",
+            "type": "array"
+          },
+          "physical_scope": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PhysicalScope"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "preview_limit": {
+            "const": 20,
+            "title": "Preview Limit",
+            "type": "integer"
+          },
+          "refs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Refs",
+            "type": "array"
+          },
+          "release_id": {
+            "title": "Release Id",
+            "type": "string"
+          },
+          "request_type": {
+            "enum": [
+              "business_metric",
+              "physical_check"
+            ],
+            "title": "Request Type",
+            "type": "string"
+          },
+          "result_target": {
+            "title": "Result Target",
+            "type": "string"
+          },
+          "row_limit": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Row Limit"
+          },
+          "selected_refs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Selected Refs",
+            "type": "array"
+          },
+          "sha256": {
+            "title": "Sha256",
+            "type": "string"
+          },
+          "tables": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Tables",
+            "type": "array"
+          },
+          "target_names": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Target Names",
+            "type": "array"
+          },
+          "target_refs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Target Refs",
+            "type": "array"
+          },
+          "time_filters": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Time Filters",
+            "type": "array"
+          },
+          "version": {
+            "title": "Version",
+            "type": "string"
+          }
+        },
+        "required": [
+          "request_type",
+          "target_refs",
+          "target_names",
+          "dependency_digest",
+          "origin_digest",
+          "physical_scope",
+          "version",
+          "sha256",
+          "dialect",
+          "release_id",
+          "mapping_commit",
+          "batch",
+          "selected_refs",
+          "refs",
+          "preview_limit",
+          "expires_at",
+          "time_filters",
+          "filters",
+          "row_limit",
+          "tables",
+          "partitions",
+          "result_target"
+        ],
+        "title": "PlanSummary",
+        "type": "object"
+      },
       "PlatformModelBudgetData": {
         "description": "Deployment-provided background model limits, independent of editable SK settings.",
         "properties": {
@@ -17019,6 +17218,16 @@
             "title": "Query Exec Id",
             "type": "string"
           },
+          "request_type": {
+            "default": "unknown",
+            "enum": [
+              "business_metric",
+              "physical_check",
+              "unknown"
+            ],
+            "title": "Request Type",
+            "type": "string"
+          },
           "result": {
             "anyOf": [
               {
@@ -17055,6 +17264,14 @@
             ],
             "title": "Status",
             "type": "string"
+          },
+          "target_names": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Target Names",
+            "type": "array"
           },
           "version": {
             "title": "Version",
@@ -21926,9 +22143,7 @@
             "type": "string"
           },
           "plan_summary": {
-            "additionalProperties": true,
-            "title": "Plan Summary",
-            "type": "object"
+            "$ref": "#/components/schemas/PlanSummary"
           },
           "valid": {
             "title": "Valid",

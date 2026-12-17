@@ -1,10 +1,11 @@
 """Lease-bound single submission and resumable polling of confirmed personal queries."""
 
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import timedelta
 from types import SimpleNamespace
 
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from semantica_agent.config import DTB_DATA_SOURCES
@@ -107,57 +108,99 @@ def _bounded(client, seconds):
     return client.with_timeout(seconds) if hasattr(client, "with_timeout") else client
 
 
+def _lock_grants(db, row):
+    """Serialize IAM and credential writers alongside active_plan's project/plan locks."""
+    from semantica_agent.modules.builds.models import CurrentRelease
+    from semantica_agent.modules.credentials.models import Credential
+    from semantica_agent.modules.credentials.usecases import PURPOSE_USER_DTB_DEV_KEY
+    from semantica_agent.modules.iam.models import IamRole, IamUser
+    from semantica_agent.modules.projects.models import Project, ProjectMember
+
+    db.get(Project, row.project_id, with_for_update=True)
+    db.get(CurrentRelease, row.project_id, with_for_update=True)
+    user = db.get(IamUser, row.user_id, with_for_update=True)
+    if not user:
+        raise plans.stale()
+    member = db.get(ProjectMember, (row.project_id, row.user_id), with_for_update=True)
+    roles = {user.role_id}
+    if member:
+        roles.add(member.role_id)
+    for role in sorted(roles):
+        db.get(IamRole, role, with_for_update={"read": True})
+    db.scalar(
+        select(Credential.credential_id)
+        .where(
+            Credential.owner_id == row.user_id,
+            Credential.owner_type == "user",
+            Credential.purpose == PURPOSE_USER_DTB_DEV_KEY,
+        )
+        .with_for_update(read=True)
+    )
+
+
 def _submit(state, job, client, plan):
+    _remaining(state, job)
     plans.recheck(state, plan)
     with _locked(state.engine, job) as (db, row):
         if row.status != "queued" or row.query_key:
             raise _LeaseLost
         plans.verify_submission(db, state.settings, active_plan(db, row, state.settings))
-        key = _credential(state, row)
+        _credential(state, row)
         sql = row.validation["sql"]
         source = DTB_DATA_SOURCES[row.validation["dialect"].lower()]
-        client = _bounded(client, _remaining(state, job))
+        _remaining(state, job)
         row.status = "submitting"
         row.updated_at = _utc_now()
         audit(db, row, "submit", "authorized")
-    # No external call until the durable marker and authorization have committed.
-    result = client.submit_personal_query(
-        agent_key=key,
-        sql=sql,
-        env_id=state.settings.dtb_gateway_env,
-        data_source=source,
-        default_limit=0,
-    )
+    # Client setup may block. Do it outside the transaction before the final fence.
+    try:
+        client = _bounded(client, _remaining(state, job))
+    except (AppError, DtbGatewayError) as exc:
+        with _locked(state.engine, job) as (db, row):
+            return _finish(db, row, "failed", exc.code)
+    # The transport enters while the grant is locked. Its dispatch callback closes
+    # this read transaction synchronously, before opening the HTTP connection.
+    with ExitStack() as boundary:
+        db, row = boundary.enter_context(_locked(state.engine, job))
+        if row.status != "submitting" or row.query_key:
+            raise _LeaseLost
+        try:
+            _lock_grants(db, row)
+            plans.verify_submission(db, state.settings, active_plan(db, row, state.settings))
+            key = _credential(state, row)
+            _remaining(state, job)
+        except (AppError, DtbGatewayError) as exc:
+            return _finish(db, row, "failed", exc.code)
+        result = client.submit_personal_query(
+            agent_key=key,
+            sql=sql,
+            env_id=state.settings.dtb_gateway_env,
+            data_source=source,
+            default_limit=0,
+            on_dispatch=boundary.close,
+        )
     if (
         not isinstance(result, SubmitQueryResult)
         or result.raw_status != "200"
         or not QUERY_KEY_PATTERN.fullmatch(result.query_key)
     ):
         raise ValueError
-    with _locked(state.engine, job) as (_, row):
+    with _locked(state.engine, job) as (db, row):
         if row.status != "submitting":
             raise _LeaseLost
         row.query_key = result.query_key
         row.status = "polling"
         row.updated_at = _utc_now()
+        try:
+            _authorize_poll(state, db, row)
+        except AppError as exc:
+            return _finish(db, row, "failed", exc.code)
 
 
 def _authorize_poll(state, db, row):
-    plan = db.get(plans.QueryPlan, row.slot)
-    if plan and (plan.chat_session or "").startswith("eval_"):
-        plans.verify_submission(
-            db, state.settings, active_plan(db, row, state.settings, polling=True)
-        )
-        return _credential(state, row)
-    plan = db.get(plans.QueryPlan, row.slot, with_for_update=True, populate_existing=True)
-    if not plan or (plan.user_id, plan.project_id) != (row.user_id, row.project_id):
-        raise plans.stale()
-    plans.require_active(db, plan)
-    if plan.mcp_session:
-        from .cli_plans import check_grant
-
-        check_grant(db, plan, row)
-        plans.verify_submission(db, state.settings, plan)
+    _lock_grants(db, row)
+    plan = active_plan(db, row, state.settings, polling=True)
+    plans.verify_submission(db, state.settings, plan)
     return _credential(state, row)
 
 
@@ -273,7 +316,8 @@ def _run(state, job):
     client = HttpDtbGatewayClient(state.settings)
     client.personal_results = True
     if plan is not None:
-        _submit(state, job, client, plan)
+        if outcome := _submit(state, job, client, plan):
+            return outcome
     return _poll(state, job, client)
 
 
@@ -292,6 +336,8 @@ def _failure(engine, job, exc):
                     status="failed", error_code="DTB_POLL_FAILED", retryable=True
                 )
         if isinstance(exc, AppError):
+            code = exc.code
+        elif row.status == "queued" and isinstance(exc, DtbGatewayError):
             code = exc.code
         elif row.status == "queued":
             code = "QUERY_AUTHORIZATION_FAILED"

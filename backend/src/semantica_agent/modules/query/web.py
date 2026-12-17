@@ -13,6 +13,7 @@ from semantica_agent.modules.iam.authz import require_permission
 
 from .confirmation_scope import preserves
 from .plans import QueryPlan, evaluate, require_active, stale, web_slot
+from .summary import PlanSummary
 
 
 class EditSQL(BaseModel):
@@ -27,7 +28,7 @@ class ValidationResult(BaseModel):
     checks: dict[str, dict]
     errors: list[str]
     normalized_sql: str
-    plan_summary: dict
+    plan_summary: PlanSummary
 
 
 def revalidate(state, actor, sid, mid, payload, pid=None):
@@ -51,31 +52,32 @@ def revalidate(state, actor, sid, mid, payload, pid=None):
                 )
             require_permission(actor, "ask:chat", project_id=plan.project_id)
             require_active(db, plan)
-            original = db.scalar(
+            source = (
                 select(ChatEvent.payload)
                 .join(ChatRun)
                 .where(
                     ChatRun.message_id == mid,
                     ChatRun.session_id == sid,
                     ChatRun.user_id == plan.user_id,
+                    ChatRun.project_id == plan.project_id,
+                    ChatRun.release_id == plan.release_id,
+                    ChatRun.status == "completed",
+                    ChatRun.is_evaluation.is_(False),
                     ChatEvent.event == "sql.validated",
                 )
             )
-            missing_origin = not original and db.scalar(
-                select(ChatRun.run_id).where(ChatRun.message_id == mid)
-            )
+            original = db.scalar(source)
             # Invalidate before any potentially slow index/proof reads, including failures.
             plan.validation = None
             plan.revision += 1
-        if missing_origin:
+        if (
+            not original
+            or (original.get("plan_summary") or {}).get("selected_refs") != plan.selected_refs
+        ):
             raise stale()
         result = evaluate(state, plan, payload.sql, payload.dialect)
-        if (
-            original
-            and result["valid"]
-            and not preserves(
-                original["sql"], original["dialect"], result["normalized_sql"], payload.dialect
-            )
+        if result["valid"] and not preserves(
+            original["sql"], original["dialect"], result["normalized_sql"], payload.dialect
         ):
             plan.validation = None
             result.update(valid=False, normalized_sql=None, errors=["请保留原问题的业务筛选条件"])
@@ -92,6 +94,8 @@ def revalidate(state, actor, sid, mid, payload, pid=None):
                     message="请核对查询检查结果",
                     data=result,
                 )
+            if db.scalar(source.with_for_update()) != original:
+                raise stale()
             db.add(plan)
     except StaleDataError as exc:
         raise stale() from exc

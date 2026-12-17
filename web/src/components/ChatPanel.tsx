@@ -160,6 +160,13 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
       {!current && <input className={control+' w-full'} aria-label="会话名称" placeholder="会话名称（选填）" maxLength={128}
         value={draft.title ?? ''} onChange={event=>setDraft({...draft,title:event.target.value})} />}
       {bound && canConfigure && <AskModelControls upload={file=>void save(false,file)} models={models} composer={composer} projectId={projectId} />}
+      {warehouse && bound && canConfigure && <details className="my-2 text-sm">
+        <summary className="cursor-pointer">另起独立物理核查</summary>
+        <p className="my-2 font-medium">仅核对物理数据，未核验业务口径</p>
+        <p>清空草稿后，按「独立物理核查 三段表名 列名,列名」填写并发送新问题。请列出全部使用的列。</p>
+        <button type="button" className={control} disabled={!!question || !!retrySkills}
+          onClick={()=>setDraft({...draft,text:'独立物理核查 '})}>填写物理表列</button>
+      </details>}
       <DraftAttachments />
       {tooLong && <p role="alert">问题最多 512 个字符。</p>}
       <div className="mt-4 flex flex-wrap items-center gap-2">

@@ -103,6 +103,158 @@ def confirmed(card, monkeypatch):
     return client, gateway, factory, run
 
 
+@pytest.mark.parametrize("change", ["disable", "permission", "release"])
+def test_revocation_between_durable_intent_and_dispatch(confirmed, monkeypatch, change):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from semantica_agent.modules.builds.models import CurrentRelease
+    from semantica_agent.modules.iam.models import IamUser
+
+    _, gateway, factory, run = confirmed
+    prepared, resume = Event(), Event()
+    calls = []
+    gateway.submit_personal_query = lambda **kw: calls.append("submit")
+
+    def prepare_client(client, seconds):
+        prepared.set()
+        assert resume.wait(15)
+        return client
+
+    monkeypatch.setattr(worker, "_bounded", prepare_client)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(run)
+        try:
+            assert prepared.wait(15)
+            with factory.begin() as db:
+                row = db.scalars(select(Execution)).one()
+                assert row.status == "submitting"
+                if change == "permission":
+                    db.get(IamUser, row.user_id).status = "disabled"
+                elif change == "release":
+                    db.delete(db.get(CurrentRelease, row.project_id))
+                else:
+                    disable_metric(db, row)
+        finally:
+            resume.set()
+        assert future.result(timeout=15) == "failed"
+    assert calls == []
+    with factory() as db:
+        assert db.scalars(select(Execution)).one().status == "failed"
+
+
+def disable_metric(db, row):
+    from semantica_agent.modules.builds.models import Build, RuntimeDisable
+
+    job = db.scalar(select(Build.job_id).where(Build.release_id == row.release_id))
+    db.add(
+        RuntimeDisable(
+            project_id=row.project_id,
+            ref=row.validation["target_refs"][0],
+            reasons='["退款规则冲突"]',
+            source_job_id=job,
+        )
+    )
+
+
+@pytest.mark.parametrize("stage", ["submit", "poll"])
+def test_inflight_disable_blocks_result(confirmed, stage, monkeypatch):
+    import sqlite3
+
+    from semantica_agent.modules.warehouse.gateway import HttpDtbGatewayClient
+
+    client, _, factory, run = confirmed
+    gateway = HttpDtbGatewayClient(client.app.state.settings)
+    monkeypatch.setattr(worker, "HttpDtbGatewayClient", lambda settings: gateway)
+    dispatch = gateway.submit_personal_query
+
+    def entered(**kwargs):
+        # A second writer cannot commit between the last check and gateway entry.
+        with sqlite3.connect(client.app.state.engine.url.database, timeout=0) as writer:
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                writer.execute("BEGIN IMMEDIATE")
+        return dispatch(**kwargs)
+
+    calls = []
+
+    def withdraw():
+        with factory.begin() as db:
+            disable_metric(db, db.scalars(select(Execution)).one())
+
+    def submit(*args):
+        # The actual transport has released the lock before reaching network I/O.
+        calls.append("submit")
+        if stage == "submit":
+            withdraw()
+        return SubmitQueryResult(query_key="saved")
+
+    def poll(**kwargs):
+        calls.append("poll")
+        if stage == "poll":
+            withdraw()
+        return PollQueryResult(completed=True, progress=1, total_count=0, columns=["amount"])
+
+    gateway.submit_personal_query = entered
+    monkeypatch.setattr(gateway, "_submit", submit)
+    gateway.poll_query_result = poll
+    assert run() == "failed"
+    assert calls == (["submit"] if stage == "submit" else ["submit", "poll"])
+    with factory() as db:
+        row = db.scalars(select(Execution)).one()
+        assert row.status == "failed" and not row.result_manifest
+
+
+def test_lease_budget_is_checked_before_marking_submitting(confirmed, monkeypatch):
+    from datetime import timedelta
+
+    _, gateway, factory, run = confirmed
+    calls = []
+    gateway.submit_personal_query = lambda **kwargs: calls.append("submit")
+    audit = worker.audit
+
+    def record(db, row, stage, outcome):
+        if stage == "submit":
+            calls.append("intent")
+        audit(db, row, stage, outcome)
+
+    recheck = worker.plans.recheck
+
+    def delayed(state, plan):
+        result = recheck(state, plan)
+        with factory() as db:
+            row = db.scalars(select(Execution)).one()
+            end = worker._as_utc(db.get(BackgroundJob, row.job_id).lease_until)
+        monkeypatch.setattr(worker, "_utc_now", lambda: end - timedelta(seconds=4))
+        return result
+
+    monkeypatch.setattr(worker, "audit", record)
+    monkeypatch.setattr(worker.plans, "recheck", delayed)
+    assert run() == "failed" and not calls
+    with factory() as db:
+        assert db.scalars(select(Execution)).one().error_code == "QUERY_LEASE_END"
+
+
+def test_short_lease_before_dispatch_is_not_unknown(confirmed, monkeypatch):
+    _, gateway, factory, run = confirmed
+    calls = []
+    gateway.submit_personal_query = lambda **kw: calls.append("submit")
+    original = worker._remaining
+
+    def ending(state, job):
+        with factory() as db:
+            if db.scalars(select(Execution)).one().status == "submitting":
+                raise DtbGatewayError(
+                    category="poll_transient", code="QUERY_LEASE_END", message="Lease ending"
+                )
+        return original(state, job)
+
+    monkeypatch.setattr(worker, "_remaining", ending)
+    assert run() == "failed" and calls == []
+    with factory() as db:
+        row = db.scalars(select(Execution)).one()
+        assert row.status == "failed" and row.error_code == "QUERY_LEASE_END"
+
+
 def test_only_polling_retries_after_a_transient_disconnect(confirmed):
     _, gateway, factory, run = confirmed
     calls = []

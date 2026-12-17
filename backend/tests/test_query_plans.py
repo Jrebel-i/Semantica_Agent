@@ -1,10 +1,11 @@
 """Run S09 at the authenticated MCP entry and the server-owned message boundary."""
 
 import pytest
-from test_build_sources import prepare_warehouse
-from test_join_proofs import approved, release, report
-from test_mcp_metadata import cli
-from test_query_grain import SQL
+from native_query_helpers import choose_cli
+from test_join_proofs import report
+from test_native_scoped_metrics import PAIR_SQL as SQL
+from test_native_scoped_metrics import approved_pair
+from test_project_mcp import account, call
 from test_zone_b_publication import warehouse as warehouse
 
 from semantica_agent.core.errors import AppError
@@ -12,12 +13,17 @@ from semantica_agent.core.errors import AppError
 CHECKS = {"syntax_readonly", "catalog_schema", "partition_filter"}
 
 
+def approved_cli(warehouse):
+    client = warehouse[0]
+    approved_pair(warehouse)
+    token, _ = account(client, project="proj_dw")
+    h = choose_cli(client, token)
+    return lambda name, **args: call(client, h, name, url="/mcp/proj_dw", **args)
+
+
 def test_cli_revalidates_same_release_and_revocation_without_personal_key(warehouse):
     client, _, factory, _ = warehouse
-    prepare_warehouse(warehouse)
-    approved(client)
-    release(warehouse)
-    ask = cli(client)
+    ask = approved_cli(warehouse)
 
     def validate(sql):
         result = ask("validate_sql", sql=sql, dialect="Presto")
@@ -29,11 +35,11 @@ def test_cli_revalidates_same_release_and_revocation_without_personal_key(wareho
     for sql in (
         "DROP TABLE x",
         SQL + ";SELECT 1",
-        SQL.split("WHERE")[0] + "WHERE 1=1",
-        SQL.replace("t.ticket_no", "day_num"),
+        SQL.replace("paid_cny", "missing"),
+        SQL.replace("a.v + b.v", "a.v"),
     ):
         assert not validate(sql)["valid"]
-    missing = validate(SQL.replace(" AND t.day_num = d.day_num", ""))
+    missing = validate(SQL.replace("a.order_no=b.order_no", "1=1"))
     assert not missing["valid"] and "fanout_grain_check" in str(missing["errors"])
     good = validate(SQL)
     assert good["valid"] and good["normalized_sql"]
@@ -52,38 +58,118 @@ def test_cli_revalidates_same_release_and_revocation_without_personal_key(wareho
         assert db.query(QueryPlan).one().validation is None
 
 
-def test_web_revalidation_invalidates_plan_before_replacing_it(warehouse, monkeypatch):
-    from semantica_agent.modules.chat.models import ChatSession
-    from semantica_agent.modules.iam.usecases import _utc_now
-    from semantica_agent.modules.query.plans import QueryPlan, message_plan, recheck
+def test_public_summary_filters_future_fields_across_web_cli_and_replay(warehouse, monkeypatch):
+    from native_query_helpers import pair_message
+    from test_chat_sessions import data
+    from test_cli_execution import PID, PLANS
+
+    from semantica_agent.modules.chat.models import ChatEvent
+    from semantica_agent.modules.query import confirmation_scope
+    from semantica_agent.modules.query.plans import QueryPlan
+    from semantica_agent.modules.query.summary import PlanSummary, public_summary
 
     client, _, factory, _ = warehouse
-    prepare_warehouse(warehouse)
-    approved(client)
-    view = release(warehouse)()
-    with factory.begin() as db:
-        from semantica_agent.modules.iam.usecases import resolve_authenticated_session
+    describe = confirmation_scope.describe
 
-        state = client.app.state
-        actor = resolve_authenticated_session(
-            state.engine, state.settings, client.headers["Authorization"].split()[1]
+    def extended(*args):
+        return dict(describe(*args), future_private_field="internal-canary")
+
+    monkeypatch.setattr(confirmation_scope, "describe", extended)
+    cli = approved_cli(warehouse)
+    cli_summary = cli("validate_sql", sql=SQL, dialect="Doris")["structuredContent"]["plan_summary"]
+    base = pair_message(client)
+    session = base.split("/messages/")[0]
+    with factory.begin() as db:
+        event = db.query(ChatEvent).filter_by(event="sql.validated").one()
+        sse = event.payload["plan_summary"]
+        event.payload = dict(
+            event.payload, plan_summary=dict(sse, old_private_field="internal-canary")
         )
-        chat = ChatSession(
-            session_id="owned",
-            owner_user_id=actor.user.user_id,
-            project_id="proj_dw",
-            title="plan",
-            agent_runner="pi",
-            model_id="local",
-            lifecycle="active",
-            updated_at=_utc_now(),
-        )
-        db.add(chat)
-        db.flush()
-        db.add(message_plan(chat, "m1", view.release_id, []))
-    url = "/api/v1/chat/sessions/owned/messages/m1/revalidate-sql"
+        for plan in db.query(QueryPlan):
+            assert plan.validation["future_private_field"] == "internal-canary"
+    history = data(client.get(session))["runs"][0]["events"]
+    replay = next(e["data"]["plan_summary"] for e in history if e["event"] == "sql.validated")
+    current = data(client.get(base + "/queries"))["plan"]["plan_summary"]
+    edited = data(client.post(base + "/revalidate-sql", json=dict(sql=SQL, dialect="Doris")))[
+        "plan_summary"
+    ]
+    for summary in (sse, replay, current, edited, cli_summary):
+        assert set(summary) == set(PlanSummary.model_fields)
+        assert "internal-canary" not in str(summary) and "manifest" not in summary
+        assert len(summary["origin_digest"]) == 64 and summary["physical_scope"] is None
+    nested = public_summary(
+        dict(sse, physical_scope=dict(table="t", columns=["c"], private="internal-canary"))
+    )
+    assert nested["physical_scope"] == dict(table="t", columns=["c"])
+    assert data(client.get(PLANS + PID))["items"] == []  # read-only SA
+
+
+def test_missing_web_origin_never_issues_summary(warehouse):
+    from native_query_helpers import pair_message
+
+    from semantica_agent.modules.chat.models import ChatRun
+    from semantica_agent.modules.query.plans import QueryPlan, evaluate
+
+    client, _, factory, _ = warehouse
+    approved_pair(warehouse)
+    base = pair_message(client)
+    with factory.begin() as db:
+        db.delete(db.query(ChatRun).one())
+    with factory() as db:
+        plan = db.query(QueryPlan).one()
+        db.expunge(plan)
+    checked = evaluate(client.app.state, plan, SQL, "Doris")
+    assert not checked["valid"] and "plan_summary" not in checked
+    denied = client.post(base + "/revalidate-sql", json=dict(sql=SQL, dialect="Doris"))
+    assert denied.status_code == 409 and "plan_summary" not in denied.text
+    with factory() as db:
+        assert db.query(QueryPlan).one().validation is None
+
+
+def test_loss_of_original_run_during_web_revalidation(warehouse, monkeypatch):
+    from native_query_helpers import pair_message
+
+    from semantica_agent.modules.chat.models import ChatRun
+    from semantica_agent.modules.query import web
+
+    client, _, factory, _ = warehouse
+    approved_pair(warehouse)
+    base = pair_message(client)
+    evaluate = web.evaluate
+
+    def withdraw(*args):
+        checked = evaluate(*args)
+        assert checked["valid"]
+        with factory.begin() as db:
+            db.delete(db.query(ChatRun).one())
+        return checked
+
+    monkeypatch.setattr(web, "evaluate", withdraw)
+    denied = client.post(base + "/revalidate-sql", json=dict(sql=SQL, dialect="Doris"))
+    assert denied.status_code == 409 and "plan_summary" not in denied.text
+    with factory() as db:
+        assert db.query(web.QueryPlan).one().validation is None
+
+
+def test_web_revalidation_invalidates_plan_before_replacing_it(warehouse, monkeypatch):
+    from native_query_helpers import pair_message
+
+    from semantica_agent.modules.iam.usecases import resolve_authenticated_session
+    from semantica_agent.modules.query.plans import QueryPlan, recheck
+
+    client, _, factory, _ = warehouse
+    view = approved_pair(warehouse)[0]()
+    state = client.app.state
+    actor = resolve_authenticated_session(
+        state.engine, state.settings, client.headers["Authorization"].split()[1]
+    )
+    base = pair_message(client)
+    url = base + "/revalidate-sql"
     query = dict(sql=SQL, dialect="Doris")
-    assert client.post(url.replace("m1", "m2"), json=query).status_code == 404
+    assert (
+        client.post(base.rsplit("/", 1)[0] + "/missing/revalidate-sql", json=query).status_code
+        == 404
+    )
     valid = client.post(url, json=query)
     assert valid.is_success, valid.text
     data = valid.json()["data"]
@@ -121,10 +207,7 @@ def test_cli_failed_read_and_concurrent_invalidation_never_restore_old_plan(ware
     from semantica_agent.modules.query import plans
 
     client, _, factory, _ = warehouse
-    prepare_warehouse(warehouse)
-    approved(client)
-    release(warehouse)
-    ask = cli(client)
+    ask = approved_cli(warehouse)
 
     def issue():
         return ask("validate_sql", sql=SQL, dialect="Doris")

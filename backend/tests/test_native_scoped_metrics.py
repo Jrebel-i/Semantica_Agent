@@ -21,10 +21,7 @@ from test_mapping_physical import _tables
 from test_zone_b_publication import BASE, pull
 from test_zone_b_publication import warehouse as warehouse
 
-from semantica_agent.modules.chat.models import ChatSession
-from semantica_agent.modules.iam.usecases import _utc_now, resolve_authenticated_session
 from semantica_agent.modules.query.execution import Execution
-from semantica_agent.modules.query.plans import message_plan
 from semantica_agent.modules.query.validation import validate
 from semantica_agent.modules.semantics.dependencies import link_dependencies
 from semantica_agent.modules.semantics.mapping_types import build_assets
@@ -77,7 +74,7 @@ def vendor(**kwargs):
     return [dict(vendor_name="SEMANTICA", data=dict(schema_version=1, **kwargs))]
 
 
-def prepare_tables(warehouse, *, routes=False):
+def prepare_tables(warehouse, *, routes=False, include_day=False):
     client, gateway, factory, root = warehouse
     gateway.tables_rows = [
         {
@@ -94,6 +91,7 @@ def prepare_tables(warehouse, *, routes=False):
         )
         for j, column in enumerate(
             ["order_no", "paid_cny", "client_os"]
+            + (["day_num"] if include_day else [])
             + (["departure_code", "arrival_code", "day_num", "cost_cny"] if routes else []),
             1,
         )
@@ -229,7 +227,7 @@ def test_separate_selection_and_date_window(warehouse):
     assert len(gateway.submit_calls) == before
 
 
-def test_release_and_revocable_proof(warehouse):
+def approved_pair(warehouse):
     prepare_tables(warehouse)
     docs = scoped()
     model = docs[MODEL]
@@ -272,17 +270,25 @@ def test_release_and_revocable_proof(warehouse):
     )
     data(approve(client, proposal))
     data(commit(client, proposal))
-    read = release(warehouse)
+    return release(warehouse), proposal, digest
+
+
+PAIR_SQL = (
+    "SELECT a.v + b.v FROM (SELECT order_no, SUM(paid_cny) AS v "
+    "FROM hive.air_dw.eligible_orders GROUP BY order_no) a JOIN "
+    "(SELECT order_no, SUM(paid_cny) AS v FROM hive.air_dw.other_orders "
+    "GROUP BY order_no) b ON a.order_no=b.order_no"
+)
+
+
+def test_release_and_revocable_proof(warehouse):
+    client = warehouse[0]
+    read, proposal, digest = approved_pair(warehouse)
     view = read().manifest
     index = view["metric_index"]
     assert index["model"]["air_order.total"] == TOTAL
     assert index["by_ref"][OTHER] == ["dataset", "air_order.other_orders.gmv"]
-    sql = (
-        "SELECT a.v + b.v FROM (SELECT order_no, SUM(paid_cny) AS v "
-        "FROM hive.air_dw.eligible_orders GROUP BY order_no) a JOIN "
-        "(SELECT order_no, SUM(paid_cny) AS v FROM hive.air_dw.other_orders "
-        "GROUP BY order_no) b ON a.order_no=b.order_no"
-    )
+    sql = PAIR_SQL
     result, refs = validate(view, sql, "Doris", {TOTAL})
     assert result["valid"], result
     assert {GMV, OTHER, TOTAL, JOIN} <= set(refs)
@@ -296,25 +302,9 @@ def test_release_and_revocable_proof(warehouse):
     assert view["evidence"]["field:air_order.orders.os_type"]["payload"]["blocked_dialects"] == [
         "presto"
     ]
-    state = client.app.state
-    actor = resolve_authenticated_session(
-        state.engine, state.settings, client.headers["Authorization"].split()[1]
-    )
-    with warehouse[2].begin() as db:
-        chat = ChatSession(
-            session_id="owned",
-            owner_user_id=actor.user.user_id,
-            project_id="proj_dw",
-            title="审批撤销",
-            agent_runner="pi",
-            model_id="local",
-            lifecycle="active",
-            updated_at=_utc_now(),
-        )
-        db.add(chat)
-        db.flush()
-        db.add(message_plan(chat, "m1", read().release_id, [TOTAL]))
-    base = "/api/v1/chat/sessions/owned/messages/m1"
+    from native_query_helpers import pair_message
+
+    base = pair_message(client)
     summary = data(client.post(base + "/revalidate-sql", json=dict(sql=sql, dialect="Doris")))[
         "plan_summary"
     ]
@@ -328,7 +318,9 @@ def test_release_and_revocable_proof(warehouse):
     denied = client.post(
         base + "/execute-query", json=dict(version=summary["version"], sha256=summary["sha256"])
     )
-    assert denied.status_code == 409 and denied.json()["code"] == "QUERY_PLAN_STALE", denied.text
+    assert denied.status_code == 409 and denied.json()["code"] == "QUERY_TARGET_INVALID", (
+        denied.text
+    )
     assert len(warehouse[1].submit_calls) == before_submit
     with warehouse[2]() as db:
         assert db.scalar(select(Execution)) is None

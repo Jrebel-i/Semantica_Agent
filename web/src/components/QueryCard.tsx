@@ -12,9 +12,12 @@ type Props={archived:boolean;source:NonNullable<Turn['sql']>; release?:string; m
 
 export function QueryScope({summary:s}:{summary:PlanSummary}){
   return <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 [&>dt]:text-[var(--muted)]">
+    {s.request_type==='physical_check' ? <dd className="col-span-2 font-semibold text-[var(--ink)]">仅核对物理数据，未核验业务口径</dd> : <>
+      <dt>业务指标</dt><dd>{s.target_names.join('、')}</dd>
+      <dt>选定口径</dt><dd>{s.selected_refs.join('、')}</dd>
+    </>}
     <dt>时间条件</dt><dd>{s.time_filters.join('、') || '未指定'}</dd>
     <dt>业务过滤</dt><dd>{s.filters.join('、') || '无'}</dd>
-    <dt>选定口径</dt><dd>{s.selected_refs.join('、') || '未指定'}</dd>
     <dt>核验引用</dt><dd>{s.refs.join('、') || '无'}</dd>
     <dt>表与分区</dt><dd>{s.tables.join('、')} · {s.partitions.join('、') || '无分区条件'}</dd>
     <dt>引擎与行限</dt><dd>{s.dialect} · {s.row_limit===null?'SQL 未设行限':s.row_limit+' 行'} · 预览最多 {s.preview_limit} 行</dd>
@@ -63,6 +66,7 @@ function MessageQuery({source,bound,release,readOnly,path,projectId,archived}:Pr
   return <section className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--tint)] p-3">
     <h3 ref={heading} tabIndex={-1} className="font-medium">只读取数 · {editing?engine:dialect}</h3>
     {changed && <p role="status">发布、映射或引用已变化，请对照原回答（{release}）重新核对。</p>}
+    {(!summary || editing) && original && <p className="font-medium">{original.request_type==='physical_check'?'仅核对物理数据，未核验业务口径':'原业务指标 · '+original.target_names.join('、')}</p>}
     {!editing && summary && <QueryScope summary={summary}/>}
     {editing ? <>
       <p>重新校验将废止旧计划。请保留原问题的业务过滤条件。</p>

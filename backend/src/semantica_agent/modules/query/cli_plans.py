@@ -19,6 +19,7 @@ from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.workspace.models import McpServiceAccount
 
 from . import execution, plans
+from .summary import PlanSummary, public_summary
 
 router = APIRouter(prefix="/api/v1/chat", tags=["chat"])
 
@@ -30,7 +31,7 @@ class CliPlan(BaseModel):
     sa_name: str
     created_at: datetime
     sql: str
-    plan_summary: dict
+    plan_summary: PlanSummary
     confirmed: bool
 
 
@@ -58,6 +59,10 @@ def eligible(db, plan):
         or sa.scope != "knowledge_and_query"
         or not meta
         or not v
+        or v.get("request_type") != "business_metric"
+        or not v.get("target_refs")
+        or not v.get("dependency_digest")
+        or not ctx.active_clarification
         or meta["sa_id"] != ctx.sa_id
         or meta["version"] != v["version"]
         or plan.slot != digest("mcp:" + ctx.session_hash)
@@ -122,7 +127,7 @@ def _view(plan, sa):
         sa_name=sa.name_suffix,
         created_at=meta["created_at"],
         sql=plan.validation["sql"],
-        plan_summary={k: v for k, v in plan.validation.items() if k not in {"sql", "checks"}},
+        plan_summary=public_summary(plan.validation),
         confirmed=meta.get("approval") == grant_digest(plan),
     )
 

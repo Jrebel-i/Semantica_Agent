@@ -2,11 +2,12 @@ import hashlib
 import secrets
 
 import pytest
+from native_query_helpers import choose_cli
 from sqlalchemy import select
-from test_build_sources import prepare_warehouse
 from test_chat_sessions import data
-from test_join_proofs import approved, release, report
+from test_join_proofs import report
 from test_mcp_metadata import URL, search_warehouse
+from test_native_scoped_metrics import PAIR_SQL, approved_pair
 from test_project_mcp import ACCOUNTS, call
 from test_query_grain import SQL
 from test_query_sample import KEY
@@ -30,9 +31,7 @@ def setup(warehouse, monkeypatch):
     from semantica_agent.modules.query import worker
 
     client, gateway, factory, _ = warehouse
-    prepare_warehouse(warehouse)
-    approved(client)
-    release(warehouse)
+    approved_pair(warehouse)
     data(client.put(KEY, json=dict(dev_key=secrets.token_urlsafe(24))))
     issued = data(
         client.post(
@@ -49,7 +48,7 @@ def setup(warehouse, monkeypatch):
         "Authorization": "Bearer " + issued["client_secret"],
         "Accept": "application/json, text/event-stream",
     }
-    headers = search_warehouse(client, token, QUESTION)
+    headers = choose_cli(client, token)
     monkeypatch.setattr(worker, "HttpDtbGatewayClient", lambda settings: gateway)
     calls = []
 
@@ -64,7 +63,7 @@ def setup(warehouse, monkeypatch):
     )
 
     def invoke(name="execute_query", h=headers, **changes):
-        return call(client, h, name, url=URL, **{**ARGS, **changes})
+        return call(client, h, name, url=URL, **{**ARGS, "sql": PAIR_SQL, **changes})
 
     validated = invoke("validate_sql")
     assert not validated["isError"], validated
@@ -85,11 +84,28 @@ def confirm(client):
     return plan
 
 
+def test_cli_listing_uses_public_summary_only(ready):
+    from semantica_agent.modules.query.plans import QueryPlan
+
+    client, _, _, _, calls, factory = ready
+    with factory.begin() as db:
+        slot = db.scalars(select(QueryPlan)).one()
+        slot.validation = dict(slot.validation, future_private_field="internal-canary")
+    (item,) = data(client.get(PLANS + PID))["items"]
+    assert "internal-canary" not in str(item) and "manifest" not in item["plan_summary"]
+    assert item["plan_summary"]["origin_digest"] and calls == []
+
+
 def test_owner_must_confirm_exact_session_and_plan_before_download(ready):
     client, h, token, ask, calls, factory = ready
     assert ask()["isError"] and not calls
+    for change in [dict(sql=PAIR_SQL + " LIMIT 1"), dict(dialect="Doris")]:
+        old = confirm(client)
+        assert ask(**change)["isError"] and ask()["isError"] and not calls
+        assert not data(client.get(PLANS + PID))["items"]
+        fresh = ask("validate_sql")["structuredContent"]["plan_summary"]
+        assert fresh["version"] != old["plan_id"]
     plan = confirm(client)
-    assert ask(sql=ARGS["sql"] + " LIMIT 1")["isError"] and ask(dialect="Doris")["isError"]
     other = search_warehouse(client, token, QUESTION)
     assert ask(h=other)["isError"] and not calls
     result = ask()
@@ -113,6 +129,37 @@ def test_owner_must_confirm_exact_session_and_plan_before_download(ready):
         assert hashlib.sha256(res.content).hexdigest() == output[fmt + "_sha256"]
     assert client.delete(ACCOUNTS + "/" + plan["sa_id"]).is_success
     assert client.get(target, headers=h).status_code == 401
+
+
+def test_cli_disabled_metric_replay_and_raw_payment_sum_never_submit(ready):
+    from test_native_scoped_metrics import GMV, SELECT, TOTAL
+
+    from semantica_agent.modules.builds.models import Build, RuntimeDisable
+
+    client, _, _, ask, calls, factory = ready
+    selected = confirm(client)
+    summary = selected["plan_summary"]
+    assert summary["target_refs"] == [TOTAL] and GMV in summary["refs"]
+    with factory.begin() as db:
+        job = db.scalar(select(Build.job_id).where(Build.release_id == summary["release_id"]))
+        db.add(
+            RuntimeDisable(
+                project_id="proj_dw", ref=GMV, reasons='["退款规则冲突"]', source_job_id=job
+            )
+        )
+    assert ask()["isError"] and calls == []
+    url = PLANS + "/" + summary["version"] + "/confirm" + PID
+    assert (
+        client.post(
+            url, json=dict(version=summary["version"], sha256=summary["sha256"])
+        ).status_code
+        == 409
+    )
+    assert ask("validate_sql", sql=SELECT, selected_refs=[])["isError"]
+    checked = ask("validate_sql", sql=SELECT)["structuredContent"]
+    assert not checked["valid"] and "plan_summary" not in checked
+    assert not data(client.get(PLANS + PID))["items"]
+    assert ask(sql=SELECT)["isError"] and ask()["isError"] and calls == []
 
 
 def test_revalidation_and_withdrawn_join_cannot_consume_confirmation(ready):
@@ -202,7 +249,7 @@ def test_ambiguous_plan_id_never_grants_authority(ready):
     from semantica_agent.modules.query.plans import QueryPlan
 
     client, h, token, ask, calls, factory = ready
-    second = search_warehouse(client, token, QUESTION)
+    second = choose_cli(client, token)
     assert ask("validate_sql", h=second)["structuredContent"]["valid"]
     with factory.begin() as db:
         one, two = db.scalars(select(QueryPlan)).all()

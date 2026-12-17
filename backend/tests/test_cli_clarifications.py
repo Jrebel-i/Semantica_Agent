@@ -88,22 +88,20 @@ def test_only_live_owner_can_resolve_and_replay_published_lines(kb):
 
 
 def test_warehouse_requires_the_selected_binding_and_invalidates_the_old_plan(warehouse):
-    from test_build_sources import prepare_warehouse
-    from test_join_proofs import release
-    from test_query_mapping import PERIOD, SALES
+    from native_query_helpers import GMV, OTHER, TABLES, ambiguous
+    from native_query_helpers import sql as metric_sql
 
     from semantica_agent.modules.query.plans import QueryPlan, recheck
 
     client, _, factory, _ = warehouse
-    prepare_warehouse(warehouse)
-    release(warehouse)
+    ambiguous(warehouse)
     url = "/mcp/proj_dw"
     h = initialize(client, account(client, project="proj_dw")[0], url)
 
-    assert not call(client, h, url=url, query=SALES, zones=["B", "C"])["isError"]
+    assert not call(client, h, url=url, query=TABLES[GMV], zones=["B", "C"])["isError"]
 
     def validate(field):
-        sql = f"SELECT {field} FROM {SALES} WHERE {PERIOD}"
+        sql = metric_sql(field) if field in TABLES else field
         return call(client, h, "validate_sql", url, sql=sql, dialect="Doris")
 
     def plan():
@@ -112,14 +110,14 @@ def test_warehouse_requires_the_selected_binding_and_invalidates_the_old_plan(wa
             db.expunge(result)
             return result
 
-    first = "plating_carrier"
-    second = "main_carrier"
+    first, second = GMV, OTHER
     assert validate(first)["structuredContent"]["valid"]
     old = plan()
-    hits = call(client, h, url=url, query="承运人", zones=["C"], top_k=1)["structuredContent"]
+    assert old.validation is None
+    hits = call(client, h, url=url, query="GMV", zones=["C"], top_k=1)["structuredContent"]
     options = [
         dict(
-            key=i["column"],
+            key=i["entity_ref"],
             title="客户端标题",
             description="客户端描述",
             evidence_ref=i["entity_ref"],
@@ -128,7 +126,7 @@ def test_warehouse_requires_the_selected_binding_and_invalidates_the_old_plan(wa
     ]
     assert {i["key"] for i in options} == {first, second}
 
-    def ask(choices=options, question="如何选择承运人"):
+    def ask(choices=options, question="如何选择成交额"):
         return call(client, h, "request_clarification", url, question=question, options=choices)
 
     assert ask([options[0], dict(options[1], evidence_ref=options[0]["evidence_ref"])])["isError"]
@@ -139,7 +137,7 @@ def test_warehouse_requires_the_selected_binding_and_invalidates_the_old_plan(wa
         recheck(client.app.state, old)
     chosen = resolve(client, "proj_dw", card, first).json()["data"]
     assert not validate(second)["structuredContent"]["valid"]
-    assert not validate(f"{first}, {second}")["structuredContent"]["valid"]
+    assert not validate(metric_sql(first).split(" AND client_os")[0])["structuredContent"]["valid"]
     assert validate(first)["structuredContent"]["valid"]
     selected = plan()
     assert recheck(client.app.state, selected)["valid"]
@@ -148,17 +146,17 @@ def test_warehouse_requires_the_selected_binding_and_invalidates_the_old_plan(wa
     def search(query):
         assert not call(client, h, url=url, query=query, zones=["C"], top_k=1)["isError"]
 
-    search("承运人")
+    search("GMV")
     assert ask()["structuredContent"] == chosen
     assert recheck(client.app.state, selected)["valid"]
-    search("主飞承运人")
+    search(second)
     with pytest.raises(AppError):
         recheck(client.app.state, selected)
     assert client.get(ROOT + "?project_id=proj_dw").json()["data"] == []
     assert not resolve(client, "proj_dw", chosen, second).is_success
     assert not validate(first)["structuredContent"]["valid"]
     assert validate(second)["structuredContent"]["valid"]
-    search("承运人")
+    search("GMV")
     reopened = ask()["structuredContent"]
     assert (
         reopened["clarification_id"] != card["clarification_id"]
@@ -175,7 +173,7 @@ def test_warehouse_requires_the_selected_binding_and_invalidates_the_old_plan(wa
     assert validate(second)["structuredContent"]["valid"]
     from test_feedback import GAP
 
-    replacement = ask(question="本次客票按哪种承运人归属？")["structuredContent"]
+    replacement = ask(question="本次按哪种成交额统计？")["structuredContent"]
     assert resolve(client, "proj_dw", replacement, first).is_success
     assert ask()["isError"]
     assert validate(first)["structuredContent"]["valid"]

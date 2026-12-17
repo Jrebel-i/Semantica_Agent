@@ -69,6 +69,8 @@ export function QueryResultView({latest,row,projectId,archived}:Props & {latest:
   const status=problem==='invalid'?'文件校验失败':problem==='expired'?'文件过期':statuses[row.status];
   return <details open={open} className="min-w-0 border-t border-[var(--line)] pt-2">
     <summary className="cursor-pointer" onClick={e=>{e.preventDefault();setOpen(!open);}}>
+      {row.request_type==='physical_check' && <strong className="block">仅核对物理数据，未核验业务口径</strong>}
+      {row.request_type==='business_metric' && <strong className="block">业务指标 · {row.target_names?.join('、')}</strong>}
       取数 {row.version} · {status}{row.row_count!==null && ' · '+row.row_count+' 行'} · {row.elapsed_ms} ms
     </summary>
     <p>{row.dialect} · {row.created_at} · 记录 {row.query_exec_id}</p>
@@ -76,8 +78,8 @@ export function QueryResultView({latest,row,projectId,archived}:Props & {latest:
     <pre className="whitespace-pre-wrap rounded-lg bg-[var(--paper)] p-3 text-[13px]">{row.sql}</pre>
     {open && row.status==='completed' && (problem?<p role="status">{issues[problem]}</p>:data?
       <Result row={row} data={data} projectId={projectId} archived={archived} invalidate={setIssue}>
-        <QueryAnalysis row={row} data={data} projectId={projectId} archived={archived}
-          state={analysis} save={save} invalidate={setIssue}/>
+        {row.request_type!=='physical_check' && <QueryAnalysis row={row} data={data} projectId={projectId} archived={archived}
+          state={analysis} save={save} invalidate={setIssue}/>}
       </Result>:
       <p>暂无可用文件，历史结果可能已过期。</p>)}
   </details>;

@@ -339,6 +339,8 @@ def call_tool(request, session, context, actor, rid, params, tool):
             response.headers["Cache-Control"] = "no-store"
             return response
         except AppError as exc:
+            if exc.code == "QUERY_TARGET_INVALID":
+                return tool_result(rid, exc.code + " · " + exc.message, True)
             return tool_result(rid, exc.code + " · 请在原会话核对校验和本人确认状态", True)
     if name == "request_clarification":
         from .clarifications import submit
@@ -445,7 +447,7 @@ def call_tool(request, session, context, actor, rid, params, tool):
 
             validate = turn.validation if web else cli_validation
             data, plan = validate(request.app.state, context, args)
-            notice = "仅静态校验，未执行查询。计划绑定当前会话与发布。"
+            notice = data.get("reason") or "仅静态校验，未执行查询。计划绑定当前会话与发布。"
         elif name in metadata.TOOLS:
             data, notice = metadata.query(
                 request.app.state, context, actor.project_type, name, args
@@ -454,6 +456,8 @@ def call_tool(request, session, context, actor, rid, params, tool):
             notice = None
             data = evidence.read(request.app.state, context, args)
     except AppError as exc:
+        if name == "validate_sql" and (context.decision or {}).get("reason"):
+            return tool_result(rid, exc.code + " · " + context.decision["reason"], True)
         if name == "sample_table_data":
             return tool_result(rid, exc.code + " · 个人取样不可用", True)
         if exc.code in {"READ_BUDGET_EXCEEDED", "ANCHOR_REQUIRED", "YAML_LINES_FORBIDDEN"}:

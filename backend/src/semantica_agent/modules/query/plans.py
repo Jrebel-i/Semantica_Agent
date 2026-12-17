@@ -19,6 +19,8 @@ from semantica_agent.modules.mcp.models import CliClarification, McpSession
 from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.workspace.models import McpServiceAccount
 
+from . import targets
+from .summary import public_summary
 from .validation import validate
 
 
@@ -186,8 +188,27 @@ def evaluate(state, plan, sql, dialect, context=None):
         from semantica_agent.modules.mcp.evidence import bind
 
         bind(context, release)
-    result, refs = validate(release.manifest, sql, dialect, set(plan.selected_refs))
+    with Session(state.engine) as db:
+        intent = targets.purpose(db, plan)
+    result, refs = validate(
+        release.manifest,
+        sql,
+        dialect,
+        set(plan.selected_refs),
+        physical_scope=intent and intent["physical_scope"],
+    )
     plan.validation = None
+    result.update(
+        request_type=intent["request_type"] if intent else "unknown",
+        target_refs=[r for r in plan.selected_refs if r.startswith("metric:")],
+    )
+    if not intent:
+        result["reason"] = targets.UNKNOWN
+        if not plan.mcp_session:
+            result.update(
+                valid=False, normalized_sql=None, errors=result["errors"] + [targets.UNKNOWN]
+            )
+        return result
     if result["valid"] and _mixes_alternatives(state, plan, release.manifest, refs):
         reason = "本次查询混用了未选择的互斥口径"
         result.update(valid=False, normalized_sql=None, errors=[reason])
@@ -195,6 +216,12 @@ def evaluate(state, plan, sql, dialect, context=None):
     if result["valid"]:
         normalized = result["normalized_sql"]
         plan.validation = dict(
+            **intent,
+            dependency_digest=result["dependency_digest"],
+            target_names=[
+                release.manifest["evidence"][r]["payload"].get("display_name") or r
+                for r in intent["target_refs"]
+            ],
             version=uuid4().hex,
             dialect=dialect,
             sql=normalized,
@@ -229,9 +256,7 @@ def evaluate(state, plan, sql, dialect, context=None):
                 ),
                 result_target="本次会话的个人查询工作区",
             )
-            result["plan_summary"] = {
-                k: v for k, v in plan.validation.items() if k not in ("sql", "checks")
-            }
+            result["plan_summary"] = public_summary(plan.validation)
     return result
 
 
@@ -341,9 +366,13 @@ def recheck(state, plan):
     live = _current_plan(state, plan)
     old = live.validation
     result = evaluate(state, live, old["sql"], old["dialect"])
-    if not live.validation or any(
-        v != live.validation[k] for k, v in old.items() if k not in {"version", "expires_at"}
-    ):
+    if not live.validation and result["errors"]:
+        raise AppError(
+            status_code=409, code="QUERY_TARGET_INVALID", message=" · ".join(result["errors"])
+        )
+    if not live.validation or {
+        k: v for k, v in old.items() if k not in {"version", "expires_at"}
+    } != {k: v for k, v in live.validation.items() if k not in {"version", "expires_at"}}:
         raise stale()
     _current_plan(state, plan)
     return result
@@ -351,6 +380,9 @@ def recheck(state, plan):
 
 def verify_submission(db, settings, plan):
     """Repeat mutable eligibility checks after obtaining the project and plan locks."""
+    intent = targets.purpose(db, plan)
+    if not intent or any(plan.validation.get(k) != value for k, value in intent.items()):
+        raise stale()
     verify_scope(plan, submission_scope(db, settings, plan))
 
 
@@ -369,6 +401,20 @@ def submission_scope(db, settings, plan):
 
 def verify_scope(plan, manifest):
     v = plan.validation
-    result, refs = validate(manifest, v["sql"], v["dialect"], set(plan.selected_refs))
-    if not result["valid"] or result["normalized_sql"] != v["sql"] or refs != v["refs"]:
+    result, refs = validate(
+        manifest,
+        v["sql"],
+        v["dialect"],
+        set(plan.selected_refs),
+        physical_scope=v.get("physical_scope"),
+    )
+    if (
+        not result["valid"]
+        or result["normalized_sql"] != v["sql"]
+        or refs != v["refs"]
+        or v.get("dependency_digest") != result["dependency_digest"]
+        or v["selected_refs"] != plan.selected_refs
+        or v["mapping_commit"] != manifest["c_commit"]
+        or v["batch"] != manifest["b_version"]
+    ):
         raise stale()

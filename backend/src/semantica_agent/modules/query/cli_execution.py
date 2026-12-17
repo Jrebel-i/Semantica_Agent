@@ -93,16 +93,21 @@ def execute(request, pid, args):
     state = request.app.state
     factory = create_session_factory(state.engine)
     identity = _session(request, pid)
-    with factory() as db:
-        plan = _match(db, identity)
+    with factory.begin() as db:
+        plan = _match(db, identity, lock=True)
         check_grant(db, plan)
         v = plan.validation
-        if args["dialect"] != v["dialect"] or digest(args["sql"]) not in {
+        changed = args["dialect"] != v["dialect"] or digest(args["sql"]) not in {
             plan.cli_request["input_digest"],
             v["sha256"],
-        }:
-            raise plans.stale()
-        db.expunge(plan)
+        }
+        if changed:
+            plan.validation = None
+            plan.cli_request = None
+        else:
+            db.expunge(plan)
+    if changed:
+        raise plans.stale()
     plans.recheck(state, plan)
     _, marker = execution.personal(state.engine, state.settings, plan.user_id)
     with factory.begin() as db:
@@ -157,6 +162,8 @@ def execute(request, pid, args):
         m = row.result_manifest
         return dict(
             status="succeeded",
+            request_type=v["request_type"],
+            target_refs=v["target_refs"],
             query_exec_id=key,
             total_rows=row.row_count,
             elapsed_ms=view.elapsed_ms,

@@ -22,7 +22,16 @@ from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import _as_utc, _record_audit, _utc_now
 from semantica_agent.modules.jobs.usecases import SubmitJobInput, submit_job_in_session
 
-from .plans import QueryPlan, evaluation_run, recheck, require_active, stale, web_slot
+from .plans import (
+    QueryPlan,
+    evaluation_run,
+    recheck,
+    require_active,
+    stale,
+    verify_submission,
+    web_slot,
+)
+from .summary import public_summary
 from .web import ValidationResult
 
 
@@ -110,6 +119,8 @@ def analysis_view(row):
 
 
 class QueryExecution(BaseModel):
+    request_type: Literal["business_metric", "physical_check", "unknown"] = "unknown"
+    target_names: list[str] = []
     analysis: QueryAnalysis | None = None
     result: ResultPreview | None = None
     query_exec_id: str
@@ -199,6 +210,8 @@ def _view(settings, row):
         created_at=created,
         row_count=row.row_count,
         elapsed_ms=max(0, int((_as_utc(row.updated_at) - created).total_seconds() * 1000)),
+        request_type=row.validation.get("request_type", "unknown"),
+        target_names=row.validation.get("target_names", []),
         sql=row.validation["sql"],
         dialect=row.validation["dialect"],
     )
@@ -311,14 +324,14 @@ def history(state, actor, sid, mid, pid):
             plan=None, executions=[_view(state.settings, r) for r in db.scalars(_history(plan))]
         )
         v = plan.validation
-        if v and "checks" in v:
+        if v and "checks" in v and v.get("dependency_digest"):
             result.plan = ValidationResult(
                 valid=True,
                 checks=v["checks"],
                 errors=[],
                 normalized_sql=v["sql"],
                 dialect=v["dialect"],
-                plan_summary={k: x for k, x in v.items() if k not in {"checks", "sql"}},
+                plan_summary=public_summary(v),
             )
         return result
 
@@ -327,7 +340,7 @@ def _prior(settings, db, plan, payload):
     rows = list(db.scalars(_history(plan)))
     for row in rows:
         if row.version == payload.version:
-            if row.validation["sha256"] != payload.sha256:
+            if row.validation != plan.validation or row.validation["sha256"] != payload.sha256:
                 raise stale()
             return _view(settings, row)
     for row in rows:
@@ -354,8 +367,7 @@ def confirm(state, actor, sid, mid, pid, payload):
     with factory() as db:
         plan = _owned_plan(db, uid, slot, pid)
         require_permission(actor, "ask:chat", project_id=plan.project_id)
-        if prior := _prior(state.settings, db, plan, payload):
-            return prior
+        _prior(state.settings, db, plan, payload)
         db.expunge(plan)
     recheck(state, plan)
     _, marker = personal(state.engine, state.settings, uid)
@@ -368,6 +380,10 @@ def confirm(state, actor, sid, mid, pid, payload):
 
         db.get(Project, plan.project_id, with_for_update=True)
         live = _owned_plan(db, uid, slot, pid, lock=True)
+        if live.revision != plan.revision or live.validation != plan.validation:
+            raise stale()
+        require_active(db, live)
+        verify_submission(db, state.settings, live)
         if prior := _prior(state.settings, db, live, payload):
             return prior
         return _view(state.settings, enqueue(db, live, marker))

@@ -12,6 +12,7 @@ const sql="SELECT id FROM dw.sales.orders WHERE dt = '2025-01-01' AND os = 'Andr
 const pass={passed:true};
 const summary={version:'v1',sha256:'a'.repeat(64),release_id:'rel1',dialect:'Presto',
   mapping_commit:'c123',batch:'b456',expires_at:Math.floor(Date.now()/1000)+800,
+  request_type:'business_metric',target_names:['销售额'],target_refs:['metric:销售'],dependency_digest:'b'.repeat(64),
   selected_refs:['metric:销售'],refs:['dataset:订单'],preview_limit:20,row_limit:null,
   filters:["os = 'Android'"],time_filters:["dt = '2025-01-01'"],tables:['dw.sales.orders'],partitions:['dt'],result_target:'个人结果文件'};
 const plan={valid:true,normalized_sql:sql,dialect:'Presto',checks:{syntax:pass,catalog_schema:pass,partition_filter:pass},
@@ -59,6 +60,39 @@ afterEach(()=>{
   sessionStorage.clear();
 });
 const inspect=()=>screen.findByRole('button',{name:'核对取数计划'});
+it('starts a separate physical question without overwriting an existing draft',async()=>{
+  const user=await open(()=>response({plan,executions:[]}));
+  await user.click(screen.getByText('另起独立物理核查'));
+  const start=screen.getByRole('button',{name:'填写物理表列'});
+  await user.click(start);
+  expect(screen.getByRole('textbox',{name:'问数草稿'})).toHaveValue('独立物理核查 ');
+  expect(start).toBeDisabled();
+  expect(screen.getByText('销售额')).toBeVisible();
+});
+it('labels an independent physical check on the card, confirmation and result',async()=>{
+  const physical={...summary,request_type:'physical_check',target_names:[],target_refs:[],selected_refs:[]};
+  const notice='仅核对物理数据，未核验业务口径';
+  const user=await open(()=>response({plan:{...plan,plan_summary:physical},executions:[{...exec,version:'prior',request_type:'physical_check'}]}));
+  await user.click(await inspect());
+  const dialog=within(screen.getByRole('dialog'));
+  expect(dialog.getByText(notice)).toBeVisible();
+  expect(dialog.getByText(/个人结果文件/)).toBeVisible();
+  expect(screen.getByText(/取数 prior/)).toHaveTextContent(notice);
+  expect(screen.getByRole('dialog')).not.toHaveTextContent('销售额');
+});
+it.each(['必要例外未落实','上游依赖已禁用','利润率待绑定'])('shows why the turn stopped · %s',async reason=>{
+  await open(()=>response({}),true,{events:[frame(1,'gap.reported',{gap_id:'gap',reason}),frame(2,'run.completed')]});
+  expect(await screen.findByText(reason)).toBeVisible();
+  expect(screen.queryByRole('button',{name:'核对取数计划'})).toBeNull();
+});
+it('reports a live business refusal without suggesting execution may have started',async()=>{
+  const user=await open(path=>path.startsWith('queries?') ? response({plan,executions:[]}) :
+    new Response(JSON.stringify({code:'QUERY_TARGET_INVALID',message:'必要例外未落实',request_id:'test',data:null}),{status:409}));
+  await user.click(await inspect());
+  await user.click(screen.getByRole('button',{name:'确认取数'}));
+  expect(await screen.findByText('必要例外未落实')).toBeVisible();
+  expect(await inspect()).toBeDisabled();
+});
 it('confirms the displayed scope once, polls by GET and preserves the executed SQL',async()=>{
   const writes:unknown[]=[];
   const user=await open((path,body)=>{

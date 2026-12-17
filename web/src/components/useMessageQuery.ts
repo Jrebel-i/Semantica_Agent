@@ -91,6 +91,9 @@ export function useMessageQuery(path:string,projectId:string){
     if(!res) return;
     if(res.ok && res.data?.query_exec_id && res.data.version===version){
       setRows([res.data,...rows]);
+    }else if(res.code==='QUERY_TARGET_INVALID'){
+      setPlan(null);
+      setNotice(res.message);
     }else if(res.code==='QUERY_PLAN_STALE' || res.code==='QUERY_RELEASE_CHANGED'){
       setNotice(planConflict(res.code));
     }else if(res.httpStatus===412){

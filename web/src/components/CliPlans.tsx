@@ -62,7 +62,8 @@ export function CliPlans({projectId,bound}:{projectId:string;bound:boolean}){
       }
       if(plan && isPlan(data,projectId) && data.confirmed && data.plan_id===plan.plan_id &&
         data.sa_id===plan.sa_id && data.sql===plan.sql && data.created_at===plan.created_at &&
-        Object.entries(plan.plan_summary).every(([key,value])=>JSON.stringify(data.plan_summary[key])===JSON.stringify(value))){
+        (Object.keys(plan.plan_summary) as (keyof PlanSummary)[]).every(key=>
+          JSON.stringify(data.plan_summary[key])===JSON.stringify(plan.plan_summary[key]))){
         select(data);
         return setItems(items.map(item=>item===plan?data:item));
       }
@@ -71,6 +72,7 @@ export function CliPlans({projectId,bound}:{projectId:string;bound:boolean}){
     setItems([]);
     if([401,403,404].includes(result.httpStatus)) return setProblem('当前无权访问或计划已移除。');
     if(result.httpStatus===412) return setProblem('请绑定个人只读取数凭据后再试。');
+    if(result.code==='QUERY_TARGET_INVALID') return setProblem(result.message);
     if([409,410,422].includes(result.httpStatus)) return setProblem('计划已失效或状态已变化。请重新加载核对，失效时回到原 CLI 会话重新校验并确认。');
     if(!result.ok) return setProblem('暂时无法确认计划状态，请重新加载核对。');
     setProblem('计划信息异常，请重新加载。');

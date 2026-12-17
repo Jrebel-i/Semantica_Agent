@@ -247,7 +247,7 @@
   },
   {
     "name": "validate_sql",
-    "description": "校验只读语法、同版表列映射与关联粒度、分区过滤，不执行查询",
+    "description": "校验只读语法、同版表列映射与关联粒度、分区过滤。返回 request_type、target_refs 与错误或澄清原因。valid 仅表示检查通过，无 plan_summary 不可确认或执行",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -270,7 +270,7 @@
   },
   {
     "name": "execute_query",
-    "description": "本人工作台确认后，在原会话执行同一只读 SQL 并核验完整结果",
+    "description": "本人工作台确认后，在原会话执行同一只读 SQL 并核验完整结果，返回 request_type 和 target_refs",
     "inputSchema": {
       "type": "object",
       "required": [

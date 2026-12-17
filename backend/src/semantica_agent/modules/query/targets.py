@@ -1,0 +1,121 @@
+"""Execution purpose is derived from authenticated turns, never from SQL or tool flags."""
+
+import json
+import re
+
+from sqlalchemy import select
+
+from semantica_agent.modules.builds.policy import digest
+from semantica_agent.modules.chat.models import ChatRun
+from semantica_agent.modules.mcp.models import McpSession
+
+UNKNOWN = "请先由本人澄清业务指标或另起独立物理核查，当前仅检查 SQL。"
+_IDENTIFIER = r"[A-Za-z_][A-Za-z_0-9]*"
+
+
+def physical_scope(question):
+    match = re.fullmatch(
+        rf"独立物理核查\s+({_IDENTIFIER}\.{_IDENTIFIER}\.{_IDENTIFIER})\s+({_IDENTIFIER}(?:\s*[,，]\s*{_IDENTIFIER})*)",
+        question.strip(),
+    )
+    if match:
+        return dict(table=match[1], columns=sorted(set(re.split(r"\s*[,，]\s*", match[2]))))
+    return None
+
+
+def purpose(db, plan):
+    from .cli_plans import rollback_marker
+
+    targets = sorted(r for r in plan.selected_refs if r.startswith("metric:"))
+    scope = None
+    if plan.mcp_session:
+        ctx = db.get(McpSession, plan.mcp_session)
+        # Search words on an SA connection are not the owner's original question.
+        # Only the workbench can resolve an issued business clarification.
+        if not ctx or not ctx.active_clarification:
+            return None
+        origin = [ctx.sa_id, ctx.active_clarification, (ctx.decision or {}).get("turn_id")]
+    else:
+        run = db.scalar(
+            select(ChatRun).where(
+                ChatRun.session_id == plan.chat_session,
+                ChatRun.message_id == plan.message_id,
+                ChatRun.project_id == plan.project_id,
+                ChatRun.user_id == plan.user_id,
+                ChatRun.release_id == plan.release_id,
+            )
+        )
+        if not run:
+            return None
+        if run.clarification:
+            from semantica_agent.modules.chat.clarifications import selected
+
+            if (
+                not run.clarification.get("selected")
+                or sorted(selected(run.clarification)["selected_refs"]) != plan.selected_refs
+            ):
+                return None
+        elif not run.is_evaluation and not plan.selected_refs:
+            scope = physical_scope(run.content)
+        origin = [run.run_id, run.content, (run.clarification or {}).get("selected")]
+    if not targets and not scope:
+        return None
+    binding = [
+        plan.user_id,
+        plan.project_id,
+        plan.slot,
+        plan.chat_session,
+        plan.message_id,
+        plan.mcp_session,
+        plan.release_id,
+        plan.selected_refs,
+        origin,
+        rollback_marker(db, plan.project_id),
+    ]
+    return dict(
+        request_type="business_metric" if targets else "physical_check",
+        target_refs=targets,
+        physical_scope=scope,
+        origin_digest=digest(json.dumps(binding)),
+    )
+
+
+def refusal(view, refs):
+    messages = []
+    for ref in sorted(refs):
+        if ref in view["quarantine"]:
+            reasons = view["quarantine"][ref]
+            messages.append(f"{ref} 已禁用 · {'、'.join(reasons) or '依赖失效'}")
+        elif ref.startswith("metric:") and ref not in view["evidence"]:
+            pending = any(n["id"] == ref and n["kind"] == "pending_metric" for n in view["graph"])
+            messages.append(ref + (" 待绑定，不能取数" if pending else " 缺少可执行依据"))
+    return "；".join(messages)
+
+
+def dependencies(view, refs):
+    """Include upstream business dependencies even when the formula is flattened."""
+    evidence = view["evidence"]
+    proof = {}
+    todo = list(refs)
+    while todo:
+        ref = todo.pop()
+        if ref in proof:
+            continue
+        item = evidence[ref]
+        if (
+            ref in view["quarantine"]
+            or not item["sql_eligible"]
+            or item["status"] != "valid"
+            or item["batch_id"] != view["b_version"]
+        ):
+            raise ValueError(refusal(view, [ref]) or f"上游依赖失效 · {ref}")
+        data = item["payload"]
+        proof[ref] = [item, view.get("join_proofs", {}).get(ref)]
+        todo.extend(data.get("depends_on_metrics", []))
+        todo.extend(data.get("expression_dependencies", []))
+        todo.extend(
+            r
+            for r in item["sources"]
+            if r.startswith(("metric:", "dataset:", "field:", "binding:", "segment:", "join:"))
+        )
+    return digest(json.dumps(proof, sort_keys=True, ensure_ascii=False))

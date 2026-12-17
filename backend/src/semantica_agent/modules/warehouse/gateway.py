@@ -12,7 +12,7 @@ import math
 import re
 import urllib.error
 import urllib.request
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from typing import Any, Protocol
@@ -461,9 +461,16 @@ class HttpDtbGatewayClient:
         return self._submit(validated_key, sql, env_id, data_source, default_limit)
 
     def submit_personal_query(
-        self, *, agent_key: str, sql: str, env_id: int, data_source: str, default_limit: int
+        self,
+        *,
+        agent_key: str,
+        sql: str,
+        env_id: int,
+        data_source: str,
+        default_limit: int,
+        on_dispatch: Callable[[], None] | None = None,
     ) -> SubmitQueryResult:
-        """Transport a server-validated query authorized by the personal query use case."""
+        """Enter under the worker's authorization lock, release before any network I/O."""
         if not AGENT_KEY_PATTERN.fullmatch(agent_key):
             raise DtbGatewayError(
                 category="auth_error",
@@ -471,6 +478,8 @@ class HttpDtbGatewayClient:
                 message="Invalid personal credential",
                 status_code=412,
             )
+        if on_dispatch is not None:
+            on_dispatch()
         try:
             return self._submit(agent_key, sql, env_id, data_source, default_limit)
         except DtbGatewayError as exc:

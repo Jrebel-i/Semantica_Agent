@@ -1,12 +1,14 @@
 """The three public checks run against one verified, runtime-filtered release."""
 
+from sqlglot import exp
 from sqlglot.errors import SqlglotError
 
 from .grain import check_grain
 from .syntax import analyze, parse_readonly
+from .targets import dependencies, refusal
 
 
-def validate(view, sql, dialect, selected_refs):
+def validate(view, sql, dialect, selected_refs, *, physical_scope=None):
     from .mapping import check_mapping
 
     syntax = dict(passed=False, detail="尚未校验")
@@ -38,6 +40,15 @@ def validate(view, sql, dialect, selected_refs):
         catalog["tables_verified"] = sorted(analysis.tables)
         partition.update(passed=not analysis.partition_errors, partitions_pruned=analysis.pruned)
         errors.extend(analysis.partition_errors)
+        if physical_scope and (
+            analysis.tables != {physical_scope["table"]}
+            or set(analysis.columns.values())
+            != {(physical_scope["table"], c) for c in physical_scope["columns"]}
+            or tree.find(exp.Alias) is not None
+        ):
+            raise ValueError("请仅核查本人指定的物理表列，不得另命名结果")
+        if reason := refusal(view, selected_refs):
+            raise ValueError(reason)
         models = {view["evidence"][r]["payload"]["model"] for r in selected_refs}
         if len(models) > 1:
             raise ValueError("不能混用不同模型的口径")
@@ -48,6 +59,7 @@ def validate(view, sql, dialect, selected_refs):
                 tree, analysis, view, selected_refs, dialect=dialect, joins=refs, hits=hits
             )
         )
+        result["dependency_digest"] = dependencies(view, refs | selected_refs)
         catalog.update(
             passed=True,
             detail=" · ".join(["已核对指定口径与映射", *sorted(hits)])

@@ -44,6 +44,12 @@ def _related(node, links, nodes, ranked, question):
 
 def _read_for_answer(state, ctx, result, decision, trace, authorize):
     hits = result["c_zone_hits"]
+    if decision.execution_notice:
+        hits[:] = [h for h in hits if h["entity_ref"] in decision.selected_refs]
+        result["ambiguity_candidates"] = []
+        for hit in hits:
+            if not hit.get("source_path"):
+                hit["detail"] = hit["description"]
     if not any(hit.get("source_path") for hit in hits) or decision.options or decision.reason:
         return ""
     release, _, question = ctx._choice_search
@@ -254,6 +260,16 @@ def produce(state, req, kind, trace=None):
                 **({"ranked_refs": ctx.ranked_refs} if is_evaluation else {}),
                 **call,
             )
+            from semantica_agent.modules.query.targets import UNKNOWN, physical_scope
+
+            if (
+                kind == "warehouse"
+                and decision.can_generate_sql
+                and not decision.options
+                and not any(r.startswith("metric:") for r in decision.selected_refs or [])
+                and not physical_scope(req.question)
+            ):
+                decision.reason = UNKNOWN
             if (
                 not refs
                 or decision.reason
@@ -299,6 +315,9 @@ def produce(state, req, kind, trace=None):
                 return
             clarifications.scope_answer(result, decision, card)
             error = "RUN_INTERRUPTED"
+            if decision.execution_notice:
+                notice += " " + decision.execution_notice
+                emit("message.delta", delta=decision.execution_notice + "\n")
             context = dict(result, notice=notice)
             if shared_summary:
                 context["shared_summary"] = shared_summary
@@ -324,6 +343,15 @@ def produce(state, req, kind, trace=None):
                     if end:
                         emit("message.delta", delta=pending[:end])
                         pending = pending[end:]
+                elif frame["type"] == "sql" and decision.execution_notice:
+                    # Discard unsolicited SQL. Preserve only the authorized definition.
+                    if pending:
+                        emit("message.delta", delta=pending)
+                    if not length:
+                        for hit in result["c_zone_hits"]:
+                            emit("message.delta", delta=hit["description"])
+                    emit("run.completed")
+                    return
                 elif (
                     frame["type"] == "sql"
                     and kind == "warehouse"
@@ -354,6 +382,16 @@ def produce(state, req, kind, trace=None):
                                 )
                             ):
                                 emit("run.failed", code=JOIN_FANOUT)
+                                return
+                            if not is_evaluation:
+                                emit(
+                                    "message.delta",
+                                    delta="取数已阻断 · "
+                                    + "、".join(plan.selected_refs)
+                                    + " · "
+                                    + "；".join(checked["errors"]),
+                                )
+                                emit("run.completed")
                                 return
                             raise ValueError
                     with factory.begin() as db:

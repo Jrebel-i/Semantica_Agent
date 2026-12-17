@@ -41,7 +41,7 @@ function ChatTurn({turn,warehouse,readOnly,bound,archived}: {turn:Turn} & QueryA
     </details>
     <p className="whitespace-pre-wrap text-[15px] leading-7">{turn.answer}</p>
     {turn.gapId && <p role="status">已登记知识缺口 {turn.gapId}</p>}
-    {turn.gapReason && <p>{turn.gapReason}</p>}
+    {turn.gapReason && <p role="alert" className="break-words font-medium">{turn.gapReason}</p>}
     {warehouse && turn.status==='completed' && turn.sql && !turn.is_evaluation && !turn.gapId && !turn.awaitingClarification &&
       <QueryCard archived={archived} messageId={turn.message_id} source={turn.sql} release={turn.release} bound={bound} readOnly={readOnly}/>}
     {turn.status==='running' && <p role="status">正在生成…</p>}

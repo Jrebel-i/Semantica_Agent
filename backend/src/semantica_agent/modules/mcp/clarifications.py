@@ -117,6 +117,7 @@ def remember(state, ctx, result, kind, query):
         can_generate_sql=decision.can_generate_sql and not decision.reason,
         question=decision.question,
         blocked=bool(decision.reason),
+        reason=decision.reason or decision.execution_notice,
     )
     # A -> B -> A must require a new confirmation even when A's evidence is identical.
     if current != {k: v for k, v in previous.items() if k != "turn_id"}:
@@ -128,7 +129,7 @@ def remember(state, ctx, result, kind, query):
             "请以这些 key 和 evidence_ref 调用 request_clarification，等待本人选择。"
             + json.dumps(ids, ensure_ascii=False)
         )
-    return decision.reason or ""
+    return decision.reason or decision.execution_notice or ""
 
 
 def _verify_sources(state, ctx, options):

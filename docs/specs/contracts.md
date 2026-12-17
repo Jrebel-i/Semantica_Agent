@@ -52,7 +52,18 @@ S17.8 采用 0003 对 ADR 0002 第 5 条的输出调整。`search_knowledge.c_zo
 
 Web 从命中项沿已登记的指标及专题引用按需精读，每次重验授权、固定发布与剩余额度，同一轮去重。历史引用按结构化依赖、实时物理变化、关联证明和撤回状态收紧详情，内部依赖不进入 SSE。冻结策略取固定版与当前版的交集，不改写签名清单。旧专题引用缺少锚点时，成功工单只记录专题标识。
 
-S17.5 的证据事件与固定发布回读见下文。S17.9–10 计划目的区分业务指标、本人明确的独立物理核查和待澄清。服务端固定身份、项目、会话、SA、发布、目标引用、依赖摘要、SQL 摘要、方言和计划版本。待澄清不能执行，目的声明与执行确认分开，变化、过期或撤权使确认失效。
+S17.5 的证据事件与固定发布回读见下文。
+
+### S17.9 查询目的与本人确认
+
+- `business_metric` 由 S10 在本轮原问题、同版可见证据和本人澄清结果中确定。目标必须包含指标，维度、切片、表名、可读路径或 SQL 本身均不足以取得执行资格。显示名与同义词匹配、同名分组统一按 `casefold()` 比较，候选显示保留原文。Web 和 CLI 有同名歧义时须先澄清。
+- `can_generate_sql=false` 表示本轮不可取数。已发布待绑定指标按原授权精读业务公式，只有业务冲突或必要例外未落实的禁用指标只展示同版获准的定义和引用，不恢复原始映射读取权。执行限制用 `execution_notice` 传递，在对话正文及 MCP 提示中展示。能解释的请求不因取数限制登记知识缺口。
+- `physical_check` 仅接受有 `ask:chat` 权限的本人在数仓工作台另发完整问题 `独立物理核查 catalog.schema.table 列名,列名`。仅限该表和列集合，列包含筛选与分区列，输出不得另起别名。沿用三重校验、同版映射与个人凭据。编辑原业务 SQL 无法更换目的。确认页和结果显示「仅核对物理数据，未核验业务口径」。物理 CSV 和 XLSX 首行为此提示，JSON 为 `{notice, rows}`，业务导出保持原格式。
+- MCP 保持十项工具及输入不变。`validate_sql` 的 `valid` 仅表示检查结果，另返回 `request_type`、`target_refs` 和 `errors`。无本人目的依据时返回 `unknown` 和 `reason`，不含 `plan_summary`。SA 搜索不能代替本人声明。CLI 本人可在工作台解决服务端签发的业务歧义，按选定指标重验，再确认版本。CLI 独立物理目的确认归 S17.10。`execute_query` 成功回执包含 `request_type` 和 `target_refs`。
+- Web `sql.validated`、重验、历史回放、MCP 校验与 CLI 确认列表共用 [PlanSummary](../../backend/src/semantica_agent/modules/query/summary.py) 的公开字段允许列表。`plan_summary` 仅含 `request_type`、`target_refs`、`target_names`、`dependency_digest`、`origin_digest`、`physical_scope`、`version`、`sha256`、`dialect`、`release_id`、`mapping_commit`、`batch`、`selected_refs`、`refs`、`preview_limit`、`expires_at`、`time_filters`、`filters`、`row_limit`、`tables`、`partitions` 和 `result_target`。`physical_scope` 为 `null` 或仅含 `table`、`columns` 的对象。两类查询的 `result_target` 均为「本次会话的个人查询工作区」，物理提示根据 `request_type` 单独展示。内部 `manifest` 与将来新增的内部字段不进入摘要。
+- 依赖摘要覆盖同版证据、递归业务与表达式依赖、映射及关联证明。来源摘要绑定用户、项目、会话、消息或 SA、问题或澄清、发布与回滚记录。普通 Web 重验要求原 `ChatRun` 的项目、用户、会话、消息、发布均匹配且已完成，并保有原 `sql.validated` 事件。缺失时不签发新摘要。服务端持有规范 SQL 和完整计划。执行记录按本次版本返回目的和指标名，旧记录目的为 `unknown`。
+- Worker 在持久化提交意图前检查剩余租期，进入网关方法时仍持有最终判权事务的锁。网关在网络 I/O 前同步释放事务。进入网关前已生效的禁用、撤权或发布切换阻断提交。确认没有提交的短租约失败记为 `QUERY_LEASE_END`。网关返回后、轮询、下载及结果发布前均按原确认版本复核。请求在途期间资格失效时不放行结果，已发出的请求无法撤回。
+- 提交编辑或重验即废止旧确认，失败也不恢复。本人确认、同版重放及实际提交前重验权限、发布、目标、依赖和实时禁用。失效返回 `QUERY_PLAN_STALE`、`QUERY_RELEASE_CHANGED` 或带具体原因的 `QUERY_TARGET_INVALID`。无新绑定字段的旧计划不可确认。
 
 ### S17.2 作用域和执行证据 · #121
 

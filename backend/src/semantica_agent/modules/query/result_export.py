@@ -20,6 +20,8 @@ from semantica_agent.modules.projects.models import Project
 from . import execution, result_store
 from .execution import Execution, ResultCleanup, schedule_removal
 
+PHYSICAL_NOTICE = "仅核对物理数据，未核验业务口径"
+
 router = APIRouter(prefix="/api/v1/chat/queries", tags=["chat"])
 MIME = {
     "csv": "text/csv",
@@ -47,7 +49,7 @@ def _authorize(db, actor, key, pid, stage, outcome):
     ):
         raise result_store.invalid()
     execution.audit(db, row, stage, outcome)
-    return row.result_manifest
+    return row.result_manifest, row.validation.get("request_type") == "physical_check"
 
 
 def quarantine(factory, query_exec_id, manifest):
@@ -73,10 +75,10 @@ def _limit():
     )
 
 
-def _excel(out, columns, file):
+def _excel(out, columns, file, physical):
     import xlsxwriter
 
-    if file.metadata.num_rows >= 1048576 or len(columns) > 16384:
+    if file.metadata.num_rows + int(physical) >= 1048576 or len(columns) > 16384:
         raise _limit()
     with xlsxwriter.Workbook(
         out, {"constant_memory": True, "strings_to_formulas": False, "strings_to_urls": False}
@@ -88,12 +90,14 @@ def _excel(out, columns, file):
                 if value is not None and sheet.write_string(index, pos, str(value)) != 0:
                     raise _limit()
 
-        write(0, columns)
-        for index, row in enumerate(_rows(file), 1):
+        if physical:
+            sheet.write_string(0, 0, PHYSICAL_NOTICE)
+        write(int(physical), columns)
+        for index, row in enumerate(_rows(file), 1 + int(physical)):
             write(index, (row[c] for c in columns))
 
 
-def _convert(out, fmt, source, manifest):
+def _convert(out, fmt, source, manifest, physical):
     import pyarrow.parquet as pq
 
     with pq.ParquetFile(source) as file:
@@ -101,21 +105,25 @@ def _convert(out, fmt, source, manifest):
         if file.metadata.num_rows != manifest["rows"] or file.schema_arrow.names != columns:
             raise result_store.invalid()
         if fmt == "xlsx":
-            _excel(out, columns, file)
+            _excel(out, columns, file, physical)
         elif fmt == "csv":
             text = TextIOWrapper(out, encoding="utf-8-sig", newline="")
             writer = csv.writer(text)
+            if physical:
+                writer.writerow([PHYSICAL_NOTICE])
             writer.writerow(map(result_store.csv_cell, columns))
             for row in _rows(file):
                 writer.writerow(result_store.csv_cell(row[c]) for c in columns)
             text.detach()
         else:
+            if physical:
+                out.write(('{"notice":"' + PHYSICAL_NOTICE + '","rows":').encode())
             out.write(b"[")
             for i, row in enumerate(_rows(file)):
                 if i:
                     out.write(b",")
                 out.write(json.dumps(result_store.as_text(row), ensure_ascii=False).encode())
-            out.write(b"]")
+            out.write(b"]}" if physical else b"]")
 
 
 def _chunks(out):
@@ -143,14 +151,14 @@ def export_query(
             return _authorize(db, actor, query_exec_id, pid, stage, outcome)
 
     try:
-        manifest = authorize("export", "authorized")
+        manifest, physical = authorize("export", "authorized")
         out = TemporaryFile()
         try:
             try:
                 with result_store.verified_file(
                     state.settings, query_exec_id, manifest, "parquet"
                 ) as stream:
-                    _convert(out, format, stream, manifest)
+                    _convert(out, format, stream, manifest, physical)
             except (AppError, FileNotFoundError, ValueError) as exc:
                 if isinstance(exc, AppError) and exc.code != "QUERY_RESULT_INVALID":
                     raise
@@ -158,7 +166,7 @@ def export_query(
                 raise result_store.invalid() from exc
             length = out.tell()
             digest = result_store.checksum(out)
-            if authorize("export_" + format, "prepared") != manifest:
+            if authorize("export_" + format, "prepared") != (manifest, physical):
                 raise result_store.invalid()
             return StreamingResponse(
                 _chunks(out),

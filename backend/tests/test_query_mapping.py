@@ -139,28 +139,40 @@ def test_selected_segment_and_roles_apply_without_client_claims(warehouse, monke
         check(roles, group, NET, "binding:air__departure")
 
 
-def test_derived_metric_needs_exact_dependencies_and_null_semantics(release):
-    ratio = "metric:air__refund_ticket_ratio"
-    expression = "ROUND(100.0*SUM(refund_ticket_cnt)/NULLIF(SUM(issue_ticket_cnt),0),2)"
-    query = f"SELECT {expression} FROM {SALES} WHERE {PERIOD}"
+def test_derived_metric_needs_exact_dependencies_and_null_semantics(warehouse):
+    from native_adp_helpers import MODEL, commit_adp
+    from native_search_helpers import SALES as table
+    from test_join_proofs import release as publish
+    from test_native_scoped_metrics import CONCEPT, GMV, derived, extension, files, prepare_tables
+
+    prepare_tables(warehouse, routes=True)
+    docs = derived()
+    model = docs[MODEL]
+    ds = model["datasets"][0]
+    ds["fields"].append(dict(name="day_num", expression={"sql": "day_num"}))
+    for metric in ds["metrics"]:
+        extension(metric)["required_filters"] = ["day_num BETWEEN :start_day AND :end_day"]
+    for metric in ds["metrics"] + model["metrics"]:
+        extension(metric)["supported_dimensions"] = [CONCEPT]
+    commit_adp(warehouse[0], files(docs))
+    release = publish(warehouse)().manifest
+    ratio = "metric:air__rate"
+    expression = "ROUND((SUM(paid_cny)-SUM(cost_cny))/NULLIF(SUM(paid_cny),0),2)"
+    query = f"SELECT {expression} FROM {table} WHERE {PERIOD}"
     for dialect in ("Presto", "Doris"):
-        assert {
-            ratio,
-            "metric:air__refund_ticket_cnt",
-            "metric:air__raw_issue_ticket_cnt",
-        } <= check(release, query, ratio, dialect=dialect)
+        assert {ratio, GMV, "metric:air__profit"} <= check(release, query, ratio, dialect=dialect)
     for invalid in [
-        query.replace("issue_ticket_cnt", "refund_ticket_cnt"),
-        query.replace("NULLIF(SUM(issue_ticket_cnt),0)", "SUM(issue_ticket_cnt)"),
+        query.replace("cost_cny", "paid_cny"),
+        query.replace("NULLIF(SUM(paid_cny),0)", "SUM(paid_cny)"),
         query.split(" WHERE")[0],
     ]:
         with pytest.raises(ValueError):
             check(release, invalid, ratio)
-    grouped = query.replace("SELECT ", "SELECT main_carrier, ") + " GROUP BY main_carrier"
-    assert "binding:air__sales_main" in check(release, grouped, ratio)
+    grouped = query.replace("SELECT ", "SELECT order_no, ") + " GROUP BY order_no"
+    assert any(ref.startswith("binding:") for ref in check(release, grouped, ratio))
     with pytest.raises(ValueError):
-        check(release, grouped.replace("main_carrier", "os_type"), ratio)
-    release["quarantine"]["metric:air__raw_issue_ticket_cnt"] = ["已隔离"]
+        check(release, grouped.replace("order_no", "client_os"), ratio)
+    release["quarantine"][GMV] = ["已隔离"]
     with pytest.raises(ValueError):
         check(release, query, ratio)
 

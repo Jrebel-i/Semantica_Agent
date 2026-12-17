@@ -2,17 +2,20 @@ import type {components} from '../api/schema.generated';
 
 export type Validation=components['schemas']['ValidationResult'];
 export type Execution=components['schemas']['QueryExecution'];
-export type PlanSummary={
-  version:string; sha256:string; dialect:'Doris'|'Presto'; release_id:string;
-  mapping_commit:string|null; batch:string|null; expires_at:number;
-  selected_refs:string[]; refs:string[]; preview_limit:20; filters:string[];
-  time_filters:string[]; row_limit:number|null; tables:string[]; partitions:string[]; result_target:string;
-};
+export type PlanSummary=components['schemas']['PlanSummary'];
 export type Plan={sql:string; summary:PlanSummary};
 
 export function isPlanSummary(value:unknown):value is PlanSummary {
   if(!value || typeof value!=='object') return false;
   const v=value as Record<string,unknown>;
+  if(!Array.isArray(v.target_refs) || !Array.isArray(v.target_names) || !Array.isArray(v.selected_refs) ||
+    v.target_names.length!==v.target_refs.length || !v.target_names.every(x=>typeof x==='string' && x.trim()) ||
+    typeof v.dependency_digest!=='string' || !/^[a-f0-9]{64}$/.test(v.dependency_digest)) return false;
+  const selected=v.selected_refs;
+  if(v.request_type==='physical_check'){
+    if(v.target_refs.length || selected.length) return false;
+  }else if(v.request_type!=='business_metric' || !v.target_refs.length ||
+    !v.target_refs.every(r=>typeof r==='string' && r.startsWith('metric:') && selected.includes(r))) return false;
   return (v.dialect==='Presto' || v.dialect==='Doris') && v.preview_limit===20 &&
     typeof v.sha256==='string' && /^[a-f0-9]{64}$/.test(v.sha256) &&
     ['version','release_id','result_target'].every(k=>typeof v[k]==='string' && v[k].trim()) &&

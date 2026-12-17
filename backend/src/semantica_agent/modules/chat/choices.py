@@ -6,12 +6,14 @@ from datetime import UTC, datetime
 
 from semantica_agent.modules.mcp import evidence
 from semantica_agent.modules.query.mapping import Mapping
+from semantica_agent.modules.query.targets import UNKNOWN, physical_scope, refusal
 from semantica_agent.modules.retrieval.catalog import _active
 
 
 @dataclass
 class Decision:
     reason: str | None = None
+    execution_notice: str | None = None
     options: list[dict] = field(default_factory=list)
     question: str = ""
     selected_refs: list[str] | None = None
@@ -50,7 +52,7 @@ def _document_choices(ctx, result, view, query):
             and mention["mention_role"] == "primary_def"
             and _active(mention, today)
         ):
-            groups[term].setdefault(scope, mention)
+            groups[term.casefold()].setdefault(scope, mention)
     conflicts = [(term, rows) for term, rows in groups.items() if len(rows) > 1]
     if not conflicts:
         return Decision(can_generate_sql=False)
@@ -125,26 +127,30 @@ def _unbound(ctx, result, release, query):
         "明细",
     )
     if any(word in query.casefold() for word in requests):
-        return Decision(
-            reason="当前发布缺少可验证的取数口径绑定，不能生成 SQL。", can_generate_sql=False
-        )
+        return Decision(reason=UNKNOWN, can_generate_sql=False)
     if release.a_recall_enabled and result["a_zone_chunks"]:
         return _document_choices(ctx, result, release.manifest, query)
     return Decision(can_generate_sql=False)
 
 
 def assess(state, ctx, result, kind, question):
-    if not any(
-        result[k] for k in ("a_zone_chunks", "c_zone_hits", "b_zone_tables", "ambiguity_candidates")
-    ):
-        return Decision(reason="当前发布缺少可核验证据，不能生成 SQL。", can_generate_sql=False)
     if not hasattr(ctx, "_choice_search"):
+        if not any(
+            result[k]
+            for k in ("a_zone_chunks", "c_zone_hits", "b_zone_tables", "ambiguity_candidates")
+        ):
+            return Decision(reason="当前发布缺少可核验证据，不能生成 SQL。", can_generate_sql=False)
         return Decision(reason="没有可核验的发布依据，已停止生成 SQL。", can_generate_sql=False)
     release, zones, query = ctx._choice_search
     evidence.bind(ctx, release)
     view = release.manifest
     if query != question.strip() or view["policy"]["project_type"] != kind:
         raise evidence.unavailable()
+    if kind == "warehouse" and (scope := physical_scope(query)):
+        # Only ChatRun.content can authorize a physical scope in S09.
+        if "B" in zones and any(t["table_fqn"] == scope["table"] for t in result["b_zone_tables"]):
+            return Decision()
+        return Decision(reason="无法核验所请求的物理表列。", can_generate_sql=False)
     if "C" in zones and (blocked := _quarantine(result, view, query)):
         return blocked
     if "C" in zones:
@@ -152,12 +158,23 @@ def assess(state, ctx, result, kind, question):
             node
             for node in view["graph"]
             if node["kind"] == "pending_metric"
-            and (node["id"] in query or node["payload"]["display_name"] in query)
+            and (
+                node["id"] in query
+                or node["payload"]["display_name"].casefold() in query.casefold()
+            )
         ]
         if pending:
             node = max(pending, key=lambda n: (n["id"] in query, len(n["payload"]["display_name"])))
             _cite(ctx, result, node["id"], node)
-            return Decision(can_generate_sql=False)
+            return Decision(
+                selected_refs=[node["id"]],
+                execution_notice=f"“{node['payload']['display_name']}”待绑定，不能取数。",
+                can_generate_sql=False,
+            )
+    if not any(
+        result[k] for k in ("a_zone_chunks", "c_zone_hits", "b_zone_tables", "ambiguity_candidates")
+    ):
+        return Decision(reason="当前发布缺少可核验证据，请澄清指标或表列。", can_generate_sql=False)
     groups = result["ambiguity_candidates"]
     if len(groups) > 1 or any(not 2 <= len(g["candidates"]) <= 5 for g in groups):
         return Decision(reason="存在多组或过多同名口径，请先限定业务范围。", can_generate_sql=False)
@@ -191,12 +208,9 @@ def assess(state, ctx, result, kind, question):
     nodes = mapping.nodes
     matched = evidence.matched_entities(query, nodes)
     if not matched:
-        # A bare, visible physical table has its own S09 plan path. A table mentioned
-        # inside a business question cannot supply the missing business definition.
-        for table in result["b_zone_tables"]:
-            name = table["table_fqn"]
-            if query == name and mapping.datasets.get(name):
-                return Decision()
+        # A table search can request static diagnostics only.
+        if any(query == t["table_fqn"] for t in result["b_zone_tables"]):
+            return Decision()
         return _unbound(ctx, result, release, query)
     # A valid dimension does not establish the requested business definition.
     if "A" in zones and release.a_recall_enabled:
@@ -220,6 +234,14 @@ def assess(state, ctx, result, kind, question):
         )
     bindings = _bindings(mapping, view, query, matched)
     disputed = {c["entity_ref"] for group in groups for c in group["candidates"]}
+    # Incomplete ambiguity evidence must never turn same-name metrics into a
+    # multi-metric selection, even if one candidate was omitted upstream.
+    meanings = defaultdict(set)
+    for ref, term in matched.items():
+        if ref.startswith("metric:"):
+            meanings[term.casefold()].add(ref)
+    if any(len(refs) > 1 and not refs <= disputed for refs in meanings.values()):
+        return Decision(reason="同名指标候选不完整，请先澄清适用范围。", can_generate_sql=False)
     selected = set()
     for ref in matched:
         _cite(ctx, result, ref, nodes[ref])
@@ -323,13 +345,16 @@ def _include_physical(ctx, result, mapping, selected, zones):
 
 
 def _quarantine(result, view, query):
-    for ref, reasons in view["quarantine"].items():
+    for ref in view["quarantine"]:
         item = view["evidence"].get(ref)
-        if not item or not ref.startswith(("metric:", "segment:")):
+        if item and ref.startswith(("metric:", "segment:")):
+            payload = item["payload"]
+        else:
             continue
-        payload = item["payload"]
         name = payload.get("display_name") or ref
-        if ref not in query and not evidence.matching_term(query, name, payload):
+        if ref.casefold() not in query.casefold() and not evidence.matching_term(
+            query, name, payload
+        ):
             continue
         if not any(hit["entity_ref"] == ref for hit in result["c_zone_hits"]):
             result["c_zone_hits"].append(
@@ -342,7 +367,17 @@ def _quarantine(result, view, query):
                     rerank_score=0.0,
                 )
             )
-        reason = (
-            "依赖字段缺失" if any("缺列" in r for r in reasons) else "依赖映射未通过当前发布校验"
-        )
-        return Decision(reason=f"“{name}”因{reason}已隔离，不能生成 SQL。", can_generate_sql=False)
+        notice = f"“{name}”{refusal(view, [ref])}，已隔离，不能生成 SQL。"
+        # Quarantined assets have no read grant. Only the approved public meaning
+        # is available, without the disabled expression or its physical mapping.
+        from semantica_agent.modules.builds.impacts import LABELS
+
+        reasons = set(view["quarantine"][ref])
+        if (
+            ref.startswith("metric:")
+            and payload.get("description")
+            and reasons
+            and reasons <= {LABELS["business_conflict"], LABELS["missing_exception"]}
+        ):
+            return Decision(selected_refs=[ref], execution_notice=notice, can_generate_sql=False)
+        return Decision(selected_refs=[ref], reason=notice, can_generate_sql=False)

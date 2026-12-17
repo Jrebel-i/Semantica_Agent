@@ -116,29 +116,16 @@ def test_cannot_resume_cancelled_or_wrong_scope(paused):
 
 
 def test_published_choices_limit_sql_and_quarantine_wins(warehouse):
-    from test_agent_runners_and_probes import DIGEST_PI_V1, FakeRunnerVerifier, runner_catalog
+    from native_query_helpers import GMV, OTHER, QUESTION, ambiguous, chat_path, sql
     from test_build_diff import _next
-    from test_build_sources import prepare_warehouse
-    from test_chat_runs import API, KB, Pi
-    from test_join_proofs import release
-    from test_personal_model_pool import RUNNERS, SYNC, PersonalGateway, bind
-    from test_query_mapping import PERIOD, SALES
 
     from semantica_agent.modules.query.plans import QueryPlan
 
     client, gateway, factory, _ = warehouse
     state = client.app.state
-    state.settings.chat_sandbox = runner_catalog()
-    state.agent_runner_verifier = FakeRunnerVerifier()
-    state.personal_model_gateway = PersonalGateway()
-    data(client.get(RUNNERS))
-    data(client.post(RUNNERS + "/pi/verify", json={"candidate_image_digest": DIGEST_PI_V1}))
-    bind(client)
-    data(client.post(SYNC))
-    prepare_warehouse(warehouse)
-    release(warehouse)
-    state.chat_sandbox = Pi()
-    fields = ["plating_carrier", "main_carrier"]
+    path = chat_path(client)
+    ambiguous(warehouse)
+    fields = [GMV, OTHER]
     seen = []
 
     def stream(req):
@@ -146,24 +133,22 @@ def test_published_choices_limit_sql_and_quarantine_wins(warehouse):
         context = yield {"type": "search"}
         seen.append(context)
         field = fields[len(seen) - 1]
-        assert context["selected_meaning"]["evidence_ref"] == "concept:air__" + field
+        assert context["selected_meaning"]["evidence_ref"] == field
         assert not context["ambiguity_candidates"]
         yield {
             "type": "sql",
-            "sql": f"SELECT {field},ROUND(SUM(net_sales_amt),2) FROM {SALES} "
-            f"WHERE {PERIOD} AND os_type='android' GROUP BY {field}",
+            "sql": sql(field),
         }
         yield {"type": "completed"}
 
     state.chat_sandbox.stream = stream
-    path = API + "/" + data(client.post(API, json=dict(KB, project_id="proj_dw")))["session_id"]
     for index, field in enumerate(fields):
         response = client.post(
             path + "/messages",
             json=dict(
                 BODY,
                 client_request_id=str(index),
-                content="按承运人统计上月安卓端净销售额",
+                content=QUESTION,
                 dialect="Doris",
             ),
         )
@@ -179,11 +164,7 @@ def test_published_choices_limit_sql_and_quarantine_wins(warehouse):
         assert "sql.validated" in response.text and "run.completed" in response.text, response.text[
             -500:
         ]
-        both = "plating_carrier,main_carrier"
-        mixed = (
-            f"SELECT {both},ROUND(SUM(net_sales_amt),2) FROM {SALES} "
-            f"WHERE {PERIOD} AND os_type='android' GROUP BY {both}"
-        )
+        mixed = sql(fields[1 - index])
         edit = path + "/messages/" + frame["message_id"] + "/revalidate-sql"
         assert client.post(edit, json=dict(dialect="Doris", sql=mixed)).status_code == 422
         assert (
@@ -200,15 +181,13 @@ def test_published_choices_limit_sql_and_quarantine_wins(warehouse):
     assert (
         "出票" in rows[0]["resolved_clarification"] and "主飞" in rows[1]["resolved_clarification"]
     )
-    next(row for row in gateway.tables_rows if row["column_name"] == "refund_ticket_cnt")[
-        "column_name"
-    ] = "refund_new"
+    next(row for row in gateway.tables_rows if row["column_name"] == "paid_cny")["column_name"] = (
+        "refund_new"
+    )
     _next(warehouse)
     response = client.post(
         path + "/messages",
-        json=dict(
-            BODY, client_request_id="isolation", content="按承运人统计上月净出票量", dialect="Doris"
-        ),
+        json=dict(BODY, client_request_id="isolation", content=QUESTION, dialect="Doris"),
     )
     assert "gap.reported" in response.text and "隔离" in events(response)[-2]["reason"], (
         response.text[-600:]

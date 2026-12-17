@@ -84,7 +84,21 @@ def visible_events(db, run, events, cache=None, *, settings):
 
     if cache is None:
         cache = {}
+    from pydantic import ValidationError
+
+    from ..query.summary import public_summary
+
     for event in events:
+        if event.event == "sql.validated":
+            event.data = dict(event.data)
+            raw = event.data.pop("plan_summary", None)
+            if isinstance(raw, dict):
+                try:
+                    event.data["plan_summary"] = public_summary(raw)
+                except ValidationError:
+                    event.data["ready_to_execute"] = False
+            else:
+                event.data["ready_to_execute"] = False
         citations = event.data.get("citations")
         if not citations:
             continue

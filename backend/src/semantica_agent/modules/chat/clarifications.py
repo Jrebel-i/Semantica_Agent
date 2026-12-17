@@ -282,8 +282,14 @@ def scope_answer(result, decision, card):
                 raise conflict()
         result["similar_tickets"] = []
         result["ambiguity_candidates"] = []
-        decision.selected_refs = item["selected_refs"]
+        decision.selected_refs = list(item["selected_refs"])
         decision.can_generate_sql = item["can_generate_sql"]
+        if (
+            item["evidence_ref"].startswith("metric:")
+            and item["evidence_ref"] not in decision.selected_refs
+            and decision.can_generate_sql
+        ):
+            raise conflict()
     if decision.selected_refs is not None:
         result["c_zone_hits"] = [
             h
@@ -291,6 +297,12 @@ def scope_answer(result, decision, card):
             if h["entity_ref"] in decision.selected_refs
             or h["entity_ref"] in allowed_sources
             or (not card and (h["entity_kind"] == "concept" or h.get("detail")))
+        ]
+    if decision.execution_notice:
+        result["similar_tickets"] = []
+        result["ambiguity_candidates"] = []
+        result["c_zone_hits"] = [
+            h for h in result["c_zone_hits"] if h["entity_ref"] in decision.selected_refs
         ]
     if not decision.can_generate_sql:
         result["b_zone_tables"] = []

@@ -18,48 +18,33 @@ def card(warehouse):
 
 
 def make_card(warehouse):
-    from test_agent_runners_and_probes import DIGEST_PI_V1, FakeRunnerVerifier, runner_catalog
-    from test_build_sources import prepare_warehouse
-    from test_chat_runs import API, KB, Pi
-    from test_join_proofs import release
-    from test_personal_model_pool import RUNNERS, SYNC, PersonalGateway, bind
-    from test_query_mapping import PERIOD, SALES
+    from native_query_helpers import GMV, OTHER, QUESTION, ambiguous, chat_path, sql
 
-    client, gateway, factory, _ = warehouse
+    client, _, factory, _ = warehouse
+    path = chat_path(client)
     state = client.app.state
-    state.settings.chat_sandbox = runner_catalog()
-    state.agent_runner_verifier = FakeRunnerVerifier()
-    state.personal_model_gateway = PersonalGateway()
-    data(client.get(RUNNERS))
-    data(client.post(RUNNERS + "/pi/verify", json={"candidate_image_digest": DIGEST_PI_V1}))
-    bind(client)
-    data(client.post(SYNC))
-    prepare_warehouse(warehouse)
-    release(warehouse)
-    state.chat_sandbox = Pi()
-    fields = ["plating_carrier", "main_carrier"]
+    ambiguous(warehouse)
+    fields = [GMV, OTHER]
     field = fields[0]
 
     def stream(req):
         yield {"type": "ready"}
         context = yield {"type": "search"}
-        assert context["selected_meaning"]["evidence_ref"] == "concept:air__" + field
+        assert context["selected_meaning"]["evidence_ref"] == field
         assert not context["ambiguity_candidates"]
         yield {
             "type": "sql",
-            "sql": f"SELECT {field},ROUND(SUM(net_sales_amt),2) FROM {SALES} "
-            f"WHERE {PERIOD} AND os_type='android' GROUP BY {field}",
+            "sql": sql(field),
         }
         yield {"type": "completed"}
 
     state.chat_sandbox.stream = stream
-    path = API + "/" + data(client.post(API, json=dict(KB, project_id="proj_dw")))["session_id"]
     response = client.post(
         path + "/messages",
         json=dict(
             BODY,
             client_request_id="query-card",
-            content="按承运人统计上月安卓端净销售额",
+            content=QUESTION,
             dialect="Doris",
         ),
     )
@@ -138,7 +123,7 @@ def test_edit_losing_android_revokes_old_confirmation(card):
     summary = event["plan_summary"]
     import re
 
-    sql = re.sub(r"(?i) AND [`]?os_type[`]?\s*=\s*'android'", "", event["sql"])
+    sql = re.sub(r"(?i) AND [`]?client_os[`]?\s*=\s*'android'", "", event["sql"])
     assert "android" not in sql
     assert (
         client.post(base + "/revalidate-sql", json=dict(sql=sql, dialect="Doris")).status_code
@@ -196,11 +181,11 @@ def test_after_confirmation_changes_stop_before_gateway(card, monkeypatch, chang
                 for node in view.manifest["graph"]:
                     if node["kind"] == "table":
                         table = node["payload"]
-                        table["columns"] = [
-                            c for c in table["columns"] if c["name"] != "net_sales_amt"
-                        ]
+                        table["columns"] = [c for c in table["columns"] if c["name"] != "paid_cny"]
             elif change == "disabled":
-                view.manifest["evidence"]["field:sales.net_amount"]["sql_eligible"] = False
+                view.manifest["evidence"]["field:air_order.orders.pay_amount"]["sql_eligible"] = (
+                    False
+                )
             else:
                 view.manifest["c_commit"] = "new-mapping"
             return view
@@ -361,7 +346,7 @@ def test_dispatch_and_lock_time_disable(card, monkeypatch):
             db.add(
                 RuntimeDisable(
                     project_id=plan.project_id,
-                    ref="field:sales.net_amount",
+                    ref="field:air_order.orders.pay_amount",
                     reasons='["已禁用"]',
                     source_job_id=src.job_id,
                 )

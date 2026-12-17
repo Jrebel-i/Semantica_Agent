@@ -75,9 +75,14 @@ def search(state, actor, context, args):
     zones = sorted(allowed.intersection(args.get("zones", allowed)))
     shared = (state.engine, state.settings, context.project_id)
     hits = []
+    from semantica_agent.modules.query.targets import physical_scope
+
+    physical = physical_scope(query) if actor.project_type == "warehouse" else None
+    if physical:
+        zones = [z for z in zones if z == "B"]
     if zones:
         request = DebugSearch(
-            query=query,
+            query=physical["table"] if physical else query,
             zones=zones,
             channels=["exact", "lexical", "vector", "c_graph", "dim_values"],
             release_id=context.release_id,
@@ -221,9 +226,9 @@ def matched_entities(query, nodes):
             continue
         payload = node["payload"]
         name = payload.get("display_name") or node.get("name") or ref
-        term = ref if ref in query else matching_term(query, name, payload)
+        term = ref if ref.casefold() in query.casefold() else matching_term(query, name, payload)
         if term:
-            matches[ref] = term
+            matches[ref] = term.casefold()
     # A specified name (e.g. 出票承运人) takes precedence over a shared suffix.
     terms = set(matches.values())
     matches = {
@@ -290,8 +295,9 @@ def ambiguities(query, nodes, evidence, warehouse):
                         item["display_name"] += f"（{role}）"
                     if column := evidence.get(binding["id"], {}).get("column"):
                         item["column"] = column
-                if len(choices[term]) < 20 and item not in choices[term]:
-                    choices[term].append(item)
+                group = choices[term.casefold()]
+                if len(group) < 20 and item not in group:
+                    group.append(item)
     return [
         dict(term=term, candidates=rows[:20])
         for term, rows in sorted(choices.items())

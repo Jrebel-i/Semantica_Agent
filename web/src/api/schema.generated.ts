@@ -5321,10 +5321,7 @@ export interface components {
             created_at: string;
             /** Plan Id */
             plan_id: string;
-            /** Plan Summary */
-            plan_summary: {
-                [key: string]: unknown;
-            };
+            plan_summary: components["schemas"]["PlanSummary"];
             /** Project Id */
             project_id: string;
             /** Sa Id */
@@ -8206,6 +8203,68 @@ export interface components {
             /** Total */
             total: number;
         };
+        /** PhysicalScope */
+        PhysicalScope: {
+            /** Columns */
+            columns: string[];
+            /** Table */
+            table: string;
+        };
+        /** PlanSummary */
+        PlanSummary: {
+            /** Batch */
+            batch: string | null;
+            /** Dependency Digest */
+            dependency_digest: string;
+            /**
+             * Dialect
+             * @enum {string}
+             */
+            dialect: "Doris" | "Presto";
+            /** Expires At */
+            expires_at: number;
+            /** Filters */
+            filters: string[];
+            /** Mapping Commit */
+            mapping_commit: string | null;
+            /** Origin Digest */
+            origin_digest: string;
+            /** Partitions */
+            partitions: string[];
+            physical_scope: components["schemas"]["PhysicalScope"] | null;
+            /**
+             * Preview Limit
+             * @constant
+             */
+            preview_limit: 20;
+            /** Refs */
+            refs: string[];
+            /** Release Id */
+            release_id: string;
+            /**
+             * Request Type
+             * @enum {string}
+             */
+            request_type: "business_metric" | "physical_check";
+            /** Result Target */
+            result_target: string;
+            /** Row Limit */
+            row_limit: number | null;
+            /** Selected Refs */
+            selected_refs: string[];
+            /** Sha256 */
+            sha256: string;
+            /** Tables */
+            tables: string[];
+            /** Target Names */
+            target_names: string[];
+            /** Target Refs */
+            target_refs: string[];
+            /** Time Filters */
+            time_filters: string[];
+            /** Version */
+            version: string;
+        };
         /**
          * PlatformModelBudgetData
          * @description Deployment-provided background model limits, independent of editable SK settings.
@@ -8695,6 +8754,12 @@ export interface components {
             error_code: string | null;
             /** Query Exec Id */
             query_exec_id: string;
+            /**
+             * Request Type
+             * @default unknown
+             * @enum {string}
+             */
+            request_type: "business_metric" | "physical_check" | "unknown";
             result?: components["schemas"]["ResultPreview"] | null;
             /** Row Count */
             row_count: number | null;
@@ -8705,6 +8770,11 @@ export interface components {
              * @enum {string}
              */
             status: "queued" | "submitting" | "polling" | "completed" | "failed" | "unknown";
+            /**
+             * Target Names
+             * @default []
+             */
+            target_names: string[];
             /** Version */
             version: string;
         };
@@ -10500,10 +10570,7 @@ export interface components {
             errors: string[];
             /** Normalized Sql */
             normalized_sql: string;
-            /** Plan Summary */
-            plan_summary: {
-                [key: string]: unknown;
-            };
+            plan_summary: components["schemas"]["PlanSummary"];
             /** Valid */
             valid: boolean;
         };
