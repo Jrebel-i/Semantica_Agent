@@ -169,15 +169,18 @@ def _check_binding(
     keys = data.get("composite_keys", [])
     if concept.payload["type"] == "EntityType":
         ordered = identifier_fields(
-            concept.payload, ds.payload, bound_fields, data.get("role_alias", "default")
+            concept.payload,
+            dict(ds.payload, name=name),
+            bound_fields,
+            data.get("role_alias", "default"),
         )
+        # S06 checked each native referent against identify_by in order.
+        keys = keys or [binding.field]
         if len(keys) != len(ordered) or any(
             k and k != v for k, v in zip(ordered, keys, strict=False)
         ):
             _block(binding, "incompatible", "复合键必须按标识关系顺序完整绑定")
             return
-        if len(keys) > 1 and None in ordered:
-            _block(binding, "unverified", "复合键顺序缺少对应的标识字段证据")
         targets = {
             r["name"]: r["target"]
             for r in concept.payload["relations"]
@@ -187,6 +190,12 @@ def _check_binding(
     else:
         keys = [binding.field]
         values = [concept]
+    if len(keys) > 1:
+        columns = [
+            items[f"field:{name}.{key}"].column for key in keys if f"field:{name}.{key}" in items
+        ]
+        if len(columns) == len(keys) and len(set(columns)) != len(keys):
+            _block(binding, "incompatible", "复合键物理列不能重复")
     for key, value in zip(keys, values, strict=True):
         source = items.get(f"field:{name}.{key}")
         _require(binding, source)
@@ -225,6 +234,8 @@ def _check_join(
         _require(join, ds)
         if not ds or name not in schemas:
             continue
+        if not ds.payload["grain"]:
+            _block(join, "unverified", f"{name} 缺少粒度声明")
         fields = [items.get(f"field:{name}.{p[side]}") for p in pairs]
         for field in fields:
             _require(join, field)
@@ -241,7 +252,7 @@ def _check_join(
                 for key in ds.payload["grain"]
                 if key in ds.payload["fields"]
             }
-            if not grain.issubset(columns):
+            if not grain or not grain.issubset(columns):
                 _block(join, "incompatible", f"{name} 关联键未覆盖声明的唯一侧粒度")
     for pair in pairs:
         left = types.get(f"field:{data['from']}.{pair['from']}")
@@ -255,7 +266,6 @@ def _check_aggregates(metric: MappingAsset, types: dict[str, str]) -> None:
     expressions = [
         expr["sql"],
         *(v["sql"] for v in metric.payload.get("metric_variants", [])),
-        *(d["expression"] for d in expr.get("nonportable_dialects", [])),
     ]
     for text in expressions:
         for key in sorted(numeric_aggregate_fields(text)):

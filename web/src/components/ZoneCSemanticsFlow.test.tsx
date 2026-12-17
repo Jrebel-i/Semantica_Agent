@@ -98,6 +98,57 @@ it('previews native YAML and form through the same batch API, then submits only 
   });
 });
 
+it('shows scoped GMV, segment and roles and saves unproved expansion for review', async () => {
+  const user = userEvent.setup();
+  const rows = [
+    { ref: 'metric:air__gmv', scope: 'air.orders.gmv', detail: 'SUM(first_amount)' },
+    { ref: 'metric:air__other_gmv', scope: 'air.other_orders.gmv', detail: 'SUM(second_amount)' },
+    { ref: 'segment:air__android', scope: 'air.orders', detail: '切片 安卓 · os = android' },
+    { ref: 'binding:air__departure', scope: 'air.orders', detail: '绑定 departure · orders.起飞机场' },
+    { ref: 'binding:air__arrival', scope: 'air.orders', detail: '绑定 arrival · orders.降落机场' },
+  ];
+  let pending = false;
+  vi.stubGlobal('fetch', async (url: string) => {
+    if (url.endsWith('/proposals')) return ok({ proposal_id: 'pending-rate', revision: 1 });
+    if (!url.endsWith('/validate-batch')) return empty();
+    return ok({
+      ...preview,
+      impact_summary: {
+        scoped_assets: rows,
+        affected_metrics: ['metric:air__other_gmv'],
+        pending_expansions: pending ? [{
+          ref: 'metric:air__total',
+          depends_on_metrics: ['metric:air__rate'],
+          reason: '无法证明空值与舍入语义一致',
+        }] : [],
+      },
+    });
+  });
+  render(panel());
+  await user.click(screen.getByTestId('btn-open-zone-c-editor'));
+  await user.click(screen.getByRole('button', {name:'表单'}));
+  await user.selectOptions(await screen.findByLabelText('指标作用域'), 'metric:air__other_gmv');
+  expect(screen.queryByText('SUM(first_amount)')).toBeNull();
+  for (const text of ['SUM(second_amount)', '切片 安卓 · os = android', '绑定 departure · orders.起飞机场', '绑定 arrival · orders.降落机场','本次影响 · metric:air__other_gmv']) expect(screen.getByText(text)).toBeTruthy();
+  pending = true;
+  await user.click(screen.getByText('预览校验'));
+  expect(await screen.findByText(/无法证明空值与舍入语义一致.*metric:air__rate/)).toBeTruthy();
+  await user.click(screen.getByText('保存草稿并送审'));
+  expect(await screen.findByText(/pending-rate.*尚未发布/)).toBeTruthy();
+});
+
+it('shows removed metrics even when there are no remaining scoped assets', async () => {
+  const user = userEvent.setup();
+  vi.stubGlobal('fetch', async (url: string) => url.endsWith('/validate-batch')
+    ? ok({ ...preview, impact_summary: { scoped_assets: [], affected_metrics: ['metric:air__gone'] } })
+    : empty());
+  render(panel());
+  await user.click(screen.getByTestId('btn-open-zone-c-editor'));
+  await user.click(screen.getByText('预览校验'));
+  expect(await screen.findByText('本次影响 · metric:air__gone')).toBeTruthy();
+  expect(screen.queryByLabelText('指标作用域')).toBeNull();
+});
+
 it('reads a pinned release and discards a late response on project switch', async () => {
   let finish!: (r: Response) => void;
   const pending = new Promise<Response>((resolve) => {

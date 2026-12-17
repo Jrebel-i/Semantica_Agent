@@ -44,7 +44,7 @@ class MappingEdit:
         if self.binding:
             doc.setdefault("concept_mappings", []).append(self.binding)
         else:
-            remap_field(doc, self.field, self.replacement)
+            remap_field(doc, self.dataset, self.field, self.replacement)
         return FileChangeInput(file_path=self.path, structured_doc=doc)
 
 

@@ -135,7 +135,9 @@ def initial_draft(db, proposal, current):
         ],
         evidence_refs=json.loads(rev.evidence_refs_json),
         evidence_items=json.loads(rev.evidence_items_json),
-        pending_items=json.loads(rev.pending_items_json),
+        pending_items=[
+            item for item in json.loads(rev.pending_items_json) if "depends_on_metrics" not in item
+        ],
         conflicts=json.loads(rev.conflicts_json),
         clarifications=json.loads(rev.clarifications_json),
         field_pairs=json.loads(rev.field_pairs_json),

@@ -74,8 +74,26 @@ class ConceptData(Versioned):
     display_name: Label
 
 
+MetricRef = Annotated[
+    str, Field(pattern=r"^metric:[a-z][a-z0-9_]*__[a-z][a-z0-9_]*$", max_length=160)
+]
+
+
+class Variant(Closed):
+    name: Label
+    sql: Text
+
+
 class MetricData(Versioned):
-    ref: Annotated[str, Field(pattern=r"^metric:[a-z][a-z0-9_]*__[a-z][a-z0-9_]*$", max_length=160)]
+    ref: MetricRef
+    required_filters: list[Text] = []
+    supported_dimensions: list[ConceptRef] = []
+    unsupported_dimensions: list[ConceptRef] = []
+    dimension_roles: dict[ConceptRef, Name] = {}
+    metric_variants: list[Variant] = []
+    unit: Label | None = None
+    approval_policy: Literal["manual_required"] = "manual_required"
+    depends_on_metrics: list[MetricRef] = []
 
 
 class Binding(Closed):
@@ -83,11 +101,23 @@ class Binding(Closed):
         str, Field(pattern=r"^binding:[a-z][a-z0-9_]*__[a-z][a-z0-9_]*$", max_length=160)
     ]
     concept_ref: ConceptRef
-    fields: list[str] = Field(min_length=1, max_length=1)
+    fields: list[str] = Field(min_length=1)
+    relationship_path: list[Name] = []
+    role_alias: Name = "default"
+    filter_predicate: Text | None = None
+    composite_keys: list[Name] = []
+
+
+class Segment(Closed):
+    ref: Annotated[str, Field(pattern=r"^segment:[a-z][a-z0-9_]*__[a-z][a-z0-9_]*$")]
+    display_name: Label
+    dataset: Name
+    filter_predicate: Text
 
 
 class MappingData(Versioned):
-    bindings: list[Binding] = Field(min_length=1)
+    bindings: list[Binding] = []
+    segments: list[Segment] = []
 
 
 class Extension[T](Closed):
@@ -108,10 +138,33 @@ class Annotations[T](Closed):
     semantica: T
 
 
+class RelationData(Versioned):
+    type: Literal["identified-by", "mutually-exclusive", "related-to"]
+
+
+class Role(Closed):
+    concept: Name
+    name: Name | None = None
+    annotations: Annotations[Versioned] | None = None
+
+
+class Relation(Closed):
+    name: Name
+    description: Text | None = None
+    roles: Single[Role]
+    verbalizes: list[Text] = Field(min_length=1)
+    multiplicity: Literal["ManyToOne", "OneToOne"] | None = None
+    annotations: Annotations[RelationData] | None = None
+
+
 class Concept(Closed):
     concept: Name
-    type: Literal["ValueType"]
-    extends: Single[Literal["String"]]
+    type: Literal["EntityType", "ValueType"]
+    extends: (
+        Single[Literal["String", "Integer", "Decimal", "Date", "Timestamp", "Boolean"]] | None
+    ) = None
+    identify_by: list[Name] = []
+    relationships: list[Relation] = []
     description: Text
     annotations: Annotations[ConceptData]
 
@@ -121,8 +174,14 @@ class Ontology(Document):
     ontology: list[Concept] = Field(min_length=1)
 
 
+class Dialect(Closed):
+    dialect: Text
+    expression: Text
+
+
 class Expression(Closed):
     sql: Text
+    nonportable_dialects: list[Dialect] = []
 
 
 class LogicalField(Closed):
@@ -143,15 +202,42 @@ class Metric(LogicalField):
     nonportable_extensions: Single[Extension[MetricData]]
 
 
+class DatasetData(Versioned):
+    grain: list[Name] = Field(min_length=1)
+
+
+class Pair(Closed):
+    left: Name = Field(alias="from")
+    to: Name
+
+
+class JoinData(Versioned):
+    ref: Annotated[str, Field(pattern=r"^join:[a-z][a-z0-9_]*__[a-z][a-z0-9_]*$")]
+    partition_alignment: Pair | None = None
+    is_default_join: bool
+    quality_report_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")] | None = None
+
+
+class Join(Pair):
+    name: Name
+    from_columns: list[Name] = Field(min_length=1)
+    to_columns: list[Name] = Field(min_length=1)
+    cardinality: Literal["OneToOne", "ManyToOne", "OneToMany"] = "ManyToOne"
+    nonportable_extensions: Single[Extension[JoinData]]
+
+
 class Dataset(Closed):
+    nonportable_extensions: Single[Extension[DatasetData]] | None = None
     name: Name
     source: Annotated[str, Field(pattern=r"^[a-zA-Z_]\w*\.[a-zA-Z_]\w*\.[a-zA-Z_]\w*$")]
     fields: list[LogicalField] = Field(min_length=1)
-    metrics: list[Metric] = Field(min_length=1)
+    metrics: list[Metric] = []
 
 
 class Model(Document):
-    datasets: Single[Dataset]
+    datasets: list[Dataset] = Field(min_length=1)
+    metrics: list[Metric] = []
+    relationships: list[Join] = []
     nonportable_extensions: Single[Extension[Versioned]] | None = None
 
 
@@ -159,19 +245,25 @@ class Reference(Closed):
     name: Name
 
 
+class Referent(Closed):
+    relationship: Name
+    expression: Text
+
+
 class ObjectMapping(Closed):
-    expression: str
+    expression: Text | None = None
+    referent_mappings: list[Referent] = []
 
 
 class ConceptMapping(Closed):
     concept: Name
-    object_mappings: Single[ObjectMapping]
+    object_mappings: list[ObjectMapping] = Field(min_length=1)
 
 
 class Mapping(Document):
     ontology_ref: Reference
     semantic_model_ref: Reference
-    concept_mappings: list[ConceptMapping] = Field(min_length=1)
+    concept_mappings: list[ConceptMapping]
     nonportable_extensions: Single[Extension[MappingData]]
 
 
@@ -230,26 +322,17 @@ def preflight(doc):
     check_scalars(doc)
 
 
-def check_expression(item, path, fields=None):
+def check_expression(item, path):
     sql = item.expression.sql.strip()
-    metric = fields is not None
-    pattern = r"(?i:SUM)\s*\(\s*([A-Za-z_]\w*)\s*\)" if metric else r"([A-Za-z_]\w*)"
-    match = re.fullmatch(pattern, sql)
-    if not match:
-        raise Invalid(path, "只支持 SUM(逻辑字段)" if metric else "只支持物理列名")
+    if not re.fullmatch(r"[A-Za-z_]\w*", sql):
+        raise Invalid(path, "只支持物理列名")
     try:
         for dialect in ("doris", "presto"):
             node = sqlglot.parse_one(sql, read=dialect)
-            if metric:
-                if not isinstance(node, exp.Sum):
-                    raise Invalid(path, "只支持 SUM(逻辑字段)")
-                node = node.this
-            if not isinstance(node, exp.Column) or node.name != match[1]:
+            if not isinstance(node, exp.Column) or node.name != sql:
                 raise Invalid(path, "表达式不是单列引用")
     except sqlglot.errors.SqlglotError as exc:
         raise Invalid(path, "无法解析标准 SQL") from exc
-    if metric and match[1] not in fields:
-        raise Invalid(path, "指标只能引用本数据集的逻辑字段")
 
 
 def unique(keys, key, path):
@@ -288,23 +371,36 @@ def index_document(doc, refs):
                 ("annotations.semantica.display_name", concept.annotations.semantica.display_name),
             ):
                 _check_business_text(prefix + "." + key, value)
+        concepts = {c.concept: c for c in doc.ontology}
+        for i, c in enumerate(doc.ontology):
+            p = f"ontology[{i}]"
+            if c.type == "ValueType" and (not c.extends or c.identify_by):
+                raise Invalid(p + ".extends", "值类型须继承一个标量类型")
+            if c.type == "EntityType" and (c.extends or not c.identify_by):
+                raise Invalid(p + ".identify_by", "实体须声明标识关系")
+            rels = set()
+            for j, r in enumerate(c.relationships):
+                rp = f"{p}.relationships[{j}]"
+                unique(rels, r.name, rp + ".name")
+                target = concepts.get(r.roles[0].concept)
+                identifier = r.name in c.identify_by
+                if (
+                    not target
+                    or (identifier and target.type != "ValueType")
+                    or (
+                        r.annotations
+                        and (r.annotations.semantica.type == "identified-by") != identifier
+                    )
+                ):
+                    raise Invalid(rp, "关系目标不存在或标识类型不符")
+                for text in [r.description or "", *r.verbalizes]:
+                    _check_business_text(rp, text)
+            if set(c.identify_by) - rels:
+                raise Invalid(p + ".identify_by", "标识关系不存在")
     if isinstance(doc, Model):
-        ds = doc.datasets[0]
-        names = set()
-        for i, field in enumerate(ds.fields):
-            prefix = f"datasets[0].fields[{i}]"
-            unique(names, field.name.casefold(), prefix + ".name")
-            check_expression(field, prefix + ".expression.sql")
-        fields = {f.name for f in ds.fields}
-        for i, metric in enumerate(ds.metrics):
-            prefix = f"datasets[0].metrics[{i}]"
-            unique(names, metric.name.casefold(), prefix + ".name")
-            unique(
-                refs,
-                metric.nonportable_extensions[0].data.ref,
-                prefix + ".nonportable_extensions[0].data.ref",
-            )
-            check_expression(metric, prefix + ".expression.sql", fields)
+        from .scoped import check_model
+
+        check_model(doc, refs)
 
 
 def check_mapping(doc, ontologies, models, pairs, refs, bound):
@@ -314,32 +410,65 @@ def check_mapping(doc, ontologies, models, pairs, refs, bound):
     if b not in models:
         raise Invalid("semantic_model_ref.name", "引用的语义模型不存在")
     unique(pairs, (a, b), "semantic_model_ref.name")
-    concepts = {c.concept: c.annotations.semantica.ref for c in ontologies[a].ontology}
-    ds = models[b].datasets[0]
-    fields = {ds.name + "." + f.name for f in ds.fields}
+    from .scoped import predicate
+
+    concepts = {c.concept: c for c in ontologies[a].ontology}
+    datasets = {ds.name: {f.name for f in ds.fields} for ds in models[b].datasets}
+    fields = {ds + "." + key for ds, keys in datasets.items() for key in keys}
     targets = {}
     for i, cm in enumerate(doc.concept_mappings):
         prefix = f"concept_mappings[{i}]"
-        ref = concepts.get(cm.concept)
-        if not ref or ref in targets:
-            raise Invalid(prefix + ".concept", "概念不存在或重复映射")
-        expression = cm.object_mappings[0].expression
-        if expression not in fields:
-            raise Invalid(prefix + ".object_mappings[0].expression", "目标模型中不存在该逻辑字段")
-        targets[ref] = expression
-    for i, binding in enumerate(doc.nonportable_extensions[0].data.bindings):
-        prefix = f"nonportable_extensions[0].data.bindings[{i}]"
-        unique(refs, binding.ref, prefix + ".ref")
-        unique(bound, binding.concept_ref, prefix + ".concept_ref")
-        if binding.concept_ref not in targets:
-            raise Invalid(prefix + ".concept_ref", "未找到本体内的标准映射")
-        if binding.fields[0] != targets.pop(binding.concept_ref):
-            raise Invalid(prefix + ".fields[0]", "字段不存在或与标准映射冲突")
-    if targets:
-        raise Invalid("nonportable_extensions[0].data.bindings", "标准映射缺少绑定")
+        concept = concepts.get(cm.concept)
+        if not concept:
+            raise Invalid(prefix + ".concept", "概念不存在")
+        for j, obj in enumerate(cm.object_mappings):
+            p = f"{prefix}.object_mappings[{j}]"
+            path = [r.relationship for r in obj.referent_mappings]
+            if obj.expression and len(concept.identify_by) == 1 and not path:
+                path = concept.identify_by
+            elif path != concept.identify_by or bool(path) == bool(obj.expression):
+                raise Invalid(p, "须按标识关系顺序完整映射")
+            expressions = tuple(r.expression for r in obj.referent_mappings) or (obj.expression,)
+            if (
+                set(expressions) - fields
+                or len({s.split(".")[0] for s in expressions}) != 1
+                or len(set(expressions)) != len(expressions)
+            ):
+                raise Invalid(p + ".expression", "目标模型中不存在该逻辑字段或标识字段冲突")
+            key = concept.annotations.semantica.ref, expressions
+            if key in targets:
+                raise Invalid(p, "标准映射歧义")
+            targets[key] = path
+    root = doc.nonportable_extensions[0].data
+    for i, binding in enumerate(root.bindings):
+        p = f"nonportable_extensions[0].data.bindings[{i}]"
+        unique(refs, binding.ref, p + ".ref")
+        ds = binding.fields[0].split(".")[0]
+        unique(bound, (b, ds, binding.concept_ref, binding.role_alias), p + ".concept_ref")
+        key = binding.concept_ref, tuple(binding.fields)
+        if key not in targets:
+            raise Invalid(p + ".fields[0]", "概念或有序字段与标准映射冲突")
+        path = targets.pop(key)
+        if binding.relationship_path and binding.relationship_path != path:
+            raise Invalid(p + ".relationship_path", "标识关系路径不匹配")
+        keys = [s.split(".")[1] for s in binding.fields]
+        if (len(keys) > 1 or binding.composite_keys) and (
+            not path or keys != binding.composite_keys
+        ):
+            raise Invalid(p + ".composite_keys", "复合键顺序或字段不匹配")
+        if binding.filter_predicate:
+            predicate(binding.filter_predicate, datasets[ds], p + ".filter_predicate")
+    if targets or not (root.bindings or root.segments):
+        raise Invalid("nonportable_extensions[0].data.bindings", "缺少绑定或切片")
+    for i, segment in enumerate(root.segments):
+        p = f"nonportable_extensions[0].data.segments[{i}]"
+        unique(refs, segment.ref, p + ".ref")
+        if segment.dataset not in datasets:
+            raise Invalid(p + ".dataset", "切片数据集不存在")
+        predicate(segment.filter_predicate, datasets[segment.dataset], p + ".filter_predicate")
 
 
-def validate_tree(docs, project_type):
+def validate_tree(docs, project_type, *, pending_expansions=None):
     """Yield (file, field, reason). No path resolution based on user input."""
     for path, raw in docs.items():
         try:
@@ -377,3 +506,13 @@ def validate_tree(docs, project_type):
             check_mapping(doc, indexes["ontology"], indexes["semantic"], pairs, refs, bound)
         except Invalid as exc:
             yield path, exc.path, str(exc)
+            return
+    from .mapping_types import build_assets
+    from .scoped import check_dimensions, check_expansion
+
+    items = build_assets(docs, include_yaml=False)
+    for errors in (check_expansion(items, pending_expansions), check_dimensions(items)):
+        for ref, reason in errors:
+            path = items[ref].file_path
+            yield path, "metrics", f"{ref} · {reason}"
+            return

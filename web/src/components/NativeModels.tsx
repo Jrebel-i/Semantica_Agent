@@ -157,6 +157,53 @@ function Fields({
   );
 }
 
+function ScopePreview({ preview }: { preview: BatchPreview }) {
+  const [selected, setSelected] = useState('');
+  const assets = preview.impact_summary?.scoped_assets;
+  const affected = preview.impact_summary?.affected_metrics;
+  const pending = preview.impact_summary?.pending_expansions;
+  const candidates = Array.isArray(pending) ? pending : [];
+  const rows = (Array.isArray(assets) ? assets : []).filter(
+    (row): row is { ref: string; scope: string; detail: string } =>
+      row && typeof row.ref === 'string' && typeof row.scope === 'string' && typeof row.detail === 'string',
+  );
+  if (!rows.length && !candidates.length && !(Array.isArray(affected) && affected.length)) return null;
+  const metrics = rows.filter((row) => row.ref.startsWith('metric:'));
+  return (
+    <section className="space-y-2 break-all rounded-xl border border-[var(--line)] p-3 text-sm">
+      {candidates.length > 0 && (
+        <div role="status" className="space-y-1">
+          <strong>派生口径待核实</strong>
+          <p>可保存至审校台。修订并通过等价校验后才能批准和发布。</p>
+          {candidates.map((item) => (
+            <p key={item.ref}>
+              {item.ref} · {item.reason} · 原业务依赖 {item.depends_on_metrics.join('、')}
+            </p>
+          ))}
+        </div>
+      )}
+      {metrics.length > 0 && (
+        <label className="block">
+          指标作用域
+          <select className={input} value={selected} onChange={(e) => setSelected(e.target.value)}>
+            <option value="">全部受影响指标</option>
+            {metrics.map((r) => (
+              <option value={r.ref} key={r.ref}>{r.scope} · {r.ref}</option>
+            ))}
+          </select>
+        </label>
+      )}
+      {rows.filter((r) => !selected || !r.ref.startsWith('metric:') || r.ref === selected).map((r) => (
+        <div key={r.ref} className="border-t border-[var(--line)] pt-2">
+          <strong>{r.scope}</strong> · {r.ref}
+          <p className="font-mono text-xs">{r.detail}</p>
+        </div>
+      ))}
+      {Array.isArray(affected) && <p>本次影响 · {affected.join('、') || '无关联指标'}</p>}
+    </section>
+  );
+}
+
 export function NativeEditor({
   projectId,
   detail,
@@ -306,6 +353,7 @@ export function NativeEditor({
             预览校验
           </button>
         </div>
+        {preview && <ScopePreview preview={preview} />}
         <fieldset disabled={busy || sent} className="space-y-3">
           {files.map((file, i) => (
             <section key={i} className="space-y-2 rounded-xl border border-[var(--line)] p-3">

@@ -796,6 +796,7 @@ def validate_zone_c_batch(
 
         documents = _ScenarioDocuments(session, project_id, payload.a_snapshot_ref)
         res = validate_zone_c_batch_overlay(
+            allow_pending_expansions=True,
             resolve_documents=documents,
             baseline_files=baseline_map,
             project_type=project_type,

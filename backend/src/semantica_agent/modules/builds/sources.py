@@ -23,6 +23,7 @@ from semantica_agent.modules.semantics.batch_validator import _own_payload
 from semantica_agent.modules.semantics.ledger import _current_files, analyze
 from semantica_agent.modules.semantics.models import ZoneCCommit
 from semantica_agent.modules.semantics.native import REVISION, validate_tree
+from semantica_agent.modules.semantics.scoped import metric_index
 from semantica_agent.modules.semantics.usecases import _resolve_git_adapter
 from semantica_agent.modules.semantics.validator import (
     LAYER_VERSION_MAP,
@@ -403,6 +404,7 @@ def _reviewed_links(session, project_id, view, assets, allow_stale):
 def _semantics(session, settings, project, view, nodes, allow_stale):
     docs = _tree(session, settings, project, view)
     assets = analyze(session, project, docs, view["b_version"], include_yaml=False)
+    view["metric_index"] = metric_index(assets)
     links = _reviewed_links(session, project.project_id, view, assets, allow_stale)
     for ref, asset in sorted(assets.items()):
         if asset.kind == "scenario":

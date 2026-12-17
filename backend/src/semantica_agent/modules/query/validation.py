@@ -38,11 +38,19 @@ def validate(view, sql, dialect, selected_refs):
         catalog["tables_verified"] = sorted(analysis.tables)
         partition.update(passed=not analysis.partition_errors, partitions_pruned=analysis.pruned)
         errors.extend(analysis.partition_errors)
-        refs = check_grain(tree, analysis, view)
-        refs.update(check_mapping(tree, analysis, view, selected_refs, dialect=dialect))
+        models = {view["evidence"][r]["payload"]["model"] for r in selected_refs}
+        if len(models) > 1:
+            raise ValueError("不能混用不同模型的口径")
+        refs = check_grain(tree, analysis, view, model=next(iter(models), None))
+        hits = set()
+        refs.update(
+            check_mapping(
+                tree, analysis, view, selected_refs, dialect=dialect, joins=refs, hits=hits
+            )
+        )
         catalog.update(
             passed=True,
-            detail="已核对指定口径与映射"
+            detail=" · ".join(["已核对指定口径与映射", *sorted(hits)])
             if selected_refs
             else "仅核对物理列与映射，未指定业务口径",
         )

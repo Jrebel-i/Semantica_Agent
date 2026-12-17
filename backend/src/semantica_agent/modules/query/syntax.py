@@ -8,7 +8,7 @@ from sqlglot.errors import SqlglotError
 
 from .scopes import Analysis, analyze
 
-__all__ = ["Analysis", "parse_readonly", "analyze"]
+__all__ = ["Analysis", "parse_readonly", "analyze", "check_function_token"]
 
 # Positive grammar: new dialect constructs and anonymous functions are denied by default.
 _NODES = frozenset(
@@ -100,11 +100,18 @@ def _check(node, sql, dialect):
         raise ValueError("不支持的转换类型")
     if isinstance(node, exp.Count) and (node.this is None or node.expressions):
         raise ValueError("COUNT 仅支持单个参数")
+    check_function_token(node, sql, dialect)
+    node.comments = None
+
+
+def check_function_token(node, sql, dialect, *, logical=False):
+    """Check original spelling before sqlglot normalizes dialect aliases."""
     if isinstance(node, exp.Func) and "start" in node.meta:
         token = sql[node.meta["start"] : node.meta["end"] + 1].lower()
+        if logical and token == "agg" and isinstance(node, exp.Agg):
+            return
         if token not in _NODES and not (dialect == "doris" and token == "ifnull"):
             raise ValueError("不支持的方言函数")
-    node.comments = None
 
 
 def parse_readonly(sql: str, dialect: str) -> exp.Select:

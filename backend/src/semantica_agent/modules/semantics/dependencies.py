@@ -1,6 +1,9 @@
 """Logical Zone C dependencies shared by mapping previews and batch validation."""
 
 from collections.abc import Iterable
+from graphlib import TopologicalSorter
+
+from sqlglot import exp, parse_one
 
 from .extensions import DimensionPaths
 from .mapping_types import MappingAsset
@@ -76,6 +79,7 @@ def _sources(
     elif item.kind == "field":
         yield f"dataset:{ds}"
     elif item.kind == "metric":
+        yield from data.get("expression_dependencies", [])
         yield from data.get("depends_on_metrics", [])
         yield from data.get("unsupported_dimensions", [])
         for dimension in data.get("supported_dimensions", []):
@@ -93,11 +97,10 @@ def _sources(
                 expr["sql"],
                 *data.get("required_filters", []),
                 *(v["sql"] for v in data.get("metric_variants", [])),
-                *(d["expression"] for d in expr.get("nonportable_dialects", [])),
             ]
             for sql in parts:
-                for field in logical_fields(sql):
-                    yield f"field:{ds}.{field}"
+                for column in parse_one(sql, read="doris").find_all(exp.Column):
+                    yield f"field:{ds}.{column.name}"
 
 
 def index_dependencies(items: dict[str, MappingAsset]) -> None:
@@ -107,7 +110,22 @@ def index_dependencies(items: dict[str, MappingAsset]) -> None:
         (a.payload for a in items.values() if a.kind == "join"),
     )
     for item in items.values():
-        item.sources = sorted(set(_sources(item, mappings, paths)))
+        sources = set(_sources(item, mappings, paths))
+        leaves = item.payload.get("expression_dependencies", [])
+        datasets = {items[r].dataset for r in leaves if r in items}
+        if len(datasets) > 1:
+            # S09 permits direct joins from one fact, never an inferred transitive path.
+            candidates = []
+            for root in sorted(datasets):
+                edges = [
+                    (ref, target) for ref, target in paths.edges.get(root, []) if target in datasets
+                ]
+                if len(edges) == len(datasets) - 1 and {
+                    target for _, target in edges
+                } == datasets - {root}:
+                    candidates.append([ref for ref, _ in edges])
+            sources.update(candidates[0] if len(candidates) == 1 else ["unresolved:" + item.ref])
+        item.sources = sorted(sources)
         item.reverse_refs.clear()
     for ref in sorted(items):
         for source in items[ref].sources:
@@ -159,7 +177,13 @@ def link_dependencies(items: dict[str, MappingAsset], *, include_impact: bool = 
                 ],
             )
     metrics = [a for a in items.values() if a.kind == "metric" and "deprecated" not in a.payload]
-    for item in sorted(metrics, key=lambda a: a.payload.get("scope") == "derived"):
+    ordered = TopologicalSorter(
+        {a.ref: [r for r in a.sources if r.startswith("metric:")] for a in metrics}
+    )
+    for key in ordered.static_order():
+        if key not in items:
+            continue
+        item = items[key]
         # A concept may have several bindings. Only the selected path matters.
         dependencies = []
         for ref in item.sources:

@@ -682,6 +682,7 @@ def _validate_and_prepare_files(
     project: Project,
     file_inputs: list[FileChangeInput],
     manual: bool = False,
+    draft: bool = False,
     actor: SessionData,
     verified_versions: dict[str, str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, str | None], str, dict[str, Any]]:
@@ -699,6 +700,7 @@ def _validate_and_prepare_files(
         return {key: value for key, value in (verified_versions or {}).items() if key in ids}
 
     res = validate_zone_c_batch_overlay(
+        allow_pending_expansions=manual and draft,
         resolve_documents=checked
         if verified_versions is not None
         else _ScenarioDocuments(session, project.project_id, None),
@@ -1524,6 +1526,14 @@ def create_distillation_proposal(
         return _register_draft(session, project, actor, payload, request_id, ts)
 
 
+def _expansion_requirements(impact):
+    for candidate in impact.get("pending_expansions", []):
+        item = PendingVerificationItemInput(
+            target_ref=candidate["ref"], description=candidate["reason"]
+        )
+        yield dict(item.model_dump(), depends_on_metrics=candidate["depends_on_metrics"])
+
+
 def _register_draft(session, project, actor, payload, request_id, ts):
     """Register a validated draft in the caller's existing transaction."""
     if payload.source == "b_zone_alignment" and project.project_type == "knowledge_only":
@@ -1537,6 +1547,7 @@ def _register_draft(session, project, actor, payload, request_id, ts):
         session=session,
         project=project,
         manual=payload.source == "manual",
+        draft=True,
         actor=actor,
         file_inputs=payload.files,
     )
@@ -1569,7 +1580,8 @@ def _register_draft(session, project, actor, payload, request_id, ts):
         impact_summary=impact_summary,
         evidence_refs=list(payload.evidence_refs),
         evidence_items=[ev.model_dump() for ev in payload.evidence_items],
-        pending_items=[pi.model_dump() for pi in payload.pending_items],
+        pending_items=[pi.model_dump() for pi in payload.pending_items]
+        + list(_expansion_requirements(impact_summary)),
         conflicts=[cf.model_dump() for cf in payload.conflicts],
         field_pairs=field_pairs,
         ambiguities=ambiguities,
@@ -1746,6 +1758,7 @@ def patch_distillation_draft(
                     session=session,
                     project=project,
                     manual=proposal.source == "manual",
+                    draft=True,
                     actor=actor,
                     file_inputs=payload.files,
                 )
@@ -1757,6 +1770,7 @@ def patch_distillation_draft(
                     session=session,
                     project=project,
                     manual=proposal.source == "manual",
+                    draft=True,
                     actor=actor,
                     file_inputs=[
                         FileChangeInput(
@@ -1811,7 +1825,16 @@ def patch_distillation_draft(
         )
         from .batch import preserve_requirements
 
-        preserve_requirements(current_rev, pending_items, conflicts)
+        # Only the server writes depends_on_metrics. Preserve prior obligations
+        # for the revision check, then replace them with this tree's findings.
+        generated = {
+            item["item_id"]: item
+            for item in json.loads(current_rev.pending_items_json)
+            if "depends_on_metrics" in item
+        }
+        pending_items = [item for item in pending_items if item["item_id"] not in generated]
+        preserve_requirements(current_rev, [*pending_items, *generated.values()], conflicts)
+        pending_items.extend(_expansion_requirements(impact_summary))
         rationale = (
             payload.decision_rationale.strip()
             if payload.decision_rationale is not None
@@ -2673,8 +2696,9 @@ def revoke_join(engine, project_id, proposal_id, actor, payload: RevokeJoinReque
                 j.get("ref") == payload.ref
                 and j.get("quality_report_sha256") == payload.report_sha256
                 for f in files
-                if f.get("layer") == "mapping"
-                for j in parse_doc_safely(f["yaml_content"]).get("joins", [])
+                if f.get("layer") == "semantic"
+                for relationship in parse_doc_safely(f["yaml_content"]).get("relationships", [])
+                for j in [relationship["nonportable_extensions"][0]["data"]]
             )
             or not session.scalar(
                 select(decision.decision_id).where(

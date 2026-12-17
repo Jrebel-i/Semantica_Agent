@@ -23,7 +23,7 @@ def join_blocks(session, project, inputs):
         docs = {
             path: load_strict_yaml(row.yaml_content)
             for path, row in _current_files(session, project.project_id).items()
-            if row.layer == "mapping"
+            if row.layer == "semantic"
         }
         assets = analyze(session, project, docs, inputs["b_version"], include_yaml=False)
         current = {k: a.join_proof for k, a in assets.items() if a.join_proof}

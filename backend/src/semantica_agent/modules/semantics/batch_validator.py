@@ -237,7 +237,33 @@ def _compute_impact_summary(
                 }
 
     paths = {f.file_path for f in prepared_files}
+    scoped = []
+    for ref in sorted(affected & new.keys()):
+        item = new[ref]
+        data = item.payload
+        if item.kind == "metric":
+            scope = (item.dataset or data["model"]) + "." + data["name"]
+            guards = [*data.get("required_filters", []), *data.get("dimension_roles", {}).values()]
+            if data.get("blocked_dialects"):
+                guards.append("禁止执行 " + "、".join(data["blocked_dialects"]))
+            detail = " · ".join([data["expression"]["sql"], *guards])
+        elif item.kind in {"binding", "segment"}:
+            scope = item.dataset
+            label = (
+                "切片 " + item.name
+                if item.kind == "segment"
+                else "绑定 " + data.get("role_alias", "default")
+            )
+            detail = " · ".join(
+                filter(
+                    None, [label, ", ".join(data.get("fields", [])), data.get("filter_predicate")]
+                )
+            )
+        else:
+            continue
+        scoped.append(dict(ref=ref, scope=scope, detail=detail))
     return {
+        "scoped_assets": scoped,
         "review_dependencies": [
             _review_dependencies(items, affected, paths) for items in (old, new)
         ],
@@ -256,6 +282,7 @@ def validate_zone_c_batch_overlay(
     baseline_files: dict[str, BaselineFileRecord],
     project_type: str,
     changes: list[BatchFileChangeInput],
+    allow_pending_expansions: bool = False,
     resolve_documents: DocumentResolver | None = None,
 ) -> BatchValidationResult:
     """Overlay full change batch onto baseline tree and validate changed + unedited peers."""
@@ -390,8 +417,11 @@ def validate_zone_c_batch_overlay(
     overlaid_docs.update(incoming_docs)
     for path in overlaid_docs:
         validate_zone_c_path(path)
+    pending = [] if allow_pending_expansions else None
     for docs in (overlaid_docs, {p: r.structured_doc for p, r in baseline_files.items()}):
-        for path, field_path, message in validate_tree(docs, project_type):
+        for path, field_path, message in validate_tree(
+            docs, project_type, pending_expansions=pending if docs is overlaid_docs else None
+        ):
             issues.append(
                 BatchValidationIssue(
                     path,
@@ -440,6 +470,8 @@ def validate_zone_c_batch_overlay(
         baseline_files=baseline_files,
         overlaid_docs=overlaid_docs,
     )
+    if pending:
+        impact_summary["pending_expansions"] = pending
     prepared_files.sort(key=lambda item: item.file_path)
     base_commits = {f.file_path: f.base_commit for f in prepared_files}
     manifest_sha256 = manifest_digest(

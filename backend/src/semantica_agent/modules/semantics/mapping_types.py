@@ -64,13 +64,27 @@ def build_assets(
 ) -> dict[str, MappingAsset]:
     """Index one fixed tree by stable ref, including individual logical fields."""
     from .native import LAYERS
+    from .scoped import blocked_dialects, formula
     from .validator import render_canonical_yaml
 
     items = {}
 
+    def metric(path, model, obj, dataset=None, names=None):
+        data = obj["nonportable_extensions"][0]["data"]
+        payload = {**obj, **data, "model": model, "scope": "dataset" if dataset else "derived"}
+        if dataset:
+            payload["dataset"] = dataset
+        else:
+            leaves = sorted(formula(obj["expression"]["sql"], names, None, "expression.sql"))
+            payload["expression_dependencies"] = leaves
+            payload.setdefault("depends_on_metrics", leaves)
+        add(path, "metric", data["ref"], payload, dataset=dataset)
+
     def add(path, kind, ref, obj, **context):
         if not isinstance(ref, str):
             return
+        if "expression" in obj and (blocked := blocked_dialects(obj["expression"])):
+            obj = {**obj, "blocked_dialects": blocked}
         items[ref] = MappingAsset(
             ref=ref,
             kind=kind,
@@ -84,10 +98,32 @@ def build_assets(
     for path, doc in sorted(docs.items()):
         layer = LAYERS[path.split("/")[0]]
         if layer == "ontology":
+            concepts = {c["concept"]: c["annotations"]["semantica"]["ref"] for c in doc["ontology"]}
             for c in doc["ontology"]:
                 data = c["annotations"]["semantica"]
-                add(path, "concept", data["ref"], {**c, **data, "ontology": doc["name"]})
+                relations = [
+                    dict(
+                        name=r["name"],
+                        target=concepts[r["roles"][0]["concept"]],
+                        type=r.get("annotations", {})
+                        .get("semantica", {})
+                        .get(
+                            "type",
+                            "identified-by"
+                            if r["name"] in c.get("identify_by", [])
+                            else "related-to",
+                        ),
+                    )
+                    for r in c.get("relationships", [])
+                ]
+                add(
+                    path,
+                    "concept",
+                    data["ref"],
+                    {**c, **data, "ontology": doc["name"], "relations": relations},
+                )
         elif layer == "semantic":
+            names = {}
             for ds in doc["datasets"]:
                 name = doc["name"] + "." + ds["name"]
                 table = ds["source"]
@@ -103,7 +139,10 @@ def build_assets(
                         "name": ds["name"],
                         "source": table,
                         "fields": fields,
-                        "grain": [],
+                        "table_ref": table,
+                        "grain": ds["nonportable_extensions"][0]["data"]["grain"]
+                        if ds.get("nonportable_extensions")
+                        else [],
                     },
                     dataset=name,
                     table_ref=table,
@@ -119,21 +158,26 @@ def build_assets(
                         table_ref=table,
                         column=field["column"],
                     )
-                for metric in ds["metrics"]:
-                    ref = metric["nonportable_extensions"][0]["data"]["ref"]
-                    add(
-                        path,
-                        "metric",
-                        ref,
-                        {
-                            **metric,
-                            "ref": ref,
-                            "model": doc["name"],
-                            "dataset": name,
-                            "scope": "dataset",
-                        },
-                        dataset=name,
-                    )
+                for obj in ds.get("metrics", []):
+                    metric(path, doc["name"], obj, name)
+                    names[ds["name"], obj["name"]] = obj["nonportable_extensions"][0]["data"]["ref"]
+            for obj in doc.get("metrics", []):
+                metric(path, doc["name"], obj, names=names)
+            for join in doc.get("relationships", []):
+                data = join["nonportable_extensions"][0]["data"]
+                payload = {
+                    **data,
+                    "name": join["name"],
+                    "model": doc["name"],
+                    "cardinality": join.get("cardinality", "ManyToOne"),
+                    "join_keys": [
+                        {"from": a, "to": b}
+                        for a, b in zip(join["from_columns"], join["to_columns"], strict=True)
+                    ],
+                }
+                for side in ("from", "to"):
+                    payload[side] = doc["name"] + "." + join[side]
+                add(path, "join", data["ref"], payload)
         else:
             model = doc["semantic_model_ref"]["name"]
             ontology = doc["ontology_ref"]["name"]
@@ -143,7 +187,17 @@ def build_assets(
                 f"mapping:{ontology}.{model}",
                 {key: doc[key] for key in ("name", "ontology_ref", "semantic_model_ref")},
             )
-            for binding in doc["nonportable_extensions"][0]["data"]["bindings"]:
+            root = doc["nonportable_extensions"][0]["data"]
+            for segment in root.get("segments", []):
+                name = model + "." + segment["dataset"]
+                add(
+                    path,
+                    "segment",
+                    segment["ref"],
+                    {**segment, "model": model, "dataset": name},
+                    dataset=name,
+                )
+            for binding in root.get("bindings", []):
                 ds, key = binding["fields"][0].split(".")
                 name = f"{model}.{ds}"
                 add(

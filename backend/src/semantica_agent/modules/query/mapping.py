@@ -9,7 +9,9 @@ from .scopes import Analysis
 
 
 class Mapping:
-    def __init__(self, manifest):
+    def __init__(self, manifest, selected=frozenset(), dialect=None, joins=frozenset()):
+        self.index = manifest.get("metric_index", {})
+        self.dialect = (dialect or manifest["policy"]["dialect"]).lower()
         if not manifest["b_version"]:
             raise ValueError("缺少物理映射版本")
         self.used = set()
@@ -25,10 +27,28 @@ class Mapping:
             and self.nodes[ref]["sql_eligible"] is True
             and self.nodes[ref]["payload"] == item["payload"]
         }
+        models = {self.items[r]["payload"]["model"] for r in selected | joins}
+        if len(models) > 1:
+            raise ValueError("不能混用不同模型的指标、切片、角色或关联证明")
+        scopes = set()
+        for ref in selected:
+            data = self.items[ref]["payload"]
+            if ref.startswith("metric:"):
+                for leaf in data.get("expression_dependencies", [ref]):
+                    scopes.add(self.items[leaf]["payload"]["dataset"])
+            else:
+                scopes.add(data["dataset"])
+        for ref in joins:
+            join = self.items[ref]["payload"]
+            scopes.update([join["from"], join["to"]])
+        if len(scopes) != len({self.items["dataset:" + ds]["table_ref"] for ds in scopes}):
+            raise ValueError("同表多个数据集无法确定扫描归属")
         self.datasets = defaultdict(set)
         self.fields = defaultdict(set)
         for ref, item in self.items.items():
-            if ref.startswith("dataset:"):
+            if ref.startswith("dataset:") and (
+                not scopes or ref.removeprefix("dataset:") in scopes
+            ):
                 table = item["table_ref"]
                 if (
                     f"table:{table}" not in manifest["quarantine"]
@@ -38,7 +58,18 @@ class Mapping:
             if ref.startswith("field:") and not item["payload"].get("extended_metadata", {}).get(
                 "hidden"
             ):
-                self.fields[item["table_ref"], item["column"]].add(ref)
+                if self.dialect not in item["payload"].get("blocked_dialects", []):
+                    self.fields[item["table_ref"], item["column"]].add(ref)
+
+    def metric(self, ref):
+        data = self.payload(ref)
+        scope = "dataset" if data["scope"] == "dataset" else "model"
+        key = data.get("dataset", data["model"]) + "." + data["name"]
+        if self.index["by_ref"][ref] != [scope, key] or self.index[scope][key] != ref:
+            raise ValueError("指标发布索引与定义不符")
+        if self.dialect in data.get("blocked_dialects", []):
+            raise ValueError("无法证明目标方言与标准口径等价")
+        return data
 
     def payload(self, ref):
         if ref not in self.items:
@@ -75,15 +106,25 @@ class Mapping:
 
 
 def check_mapping(
-    tree, analysis: Analysis, manifest, selected_refs: set[str], *, dialect=None
+    tree,
+    analysis: Analysis,
+    manifest,
+    selected_refs: set[str],
+    *,
+    dialect=None,
+    joins=frozenset(),
+    hits=None,
 ) -> set[str]:
     try:
-        mapping = Mapping(manifest)
+        mapping = Mapping(
+            manifest, set(selected_refs), dialect or manifest["policy"]["dialect"], joins
+        )
         mapping.check_origins(analysis)
         if selected_refs:
-            Review(tree, analysis, mapping, dialect or manifest["policy"]["dialect"]).check(
-                selected_refs
-            )
+            review = Review(tree, analysis, mapping, mapping.dialect)
+            review.check(set(selected_refs))
+            if hits is not None:
+                hits.update(review.hits)
         return mapping.used
     except (SqlglotError, KeyError, TypeError, AttributeError, RecursionError) as exc:
         raise ValueError("映射证据不完整") from exc

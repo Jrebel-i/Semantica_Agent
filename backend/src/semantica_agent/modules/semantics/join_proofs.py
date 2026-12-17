@@ -17,7 +17,16 @@ from semantica_agent.modules.warehouse.publication import latest_success
 def scope(batch, join, items):
     data = {k: v for k, v in join.payload.items() if k != "quality_report_sha256"}
     sides = ("from", "to")
-    datasets = [items["dataset:" + data[k]].payload for k in sides]
+    # S09 reconstructs fields from release evidence, which includes runtime
+    # eligibility. Hash the reviewed expressions, excluding derived flags.
+    datasets = []
+    for side in sides:
+        dataset = items["dataset:" + data[side]].payload
+        fields = {
+            name: {k: v for k, v in field.items() if k != "blocked_dialects"}
+            for name, field in dataset["fields"].items()
+        }
+        datasets.append(dict(dataset, fields=fields))
 
     def columns(pair):
         return [ds["fields"][pair[k]]["column"] for k, ds in zip(sides, datasets, strict=True)]
@@ -140,13 +149,14 @@ def review_reports(session, project, files, batch_id):
     changed = {
         row["file_path"]: load_strict_yaml(row["yaml_content"])
         for row in files
-        if row["layer"] == "mapping"
+        if row["layer"] == "semantic"
     }
     targets = {
         join["ref"]
         for doc in changed.values()
-        for join in doc.get("joins", [])
-        if join.get("quality_report_sha256") and "deprecated" not in join
+        for relationship in doc.get("relationships", [])
+        for join in [relationship["nonportable_extensions"][0]["data"]]
+        if join.get("quality_report_sha256")
     }
     if not targets:
         return {}

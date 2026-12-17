@@ -279,7 +279,7 @@ def preview_change(
                 or change.column == field.column
             ):
                 raise _invalid("请从来源表的 B1 列中选择不同的物理列")
-            remap_field(doc, change.field, change.column)
+            remap_field(doc, change.dataset, change.field, change.column)
             ref = field.ref
         else:
             raise _invalid("请通过原生 Mapping 文档编辑绑定")
@@ -319,8 +319,8 @@ def validate_mapping_delta(
             raise _invalid(f"{item.name} · {'、'.join(item.issues)}")
 
 
-def remap_field(doc, field, column):
-    ds = doc["datasets"][0]
+def remap_field(doc, dataset, field, column):
+    ds = next(d for d in doc["datasets"] if doc["name"] + "." + d["name"] == dataset)
     target = next(f for f in ds["fields"] if f["name"] == field)
     target["expression"]["sql"] = column
 
@@ -348,7 +348,7 @@ def validate_ledger_draft(
     target = changes[0]
     expected = deepcopy(docs[path])
     if target.kind == "field" and target.ref in before:
-        remap_field(expected, target.field, target.column)
+        remap_field(expected, target.dataset, target.field, target.column)
     if doc != expected:
         raise _invalid("草稿包含额外变更，请重新预览")
     validate_mapping_delta(before, after, target.ref)

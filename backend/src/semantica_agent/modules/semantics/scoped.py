@@ -1,0 +1,347 @@
+"""Scoped Ossie expressions. The only executable formula is the standard SQL tree."""
+
+import re
+from graphlib import CycleError, TopologicalSorter
+
+import sqlglot
+from sqlglot import exp
+
+from semantica_agent.modules.query.syntax import check_function_token
+
+from .native import Invalid, unique
+
+DIALECTS = ("doris", "presto")
+
+
+def parse(text, dialect, path):
+    try:
+        nodes = sqlglot.parse(text, read=dialect)
+        if (
+            len(nodes) == 1
+            and nodes[0] is not None
+            and not any(n.comments for n in nodes[0].walk())
+        ):
+            for node in nodes[0].walk():
+                try:
+                    check_function_token(node, text, dialect, logical=True)
+                except ValueError as exc:
+                    raise Invalid(path, f"{dialect} · {exc}") from exc
+            return nodes[0]
+    except (sqlglot.errors.SqlglotError, RecursionError):
+        pass
+    raise Invalid(path, f"{dialect} 表达式无法核验")
+
+
+def blocked_dialects(expression):
+    blocked = []
+    for alt in expression.get("nonportable_dialects", []):
+        dialect = alt["dialect"].lower()
+        try:
+            if (
+                parse(alt["expression"], dialect, "").sql()
+                == parse(expression["sql"], dialect, "").sql()
+            ):
+                continue
+        except Invalid:
+            pass
+        blocked.append(dialect)
+    return blocked
+
+
+def check_dialects(expr, path):
+    seen = set()
+    for alt in expr.nonportable_dialects:
+        name = alt.dialect.lower()
+        if name not in DIALECTS:
+            raise Invalid(path, "仅支持 Doris 或 Presto")
+        unique(seen, name, path)
+
+
+def predicate(text, fields, path, *, window=False):
+    from .validator import _UNSAFE_SQL_RE, _valid_predicate
+
+    if _UNSAFE_SQL_RE.search(text) or not _valid_predicate(text):
+        raise Invalid(path, "须为逻辑字段比较")
+    for dialect in DIALECTS:
+        node = parse(text, dialect, path)
+        columns = list(node.find_all(exp.Column))
+        if not columns or any(c.table or c.name not in fields for c in columns):
+            raise Invalid(path, "筛选须引用本数据集逻辑字段")
+        if node.find(exp.Placeholder) and not (
+            window
+            and re.fullmatch(
+                r"\s*[a-zA-Z_]\w*\s+BETWEEN\s+:start_day\s+AND\s+:end_day\s*", text, re.I
+            )
+        ):
+            raise Invalid(path, "日期窗口须为 BETWEEN :start_day AND :end_day")
+
+
+def formula(text, names, fields, path):
+    """Allow arithmetic over aggregates, with explicit null and rounding semantics."""
+    if not re.fullmatch(r"[a-zA-Z_0-9.,()+*/\s-]+", text):
+        raise Invalid(path, "不支持的指标表达式")
+    refs = set()
+
+    def visit(node):
+        if isinstance(node, exp.Literal) and node.is_number:
+            return
+        if isinstance(
+            node,
+            (
+                exp.Add,
+                exp.Sub,
+                exp.Mul,
+                exp.Div,
+                exp.Paren,
+                exp.Neg,
+                exp.Nullif,
+                exp.Coalesce,
+                exp.Round,
+            ),
+        ):
+            for child in node.iter_expressions():
+                visit(child)
+            return
+        if not isinstance(node.this, exp.Column) or list(node.iter_expressions()) != [node.this]:
+            raise Invalid(path, "指标只能通过聚合引用字段或指标")
+        c = node.this
+        if fields is None:
+            key = c.table, c.name
+            if not isinstance(node, exp.Agg) or len(c.parts) != 2 or key not in names:
+                raise Invalid(path, f"须用 AGG 引用同模型数据集指标，无法解析 {c.sql()}")
+            refs.add(names[key])
+        elif (
+            not isinstance(node, (exp.Sum, exp.Avg, exp.Count, exp.Min, exp.Max))
+            or len(c.parts) != 1
+            or c.name not in fields
+        ):
+            raise Invalid(path, "只能聚合本数据集的逻辑字段")
+
+    for dialect in DIALECTS:
+        node = parse(text, dialect, path)
+        try:
+            visit(node)
+        except RecursionError as exc:
+            raise Invalid(path, "表达式嵌套过深") from exc
+        if not node.find(exp.Column):
+            raise Invalid(path, "缺少聚合输入")
+    return refs
+
+
+def check_model(model, refs):
+    from .native import check_expression
+
+    datasets = {}
+    names = {}
+    seen = set()
+    for i, ds in enumerate(model.datasets):
+        path = f"datasets[{i}]"
+        unique(seen, ds.name.casefold(), path + ".name")
+        fields = datasets[ds.name] = {f.name for f in ds.fields}
+        local = set()
+        for j, f in enumerate(ds.fields):
+            p = f"{path}.fields[{j}]"
+            unique(local, f.name.casefold(), p + ".name")
+            check_expression(f, p + ".expression.sql")
+            check_dialects(f.expression, p + ".expression.nonportable_dialects")
+        if ds.nonportable_extensions:
+            grain = ds.nonportable_extensions[0].data.grain
+            if len(set(grain)) != len(grain) or set(grain) - fields:
+                raise Invalid(
+                    path + ".nonportable_extensions[0].data.grain", "粒度须为不重复的已声明字段"
+                )
+        for j, m in enumerate(ds.metrics):
+            unique(local, m.name.casefold(), f"{path}.metrics[{j}].name")
+            names[ds.name, m.name] = m.nonportable_extensions[0].data.ref
+    joins = set()
+    for i, join in enumerate(model.relationships):
+        p = f"relationships[{i}]"
+        data = join.nonportable_extensions[0].data
+        unique(joins, join.name, p + ".name")
+        unique(refs, data.ref, p + ".nonportable_extensions[0].data.ref")
+        if join.left == join.to or len(join.from_columns) != len(join.to_columns):
+            raise Invalid(p, "关联方向或键对不完整")
+        for side, ds, keys in [
+            ("from", join.left, join.from_columns),
+            ("to", join.to, join.to_columns),
+        ]:
+            if data.partition_alignment:
+                keys = keys + [data.partition_alignment.model_dump(by_alias=True)[side]]
+            if ds not in datasets or set(keys) - datasets[ds] or len(set(keys)) != len(keys):
+                raise Invalid(p + "." + side, "关联数据集或键不存在或重复")
+    scopes = [
+        (f"datasets[{i}].", ds.metrics, datasets[ds.name]) for i, ds in enumerate(model.datasets)
+    ]
+    for prefix, metrics, fields in [*scopes, ("", model.metrics, None)]:
+        local = set()
+        for i, m in enumerate(metrics):
+            p = f"{prefix}metrics[{i}]"
+            ext = p + ".nonportable_extensions[0].data"
+            data = m.nonportable_extensions[0].data
+            unique(local, m.name.casefold(), p + ".name")
+            unique(refs, data.ref, ext + ".ref")
+            check_dialects(m.expression, p + ".expression.nonportable_dialects")
+            formula(m.expression.sql, names, fields, p + ".expression.sql")
+            if fields is None and (data.required_filters or data.metric_variants):
+                raise Invalid(ext, "模型级指标须从数据集指标继承过滤和变体")
+            if fields is not None and data.depends_on_metrics:
+                raise Invalid(ext + ".depends_on_metrics", "数据集指标不能引用其他指标")
+            for key in (
+                "depends_on_metrics",
+                "required_filters",
+                "supported_dimensions",
+                "unsupported_dimensions",
+            ):
+                values = getattr(data, key)
+                if len(set(values)) != len(values):
+                    raise Invalid(ext + "." + key, "重复声明")
+            if set(data.supported_dimensions) & set(
+                data.unsupported_dimensions
+            ) or data.dimension_roles.keys() - set(data.supported_dimensions):
+                raise Invalid(ext, "维度或角色声明冲突")
+            for j, text in enumerate(data.required_filters):
+                predicate(text, fields, f"{ext}.required_filters[{j}]", window=True)
+            variants = set()
+            for j, v in enumerate(data.metric_variants):
+                unique(variants, v.name, f"{ext}.metric_variants[{j}].name")
+                formula(v.sql, names, fields, f"{ext}.metric_variants[{j}].sql")
+
+
+def check_dimensions(items):
+    from .extensions import DimensionPaths
+
+    paths = DimensionPaths(
+        (i.payload for i in items.values() if i.kind == "binding"),
+        (i.payload for i in items.values() if i.kind == "join"),
+    )
+    for ref, item in items.items():
+        if item.kind != "metric":
+            continue
+        data = item.payload
+        for dim in data.get("unsupported_dimensions", []):
+            if dim not in items:
+                yield ref, f"禁用维度不存在 {dim}"
+        for dim in data.get("supported_dimensions", []):
+            selected = data.get("dimension_roles", {}).get(dim)
+            roles = set()
+            for leaf in data.get("expression_dependencies", [ref]):
+                source = items[leaf]
+                role = source.payload.get("dimension_roles", {}).get(dim)
+                choices = paths.choices(source.dataset, dim, role)
+                if dim not in source.payload.get("supported_dimensions", []) or len(choices) != 1:
+                    yield ref, f"维度 {dim} 未绑定或角色路径不唯一"
+                    return
+                roles.add(choices[0][0])
+            if len(roles) != 1 or selected and selected not in roles:
+                yield ref, f"派生维度 {dim} 的角色不一致"
+
+
+def metric_index(items):
+    index = {"dataset": {}, "model": {}, "by_ref": {}}
+    for ref, item in items.items():
+        if item.kind != "metric":
+            continue
+        data = item.payload
+        scope = "dataset" if item.dataset else "model"
+        key = (item.dataset or data["model"]) + "." + data["name"]
+        if key in index[scope]:
+            raise ValueError("重复指标名称")
+        index[scope][key] = ref
+        index["by_ref"][ref] = [scope, key]
+    return index
+
+
+def _matches_expansion(tree, nested, direct, dialect):
+    # Collapse whole subtrees only. A stray atomic reference outside a matched
+    # subtree must itself be a declared business dependency.
+    patterns = {}
+    for item in nested:
+        node = parse(item.payload["expression"]["sql"], dialect, "")
+        patterns[node] = (node.sql(), item.ref)
+    if len(patterns) != len(nested):
+        return False
+    used = set()
+    pending = [tree]
+    while pending:
+        node = pending.pop()
+        match = patterns.get(node)
+        if match and match[0] == node.sql():
+            used.add(match[1])
+        elif isinstance(node, exp.Agg):
+            used.add((node.this.table, node.this.name))
+        else:
+            pending.extend(node.iter_expressions())
+    return used == {item.ref for item in nested} | direct
+
+
+def check_expansion(items, pending=None):
+    """Verify an already expanded candidate without inventing a second formula language."""
+    metrics = {r: i for r, i in items.items() if i.kind == "metric"}
+    graph = {r: set(i.payload.get("depends_on_metrics", [])) for r, i in metrics.items()}
+    try:
+        order = list(TopologicalSorter(graph).static_order())
+    except CycleError as exc:
+        yield exc.args[1][0], "业务依赖成环"
+        return
+    for ref in order:
+        if ref not in metrics:
+            continue
+        item = metrics[ref]
+        data = item.payload
+        if item.dataset:
+            continue
+        deps = graph[ref]
+        if any(d not in metrics or metrics[d].payload["model"] != data["model"] for d in deps):
+            yield ref, "待绑定、缺失或跨模型的上游指标"
+            continue
+        leaves = set(data["expression_dependencies"])
+        expected = set()
+        nested = []
+        for d in deps:
+            upstream = metrics[d]
+            if upstream.dataset:
+                expected.add(d)
+            else:
+                nested.append(upstream)
+                expected.update(upstream.payload["expression_dependencies"])
+        if expected != leaves:
+            yield ref, "业务依赖与展开后的表达式依赖不一致"
+            continue
+        if not nested:
+            continue
+        reason = _expansion_issue(items, metrics, data, deps, leaves, nested)
+        if reason:
+            if pending is None:
+                yield ref, "留审 · " + reason
+            else:
+                pending.append(
+                    dict(ref=ref, depends_on_metrics=data["depends_on_metrics"], reason=reason)
+                )
+
+
+def _expansion_issue(items, metrics, data, deps, leaves, nested):
+    inputs = [metrics[d] for d in leaves]
+    if len({i.dataset for i in inputs}) != 1 or any(
+        i.payload.get("metric_variants") or not items["dataset:" + i.dataset].payload["grain"]
+        for i in inputs
+    ):
+        return "无法证明聚合粒度、变体与关联路径一致"
+    guards = (
+        "required_filters",
+        "supported_dimensions",
+        "unsupported_dimensions",
+        "dimension_roles",
+    )
+    if any(i.payload.get(k) != inputs[0].payload.get(k) for i in inputs for k in guards) or any(
+        i.payload.get(k) != data.get(k) for i in nested for k in guards[1:]
+    ):
+        return "无法证明过滤、维度角色或时间窗口一致"
+    direct = {
+        (metrics[d].dataset.split(".")[1], metrics[d].payload["name"])
+        for d in deps
+        if metrics[d].dataset
+    }
+    for dialect in DIALECTS:
+        tree = parse(data["expression"]["sql"], dialect, "")
+        if not _matches_expansion(tree, nested, direct, dialect):
+            return "未完整保留上游公式，无法证明空值与舍入语义一致"

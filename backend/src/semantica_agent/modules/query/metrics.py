@@ -60,6 +60,7 @@ class Review:
         self.tree = tree
         self.period = None
         self.proved = set()
+        self.hits = set()
 
     def _resolve(self, query, outer, optional=False):
         if id(query) in self.aliases:
@@ -116,7 +117,7 @@ class Review:
             raise ValueError("逻辑字段不能跨数据集")
         return ("field", self.mapping.origin(dataset, node.name))
 
-    def filters(self, dataset, predicate, *, selection=False):
+    def filters(self, dataset, predicate, evidence, *, selection=False):
         table = self.mapping.table(dataset)
         if selection and table.casefold() in self.optional:
             raise ValueError("左关联右侧预筛选不能证明整体切片")
@@ -146,12 +147,13 @@ class Review:
             else:
                 raise ValueError("缺少同一数据集的必选筛选")
             self.proved.add(id(actual))
+        self.hits.add(evidence)
 
     def _derived(self, data, expression):
         formulas = {}
-        for ref in data["depends_on_metrics"]:
-            source = self.mapping.payload(ref)
-            key = source["dataset"], ref.split("__", 1)[-1]
+        for ref in data["expression_dependencies"]:
+            source = self.mapping.metric(ref)
+            key = source["dataset"], source["name"]
             if key in formulas or source["scope"] != "dataset":
                 raise ValueError("派生指标来源不唯一或无法展开")
             formulas[key] = self.formula(ref)
@@ -160,7 +162,9 @@ class Review:
         def expand(node):
             if not isinstance(node, exp.Agg) or not isinstance(node.this, exp.Column):
                 raise ValueError("派生指标须显式引用 AGG")
-            key = node.this.table, node.this.name
+            if len(node.this.parts) != 2:
+                raise ValueError("AGG 必须限定数据集")
+            key = data["model"] + "." + node.this.table, node.this.name
             used.add(key)
             return formulas[key]
 
@@ -170,7 +174,7 @@ class Review:
         return result
 
     def formula(self, ref):
-        data = self.mapping.payload(ref)
+        data = self.mapping.metric(ref)
         if data.get("metric_variants"):
             raise ValueError("需先明确指标变体")
         expr = data["expression"]
@@ -184,10 +188,20 @@ class Review:
         )
         expression = sqlglot.parse_one(sql, read=self.dialect)
         if data["scope"] == "derived":
+            pending = list(data["depends_on_metrics"])
+            seen = set()
+            while pending:
+                dependency = pending.pop()
+                if dependency not in seen:
+                    seen.add(dependency)
+                    source = self.mapping.metric(dependency)
+                    if source["model"] != data["model"]:
+                        raise ValueError("业务依赖跨模型")
+                    pending.extend(source.get("depends_on_metrics", []))
             return self._derived(data, expression)
         dataset = data["dataset"]
-        for predicate in data.get("required_filters", []):
-            self.filters(dataset, predicate)
+        for i, predicate in enumerate(data.get("required_filters", [])):
+            self.filters(dataset, predicate, f"{ref}.required_filters[{i}]")
         return _shape(expression, lambda c: self._logical(dataset, c))
 
     def _dimensions(self):
@@ -209,7 +223,7 @@ class Review:
         data = self.mapping.payload(metric)
         # Derived metrics inherit physical bindings from the approved atomic sources.
         sources = set(self.mapping.items[metric]["sources"])
-        for dependency in data.get("depends_on_metrics", []):
+        for dependency in data.get("expression_dependencies", []):
             sources.update(self._bindings(dependency))
         for ref in sources:
             if not ref.startswith("binding:") or ref not in self.mapping.items:
@@ -224,9 +238,15 @@ class Review:
             ):
                 yield ref
 
-    def _origin(self, ref):
+    def _origins(self, ref):
         data = self.mapping.items[ref]["payload"]
-        return "field", self.mapping.origin(data["dataset"], data["field"], record=False)
+        keys = data.get("composite_keys") or [data["field"]]
+        origins = {
+            ("field", self.mapping.origin(data["dataset"], key, record=False)) for key in keys
+        }
+        if len(origins) != len(keys):
+            raise ValueError("复合键物理列不能重复")
+        return origins
 
     def check(self, refs):
         metrics = {ref for ref in refs if ref.startswith("metric:")}
@@ -240,24 +260,34 @@ class Review:
             if ref.startswith("binding:"):
                 selected.add(ref)
             if ref.startswith("segment:") or data.get("filter_predicate"):
-                self.filters(data["dataset"], data["filter_predicate"], selection=True)
+                self.filters(
+                    data["dataset"],
+                    data["filter_predicate"],
+                    ref + ".filter_predicate",
+                    selection=True,
+                )
         grouped, filtered = self._dimensions()
         for ref in selected:
-            if (
-                not self.mapping.payload(ref).get("filter_predicate")
-                and self._origin(ref) not in grouped | filtered | actual
-            ):
+            if not self._origins(ref) <= grouped | filtered | actual:
                 raise ValueError("查询未使用选定维度")
-        for metric in metrics:
-            allowed = set(self._bindings(metric))
+        # A role-only query has no metric from which to inherit other dimensions.
+        for metric in metrics or {None}:
+            allowed = set(self._bindings(metric)) if metric else selected
             if not selected <= allowed:
                 raise ValueError("指标不支持所选维度或角色")
             for origin in grouped | filtered:
-                matches = {ref for ref in allowed if self._origin(ref) == origin}
+                matches = {ref for ref in allowed if origin in self._origins(ref)}
                 if len(matches) != 1:
                     raise ValueError("维度未绑定、角色不匹配或有歧义")
-                binding = self.mapping.payload(matches.pop())
+                ref = matches.pop()
+                binding = self.mapping.payload(ref)
+                if binding.get("role_alias") and ref not in selected:
+                    raise ValueError("须明确选择分组角色")
+                if not self._origins(ref) <= (grouped if origin in grouped else filtered):
+                    raise ValueError("复合维度缺少完整键")
                 if predicate := binding.get("filter_predicate"):
-                    self.filters(binding["dataset"], predicate, selection=True)
+                    self.filters(
+                        binding["dataset"], predicate, ref + ".filter_predicate", selection=True
+                    )
         if metrics and expected != actual - grouped:
             raise ValueError("输出表达式与选定指标不匹配")

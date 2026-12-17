@@ -50,6 +50,24 @@ S01 运维入口沿用工作台平台管理权限。系统事件和任务的列�
 
 后续契约沿用 0003 对 ADR 0002 第 5 条的唯一输出调整。数仓 c_zone_hits 仅使用 source_path、anchor、start_line、end_line，切换由 S17.8 同步所有消费者。S17.5 纯证据事件绑定 project_id、proposal_id、revision、base_c_commit、evidence_sha256。发布去重须包含构建契约版本、已审证据清单、A/B 快照、Git 和配置。S17.9–10 计划目的区分业务指标、本人明确的独立物理核查和待澄清。服务端固定身份、项目、会话、SA、发布、目标引用、依赖摘要、SQL 摘要、方言和计划版本。待澄清不能执行，目的声明与执行确认分开，变化、过期或撤权使确认失效。
 
+### S17.2 作用域和执行证据 · #121
+
+沿用 S17.1 的文档版本、闭合容器和审批流程，以下内容取代首票的单数据集、单字段和 SUM 限制。只读旧发布缺少指标索引时不能用于指标取数，需从已审原生文件重新构建。OpenAPI 和 MCP 字段结构不变。
+
+| 对象 | S17.2 约束 |
+| --- | --- |
+| 本体 | ValueType 继承 String、Integer、Decimal、Date、Timestamp、Boolean 之一。EntityType 的 identify_by 按顺序列出指向值类型的单目标 relationships。关系 annotations.semantica.type 可为 identified-by、related-to 或 mutually-exclusive，标识关系须与 identify_by 一致。 |
+| 数据集与关联 | 数据集扩展 grain 为有序逻辑字段名，不能声明 primary_key。模型 relationships 用 from、to、from_columns、to_columns、cardinality，扩展含 ref、is_default_join，可选 partition_alignment（from、to 逻辑字段）和 quality_report_sha256。执行只接受唯一默认、完整对齐的 ManyToOne 或 OneToOne，核对两端粒度、B1、当前授权报告及语义模型文件审批，撤销时沿依赖禁用。 |
+| 指标 | 数据集和模型指标的扩展均需 ref。支持 supported_dimensions、unsupported_dimensions、dimension_roles（概念 ref 到角色）、unit、approval_policy（manual_required）。数据集指标可声明 required_filters，日期参数使用 `day_num BETWEEN :start_day AND :end_day`。metric_variants 每项为 name、sql，未明确变体时阻断。expression.sql 必填，Doris 和 Presto 补充表达式须与标准 AST 等价，无法证明时禁用该方言。 |
+| 模型级派生 | 只用 `AGG(dataset.name)` 访问本模型数据集指标。depends_on_metrics 保留原业务依赖，省略时按表达式解析。多级候选提交已展开标准式，校验同数据集、过滤、窗口、维度角色及完整上游子树。依赖缺失、成环、作用域错引或结构非法直接拒绝。结构合法但无法证明等价时，仅允许批量预览和 S11 手工草稿留审。发布将 expression_dependencies 和业务依赖都纳入影响传播。 |
+| 独立 Mapping | 每对本体和模型唯一。根扩展 bindings 用 ref、concept_ref、有序 fields（dataset.field）定位 object_mappings，可附 relationship_path、role_alias、filter_predicate。复合标识用有序 referent_mappings，composite_keys 为同序字段短名。独立 segments 每项为 ref、display_name、dataset、filter_predicate，可单独使用并保留空 concept_mappings。 |
+
+批量预览的 `impact_summary.scoped_assets` 按 ref 输出受影响项的 scope、detail，`affected_metrics` 覆盖未编辑下游。S07 固定 `metric_index.dataset[model.dataset.name]`、`metric_index.model[model.name]` 和反向 `by_ref[ref] = [作用域类别, 限定名称]`。S09 从同版有效证据核对索引、所选角色及物理列。成功时 `catalog_schema.detail` 分别列出切片和绑定的 `ref.filter_predicate` 以及指标的 `ref.required_filters[i]`，相同谓词保留各自的依据。
+
+`impact_summary.pending_expansions` 在有待核实候选时列出 `ref`、`depends_on_metrics` 和 `reason`。S11 每次保存手工稿时根据完整候选树重算对应的 `pending_items`，记录 `target_ref`、`depends_on_metrics` 和 `description`，强制 `required=true`、`status=UNRESOLVED`。手动改状态不能解除阻断。修订通过等价核验后移除相应的自动核验项。审批、提交和构建使用严格校验。
+
+选择绑定必须实际使用其全部物理字段，只有切片或绑定时，分组及额外过滤也须受所选绑定约束。复合键的物理来源必须互异。关联证明摘要保留原始表达式，排除运行时派生的 `blocked_dialects`。方言补充在 AST 等价对比前按 S09 白名单检查原始函数名。
+
 ## MCP 工具与 SSE 事件
 
 S08 持有项目 MCP 传输及工具注册，以下模块提供用例。工具参数、样例和项目类型以契约 §3 为准。

@@ -59,11 +59,12 @@ def _dataset(view, join, side, table):
     return SimpleNamespace(payload=dict(ds, fields=fields))
 
 
-def _proof(view, left, right):
+def _proof(view, left, right, model):
     choices = [
         ref
         for ref, proof in view.get("join_proofs", {}).items()
         if proof["scope"]["tables"] == [left, right]
+        and (model is None or view["evidence"][ref]["payload"]["model"] == model)
     ]
     _require(len(choices) == 1, "未找到唯一且方向一致的已审路径")
     ref = choices[0]
@@ -156,7 +157,7 @@ def _relation(node, analysis):
     return table, group
 
 
-def _check_join(join, analysis, view):
+def _check_join(join, analysis, view, model):
     query = join.parent
     _require(
         isinstance(query, exp.Select)
@@ -169,7 +170,7 @@ def _check_join(join, analysis, view):
     left, lgroup = _relation(source, analysis)
     right, rgroup = _relation(join.this, analysis)
     _require(left != right, "不支持自关联")
-    proof = _proof(view, left, right)
+    proof = _proof(view, left, right, model)
     expected = list(proof["keys"])
     if proof["alignment"]:
         expected.append(proof["alignment"])
@@ -204,7 +205,7 @@ def _check_join(join, analysis, view):
     return proof["ref"]
 
 
-def check_grain(tree, analysis, manifest) -> set[str]:
+def check_grain(tree, analysis, manifest, *, model=None) -> set[str]:
     try:
         for query in tree.find_all(exp.Select):
             if query is tree or isinstance(query.parent, exp.CTE):
@@ -214,7 +215,7 @@ def check_grain(tree, analysis, manifest) -> set[str]:
                 and isinstance(query.parent.parent, (exp.From, exp.Join)),
                 "无法验证谓词或标量子查询的关联路径，请使用已审 JOIN",
             )
-        return {_check_join(join, analysis, manifest) for join in tree.find_all(exp.Join)}
+        return {_check_join(join, analysis, manifest, model) for join in tree.find_all(exp.Join)}
     except (KeyError, TypeError, ValueError, AttributeError, RecursionError) as exc:
         if str(exc).startswith("fanout_grain_check"):
             raise
