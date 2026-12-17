@@ -2,6 +2,7 @@
 
 import re
 import time
+from collections import deque
 from contextlib import closing, nullcontext, suppress
 from types import SimpleNamespace
 from uuid import uuid4
@@ -18,6 +19,99 @@ from .models import ChatRun, ChatSession
 
 MAPPING_UNAVAILABLE = "EVAL_MAPPING_UNAVAILABLE"
 JOIN_FANOUT = "EVAL_JOIN_FANOUT"
+
+
+def _related(node, links, nodes, ranked, question):
+    """Prefer named scenario members, then its overview. Follow only issued links."""
+    members = [link for link in links if "section_count" not in link]
+    if node["kind"] == "scenario":
+        named = {
+            link["ref"]
+            for link in members
+            if link["ref"] in question
+            or evidence.matching_term(
+                question, nodes[link["ref"]]["name"], nodes[link["ref"]]["payload"]
+            )
+        }
+        selected = named or set(node["payload"].get("overview_metrics", []))
+        members = [link for link in members if link["ref"] in selected] if selected else members[:1]
+    yield from members
+    for link in links:
+        if "section_count" in link:
+            # Prefer an already ranked chapter of this exact topic, otherwise its issued start.
+            yield ranked.get(link["ref"], link)
+
+
+def _read_for_answer(state, ctx, result, decision, trace, authorize):
+    hits = result["c_zone_hits"]
+    if not any(hit.get("source_path") for hit in hits) or decision.options or decision.reason:
+        return ""
+    release, _, question = ctx._choice_search
+    nodes = {n["id"]: n for n in release.manifest["graph"] if n["zone"] == "C"}
+    ranked = {}
+    for hit in hits:
+        if hit["source_path"]:
+            ranked.setdefault(
+                hit["entity_ref"],
+                dict(
+                    ref=hit["entity_ref"],
+                    **{k: hit[k] for k in ("source_path", "anchor", "start_line", "end_line")},
+                ),
+            )
+    root = next(
+        (
+            h
+            for h in hits
+            if h["source_path"]
+            and (
+                h["entity_kind"] in {"scenario", "pending_metric", "knowledge"}
+                or (h["entity_kind"] == "metric" and not decision.selected_refs)
+                or h["entity_ref"] in (decision.selected_refs or [])
+            )
+        ),
+        None,
+    )
+    if not root:
+        return ""
+    queue = deque([ranked[root["entity_ref"]]])
+    seen = set()
+    ctx.detail_refs = {}
+    # Bound release verifications as well as returned characters, even for a wide DAG.
+    while queue and len(seen) < 8:
+        link = queue.popleft()
+        key = link["ref"], link["anchor"]
+        if key in seen:
+            continue
+        seen.add(key)
+        prior_usage = authorize()
+        try:
+            with trace.tool("read_knowledge_doc") if trace else nullcontext():
+                reading = evidence.read(
+                    state,
+                    ctx,
+                    dict(zone="C", path=link["source_path"], anchor=link["anchor"]),
+                    structured=True,
+                    prior_usage=prior_usage,
+                )
+        except AppError as exc:
+            if exc.code == "READ_BUDGET_EXCEEDED":
+                return " " + exc.message
+            raise
+        node = nodes[link["ref"]]
+        hit = next((h for h in hits if (h["entity_ref"], h["anchor"]) == key), None)
+        if hit is None:
+            hit = dict(
+                entity_ref=node["id"],
+                entity_kind=node["kind"],
+                display_name=node["name"],
+                description=node["payload"].get("description") or node["name"],
+                **{k: link[k] for k in ("source_path", "anchor", "start_line", "end_line")},
+            )
+            hits.append(hit)
+        hit["detail"] = reading.text
+        ctx.detail_refs[key] = reading.dependencies
+        queue.extend(_related(node, reading.references, nodes, ranked, question))
+    return ""
 
 
 def citations(state, ctx, data):
@@ -50,11 +144,16 @@ def citations(state, ctx, data):
         )
     for hit in data["c_zone_hits"]:
         yield dict(
-            detail=hit["display_name"] + " · " + hit["entity_kind"] + " · " + hit["entity_ref"],
+            detail=hit.get("detail")
+            or hit["display_name"] + " · " + hit["entity_kind"] + " · " + hit["entity_ref"],
             zone="C",
             ref=hit["entity_ref"],
             excerpt=hit["description"],
-            source=hit["yaml_file"],
+            detail_refs=getattr(ctx, "detail_refs", {}).get((hit["entity_ref"], hit["anchor"]), []),
+            source_path=hit["source_path"],
+            anchor=hit["anchor"],
+            start_line=hit["start_line"],
+            end_line=hit["end_line"],
         )
     for table in data["b_zone_tables"]:
         yield dict(
@@ -80,6 +179,12 @@ def produce(state, req, kind, trace=None):
         run = find(db, req.session_id, req.run_id, lock=True, internal=True)
         grants.verify(db, req.mcp_token, "mcp", req.project_id, req.run_id)
         return run
+
+    def check_access():
+        from semantica_agent.modules.mcp.turn import read_usage
+
+        with factory() as db:
+            return read_usage(db, authorized(db))
 
     def emit(event, **fields):
         with factory.begin() as db:
@@ -131,6 +236,12 @@ def produce(state, req, kind, trace=None):
                     state, SimpleNamespace(project_type=kind), ctx, dict(query=req.question)
                 )
                 decision = choices.assess(state, ctx, result, kind, req.question)
+                notice += _read_for_answer(state, ctx, result, decision, trace, check_access)
+                if not is_evaluation:
+                    from semantica_agent.modules.mcp.turn import record_search
+
+                    with factory.begin() as db:
+                        record_search(db, authorized(db), ctx)
                 refs = [
                     dict(c, id=f"resume-{n}" if card else f"cite-{n}", release_id=req.release_id)
                     for n, c in enumerate(citations(state, ctx, result), 1)
@@ -226,14 +337,7 @@ def produce(state, req, kind, trace=None):
                             db.get(ChatSession, req.session_id),
                             run.message_id,
                             req.release_id,
-                            decision.selected_refs
-                            if decision.selected_refs is not None
-                            else {
-                                h["entity_ref"]
-                                for h in result["c_zone_hits"]
-                                if h["yaml_file"]
-                                and h["entity_ref"].startswith(("metric:", "segment:", "binding:"))
-                            },
+                            decision.selected_refs or set(),
                         )
                     with trace.tool("validate_sql") if trace else nullcontext():
                         checked = evaluate(state, plan, frame["sql"], dialect)

@@ -149,13 +149,15 @@ def test_real_release_cross_file_paths_and_historical_anchors(kb):
 
 def test_warehouse_projections_and_runtime_quarantine(warehouse):
     import yaml
-    from test_build_diff import NET, REFUND, SALES, _next
+    from native_search_helpers import SALES, prepare_search
+    from test_build_diff import _next
     from test_build_incremental import URL as JOBS
     from test_build_incremental import execute, submit
-    from test_build_sources import prepare_warehouse
+    from test_native_scoped_metrics import GMV as NET
+    from test_native_scoped_metrics import OTHER as REFUND
 
     client, gateway, _, _ = warehouse
-    prepare_warehouse(warehouse)
+    prepare_search(warehouse)
     url = URL.replace("proj_kb", "proj_dw")
     execute(client, submit(client, "full", JOBS.replace("proj_kb", "proj_dw")))
     h, _ = account(client, project="proj_dw")
@@ -164,8 +166,8 @@ def test_warehouse_projections_and_runtime_quarantine(warehouse):
         "structuredContent"
     ]["ambiguity_candidates"]
     assert {item["column"] for item in options[0]["candidates"]} == {
-        "main_carrier",
-        "plating_carrier",
+        "order_no",
+        "client_os",
     }
     table = call(client, headers, url=url, query=SALES, zones=["B"])["structuredContent"]
     assert table["b_zone_tables"][0]["table_fqn"] == SALES
@@ -175,24 +177,34 @@ def test_warehouse_projections_and_runtime_quarantine(warehouse):
         "c_zone_hits"
     ]
     net = next(hit for hit in hits if hit["entity_ref"] == NET)
-    assert net["yaml_file"] == "c_zone/semantic/air.yaml"
+    assert net["source_path"] == "c_zone/semantic_models/air_order.semantic_model.yaml"
+    assert net["anchor"] == NET
     assert net["base_table_refs"] == [SALES] and net["required_filters"]
 
     def read():
-        return call(client, headers, "read_knowledge_doc", url=url, zone="C", path=net["yaml_file"])
+        return call(
+            client,
+            headers,
+            "read_knowledge_doc",
+            url=url,
+            zone="C",
+            path=net["source_path"],
+            anchor=net["anchor"],
+        )
 
     original = read()
     assert not original["isError"]
-    assert REFUND in {
-        item["ref"] for item in yaml.safe_load(original["content"][0]["text"])["metrics"]
-    }
-    next(r for r in gateway.tables_rows if r["column_name"] == "refund_ticket_cnt")[
-        "column_name"
-    ] = "refund_new"
+    assert yaml.safe_load(original["content"][0]["text"])["ref"] == NET
+    assert REFUND not in str(original)
+    next(
+        r
+        for r in gateway.tables_rows
+        if r["column_name"] == "paid_cny" and r["table_name"] == "other_orders"
+    )["column_name"] = "refund_new"
     _next(warehouse)
-    assert read()["isError"]
-    latest = call(client, headers, url=url, query=REFUND)
-    assert REFUND in str(latest) and "SUM(refunded)" not in str(latest)
+    assert read() == original
+    latest = call(client, headers, url=url, query=REFUND, top_k=1)
+    assert REFUND in str(latest) and "SUM(pay_amount)" not in str(latest)
     assert "仅供解释" in str(latest)
 
 
@@ -324,12 +336,12 @@ def test_multiple_roles_need_clarification_but_knowledge_only_never_exposes_colu
 
 
 def test_every_followup_needs_a_successful_search_in_this_session(warehouse):
-    from test_build_sources import prepare_warehouse
+    from native_search_helpers import SALES, prepare_search
     from test_join_proofs import release
-    from test_mcp_metadata import SALES, URL
+    from test_mcp_metadata import URL
 
     client = warehouse[0]
-    prepare_warehouse(warehouse)
+    prepare_search(warehouse)
     release(warehouse)
     token, _ = account(client, project="proj_dw")
     h = initialize(client, token, URL)

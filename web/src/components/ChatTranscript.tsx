@@ -1,3 +1,4 @@
+import {EvidenceLocation} from './EvidenceLocation';
 import {QueryCard} from './QueryCard';
 import {ClarificationCard} from './ClarificationCard';
 import {TicketVote} from './TicketVote';
@@ -59,12 +60,12 @@ function ChatTurn({turn,warehouse,readOnly,bound,archived}: {turn:Turn} & QueryA
         <p className="text-[var(--accent)]">{citation.zone} 区 · <code>{citation.ref}</code></p>
         {typeof citation.doc_id==='string' && <p>文档 {citation.doc_id}</p>}
         {typeof citation.version_id==='string' && <p>原文版本 {citation.version_id}</p>}
-        {[citation.anchor,citation.source].map((value,index)=>
-          typeof value==='string' && <p key={index} className="text-[var(--muted)]">{value}</p>)}
+        {citation.zone==='C' ? <EvidenceLocation item={citation}/> :
+          citation.anchor && <p className="text-[var(--muted)]">{citation.anchor}</p>}
         <blockquote className="mt-2 whitespace-pre-wrap">{citation.excerpt}</blockquote>
         {typeof citation.detail==='string' && citation.detail.trim() && <details className="mt-2">
           <summary tabIndex={0} className="cursor-pointer text-[var(--accent)]">
-            {citation.zone==='A'?'查看原文详情':'查看实体详情'}
+            {citation.zone==='A'?'查看原文详情':citation.source_path?.endsWith('.md')?'查看专题详情':'查看实体详情'}
           </summary>
           <pre className="mt-2 whitespace-pre-wrap">{citation.detail}</pre>
         </details>}

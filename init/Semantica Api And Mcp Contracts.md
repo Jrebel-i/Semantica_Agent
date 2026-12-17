@@ -279,7 +279,7 @@ Semantica DataAgent 不定制魔改通用 Agent 内核，而是将全部数仓�
 | 序号 | MCP 工具名 (`name`) | 职责分类 | `warehouse` (A+B+C 数仓项目) | `knowledge_only` (仅 A+C 知识项目) | 幂等/副作用属性 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | 1 | `search_knowledge` | 四路融合知识检索 | 支持（C + A + B + 成功工单） | 支持（仅 C + A + 成功工单） | 只读幂等 |
-| 2 | `read_knowledge_doc` | 读取 A 区章节原文或 C 区完整 YAML | 支持 | 支持 | 只读幂等 |
+| 2 | `read_knowledge_doc` | 读取 A 区章节或 C 区单资产和专题章节 | 支持 | 支持 | 只读幂等 |
 | 3 | `describe_tables` | 读取 B1 物理表 Schema、分区键与 C 区映射 | 支持 | 禁用（返回 `PROJECT_NO_WAREHOUSE_ZONE`） | 只读幂等 |
 | 4 | `lookup_dim_values` | 检索维度枚举值及业务词转物理码值 | 支持（B1 内联 + 同版授权维值索引） | 仅检索 C 区概念同义词表 | 只读幂等 |
 | 5 | `trace_lineage` | 查询 B2/B3 表级与字段级上下游加工血缘 | 支持 | 禁用 | 只读幂等 |
@@ -333,7 +333,10 @@ Semantica DataAgent 不定制魔改通用 Agent 内核，而是将全部数仓�
       "entity_kind": "MetricDefinition",
       "display_name": "净销售额",
       "description": "出票票面金额扣除退票金额，不含机场建设费与燃油附加费",
-      "yaml_file": "c_zone/semantic/air_sales_metrics.yaml",
+      "source_path": "c_zone/semantic_models/air_sales.semantic_model.yaml",
+      "anchor": "metric:air__net_sales_amt",
+      "start_line": null,
+      "end_line": null,
       "dialect_expressions": { "doris": "ROUND(SUM(net_sales_amt), 2)" },
       "required_filters": ["day_num 分区必选"],
       "base_table_refs": ["hive.air_dw.dws_air_ticket_sales_1d"],
@@ -379,9 +382,9 @@ Semantica DataAgent 不定制魔改通用 Agent 内核，而是将全部数仓�
 }
 ```
 
-#### 工具 2：`read_knowledge_doc`（精读 A 区文档章节与 C 区完整 YAML）
+#### 工具 2：`read_knowledge_doc`（精读 A 区章节、C 区单资产和专题）
 
-- **用途**：当 `search_knowledge` 返回的摘要切块存在上下文截断或复杂边界条款时，按文档路径与锚点/行号范围读取完整上下文。
+- **用途**：传入当前固定发布已登记的路径和锚点。C 区将 `source_path` 原样传给 `path`。YAML 仅返回单资产，唯一目标可以省略锚点，禁止行号。专题按章节锚点和章内行号精读，行号从 1 开始含首尾。省略锚点和范围只读整篇可见且未超预算的全文。服务端在 `references` 中返回新登记的目标。整篇专题引用仅列首章定位和 `section_count`，获准后可按需读取 `p1` 至 `pN`（N 为本版章节数）。单章搜索仅登记该章锚点。仅摘要的命中四项定位字段均为空。Web 每轮和 CLI 每会话各累计 32768 个 C 区字符，搜索不重置。详见[公共契约](../docs/specs/contracts.md)。
 - **`inputSchema`**：
 
 ```json
@@ -390,8 +393,8 @@ Semantica DataAgent 不定制魔改通用 Agent 内核，而是将全部数仓�
   "required": ["zone", "path"],
   "properties": {
     "zone": { "type": "string", "enum": ["A", "C"] },
-    "path": { "type": "string", "description": "例如 'quick_base/air/航空出票与销售额口径规范.md' 或 'c_zone/semantic/air_sales_metrics.yaml'" },
-    "anchor": { "type": "string", "description": "可选章节锚点 ID，如 's1'" },
+    "path": { "type": "string", "description": "例如 'quick_base/air/航空出票与销售额口径规范.md' 或 'c_zone/semantic_models/air_order.semantic_model.yaml'" },
+    "anchor": { "type": "string", "description": "资产稳定 ref 或章节锚点，如 'metric:air__gmv'、'p1'、's1'" },
     "start_line": { "type": "integer", "minimum": 1 },
     "end_line": { "type": "integer", "minimum": 1 }
   }

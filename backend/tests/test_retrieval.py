@@ -101,13 +101,15 @@ def test_unavailable_not_gap_and_debug_not_public(kb, monkeypatch):
 
 
 def test_quarantine_explains_without_execution_and_rerank_degrades(warehouse, monkeypatch):
-    from test_build_diff import NET, REFUND, _next
-    from test_build_sources import prepare_warehouse
+    from native_search_helpers import prepare_search
+    from test_build_diff import _next
+    from test_native_scoped_metrics import GMV as NET
+    from test_native_scoped_metrics import OTHER as REFUND
 
     from semantica_agent.modules.retrieval import ranking
 
     client, gateway, _, _ = warehouse
-    prepare_warehouse(warehouse)
+    prepare_search(warehouse)
     url = URL.replace("proj_kb", "proj_dw")
     execute(client, submit(client, "full", url))
     api = API.replace("proj_kb", "proj_dw")
@@ -120,20 +122,24 @@ def test_quarantine_explains_without_execution_and_rerank_degrades(warehouse, mo
     assert any(
         h["ref"] == "binding:air__sales_android" and h["sql_eligible"] for h in codes["hits"]
     )
-    next(r for r in gateway.tables_rows if r["column_name"] == "refund_ticket_cnt")[
-        "column_name"
-    ] = "refund_new"
+    next(
+        r
+        for r in gateway.tables_rows
+        if r["column_name"] == "paid_cny" and r["table_name"] == "other_orders"
+    )["column_name"] = "refund_new"
     _next(warehouse)
     execute(client, submit(client, url=url))
     result = query(REFUND)
     hit = result["hits"][0]
     assert hit["ref"] == REFUND and hit["reasons"] and not hit["sql_eligible"]
-    assert hit["zone"] == "C" and hit["paths"] and hit["snippet"]
+    assert hit["zone"] == "C" and not hit["paths"] and hit["snippet"]
     assert query(NET)["hits"][0]["sql_eligible"]
     evidence = query(REFUND, release_id=result["release_id"], evidence_ref=REFUND)["hits"][0]
-    assert "semantic/air.yaml" in evidence["source"]
-    assert "C 区提交" in evidence["evidence"] and REFUND in evidence["evidence"]
-    assert "SUM(refunded)" not in evidence["evidence"] and "refund_new" not in evidence["evidence"]
+    assert all(evidence[key] is None for key in ("source_path", "anchor", "start_line", "end_line"))
+    assert "其他销售额" in evidence["title"] and ".yaml" not in str(evidence)
+    assert (
+        "SUM(pay_amount)" not in evidence["evidence"] and "refund_new" not in evidence["evidence"]
+    )
 
     def timeout(*args, **kwargs):
         raise TimeoutError
@@ -144,13 +150,13 @@ def test_quarantine_explains_without_execution_and_rerank_degrades(warehouse, mo
 
 
 def test_fusion_four_channels_and_rerank_preserve_authority(warehouse, monkeypatch):
-    from test_build_sources import prepare_warehouse
+    from native_search_helpers import prepare_search
 
     from semantica_agent.modules.builds.indexes import LocalStores
     from semantica_agent.modules.retrieval import ranking
 
     client, _, _, _ = warehouse
-    prepare_warehouse(warehouse)
+    prepare_search(warehouse)
     vectors = []
 
     def embed(self, texts):
@@ -165,7 +171,7 @@ def test_fusion_four_channels_and_rerank_preserve_authority(warehouse, monkeypat
 
     monkeypatch.setattr(ranking, "rerank", rerank)
     options = dict(
-        query="票证航司",
+        query="android",
         channels=["c_graph", "lexical", "dim_values", "vector"],
         top_k=20,
     )
@@ -174,14 +180,15 @@ def test_fusion_four_channels_and_rerank_preserve_authority(warehouse, monkeypat
     assert hits == search(client, api, **options)["hits"]
     assert vectors[-1] == options["query"]
     best = hits[0]
-    assert best["ref"] == "concept:air__plating_carrier" and set(best["scores"]) == set(
+    assert best["ref"].startswith("binding:air__") and set(best["scores"]) == set(
         options["channels"]
     )
     assert len({h["ref"] for h in hits}) == len(hits)
     reranked = search(client, api, **options, rerank_enabled=True)["hits"]
     assert all(h["rerank_score"] is not None for h in reranked)
     assert [h["zone"] for h in reranked] == sorted((h["zone"] for h in reranked), key="CAB".index)
-    assert reranked[0]["rerank_score"] >= reranked[-1]["rerank_score"]
+    c_scores = [hit["rerank_score"] for hit in reranked if hit["zone"] == "C"]
+    assert c_scores and c_scores == sorted(c_scores, reverse=True)
     physical = search(client, api, **options, zones=["B"])["hits"]
     assert physical and all(h["zone"] == "B" and not h["sql_eligible"] for h in physical)
 

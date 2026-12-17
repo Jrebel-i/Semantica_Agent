@@ -7,7 +7,6 @@ from datetime import UTC, datetime
 from semantica_agent.modules.mcp import evidence
 from semantica_agent.modules.query.mapping import Mapping
 from semantica_agent.modules.retrieval.catalog import _active
-from semantica_agent.modules.semantics.validator import validate_zone_c_path
 
 
 @dataclass
@@ -22,19 +21,19 @@ class Decision:
 def _cite(ctx, result, ref, node):
     if any(hit["entity_ref"] == ref for hit in result["c_zone_hits"]):
         return
-    path = "c_zone/" + validate_zone_c_path(node["file_path"])
+    locator = evidence.location(node)
     data = node["payload"]
     result["c_zone_hits"].append(
         dict(
             entity_ref=ref,
             entity_kind=node["kind"],
             display_name=data.get("display_name") or ref,
-            description=data.get("description") or ref,
-            yaml_file=path,
+            description=data.get("description") or data.get("business_formula") or ref,
+            **locator,
             rerank_score=0.0,
         )
     )
-    ctx.evidence[ref] = dict(zone="C", file_path=path)
+    evidence.register(ctx.evidence, ctx._choice_search[0], node, locator)
 
 
 def _document_choices(ctx, result, view, query):
@@ -148,6 +147,17 @@ def assess(state, ctx, result, kind, question):
         raise evidence.unavailable()
     if "C" in zones and (blocked := _quarantine(result, view, query)):
         return blocked
+    if "C" in zones:
+        pending = [
+            node
+            for node in view["graph"]
+            if node["kind"] == "pending_metric"
+            and (node["id"] in query or node["payload"]["display_name"] in query)
+        ]
+        if pending:
+            node = max(pending, key=lambda n: (n["id"] in query, len(n["payload"]["display_name"])))
+            _cite(ctx, result, node["id"], node)
+            return Decision(can_generate_sql=False)
     groups = result["ambiguity_candidates"]
     if len(groups) > 1 or any(not 2 <= len(g["candidates"]) <= 5 for g in groups):
         return Decision(reason="存在多组或过多同名口径，请先限定业务范围。", can_generate_sql=False)
@@ -328,7 +338,7 @@ def _quarantine(result, view, query):
                     entity_kind=ref.split(":")[0],
                     display_name=name,
                     description=payload.get("description") or name,
-                    yaml_file=None,
+                    **evidence.location(None),
                     rerank_score=0.0,
                 )
             )

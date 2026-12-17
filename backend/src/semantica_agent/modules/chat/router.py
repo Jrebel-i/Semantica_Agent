@@ -189,7 +189,7 @@ def get_chat_session(
     with create_session_factory(request.app.state.engine).begin() as db:
         row, _ = _owned(db, _actor(request), session_id, project_id)
         result = ChatSessionItem.model_validate(row)
-        result.runs = journal.history(db, session_id)
+        result.runs = journal.history(db, session_id, settings=request.app.state.settings)
         result.shares = shares.owned(db, row)
         return _reply(request, result)
 
@@ -504,7 +504,9 @@ def stop(
         stopped = journal.cancel(db, session_id, payload.run_id)
         if stopped:
             _audit(db, actor, request, "chat_stopped", chat)
-        result = journal.item(db, journal.find(db, session_id, payload.run_id))
+        result = journal.item(
+            db, journal.find(db, session_id, payload.run_id), settings=request.app.state.settings
+        )
     cancel_runtime(request.app.state, stopped)
     return _reply(request, result)
 

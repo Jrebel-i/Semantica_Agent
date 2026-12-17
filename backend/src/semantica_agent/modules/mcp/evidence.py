@@ -1,16 +1,53 @@
 """Project the verified release into §3 evidence without exposing debug records."""
 
 from collections import defaultdict
+from dataclasses import dataclass
 
+import yaml
 from sqlalchemy.orm import Session
 
 from semantica_agent.core.errors import AppError
+from semantica_agent.modules.builds.public_assets import definition, sections
 from semantica_agent.modules.builds.views import read_release
 from semantica_agent.modules.documents.snapshots import verified_payload
 from semantica_agent.modules.evaluation.recall import similar_tickets
 from semantica_agent.modules.retrieval import ranking
 from semantica_agent.modules.retrieval.schemas import DebugSearch
 from semantica_agent.modules.semantics.validator import validate_zone_c_path
+
+READ_LIMIT = 32768
+USAGE = "$c_read_usage"
+
+
+def location(node, section=None):
+    if not node:
+        return dict(source_path=None, anchor=None, start_line=None, end_line=None)
+    return dict(
+        source_path="c_zone/" + validate_zone_c_path(node["file_path"]),
+        anchor=section["section_anchor"] if section else node["id"],
+        start_line=section["start_line"] if section else None,
+        end_line=section["end_line"] if section else None,
+    )
+
+
+def register(grants, release, node, locator, *, whole_topic=False):
+    ref = node["id"]
+    key = (
+        ref + "#" + ("*" if whole_topic else locator["anchor"])
+        if node["kind"] == "knowledge"
+        else ref
+    )
+    grants[key] = dict(
+        zone="C",
+        whole_topic=whole_topic,
+        file_path=locator["source_path"],
+        ref=ref,
+        **locator,
+        project_id=release.project_id,
+        release_id=release.release_id,
+        manifest=release.manifest_digest,
+        file_digest=release.manifest["c_file_sha256"][node["file_path"]],
+    )
 
 
 def unavailable():
@@ -97,26 +134,35 @@ def search(state, actor, context, args):
                 )
             )
         else:
-            path = "c_zone/" + validate_zone_c_path(hit.source)
-            payload = nodes.get(hit.ref, {}).get("payload", {})
+            ref = hit.ref.partition("#")[0]
+            node = nodes.get(ref)
+            payload = node["payload"] if node else {}
+            locator = dict(
+                source_path=hit.source_path,
+                anchor=hit.anchor,
+                start_line=hit.start_line,
+                end_line=hit.end_line,
+            )
             extra = {}
             if hit.kind == "metric" and hit.sql_eligible and actor.project_type == "warehouse":
                 extra = metric_fields(nodes[hit.ref], nodes, view["policy"]["dialect"])
             data["c_zone_hits"].append(
                 dict(
                     **extra,
-                    entity_ref=hit.ref,
+                    entity_ref=ref,
                     entity_kind=hit.kind,
                     display_name=hit.title,
-                    description=payload.get("description") or hit.snippet,
-                    yaml_file=None if hit.reasons else path,
+                    description=payload.get("description")
+                    or payload.get("business_formula")
+                    or hit.snippet,
+                    **locator,
                     rerank_score=score,
                 )
             )
             if hit.reasons:
                 restricted = True
             else:
-                evidence[hit.ref] = dict(zone="C", file_path=path)
+                register(evidence, release, node, locator)
     if getattr(context, "is_evaluation", False):
         # Keep actual retrieval order, before grouping and any clarification supplements.
         context.ranked_refs = [
@@ -253,7 +299,14 @@ def ambiguities(query, nodes, evidence, warehouse):
     ][:20]
 
 
-def read(state, context, args):
+@dataclass(frozen=True)
+class Reading:
+    text: str
+    references: list[dict]
+    dependencies: list[str]
+
+
+def read(state, context, args, *, structured=False, prior_usage=0):
     zone, path = args["zone"], args["path"]
     refs = {
         key: item
@@ -277,7 +330,8 @@ def read(state, context, args):
     bind(context, release)
     view = release.manifest
     if zone == "C":
-        return read_yaml(state, view, context, refs, args)
+        reading = read_c(release, context, refs, args, prior_usage=prior_usage)
+        return reading if structured else reading.text
     matches = [
         (key, r) for key, r in refs.items() if "anchor" not in args or r["anchor"] == args["anchor"]
     ]
@@ -345,7 +399,8 @@ def metric_fields(node, nodes, dialect):
     expr = payload["expression"]
     expressions = {dialect.lower(): expr["sql"]} if dialect else {}
     for item in expr.get("nonportable_dialects", []):
-        expressions[item["dialect"].lower()] = item["expression"]
+        if item["dialect"] not in payload.get("blocked_dialects", []):
+            expressions[item["dialect"].lower()] = item["expression"]
     return dict(
         base_table_refs=sorted(tables),
         required_filters=payload.get("required_filters", []),
@@ -353,39 +408,100 @@ def metric_fields(node, nodes, dialect):
     )
 
 
-def read_yaml(state, view, context, refs, args):
-    """Only return a full Git file if every entry survives publication and live fencing."""
-    from semantica_agent.modules.projects.models import Project
-    from semantica_agent.modules.semantics.batch_validator import _own_payload
-    from semantica_agent.modules.semantics.mapping_types import build_assets
-    from semantica_agent.modules.semantics.usecases import _resolve_git_adapter
-    from semantica_agent.modules.semantics.validator import load_strict_yaml
-
-    path = args["path"].removeprefix("c_zone/")
-    if not path.endswith(".yaml"):
-        raise unavailable()
-    if "anchor" in args and args["anchor"] not in refs:
-        raise unavailable()
-    active = {
-        n["id"]: n["payload"]
-        for n in view["graph"]
-        if n["zone"] == "C" and n.get("file_path") == path
+def read_c(release, context, refs, args, *, prior_usage=0):
+    view = release.manifest
+    nodes = {
+        n["id"]: n for n in view["graph"] if n["zone"] == "C" and n["id"] not in view["quarantine"]
     }
-    if not refs.keys() <= active.keys():
+    valid = []
+    for grant in refs.values():
+        node = nodes.get(grant.get("ref"))
+        if (
+            node
+            and grant.get("project_id") == release.project_id
+            and grant.get("release_id") == release.release_id
+            and grant.get("manifest") == release.manifest_digest
+            and grant.get("file_digest")
+            and grant["file_digest"] == view["c_file_sha256"][node["file_path"]]
+            and args["path"] == "c_zone/" + node["file_path"]
+            and (
+                "anchor" not in args
+                or grant["anchor"] == args["anchor"]
+                or (node["kind"] == "knowledge" and grant.get("whole_topic") is True)
+            )
+        ):
+            valid.append((node, grant))
+    if not valid:
         raise unavailable()
-    with Session(state.engine) as db:
-        project = db.get(Project, context.project_id)
-        repo = _resolve_git_adapter(
-            state.engine, project, zone_c_git_root=state.settings.resolved_zone_c_git_root
+    node, grant = valid[0]
+    grants = dict(context.evidence)
+    links = []
+    dependencies = set()
+    if node["kind"] == "knowledge":
+        chapters = {s["section_anchor"]: (s, body) for s, body in sections(view, node)}
+        if "anchor" not in args:
+            if "start_line" in args or "end_line" in args or not chapters:
+                raise unavailable()
+            # S17 withdraws the entire topic if any paragraph loses its approval.
+            text = node["payload"]["markdown"]
+        else:
+            if args["anchor"] not in chapters:
+                raise unavailable()
+            section, body = chapters[args["anchor"]]
+            first, last = section["start_line"], section["end_line"]
+            start, end = int(args.get("start_line", first)), int(args.get("end_line", last))
+            if not first <= start <= end <= last:
+                raise unavailable()
+            text = "\n".join(body.split("\n")[start - first : end - first + 1]).removesuffix("\r")
+    else:
+        if "start_line" in args or "end_line" in args:
+            raise AppError(status_code=422, code="YAML_LINES_FORBIDDEN", message="YAML 不支持行号")
+        if len(valid) != 1:
+            raise AppError(
+                status_code=422, code="ANCHOR_REQUIRED", message="请选择本次获准的资产锚点"
+            )
+        if grant["anchor"] != node["id"]:
+            raise unavailable()
+        asset = definition(node, nodes)
+        dependencies.update(ref for ref in node["sources"] if ref in nodes)
+        dependencies.update(rule["ref"] for rule in asset.get("rules", []))
+        for ref in node["sources"]:
+            target = nodes.get(ref)
+            if not target or target["kind"] not in {"metric", "pending_metric", "knowledge"}:
+                continue
+            topic = target["kind"] == "knowledge"
+            if topic:
+                # Only a verified outgoing reference grants the visible topic. A search
+                # hit on its own still authorizes just the returned chapter anchor.
+                chapters = sections(view, target)
+                first = next(chapters, None)
+                if first is None:
+                    raise unavailable()
+                locator = location(target, first[0])
+                locator["section_count"] = 1 + sum(1 for _ in chapters)
+            else:
+                locator = location(target)
+            register(grants, release, target, locator, whole_topic=topic)
+            links.append(dict(ref=ref, **locator))
+        if links:
+            asset["references"] = links
+        text = yaml.safe_dump(asset, allow_unicode=True, sort_keys=False)
+    charge(grants, len(text), prior_usage=prior_usage)
+    context.evidence = grants
+    return Reading(text, links, sorted(dependencies))
+
+
+def usage(grants):
+    used = grants.get(USAGE, {"characters": 0})["characters"]
+    if type(used) is not int or used < 0:
+        raise unavailable()
+    return used
+
+
+def charge(grants, size, *, prior_usage=0):
+    used = usage(grants)
+    if prior_usage + used + size > READ_LIMIT:
+        raise AppError(
+            status_code=422, code="READ_BUDGET_EXCEEDED", message="精读剩余预算不足，请分段读取"
         )
-    raw = repo.read_tree(view["c_commit"])[path]
-    assets = build_assets({path: load_strict_yaml(raw)}, include_yaml=False)
-    if {key: _own_payload(asset) for key, asset in assets.items()} != active:
-        raise unavailable()
-    if "start_line" not in args and "end_line" not in args:
-        return raw
-    lines = raw.splitlines()
-    start, end = int(args.get("start_line", 1)), int(args.get("end_line", len(lines)))
-    if not 1 <= start <= end <= len(lines):
-        raise unavailable()
-    return "\n".join(lines[start - 1 : end])
+    grants[USAGE] = dict(zone="usage", characters=used + size)

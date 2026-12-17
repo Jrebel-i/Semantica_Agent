@@ -7,7 +7,8 @@ from semantica_agent.core.envelope import ApiEnvelope, make_envelope
 from semantica_agent.core.errors import AppError
 from semantica_agent.core.request_context import get_request_id, get_trace_id, resolve_project_scope
 from semantica_agent.db.engine import create_session_factory
-from semantica_agent.modules.chat.models import ChatEvent, ChatRun, ChatSession
+from semantica_agent.modules.chat.journal import frames
+from semantica_agent.modules.chat.models import ChatRun, ChatSession
 from semantica_agent.modules.iam.authz import require_permission
 
 from .feedback import (
@@ -73,15 +74,11 @@ def correct(
         if not run:
             raise missing()
         if payload.target_entity_ref:
-            results = db.scalars(
-                select(ChatEvent.payload).where(
-                    ChatEvent.run_id == run.run_id, ChatEvent.event == "tool.result"
-                )
-            )
             if not any(
-                c["ref"] == payload.target_entity_ref
-                for result in results
-                for c in result.get("citations", [])
+                c["ref"] == payload.target_entity_ref and c.get("release_id") == run.release_id
+                for event in frames(db, run, 0, settings=request.app.state.settings)
+                if event.event == "tool.result"
+                for c in event.data.get("citations", [])
                 if c["zone"] == "C"
             ):
                 raise invalid()

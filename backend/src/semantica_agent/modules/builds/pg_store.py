@@ -127,13 +127,16 @@ def _project(inputs: dict) -> _Projection:
         for key, proof in proofs.items()
     ):
         raise ValueError("Missing or mismatched join proof")
+    from .public_assets import aliases as asset_aliases
+
     names = {}
+    nodes = {node["id"]: node for node in inputs["graph"]}
     for node in inputs["graph"]:
         ref = node["id"]
         if ref in names:
             raise ValueError("Duplicate graph identifier")
         name = node.get("name") or node.get("title") or ref
-        aliases = sorted(set(node.get("payload", {}).get("ai_context", {}).get("synonyms", [])))
+        aliases = sorted(set(asset_aliases(node, nodes))) if node.get("payload") else []
         names[ref] = (node["kind"], name, aliases)
         result.members["graph", ref] = (node, None, None)
         if node["kind"] == "concept":
@@ -158,6 +161,8 @@ def _project(inputs: dict) -> _Projection:
             raise ValueError("Invalid chunk identifier or anchor")
         kind, name, aliases = names[ref]
         body = chunk["text"]
+        if kind == "knowledge":
+            aliases = sorted(set([*aliases, *chunk["heading_path"]]))
         searchable = " ".join([name, ref, *aliases, body])
         tokens = " ".join(tokenize(searchable))
         card = dict(kind=kind, name=name, aliases=aliases, source_ref=ref, body=body, tokens=tokens)

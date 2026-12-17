@@ -1,7 +1,7 @@
 [
   {
     "name": "search_knowledge",
-    "description": "在本会话的固定发布检索证据。只返回有限候选，未命中不能证明知识不存在。",
+    "description": "在固定发布检索有限候选。c_zone_hits 的 source_path、anchor、start_line、end_line 由服务端登记，仅摘要时均为空。定位信息不授予取数资格。",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -42,7 +42,7 @@
   },
   {
     "name": "read_knowledge_doc",
-    "description": "读取本会话检索返回的真实路径与锚点。",
+    "description": "读取获准的 A 区章节或 C 区命中及 references。将 source_path 原样传入 path。YAML 按稳定资产 anchor 读单项，唯一目标可省略，禁止行号。专题引用只列首章及 section_count，获准整篇引用可按需指定 p1 至 pN，单章命中仅登记本章。专题按 anchor 及章节内含首尾行号读取，省略两者仅允许整篇可见且预算足够的全文。C 区共用 32768 字符，Web 按轮、CLI 按会话累计，重新搜索不重置。",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -59,11 +59,11 @@
         },
         "path": {
           "type": "string",
-          "description": "例如 'quick_base/air/航空出票与销售额口径规范.md' 或 'c_zone/semantic/air_sales_metrics.yaml'"
+          "description": "例如 'quick_base/air/航空出票与销售额口径规范.md' 或 'c_zone/semantic_models/air_order.semantic_model.yaml'"
         },
         "anchor": {
           "type": "string",
-          "description": "可选章节锚点 ID，如 's1'"
+          "description": "资产稳定 ref 或章节锚点，如 'metric:air__gmv'、'p1'、's1'"
         },
         "start_line": {
           "type": "integer",

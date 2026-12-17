@@ -16,7 +16,7 @@ from .indexes import verify_published
 from .models import Build
 from .policy import baseline, comparable, digest, restrict
 from .usecases import check_scope, current_id
-from .visibility import hide_topics, withdrawals
+from .visibility import effective_recall, hide_topics, withdrawals
 
 
 @dataclass(frozen=True)
@@ -132,21 +132,7 @@ def _read(
             raise AppError(status_code=503, code="RELEASE_INVALID", message="发布清单无法核验")
         inputs = json.loads(build.manifest)
         require_native_release(project, inputs)
-        # Preserve the pinned content while enforcing a subsequent archive transition.
-        a_recall_enabled = (
-            inputs.get("a_policy", {"online_recall": True}).get("online_recall") is True
-        )
-        if release_id and not export:
-            current = current_id(session, pid)
-            if current != version:
-                a_recall_enabled = (
-                    bool(current)
-                    and a_recall_enabled
-                    and baseline(session, pid, current)
-                    .get("a_policy", {"online_recall": True})
-                    .get("online_recall")
-                    is True
-                )
+        a_recall_enabled = effective_recall(session, inputs, version)
         if inputs["b_version"]:
             check_scope(session, settings, pid, inputs)
         published = build.storage_backend
@@ -178,7 +164,10 @@ def _read(
         with create_session_factory(engine).begin() as session:
             if inputs["b_version"]:
                 check_scope(session, settings, pid, inputs)
-            blocked = _runtime_blocks(session, settings, project, inputs)
+            a_recall_enabled = a_recall_enabled and effective_recall(session, inputs, version)
+            blocked = _runtime_blocks(
+                session, settings, project, inputs, online_recall=a_recall_enabled
+            )
             restrict(inputs, blocked)
             hidden = blocked.keys() & inputs.get("topics", {}).keys()
             hide_topics(inputs, hidden)
@@ -235,13 +224,15 @@ def _exclude_withdrawn(session, pid, inputs):
     return sections
 
 
-def _runtime_blocks(session, settings, project, inputs):
+def _runtime_blocks(session, settings, project, inputs, *, online_recall=None):
     from .impacts import blocking_reasons
 
-    return blocking_reasons(runtime_impacts(session, settings, project, inputs))
+    return blocking_reasons(
+        runtime_impacts(session, settings, project, inputs, online_recall=online_recall)
+    )
 
 
-def runtime_impacts(session, settings, project, inputs):
+def runtime_impacts(session, settings, project, inputs, *, online_recall=None):
     """Apply negative evidence only. Never add an unpublished asset to a pinned read."""
     from semantica_agent.modules.warehouse.models import DtbPullBatch
 
@@ -251,7 +242,9 @@ def runtime_impacts(session, settings, project, inputs):
     from .sources import compile_sources
 
     pid = project.project_id
-    blocked = impacts(session, inputs)
+    if online_recall is None:
+        online_recall = effective_recall(session, inputs)
+    blocked = impacts(session, inputs, online_recall=online_recall)
     if not inputs["b_version"]:
         return blocked
     latest = session.scalar(
@@ -275,12 +268,17 @@ def runtime_impacts(session, settings, project, inputs):
                 merge(ref, cause(inputs, join, "join_proof", report, f"{join} · {reason}"))
         if latest == inputs["b_version"] and comparable(session, inputs, inputs):
             return blocked
-        try:
-            candidate = compile_sources(
-                session, settings, session.get(Project, pid), allow_stale=True
-            )
-        except (AppError, ValueError, OSError, KeyError, TypeError):
-            # A draft or stale topic must not prevent checking the live B snapshot.
+        candidate = None
+        if online_recall:
+            try:
+                candidate = compile_sources(
+                    session, settings, session.get(Project, pid), allow_stale=True
+                )
+            except (AppError, ValueError, OSError, KeyError, TypeError):
+                # A draft or stale topic must not prevent checking the live B snapshot.
+                pass
+        if candidate is None:
+            # An archived release can recheck B without opening A or the current Git tree.
             from .sources import _warehouse
 
             candidate = dict(inputs, chunks=[], policy=dict(inputs["policy"]), quarantine={})

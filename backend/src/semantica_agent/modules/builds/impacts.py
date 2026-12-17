@@ -8,7 +8,7 @@ from sqlalchemy import select
 
 from .diff import _walk
 from .models import RuntimeDisable
-from .visibility import source_failures
+from .visibility import effective_recall, source_failures
 
 LABELS = {
     "business_conflict": "业务口径冲突",
@@ -350,11 +350,13 @@ def remember_damage(db, view, items):
     return current
 
 
-def impacts(db, view, failures=None):
+def impacts(db, view, failures=None, *, online_recall=None):
     edges, unknown = dependencies(view)
     rows = entries(db, view)
     if failures is None:
-        failures = source_failures(db, view)
+        if online_recall is None:
+            online_recall = effective_recall(db, view)
+        failures = source_failures(db, view, online_recall=online_recall)
     damage = []
     transient = {}
     for ref, findings in failures.items():
@@ -435,8 +437,8 @@ def commit_blocks(db, pid, sha, assets):
     return selected, blocked, hidden
 
 
-def active_blocks(db, view, failures=None):
-    return blocking_reasons(impacts(db, view, failures))
+def active_blocks(db, view, failures=None, *, online_recall=None):
+    return blocking_reasons(impacts(db, view, failures, online_recall=online_recall))
 
 
 def blocking_reasons(report):

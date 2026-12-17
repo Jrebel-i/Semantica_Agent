@@ -27,7 +27,7 @@ S01 运维入口沿用工作台平台管理权限。系统事件和任务的列�
 | S06、S15 资产、场景和导出 | 三类原生模型及 C 区专题共用文件入口。场景按本体与稳定标识局部编辑。按成员显示待绑定状态。独立切片归 Mapping 根扩展。语义损失逐项排除，导出前重验引用及权限 |
 | S04、S16 迁移与 S11 审校 | 先分流再核验，逐条记录去向。无归属本体的提案不发布。审校对照仅授权者可见。并发修改同文件返回 409 并保留输入。正文与证据均未变化时不重复提交 |
 | S11 → S07 发布 | 文件改动等对应 Git 提交，纯证据审批与待构建事件同事务。相同提交、不同审批修订区分发布。事件按实际覆盖确认，实时禁用独立于发布指针 |
-| S08 搜索与精读、S10 引用、S12 评测 | 保留十项工具。数仓 C 区命中以 source_path 替换 yaml_file，新增 anchor、start_line、end_line。YAML 锚点是稳定标识，行号为空，禁止原文件和行号回退。专题锚点是本版章节，行号从 1 开始且含首尾。仅摘要时四项均为空。精读入参不变，复核本轮授权、固定发布和累计预算 |
+| S08 搜索与精读、S10 引用、S12 评测 | 保留十项工具。数仓 C 区命中仅返回 source_path、anchor、start_line、end_line 四项定位字段。YAML 锚点是稳定标识，行号为空，禁止原文件和行号回退。专题锚点是本版章节，行号从 1 开始且含首尾。仅摘要时四项均为空。精读入参不变，复核本轮授权、固定发布和累计预算 |
 | S09、S10 查询和 CLI 澄清 | 绑定业务目标、依赖、身份和实际 SQL。无可信目的时先由本人在工作台澄清独立物理核查，再重新校验并另行确认执行。旧确认不可跨版本或会话复用。禁用、歧义、未授权或编辑未经重验时零提交 |
 
 同一票交付对应的 OpenAPI、生成类型、MCP 样例、错误及权限反例。用 [L16](acceptance.md#l16) 验证新消费者，禁止双发旧字段。
@@ -48,7 +48,11 @@ S01 运维入口沿用工作台平台管理权限。系统事件和任务的列�
 
 指标 ai_context 只接受 synonyms、examples、instructions。所有公开字符串（含对象名、说明、展示名及上下文）均不接收 A 区路径、文档标识或原文链接。首票拒绝这些位置的 HTTP(S) 和 file 链接，所有键值禁止 NUL。概念名保留锁定版 BUILT_IN_CONCEPTS 以及项目额外保留的 Timestamp、Double、Binary、Time。数据集和字段归语义模型。以 dataset:<模型名>.<数据集名> 区分各自获批的 B1 快照。即使引用同一物理表，也分别按所属语义模型文件的审批修订核对。
 
-后续契约沿用 0003 对 ADR 0002 第 5 条的唯一输出调整。数仓 c_zone_hits 仅使用 source_path、anchor、start_line、end_line，切换由 S17.8 同步所有消费者。S17.5 的证据事件与固定发布回读见下文。S17.9–10 计划目的区分业务指标、本人明确的独立物理核查和待澄清。服务端固定身份、项目、会话、SA、发布、目标引用、依赖摘要、SQL 摘要、方言和计划版本。待澄清不能执行，目的声明与执行确认分开，变化、过期或撤权使确认失效。
+S17.8 采用 0003 对 ADR 0002 第 5 条的输出调整。`search_knowledge.c_zone_hits[]` 和 Web 引用保留稳定资产标识。精读原样传 `source_path` 到 `path`。服务端逐次核验身份、项目、固定发布、文件摘要、实时撤回及已登记目标。YAML 省略锚点须恰有一个可读目标，多项返回 `ANCHOR_REQUIRED`，传行号返回 `YAML_LINES_FORBIDDEN`。单资产视图的 `references` 只列新核验并登记的目标。对整篇可见的专题只返回一条 `ref`、`source_path`、首章 `anchor`、`start_line`、`end_line` 和 `section_count`，可按需读取 `p1` 至 `pN`（N 为本版章节数）。单独搜索某章不会授予其他章的锚点权限。专题锚点如 `p1`，可选范围须在章内，无锚点且无行号只在整篇可见时读全文。两类共用 32768 字符，Web 按轮、CLI 按会话累计，重复搜索不重置，超限返回 `READ_BUDGET_EXCEEDED`。检索调试的 `ref` 与评测排名用 `knowledge:…#p1` 区分章节，命中章节也计入所属专题。纠错目标使用稳定 `ref`。定位信息不授予 SQL 资格。
+
+Web 从命中项沿已登记的指标及专题引用按需精读，每次重验授权、固定发布与剩余额度，同一轮去重。历史引用按结构化依赖、实时物理变化、关联证明和撤回状态收紧详情，内部依赖不进入 SSE。冻结策略取固定版与当前版的交集，不改写签名清单。旧专题引用缺少锚点时，成功工单只记录专题标识。
+
+S17.5 的证据事件与固定发布回读见下文。S17.9–10 计划目的区分业务指标、本人明确的独立物理核查和待澄清。服务端固定身份、项目、会话、SA、发布、目标引用、依赖摘要、SQL 摘要、方言和计划版本。待澄清不能执行，目的声明与执行确认分开，变化、过期或撤权使确认失效。
 
 ### S17.2 作用域和执行证据 · #121
 
@@ -88,7 +92,7 @@ S01 运维入口沿用工作台平台管理权限。系统事件和任务的列�
 - 数仓项目在同一文件入口接收 `knowledge/<domain>/<topic_key>.md`。域和主题键各自匹配 `^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$`，按 `knowledge:<domain>__<topic_key>` 定位。首个 `#` 标题供展示。沿用 `yaml_content` 传递 Markdown 原文，`normalized_yaml` 原样返回，`structured_doc` 只作服务端派生的预览。删除旧路径用 `operation=delete`，同批新增新路径并更新全部引用。
 - 概念的 `annotations.semantica`、场景、待绑定指标及正式指标的 SEMANTICA 扩展支持 `knowledge_refs[]`。仅允许 `ref` 和 `purpose`（`background` 或 `explanation`）。整树核对存在性及条目内唯一性。`entities` 支持 `entity_kind=knowledge`，详情列出反向引用。场景列表支持按专题 `target_ref` 过滤。阅读引用不授予 SQL 执行资格。
 - S11 创建提案和修订草稿可传 `topic_bindings[]`。每项传 `knowledge_ref`、`section_anchor`、`content_sha256`，以及非空 `source_evidence_refs[]`，每处填写 `doc_id`、`version_id`、`start_line`、`end_line`。服务端从项目已确认快照核对版本、解析器、章节、原文行和摘要。行号从 1 开始，含首尾。`impact_summary.topic_evidence` 按修订保存证据。仅原有证据与标题路径、段落摘要唯一对应时自动迁移。缺证或有歧义的段落标记 `needs_rebind`，须重绑后送审。
-- 绑定与 `GET /api/v1/distillation/{project_id}/items/{proposal_id}/revisions/{revision}/topic-sources` 需要当前项目 `distill:manage` 与 `knowledge:assets`，原文对照仅返回该版引用的行。含专题的 `decide` 批准须传 `disclosure=confirmed`，缺失或 `cannot_redact` 返回 409。Git 与 S07 复验获批摘要。发布清单 `topics` 固定路径、提交、正文摘要、章节范围和获批提案修订，`zone-c/published?release_id=...` 仅返回固定发布中的公开专题定义。仅专题项目可以没有 B 区快照。MCP 章节精读由 #127 交付。
+- 绑定与 `GET /api/v1/distillation/{project_id}/items/{proposal_id}/revisions/{revision}/topic-sources` 需要当前项目 `distill:manage` 与 `knowledge:assets`，原文对照仅返回该版引用的行。含专题的 `decide` 批准须传 `disclosure=confirmed`，缺失或 `cannot_redact` 返回 409。Git 与 S07 复验获批摘要。发布清单 `topics` 固定路径、提交、正文摘要、章节范围和获批提案修订，`zone-c/published?release_id=...` 仅返回固定发布中的公开专题定义。仅专题项目可以没有 B 区快照。MCP 章节精读见 S17.8。
 
 ### S17.5 同一 Git 提交的证据发布 · #124
 

@@ -8,6 +8,13 @@ from semantica_agent.modules.evaluation.gold import Gold
 from semantica_agent.modules.evaluation.scoring import compare, score
 
 
+def test_topic_and_chapter_share_one_rank_without_crediting_other_chapters():
+    ref = "knowledge:air__settlement"
+    gold = Gold(question="结算", references=[ref, ref + "#p1", ref + "#p2"])
+    result = score(gold, refs=[ref + "#p2", ref + "#p1"], choices=[], answer="", k=1)
+    assert result["missing_refs"] == [ref + "#p1"]
+
+
 def test_carrier_requires_both_roles_and_credits_each_reference_once_within_k():
     plating = "concept:air__plating_carrier"
     main = "concept:air__main_carrier"

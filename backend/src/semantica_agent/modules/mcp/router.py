@@ -100,12 +100,23 @@ def initialize(session, actor, params, rid, request):
             backend=actor.backend,
         )
         turn.check(session, request, ctx)
-        if session.scalar(
-            select(TurnSession.session_hash).where(
-                TurnSession.run_id == actor.run_id, TurnSession.grant_hash == actor.grant_hash
-            )
-        ):
-            return error(-32002, "Session already initialized", 409, rid)
+        from .evidence import USAGE
+
+        previous = session.scalars(
+            select(TurnSession).where(TurnSession.run_id == actor.run_id).with_for_update()
+        ).all()
+        for prior in previous:
+            if prior.grant_hash == actor.grant_hash:
+                if prior.protocol != "pending":
+                    return error(-32002, "Session already initialized", 409, rid)
+                prior.session_hash = ctx.session_hash
+                prior.protocol = version
+                ctx = prior
+                continue
+            # Reconnect or clarification in the same turn. Keep usage, never old grants.
+            if USAGE in prior.evidence:
+                ctx.evidence = {USAGE: prior.evidence[USAGE]}
+            session.delete(prior)
     else:
         ctx = McpSession(**common, sa_id=actor.sa_id)
     session.add(ctx)
@@ -225,7 +236,13 @@ def dispatch(request, raw, actor):
                 if model is McpSession
                 else []
             )
-            session.delete(context)
+            if model is TurnSession:
+                from .evidence import USAGE
+
+                context.grant_hash = "closed"
+                context.evidence = {k: v for k, v in context.evidence.items() if k == USAGE}
+            else:
+                session.delete(context)
             session.commit()
             if files:
                 cleanup(request.app.state.engine, request.app.state.settings, files)
@@ -293,8 +310,16 @@ def call_tool(request, session, context, actor, rid, params, tool):
         or (name == "lookup_dim_values" and ("table_fqn" in args or "column_name" in args))
     ):
         return tool_result(rid, "PROJECT_NO_WAREHOUSE_ZONE", True)
-    if name != "search_knowledge" and (
-        not context.searched_release or context.searched_release != context.release_id
+    gateway_read = (
+        web
+        and name == "read_knowledge_doc"
+        and args["zone"] == "C"
+        and any(item["zone"] == "C" for item in context.evidence.values())
+    )
+    if (
+        name != "search_knowledge"
+        and not gateway_read
+        and (not context.searched_release or context.searched_release != context.release_id)
     ):
         return tool_result(rid, "SEARCH_REQUIRED · 请先在本会话调用 search_knowledge", True)
     if name == "execute_query":
@@ -431,6 +456,8 @@ def call_tool(request, session, context, actor, rid, params, tool):
     except AppError as exc:
         if name == "sample_table_data":
             return tool_result(rid, exc.code + " · 个人取样不可用", True)
+        if exc.code in {"READ_BUDGET_EXCEEDED", "ANCHOR_REQUIRED", "YAML_LINES_FORBIDDEN"}:
+            return tool_result(rid, exc.code + " · " + exc.message, True)
         return tool_result(rid, exc.code + " · 证据不可用，请核对条件或重新检索", True)
     except (ValueError, KeyError, TypeError, OSError, IndexError):
         return tool_result(rid, "EVIDENCE_UNAVAILABLE", True)

@@ -290,7 +290,7 @@ def scope_answer(result, decision, card):
             for h in result["c_zone_hits"]
             if h["entity_ref"] in decision.selected_refs
             or h["entity_ref"] in allowed_sources
-            or (not card and h["entity_kind"] == "concept")
+            or (not card and (h["entity_kind"] == "concept" or h.get("detail")))
         ]
     if not decision.can_generate_sql:
         result["b_zone_tables"] = []

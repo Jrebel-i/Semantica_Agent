@@ -12,6 +12,7 @@ const title='联营航班按哪家承运人统计？';
 const gold={question:title,expected_answer:'请澄清',references:['concept:carrier'],clarifications:['出票','执飞']};
 const item={project_id:'proj_a',case_id:'Q1',revision:3,status:'approved',gold};
 const question={case_id:'Q1',revision:3,question:title,status:'completed',error_code:null,recall:0.5,recall_denominator:2,clarification_denominator:1,consistency_denominator:0,
+  sources:[{ref:'knowledge:air__flow',source_path:'c_zone/knowledge/air/flow.md',anchor:'p1',start_line:3,end_line:4}],
   missing_refs:['concept:carrier'],missing_choices:['执飞'],clarification_ok:false,answer_ok:true,
   result_ok:null,query:null,query_exec_ids:[],retryable:false};
 const report={run_id:'run-current',project_id:'proj_a',release_id:'rel-a',backend:'postgresql',data_version:'test-v4',
@@ -217,6 +218,7 @@ it('reports individual denominators and does not treat missing verification as s
   const {user}=setup((_,method)=>reply(method==='POST'?report:page));
   await user.click(await screen.findByText('运行全部已启用题'));
   await user.click(await screen.findByText(title));
+  expect(screen.getByText('c_zone/knowledge/air/flow.md · p1 · L3–L4')).toBeVisible();
   expect(screen.getByText(/金标引用 2.*需澄清 1.*已授权 0/)).toBeVisible();
   expect(screen.getByText(/结果一致.*未验证/)).toBeVisible();
 });

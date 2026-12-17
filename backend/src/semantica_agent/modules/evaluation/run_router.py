@@ -95,13 +95,13 @@ def start(request: Request, project_id: str, payload: Start) -> ApiEnvelope[Eval
     uid = _uid(request, project_id)
     rid = digest(json.dumps([project_id, uid, payload.client_request_id]))[:32]
     fingerprint = digest(payload.model_dump_json())
-    with factory() as db:
+    with factory.begin() as db:
         authorize(db, uid, project_id, "eval:manage", write=False)
         old = db.get(Batch, rid)
         if old:
             if old.fingerprint != fingerprint:
                 raise unavailable()
-            return _reply(request, report(db, old))
+            return _reply(request, report(db, old, state.settings))
     actor = _actor(request)
     require_permission(actor, "ask:chat", project_id=project_id)
     view = read_release(state.engine, state.settings, project_id, user_id=uid)
@@ -139,7 +139,7 @@ def start(request: Request, project_id: str, payload: Start) -> ApiEnvelope[Eval
                 )
                 enqueue(db, batch, task)
             db.flush()
-        return _reply(request, report(db, batch))
+        return _reply(request, report(db, batch, state.settings))
 
 
 @router.get("")
@@ -177,10 +177,10 @@ def history(
 @router.get("/{run_id}")
 def detail(request: Request, project_id: str, run_id: str) -> ApiEnvelope[EvalReport]:
     uid = _uid(request, project_id)
-    with create_session_factory(request.app.state.engine)() as db:
+    with create_session_factory(request.app.state.engine).begin() as db:
         batch = owned(db, project_id, uid, run_id)
         authorize(db, uid, project_id, "eval:manage", write=False)
-        return _reply(request, report(db, batch))
+        return _reply(request, report(db, batch, request.app.state.settings))
 
 
 def _act(request, pid, rid, key, confirm):
@@ -193,7 +193,7 @@ def _act(request, pid, rid, key, confirm):
         task = db.get(Task, (rid, key), with_for_update=True)
         if not task:
             raise missing()
-        before = report(db, batch)
+        before = report(db, batch, state.settings)
         item = next(i for i in before.items if i.case_id == key)
         if confirm:
             if (task.report.get("query") or {}).get("token") != confirm.token:
@@ -220,7 +220,7 @@ def _act(request, pid, rid, key, confirm):
             task.report = {"login_id": live.session_id}
         enqueue(db, batch, task)
         db.flush()
-        return _reply(request, report(db, batch))
+        return _reply(request, report(db, batch, state.settings))
 
 
 @router.post(ITEM + "/confirm")

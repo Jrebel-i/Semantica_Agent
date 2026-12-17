@@ -1,3 +1,4 @@
+import {EvidenceLocation} from './EvidenceLocation';
 import { Search } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { components } from '../api/schema.generated';
@@ -159,7 +160,7 @@ export function RetrievalPanel({ project, onUnauthorized }: {
                   {hit.zone} 区 · {hit.supplemental ? '补充出处' : '直接命中'}
                 </span>
               </div>
-              <p className="text-xs text-[var(--muted)]">{hit.kind} · {hit.source}</p>
+              <p className="text-xs text-[var(--muted)]">{hit.kind} · {hit.zone==='C' ? hit.source_path ? <EvidenceLocation item={hit}/> : '仅摘要' : hit.source}</p>
               <p>{hit.snippet}</p>
               {hit.zone === 'C' && (
                 <p className="font-medium text-[var(--accent)]">
@@ -171,7 +172,7 @@ export function RetrievalPanel({ project, onUnauthorized }: {
                 <span>得分 {formatScore(hit.score)} · 重排分 {formatScore(hit.rerank_score)}</span>
                 <button className="font-semibold text-[var(--accent)] hover:underline"
                   aria-label={results.hits.some(other => other !== hit && other.title === hit.title)
-                    ? '查看来源 · ' + hit.title + ' · ' + hit.source
+                    ? '查看来源 · ' + hit.title + ' · ' + (hit.zone==='C' ? hit.anchor ?? hit.ref : hit.source)
                     : '查看来源 · ' + hit.title}
                   onClick={() => void request({
                     ...results.request, release_id: results.release_id,

@@ -3,7 +3,7 @@ import type { components } from '../api/schema.generated';
 
 type RunEvent = components['schemas']['RunEvent'];
 export type StoredRun = components['schemas']['RunItem'];
-type Citation = {id:string; zone:string; ref:string; release_id:string; excerpt:string; anchor?:unknown; source?:unknown; doc_id?:unknown; version_id?:unknown; detail?:unknown};
+type Citation = {id:string; zone:string; ref:string; release_id:string; excerpt:string; anchor?:string|null; source_path?:string|null; start_line?:number|null; end_line?:number|null; doc_id?:unknown; version_id?:unknown; detail?:unknown};
 type Tool = {name:string; summary?:string; elapsed?:number};
 export type Clarification = Omit<components['schemas']['CliCard'],'selected_option_key'> & {
   selected_option_key?:string|null;
@@ -28,6 +28,8 @@ export type Turn = Omit<StoredRun, 'events'> & {
 export function isCitation(value:unknown, release?:string): value is Citation {
   if (!value || typeof value !== 'object' || !release) return false;
   const row = value as Record<string, unknown>;
+  if (['anchor','source_path'].some(key=>row[key]!=null && typeof row[key]!=='string')) return false;
+  if (['start_line','end_line'].some(key=>row[key]!=null && !Number.isSafeInteger(row[key]))) return false;
   return row.release_id === release && typeof row.zone==='string' && ['A','B','C'].includes(row.zone) &&
     ['id','zone','ref','excerpt'].every(key=>typeof row[key]==='string' && row[key].trim());
 }

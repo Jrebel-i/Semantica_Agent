@@ -15,6 +15,25 @@ def prepare(chat):
     return client, path, vote
 
 
+def test_ticket_preserves_legacy_topic_without_guessing_anchor(chat):
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+
+    from semantica_agent.modules.chat.models import ChatEvent, ChatRun
+
+    client, _, vote = prepare(chat)
+    ref = "knowledge:air__settlement"
+    with Session(client.app.state.engine) as db, db.begin():
+        event = db.scalar(select(ChatEvent).filter_by(event="tool.result"))
+        run = db.get(ChatRun, event.run_id)
+        event.payload = dict(
+            event.payload, citations=[dict(ref=ref, zone="C", release_id=run.release_id)]
+        )
+    key = data(client.post(vote))["ticket_id"]
+    row = next(t for t in data(client.get(ROOT))["items"] if t["ticket_id"] == key)
+    assert row["references"] == [ref]
+
+
 def test_review_owns_recall_and_transfers_are_independent(chat):
     client, path, vote = prepare(chat)
     other = _seed_user(chat[1], user_id="peer", username="peer", role_id="admin")

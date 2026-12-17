@@ -11637,6 +11637,13 @@
             "title": "Revision",
             "type": "integer"
           },
+          "sources": {
+            "items": {
+              "$ref": "#/components/schemas/EvaluationSource"
+            },
+            "title": "Sources",
+            "type": "array"
+          },
           "status": {
             "enum": [
               "queued",
@@ -11745,6 +11752,53 @@
           "unauthorized"
         ],
         "title": "EvalSummary",
+        "type": "object"
+      },
+      "EvaluationSource": {
+        "properties": {
+          "anchor": {
+            "title": "Anchor",
+            "type": "string"
+          },
+          "end_line": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "End Line"
+          },
+          "ref": {
+            "title": "Ref",
+            "type": "string"
+          },
+          "source_path": {
+            "title": "Source Path",
+            "type": "string"
+          },
+          "start_line": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Start Line"
+          }
+        },
+        "required": [
+          "ref",
+          "source_path",
+          "anchor",
+          "start_line",
+          "end_line"
+        ],
+        "title": "EvaluationSource",
         "type": "object"
       },
       "EvidenceAnchorInput": {
@@ -18667,6 +18721,28 @@
       },
       "SearchHit": {
         "properties": {
+          "anchor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Anchor"
+          },
+          "end_line": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "End Line"
+          },
           "evidence": {
             "anyOf": [
               {
@@ -18737,9 +18813,31 @@
             "title": "Source",
             "type": "string"
           },
+          "source_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Path"
+          },
           "sql_eligible": {
             "title": "Sql Eligible",
             "type": "boolean"
+          },
+          "start_line": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Start Line"
           },
           "supplemental": {
             "title": "Supplemental",

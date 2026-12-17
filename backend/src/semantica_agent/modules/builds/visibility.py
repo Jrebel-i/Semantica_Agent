@@ -21,7 +21,23 @@ def withdrawals(db, pid, docs):
     return {doc: last for doc, last in rows if doc in docs and last > docs[doc].get("event_id", 0)}
 
 
-def source_failures(db, view):
+def effective_recall(db, view, release_id=None):
+    """A pinned release can lose online recall, never regain it through replay."""
+    from .models import CurrentRelease
+    from .policy import baseline
+
+    if view.get("a_policy", {}).get("online_recall", True) is not True:
+        return False
+    pid = view["project_id"]
+    current = db.scalar(select(CurrentRelease.release_id).where(CurrentRelease.project_id == pid))
+    if not current:
+        return False
+    if current == release_id:
+        return True
+    return baseline(db, pid, current).get("a_policy", {}).get("online_recall", True) is True
+
+
+def source_failures(db, view, *, online_recall):
     """Verify pinned approvals, never substitute a more recent draft or document."""
     from ..distillation.models import DistillationDecision as D
     from ..distillation.models import DistillationProposal as P
@@ -73,11 +89,7 @@ def source_failures(db, view):
             if doc in revoked:
                 failures[ref].add(("source_withdrawn", str(revoked[doc])))
                 continue
-            if (
-                not view.get("a_policy", {}).get("online_recall", True)
-                or doc not in docs
-                and not row["section_anchor"]
-            ):
+            if not online_recall or doc not in docs and not row["section_anchor"]:
                 continue
             if doc not in checked:
                 try:
@@ -116,10 +128,12 @@ def hide_topics(view, hidden):
 
     for node in [*view["graph"], *view["evidence"].values()]:
         clean_links(node.get("payload"), hidden)
+    from .public_assets import definition
     from .sources import _CHUNK_SIZE
 
+    nodes = {n["id"]: n for n in view["graph"] if n["zone"] == "C"}
     texts = {
-        n["id"]: json.dumps(n["payload"], ensure_ascii=False, sort_keys=True)
+        n["id"]: json.dumps(definition(n, nodes), ensure_ascii=False, sort_keys=True)
         for n in view["graph"]
         if n["zone"] == "C" and n["id"] not in view["topics"]
     }

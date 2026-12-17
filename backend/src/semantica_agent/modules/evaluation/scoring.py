@@ -14,6 +14,8 @@ def score(gold: Gold, *, refs: list[str], choices: list[str], answer: str, k: in
         raise ValueError("K must be a positive integer")
     expected = dict.fromkeys(gold.references)
     hits = set(refs[:k])
+    # A paragraph satisfies its parent topic, never a sibling or an extra rank.
+    hits.update(ref.partition("#")[0] for ref in refs[:k] if ref.startswith("knowledge:"))
     missing = [ref for ref in expected if ref not in hits]
     offered = set(choices)
     absent = [key for key in dict.fromkeys(gold.clarifications) if key not in offered]

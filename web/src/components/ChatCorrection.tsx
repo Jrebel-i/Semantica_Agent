@@ -2,6 +2,7 @@ import type {components} from '../api/schema.generated';
 import {useEffect, useRef, useState} from 'react';
 import {apiRequest, RequestGenerationGuard} from '../lib/apiClient';
 import type {Turn} from '../lib/chatRun';
+import {EvidenceLocation} from './EvidenceLocation';
 import {AccessibleModal} from './AccessibleModal';
 import {useChatSessions} from './ChatSessions';
 
@@ -64,6 +65,7 @@ export function ChatCorrection({turn}:{turn:Turn}) {
               <option value="">整条回答</option>
               {refs.map(ref=><option key={ref}>{ref}</option>)}
             </select>
+            {turn.citations.filter(c=>c.zone==='C' && c.ref===target).map(c=><span className="block" key={c.id}><EvidenceLocation item={c}/></span>)}
           </label>}
           <label className="block">纠错原因
             <textarea rows={3} value={reason} maxLength={400} required className={control}

@@ -45,6 +45,8 @@ def _allowed(db, release, warehouse):
             continue
         if node["zone"] == "C":
             refs.add(key)
+            if node["kind"] == "knowledge":
+                refs.update(key + "#" + s["section_anchor"] for s in node["payload"]["sections"])
             if node.get("sql_eligible"):
                 sql_refs.add(key)
         elif warehouse and node["zone"] == "B" and node["kind"] == "table":

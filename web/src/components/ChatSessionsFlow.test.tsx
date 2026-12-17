@@ -229,7 +229,7 @@ const evidence = [
   frame(3,'tool.result',{tool:'search_knowledge',call_id:'tc_01',elapsed_ms:164,summary:'联合命中两条证据',
     citations:[
       {id:'cite-a',zone:'A',release_id:'release-old',doc_id:'doc-policy',version_id:'version-2',detail:'版本二完整条目',ref:'policy.md#L15',excerpt:'第十五行原文'},
-      {id:'cite-c',zone:'C',release_id:'release-old',ref:'metric:air__net_sales_amt',excerpt:'审定指标'},
+      {id:'cite-c',zone:'C',release_id:'release-old',ref:'metric:air__net_sales_amt',excerpt:'审定指标',source_path:'c_zone/semantic_models/air.semantic_model.yaml',anchor:'metric:air__net_sales_amt',start_line:null,end_line:null},
       {id:'wrong',zone:'C',release_id:'release-new',ref:'metric:new',excerpt:'跨版本引用'},
     ]}),
   frame(4,'message.delta',{delta:'根据审定指标'}),
@@ -252,6 +252,7 @@ it('restores a collapsed tool trace and opens only the cited release alongside t
   for (const text of ['净销售额怎么算','release-old','doc-policy','version-2','policy.md#L15','第十五行原文','metric:air__net_sales_amt']) {
     expect(drawer).toHaveTextContent(text);
   }
+  expect(drawer).toHaveTextContent('c_zone/semantic_models/air.semantic_model.yaml · metric:air__net_sales_amt');
   expect(drawer).not.toHaveTextContent('跨版本引用');
   expect(screen.getByText('版本二完整条目')).not.toBeVisible();
   await user.tab();

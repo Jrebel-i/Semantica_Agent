@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from datetime import date
 
 from semantica_agent.modules.builds.dimensions import binding_literal
+from semantica_agent.modules.builds.public_assets import aliases as asset_aliases
+from semantica_agent.modules.builds.public_assets import definition, sections
 
 
 @dataclass(frozen=True)
@@ -20,9 +22,13 @@ class Unit:
     aliases: tuple[str, ...] = ()
     eligible: bool = False
     reasons: tuple[str, ...] = ()
+    anchor: str | None = None
+    start_line: int | None = None
+    end_line: int | None = None
 
 
 def _assets(view, zones):
+    nodes = {n["id"]: n for n in view["graph"] if n["zone"] == "C"}
     for node in view["graph"]:
         ref = node["id"]
         zone = node["zone"]
@@ -31,7 +37,26 @@ def _assets(view, zones):
         data = node["payload"]
         title = data.get("display_name") or node.get("name") or ref
         source = node.get("file_path", ref)
-        aliases = (data.get("ai_context") or {}).get("synonyms", [])
+        if node["kind"] == "knowledge":
+            for section, body in sections(view, node):
+                anchor = section["section_anchor"]
+                yield Unit(
+                    ref + "#" + anchor,
+                    zone,
+                    "knowledge",
+                    " / ".join(section["heading_path"]) or title,
+                    body,
+                    source,
+                    tuple(node["reverse_refs"]),
+                    (ref, title, *section["heading_path"]),
+                    anchor=anchor,
+                    start_line=section["start_line"],
+                    end_line=section["end_line"],
+                )
+            continue
+        aliases = asset_aliases(node, nodes)
+        if zone == "C":
+            data = definition(node, nodes)
         if literal := binding_literal(node):
             aliases = [literal.casefold()]
         links = node["sources"] + node["reverse_refs"]
@@ -55,24 +80,14 @@ def _assets(view, zones):
             # Retain business meaning, never recover physical expressions from a disabled asset.
             title = data.get("display_name") or ref
             meaning = data.get("description") or title
-            citations = list(data.get("evidence_refs", []))
-            if "A" in zones:
-                citations.extend(
-                    f"{m['doc_id']}@{m['version_id']} · {m['section_id']}"
-                    f" · L{m['start_line']}–{m['end_line']}"
-                    for m in view["mentions"]
-                    if m["mention_id"] in item["sources"]
-                )
-            if citations:
-                meaning += "\n依据 · " + "、".join(citations)
             yield Unit(
                 ref,
                 "C",
                 ref.partition(":")[0],
                 title,
                 meaning,
-                item.get("file_path", ref),
-                tuple(item["sources"]),
+                ref,
+                (),
                 reasons=tuple(reasons),
             )
 

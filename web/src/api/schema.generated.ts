@@ -6708,6 +6708,8 @@ export interface components {
             retryable: boolean;
             /** Revision */
             revision: number;
+            /** Sources */
+            sources?: components["schemas"]["EvaluationSource"][];
             /**
              * Status
              * @enum {string}
@@ -6745,6 +6747,19 @@ export interface components {
             unauthorized: number;
             /** Unfinished */
             unfinished: number;
+        };
+        /** EvaluationSource */
+        EvaluationSource: {
+            /** Anchor */
+            anchor: string;
+            /** End Line */
+            end_line: number | null;
+            /** Ref */
+            ref: string;
+            /** Source Path */
+            source_path: string;
+            /** Start Line */
+            start_line: number | null;
         };
         /**
          * EvidenceAnchorInput
@@ -9343,6 +9358,10 @@ export interface components {
         };
         /** SearchHit */
         SearchHit: {
+            /** Anchor */
+            anchor?: string | null;
+            /** End Line */
+            end_line?: number | null;
             /** Evidence */
             evidence: string | null;
             /** Kind */
@@ -9369,8 +9388,12 @@ export interface components {
             snippet: string;
             /** Source */
             source: string;
+            /** Source Path */
+            source_path?: string | null;
             /** Sql Eligible */
             sql_eligible: boolean;
+            /** Start Line */
+            start_line?: number | null;
             /** Supplemental */
             supplemental: boolean;
             /** Title */

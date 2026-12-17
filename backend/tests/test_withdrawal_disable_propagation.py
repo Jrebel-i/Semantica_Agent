@@ -45,7 +45,9 @@ def test_pure_knowledge_history_retains_issued_anchor(kb):
     with create_session_factory(client.app.state.engine)() as db:
         run = SimpleNamespace(project_id="proj_kb", release_id=rid)
         event = RunEvent(event="tool.result", data={"citations": [{"doc_id": doc}]})
-        assert visible_events(db, run, [event])[0].data["citations"] == [{"doc_id": doc}]
+        assert visible_events(db, run, [event], settings=settings)[0].data["citations"] == [
+            {"doc_id": doc}
+        ]
 
 
 def test_member_then_project_withdrawal(warehouse, sources):
@@ -111,7 +113,9 @@ def test_member_then_project_withdrawal(warehouse, sources):
                 ]
             },
         )
-        assert visible_events(db, run, [event])[0].data["citations"] == [{"ref": GMV}]
+        assert visible_events(db, run, [event], settings=client.app.state.settings)[0].data[
+            "citations"
+        ] == [{"ref": GMV}]
         uid = db.get(
             BackgroundJob, db.scalar(select(Build.job_id).where(Build.release_id == rid))
         ).user_id
@@ -409,6 +413,22 @@ def test_join_expiry_revocation_and_reviewed_replacement(warehouse, monkeypatch)
     prop, digest, initial = publish_report()
     assert search(warehouse, initial)["evidence"][TOTAL]["sql_eligible"]
 
+    def replay_total():
+        from types import SimpleNamespace
+
+        from semantica_agent.modules.chat.journal import visible_events
+        from semantica_agent.modules.chat.models import RunEvent
+
+        run = SimpleNamespace(project_id="proj_dw", release_id=initial)
+        citation = dict(zone="C", ref=TOTAL, detail="已审合计", detail_refs=[JOIN])
+        event = RunEvent(event="tool.result", data=dict(citations=[citation]))
+        with warehouse[2]() as db:
+            return visible_events(db, run, [event], settings=client.app.state.settings)[0].data[
+                "citations"
+            ]
+
+    assert replay_total()[0]["detail"] == "已审合计"
+
     def reasons():
         impact = next(r for r in data(client.get(JOBS))["impacts"] if r["ref"] == TOTAL)
         return {r["cause_code"] for r in impact["causes"] if not r["recovery_basis"]}
@@ -433,6 +453,7 @@ def test_join_expiry_revocation_and_reviewed_replacement(warehouse, monkeypatch)
 
     with monkeypatch.context() as patch:
         patch.setattr(join_proofs, "datetime", Later)
+        assert not replay_total()
         assert not search(warehouse, initial)["evidence"][TOTAL]["sql_eligible"]
         assert reasons() == {"join_proof"}
     data(
@@ -441,6 +462,7 @@ def test_join_expiry_revocation_and_reviewed_replacement(warehouse, monkeypatch)
             json=dict(revision=1, ref=JOIN, report_sha256=digest, reason="重复键"),
         )
     )
+    assert not replay_total()
     broken = build_release(client)
     assert reasons() == {"join_proof"}
     assert not search(warehouse, broken)["evidence"][TOTAL]["sql_eligible"]

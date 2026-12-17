@@ -67,15 +67,45 @@ def web_grant(client, factory, view, question=QUESTION):
     return {"Authorization": "Bearer " + grant, "X-Semantica-Run-Id": run_id}
 
 
+def test_native_binding_read_does_not_enable_sql(warehouse):
+    from native_search_helpers import ANDROID, prepare_search
+    from test_project_mcp import account
+
+    prepare_search(warehouse)
+    client = warehouse[0]
+    view = release(warehouse)()
+    auth, _ = account(client, project=PID)
+    before = len(warehouse[1].submit_calls)
+    results = []
+    for token in (auth, web_grant(client, warehouse[2], view, ANDROID)):
+        h = initialize(client, token, URL)
+
+        def invoke(name, headers=h, **args):
+            return call(client, headers, name, URL, **args)
+
+        reply = invoke("search_knowledge", query=ANDROID, zones=["C"], top_k=1)
+        hit = reply["structuredContent"]["c_zone_hits"][0]
+        assert hit["anchor"] == ANDROID and hit["start_line"] is hit["end_line"] is None
+        results.append(read_binding(invoke, hit))
+        assert invoke("validate_sql", **ARGS)["isError"]
+    assert results[0] == results[1] and "filter_predicate" in str(results[0])
+    assert len(warehouse[1].submit_calls) == before
+
+
+def read_binding(invoke, binding):
+    doc = invoke(
+        "read_knowledge_doc", zone="C", path=binding["source_path"], anchor=binding["anchor"]
+    )
+    assert not doc["isError"] and binding["entity_ref"] in doc["content"][0]["text"]
+    return doc
+
+
 def check_evidence(invoke):
     search = invoke("search_knowledge", query=QUESTION, zones=["B", "C"])
     assert not search["isError"], search
     hits = search["structuredContent"]["c_zone_hits"]
     binding = next(hit for hit in hits if hit["entity_ref"] == "binding:air__terminal_android")
-    doc = invoke(
-        "read_knowledge_doc", zone="C", path=binding["yaml_file"], anchor=binding["entity_ref"]
-    )
-    assert not doc["isError"] and binding["entity_ref"] in doc["content"][0]["text"]
+    doc = read_binding(invoke, binding)
     tables = invoke("describe_tables", table_fqns=[LEFT, RIGHT])["structuredContent"]
     assert tables["tables"][1]["table_fqn"] == RIGHT
     lookup = invoke("lookup_dim_values", keyword="安卓端", table_fqn=RIGHT)["structuredContent"]

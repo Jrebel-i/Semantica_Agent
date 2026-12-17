@@ -1,3 +1,4 @@
+import {EvidenceLocation} from './EvidenceLocation';
 import type {components} from '../api/schema.generated';
 
 export type Report=components['schemas']['EvalReport'];
@@ -78,6 +79,7 @@ export function EvaluationReport({report,baseline,disabled,canRun,confirmable,re
         <p className="text-xs text-[var(--muted)]">本题分母 · 金标引用 {item.recall_denominator} · 需澄清 {item.clarification_denominator} · 已授权 {item.consistency_denominator}</p>
         <Outcomes item={item} prior={prior}/>
         {prior && <p className="text-xs text-[var(--muted)]">基准 · {statuses[prior.status]} · 缺失引用 {prior.missing_refs.join('、') || '无'} · 缺失澄清选项 {prior.missing_choices.join('、') || '无'}</p>}
+        {item.sources?.map(source=><p key={source.ref+'#'+source.anchor}>本版引用 · <EvidenceLocation item={source}/></p>)}
         {!!item.missing_refs.length && <p>缺失引用 · <code>{item.missing_refs.join('、')}</code></p>}
         {!!item.missing_choices.length && <p>缺失澄清选项 · <span>{item.missing_choices.join('、')}</span></p>}
         {item.error_code && <p>{failures[item.error_code] ?? '未完成'} · 错误码 {item.error_code}</p>}

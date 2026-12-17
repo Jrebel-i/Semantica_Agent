@@ -55,6 +55,60 @@ def check(db, request, ctx):
     return grants.verify(db, extract_bearer_token(request), "mcp", ctx.project_id, ctx.run_id)
 
 
+def read_usage(db, run):
+    from sqlalchemy import select
+
+    from . import evidence
+    from .models import TurnSession
+
+    issued = db.scalar(select(TurnSession.evidence).where(TurnSession.run_id == run.run_id))
+    return evidence.usage(issued or {})
+
+
+def record_search(db, run, ctx):
+    """Share gateway-issued C grants and usage with the live Web MCP connection."""
+    from secrets import token_hex
+
+    from sqlalchemy import select
+
+    from . import evidence
+    from .models import TurnSession
+
+    grants = {k: v for k, v in ctx.evidence.items() if v["zone"] == "C"}
+    if not grants:
+        return
+    # Caller holds the run lock, as does initialize. The runner may connect either first or last.
+    session = db.scalar(
+        select(TurnSession).where(TurnSession.run_id == run.run_id).with_for_update()
+    )
+    if not session:
+        session = TurnSession(
+            session_hash=token_hex(32),
+            run_id=run.run_id,
+            project_id=run.project_id,
+            grant_hash=run.mcp_hash,
+            user_id=run.user_id,
+            release_id=run.release_id,
+            backend=run.backend,
+            initialized=False,
+            protocol="pending",
+            evidence={},
+        )
+        db.add(session)
+    if session.grant_hash != run.mcp_hash:
+        session.grant_hash = run.mcp_hash
+        session.session_hash = token_hex(32)
+        session.protocol = "pending"
+        session.initialized = False
+        session.decision = None
+        session.searched_release = None
+        session.evidence = {k: v for k, v in session.evidence.items() if k == evidence.USAGE}
+    combined = {**session.evidence, **grants}
+    # Recheck under the run lock in case MCP consumed more while the gateway read.
+    evidence.charge(combined, evidence.usage(ctx.evidence))
+    session.evidence = combined
+
+
 def validation(state, ctx, args):
     with create_session_factory(state.engine)() as db:
         run = db.get(ChatRun, ctx.run_id)

@@ -25,6 +25,10 @@ class SearchHit(BaseModel):
     title: str
     snippet: str
     source: str
+    source_path: str | None = None
+    anchor: str | None = None
+    start_line: int | None = None
+    end_line: int | None = None
     paths: list[str]
     scores: dict[str, float]
     ranks: dict[str, int]

@@ -4,6 +4,7 @@ from datetime import timedelta
 
 import test_pg_store as store
 from sqlalchemy.orm import Session
+from test_native_knowledge_topics import sources as sources
 from test_project_mcp import account, call, initialize
 
 from semantica_agent.modules.builds import indexes
@@ -14,6 +15,54 @@ from semantica_agent.modules.builds.pg_store import write_candidate
 sandbox_pg = store.sandbox_pg
 stores = store.stores
 pytestmark = store.pytestmark
+warehouse = store.pg_warehouse
+
+
+def test_native_candidate_chapters_and_scenario_members(
+    warehouse, sources, monkeypatch, migrated_settings_factory
+):
+    from native_adp_helpers import build_release, data, prepare
+    from test_native_knowledge_topics import BODY, REF, bind, commit, files, propose, shared, topic
+    from test_native_scenarios_pending import ADP
+    from test_single_asset_topic_read import URL, read, text
+
+    client = warehouse[0]
+    prepare(warehouse)
+    settings, _ = migrated_settings_factory()
+    monkeypatch.setattr(
+        client.app.state.settings, "platform_model_budgets", settings.platform_model_budgets
+    )
+    span = sources("结算流程")
+    paragraph = "逐笔复核异常款项。"
+    commit(
+        client,
+        propose(
+            client,
+            [*files(shared()), topic(BODY + "\n## 异常处理\n" + paragraph)],
+            bind([span]),
+            bind([span], paragraph, "p2"),
+        ),
+    )
+    rid = build_release(client)
+    for query in ("机票", "利润率"):
+        result = data(
+            client.post(
+                "/api/v1/retrieval/proj_dw/debug-search",
+                json=dict(query=query, channels=["exact"], zones=["C"], release_id=rid),
+            )
+        )
+        assert ADP in {hit["ref"] for hit in result["hits"]}
+    monkeypatch.setattr(
+        indexes, "open_embedder", lambda *args: lambda texts: [[1, 2, 3] for _ in texts]
+    )
+    token, _ = account(client, project="proj_dw")
+    headers = initialize(client, token, URL)
+    reply = call(client, headers, url=URL, query="异常处理", zones=["C"], top_k=20)
+    assert not reply["isError"], reply
+    hits = [h for h in reply["structuredContent"]["c_zone_hits"] if h["entity_ref"] == REF]
+    assert {h["anchor"] for h in hits} == {"p1", "p2"}
+    assert hits[0]["anchor"] == "p2" and hits[0]["start_line"] == hits[0]["end_line"] == 6
+    assert text(read(client, headers, hits[0]["source_path"], anchor="p2")) == paragraph
 
 
 def test_published_only_and_retained_through_delete(stores, sandbox_pg, monkeypatch, tmp_path):
@@ -28,23 +77,16 @@ def test_published_only_and_retained_through_delete(stores, sandbox_pg, monkeypa
     )
 
     def query():
-        return call(client, headers, url=url, query="安卓端")
+        return call(client, headers, url=url, query="订单号")
 
+    from native_adp_helpers import ONTOLOGY, commit_adp, native_files
     from test_build_sources import compile_project
-    from test_zone_c_git_commit import _air_docs
 
-    from semantica_agent.modules.semantics.usecases import commit_zone_c_file_baseline
-
-    path = "ontology/air.yaml"
-    commit_zone_c_file_baseline(
-        reader,
-        pid,
-        file_path=path,
-        yaml_content=_air_docs()[path],
-        actor_user_id=owner,
-        zone_c_git_root=client.app.state.settings.resolved_zone_c_git_root,
-    )
+    path = ONTOLOGY
+    commit_adp(client, [f for f in native_files() if f["file_path"] == path], project=pid)
     overlay = compile_project(client, pid)
+    # Keep the pure-knowledge synonym projection in this synthetic retention candidate.
+    overlay["graph"][0]["payload"]["ai_context"] = dict(synonyms=["订单号"])
     for i in range(11):
         data = store._build(stores, model=f"v{i}", overlay=overlay)
         write_candidate(builder, *data, lambda texts: [[1, 0] for _ in texts])
@@ -55,14 +97,15 @@ def test_published_only_and_retained_through_delete(stores, sandbox_pg, monkeypa
             db.merge(CurrentRelease(project_id=pid, release_id=data[1]))
         if i == 0:
             old = data[1]
-            assert query()["structuredContent"]["c_zone_hits"][0]["yaml_file"] == "c_zone/" + path
-    lookup = call(client, headers, "lookup_dim_values", url=url, keyword="安卓端")
+            hit = query()["structuredContent"]["c_zone_hits"][0]
+            assert hit["source_path"] == "c_zone/" + path and hit["anchor"] == hit["entity_ref"]
+    lookup = call(client, headers, "lookup_dim_values", url=url, keyword="订单号")
     assert not lookup["isError"], lookup
     assert lookup["structuredContent"]["matches"] == [
         dict(
-            concept_ref="concept:channel__android_native_client",
-            display_label="安卓原生客户端",
-            synonym="安卓端",
+            concept_ref="concept:air__order_code",
+            display_label="订单编号",
+            synonym="订单号",
             source="c_synonym",
         )
     ]
@@ -70,8 +113,16 @@ def test_published_only_and_retained_through_delete(stores, sandbox_pg, monkeypa
     for key in ("table_fqn", "column_name"):
         blocked = call(client, headers, "lookup_dim_values", url=url, keyword="安卓端", **{key: ""})
         assert "PROJECT_NO_WAREHOUSE_ZONE" in str(blocked)
-    doc = call(client, headers, "read_knowledge_doc", url=url, zone="C", path="c_zone/" + path)
-    assert "concept:air__carrier_code" in str(doc)
+    doc = call(
+        client,
+        headers,
+        "read_knowledge_doc",
+        url=url,
+        zone="C",
+        path=hit["source_path"],
+        anchor=hit["anchor"],
+    )
+    assert hit["anchor"] in str(doc) and "concept:air__carrier_code" not in str(doc)
     age = timedelta(microseconds=1)
     assert not retire_release(builder, owner, pid, old, retain_for=age)
     assert client.delete(url, headers=headers).is_success

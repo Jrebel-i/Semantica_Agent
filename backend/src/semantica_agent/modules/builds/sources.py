@@ -279,6 +279,7 @@ def _tree(session, settings, project, view):
             or hashlib.sha256(raw[path].encode()).hexdigest() != row.content_sha256
         ):
             raise ValueError("Invalid committed semantics")
+        view.setdefault("c_file_sha256", {})[path] = row.content_sha256
         if path.startswith("mappings/"):
             mappings[path] = row.content_sha256
     view["mapping_sha256"] = hashlib.sha256(
@@ -607,6 +608,7 @@ def _semantics(session, settings, project, view, nodes, allow_stale):
             name=asset.name,
             file_path=asset.file_path,
             sources=sorted(sources),
+            reverse_refs=asset.reverse_refs,
             sql_eligible=physical and asset.sql_eligible,
             payload=_own_payload(asset),
         )
@@ -618,9 +620,16 @@ def _semantics(session, settings, project, view, nodes, allow_stale):
                 ).removesuffix("\r")
                 _chunks(view, ref, "C", body, source_path=asset.file_path, **section)
             continue
-        _chunks(
-            view, ref, "C", json.dumps(nodes[ref]["payload"], ensure_ascii=False, sort_keys=True)
-        )
+    from .public_assets import definition
+
+    for ref, node in nodes.items():
+        if node["zone"] == "C" and node["kind"] != "knowledge":
+            _chunks(
+                view,
+                ref,
+                "C",
+                json.dumps(definition(node, nodes), ensure_ascii=False, sort_keys=True),
+            )
 
 
 def compile_sources(

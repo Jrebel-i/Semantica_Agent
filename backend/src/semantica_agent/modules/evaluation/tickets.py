@@ -6,7 +6,7 @@ from uuid import uuid4
 from sqlalchemy import delete, select, update
 
 from semantica_agent.core.errors import AppError
-from semantica_agent.modules.chat.models import ChatEvent, ChatRun, ChatSession
+from semantica_agent.modules.chat.models import ChatRun, ChatSession
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import _utc_now, resolve_job_actor
 from semantica_agent.modules.projects.models import Project
@@ -42,7 +42,7 @@ def authorize(db, uid, pid, permission, *, write=True):
     return project, actor
 
 
-def _snapshot(db, project, run):
+def _snapshot(db, project, run, settings):
     if run.is_evaluation or run.status != "completed" or not run.search_done:
         raise invalid()
     refs = set()
@@ -50,26 +50,20 @@ def _snapshot(db, project, run):
     sql = dialect = None
     terminal = False
     clarification = run.resolved_clarification
-    query = (
-        select(ChatEvent)
-        .where(
-            ChatEvent.run_id == run.run_id,
-            ChatEvent.event.in_(
-                [
-                    "tool.result",
-                    "hitl.clarification",
-                    "gap.reported",
-                    "sql.validated",
-                    "run.completed",
-                    "run.failed",
-                    "run.cancelled",
-                ]
-            ),
-        )
-        .order_by(ChatEvent.seq)
-    )
-    for frame in db.scalars(query):
-        payload = frame.payload
+    from semantica_agent.modules.chat.journal import frames
+
+    for frame in frames(db, run, 0, settings=settings):
+        if frame.event not in {
+            "tool.result",
+            "hitl.clarification",
+            "gap.reported",
+            "sql.validated",
+            "run.completed",
+            "run.failed",
+            "run.cancelled",
+        }:
+            continue
+        payload = frame.data
         if payload.get("message_id") != run.message_id:
             raise invalid()
         if frame.event == "tool.result":
@@ -79,11 +73,14 @@ def _snapshot(db, project, run):
                 if c["zone"] == "A":
                     refs.add(c["doc_id"])
                 elif c["zone"] == "C":
-                    refs.add(c["ref"])
+                    ref = c["ref"]
+                    if ref.startswith("knowledge:") and c.get("anchor"):
+                        ref += "#" + c["anchor"]
+                    refs.add(ref)
                 elif c["zone"] == "B":
                     tables.add(c["ref"])
         elif frame.event == "run.completed":
-            terminal = frame.seq == run.seq
+            terminal = payload["seq"] == run.seq
         elif frame.event == "hitl.clarification" and clarification:
             continue
         elif frame.event == "sql.validated":
@@ -119,7 +116,7 @@ def _snapshot(db, project, run):
     )
 
 
-def vote(db, uid, sid, mid, pid):
+def vote(db, uid, sid, mid, pid, *, settings):
     chat = db.scalar(
         select(ChatSession)
         .where(ChatSession.session_id == sid, ChatSession.owner_user_id == uid)
@@ -154,7 +151,7 @@ def vote(db, uid, sid, mid, pid):
         backend=run.backend,
         status="pending",
         created_at=_utc_now(),
-        **_snapshot(db, project, run),
+        **_snapshot(db, project, run, settings),
     )
     db.add(row)
     return row

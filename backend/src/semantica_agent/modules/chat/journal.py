@@ -76,10 +76,11 @@ def cancel(db, sid, rid=None):
     return None
 
 
-def visible_events(db, run, events, cache=None):
-    from ..builds.impacts import active_blocks
+def visible_events(db, run, events, cache=None, *, settings):
     from ..builds.policy import baseline
-    from ..builds.visibility import withdrawals
+    from ..builds.views import _runtime_blocks, check_scope
+    from ..builds.visibility import effective_recall, withdrawals
+    from ..projects.models import Project
 
     if cache is None:
         cache = {}
@@ -91,8 +92,13 @@ def visible_events(db, run, events, cache=None):
         if key not in cache:
             try:
                 view = baseline(db, *key)
+                project = db.get(Project, run.project_id)
+                if view["b_version"]:
+                    check_scope(db, settings, run.project_id, view)
+                online = effective_recall(db, view, run.release_id)
+                blocked = _runtime_blocks(db, settings, project, view, online_recall=online)
                 cache[key] = (
-                    active_blocks(db, view).keys() & view.get("topics", {}).keys(),
+                    set(blocked) | set(view["quarantine"]),
                     withdrawals(db, run.project_id, view["documents"])
                     if view["policy"]["project_type"] == "warehouse"
                     else {},
@@ -100,11 +106,28 @@ def visible_events(db, run, events, cache=None):
             except (AppError, KeyError, ValueError):
                 cache[key] = None
         allowed = cache[key]
-        visible = [
-            c
-            for c in citations
-            if allowed and c.get("ref") not in allowed[0] and c.get("doc_id") not in allowed[1]
-        ]
+        visible = []
+        for citation in citations:
+            if not allowed or citation.get("doc_id") in allowed[1]:
+                continue
+            blocked = allowed[0]
+            if citation.get("ref") in blocked and not (
+                "source_path" in citation and citation["source_path"] is None
+            ):
+                continue
+            row = dict(citation)
+            dependencies = row.pop("detail_refs", None)
+            if (
+                row.get("zone") == "C"
+                and blocked
+                and (dependencies is None or not blocked.isdisjoint(dependencies))
+            ):
+                # Older serialized views cannot prove independence from revoked targets.
+                row.pop("detail", None)
+                if row.get("source_path"):
+                    row["excerpt"] = row["ref"]
+            visible.append(row)
+        event.data = dict(event.data, citations=visible)
         if len(visible) != len(citations):
             event.data = dict(
                 event.data, citations=visible, summary=f"当前可见 {len(visible)} 条证据"
@@ -113,16 +136,18 @@ def visible_events(db, run, events, cache=None):
     return events
 
 
-def frames(db, run, after):
+def frames(db, run, after, *, settings):
     rows = db.scalars(
         select(ChatEvent)
         .where(ChatEvent.run_id == run.run_id, ChatEvent.seq > after, ChatEvent.seq <= run.seq)
         .order_by(ChatEvent.seq)
     )
-    return visible_events(db, run, [RunEvent(event=e.event, data=e.payload) for e in rows])
+    return visible_events(
+        db, run, [RunEvent(event=e.event, data=e.payload) for e in rows], settings=settings
+    )
 
 
-def item(db, run, events=None):
+def item(db, run, events=None, *, settings):
     return RunItem(
         resolved_clarification=run.resolved_clarification,
         is_evaluation=run.is_evaluation,
@@ -131,11 +156,11 @@ def item(db, run, events=None):
         message_id=run.message_id,
         content=run.content,
         status=run.status,
-        events=frames(db, run, 0) if events is None else events,
+        events=frames(db, run, 0, settings=settings) if events is None else events,
     )
 
 
-def history(db, sid):
+def history(db, sid, *, settings):
     active = db.scalar(
         select(ChatRun)
         .where(ChatRun.active_slot == sid, ChatRun.expires_at <= _utc_now())
@@ -174,7 +199,15 @@ def history(db, sid):
         )
     }
     cache = {}
-    result = [item(db, r, visible_events(db, r, grouped[r.run_id], cache)) for r in runs]
+    result = [
+        item(
+            db,
+            r,
+            visible_events(db, r, grouped[r.run_id], cache, settings=settings),
+            settings=settings,
+        )
+        for r in runs
+    ]
     for row in result:
         row.ticket = receipts.get(row.message_id)
     return result
@@ -190,7 +223,11 @@ def subscribe(request, sid, rid, pid, after, authorize):
             expire(db, run)
             if cursor > run.seq:
                 raise AppError(status_code=409, code="CHAT_CURSOR_INVALID", message="请刷新会话")
-            return frames(db, run, cursor), run.status, run.message_id
+            return (
+                frames(db, run, cursor, settings=request.app.state.settings),
+                run.status,
+                run.message_id,
+            )
 
     initial = read(after)
 

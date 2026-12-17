@@ -134,6 +134,8 @@ def vector_scores(engine, settings, release, units, query):
     scores = {}
     for chunk in view["chunks"]:
         ref = chunk["id"] if chunk["zone"] == "A" else chunk["source"]
+        if chunk["zone"] == "C" and "section_anchor" in chunk:
+            ref += "#" + chunk["section_anchor"]
         if ref not in units:
             continue
         v = release.vectors[chunk["id"]]
@@ -262,6 +264,10 @@ def rank(engine, settings, release, request, *, user_id=None, permission="retrie
                 kind=u.kind,
                 title=u.title,
                 source=u.source,
+                source_path="c_zone/" + u.source if u.zone == "C" and not u.reasons else None,
+                anchor=(u.anchor or ref) if u.zone == "C" and not u.reasons else None,
+                start_line=u.start_line,
+                end_line=u.end_line,
                 snippet=_snippet(u, q, terms),
                 paths=paths,
                 scores=scores.get(ref, {}),
@@ -319,9 +325,6 @@ def rank(engine, settings, release, request, *, user_id=None, permission="retrie
                 status_code=404, code="EVIDENCE_UNAVAILABLE", message="出处不可用，请重新检索"
             )
         hit.evidence = units[hit.ref].text
-        if hit.zone == "C" and hit.reasons:
-            commit = release.manifest["c_commit"]
-            hit.evidence += f"\n\nC 区提交 · {commit}\n资产 · {hit.ref}\n文件 · {hit.source}"
         hits = [hit]
     return DebugResults(
         storage_backend=release.storage_backend,

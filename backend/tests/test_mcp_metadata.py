@@ -55,14 +55,15 @@ def test_describe_only_published_fields_and_current_proofs(warehouse):
 
 
 def test_dimension_binding_is_dataset_specific_and_sa_revocation_invalidates_it(warehouse):
+    from native_search_helpers import OTHER_TABLE, SALES, prepare_search
     from test_project_mcp import ACCOUNTS, rpc
 
     client, gateway, *_ = warehouse
-    prepare_warehouse(warehouse)
+    prepare_search(warehouse)
     release(warehouse)
     calls = len(gateway.submit_calls)
     h, sa = account(client, project="proj_dw")
-    headers = search_warehouse(client, h)
+    headers = search_warehouse(client, h, SALES)
 
     def lookup(**args):
         return call(client, headers, "lookup_dim_values", url=URL, **args)
@@ -73,8 +74,8 @@ def test_dimension_binding_is_dataset_specific_and_sa_revocation_invalidates_it(
     assert {
         (m["table_fqn"], m["column_name"], m["physical_value"], m["display_label"]) for m in matches
     } == {
-        (SALES, "os_type", "android", "安卓原生客户端"),
-        (TERMINALS, "os_platform_code", "android", "安卓原生客户端"),
+        (SALES, "client_os", "android", "安卓端"),
+        (OTHER_TABLE, "client_os", "android", "安卓端"),
     }
     assert len(lookup(keyword="Android", top_k=1)["structuredContent"]["matches"]) == 1
     assert lookup(keyword="安卓", table_fqn=SALES)["structuredContent"]["matches"] == [

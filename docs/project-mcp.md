@@ -12,8 +12,8 @@
 ## 一次会话
 
 1. 通过 POST 发送下文的 `initialize`。保存响应头 `Mcp-Session-Id`。自下一次请求起发送该头及 `MCP-Protocol-Version`，版本值取返回的 `result.protocolVersion`。支持 [2025-11-25 会话协议](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) 及 2025-06-18、2025-03-26。CLI 入口拒绝携带浏览器 Origin 的请求。单次 POST 最多 64 KiB。
-2. 发送初始化通知，成功返回 202。通过 `tools/list` 核对工具列表。以下各行均为独立请求。将示例中的文档路径和锚点替换成此次搜索返回的同一项 `file_path` 和 `anchor`。
-3. 用 `tools/call` 调用 `search_knowledge`。第一次成功检索固定发布和存储后端。A 区用已发布的真实路径与版本化章节标识回读，行号从 1 开始且包含首尾。C 区传 `zone=C` 和命中的 `yaml_file`，整份文件须仍可见。空路径、根目录和未在本会话命中的文件不可读。没有可核实路径的旧发布需要重新构建。检索结果有数量上限，未命中不能证明知识缺失。A 在线召回关闭时只可按先前已授权的锚点复核。
+2. 发送初始化通知，成功返回 202。通过 `tools/list` 核对工具列表。以下各行均为独立请求。A 区示例使用本次检索同一项的 `file_path` 和 `anchor`。
+3. 用 `tools/call` 调用 `search_knowledge`。第一次成功检索固定发布和存储后端。A 区用已发布的真实路径与版本化章节标识回读，行号从 1 开始且包含首尾。C 区传 `zone=C`，将命中或已登记引用的 `source_path` 原样传入 `path`。空路径、根目录和未在本会话获准的目标不可读。没有可核实路径的旧发布需要重新构建。检索结果有数量上限，未命中不能证明知识缺失。A 在线召回关闭时只可按先前已授权的锚点复核。
 4. 对同一地址发送 DELETE，成功返回 204。切换项目或发布需重新初始化。撤销 SA 或项目权限后，即使保留会话标识也无法继续访问。404 表示原会话不可用。GET 返回 405。
 
 ```jsonl
@@ -24,11 +24,25 @@
 {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"read_knowledge_doc","arguments":{"zone":"A","path":"quick_base/orders.md","anchor":"<搜索返回的锚点>"}}}
 ```
 
+## 精读 C 区资产与专题
+
+`search_knowledge` 的 `c_zone_hits[]` 使用以下定位字段。每次读取都会核对固定发布、文件摘要、身份、已登记目标及实时可见性。路径和锚点不授予 SQL 取数资格。
+
+| 命中类型 | `source_path` | `anchor` | `start_line`、`end_line` |
+| --- | --- | --- | --- |
+| 单资产 | `c_zone/` 下的 YAML 路径 | 稳定 `ref` | 均为空，调用时不要传行号 |
+| 专题章节 | `c_zone/knowledge/` 下的 Markdown 路径 | 本版章节，如 `p1` | 从 1 开始，包含首尾 |
+| 仅摘要 | 空 | 空 | 均为空 |
+
+YAML 只返回一条资产的获准字段。同一路径只有一个获准目标时可省略锚点，多个目标须明确选择。传入行号会返回 `YAML_LINES_FORBIDDEN`。沿 `references` 继续读取时使用返回的路径和锚点。已核验的整篇专题引用只列首章定位和 `section_count`，可按需指定 `p1` 至 `pN`，其中 N 是本版章节数。单独搜索命中某章不会登记其他章节锚点。
+
+专题可在已授权章节内缩小行范围。省略锚点和范围时，只有整篇可见且剩余额度足够才能读取全文。YAML 与专题共用 32,768 字符预算，CLI 按 MCP 会话、Web 按轮次累计。重复检索不重置，超限返回 `READ_BUDGET_EXCEEDED`，请在剩余额度内分段读取。
+
 ## 工具范围与部署
 
 十项工具沿用[契约 §3](../init/Semantica%20Api%20And%20Mcp%20Contracts.md)。#48 开放检索与原文阅读，#49 开放表描述、维值查找和加工血缘，#50 开放只读 SQL 校验，#52 开放个人取样，#64 开放本人确认后的 `execute_query`。已审工单可随检索返回。支持 `report_knowledge_gap` 与 `request_clarification`。未开放的工具返回 `TOOL_UNAVAILABLE`，纯知识项目的五项物理工具返回 `PROJECT_NO_WAREHOUSE_ZONE`。会话工具错误在 `result.isError` 及其文本中说明。来源不可用时应检查授权、发布保留与快照完整性。
 
-先应用 0033 迁移，再按[权限脚本](../deploy/postgres/search-grants.sql)配置 PostgreSQL 运行和维护角色。会话表只保存会话标识摘要、主体与项目、协商版本、发布和已返回引用，不保存密钥与文档正文。维护任务在回收前检查活跃 SA 的会话。关闭会话会删除相应记录。
+先应用 0033 迁移，再按[权限脚本](../deploy/postgres/search-grants.sql)配置 PostgreSQL 运行和维护角色。会话表只保存会话标识摘要、主体与项目、协商版本、发布、已返回引用与累计精读用量，不保存密钥与文档正文。维护任务在回收前检查活跃 SA 的会话。关闭会话会删除相应记录。
 
 
 ## 从同一发布核对物理定义

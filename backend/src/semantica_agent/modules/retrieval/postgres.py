@@ -16,7 +16,10 @@ CHANNEL_LIMIT = 25
 
 _SEARCH = text("""
 WITH visible AS NOT MATERIALIZED (
-    SELECT CASE WHEN i.source->>'zone'='A' THEN i.item_id ELSE c.source_ref END AS ref,
+    SELECT CASE WHEN i.source->>'zone'='A' THEN i.item_id
+                WHEN i.source->>'zone'='C' AND i.source->>'section_anchor' IS NOT NULL
+                THEN c.source_ref || '#' || (i.source->>'section_anchor')
+                ELSE c.source_ref END AS ref,
            c.name,c.aliases,c.lexical,c.source_ref,i.source->>'table_ref' AS table_ref,
            i.embedding_hash,i.project_id
       FROM semantica_search.knowledge_release_items i

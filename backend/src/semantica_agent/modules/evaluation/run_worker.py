@@ -11,7 +11,8 @@ from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.builds.views import read_release
 from semantica_agent.modules.chat import grants, producer, sandbox
-from semantica_agent.modules.chat.models import ChatConfiguration, ChatEvent, ChatRun, ChatSession
+from semantica_agent.modules.chat.journal import frames
+from semantica_agent.modules.chat.models import ChatConfiguration, ChatRun, ChatSession
 from semantica_agent.modules.chat.pi_runner import context_sha256
 from semantica_agent.modules.iam.usecases import _as_utc, _utc_now
 from semantica_agent.modules.jobs.models import BackgroundJob
@@ -161,14 +162,12 @@ def _score(state, batch, task, gold):
         run = db.get(ChatRun, task.turn_id)
         if not run or not run.is_evaluation:
             raise unavailable()
-        events = db.scalars(
-            select(ChatEvent).where(ChatEvent.run_id == task.turn_id).order_by(ChatEvent.seq)
-        )
+        events = frames(db, run, 0, settings=state.settings)
         refs, choices, answer = [], [], []
         refusal = None
         codes = (producer.MAPPING_UNAVAILABLE, producer.JOIN_FANOUT)
         for event in events:
-            payload = event.payload
+            payload = event.data
             if event.event == "tool.result":
                 refs = payload.get("ranked_refs", [])
             if event.event == "message.delta":

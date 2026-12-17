@@ -63,8 +63,7 @@
 | `test_migration_delivery.py::test_delivery[correction]` | 同上 | [#131](https://github.com/Jrebel-i/Semantica_Agent/issues/131) |
 | `test_migration_delivery.py::test_delivery[gaps]` | 同上 | [#131](https://github.com/Jrebel-i/Semantica_Agent/issues/131) |
 | `test_migration_delivery.py::test_delivery[b_zone_alignment]` | 同上 | [#131](https://github.com/Jrebel-i/Semantica_Agent/issues/131) |
-| `test_build_incremental.py::test_import_fences_before_dispatch_strict_blocks_then_isolated_release` | 旧夹具 `ontology/air.yaml` 被原生路径校验拒绝（以下 12 项均复现于 `7dd3e8f`，见 [#126 验证记录](../deploy/verification/126-withdrawal-disable-propagation.md)） | [#132](https://github.com/Jrebel-i/Semantica_Agent/issues/132) |
-| `test_mcp_metadata.py::test_dimension_binding_is_dataset_specific_and_sa_revocation_invalidates_it` | 旧夹具路径被拒绝 | [#127](https://github.com/Jrebel-i/Semantica_Agent/issues/127) |
+| `test_build_incremental.py::test_import_fences_before_dispatch_strict_blocks_then_isolated_release` | 旧夹具 `ontology/air.yaml` 被原生路径校验拒绝（下列剩余 11 项均复现于 `7dd3e8f`，见 [#126 验证记录](../deploy/verification/126-withdrawal-disable-propagation.md)） | [#132](https://github.com/Jrebel-i/Semantica_Agent/issues/132) |
 | `test_query_mapping.py::test_derived_metric_needs_exact_dependencies_and_null_semantics` | 旧夹具路径被拒绝 | [#128](https://github.com/Jrebel-i/Semantica_Agent/issues/128) |
 | `test_query_execution.py::test_after_confirmation_changes_stop_before_gateway[field]` | 旧夹具路径被拒绝 | [#128](https://github.com/Jrebel-i/Semantica_Agent/issues/128) |
 | `test_query_execution.py::test_after_confirmation_changes_stop_before_gateway[disabled]` | 同上 | [#128](https://github.com/Jrebel-i/Semantica_Agent/issues/128) |

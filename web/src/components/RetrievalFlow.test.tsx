@@ -90,6 +90,20 @@ async function submit(user: ReturnType<typeof userEvent.setup>) {
   await user.type(screen.getByLabelText('检索内容'), '销售额{Enter}');
 }
 
+it('opens the selected chapter in the pinned release and keeps the other chapter separate', async () => {
+  const hits = ['p1','p2'].map((anchor,i)=>({...metric, ref:'knowledge:air__flow#'+anchor, kind:'knowledge',
+    title:'结算说明', reasons:[], source_path:'c_zone/knowledge/air/flow.md', anchor, start_line:3+i*4,end_line:4+i*4}));
+  const fetch = vi.fn().mockResolvedValueOnce(results(hits)).mockResolvedValueOnce(results([{...hits[1],evidence:'核对结算日期'}]));
+  vi.stubGlobal('fetch', fetch);
+  const user = userEvent.setup();
+  render(view('sales',true,'warehouse'));
+  await submit(user);
+  expect(await screen.findByText('c_zone/knowledge/air/flow.md · p2 · L7–L8')).toBeVisible();
+  await user.click(screen.getByRole('button',{name:'查看来源 · 结算说明 · p2'}));
+  expect(await screen.findByText('核对结算日期')).toBeVisible();
+  expect(JSON.parse(fetch.mock.calls[1][1].body)).toMatchObject({release_id:'1234567890abcdef1234567890abcdef',evidence_ref:hits[1].ref});
+});
+
 it('explains quarantined metrics and opens supplemental evidence using the original search and release', async () => {
   const valid = { ...metric, ref: 'metric:total', title: '总销售额', sql_eligible: true, reasons: [] };
   const fetch = vi.fn()

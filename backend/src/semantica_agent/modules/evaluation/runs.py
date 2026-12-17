@@ -63,7 +63,16 @@ class EvalConfirmation(BaseModel):
     expires_at: str
 
 
+class EvaluationSource(BaseModel):
+    ref: str
+    source_path: str
+    anchor: str
+    start_line: int | None
+    end_line: int | None
+
+
 class EvalResult(BaseModel):
+    sources: list[EvaluationSource] = Field(default_factory=list)
     case_id: str
     revision: int
     question: str
@@ -168,7 +177,31 @@ def _metric(values):
     return EvalMetric(value=sum(values) / len(values) if values else None, denominator=len(values))
 
 
-def report(db, batch):
+def report(db, batch, settings):
+    from semantica_agent.modules.chat.journal import visible_events
+    from semantica_agent.modules.chat.models import ChatEvent, ChatRun, RunEvent
+
+    locations = {}
+    cache = {}
+    for run, payload in db.execute(
+        select(ChatRun, ChatEvent.payload)
+        .join(Task, Task.turn_id == ChatRun.run_id)
+        .join(ChatEvent, ChatEvent.run_id == ChatRun.run_id)
+        .where(
+            Task.run_id == batch.run_id,
+            ChatRun.project_id == batch.project_id,
+            ChatRun.release_id == batch.snapshot["release_id"],
+            ChatRun.is_evaluation.is_(True),
+            ChatEvent.event == "tool.result",
+        )
+    ):
+        event = RunEvent(event="tool.result", data=payload)
+        visible_events(db, run, [event], cache, settings=settings)
+        locations.setdefault(run.run_id, []).extend(
+            EvaluationSource.model_validate(c)
+            for c in event.data.get("citations", [])
+            if c["zone"] == "C" and c.get("source_path") and c.get("release_id") == run.release_id
+        )
     rows = db.execute(
         select(Task, CaseRevision.gold, BackgroundJob.state)
         .join(
@@ -186,6 +219,7 @@ def report(db, batch):
     for task, raw, state in rows:
         gold = Gold.model_validate(raw)
         item = result(task, gold, state)
+        item.sources = locations.get(task.turn_id, [])
         items.append(item)
         if item.status in {"queued", "running"}:
             continue

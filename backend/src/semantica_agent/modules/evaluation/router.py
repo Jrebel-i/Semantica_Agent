@@ -52,7 +52,14 @@ def upvote(
 ) -> ApiEnvelope[TicketReceipt]:
     uid = _uid(request)
     with create_session_factory(request.app.state.engine).begin() as db:
-        row = vote(db, uid, session_id, message_id, resolve_project_scope(request, project_id))
+        row = vote(
+            db,
+            uid,
+            session_id,
+            message_id,
+            resolve_project_scope(request, project_id),
+            settings=request.app.state.settings,
+        )
         return _reply(request, TicketReceipt.model_validate(row))
 
 
