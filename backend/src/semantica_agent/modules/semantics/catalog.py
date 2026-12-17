@@ -12,7 +12,7 @@ from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.builds.impacts import commit_blocks
 from semantica_agent.modules.builds.models import Build, CurrentRelease
-from semantica_agent.modules.documents.snapshots import readable_versions
+from semantica_agent.modules.documents.snapshots import resolve_snapshot_ref
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import SessionData
 from semantica_agent.modules.jobs.models import BackgroundJob
@@ -21,7 +21,7 @@ from .mapping_types import MappingAsset, build_assets
 from .models import ZoneCCommit
 from .native import KnowledgeRef
 from .usecases import _require_zone_c_project, _resolve_git_adapter
-from .validator import load_zone_c, scenario_document_ids
+from .validator import load_zone_c
 
 
 class ScenarioTarget(BaseModel):
@@ -35,12 +35,6 @@ class ScenarioTarget(BaseModel):
     sql_eligible: bool
 
 
-class ScenarioDocument(BaseModel):
-    doc_id: str
-    version_id: str
-    name: str
-
-
 class ScenarioGroup(BaseModel):
     name: str
     metrics: list[ScenarioTarget]
@@ -52,7 +46,6 @@ class ScenarioDetail(BaseModel):
     ref: str
     display_name: str
     description: str
-    documents: list[ScenarioDocument]
     overview: list[ScenarioTarget]
     groups: list[ScenarioGroup]
     concepts: list[ScenarioTarget]
@@ -98,7 +91,7 @@ def _tables(metric: MappingAsset, assets: dict[str, MappingAsset]):
     return sorted(tables), complete
 
 
-def _detail(entry, assets, documents, warehouse):
+def _detail(entry, assets, warehouse):
     unavailable = False
 
     def resolve(refs, kind):
@@ -130,14 +123,6 @@ def _detail(entry, assets, documents, warehouse):
             )
         return targets
 
-    docs = []
-    for row in entry.get("document_refs", []):
-        key = row["doc_id"]
-        if key in documents:
-            name, version = documents[key]
-            docs.append(ScenarioDocument(doc_id=key, version_id=version, name=name))
-        else:
-            unavailable = True
     groups = [
         ScenarioGroup(name=g["name"], metrics=resolve(g["metrics"], "metric"))
         for g in entry.get("metric_groups", [])
@@ -148,7 +133,6 @@ def _detail(entry, assets, documents, warehouse):
         ref=entry["ref"],
         display_name=entry["display_name"],
         description=entry["description"],
-        documents=docs,
         groups=groups,
         metric_count=len({m.ref for group in groups for m in group.metrics}),
         overview=resolve(entry.get("overview_metrics", []), "metric"),
@@ -169,8 +153,6 @@ def browse(
     search: str,
     scenario_ref: str | None,
     target_ref: str | None,
-    doc_id: str | None,
-    version_id: str | None,
     page: int,
     page_size: int,
 ) -> ScenarioCatalog:
@@ -199,9 +181,6 @@ def browse(
         ]
         if scenario_ref and not entries:
             raise _missing()
-        if not a_snapshot_ref and sha != head and not version_id:
-            # A and C have independent revisions. Never attach today's documents to an old C.
-            a_snapshot_ref = "a_snap_empty"
         matches = []
         term = search.strip().casefold()
         target = assets.get(target_ref) if target_ref else None
@@ -228,20 +207,9 @@ def browse(
                     )
                 ):
                     continue
-            if (doc_id or version_id) and doc_id not in scenario_document_ids([entry]):
-                continue
             matches.append(entry)
         window = matches[(page - 1) * page_size : page * page_size]
-        # Reverse counts require proof of the target even on an out-of-range page.
-        ids = scenario_document_ids(window)
-        if doc_id and matches:
-            ids.add(doc_id)
-        snapshot, docs = readable_versions(
-            session, project_id, a_snapshot_ref, ids, doc_id=doc_id, version_id=version_id
-        )
-        if doc_id and doc_id not in docs:
-            matches = []
-            window = []
+        snapshot = resolve_snapshot_ref(session, project_id, a_snapshot_ref)
         builds = select(Build).where(
             Build.project_id == project_id, Build.c_commit == sha, Build.a_version == snapshot
         )
@@ -261,9 +229,7 @@ def browse(
             entry["knowledge_refs"] = [
                 r for r in entry.get("knowledge_refs", []) if r["ref"] not in hidden
             ]
-        rows = [
-            _detail(entry, assets, docs, project.project_type == "warehouse") for entry in window
-        ]
+        rows = [_detail(entry, assets, project.project_type == "warehouse") for entry in window]
         state = session.scalar(
             builds.join(BackgroundJob)
             .with_only_columns(BackgroundJob.state)

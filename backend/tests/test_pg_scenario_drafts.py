@@ -48,11 +48,10 @@ def test_first_save_revision_races_and_revocation(pg):
 
 
 def test_latest_yaml_after_another_writer_advances_the_baseline(pg, tmp_path):
+    from native_air import reviewed
     from sqlalchemy import event
     from test_scenario_catalog import BASE as original
     from test_scenario_catalog import PATH
-
-    from semantica_agent.modules.semantics.usecases import commit_zone_c_file_baseline
 
     client, admin, *_ = pg
     pid = "pg_head"
@@ -60,21 +59,17 @@ def test_latest_yaml_after_another_writer_advances_the_baseline(pg, tmp_path):
     engine = client.app.state.engine
 
     def advance(raw):
-        return commit_zone_c_file_baseline(
-            admin,
-            pid,
-            file_path=PATH,
-            yaml_content=raw,
-            actor_user_id="maintainer",
-            zone_c_git_root=tmp_path,
-        ).commit_sha
+        return reviewed(client, pid, {PATH: raw}, "create" if raw == original else "update")[
+            "commit_sha"
+        ]
 
     head = advance(original)
     updates = []
 
     def race(conn, cursor, statement, params, context, many):
         if "FOR UPDATE" in statement and not updates:
-            updates.append(advance(original.replace("机票业务", "新的基准说明")))
+            updates.append(True)
+            advance(original.replace("机票业务", "新的基准说明"))
 
     event.listen(engine, "before_cursor_execute", race)
     try:

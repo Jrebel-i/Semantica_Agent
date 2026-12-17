@@ -55,6 +55,15 @@ def pair(card, monkeypatch):
         plan.chat_session = sid
         plan.slot = plans.web_slot(sid, run.message_id)
 
+    # The evaluation session owns a different plan slot and requires its own intent digest.
+    with factory() as db:
+        candidate = db.get(plans.QueryPlan, plans.web_slot(sid, run.message_id))
+        db.expunge(candidate)
+    checked = plans.evaluate(client.app.state, candidate, event["sql"], run.dialect)
+    assert checked["valid"] and candidate.validation, checked
+    with factory.begin() as db:
+        db.merge(candidate)
+
     gold = Gold(
         question=run.content,
         expected_answer="汇总",

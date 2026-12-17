@@ -19,7 +19,6 @@ from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.builds.sources import compile_sources
 from semantica_agent.modules.distillation.models import DistillationRevision
 from semantica_agent.modules.projects.models import Project
-from semantica_agent.modules.semantics.usecases import commit_zone_c_file_baseline
 from semantica_agent.modules.warehouse.models import DtbPullBatch, ZoneBTableSnapshot
 from semantica_agent.modules.warehouse.snapshot_store import publish
 
@@ -101,14 +100,16 @@ def prepare_warehouse(warehouse):
     docs = _air_docs()
     template = gateway.tables_rows[0]
     gateway.tables_rows = []
-    for i, ds in enumerate(yaml.safe_load(docs["mappings/air.mapping.yaml"])["datasets"]):
-        for n, field in enumerate(ds["fields"].values(), 1):
-            name = field["column"]
+    for i, ds in enumerate(
+        yaml.safe_load(docs["semantic_models/air.semantic_model.yaml"])["datasets"]
+    ):
+        for n, field in enumerate(ds["fields"], 1):
+            name = field["expression"]["sql"]
             gateway.tables_rows.append(
                 {
                     **template,
                     "table_id": i + 101,
-                    "table_name": ds["table_ref"].split(".")[-1],
+                    "table_name": ds["source"].split(".")[-1],
                     "column_name": name,
                     "seq_no": 10001 if name == "day_num" else n,
                     "data_type": "BIGINT" if name.endswith(("_cnt", "_amt")) else "STRING",
@@ -123,17 +124,11 @@ def prepare_warehouse(warehouse):
             s.scalars(select(ZoneBTableSnapshot).where(ZoneBTableSnapshot.batch_id == row.batch_id))
         )
         publish(root, json.loads(row.manifest_json), tables)
-        uid = row.triggered_by_user_id
-    for path, content in docs.items():
-        commit_zone_c_file_baseline(
-            client.app.state.engine,
-            "proj_dw",
-            file_path=path,
-            yaml_content=content,
-            actor_user_id=uid,
-            zone_c_git_root=client.app.state.settings.resolved_zone_c_git_root,
-        )
     assert client.post(BASE + "/batches/" + batch["batch_id"] + "/confirm-import").is_success
+    commit_adp(
+        client,
+        [dict(file_path=p, operation="create", yaml_content=text) for p, text in docs.items()],
+    )
     return batch
 
 
@@ -158,11 +153,11 @@ def test_physical_proofs_are_bound_to_delivery_and_unverified_join_is_absent(war
             ]
         },
     ).json()["data"]
-    assert not invalid["valid"] and invalid["issues"][0]["path"] == "relationships"
+    assert not invalid["valid"] and invalid["issues"][0]["path"].startswith("relationships")
     commit_adp(client, files)
     view = compile_project(client, "proj_dw")
     assert view["b_version"] == batch["batch_id"]
-    assert view["templates"] == {"ontology": 1, "mapping": 1, "semantic": 1}
+    assert view["templates"] == {"ontology": 1, "mapping": 1, "semantic": 1, "knowledge": 1}
     assert view["scope_hash"] and view["mapping_sha256"]
     assert "ticket_terminal" not in str(view["graph"] + view["chunks"])
     assert view["evidence"]["binding:air__order_code"]["sql_eligible"]

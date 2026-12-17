@@ -12,6 +12,8 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from native_air import air_docs as _air_docs
+from native_air import reviewed
 
 from semantica_agent.app import create_app
 from semantica_agent.config import Settings
@@ -35,11 +37,9 @@ from semantica_agent.modules.semantics.models import ZoneCCommitRun, ZoneCFile
 from semantica_agent.modules.semantics.usecases import (
     CommitApprovedRevisionInput,
     commit_approved_revision,
-    commit_zone_c_file_baseline,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-INIT_C_ZONE = REPO_ROOT / "init" / "c_zone"
 
 
 def _seed_user_headers(
@@ -132,16 +132,6 @@ def _create_project(
     assert res.status_code == 201, res.text
 
 
-def _air_docs() -> dict[str, str]:
-    return {
-        "ontology/air.yaml": (INIT_C_ZONE / "ontology/air.yaml").read_text(encoding="utf-8"),
-        "mappings/air.mapping.yaml": (INIT_C_ZONE / "mappings/air.mapping.yaml").read_text(
-            encoding="utf-8"
-        ),
-        "semantic/air.yaml": (INIT_C_ZONE / "semantic/air.yaml").read_text(encoding="utf-8"),
-    }
-
-
 def _git_count(repo_dir: Path) -> int:
     res = subprocess.run(
         ["git", "-C", str(repo_dir), "rev-list", "--count", "HEAD"],
@@ -168,36 +158,25 @@ def test_atomic_multifile_git_commit_idempotency_and_approval_guards(
         _create_project(client, admin_h, project_id="proj_other", admin_user_id=admin_uid)
 
         base_docs = _air_docs()
-        engine = create_db_engine(settings.database_url)
-        try:
-            for path, yaml_text in base_docs.items():
-                commit_zone_c_file_baseline(
-                    engine,
-                    "proj_air",
-                    file_path=path,
-                    yaml_content=yaml_text,
-                    actor_user_id=admin_uid,
-                    zone_c_git_root=settings.resolved_zone_c_git_root,
-                )
-        finally:
-            engine.dispose()
+        client.headers.update(admin_h)
+        reviewed(client, "proj_air", base_docs)
 
         repo_dir = resolve_project_git_repo(
             "proj_air",
             zone_c_git_root=settings.resolved_zone_c_git_root,
             database_url=settings.database_url,
         )
-        assert _git_count(repo_dir) == 3
+        assert _git_count(repo_dir) == 1
 
         # Propose coordinated update across ALL 3 layers (ontology + mapping + semantic)
-        ont_v2 = base_docs["ontology/air.yaml"].replace(
+        ont_v2 = base_docs["ontology/air.ontology.yaml"].replace(
             "两位大写字母或数字编码", "两位大写IATA航司代码"
         )
         map_v2 = base_docs["mappings/air.mapping.yaml"].replace(
-            "filter_predicate: \"os_type = 'android'\"",
-            "filter_predicate: \"os_type = 'android' AND net_amount IS NOT NULL\"",
+            "filter_predicate: os_type = 'android'",
+            "filter_predicate: os_type = 'android' AND net_amount IS NOT NULL",
         )
-        sem_v2 = base_docs["semantic/air.yaml"].replace(
+        sem_v2 = base_docs["semantic_models/air.semantic_model.yaml"].replace(
             "按票面销售扣减退票金额", "按实收票款扣减退票与税费"
         )
 
@@ -209,7 +188,7 @@ def test_atomic_multifile_git_commit_idempotency_and_approval_guards(
                 "title": "Coordinated 3-layer air update",
                 "files": [
                     {
-                        "file_path": "ontology/air.yaml",
+                        "file_path": "ontology/air.ontology.yaml",
                         "operation": "update",
                         "yaml_content": ont_v2,
                     },
@@ -219,7 +198,7 @@ def test_atomic_multifile_git_commit_idempotency_and_approval_guards(
                         "yaml_content": map_v2,
                     },
                     {
-                        "file_path": "semantic/air.yaml",
+                        "file_path": "semantic_models/air.semantic_model.yaml",
                         "operation": "update",
                         "yaml_content": sem_v2,
                     },
@@ -239,7 +218,7 @@ def test_atomic_multifile_git_commit_idempotency_and_approval_guards(
         )
         assert r_unapproved.status_code == 409
         assert r_unapproved.json()["code"] == "SEMANTIC_APPROVAL_REQUIRED"
-        assert _git_count(repo_dir) == 3
+        assert _git_count(repo_dir) == 1
 
         # Viewer RBAC rejected & cross-project access rejected
         assert (
@@ -273,7 +252,7 @@ def test_atomic_multifile_git_commit_idempotency_and_approval_guards(
         approved_1 = r_approve_1.json()["data"]
         assert approved_1["commit_status"] == "queued"
         assert approved_1["commit_job_id"]
-        assert _git_count(repo_dir) == 3
+        assert _git_count(repo_dir) == 1
 
         # Reopen after approval -> cancels old commit job & supersedes run, blocking rev 1 commit
         r_reopen = client.post(
@@ -299,7 +278,7 @@ def test_atomic_multifile_git_commit_idempotency_and_approval_guards(
             "/api/v1/knowledge/proj_air/zone-c/files",
             headers=admin_h,
             json={
-                "file_path": "ontology/air.yaml",
+                "file_path": "ontology/air.ontology.yaml",
                 "yaml_content": ont_v2,
                 "commit_message": "try single put",
                 "proposal_id": pid,
@@ -331,7 +310,7 @@ def test_atomic_multifile_git_commit_idempotency_and_approval_guards(
         )
         assert r_bad_manifest.status_code == 409
         assert r_bad_manifest.json()["code"] == "MANIFEST_HASH_MISMATCH"
-        assert _git_count(repo_dir) == 3
+        assert _git_count(repo_dir) == 1
 
         # 2. Execute atomic 3-file commit to Git + idempotent replay
         r_commit = client.post(
@@ -351,7 +330,7 @@ def test_atomic_multifile_git_commit_idempotency_and_approval_guards(
         assert c_data["recovered_from_git"] is False
         assert len(c_data["commit_sha"]) == 40
         assert c_data["build_job_id"]
-        assert _git_count(repo_dir) == 4
+        assert _git_count(repo_dir) == 2
 
         # Inspect real Git HEAD commit on disk: all 3 files + exact trailers in ONE commit
         adapter = ZoneCGitAdapter(repo_dir)
@@ -365,9 +344,9 @@ def test_atomic_multifile_git_commit_idempotency_and_approval_guards(
         assert head.trailers["Semantica-Manifest-SHA256"] == reopened["manifest_sha256"]
         assert not head.has_non_zone_c_changes
         assert set(head.changed_files.keys()) == {
-            "ontology/air.yaml",
+            "ontology/air.ontology.yaml",
             "mappings/air.mapping.yaml",
-            "semantic/air.yaml",
+            "semantic_models/air.semantic_model.yaml",
         }
 
         # Idempotent replay returns identical commit_sha & build_job_id without a 5th commit
@@ -381,7 +360,7 @@ def test_atomic_multifile_git_commit_idempotency_and_approval_guards(
         assert replay_data["idempotent_replay"] is True
         assert replay_data["commit_sha"] == c_data["commit_sha"]
         assert replay_data["build_job_id"] == c_data["build_job_id"]
-        assert _git_count(repo_dir) == 4
+        assert _git_count(repo_dir) == 2
 
         # GET /zone-c/commits lists run + current_head
         r_list = client.get(
@@ -424,19 +403,8 @@ def test_crash_recovery_reconcile_and_tamper_mismatch_rejection(
         _create_project(client, admin_h, project_id="proj_air", admin_user_id=admin_uid)
         base_docs = _air_docs()
 
-        engine = create_db_engine(settings.database_url)
-        try:
-            for path, yaml_text in base_docs.items():
-                commit_zone_c_file_baseline(
-                    engine,
-                    "proj_air",
-                    file_path=path,
-                    yaml_content=yaml_text,
-                    actor_user_id=admin_uid,
-                    zone_c_git_root=settings.resolved_zone_c_git_root,
-                )
-        finally:
-            engine.dispose()
+        client.headers.update(admin_h)
+        reviewed(client, "proj_air", base_docs)
 
         repo_dir = resolve_project_git_repo(
             "proj_air",
@@ -444,7 +412,7 @@ def test_crash_recovery_reconcile_and_tamper_mismatch_rejection(
             database_url=settings.database_url,
         )
 
-        ont_v2 = base_docs["ontology/air.yaml"].replace(
+        ont_v2 = base_docs["ontology/air.ontology.yaml"].replace(
             "两位大写字母或数字编码", "两位大写数字IATA编码"
         )
         r_prop = client.post(
@@ -455,7 +423,7 @@ def test_crash_recovery_reconcile_and_tamper_mismatch_rejection(
                 "title": "Crash Recovery Test",
                 "files": [
                     {
-                        "file_path": "ontology/air.yaml",
+                        "file_path": "ontology/air.ontology.yaml",
                         "operation": "update",
                         "yaml_content": ont_v2,
                     },
@@ -506,7 +474,7 @@ def test_crash_recovery_reconcile_and_tamper_mismatch_rejection(
                 )
 
             # Confirm Git advanced to 4 commits while DB still has pre-crash state
-            assert _git_count(repo_dir) == 4
+            assert _git_count(repo_dir) == 2
             with create_session_factory(engine)() as session:
                 p_row = session.get(DistillationProposal, pid)
                 assert p_row is not None and p_row.commit_status == "queued"
@@ -514,7 +482,7 @@ def test_crash_recovery_reconcile_and_tamper_mismatch_rejection(
                     session.query(BackgroundJob)
                     .filter_by(project_id="proj_air", kind="s07_build")
                     .count()
-                    == 0
+                    == 1
                 )
         finally:
             engine.dispose()
@@ -530,7 +498,7 @@ def test_crash_recovery_reconcile_and_tamper_mismatch_rejection(
         assert rec_data["status"] == "committed"
         assert rec_data["recovered_from_git"] is True
         assert rec_data["build_job_id"]
-        assert _git_count(repo_dir) == 4
+        assert _git_count(repo_dir) == 2
 
         engine = create_db_engine(settings.database_url)
         try:
@@ -540,7 +508,7 @@ def test_crash_recovery_reconcile_and_tamper_mismatch_rejection(
                     .filter_by(project_id="proj_air", kind="s07_build")
                     .all()
                 )
-                assert len(s07_jobs) == 1
+                assert len(s07_jobs) == 2
                 proj = session.get(Project, "proj_air")
                 assert proj is not None and proj.git_head == rec_data["commit_sha"]
         finally:
@@ -556,7 +524,7 @@ def test_crash_recovery_reconcile_and_tamper_mismatch_rejection(
                 "title": "Tamper Detection Test",
                 "files": [
                     {
-                        "file_path": "ontology/air.yaml",
+                        "file_path": "ontology/air.ontology.yaml",
                         "operation": "update",
                         "yaml_content": ont_v3,
                     }
@@ -582,7 +550,7 @@ def test_crash_recovery_reconcile_and_tamper_mismatch_rejection(
         # Write a rogue commit directly to HEAD with matching trailers but altered file bytes
         adapter = ZoneCGitAdapter(repo_dir)
         adapter.commit_files_atomically(
-            files=[("ontology/air.yaml", ont_v3 + "\n# tampered externally\n")],
+            files=[("ontology/air.ontology.yaml", ont_v3 + "\n# tampered externally\n")],
             commit_message="forged commit",
             trailers={
                 "Semantica-Project": "proj_air",
@@ -613,19 +581,8 @@ def test_concurrent_baseline_drift_conflict_preserves_draft_and_allows_rebase(
         _create_project(client, admin_h, project_id="proj_air", admin_user_id=admin_uid)
         base_docs = _air_docs()
 
-        engine = create_db_engine(settings.database_url)
-        try:
-            for path, yaml_text in base_docs.items():
-                commit_zone_c_file_baseline(
-                    engine,
-                    "proj_air",
-                    file_path=path,
-                    yaml_content=yaml_text,
-                    actor_user_id=admin_uid,
-                    zone_c_git_root=settings.resolved_zone_c_git_root,
-                )
-        finally:
-            engine.dispose()
+        client.headers.update(admin_h)
+        reviewed(client, "proj_air", base_docs)
 
         repo_dir = resolve_project_git_repo(
             "proj_air",
@@ -634,8 +591,8 @@ def test_concurrent_baseline_drift_conflict_preserves_draft_and_allows_rebase(
         )
 
         # Proposal A and Proposal B start from the SAME HEAD
-        ont_a = base_docs["ontology/air.yaml"].replace("出票承运人", "出票方航司")
-        ont_b = base_docs["ontology/air.yaml"].replace("主飞承运人", "实际执飞航司")
+        ont_a = base_docs["ontology/air.ontology.yaml"].replace("出票承运人", "出票方航司")
+        ont_b = base_docs["ontology/air.ontology.yaml"].replace("主飞承运人", "实际执飞航司")
 
         prop_a = client.post(
             "/api/v1/distillation/proj_air/proposals",
@@ -644,7 +601,11 @@ def test_concurrent_baseline_drift_conflict_preserves_draft_and_allows_rebase(
                 "source": "manual",
                 "title": "User A Edit",
                 "files": [
-                    {"file_path": "ontology/air.yaml", "operation": "update", "yaml_content": ont_a}
+                    {
+                        "file_path": "ontology/air.ontology.yaml",
+                        "operation": "update",
+                        "yaml_content": ont_a,
+                    }
                 ],
                 "evidence_refs": ["doc_a#1"],
             },
@@ -656,7 +617,11 @@ def test_concurrent_baseline_drift_conflict_preserves_draft_and_allows_rebase(
                 "source": "manual",
                 "title": "User B Edit",
                 "files": [
-                    {"file_path": "ontology/air.yaml", "operation": "update", "yaml_content": ont_b}
+                    {
+                        "file_path": "ontology/air.ontology.yaml",
+                        "operation": "update",
+                        "yaml_content": ont_b,
+                    }
                 ],
                 "evidence_refs": ["doc_b#1"],
             },
@@ -696,7 +661,7 @@ def test_concurrent_baseline_drift_conflict_preserves_draft_and_allows_rebase(
         )
         assert r_commit_a.status_code == 200
         sha_a = r_commit_a.json()["data"]["commit_sha"]
-        assert _git_count(repo_dir) == 4
+        assert _git_count(repo_dir) == 2
 
         # User B commit -> 409 BASE_COMMIT_STALE, no 5th commit, manual content intact
         r_commit_b = client.post(
@@ -706,7 +671,7 @@ def test_concurrent_baseline_drift_conflict_preserves_draft_and_allows_rebase(
         )
         assert r_commit_b.status_code == 409
         assert r_commit_b.json()["code"] == "BASE_COMMIT_STALE"
-        assert _git_count(repo_dir) == 4
+        assert _git_count(repo_dir) == 2
 
         # Confirm User B proposal reset to pending_review, conflict recorded, and YAML preserved
         b_after = client.get(
@@ -725,7 +690,7 @@ def test_concurrent_baseline_drift_conflict_preserves_draft_and_allows_rebase(
             with create_session_factory(engine)() as session:
                 zcf = (
                     session.query(ZoneCFile)
-                    .filter_by(project_id="proj_air", file_path="ontology/air.yaml")
+                    .filter_by(project_id="proj_air", file_path="ontology/air.ontology.yaml")
                     .one()
                 )
                 assert zcf.commit_sha == sha_a
@@ -754,7 +719,7 @@ def test_concurrent_baseline_drift_conflict_preserves_draft_and_allows_rebase(
                 "expected_revision": 1,
                 "files": [
                     {
-                        "file_path": "ontology/air.yaml",
+                        "file_path": "ontology/air.ontology.yaml",
                         "operation": "update",
                         "yaml_content": merged_ont,
                     }
@@ -762,31 +727,16 @@ def test_concurrent_baseline_drift_conflict_preserves_draft_and_allows_rebase(
                 "summary_note": "Rebased onto User A commit",
             },
         )
-        assert r_b_patch.status_code == 200
-        b_rev2 = r_b_patch.json()["data"]
-        assert b_rev2["base_c_commit"] == sha_a
-
-        assert (
-            client.post(
-                f"/api/v1/distillation/proj_air/items/{prop_b['proposal_id']}/decide",
-                headers=admin_h,
-                json={
-                    "action": "approve",
-                    "expected_revision": 2,
-                    "expected_manifest_sha256": b_rev2["manifest_sha256"],
-                },
-            ).status_code
-            == 200
-        )
-        r_commit_b2 = client.post(
-            "/api/v1/knowledge/proj_air/zone-c/commits",
-            headers=admin_h,
-            json={"proposal_id": prop_b["proposal_id"], "revision": 2},
-        )
-        assert r_commit_b2.status_code == 200
-        assert r_commit_b2.json()["data"]["status"] == "committed"
-        assert _git_count(repo_dir) == 5
-        assert _air_docs  # unused sentinel suppressed
+        assert r_b_patch.status_code == 409 and r_b_patch.json()["code"] == "BASE_COMMIT_STALE"
+        # Reopen on the latest ontology through an explicitly reviewed new proposal.
+        result = reviewed(client, "proj_air", {"ontology/air.ontology.yaml": merged_ont}, "update")
+        assert result["commit_sha"] != sha_a
+        merged = client.get(
+            "/api/v1/knowledge/proj_air/zone-c/files",
+            params=dict(path="ontology/air.ontology.yaml"),
+        ).json()["data"]["selected_file"]["yaml_content"]
+        assert "出票方航司" in merged and "实际执飞航司" in merged
+        assert _git_count(repo_dir) == 3
 
 
 ZONE = "/api/v1/knowledge/proj_air/zone-c"
@@ -802,20 +752,9 @@ def manual_revision(
         uid, headers = _bootstrap_admin_headers(client, settings)
         client.headers.update(headers)
         _create_project(client, headers, project_id="proj_air", admin_user_id=uid)
-        path = "ontology/air.yaml"
+        path = "ontology/air.ontology.yaml"
         yaml_text = _air_docs()[path]
-        engine = create_db_engine(settings.database_url)
-        try:
-            commit_zone_c_file_baseline(
-                engine,
-                "proj_air",
-                file_path=path,
-                yaml_content=yaml_text,
-                actor_user_id=uid,
-                zone_c_git_root=settings.resolved_zone_c_git_root,
-            )
-        finally:
-            engine.dispose()
+        reviewed(client, "proj_air", {path: yaml_text})
         draft = client.post(
             f"{ZONE}/drafts",
             json={
@@ -864,7 +803,7 @@ def test_manual_put_rejects_stale_git_head(manual_revision):
     payload = _approve_manual(client, draft)
     repo = _manual_repo(settings)
     sha, _ = repo.commit_files_atomically(
-        files=[("ontology/other.yaml", _air_docs()["ontology/air.yaml"])],
+        files=[("ontology/other.ontology.yaml", _air_docs()["ontology/air.ontology.yaml"])],
         commit_message="Another revision",
         trailers={},
     )
@@ -879,7 +818,7 @@ def test_manual_put_rejects_stale_git_head(manual_revision):
 
 def test_manual_path_change_tracks_approved_file(manual_revision):
     client, settings, draft = manual_revision
-    path = "ontology/new.yaml"
+    path = "ontology/new.ontology.yaml"
     patch = client.patch(
         f"{ITEMS}/{draft['proposal_id']}/draft",
         json={
@@ -888,7 +827,9 @@ def test_manual_path_change_tracks_approved_file(manual_revision):
                 {
                     "file_path": path,
                     "operation": "create",
-                    "yaml_content": draft["yaml_content"].replace("concept:", "concept:new_"),
+                    "yaml_content": draft["yaml_content"]
+                    .replace("name: air\n", "name: new\n")
+                    .replace("ref: concept:", "ref: concept:new_"),
                 }
             ],
         },
@@ -915,7 +856,7 @@ def test_manual_path_change_tracks_approved_file(manual_revision):
 def test_manual_interrupted_staging_excluded_from_next_revision(manual_revision):
     client, settings, draft = manual_revision
     repo = _manual_repo(settings)
-    orphan = repo.repo_dir / "c_zone/ontology/unrelated.yaml"
+    orphan = repo.repo_dir / "c_zone/ontology/unrelated.ontology.yaml"
     orphan.write_text(draft["yaml_content"])
     subprocess.run(["git", "-C", str(repo.repo_dir), "add", "--", str(orphan)], check=True)
     result = client.put(f"{ZONE}/files", json=_approve_manual(client, draft))
@@ -996,9 +937,9 @@ def test_manual_frozen_content_drift_rejected(manual_revision, mode):
         assert res.status_code == 409, res.text
         assert res.json()["code"] == "MANIFEST_HASH_MISMATCH"
         with create_session_factory(engine)() as session:
-            assert session.query(BackgroundJob).filter_by(kind="s07_build").count() == 0
+            assert session.query(BackgroundJob).filter_by(kind="s07_build").count() == 1
             if mode == "approve":
-                assert session.query(BackgroundJob).filter_by(kind="zone_c_commit").count() == 0
+                assert session.query(BackgroundJob).filter_by(kind="zone_c_commit").count() == 1
             assert "未审内容" not in session.query(ZoneCFile).one().yaml_content
         assert repo.get_head_sha() == head
     finally:
@@ -1034,17 +975,17 @@ def _independent_draft(client):
     response = client.post(
         f"{ZONE}/drafts",
         json={
-            "file_path": "ontology/shop.yaml",
+            "file_path": "ontology/shop.ontology.yaml",
             "operation": "create",
-            "yaml_content": """layer: ontology
-template_version: 3
-concepts:
-  - ref: concept:shop__region
-    concept_type: ValueType
-    display_name: 门店区域
-    description: 门店区域
-    extends: String
-    origin: manual
+            "yaml_content": """version: 0.3.0.dev0
+name: shop
+ontology:
+- concept: Region
+  type: ValueType
+  description: 门店区域
+  extends: [String]
+  annotations:
+    semantica: {schema_version: 1, ref: 'concept:shop__region', display_name: 门店区域}
 """,
         },
     )
@@ -1084,22 +1025,26 @@ def test_other_path_does_not_hide_a_dependency_change(manual_revision, direction
     related = client.post(
         f"{ZONE}/drafts",
         json={
-            "file_path": "ontology/shop.yaml",
+            "file_path": "ontology/shop.ontology.yaml",
             "operation": "create",
-            "yaml_content": """layer: ontology
-template_version: 3
-concepts:
-  - ref: concept:shop__region
-    concept_type: ValueType
-    display_name: 门店区域
-    description: 门店区域
-    extends: String
-    origin: manual
-rules:
-  - ref: rule:shop__issuer
-    display_name: 票务归属
-    description: 按出票方航司归属
-    concept_refs: ['concept:air__plating_carrier']
+            "yaml_content": """version: 0.3.0.dev0
+name: shop
+ontology:
+- concept: Region
+  type: ValueType
+  description: 门店区域
+  extends: [String]
+  annotations:
+    semantica: {schema_version: 1, ref: 'concept:shop__region', display_name: 门店区域}
+annotations:
+  semantica:
+    schema_version: 1
+    rules:
+    - ref: rule:shop__issuer
+      display_name: 票务归属
+      scope: 门店
+      description: 按出票方航司归属
+      concept_refs: ['concept:air__plating_carrier']
 """,
         },
     )

@@ -1329,26 +1329,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/distillation/{project_id}/proposals/from-legacy-import": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Post Distillation Convert Legacy Import
-         * @description Convert legacy dual-template YAML into a verified multi-file S11 proposal.
-         */
-        post: operations["post_distillation_convert_legacy_import_api_v1_distillation__project_id__proposals_from_legacy_import_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v1/distillation/{project_id}/synthesis-reviews/{proposal_id}": {
         parameters: {
             query?: never;
@@ -2243,26 +2223,6 @@ export interface paths {
          */
         put: operations["put_knowledge_zone_c_files_api_v1_knowledge__project_id__zone_c_files_put"];
         post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/knowledge/{project_id}/zone-c/import-legacy": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Post Knowledge Zone C Import Legacy
-         * @description Import legacy concepts & metrics YAML into diff-only pending-review drafts.
-         */
-        post: operations["post_knowledge_zone_c_import_legacy_api_v1_knowledge__project_id__zone_c_import_legacy_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3707,18 +3667,6 @@ export interface components {
             /** Code */
             code: string;
             data?: components["schemas"]["IamUserItem"] | null;
-            /** Message */
-            message: string;
-            /** Request Id */
-            request_id: string;
-            /** Trace Id */
-            trace_id?: string | null;
-        };
-        /** ApiEnvelope[ImportLegacyData] */
-        ApiEnvelope_ImportLegacyData_: {
-            /** Code */
-            code: string;
-            data?: components["schemas"]["ImportLegacyData"] | null;
             /** Message */
             message: string;
             /** Request Id */
@@ -5474,32 +5422,6 @@ export interface components {
             /** Expected Revision */
             expected_revision: number;
         };
-        /**
-         * ConvertLegacyImportRequest
-         * @description Convert a legacy dual-template import plan into a verified S11 proposal.
-         */
-        ConvertLegacyImportRequest: {
-            /**
-             * Domain
-             * @default air
-             */
-            domain: string;
-            /** Evidence Items */
-            evidence_items?: components["schemas"]["EvidenceAnchorInput"][];
-            /** Evidence Refs */
-            evidence_refs?: string[];
-            /** Legacy Concepts Yaml */
-            legacy_concepts_yaml?: string | null;
-            /** Legacy Metrics Yaml */
-            legacy_metrics_yaml?: string | null;
-            /**
-             * Summary
-             * @default
-             */
-            summary: string;
-            /** Title */
-            title: string;
-        };
         /** Correction */
         Correction: {
             /** Expected Definition */
@@ -6140,8 +6062,6 @@ export interface components {
                     [key: string]: unknown;
                 };
             };
-            /** Legacy Source Manifest Sha256 */
-            legacy_source_manifest_sha256?: string | null;
             /** Linked Draft Id */
             linked_draft_id: string | null;
             /** Manifest Sha256 */
@@ -6264,8 +6184,6 @@ export interface components {
             file_count: number;
             /** File Paths */
             file_paths: string[];
-            /** Legacy Source Manifest Sha256 */
-            legacy_source_manifest_sha256?: string | null;
             /** Linked Draft Id */
             linked_draft_id: string | null;
             /** Manifest Sha256 */
@@ -6368,8 +6286,6 @@ export interface components {
             impact_summary: {
                 [key: string]: unknown;
             };
-            /** Legacy Source Manifest Sha256 */
-            legacy_source_manifest_sha256?: string | null;
             /** Manifest Sha256 */
             manifest_sha256: string;
             /**
@@ -7230,43 +7146,6 @@ export interface components {
             ref: string;
             /** Trigger Evidence */
             trigger_evidence: string;
-        };
-        /**
-         * ImportLegacyData
-         * @description Diff-only legacy import result with human-review checklist & stripped states.
-         */
-        ImportLegacyData: {
-            /** Batch Manifest Sha256 */
-            batch_manifest_sha256: string;
-            /** Created Drafts */
-            created_drafts: components["schemas"]["ZoneCDraftSummary"][];
-            /** Project Id */
-            project_id: string;
-            /** Project Type */
-            project_type: string;
-            /** Review Items */
-            review_items: components["schemas"]["ZoneCReviewItemModel"][];
-            /** Skipped Duplicate Paths */
-            skipped_duplicate_paths: string[];
-            /** Skipped Unchanged Paths */
-            skipped_unchanged_paths: string[];
-            /** Stripped Legacy States */
-            stripped_legacy_states: string[];
-        };
-        /**
-         * ImportLegacyInput
-         * @description Payload for POST /api/v1/knowledge/{project_id}/zone-c/import-legacy.
-         */
-        ImportLegacyInput: {
-            /**
-             * Domain
-             * @default air
-             */
-            domain: string;
-            /** Legacy Concepts Yaml */
-            legacy_concepts_yaml?: string | null;
-            /** Legacy Metrics Yaml */
-            legacy_metrics_yaml?: string | null;
         };
         /**
          * InfraServiceItem
@@ -9408,8 +9287,6 @@ export interface components {
             description: string;
             /** Display Name */
             display_name: string;
-            /** Documents */
-            documents: components["schemas"]["ScenarioDocument"][];
             /** File Path */
             file_path: string;
             /** Groups */
@@ -9426,15 +9303,6 @@ export interface components {
             ref: string;
             /** Unavailable */
             unavailable: boolean;
-        };
-        /** ScenarioDocument */
-        ScenarioDocument: {
-            /** Doc Id */
-            doc_id: string;
-            /** Name */
-            name: string;
-            /** Version Id */
-            version_id: string;
         };
         /** ScenarioEditorData */
         ScenarioEditorData: {
@@ -10575,17 +10443,11 @@ export interface components {
          * @description Full-tree overlay validation response with v1 4-field manifest & impact analysis.
          */
         ValidateZoneCBatchData: {
-            /** A Snapshot Ref */
-            a_snapshot_ref?: string | null;
             /** Base C Commit */
             base_c_commit?: string | null;
             /** Base Commits */
             base_commits?: {
                 [key: string]: string | null;
-            };
-            /** Document Versions */
-            document_versions?: {
-                [key: string]: string;
             };
             /** Files Summary */
             files_summary?: components["schemas"]["BatchFileSummaryModel"][];
@@ -10613,8 +10475,6 @@ export interface components {
          * @description Payload for POST /api/v1/knowledge/{project_id}/zone-c/validate-batch.
          */
         ValidateZoneCBatchInput: {
-            /** A Snapshot Ref */
-            a_snapshot_ref?: string | null;
             /** Baseline Files */
             baseline_files?: components["schemas"]["ZoneCFixedBaselineFileInput"][] | null;
             /** Files */
@@ -10625,12 +10485,6 @@ export interface components {
          * @description Response payload for strict Zone C validation (and YAML<->Form conversion).
          */
         ValidateZoneCData: {
-            /** A Snapshot Ref */
-            a_snapshot_ref?: string | null;
-            /** Document Versions */
-            document_versions?: {
-                [key: string]: string;
-            };
             /** Issues */
             issues: components["schemas"]["ValidationIssueModel"][];
             /** Layer */
@@ -10651,8 +10505,6 @@ export interface components {
          * @description Payload for POST /api/v1/knowledge/{project_id}/zone-c/validate.
          */
         ValidateZoneCInput: {
-            /** A Snapshot Ref */
-            a_snapshot_ref?: string | null;
             /** File Path */
             file_path: string;
             /** Structured Doc */
@@ -11906,13 +11758,11 @@ export interface components {
         };
         /**
          * ZoneCDraftSummary
-         * @description Saved manual or legacy-migration draft awaiting human approval.
+         * @description Saved manual draft awaiting human approval.
          */
         ZoneCDraftSummary: {
             /** Base Commit */
             base_commit?: string | null;
-            /** Batch Manifest Sha256 */
-            batch_manifest_sha256?: string | null;
             /** Commit Message */
             commit_message?: string | null;
             /** Content Sha256 */
@@ -11933,16 +11783,12 @@ export interface components {
             project_id: string;
             /** Proposal Id */
             proposal_id: string;
-            /** Review Items */
-            review_items?: components["schemas"]["ZoneCReviewItemModel"][];
             /** Revision */
             revision: number;
             /** Source */
             source: string;
             /** Status */
             status: string;
-            /** Stripped Legacy States */
-            stripped_legacy_states?: string[];
             /** Template Version */
             template_version: number;
             /** Updated At Utc */
@@ -11996,10 +11842,6 @@ export interface components {
             layer: string;
             /** Origin */
             origin: string;
-            /** Override Diff */
-            override_diff?: string | null;
-            /** Override Source */
-            override_source?: string | null;
             /** Physical Issues */
             physical_issues?: string[];
             /** Reverse References */
@@ -12193,18 +12035,6 @@ export interface components {
             datasets: components["schemas"]["ZoneCDatasetView"][];
             /** Joins */
             joins: components["schemas"]["ZoneCJoinView"][];
-        };
-        /**
-         * ZoneCReviewItemModel
-         * @description Item flagged for human review during legacy migration or ambiguity inspection.
-         */
-        ZoneCReviewItemModel: {
-            /** Category */
-            category: string;
-            /** Reason */
-            reason: string;
-            /** Target Ref */
-            target_ref: string;
         };
     };
     responses: never;
@@ -15006,41 +14836,6 @@ export interface operations {
             };
         };
     };
-    post_distillation_convert_legacy_import_api_v1_distillation__project_id__proposals_from_legacy_import_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                project_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ConvertLegacyImportRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiEnvelope_DistillationProposalDetail_"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
     review_statements_api_v1_distillation__project_id__synthesis_reviews__proposal_id__get: {
         parameters: {
             query: {
@@ -16822,8 +16617,6 @@ export interface operations {
                 a_snapshot_ref?: string | null;
                 scenario_ref?: string | null;
                 target_ref?: string | null;
-                doc_id?: string | null;
-                version_id?: string | null;
                 search?: string;
                 page?: number;
                 page_size?: number;
@@ -16915,41 +16708,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_ZoneCCommitData_"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    post_knowledge_zone_c_import_legacy_api_v1_knowledge__project_id__zone_c_import_legacy_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                project_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ImportLegacyInput"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiEnvelope_ImportLegacyData_"];
                 };
             };
             /** @description Validation Error */

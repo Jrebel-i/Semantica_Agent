@@ -34,8 +34,8 @@ def check(manifest, sql, *refs, dialect="Doris"):
 
 def test_hidden_or_unmapped_origins_fail_even_through_ctes_subqueries_and_aliases(release):
     query = f"WITH x AS (SELECT net_sales_amt AS x FROM {SALES}) SELECT SUM(x) FROM x"
-    field = "field:sales.net_amount"
-    assert {"dataset:sales", field} <= check(release, query)
+    field = "field:air.sales.net_amount"
+    assert {"dataset:air.sales", field} <= check(release, query)
     for action in ["remove", "quarantine", "batch", "disabled", "dataset"]:
         view = deepcopy(release)
         if action == "remove":
@@ -47,7 +47,7 @@ def test_hidden_or_unmapped_origins_fail_even_through_ctes_subqueries_and_aliase
         elif action == "disabled":
             view["evidence"][field]["sql_eligible"] = False
         else:
-            view["evidence"]["dataset:sales"]["sql_eligible"] = False
+            view["evidence"]["dataset:air.sales"]["sql_eligible"] = False
         for sql in [
             query,
             f"SELECT 1 FROM {SALES} WHERE day_num IN (SELECT net_sales_amt FROM {SALES})",
@@ -89,7 +89,7 @@ def test_chosen_formula_and_required_period_are_checked_on_the_actual_scan(relea
     ]:
         with pytest.raises(ValueError):
             check(release, invalid, NET)
-    for ref in ["metric:missing", "rule:air__refund", "field:sales.net_amount"]:
+    for ref in ["metric:missing", "rule:air__refund", "field:air.sales.net_amount"]:
         with pytest.raises(ValueError):
             check(release, query, ref)
 
@@ -99,7 +99,9 @@ def test_selected_binding_is_not_optional(release):
     sql = f"SELECT {formula} FROM {SALES} WHERE {PERIOD}"
     filtered = sql + " AND os_type='android'"
     assert ANDROID in check(release, filtered, NET, ANDROID)
-    assert ANDROID in check(release, filtered, ANDROID)
+    assert ANDROID in check(
+        release, f"SELECT os_type FROM {SALES} WHERE os_type='android'", ANDROID
+    )
     for wrong in [sql, sql + " AND os_type='Android'", sql + " AND (os_type='android' OR 1=1)"]:
         with pytest.raises(ValueError):
             check(release, wrong, NET, ANDROID)
@@ -126,7 +128,8 @@ def test_selected_segment_and_roles_apply_without_client_claims(warehouse, monke
     group = f"SELECT arrival,{formula} FROM {SALES} WHERE {PERIOD} GROUP BY arrival"
     binding = "binding:air__arrival"
     assert binding in check(roles, group, NET, binding)
-    assert binding in check(roles, group, NET)
+    with pytest.raises(ValueError, match="明确选择"):
+        check(roles, group, NET)
     for wrong in [
         group.replace("arrival", "departure"),
         group.replace("arrival", "main_carrier"),

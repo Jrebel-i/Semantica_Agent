@@ -2151,50 +2151,6 @@
         "title": "ApiEnvelope[IamUserItem]",
         "type": "object"
       },
-      "ApiEnvelope_ImportLegacyData_": {
-        "properties": {
-          "code": {
-            "title": "Code",
-            "type": "string"
-          },
-          "data": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/ImportLegacyData"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "message": {
-            "title": "Message",
-            "type": "string"
-          },
-          "request_id": {
-            "title": "Request Id",
-            "type": "string"
-          },
-          "trace_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Trace Id"
-          }
-        },
-        "required": [
-          "code",
-          "message",
-          "request_id"
-        ],
-        "title": "ApiEnvelope[ImportLegacyData]",
-        "type": "object"
-      },
       "ApiEnvelope_InfraServiceItem_": {
         "properties": {
           "code": {
@@ -8110,70 +8066,6 @@
         "title": "ContinueAnswer",
         "type": "object"
       },
-      "ConvertLegacyImportRequest": {
-        "description": "Convert a legacy dual-template import plan into a verified S11 proposal.",
-        "properties": {
-          "domain": {
-            "default": "air",
-            "maxLength": 48,
-            "minLength": 1,
-            "title": "Domain",
-            "type": "string"
-          },
-          "evidence_items": {
-            "items": {
-              "$ref": "#/components/schemas/EvidenceAnchorInput"
-            },
-            "title": "Evidence Items",
-            "type": "array"
-          },
-          "evidence_refs": {
-            "items": {
-              "type": "string"
-            },
-            "title": "Evidence Refs",
-            "type": "array"
-          },
-          "legacy_concepts_yaml": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Legacy Concepts Yaml"
-          },
-          "legacy_metrics_yaml": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Legacy Metrics Yaml"
-          },
-          "summary": {
-            "default": "",
-            "title": "Summary",
-            "type": "string"
-          },
-          "title": {
-            "maxLength": 256,
-            "minLength": 1,
-            "title": "Title",
-            "type": "string"
-          }
-        },
-        "required": [
-          "title"
-        ],
-        "title": "ConvertLegacyImportRequest",
-        "type": "object"
-      },
       "Correction": {
         "additionalProperties": false,
         "properties": {
@@ -9934,17 +9826,6 @@
             "title": "Join Reports",
             "type": "object"
           },
-          "legacy_source_manifest_sha256": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Legacy Source Manifest Sha256"
-          },
           "linked_draft_id": {
             "anyOf": [
               {
@@ -10347,17 +10228,6 @@
             "title": "File Paths",
             "type": "array"
           },
-          "legacy_source_manifest_sha256": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Legacy Source Manifest Sha256"
-          },
           "linked_draft_id": {
             "anyOf": [
               {
@@ -10634,17 +10504,6 @@
             "additionalProperties": true,
             "title": "Impact Summary",
             "type": "object"
-          },
-          "legacy_source_manifest_sha256": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Legacy Source Manifest Sha256"
           },
           "manifest_sha256": {
             "title": "Manifest Sha256",
@@ -12935,106 +12794,6 @@
           "recovery_basis"
         ],
         "title": "ImpactReason",
-        "type": "object"
-      },
-      "ImportLegacyData": {
-        "description": "Diff-only legacy import result with human-review checklist & stripped states.",
-        "properties": {
-          "batch_manifest_sha256": {
-            "title": "Batch Manifest Sha256",
-            "type": "string"
-          },
-          "created_drafts": {
-            "items": {
-              "$ref": "#/components/schemas/ZoneCDraftSummary"
-            },
-            "title": "Created Drafts",
-            "type": "array"
-          },
-          "project_id": {
-            "title": "Project Id",
-            "type": "string"
-          },
-          "project_type": {
-            "title": "Project Type",
-            "type": "string"
-          },
-          "review_items": {
-            "items": {
-              "$ref": "#/components/schemas/ZoneCReviewItemModel"
-            },
-            "title": "Review Items",
-            "type": "array"
-          },
-          "skipped_duplicate_paths": {
-            "items": {
-              "type": "string"
-            },
-            "title": "Skipped Duplicate Paths",
-            "type": "array"
-          },
-          "skipped_unchanged_paths": {
-            "items": {
-              "type": "string"
-            },
-            "title": "Skipped Unchanged Paths",
-            "type": "array"
-          },
-          "stripped_legacy_states": {
-            "items": {
-              "type": "string"
-            },
-            "title": "Stripped Legacy States",
-            "type": "array"
-          }
-        },
-        "required": [
-          "project_id",
-          "project_type",
-          "created_drafts",
-          "skipped_unchanged_paths",
-          "skipped_duplicate_paths",
-          "review_items",
-          "stripped_legacy_states",
-          "batch_manifest_sha256"
-        ],
-        "title": "ImportLegacyData",
-        "type": "object"
-      },
-      "ImportLegacyInput": {
-        "description": "Payload for POST /api/v1/knowledge/{project_id}/zone-c/import-legacy.",
-        "properties": {
-          "domain": {
-            "default": "air",
-            "maxLength": 48,
-            "minLength": 1,
-            "title": "Domain",
-            "type": "string"
-          },
-          "legacy_concepts_yaml": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Legacy Concepts Yaml"
-          },
-          "legacy_metrics_yaml": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Legacy Metrics Yaml"
-          }
-        },
-        "title": "ImportLegacyInput",
         "type": "object"
       },
       "InfraServiceItem": {
@@ -18822,13 +18581,6 @@
             "title": "Display Name",
             "type": "string"
           },
-          "documents": {
-            "items": {
-              "$ref": "#/components/schemas/ScenarioDocument"
-            },
-            "title": "Documents",
-            "type": "array"
-          },
           "file_path": {
             "title": "File Path",
             "type": "string"
@@ -18879,7 +18631,6 @@
           "ref",
           "display_name",
           "description",
-          "documents",
           "overview",
           "groups",
           "concepts",
@@ -18888,29 +18639,6 @@
           "unavailable"
         ],
         "title": "ScenarioDetail",
-        "type": "object"
-      },
-      "ScenarioDocument": {
-        "properties": {
-          "doc_id": {
-            "title": "Doc Id",
-            "type": "string"
-          },
-          "name": {
-            "title": "Name",
-            "type": "string"
-          },
-          "version_id": {
-            "title": "Version Id",
-            "type": "string"
-          }
-        },
-        "required": [
-          "doc_id",
-          "version_id",
-          "name"
-        ],
-        "title": "ScenarioDocument",
         "type": "object"
       },
       "ScenarioEditorData": {
@@ -22073,17 +21801,6 @@
       "ValidateZoneCBatchData": {
         "description": "Full-tree overlay validation response with v1 4-field manifest & impact analysis.",
         "properties": {
-          "a_snapshot_ref": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "A Snapshot Ref"
-          },
           "base_c_commit": {
             "anyOf": [
               {
@@ -22107,13 +21824,6 @@
               ]
             },
             "title": "Base Commits",
-            "type": "object"
-          },
-          "document_versions": {
-            "additionalProperties": {
-              "type": "string"
-            },
-            "title": "Document Versions",
             "type": "object"
           },
           "files_summary": {
@@ -22159,17 +21869,6 @@
       "ValidateZoneCBatchInput": {
         "description": "Payload for POST /api/v1/knowledge/{project_id}/zone-c/validate-batch.",
         "properties": {
-          "a_snapshot_ref": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "A Snapshot Ref"
-          },
           "baseline_files": {
             "anyOf": [
               {
@@ -22202,24 +21901,6 @@
       "ValidateZoneCData": {
         "description": "Response payload for strict Zone C validation (and YAML<->Form conversion).",
         "properties": {
-          "a_snapshot_ref": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "A Snapshot Ref"
-          },
-          "document_versions": {
-            "additionalProperties": {
-              "type": "string"
-            },
-            "title": "Document Versions",
-            "type": "object"
-          },
           "issues": {
             "items": {
               "$ref": "#/components/schemas/ValidationIssueModel"
@@ -22287,17 +21968,6 @@
       "ValidateZoneCInput": {
         "description": "Payload for POST /api/v1/knowledge/{project_id}/zone-c/validate.",
         "properties": {
-          "a_snapshot_ref": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "A Snapshot Ref"
-          },
           "file_path": {
             "maxLength": 240,
             "minLength": 1,
@@ -25423,7 +25093,7 @@
         "type": "object"
       },
       "ZoneCDraftSummary": {
-        "description": "Saved manual or legacy-migration draft awaiting human approval.",
+        "description": "Saved manual draft awaiting human approval.",
         "properties": {
           "base_commit": {
             "anyOf": [
@@ -25435,17 +25105,6 @@
               }
             ],
             "title": "Base Commit"
-          },
-          "batch_manifest_sha256": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Batch Manifest Sha256"
           },
           "commit_message": {
             "anyOf": [
@@ -25494,13 +25153,6 @@
             "title": "Proposal Id",
             "type": "string"
           },
-          "review_items": {
-            "items": {
-              "$ref": "#/components/schemas/ZoneCReviewItemModel"
-            },
-            "title": "Review Items",
-            "type": "array"
-          },
           "revision": {
             "title": "Revision",
             "type": "integer"
@@ -25512,13 +25164,6 @@
           "status": {
             "title": "Status",
             "type": "string"
-          },
-          "stripped_legacy_states": {
-            "items": {
-              "type": "string"
-            },
-            "title": "Stripped Legacy States",
-            "type": "array"
           },
           "template_version": {
             "title": "Template Version",
@@ -25677,28 +25322,6 @@
           "origin": {
             "title": "Origin",
             "type": "string"
-          },
-          "override_diff": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Override Diff"
-          },
-          "override_source": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Override Source"
           },
           "physical_issues": {
             "items": {
@@ -26195,30 +25818,6 @@
           "joins"
         ],
         "title": "ZoneCMappingSummary",
-        "type": "object"
-      },
-      "ZoneCReviewItemModel": {
-        "description": "Item flagged for human review during legacy migration or ambiguity inspection.",
-        "properties": {
-          "category": {
-            "title": "Category",
-            "type": "string"
-          },
-          "reason": {
-            "title": "Reason",
-            "type": "string"
-          },
-          "target_ref": {
-            "title": "Target Ref",
-            "type": "string"
-          }
-        },
-        "required": [
-          "target_ref",
-          "category",
-          "reason"
-        ],
-        "title": "ZoneCReviewItemModel",
         "type": "object"
       }
     }
@@ -31200,59 +30799,6 @@
         ]
       }
     },
-    "/api/v1/distillation/{project_id}/proposals/from-legacy-import": {
-      "post": {
-        "description": "Convert legacy dual-template YAML into a verified multi-file S11 proposal.",
-        "operationId": "post_distillation_convert_legacy_import_api_v1_distillation__project_id__proposals_from_legacy_import_post",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "project_id",
-            "required": true,
-            "schema": {
-              "title": "Project Id",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ConvertLegacyImportRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiEnvelope_DistillationProposalDetail_"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Post Distillation Convert Legacy Import",
-        "tags": [
-          "distillation"
-        ]
-      }
-    },
     "/api/v1/distillation/{project_id}/synthesis-reviews/{proposal_id}": {
       "get": {
         "operationId": "review_statements_api_v1_distillation__project_id__synthesis_reviews__proposal_id__get",
@@ -34894,42 +34440,6 @@
           },
           {
             "in": "query",
-            "name": "doc_id",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "maxLength": 64,
-                  "minLength": 1,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Doc Id"
-            }
-          },
-          {
-            "in": "query",
-            "name": "version_id",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "maxLength": 64,
-                  "minLength": 1,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Version Id"
-            }
-          },
-          {
-            "in": "query",
             "name": "search",
             "required": false,
             "schema": {
@@ -35154,59 +34664,6 @@
           }
         },
         "summary": "Put Knowledge Zone C Files",
-        "tags": [
-          "zone-c-semantics"
-        ]
-      }
-    },
-    "/api/v1/knowledge/{project_id}/zone-c/import-legacy": {
-      "post": {
-        "description": "Import legacy concepts & metrics YAML into diff-only pending-review drafts.",
-        "operationId": "post_knowledge_zone_c_import_legacy_api_v1_knowledge__project_id__zone_c_import_legacy_post",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "project_id",
-            "required": true,
-            "schema": {
-              "title": "Project Id",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ImportLegacyInput"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiEnvelope_ImportLegacyData_"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Post Knowledge Zone C Import Legacy",
         "tags": [
           "zone-c-semantics"
         ]

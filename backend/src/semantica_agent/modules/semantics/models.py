@@ -64,7 +64,7 @@ class ZoneCEntity(Base):
 
 
 class ZoneCDraft(Base):
-    """Reviewable manual or legacy-migration draft before human approval and Git commit."""
+    """Reviewable manual draft before human approval and Git commit."""
 
     __tablename__ = "zone_c_drafts"
     __table_args__ = (
@@ -95,9 +95,6 @@ class ZoneCDraft(Base):
     diff_text: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending_review")
     source: Mapped[str] = mapped_column(String(24), nullable=False, default="manual")
-    batch_manifest_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    review_items_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
-    stripped_states_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     commit_message: Mapped[str | None] = mapped_column(String(256), nullable=True)
     created_by: Mapped[str] = mapped_column(String(64), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

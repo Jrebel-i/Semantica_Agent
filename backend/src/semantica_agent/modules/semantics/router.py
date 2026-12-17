@@ -17,8 +17,6 @@ from semantica_agent.modules.iam.usecases import SessionData, resolve_authentica
 from semantica_agent.modules.semantics.usecases import (
     CommitApprovedRevisionInput,
     CreateZoneCDraftInput,
-    ImportLegacyData,
-    ImportLegacyInput,
     PutZoneCFileInput,
     ReconcileZoneCCommitInput,
     ValidateZoneCBatchData,
@@ -35,7 +33,6 @@ from semantica_agent.modules.semantics.usecases import (
     create_zone_c_draft,
     get_zone_c_entities,
     get_zone_c_files,
-    import_zone_c_legacy,
     list_zone_c_commits,
     put_zone_c_file,
     reconcile_zone_c_commit,
@@ -422,33 +419,6 @@ def post_knowledge_zone_c_commits_reconcile(
     )
 
 
-@router.post(
-    "/api/v1/knowledge/{project_id}/zone-c/import-legacy",
-    response_model=ApiEnvelope[ImportLegacyData],
-)
-def post_knowledge_zone_c_import_legacy(
-    request: Request,
-    project_id: str,
-    payload: ImportLegacyInput,
-) -> ApiEnvelope[ImportLegacyData]:
-    """Import legacy concepts & metrics YAML into diff-only pending-review drafts."""
-    actor = _require_actor(request)
-    data = import_zone_c_legacy(
-        request.app.state.engine,
-        project_id,
-        payload,
-        actor=actor,
-        request_id=get_request_id(request),
-    )
-    return make_envelope(
-        code="OK",
-        message="success",
-        request_id=get_request_id(request),
-        trace_id=get_trace_id(request),
-        data=data,
-    )
-
-
 @router.get("/api/v1/knowledge/{project_id}/zone-c/mapping-ledger")
 def read_mapping_ledger(
     request: Request,
@@ -568,8 +538,6 @@ def get_scenarios(
     a_snapshot_ref: Annotated[str | None, Query(min_length=1, max_length=104)] = None,
     scenario_ref: Annotated[str | None, Query(min_length=1, max_length=192)] = None,
     target_ref: Annotated[str | None, Query(min_length=1, max_length=192)] = None,
-    doc_id: Annotated[str | None, Query(min_length=1, max_length=64)] = None,
-    version_id: Annotated[str | None, Query(min_length=1, max_length=64)] = None,
     search: Annotated[str, Query(max_length=120)] = "",
     page: Annotated[int, Query(ge=1)] = 1,
     page_size: Annotated[int, Query(ge=1, le=50)] = 10,
@@ -584,8 +552,6 @@ def get_scenarios(
         a_snapshot_ref=a_snapshot_ref,
         scenario_ref=scenario_ref,
         target_ref=target_ref,
-        doc_id=doc_id,
-        version_id=version_id,
         search=search,
         page=page,
         page_size=page_size,

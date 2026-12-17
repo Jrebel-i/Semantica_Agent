@@ -60,7 +60,7 @@ def remap(client, head, batch):
                 batch_id=batch,
                 commit_sha=head,
                 action="remap",
-                dataset="sales",
+                dataset="air.sales",
                 field="refunded",
                 column=NEW,
             ),

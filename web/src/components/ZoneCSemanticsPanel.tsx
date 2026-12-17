@@ -345,7 +345,7 @@ function ProjectSemantics({
         {(
           [
             { id: 'concepts', label: '概念 (Ontology)' },
-            ...(!isKnowledgeOnly ? [{ id: 'knowledge' as const, label: '知识专题' }] : []),
+            { id: 'knowledge' as const, label: '知识专题' },
             { id: 'rules', label: '业务规则' },
             ...(!isKnowledgeOnly ? [{ id: 'segments' as const, label: '筛选切片' }] : []),
             { id: 'metrics', label: '指标 (Semantic Model)' },
@@ -466,7 +466,7 @@ function ProjectSemantics({
                     >
                       <span className="truncate font-mono">{f.file_path}</span>
                       <span className="shrink-0 font-mono text-[11px] text-[var(--muted)]">
-                        {f.layer} v{f.template_version}
+                        {f.layer}
                       </span>
                     </button>
                   ))}
@@ -504,14 +504,6 @@ function ProjectSemantics({
                           {d.status} · {d.source} · 无 Git 提交
                         </span>
                       </div>
-                      {(d.review_items ?? []).length > 0 && (
-                        <div className="mt-1.5 text-amber-800 dark:text-amber-200">
-                          待核对项：
-                          {(d.review_items ?? [])
-                            .map((r) => `${r.target_ref}(${r.category})`)
-                            .join('；')}
-                        </div>
-                      )}
                     </div>
                   ))}
                 </div>
@@ -729,13 +721,8 @@ function ProjectSemantics({
 
                   {/* Metric SQL / Dependencies / Variants / Filters */}
                   <section className="space-y-1 break-all rounded-xl bg-[var(--rail)] p-3 text-xs">
-                    <p>{selectedEntity.structured_payload.deprecated ? '历史定义' : '有效定义'} · {selectedEntity.file_path} · {selectedEntity.commit_sha}</p>
+                    <p>定义 · {selectedEntity.file_path} · {selectedEntity.commit_sha}</p>
                     {selectedEntity.definition_sha256 && <p>基准摘要 · {selectedEntity.definition_sha256}</p>}
-                    {!!selectedEntity.structured_payload.deprecated && <p>已废弃 · {String((selectedEntity.structured_payload.deprecated as Record<string, unknown>).reason)}</p>}
-                    {selectedEntity.override_diff && <details>
-                      <summary>查看覆盖差异 · {selectedEntity.override_source}</summary>
-                      <pre className="overflow-auto">{selectedEntity.override_diff}</pre>
-                    </details>}
                     <p>影响范围 · {selectedEntity.impact_refs?.join('、') || '无'}</p>
                   </section>
                   {selectedEntity.entity_kind === 'pending_metric' && <section>

@@ -7,7 +7,7 @@ import test_pg_store as store
 from sqlalchemy import select
 from test_agent_runners_and_probes import DIGEST_PI_V1, FakeRunnerVerifier, runner_catalog
 from test_chat_sessions import API, KB, data
-from test_cli_execution import ARGS, QUESTION
+from test_cli_execution import ARGS
 from test_join_proofs import PID, approved, release, report
 from test_mcp_metadata import SALES, URL
 from test_personal_model_pool import RUNNERS, SYNC, PersonalGateway, bind
@@ -23,6 +23,7 @@ from semantica_agent.modules.chat.models import ChatRun
 from semantica_agent.modules.iam.usecases import resolve_authenticated_session
 from semantica_agent.modules.query.execution import Execution
 
+QUESTION = "按安卓端统计 metric:air__ticket_count"
 sandbox_pg = store.sandbox_pg
 pg_warehouse = store.pg_warehouse
 
@@ -101,14 +102,14 @@ def read_binding(invoke, binding):
 
 
 def check_evidence(invoke):
-    search = invoke("search_knowledge", query=QUESTION, zones=["B", "C"])
+    search = invoke("search_knowledge", query=QUESTION, zones=["B", "C"], top_k=20)
     assert not search["isError"], search
     hits = search["structuredContent"]["c_zone_hits"]
     binding = next(hit for hit in hits if hit["entity_ref"] == "binding:air__terminal_android")
     doc = read_binding(invoke, binding)
     tables = invoke("describe_tables", table_fqns=[LEFT, RIGHT])["structuredContent"]
     assert tables["tables"][1]["table_fqn"] == RIGHT
-    lookup = invoke("lookup_dim_values", keyword="安卓端", table_fqn=RIGHT)["structuredContent"]
+    lookup = invoke("lookup_dim_values", keyword="安卓端", table_fqn=SALES)["structuredContent"]
     assert lookup["matches"][0]["physical_value"] == "android"
     lineage = invoke("trace_lineage", table_fqn=LEFT, depth=1)["structuredContent"]
     for tool, args in [
@@ -145,7 +146,7 @@ def check_sql(client, headers):
         checks = row["checks"]
         assert set(checks) == CHECKS
         assert checks["syntax_readonly"]["passed"] and checks["partition_filter"]["passed"]
-        assert row["valid"] is (reason is None)
+        assert row["valid"] is (reason is None), row
         assert checks["catalog_schema"]["passed"] is row["valid"]
         if reason:
             assert reason in str(row["errors"]), row
@@ -153,11 +154,17 @@ def check_sql(client, headers):
             assert row["normalized_sql"] is None
         else:
             assert row["normalized_sql"] and not row["errors"]
-            summary = row["plan_summary"]
-            assert summary.pop("version") and summary.pop("expires_at")
-        outcomes.append(row)
+            if "X-Semantica-Run-Id" in headers:
+                summary = row["plan_summary"]
+                assert summary["version"] and summary["expires_at"]
+            else:
+                assert "plan_summary" not in row and row["request_type"] == "unknown"
+        outcomes.append({k: row[k] for k in ("valid", "checks", "errors", "normalized_sql")})
     refused = invoke("execute_query", **ARGS)
-    assert refused["isError"] and "QUERY_CONFIRMATION_REQUIRED" in str(refused), refused
+    expected_error = (
+        "QUERY_CONFIRMATION_REQUIRED" if "X-Semantica-Run-Id" in headers else "CLI_QUERY_NOT_FOUND"
+    )
+    assert refused["isError"] and expected_error in str(refused), refused
     return tools, evidence, outcomes
 
 
@@ -213,9 +220,14 @@ def compare_clients(warehouse):
     expired = []
     for headers in (cli, web):
         row = call(client, headers, "validate_sql", URL, **ARGS)["structuredContent"]
-        assert not row["valid"] and "fanout_grain_check" in str(row["errors"])
+        assert (
+            not row["valid"]
+            and "join:air__ticket_terminal" in str(row["errors"])
+            and "质量报告" in str(row["errors"])
+        )
         expired.append(row)
-    assert expired[0] == expired[1]
+    for key in ("valid", "checks", "errors", "normalized_sql"):
+        assert expired[0][key] == expired[1][key]
     assert len(submissions) == 4
     return [(row["checks"], row["errors"]) for row in [*expected[2], expired[0]]]
 

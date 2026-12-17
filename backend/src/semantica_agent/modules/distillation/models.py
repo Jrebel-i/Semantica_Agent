@@ -86,7 +86,6 @@ class DistillationRevision(Base):
     ambiguous_candidates_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     clarifications_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
     decision_rationale: Mapped[str] = mapped_column(Text, nullable=False, default="")
-    legacy_source_manifest_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     summary_note: Mapped[str] = mapped_column(Text, nullable=False, default="")
     edited_by_user_id: Mapped[str] = mapped_column(String(64), nullable=False)
     edited_by_username: Mapped[str] = mapped_column(String(128), nullable=False)

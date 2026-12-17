@@ -17,9 +17,9 @@ const project: ProjectItem = {
 const android = 'concept:channel__android_native_client';
 const table = 'hive.air_dw.dws_air_ticket_sales_1d';
 const binding = 'binding:air__sales_android';
-const refunded = 'field:sales.refunded';
+const refunded = 'field:air.sales.refunded';
 const metric = 'metric:air__refund_ticket_cnt';
-const file = 'mappings/air.mapping.yaml';
+const file = 'semantic_models/air.semantic_model.yaml';
 // Captured from the S06 Git/B1 test using the air YAML fixtures and simulated column rename.
 const version = { batch_id: ledger.batch_id, commit_sha: ledger.commit_sha };
 const impacts = ledger.items.find(i => i.ref === refunded)!.affected_metrics;
@@ -64,7 +64,7 @@ it('filters mappings, keeps the search on return, and shows unverified join cond
   expect(search).toHaveValue('os_type');
   await user.clear(search);
   await user.click(screen.getByTestId('tab-mapping-joins'));
-  expect(screen.getByTestId('mapping-detail')).toHaveTextContent('tickets.day_num = terminals.day_num');
+  expect(screen.getByTestId('mapping-detail')).toHaveTextContent('air.tickets.day_num = air.terminals.day_num');
   expect(screen.getByTestId('mapping-detail')).toHaveTextContent('待核验');
   expect(screen.getByTestId('mapping-detail')).toHaveTextContent('不可用于自动生成 SQL');
 });
@@ -73,15 +73,15 @@ it('prevents duplicate bindings and invalidates the preview when the predicate c
   const { user, writes } = openLedger();
   await user.click(await screen.findByTestId('mapping-new'));
   await user.selectOptions(screen.getByTestId('mapping-concept'), android);
-  await user.selectOptions(screen.getByTestId('mapping-dataset'), 'sales');
+  await user.selectOptions(screen.getByTestId('mapping-dataset'), 'air.sales');
   await user.selectOptions(screen.getByTestId('mapping-field'), 'os_type');
   expect(screen.getByTestId('mapping-preview')).toBeDisabled();
   await user.selectOptions(screen.getByTestId('mapping-concept'), 'concept:air__carrier_code');
-  await user.selectOptions(screen.getByTestId('mapping-dataset'), 'tickets');
+  await user.selectOptions(screen.getByTestId('mapping-dataset'), 'air.tickets');
   await user.selectOptions(screen.getByTestId('mapping-field'), 'terminal_id');
   await user.click(screen.getByTestId('mapping-preview'));
   expect(await screen.findByTestId('mapping-save')).toBeEnabled();
-  expect(writes).toEqual([{ ...version, action: 'bind', dataset: 'tickets', field: 'terminal_id', concept_ref: 'concept:air__carrier_code' }]);
+  expect(writes).toEqual([{ ...version, action: 'bind', dataset: 'air.tickets', field: 'terminal_id', concept_ref: 'concept:air__carrier_code' }]);
   expect(screen.getByRole('dialog')).toHaveTextContent('binding:manual__');
   await user.type(screen.getByTestId('mapping-predicate'), 'x');
   expect(screen.queryByTestId('mapping-save')).toBeNull();
@@ -100,10 +100,10 @@ it('pins impact and remap to the selected versions, saves the preview once and l
   await user.selectOptions(screen.getByTestId('mapping-column'), 'refund_ticket_num');
   await user.click(screen.getByTestId('mapping-preview'));
   const dialog = within(screen.getByRole('dialog'));
-  expect(await dialog.findByText(/column: refund_ticket_num/)).toBeVisible();
-  expect(dialog.getByText(/当期退票张数率/)).toHaveTextContent('净出票量');
-  expect(dialog.queryByText(/净销售额/)).toBeNull();
-  expect(writes).toEqual([{ ...version, action: 'remap', dataset: 'sales', field: 'refunded', column: 'refund_ticket_num' }]);
+  expect(await dialog.findByText(/sql: refund_ticket_num/)).toBeVisible();
+  expect(dialog.getByText(/当期退票张数率/, {selector: 'p'})).toHaveTextContent('净出票量');
+  expect(preview.impact_refs).not.toContain('metric:air__net_sales_amt');
+  expect(writes).toEqual([{ ...version, action: 'remap', dataset: 'air.sales', field: 'refunded', column: 'refund_ticket_num' }]);
   await user.click(dialog.getByTestId('mapping-save'));
   expect(await dialog.findByTestId('mapping-saved')).toHaveTextContent('proposal');
   expect(dialog.queryByTestId('mapping-save')).toBeNull();
@@ -129,8 +129,8 @@ it('keeps historical dependency navigation on one snapshot and disables all phys
   expect(screen.queryByTestId('mapping-remap-' + refunded)).toBeNull();
   expect(screen.queryByTestId('mapping-new')).toBeNull();
   await user.click(screen.getByTestId('mapping-template-impact'));
-  expect(await screen.findByTestId('mapping-impact')).toHaveTextContent('模板升级影响');
-  expect(reads.map(q => Object.fromEntries(q))).toEqual([version, { ...version, entity_ref: 'template:mapping' }]);
+  expect(await screen.findByTestId('mapping-impact')).toHaveTextContent('模型升级影响');
+  expect(reads.map(q => Object.fromEntries(q))).toEqual([version, { ...version, entity_ref: 'template:semantic' }]);
   expect(writes).toHaveLength(0);
 });
 
@@ -182,7 +182,7 @@ it('follows an asset source using the tree commit instead of the individual file
   </MemoryRouter>);
   const deps = await screen.findByTestId('asset-dependencies');
   expect(deps).toHaveTextContent('当期退票张数率');
-  await user.click(within(deps).getByRole('button', { name: /field:sales.refunded/ }));
+  await user.click(within(deps).getByRole('button', { name: /field:air.sales.refunded/ }));
   expect(await screen.findByTestId('mapping-detail')).toHaveTextContent('refund_ticket_cnt');
   expect(requests.map(q => Object.fromEntries(q))).toEqual([version]);
 });

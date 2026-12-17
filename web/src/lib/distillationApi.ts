@@ -6,7 +6,6 @@ export type DistillationProposalDetail = components['schemas']['DistillationProp
 export type DistillationRevisionDetail = components['schemas']['DistillationRevisionDetail'];
 export type DistillationItemsListData = components['schemas']['DistillationItemsListData'];
 export type CreateProposalRequest = components['schemas']['CreateProposalRequest'];
-export type ConvertLegacyImportRequest = components['schemas']['ConvertLegacyImportRequest'];
 export type PatchDraftRequest = components['schemas']['PatchDraftRequest'];
 export type DecideProposalRequest = components['schemas']['DecideProposalRequest'];
 export type ReopenProposalRequest = components['schemas']['ReopenProposalRequest'];
@@ -101,15 +100,5 @@ export async function getDistillationRevision(
   return apiRequest<DistillationRevisionDetail>(
     `/api/v1/distillation/${encodeURIComponent(projectId)}/items/${encodeURIComponent(proposalId)}/revisions/${revision}`,
     { method: 'GET', signal },
-  );
-}
-
-export async function convertLegacyImportToProposal(
-  projectId: string,
-  payload: ConvertLegacyImportRequest,
-): Promise<ApiResult<DistillationProposalDetail>> {
-  return apiRequest<DistillationProposalDetail>(
-    `/api/v1/distillation/${encodeURIComponent(projectId)}/proposals/from-legacy-import`,
-    { method: 'POST', body: payload },
   );
 }

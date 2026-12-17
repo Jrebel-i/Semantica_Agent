@@ -229,18 +229,6 @@ class ReopenProposalRequest(BaseModel):
     comment: str = ""
 
 
-class ConvertLegacyImportRequest(BaseModel):
-    """Convert a legacy dual-template import plan into a verified S11 proposal."""
-
-    domain: str = Field(default="air", min_length=1, max_length=48)
-    title: str = Field(min_length=1, max_length=256)
-    summary: str = ""
-    legacy_concepts_yaml: str | None = None
-    legacy_metrics_yaml: str | None = None
-    evidence_refs: list[str] = Field(default_factory=list)
-    evidence_items: list[EvidenceAnchorInput] = Field(default_factory=list)
-
-
 class ProposalFileSnapshot(BaseModel):
     """Validated file entry inside a revision snapshot."""
 
@@ -316,7 +304,6 @@ class DistillationRevisionDetail(BaseModel):
     ambiguous_candidates: list[dict[str, Any]]
     clarifications: dict[str, str]
     decision_rationale: str
-    legacy_source_manifest_sha256: str | None = None
     summary_note: str
     edited_by_user_id: str
     edited_by_username: str
@@ -349,7 +336,6 @@ class DistillationProposalSummary(BaseModel):
     blocking_count: int = 0
     open_conflicts_count: int = 0
     unresolved_pending_count: int = 0
-    legacy_source_manifest_sha256: str | None = None
     created_by_user_id: str
     created_by_username: str
     approved_revision: int | None
@@ -705,11 +691,8 @@ def _validate_and_prepare_files(
     manual: bool = False,
     draft: bool = False,
     actor: SessionData,
-    verified_versions: dict[str, str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, str | None], str, dict[str, Any]]:
     """Overlay full change batch onto Zone C baseline and validate changed + unedited files."""
-    from semantica_agent.modules.semantics.usecases import _ScenarioDocuments
-
     if (
         manual
         and draft
@@ -721,15 +704,9 @@ def _validate_and_prepare_files(
             require_writable_zone_c_path(item.file_path)
     baseline = _load_baseline_file_records(session, project.project_id)
 
-    def checked(ids):
-        return {key: value for key, value in (verified_versions or {}).items() if key in ids}
-
     res = validate_zone_c_batch_overlay(
         pending_history=lambda refs: pending_history(session, project.project_id, refs),
         allow_pending_expansions=manual and draft,
-        resolve_documents=checked
-        if verified_versions is not None
-        else _ScenarioDocuments(session, project.project_id, None),
         baseline_files=baseline,
         project_type=project.project_type,
         changes=[
@@ -807,16 +784,15 @@ def _require_fresh_zone_a_evidence(
     refs: list[str],
     items: list[dict[str, Any]],
     conflicts: list[dict[str, Any]],
-    scenario_versions: dict[str, str] | None = None,
 ) -> dict[str, str]:
     anchors = _zone_a_anchors(refs, items, conflicts)
-    if not anchors and not scenario_versions:
+    if not anchors:
         return {}
     published = require_current_evidence(
         session,
         project_id,
         revision.a_snapshot_ref,
-        {doc for doc, _ in anchors} | set(scenario_versions or {}),
+        {doc for doc, _ in anchors},
     )
     # Before the first import older proposals may contain only symbolic names (doc_air@v2).
     if revision.a_snapshot_ref == "a_snap_empty" and all(
@@ -824,10 +800,7 @@ def _require_fresh_zone_a_evidence(
         for doc, version in anchors
     ):
         return {}
-    if (
-        not anchors.issubset(published.items())
-        or not (scenario_versions or {}).items() <= published.items()
-    ):
+    if not anchors.issubset(published.items()):
         raise AppError(
             status_code=409,
             code="A_EVIDENCE_STALE",
@@ -918,7 +891,6 @@ def _build_proposal_summary(
         blocking_count=blocking,
         open_conflicts_count=open_conf,
         unresolved_pending_count=unresolved_pend,
-        legacy_source_manifest_sha256=latest_revision.legacy_source_manifest_sha256,
         created_by_user_id=proposal.created_by_user_id,
         created_by_username=proposal.created_by_username,
         approved_revision=proposal.approved_revision,
@@ -1096,7 +1068,6 @@ def register_manual_zone_c_draft_proposal(
     expected_mapping_batch: str | None = None,
     expected_mapping_head: str | None = None,
     scenario_ref: str | None = None,
-    scenario_versions: dict[str, str] | None = None,
     previous: DistillationProposal | None = None,
 ) -> None:
     """Register an S11 manual review proposal with frozen snapshots inside S06 draft tx."""
@@ -1117,16 +1088,6 @@ def register_manual_zone_c_draft_proposal(
         "content_sha256": content_sha256,
         "diff_text": diff_text,
     }
-    from semantica_agent.modules.semantics.usecases import _ScenarioDocuments
-
-    def prechecked(ids):
-        return {key: value for key, value in (scenario_versions or {}).items() if key in ids}
-
-    resolver = (
-        prechecked
-        if scenario_versions is not None
-        else _ScenarioDocuments(session, project.project_id, ctx["a_snapshot_ref"])
-    )
     if scenario_ref:
         file_entry["scenario_ref"] = scenario_ref
     base_commits = {file_path: base_commit}
@@ -1135,7 +1096,6 @@ def register_manual_zone_c_draft_proposal(
     overlay_res = validate_zone_c_batch_overlay(
         pending_history=lambda refs: pending_history(session, project.project_id, refs),
         baseline_files=baseline,
-        resolve_documents=resolver,
         project_type=project.project_type,
         changes=[
             BatchFileChangeInput(
@@ -1406,7 +1366,6 @@ def get_distillation_revision(
             ambiguous_candidates=_revision_ambiguities(rev, proposal),
             clarifications=_revision_clarifications(rev, proposal),
             decision_rationale=rev.decision_rationale or "",
-            legacy_source_manifest_sha256=rev.legacy_source_manifest_sha256,
             summary_note=rev.summary_note,
             edited_by_user_id=rev.edited_by_user_id,
             edited_by_username=rev.edited_by_username,
@@ -1436,7 +1395,6 @@ def _create_frozen_proposal_record(
     ambiguities: list[dict[str, Any]],
     clarifications: dict[str, str],
     decision_rationale: str,
-    legacy_source_manifest_sha256: str | None = None,
     summary_note: str = "Initial proposal revision",
     previous: DistillationProposal | None = None,
 ) -> DistillationProposalDetail:
@@ -1539,7 +1497,6 @@ def _create_frozen_proposal_record(
         ambiguous_candidates_json=json.dumps(ambiguities, ensure_ascii=False),
         clarifications_json=json.dumps(clarifications, ensure_ascii=False),
         decision_rationale=decision_rationale.strip(),
-        legacy_source_manifest_sha256=legacy_source_manifest_sha256,
         summary_note=summary_note,
         edited_by_user_id=actor.user.user_id,
         edited_by_username=actor.user.username,
@@ -1896,23 +1853,6 @@ def _register_draft(session, project, actor, payload, request_id, ts):
         ambiguities=ambiguities,
         clarifications=clarifications,
         decision_rationale=payload.decision_rationale,
-    )
-
-
-def convert_legacy_import_to_proposal(
-    engine: Engine,
-    *,
-    project_id: str,
-    actor: SessionData,
-    payload: ConvertLegacyImportRequest,
-    request_id: str,
-    now: datetime | None = None,
-) -> DistillationProposalDetail:
-    require_permission(actor, "distill:manage", project_id=project_id)
-    raise AppError(
-        status_code=422,
-        code="SEMANTIC_INVALID_PATH",
-        message="已停止旧模板转换，请提交原生 Ossie 文档",
     )
 
 
@@ -2442,7 +2382,6 @@ def patch_distillation_draft(
             ambiguous_candidates_json=json.dumps(ambiguities, ensure_ascii=False),
             clarifications_json=json.dumps(clean_clarifications, ensure_ascii=False),
             decision_rationale=rationale,
-            legacy_source_manifest_sha256=current_rev.legacy_source_manifest_sha256,
             summary_note=payload.summary_note.strip() or f"Draft edited at rev {next_revision}",
             edited_by_user_id=actor.user.user_id,
             edited_by_username=actor.user.username,
@@ -2459,10 +2398,7 @@ def patch_distillation_draft(
             linked_draft = session.get(ZoneCDraft, proposal.linked_draft_id)
             if linked_draft is not None:
                 linked_draft.revision = next_revision
-                if len(prepared_files) == 1 and (
-                    prepared_files[0]["layer"] != "scenario"
-                    or prepared_files[0].get("scenario_ref")
-                ):
+                if len(prepared_files) == 1:
                     f0 = prepared_files[0]
                     linked_draft.file_path = f0["file_path"]
                     if not f0.get("scenario_ref"):
@@ -2558,14 +2494,13 @@ def _recheck_dependencies(session, project, proposal, actor, current_rev, review
     ev_refs = _revision_evidence_refs(current_rev, proposal)
     ev_items = json.loads(current_rev.evidence_items_json)
     conflicts = json.loads(current_rev.conflicts_json)
-    verified_versions = _require_fresh_zone_a_evidence(
+    _require_fresh_zone_a_evidence(
         session,
         project_id,
         current_rev,
         ev_refs,
         ev_items,
         conflicts,
-        reviewed.get("scenario_document_versions"),
     )
 
     # Re-verify full-tree overlay right before recording approval.
@@ -2587,7 +2522,6 @@ def _recheck_dependencies(session, project, proposal, actor, current_rev, review
         project=project,
         manual=proposal.source == "manual",
         actor=actor,
-        verified_versions=verified_versions,
         file_inputs=[
             FileChangeInput(
                 file_path=f["file_path"],
@@ -3128,7 +3062,6 @@ def reopen_distillation_item(
             ambiguous_candidates_json=current_rev.ambiguous_candidates_json,
             clarifications_json=current_rev.clarifications_json,
             decision_rationale=current_rev.decision_rationale,
-            legacy_source_manifest_sha256=current_rev.legacy_source_manifest_sha256,
             summary_note=payload.comment.strip() or f"Reopened from rev {prior_rev_num}",
             edited_by_user_id=actor.user.user_id,
             edited_by_username=actor.user.username,

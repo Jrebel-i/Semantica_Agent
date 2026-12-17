@@ -31,7 +31,7 @@ const ontologyPath='ontology/air.ontology.yaml';
 const base={version:'0.3.0.dev0',name:'air',ontology:[{concept:'OrderCode',type:'ValueType',extends:['String'],description:'订单编号',annotations:{semantica:{schema_version:1,display_name:'订单编号',ref:'concept:air__order_code'}}}]};
 const row = {
   ref: 'scenario:air__adp', display_name: '机票 ADP', description: '交易分析', metric_count: 1,
-  overview: [metric], concepts: [], documents: [{ doc_id: 'd', name: 'guide.md', version_id: 'v1' }],
+  overview: [metric], concepts: [], knowledge_refs: [{ref:'knowledge:air__guide',purpose:'background'}],
   groups: [{ name: '经营', metrics: [metric] }], questions: ['成交趋势如何？'], unavailable: true,
 };
 function response(items = [row], page = 1) {
@@ -39,16 +39,13 @@ function response(items = [row], page = 1) {
     is_head: true, published: false, build_state: null, items: { items, page, total_pages: items.length ? 2 : 0, total: items.length ? 11 : 0 } } });
 }
 
-it('pins searches, pagination, document and metric detail, restoring keyboard focus on return', async () => {
+it('pins searches, pagination, topic and metric detail, restoring keyboard focus on return', async () => {
   const user = userEvent.setup();
   const urls: URL[] = [];
   vi.stubGlobal('fetch', async (url: string) => {
     const u = new URL(url, 'http://test');
     urls.push(u);
     if (url.includes('/zone-c/entities?')) return response([]);
-    if (url.includes('/documents/')) return Response.json({code: 'OK', data: {
-      project_id: 'proj_dw', doc_id: 'd', active_version: {version_id: 'v2'}, lines: [{text: '新版原文'}],
-    }});
     return response([row], Number(u.searchParams.get('page')));
   });
   render(panel());
@@ -64,11 +61,8 @@ it('pins searches, pagination, document and metric detail, restoring keyboard fo
   expect(screen.getByText('hive.air_dw.sales')).toBeVisible();
   await user.click(screen.getByRole('button',{name:'返回场景'}));
   expect(screen.getAllByRole('button',{name:/成交额/})[0]).toHaveFocus();
-  await user.click(screen.getByRole('button',{name:/guide.md/}));
-  expect(await screen.findByText('指定版本不可用')).toBeVisible();
-  expect(urls.at(-1)!.searchParams.get('version_id')).toBe('v1');
-  expect(screen.queryByText('新版原文')).toBeNull();
-  await user.click(screen.getByRole('button',{name:'返回场景'}));
+  expect(screen.getByText(/背景专题 · knowledge:air__guide/)).toBeVisible();
+  expect(urls.some(url=>url.pathname.includes('/zone-a/'))).toBe(false);
   await user.click(screen.getByRole('button',{name:'返回列表'}));
   expect(screen.getByRole('button',{name:/机票 ADP/})).toHaveFocus();
   expect(screen.getByRole('searchbox')).toHaveValue('票务');
@@ -105,20 +99,20 @@ it('rechecks access at the pinned revision before revealing a selected scenario'
   expect(screen.queryByText('成交趋势如何？')).toBeNull();
 });
 
-it('reverse lookup pins the exact source version, retains failure state and restores the trigger', async () => {
+it('reverse lookup pins the exact topic and commit, retains failure state and restores the trigger', async () => {
   const user = userEvent.setup();
   const calls: URL[] = [];
   vi.stubGlobal('fetch', async (url:string) => {
     calls.push(new URL(url,'http://local'));
     return calls.length === 1 ? Response.json({code:'ERROR'},{status:500}) : response([]);
   });
-  render(<ScenarioReverse projectId="proj_dw" warehouse docId="doc1" versionId="v1" />);
+  render(<ScenarioReverse projectId="proj_dw" warehouse target="knowledge:air__guide" commit="c1" />);
   const trigger = screen.getByRole('button',{name:'查看所属场景'});
   await user.click(trigger);
   expect(await screen.findByText('业务场景加载失败')).toBeVisible();
   await user.click(screen.getByRole('button',{name:'重试'}));
   expect(await screen.findByText('该版本暂无所属场景')).toBeVisible();
-  expect(Object.fromEntries(calls.at(-1)!.searchParams)).toMatchObject({doc_id:'doc1',version_id:'v1'});
+  expect(Object.fromEntries(calls.at(-1)!.searchParams)).toMatchObject({target_ref:'knowledge:air__guide',commit_sha:'c1'});
   await user.keyboard('{Escape}');
   expect(trigger).toHaveFocus();
 });
@@ -141,9 +135,9 @@ it.each([['c2', 'a1'], ['c1', 'a2']])('resets same-project navigation and reject
 });
 
 it('explains when the reverse source cannot be verified', async () => {
-  vi.stubGlobal('fetch', async () => Response.json({code:'SCENARIO_SOURCE_UNAVAILABLE',message:'不可用'},{status:409}));
-  render(<ScenarioPanel projectId="proj_dw" warehouse docId="d" versionId="v1" />);
-  expect(await screen.findByText('指定版本的原文暂时不可用')).toBeVisible();
+  vi.stubGlobal('fetch', async () => Response.json({code:'NOT_FOUND',message:'不可用'},{status:404}));
+  render(<ScenarioPanel projectId="proj_dw" warehouse target="knowledge:air__guide" />);
+  expect(await screen.findByText('指定版本不可用')).toBeVisible();
 });
 
 it('retries detail on the pinned page and refreshes publication metadata',async()=>{

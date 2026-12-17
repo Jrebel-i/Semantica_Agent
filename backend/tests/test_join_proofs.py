@@ -13,7 +13,7 @@ PID = "proj_dw"
 ZONE = "/api/v1/knowledge/proj_dw/zone-c"
 QUEUE = "/api/v1/distillation/proj_dw"
 JOIN = "join:air__ticket_terminal"
-PATH = "mappings/air.mapping.yaml"
+PATH = "semantic_models/air.semantic_model.yaml"
 HEALTHY = "metric:air__net_sales_amt"
 METRIC = "metric:air__ticket_count"
 
@@ -65,28 +65,31 @@ def report(client, **changes):
 def propose(client, digest, *, metric=False, alter=None):
     docs = _air_docs()
     mapping = yaml.safe_load(docs[PATH])
-    join = mapping["joins"][0]
-    join["quality_report_sha256"] = digest
+    join = mapping["relationships"][0]
+    join["nonportable_extensions"][0]["data"]["quality_report_sha256"] = digest
     if alter:
         join.update(alter)
     files = [dict(file_path=PATH, operation="update", structured_doc=mapping)]
     if metric:
-        path = "semantic/air.yaml"
-        semantic = yaml.safe_load(docs[path])
-        semantic["metrics"].append(
+        mapping["datasets"][1]["metrics"] = [
             dict(
-                ref=METRIC,
+                name="issued_count",
                 display_name="按终端统计出票",
                 description="按客票行计数",
-                origin="manual",
-                approval_policy="manual_required",
-                scope="dataset",
-                dataset="tickets",
                 expression={"sql": "COUNT(ticket_no)"},
-                supported_dimensions=["concept:channel__android_native_client"],
+                nonportable_extensions=[
+                    dict(
+                        vendor_name="SEMANTICA",
+                        data=dict(
+                            schema_version=1,
+                            ref=METRIC,
+                            required_filters=["day_num = 1"],
+                            supported_dimensions=["concept:channel__android_native_client"],
+                        ),
+                    )
+                ],
             )
-        )
-        files.append(dict(file_path=path, operation="update", structured_doc=semantic))
+        ]
     r = client.post(QUEUE + "/proposals", json=dict(source="manual", title="关联审批", files=files))
     assert r.is_success, r.text
     return r.json()["data"]
@@ -280,10 +283,10 @@ def test_one_to_one_requires_both_sides_and_all_keys(warehouse):
     client = warehouse[0]
     prepare_warehouse(warehouse)
     mapping = yaml.safe_load(_air_docs()[PATH])
-    join = mapping["joins"][0]
+    join = mapping["relationships"][0]
     join["cardinality"] = "OneToOne"
     tickets = next(row for row in mapping["datasets"] if row["name"] == "tickets")
-    tickets["grain"] = ["day_num", "terminal_id"]
+    tickets["nonportable_extensions"][0]["data"]["grain"] = ["day_num", "terminal_id"]
 
     def submit():
         result = client.post(
@@ -299,13 +302,15 @@ def test_one_to_one_requires_both_sides_and_all_keys(warehouse):
     item = submit()
     assert approve(client, item).is_success
     assert commit(client, item).is_success
-    join["quality_report_sha256"] = report(client)
+    join["nonportable_extensions"][0]["data"]["quality_report_sha256"] = report(client)
     rejected = approve(client, submit())
     assert rejected.status_code == 409 and "左侧" in rejected.text, rejected.text
     left = dict(rows=3, distinct_keys=2, null_keys=0, overlapping_intervals=0)
-    join["quality_report_sha256"] = report(client, left=left)
+    join["nonportable_extensions"][0]["data"]["quality_report_sha256"] = report(client, left=left)
     assert approve(client, submit()).status_code == 409
-    join["quality_report_sha256"] = report(client, left=left | dict(distinct_keys=3))
+    join["nonportable_extensions"][0]["data"]["quality_report_sha256"] = report(
+        client, left=left | dict(distinct_keys=3)
+    )
     item = submit()
     assert approve(client, item).is_success
     assert commit(client, item).is_success

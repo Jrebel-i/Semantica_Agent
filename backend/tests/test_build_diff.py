@@ -27,17 +27,18 @@ RATIO = "metric:air__refund_ticket_ratio"
 NET = "metric:air__net_sales_amt"
 
 
-def _next(warehouse):
+def _next(warehouse, pid="proj_dw"):
+    base = BASE.replace("proj_dw", pid)
     client, _, factory, root = warehouse
-    key = pull(client)["batch_id"]
+    key = pull(client, base)["batch_id"]
     with factory() as session:
         row = session.get(DtbPullBatch, key)
         tables = list(
             session.scalars(select(ZoneBTableSnapshot).where(ZoneBTableSnapshot.batch_id == key))
         )
         publish(root, json.loads(row.manifest_json), tables)
-    assert client.post(BASE + "/batches/" + key + "/confirm-import").is_success
-    return compile_project(client, "proj_dw")
+    assert client.post(base + "/batches/" + key + "/confirm-import").is_success
+    return compile_project(client, pid)
 
 
 def _report(client, previous, candidate):
@@ -155,7 +156,7 @@ def test_upstream_change_traverses_retired_lineage_without_sql_in_report(warehou
     task["task_src"] = f"INSERT OVERWRITE TABLE {SALES} SELECT 1;"
     report = _report(client, first, _next(warehouse))
     assert NET in report["disabled"]
-    assert "dataset:tickets" not in report["disabled"]
+    assert "dataset:air.tickets" not in report["disabled"]
     assert any(SALES in p for p in _entry(report, ISSUES)["paths"])
     assert "SELECT" not in str(report) and "INSERT" not in str(report)
     task["task_src"] = f"INSERT OVERWRITE TABLE {SALES} SELECT (a, FROM"
@@ -166,7 +167,7 @@ def test_upstream_change_traverses_retired_lineage_without_sql_in_report(warehou
 def test_new_mentions_use_term_and_scope_and_withdrawal_retires_reviewed_links(kb):
     client, settings = kb
     first = publish_version(client, settings)
-    target = "concept:air__carrier_code"
+    target = "concept:air__order_code"
     draft = proposal(
         client, evidence_items=[dict(anchor(first), target_ref=target, start_line=2, end_line=3)]
     )
@@ -232,7 +233,7 @@ def test_only_committed_remap_against_exact_snapshot_can_repair_a_removed_column
             batch_id=missing["b_version"],
             commit_sha=missing["c_commit"],
             action="remap",
-            dataset="sales",
+            dataset="air.sales",
             field="refunded",
             column="refunded_ticket_cnt",
         ),
@@ -252,7 +253,9 @@ def test_only_committed_remap_against_exact_snapshot_can_repair_a_removed_column
     )
     assert response.is_success, response.text
     with factory() as session:
-        rev = session.scalars(select(DistillationRevision)).one()
+        rev = session.scalars(
+            select(DistillationRevision).order_by(DistillationRevision.created_at.desc())
+        ).first()
         proposal_id = rev.proposal_id
         approval = dict(
             action="approve", expected_revision=1, expected_manifest_sha256=rev.manifest_sha256
@@ -267,7 +270,7 @@ def test_only_committed_remap_against_exact_snapshot_can_repair_a_removed_column
     for prior in (first, published):
         delta = _report(client, prior, fixed)
         assert repaired(prior, fixed, delta) == {
-            "field:sales.refunded",
+            "field:air.sales.refunded",
             REFUND,
             RATIO,
             "metric:air__net_ticket_cnt",

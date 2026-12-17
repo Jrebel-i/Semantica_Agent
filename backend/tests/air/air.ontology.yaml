@@ -1,0 +1,72 @@
+version: 0.3.0.dev0
+name: air
+ontology:
+- concept: CarrierCode
+  type: ValueType
+  description: 业务中用于识别航空公司的两位大写字母或数字编码。
+  annotations:
+    semantica:
+      schema_version: 1
+      ref: concept:air__carrier_code
+      display_name: 航司二字码
+  extends:
+  - String
+- concept: PlatingCarrier
+  type: EntityType
+  description: 按票证签发方归集销售与结算，代码共享时仍按签发航司统计。
+  annotations:
+    semantica:
+      schema_version: 1
+      ref: concept:air__plating_carrier
+      display_name: 出票承运人
+  identify_by:
+  - carrier_code
+  relationships:
+  - name: carrier_code
+    roles:
+    - concept: CarrierCode
+    verbalizes:
+    - 出票承运人由航司二字码标识。
+    annotations:
+      semantica:
+        schema_version: 1
+        type: identified-by
+  - name: alternative
+    roles:
+    - concept: MainCarrier
+    verbalizes:
+    - 同一次归属统计只能选择一种承运人口径。
+    annotations:
+      semantica:
+        schema_version: 1
+        type: mutually-exclusive
+- concept: MainCarrier
+  type: EntityType
+  description: 按实际执飞航司统计运营表现，不用于票证结算归属。
+  annotations:
+    semantica:
+      schema_version: 1
+      ref: concept:air__main_carrier
+      display_name: 主飞承运人
+  identify_by:
+  - carrier_code
+  relationships:
+  - name: carrier_code
+    roles:
+    - concept: CarrierCode
+    verbalizes:
+    - 主飞承运人由航司二字码标识。
+    annotations:
+      semantica:
+        schema_version: 1
+        type: identified-by
+- concept: AndroidNativeClient
+  type: ValueType
+  description: 只统计安卓原生客户端产生的交易，排除浏览器和其他操作系统。
+  annotations:
+    semantica:
+      schema_version: 1
+      ref: concept:channel__android_native_client
+      display_name: 安卓端
+  extends:
+  - String

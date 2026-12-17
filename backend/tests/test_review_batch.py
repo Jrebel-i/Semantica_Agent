@@ -52,6 +52,11 @@ def test_batch_rechecks_each_saved_revision_and_dispatches_once(manual_revision,
     assert approved["status"] == "approved" and approved["delivery"]
     queue = []
     engine = client.app.state.engine
+    with Session(engine) as db:
+        before_builds = {
+            j.job_id
+            for j in db.scalars(select(BackgroundJob).where(BackgroundJob.kind == "s07_build"))
+        }
     monkeypatch.setattr(dispatch, "dispatch_job_via_celery", lambda _, jid: queue.append(jid))
     dispatch.dispatch(engine, settings)
     dispatch.dispatch(engine, settings)
@@ -62,21 +67,22 @@ def test_batch_rechecks_each_saved_revision_and_dispatches_once(manual_revision,
     committed = detail(client, two)
     assert committed["committed_sha"] and committed["build_job_id"]
     with Session(engine) as db:
-        assert (
-            len(db.scalars(select(BackgroundJob).where(BackgroundJob.kind == "s07_build")).all())
-            == 1
-        )
+        after_builds = {
+            j.job_id
+            for j in db.scalars(select(BackgroundJob).where(BackgroundJob.kind == "s07_build"))
+        }
+        assert after_builds - before_builds == {committed["build_job_id"]}
 
 
 def test_filters_reset_and_rejection_require_explicit_new_review(manual_revision):
     client, _, first = manual_revision
     second = _independent_draft(client)
-    result = data(client.get(ITEMS + "?layer=ontology&page_size=1&page=2"))
+    result = data(client.get(ITEMS + "?status=pending_review&layer=ontology&page_size=1&page=2"))
     assert (result["page"], result["page_size"], result["total_pages"]) == (2, 1, 2)
-    assert not data(client.get(ITEMS + "?page=2"))["items"]
+    assert not data(client.get(ITEMS + "?status=pending_review&page=2"))["items"]
     assert result["total"] == 2 and len(result["items"]) == 1
     assert data(client.get(ITEMS + "?keyword=" + second["proposal_id"]))["total"] == 1
-    assert not data(client.get(ITEMS + "?layer=mappings"))["items"]
+    assert not data(client.get(ITEMS + "?status=pending_review&layer=mappings"))["items"]
     original = detail(client, first)
     path = ITEMS + "/" + original["proposal_id"]
     file = original["files"][0]
@@ -179,6 +185,12 @@ def test_edit_after_batch_approval_fences_old_worker(manual_revision):
     from sqlalchemy.orm import Session
 
     client, settings, first = manual_revision
+    engine = client.app.state.engine
+    with Session(engine) as db:
+        before_builds = {
+            j.job_id
+            for j in db.scalars(select(BackgroundJob).where(BackgroundJob.kind == "s07_build"))
+        }
     item = detail(client, first)
     result = data(client.post(ROOT + "/batch-decision", json=dict(items=[decision(item)])))
     assert result["items"][0]["ok"]
@@ -190,11 +202,14 @@ def test_edit_after_batch_approval_fences_old_worker(manual_revision):
         )
     )
     assert revised["current_revision"] == 2 and revised["status"] == "pending_review"
-    engine = client.app.state.engine
     assert run_claimed_job(engine, job_id, settings=settings) == "not_claimed"
     with Session(engine) as db:
         assert db.get(BackgroundJob, job_id).error_code == "PROPOSAL_REOPENED"
-        assert not db.scalar(select(BackgroundJob).where(BackgroundJob.kind == "s07_build"))
+        after_builds = {
+            j.job_id
+            for j in db.scalars(select(BackgroundJob).where(BackgroundJob.kind == "s07_build"))
+        }
+        assert after_builds == before_builds
     assert not detail(client, first)["committed_sha"]
 
 

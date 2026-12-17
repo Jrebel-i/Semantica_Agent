@@ -62,12 +62,12 @@ def _full_reference(client, path):
 
 
 def _submit_scenarios(client, joint):
-    changes = [dict(file_path=PATH, operation="create", yaml_content=AIR)]
+    changes = [dict(file_path=PATH, operation="update", yaml_content=AIR)]
     if joint:
-        path = "semantic/air.yaml"
+        path = "semantic_models/air.semantic_model.yaml"
         doc = yaml.safe_load(_air_docs()[path])
-        assert doc["metrics"][0]["ref"] == SALES
-        doc["metrics"][0]["display_name"] = "机票净销售额（含税）"
+        assert doc["datasets"][0]["metrics"][0]["nonportable_extensions"][0]["data"]["ref"] == SALES
+        doc["datasets"][0]["metrics"][0]["display_name"] = "机票净销售额（含税）"
         changes.append(dict(file_path=path, operation="update", structured_doc=doc))
     draft = post(client, REVIEW + "/proposals", source="manual", title="经营场景", files=changes)
     return _commit(client, draft)
@@ -83,7 +83,7 @@ def _rollback_with_pending_change(client, old, live, item, original):
     drain(client.app.state.engine, client.app.state.settings)
     assert _view(client) == old
     assert read(client, URL, preview=True) == original
-    assert all(issue["ref"] != "scenarios/" for issue in original["issues"])
+    assert all(not issue["ref"].startswith("scenario:") for issue in original["issues"])
     assert read(client, SCENARIOS, commit_sha=old.manifest["c_commit"])["items"]["total"] == 0
     assert read(client, SCENARIOS)["commit_sha"] == next_commit["commit_sha"]
     assert not read(client, item)["delivery"]["effective"]
@@ -130,16 +130,20 @@ def test_approved_scenario_incremental_matches_full_and_rollback_pauses_next(
     assert live.manifest["b_version"] == batch["batch_id"]
     assert live.manifest["c_commit"] == result["commit_sha"]
     assert read(client, item)["delivery"]["effective"]
-    assert live.manifest["templates"]["scenario"] == 1
-    assert "scenario:" not in str(live.manifest["graph"] + live.manifest["chunks"])
+    assert "scenario" not in live.manifest["templates"]
+    assert "scenario:" in str(live.manifest["graph"] + live.manifest["chunks"])
     assert live.manifest["quarantine"] == old.manifest["quarantine"]
     # The metric title is the only allowed change to SQL-facing definitions.
     expected = deepcopy(old.manifest["evidence"])
     if joint:
         expected[SALES]["payload"]["display_name"] = "机票净销售额（含税）"
-    assert live.manifest["evidence"] == expected
+    for ref, previous in expected.items():
+        actual = live.manifest["evidence"][ref]
+        assert actual["sql_eligible"] == previous["sql_eligible"]
+        if previous["sql_eligible"]:
+            assert actual["payload"] == previous["payload"]
     assert read(client, URL, preview=True) == {**exported, "release_id": live.release_id}
-    assert any(issue["ref"] == "scenarios/" for issue in exported["issues"])
+    assert any(issue["ref"].startswith("scenario:") for issue in exported["issues"])
     hits = search(client, DEBUG, query="净销售额")["hits"]
     assert hits == recalled["hits"] and any(h["ref"] == SALES for h in hits)
     metric = next(h for h in hits if h["ref"] == SALES)

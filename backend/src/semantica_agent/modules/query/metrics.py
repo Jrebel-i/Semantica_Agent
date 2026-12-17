@@ -148,6 +148,7 @@ class Review:
                 raise ValueError("缺少同一数据集的必选筛选")
             self.proved.add(id(actual))
         self.hits.add(evidence)
+        return {logical(column) for column in expected.find_all(exp.Column)}
 
     def _derived(self, data, expression):
         formulas = {}
@@ -253,6 +254,7 @@ class Review:
         expected = {self.formula(ref) for ref in metrics}
         actual = {_shape(x.unalias(), self._actual) for x in self.tree.expressions}
         selected = set()
+        proved_fields = {}
         for ref in refs - metrics:
             if not ref.startswith(("segment:", "binding:")):
                 raise ValueError("所选口径类型不可执行")
@@ -260,7 +262,7 @@ class Review:
             if ref.startswith("binding:"):
                 selected.add(ref)
             if ref.startswith("segment:") or data.get("filter_predicate"):
-                self.filters(
+                proved_fields[ref] = self.filters(
                     data["dataset"],
                     data["filter_predicate"],
                     ref + ".filter_predicate",
@@ -268,7 +270,11 @@ class Review:
                 )
         grouped, filtered = self._dimensions()
         for ref in selected:
-            if not self._origins(ref) <= grouped | filtered | actual:
+            # A selected binding can itself prove a dimension through its required
+            # predicate. Only count fields used by that binding, never a segment.
+            if not self._origins(ref) <= grouped | filtered | actual | proved_fields.get(
+                ref, set()
+            ):
                 raise ValueError("查询未使用选定维度")
         # A role-only query has no metric from which to inherit other dimensions.
         for metric in metrics or {None}:

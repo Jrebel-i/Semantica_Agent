@@ -72,14 +72,14 @@ def stores(sandbox_pg):
 
 
 def _build(stores, *, model="v1", empty=False, overlay=None):
-    from pathlib import Path
+    from native_air import air_tree
 
-    from semantica_agent.modules.semantics.validator import load_strict_yaml
+    from semantica_agent.modules.semantics.mapping_types import build_assets
 
     pid, owner, reader, _ = stores
-    path = Path(__file__).parents[2] / "init/c_zone/ontology/air.yaml"
-    concept = load_strict_yaml(path.read_text())["concepts"][-1]
-    ref = concept["ref"]
+    ref = "concept:channel__android_native_client"
+    concept = build_assets(air_tree())[ref].payload
+    concept["ai_context"] = dict(synonyms=["安卓端", "安卓客户端"])
     inputs = {
         "project_id": pid,
         "dictionary": ["安卓端"],
@@ -577,9 +577,10 @@ def test_pg_worker_publishes_authorized_join_and_rechecks_quality(pg_warehouse, 
     monkeypatch.setattr(
         indexes, "open_embedder", lambda *args: lambda texts: [[1, 2, 3] for _ in texts]
     )
-    ask = cli(client, query="安卓端 os_platform_code")
+    ask = cli(client, query="按安卓端统计 metric:air__ticket_count")
     args = dict(sql=SQL + " AND d.os_platform_code = 'android'", dialect="Doris")
-    assert ask("validate_sql", **args)["structuredContent"]["valid"]
+    check = ask("validate_sql", **args)
+    assert check["structuredContent"]["valid"], check
     report(client, kind="sample")
     assert not ask("validate_sql", **args)["structuredContent"]["valid"]
     stale = read_release(engine, settings, PID, user_id=uid)

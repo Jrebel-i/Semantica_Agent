@@ -194,7 +194,7 @@ function AssetDetail({ asset, ledger, byRef, title, onSelect, onDenied, onRemap 
   const guard = useRef(new RequestGenerationGuard()).current;
   useEffect(() => () => guard.abort(), [guard]);
   const { payload = {}, kind, status, reverse_refs = [] } = asset;
-  const layer = kind === 'concept' ? 'ontology' : kind === 'metric' ? 'semantic' : 'mapping';
+  const layer = asset.file_path.startsWith('ontology/') ? 'ontology' : asset.file_path.startsWith('semantic_models/') ? 'semantic' : 'mapping';
   const direct = reverse_refs.filter(ref => byRef.get(ref)?.kind === 'metric');
   const indirect = asset.affected_metrics?.filter(ref => !direct.includes(ref));
   const fields = kind === 'dataset' ? ledger.items.filter(i => i.kind === 'field' && i.dataset === asset.dataset) : [];
@@ -214,7 +214,7 @@ function AssetDetail({ asset, ledger, byRef, title, onSelect, onDenied, onRemap 
     const data = result.data;
     if (!result.ok || data?.project_id !== ledger.project_id || data.commit_sha !== ledger.commit_sha
       || data.batch_id !== ledger.batch_id || !Array.isArray(data.impact_refs)) return setError(true);
-    setImpact({ label: template ? layer + ' 模板升级影响' : '删除影响', refs: data.impact_refs });
+    setImpact({ label: template ? layer + ' 模型升级影响' : '删除影响', refs: data.impact_refs });
   }
 
   function links(refs: string[] = []) {
@@ -303,7 +303,7 @@ function AssetDetail({ asset, ledger, byRef, title, onSelect, onDenied, onRemap 
           </dl>
           <div className="flex flex-wrap gap-2">
             <button className={button} data-testid="mapping-delete-impact" onClick={() => void inspect(false)}>预览删除影响</button>
-            <button className={button} data-testid="mapping-template-impact" onClick={() => void inspect(true)}>预览模板升级影响</button>
+            <button className={button} data-testid="mapping-template-impact" onClick={() => void inspect(true)}>预览模型升级影响</button>
           </div>
           {loading && <p role="status">正在核对下游引用…</p>}
           {error && <p role="alert">无法核对该版本的影响，请重试。</p>}

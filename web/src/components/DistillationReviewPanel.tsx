@@ -432,18 +432,11 @@ function ProposalReviewPanel({
           if (f.layer !== 'knowledge' && editMode === 'form' && formBuf) {
             const cloned = structuredClone(f.structured_doc) as Record<string, unknown>;
             const primary = getStructuredPrimaryFields(cloned);
-            if (primary.bucketKey && Array.isArray(cloned[primary.bucketKey])) {
-              const list = cloned[primary.bucketKey] as Array<Record<string, unknown>>;
-              if (list[0]) {
-                list[0].display_name = formBuf.displayName;
-                list[0].description = formBuf.description;
-              }
+            if (primary.entry && primary.labels) {
+              if (primary.displayName !== formBuf.displayName) primary.labels.display_name = formBuf.displayName;
+              if (primary.description !== formBuf.description) primary.entry.description = formBuf.description;
+              return {file_path: f.file_path, operation: f.operation === 'create' ? 'create' as const : 'update' as const, structured_doc: cloned};
             }
-            return {
-              file_path: f.file_path,
-              operation: (f.operation === 'create' ? 'create' : 'update') as 'create' | 'update',
-              structured_doc: cloned,
-            };
           }
           return {
             file_path: f.file_path,

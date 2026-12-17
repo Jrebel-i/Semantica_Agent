@@ -34,7 +34,7 @@
 
 前端开发和评审先看[松绿版工作台](init/semantica_dataagent.html)与[前端设计指引](docs/frontend-design.md)。个人设置从左下角头像进入。以当前原型为布局、视觉和交互参考，权限、数据归属、接口及验收按架构、契约和模块 spec 核对。不要移植原型的模拟数据或单文件实现。
 
-C 区结构化设计以[三层规范与样例](init/c_zone/README.md)和 [S06](docs/specs/06-semantics.md) 为参考。讨论稿中的自动批准、取样快照与工具扩展未采纳。
+改动 C 区模型、场景、专题或消费端时核对 [S17](docs/specs/17-ossie-native-models.md)、[接口契约](docs/specs/contracts.md)与 [ADP 原生样例](web/src/components/adp)。
 
 ## 重构时参考旧项目
 
@@ -68,9 +68,9 @@ C 区结构化设计以[三层规范与样例](init/c_zone/README.md)和 [S06](d
 **A/B/C 三区只读约束**：
 - A 区原始业务文档只读，不可被任何蒸馏通道直接修改。
 - B 区 DTB 物理表快照（`b_zone/`）只读，仅供构建流水线读取。
-- C 区（`c_zone/`）Git 版本化 YAML 是唯一可写的语义层，所有变更须通过人工审校批准入库并生成 Git Commit。
+- C 区（`c_zone/`）是唯一可写的语义层。本体、语义模型、独立 Mapping 和 Markdown 专题的文件变更须经人工审校批准后原子提交 Git。仅证据变化按 S17.5 审批并触发发布。
 
-**MCP 工具与前后端 API 契约**：见 `init/Semantica Api And Mcp Contracts.md`（开发阶段参考文档，正式契约后续迁入 `docs/`）。
+**MCP 工具与前后端 API 契约**　见 [接口归属表](docs/specs/contracts.md) 和 [OpenAPI](web/contract/openapi.json)。
 
 **系统架构总图**：见 `init/Semantica System Architecture.md`。
 

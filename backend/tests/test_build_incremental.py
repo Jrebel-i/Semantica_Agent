@@ -193,7 +193,7 @@ def test_approved_commit_dispatches_only_after_git(kb):
     draft = proposal(
         client,
         evidence_items=[
-            dict(anchor(first), target_ref="concept:air__carrier_code", start_line=2, end_line=3)
+            dict(anchor(first), target_ref="concept:air__order_code", start_line=2, end_line=3)
         ],
     )
     assert approve(client, draft).is_success

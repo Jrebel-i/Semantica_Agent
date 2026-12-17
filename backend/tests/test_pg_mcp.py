@@ -147,7 +147,9 @@ def test_pg_metadata_reads_one_approved_record_and_loses_source_access(
     monkeypatch.setattr(settings, "zone_a_snapshot_root", tmp_path / "snapshots")
     monkeypatch.setattr(settings, "zone_c_git_root", tmp_path / "git")
     monkeypatch.setattr(settings, "dtb_approved_dim_index_sources", "enumeration")
-    pid = "proj_dw"
+    pid = "proj_metadata"
+    base = BASE.replace("proj_dw", pid)
+    url = URL.replace("proj_dw", pid)
     _, owner, reader, builder = stores
     project = (pid, owner, reader, builder)
     response = client.post(
@@ -163,11 +165,11 @@ def test_pg_metadata_reads_one_approved_record_and_loses_source_access(
     )
     assert response.is_success, response.text
     assert client.put(
-        "/api/v1/projects/proj_dw/credentials/dtb-pull-key",
+        f"/api/v1/projects/{pid}/credentials/dtb-pull-key",
         json=dict(pull_key=secrets.token_urlsafe(30)),
     ).is_success
     config = CONFIG | dict(sync_dim_index=True, dim_index_source="enumeration")
-    assert client.put(BASE + "/config", json=config).is_success
+    assert client.put(base + "/config", json=config).is_success
     gateway = FakeDtbGatewayClient()
     monkeypatch.setattr(client.app.state, "dtb_gateway_client", gateway, raising=False)
     first = gateway.tables_rows[0]
@@ -183,16 +185,18 @@ def test_pg_metadata_reads_one_approved_record_and_loses_source_access(
     gateway.tables_rows[1] = dict(first, table_name="tmp_import", table_id=102)
     gateway.tasks_rows = [task(31, "tmp_import", first["table_name"])]
     factory = create_session_factory(client.app.state.engine)
-    inputs = _next((client, gateway, factory, settings.resolved_zone_a_snapshot_root / "zone_b"))
+    inputs = _next(
+        (client, gateway, factory, settings.resolved_zone_a_snapshot_root / "zone_b"), pid
+    )
     data = store._build(project, overlay=inputs)
     write_candidate(builder, *data, lambda texts: [[1, 0] for _ in texts])
     monkeypatch.setattr(
         indexes, "open_embedder", lambda *args: lambda texts: [[1, 0] for _ in texts]
     )
-    headers = initialize(client, account(client, project=pid)[0], URL)
+    headers = initialize(client, account(client, project=pid)[0], url)
 
     def ask(tool, **args):
-        return call(client, headers, tool, URL, **args)
+        return call(client, headers, tool, url, **args)
 
     assert ask("search_knowledge", query=SALES, zones=["B"])["isError"]
     assert "SEARCH_REQUIRED" in str(ask("lookup_dim_values", keyword="华南"))
@@ -214,7 +218,7 @@ def test_pg_metadata_reads_one_approved_record_and_loses_source_access(
     assert "tmp_import" in str(ask("trace_lineage", table_fqn=SALES))
     desc = ask("describe_tables", table_fqns=[SALES])["structuredContent"]["tables"][0]
     assert desc["columns"][0]["inline_enum_values"] == first["inline_enum_values"]
-    detail = "/api/v1/knowledge/proj_dw/zone-b/tables/" + SALES
+    detail = f"/api/v1/knowledge/{pid}/zone-b/tables/" + SALES
     assert "华南" in client.get(detail).json()["data"]["b1_ossie_yaml"]
     monkeypatch.setattr(settings, "dtb_approved_dim_index_sources", "")
     denied = ask("lookup_dim_values", keyword="华南")
@@ -225,11 +229,10 @@ def test_pg_metadata_reads_one_approved_record_and_loses_source_access(
 
 def test_parallel_clarification_replay_uses_one_revision(stores, sandbox_pg, monkeypatch, tmp_path):
 
+    from native_air import reviewed
     from test_build_sources import compile_project
     from test_cli_clarifications import check_parallel_replay
     from test_zone_c_git_commit import _air_docs
-
-    from semantica_agent.modules.semantics.usecases import commit_zone_c_file_baseline
 
     pid, owner, reader, builder = stores
     client = sandbox_pg[0]
@@ -238,15 +241,8 @@ def test_parallel_clarification_replay_uses_one_revision(stores, sandbox_pg, mon
     monkeypatch.setattr(
         indexes, "open_embedder", lambda *args: lambda texts: [[1, 0] for _ in texts]
     )
-    path = "ontology/air.yaml"
-    commit_zone_c_file_baseline(
-        reader,
-        pid,
-        file_path=path,
-        yaml_content=_air_docs()[path],
-        actor_user_id=owner,
-        zone_c_git_root=settings.resolved_zone_c_git_root,
-    )
+    path = "ontology/air.ontology.yaml"
+    reviewed(client, pid, {path: _air_docs()[path]})
     data = store._build(stores, overlay=compile_project(client, pid))
     write_candidate(builder, *data, lambda texts: [[1, 0] for _ in texts])
     store._publish(stores, *data)

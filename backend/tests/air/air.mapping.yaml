@@ -1,0 +1,44 @@
+version: 0.3.0.dev0
+name: air_mapping
+ontology_ref:
+  name: air
+semantic_model_ref:
+  name: air
+concept_mappings:
+- concept: AndroidNativeClient
+  object_mappings:
+  - expression: sales.os_type
+  - expression: terminals.os
+- concept: PlatingCarrier
+  object_mappings:
+  - expression: sales.plating_carrier
+- concept: MainCarrier
+  object_mappings:
+  - expression: sales.main_carrier
+nonportable_extensions:
+- vendor_name: SEMANTICA
+  data:
+    schema_version: 1
+    bindings:
+    - ref: binding:air__sales_android
+      concept_ref: concept:channel__android_native_client
+      filter_predicate: os_type = 'android'
+      fields:
+      - sales.os_type
+    - ref: binding:air__sales_plating
+      concept_ref: concept:air__plating_carrier
+      composite_keys:
+      - plating_carrier
+      fields:
+      - sales.plating_carrier
+    - ref: binding:air__sales_main
+      concept_ref: concept:air__main_carrier
+      composite_keys:
+      - main_carrier
+      fields:
+      - sales.main_carrier
+    - ref: binding:air__terminal_android
+      concept_ref: concept:channel__android_native_client
+      filter_predicate: os = 'android' AND day_num = 1
+      fields:
+      - terminals.os

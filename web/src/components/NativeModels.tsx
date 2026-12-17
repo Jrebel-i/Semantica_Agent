@@ -317,7 +317,7 @@ export function NativeEditor({
     setBusy(true);
     setMessage('');
     setPreview(null);
-    const res = await previewRevision(projectId, files, null, signal);
+    const res = await previewRevision(projectId, files, signal);
     if (!guard.isCurrent(generation)) return;
     setBusy(false);
     if (res.kind === 'unauthorized') onUnauthorized?.(res);
@@ -408,7 +408,7 @@ export function NativeEditor({
           >
             YAML
           </button>
-          {!knowledgeOnly && !form && <button className={control} disabled={busy || sent} onClick={()=>{
+          {!form && <button className={control} disabled={busy || sent} onClick={()=>{
             setPreview(null);
             setFiles([...files,{file_path:'knowledge/air/adp_flow.md',operation:'create',yaml_content:'# '}]);
           }}>添加专题</button>}

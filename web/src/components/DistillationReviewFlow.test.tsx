@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { components } from '../api/schema.generated';
 import { DistillationReviewPanel } from './DistillationReviewPanel';
+import { getStructuredPrimaryFields } from './DistillationReviewTabs';
 
 type ProjectItem = components['schemas']['ProjectItem'];
 
@@ -81,9 +82,9 @@ describe('DistillationReviewFlow', () => {
         summary: 'orders.amt 变更对齐',
         linked_draft_id: null,
         manifest_sha256: `manifest_rev_${currentRevision}_${'a'.repeat(48)}`,
-        base_commits: { 'ontology/align.yaml': 'commit_1' },
+        base_commits: { 'ontology/align.ontology.yaml': 'commit_1' },
         file_count: 1,
-        file_paths: ['ontology/align.yaml'],
+        file_paths: ['ontology/align.ontology.yaml'],
         affected_metrics: ['metric:shop__net_gmv'],
         unresolved_ambiguities_count: clarifiedCandidate ? 0 : 1,
         created_by_user_id: 'usr_admin',
@@ -119,26 +120,13 @@ describe('DistillationReviewFlow', () => {
         clarifications: clarifiedCandidate ? { amb_amt: clarifiedCandidate } : {},
         files: [
           {
-            file_path: 'ontology/align.yaml',
+            file_path: 'ontology/align.ontology.yaml',
             operation: 'update',
             layer: 'ontology',
-            template_version: 3,
+            template_version: 1,
             base_commit: 'commit_1',
-            yaml_content: `layer: ontology\ntemplate_version: 3\nconcepts:\n  - ref: concept:shop__amt\n    concept_type: ValueType\n    display_name: ${currentDisplayName}\n    description: 对齐字段\n    extends: String\n    origin: manual\n`,
-            structured_doc: {
-              layer: 'ontology',
-              template_version: 3,
-              concepts: [
-                {
-                  ref: 'concept:shop__amt',
-                  concept_type: 'ValueType',
-                  display_name: currentDisplayName,
-                  description: '对齐字段',
-                  extends: 'String',
-                  origin: 'manual',
-                },
-              ],
-            },
+            yaml_content: JSON.stringify(ontology(currentDisplayName)),
+            structured_doc: ontology(currentDisplayName),
             content_sha256: `sha_rev_${currentRevision}`,
             diff_text: `- old\n+ display_name: ${currentDisplayName}`,
           },
@@ -148,7 +136,7 @@ describe('DistillationReviewFlow', () => {
             revision_id: `drev_${currentRevision}`,
             revision: currentRevision,
             manifest_sha256: `manifest_rev_${currentRevision}`,
-            base_commits: { 'ontology/align.yaml': 'commit_1' },
+            base_commits: { 'ontology/align.ontology.yaml': 'commit_1' },
             summary_note: 'rev update',
             edited_by_user_id: 'usr_admin',
             edited_by_username: 'ops-admin',
@@ -177,8 +165,8 @@ describe('DistillationReviewFlow', () => {
             clarifiedCandidate = body.clarifications.amb_amt;
           }
           const formDoc = body.files?.[0]?.structured_doc;
-          if (formDoc?.concepts?.[0]?.display_name) {
-            currentDisplayName = formDoc.concepts[0].display_name;
+          if (formDoc?.ontology?.[0]?.annotations?.semantica?.display_name) {
+            currentDisplayName = formDoc.ontology[0].annotations.semantica.display_name;
           }
           return jsonResponse({ code: 'OK', message: 'draft_updated', request_id: 'r3', data: makeDetail() });
         }
@@ -205,7 +193,7 @@ describe('DistillationReviewFlow', () => {
               reviewer_username: 'ops-admin',
               comment: body.comment ?? '',
               manifest_sha256: `manifest_rev_${currentRevision}`,
-              base_commits: { 'ontology/align.yaml': 'commit_1' },
+              base_commits: { 'ontology/align.ontology.yaml': 'commit_1' },
               created_at: '2026-12-14T10:05:00Z',
             },
           ];
@@ -224,7 +212,7 @@ describe('DistillationReviewFlow', () => {
               reviewer_username: 'ops-admin',
               comment: '重新开放审校',
               manifest_sha256: `manifest_rev_${currentRevision - 1}`,
-              base_commits: { 'ontology/align.yaml': 'commit_1' },
+              base_commits: { 'ontology/align.ontology.yaml': 'commit_1' },
               created_at: '2026-12-14T10:07:00Z',
             },
           ];
@@ -288,4 +276,44 @@ describe('DistillationReviewFlow', () => {
     },
     15000,
   );
+
+  it.each([
+    ['empty datasets', { datasets: [] }, '', '', false],
+    [
+      'second dataset metric',
+      {
+        datasets: [
+          { name: 'dims', metrics: [] },
+          { name: 'orders', metrics: [{ display_name: '成交额', description: '按实付汇总' }] },
+        ],
+      },
+      '成交额',
+      '按实付汇总',
+      true,
+    ],
+    [
+      'ontology concept',
+      ontology('订单金额'),
+      '订单金额',
+      '对齐字段',
+      true,
+    ],
+    [
+      'root metric',
+      { datasets: [{ name: 'dims' }], metrics: [{ display_name: '利润率', description: '派生指标' }] },
+      '利润率',
+      '派生指标',
+      true,
+    ],
+  ])('getStructuredPrimaryFields handles %s', (_label, doc, displayName, description, editable) => {
+    const fields = getStructuredPrimaryFields(doc as Record<string, unknown>);
+    expect(fields.displayName).toBe(displayName);
+    expect(fields.description).toBe(description);
+    expect(Boolean(fields.labels)).toBe(editable);
+  });
 });
+
+function ontology(display_name: string) {
+  return {version:'0.3.0.dev0',name:'align',ontology:[{concept:'Amount',type:'ValueType',
+    description:'对齐字段',extends:['String'],annotations:{semantica:{schema_version:1,ref:'concept:shop__amt',display_name}}}]};
+}

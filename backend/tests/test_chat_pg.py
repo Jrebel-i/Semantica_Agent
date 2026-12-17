@@ -5,6 +5,7 @@ from datetime import timedelta
 
 import pytest
 import test_pg_store as store
+from native_air import reviewed
 from sqlalchemy.orm import Session
 from test_agent_runners_and_probes import DIGEST_PI_V1, TEST_KEK, FakeRunnerVerifier
 from test_build_sources import compile_project
@@ -16,7 +17,6 @@ from semantica_agent.modules.builds import indexes
 from semantica_agent.modules.builds.models import CurrentRelease
 from semantica_agent.modules.builds.pg_retention import retire_release
 from semantica_agent.modules.builds.pg_store import write_candidate
-from semantica_agent.modules.semantics.usecases import commit_zone_c_file_baseline
 
 sandbox_pg = store.sandbox_pg
 stores = store.stores
@@ -45,15 +45,8 @@ def test_archived_answer_pins_release_until_deletion(
     monkeypatch.setattr(
         indexes, "open_embedder", lambda *args: lambda texts: [[1, 0] for _ in texts]
     )
-    source = "ontology/air.yaml"
-    commit_zone_c_file_baseline(
-        reader,
-        pid,
-        file_path=source,
-        yaml_content=_air_docs()[source],
-        actor_user_id=owner,
-        zone_c_git_root=state.settings.resolved_zone_c_git_root,
-    )
+    source = "ontology/air.ontology.yaml"
+    reviewed(client, pid, {source: _air_docs()[source]})
     overlay = compile_project(client, pid)
     path = API + "/" + data(client.post(API, json=dict(KB, project_id=pid)))["session_id"]
 

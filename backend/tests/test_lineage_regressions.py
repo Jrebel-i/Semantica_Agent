@@ -54,6 +54,17 @@ def test_upgrade_scrubs_historical_task_previews(tmp_path):
     cfg = build_alembic_config(f"sqlite:///{db}")
     command.upgrade(cfg, "0021_zone_b_lineage_and_b3")
     with sqlite3.connect(db) as conn:
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("""INSERT INTO projects
+            (project_id,name,project_type,neo4j_db,milvus_collection,status,
+             provision_state_json,owner_token,created_at,updated_at)
+            VALUES ('p','fixture','warehouse','p','p','active','{}','p',
+                    CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)""")
+        conn.execute("""INSERT INTO dtb_pull_batches
+            (batch_id,project_id,trigger_mode,triggered_by_user_id,status,current_stage,
+             scope_snapshot_json,scope_hash,deadline_at,started_at,created_at,updated_at)
+            VALUES ('b','p','manual','fixture','succeeded','done','{}','hash',
+                    CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)""")
         conn.execute(
             """INSERT INTO zone_b_task_snapshots
         (snapshot_task_id,project_id,batch_id,task_id,task_identity_key,raw_static_hash,created_at,
@@ -66,11 +77,17 @@ def test_upgrade_scrubs_historical_task_previews(tmp_path):
                 "SELECT 'demo-private-shell' AS value",
             ),
         )
-    command.upgrade(cfg, "head")
+    # Verify the scrub at its historical boundary. The PG-only head rejects
+    # databases that still contain a legacy storage registration.
+    command.upgrade(cfg, "0022_scrub_b3_previews")
     with sqlite3.connect(db) as conn:
         row = conn.execute("SELECT * FROM zone_b_task_snapshots").fetchone()
     assert "demo-private" not in str(row)
     assert "warehouse" in str(row)
+    import pytest
+
+    with pytest.raises(RuntimeError, match="PostgreSQL-only upgrade blocked"):
+        command.upgrade(cfg, "head")
 
 
 def _parse(sql):

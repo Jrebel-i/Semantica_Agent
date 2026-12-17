@@ -1,20 +1,31 @@
 """Review real S08 and S09 refusals through the evaluation API, with a local runner."""
 
+import pytest
+from native_query_helpers import chat_path
 from sqlalchemy import select
 from test_build_diff import REFUND, _next
+from test_build_sources import prepare_warehouse
 from test_chat_sessions import data
-from test_cli_execution import ARGS, QUESTION
+from test_cli_execution import ARGS
 from test_eval_runs import START, approve, process
 from test_join_proofs import approved, release
-from test_query_execution import card as card
+from test_mcp_validation_parity import QUESTION
 from test_zone_b_publication import warehouse as warehouse
 
 from semantica_agent.modules.chat import sandbox
 from semantica_agent.modules.query.execution import Execution
 
 
+@pytest.fixture
+def card(warehouse):
+    client, _, factory, _ = warehouse
+    chat_path(client)
+    prepare_warehouse(warehouse)
+    return client, factory
+
+
 def evaluate(card, monkeypatch, view, question, expected, frame=None):
-    client, _, _, factory = card
+    client, factory = card
     state = client.app.state
     root = "/api/v1/eval/proj_dw"
     case = approve(

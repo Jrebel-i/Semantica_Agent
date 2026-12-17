@@ -228,6 +228,8 @@ def test_validated_sql_uses_persisted_answer_slot(warehouse):
     from test_personal_model_pool import RUNNERS, SYNC, PersonalGateway, bind
     from test_query_grain import LEFT, SQL
 
+    SQL += " AND d.os_platform_code = 'android'"
+
     client = warehouse[0]
     state = client.app.state
     state.personal_model_gateway = PersonalGateway()
@@ -252,7 +254,10 @@ def test_validated_sql_uses_persisted_answer_slot(warehouse):
 
     state.chat_sandbox.stream = generate
     path = API + "/" + data(client.post(API, json=dict(KB, project_id="proj_dw")))["session_id"]
-    response = client.post(path + "/messages", json=dict(BODY, content=LEFT, dialect="Presto"))
+    response = client.post(
+        path + "/messages",
+        json=dict(BODY, content="按安卓端统计 metric:air__ticket_count", dialect="Presto"),
+    )
     frames = events(response)
     assert "sql.validated" in response.text, response.text
     url = path + "/messages/" + frames[0]["message_id"] + "/revalidate-sql"

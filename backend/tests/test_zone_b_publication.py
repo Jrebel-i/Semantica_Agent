@@ -70,8 +70,8 @@ def warehouse(migrated_settings_factory, tmp_path):
         )
 
 
-def pull(client):
-    res = client.post(BASE + "/trigger")
+def pull(client, base=BASE):
+    res = client.post(base + "/trigger")
     assert res.status_code == 201, res.text
     return res.json()["data"]
 

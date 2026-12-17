@@ -34,6 +34,12 @@
 | 专题章节 | `c_zone/knowledge/` 下的 Markdown 路径 | 本版章节，如 `p1` | 从 1 开始，包含首尾 |
 | 仅摘要 | 空 | 空 | 均为空 |
 
+例如，若本轮返回的章节位于 `c_zone/knowledge/air/adp_flow.md` 第 3 行，可以按原路径和锚点精读。不得自行拼接路径或回查 A 区。十项工具的名称及输入结构沿用原契约。
+
+```json
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"read_knowledge_doc","arguments":{"zone":"C","path":"c_zone/knowledge/air/adp_flow.md","anchor":"p1","start_line":3,"end_line":3}}}
+```
+
 YAML 只返回一条资产的获准字段。同一路径只有一个获准目标时可省略锚点，多个目标须明确选择。传入行号会返回 `YAML_LINES_FORBIDDEN`。沿 `references` 继续读取时使用返回的路径和锚点。已核验的整篇专题引用只列首章定位和 `section_count`，可按需指定 `p1` 至 `pN`，其中 N 是本版章节数。单独搜索命中某章不会登记其他章节锚点。
 
 专题可在已授权章节内缩小行范围。省略锚点和范围时，只有整篇可见且剩余额度足够才能读取全文。YAML 与专题共用 32,768 字符预算，CLI 按 MCP 会话、Web 按轮次累计。重复检索不重置，超限返回 `READ_BUDGET_EXCEEDED`，请在剩余额度内分段读取。

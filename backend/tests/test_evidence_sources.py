@@ -71,9 +71,11 @@ def test_offsets_reconstruct_exact_unicode_line(kb):
             result = super().generate_structured_candidates(**kwargs)
             if "非测试单" in kwargs["lines"][-1]["text"]:
                 result["mentions"][0].update(
-                    normalized_term="有效订单", summary_claim="已出票且非测试单"
+                    normalized_term="有效订单", summary_claim="有效订单需已出票且非测试单"
                 )
-                result["candidates"][0].update(term="有效订单", summary="已出票且非测试单")
+                result["candidates"][0].update(
+                    term="有效订单", summary="有效订单需已出票且非测试单"
+                )
             return result
 
     client.app.state.zone_a_migration_client = OffsetBatches()

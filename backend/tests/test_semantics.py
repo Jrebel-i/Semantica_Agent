@@ -1,4 +1,4 @@
-"""Tests for Zone C semantic catalog, strict 3-layer validation, drafts, and legacy import."""
+"""Tests for Zone C semantic catalog, native validation and reviewed drafts."""
 
 from __future__ import annotations
 
@@ -7,7 +7,9 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import yaml
 from fastapi.testclient import TestClient
+from native_air import MAPPING, MODEL, ONTOLOGY, air_docs, reviewed
 
 from semantica_agent.app import create_app
 from semantica_agent.config import Settings
@@ -16,10 +18,6 @@ from semantica_agent.modules.iam.models import AuthSession, IamUser
 from semantica_agent.modules.iam.security import hash_password, issue_session_jwt
 from semantica_agent.modules.iam.usecases import bootstrap_admin_user
 from semantica_agent.modules.semantics.models import ZoneCDraft
-from semantica_agent.modules.semantics.usecases import commit_zone_c_file_baseline
-
-REPO_ROOT = Path(__file__).resolve().parents[2]
-INIT_C_ZONE = REPO_ROOT / "init" / "c_zone"
 
 
 def _seed_user_headers(
@@ -71,21 +69,7 @@ def _seed_user_headers(
     return {"Authorization": f"Bearer {tok}"}
 
 
-def test_vendored_schema_matches_init_assets_schema() -> None:
-    vendored = (
-        REPO_ROOT
-        / "backend"
-        / "src"
-        / "semantica_agent"
-        / "modules"
-        / "semantics"
-        / "assets.schema.yaml"
-    ).read_bytes()
-    canonical = (INIT_C_ZONE / "templates" / "assets.schema.yaml").read_bytes()
-    assert vendored == canonical
-
-
-def test_zone_c_catalog_validation_drafts_and_legacy_import(
+def test_zone_c_catalog_validation_drafts_and_native_import(
     migrated_settings_factory: Callable[..., tuple[Settings, Path]],
 ) -> None:
     settings, db_path = migrated_settings_factory()
@@ -142,43 +126,22 @@ def test_zone_c_catalog_validation_drafts_and_legacy_import(
         assert empty_files.json()["data"]["folders"] == []
         assert empty_files.json()["data"]["items"]["total"] == 0
 
-        # 2. Seed validated baseline from init/c_zone sanitized examples into proj_dw
-        engine = create_db_engine(settings.database_url)
-        try:
-            ont_yaml = (INIT_C_ZONE / "ontology" / "air.yaml").read_text(encoding="utf-8")
-            map_yaml = (INIT_C_ZONE / "mappings" / "air.mapping.yaml").read_text(encoding="utf-8")
-            sem_yaml = (INIT_C_ZONE / "semantic" / "air.yaml").read_text(encoding="utf-8")
-            c_ont = commit_zone_c_file_baseline(
-                engine,
-                "proj_dw",
-                file_path="ontology/air.yaml",
-                yaml_content=ont_yaml,
-                actor_user_id=admin_res.user_id,
-            )
-            commit_zone_c_file_baseline(
-                engine,
-                "proj_dw",
-                file_path="mappings/air.mapping.yaml",
-                yaml_content=map_yaml,
-                actor_user_id=admin_res.user_id,
-            )
-            commit_zone_c_file_baseline(
-                engine,
-                "proj_dw",
-                file_path="semantic/air.yaml",
-                yaml_content=sem_yaml,
-                actor_user_id=admin_res.user_id,
-            )
-        finally:
-            engine.dispose()
-
+        client.headers.update(admin_h)
+        docs = air_docs()
+        ont_yaml = docs[ONTOLOGY]
+        map_yaml = docs[MAPPING]
+        reviewed(client, "proj_dw", docs)
         # Verify catalog pagination, folder tree, Android bindings, and derived -> atomic jump
         files_page1 = client.get(
             "/api/v1/knowledge/proj_dw/zone-c/files?page=1&page_size=2", headers=admin_h
         ).json()["data"]
         assert files_page1["items"]["total"] == 3
         assert files_page1["items"]["total_pages"] == 2
-        assert {n["name"] for n in files_page1["folders"]} == {"mappings", "ontology", "semantic"}
+        assert {n["name"] for n in files_page1["folders"]} == {
+            "mappings",
+            "ontology",
+            "semantic_models",
+        }
 
         android_detail = client.get(
             "/api/v1/knowledge/proj_dw/zone-c/entities"
@@ -187,7 +150,7 @@ def test_zone_c_catalog_validation_drafts_and_legacy_import(
         )
         assert android_detail.status_code == 200
         bindings = android_detail.json()["data"]["selected_entity"]["bindings"]
-        assert {b["dataset"] for b in bindings} == {"sales", "terminals"}
+        assert {b["dataset"] for b in bindings} == {"air.sales", "air.terminals"}
 
         ratio_detail = client.get(
             "/api/v1/knowledge/proj_dw/zone-c/entities?entity_ref=metric:air__refund_ticket_ratio",
@@ -210,223 +173,57 @@ def test_zone_c_catalog_validation_drafts_and_legacy_import(
             == 404
         )
 
-        # 3. Validation matrix (positive Form<->YAML multiline round-trip + negative rule cases)
-        multiline_doc = {
-            "layer": "semantic",
-            "template_version": 2,
-            "metrics": [
-                {
-                    "ref": "metric:air__custom_margin",
-                    "display_name": "多行公式毛利指标",
-                    "description": "保留多行公式、必选条件、方言覆写与变体。",
-                    "origin": "manual",
-                    "approval_policy": "manual_required",
-                    "scope": "dataset",
-                    "dataset": "sales",
-                    "expression": {
-                        "sql": "ROUND(\n  SUM(net_amount - 0),\n  2\n)",
-                        "nonportable_dialects": [
-                            {"dialect": "Doris", "expression": "ROUND(SUM(net_amount), 2)"},
-                            {"dialect": "Presto", "expression": "ROUND(SUM(net_amount), 2)"},
-                        ],
-                    },
-                    "required_filters": ["day_num BETWEEN :start_day AND :end_day"],
-                    "metric_variants": [
-                        {"name": "净额口径", "sql": "SUM(net_amount)"},
-                        {"name": "全额口径", "sql": "SUM(issued)"},
-                    ],
-                    "supported_dimensions": ["concept:air__plating_carrier"],
-                    "evidence_refs": ["example:air/margin#s1"],
-                }
-            ],
-        }
-        r_form_to_yaml = client.post(
-            "/api/v1/knowledge/proj_dw/zone-c/validate",
-            headers=admin_h,
-            json={"file_path": "semantic/margin.yaml", "structured_doc": multiline_doc},
-        )
-        assert r_form_to_yaml.status_code == 200
-        v_yaml_data = r_form_to_yaml.json()["data"]
-        assert v_yaml_data["valid"] is True
-        assert (
-            "sql: |-" in v_yaml_data["normalized_yaml"]
-            or "sql: |\n" in v_yaml_data["normalized_yaml"]
-        )
-
-        r_yaml_to_form = client.post(
-            "/api/v1/knowledge/proj_dw/zone-c/validate",
-            headers=admin_h,
-            json={
-                "file_path": "semantic/margin.yaml",
-                "yaml_content": v_yaml_data["normalized_yaml"],
-            },
-        )
-        assert r_yaml_to_form.status_code == 200
-        rt_metric = r_yaml_to_form.json()["data"]["structured_doc"]["metrics"][0]
-        assert rt_metric["expression"]["sql"] == multiline_doc["metrics"][0]["expression"]["sql"]
-        assert len(rt_metric["metric_variants"]) == 2
-        assert len(rt_metric["expression"]["nonportable_dialects"]) == 2
-        assert rt_metric["evidence_refs"] == ["example:air/margin#s1"]
-
-        # Negative validation checks
-        bad_cases = [
-            # Illegal path
-            (
-                "../secret.yaml",
-                "layer: ontology\ntemplate_version: 3\nconcepts: []\n",
-                422,
-                "SEMANTIC_INVALID_PATH",
-            ),
-            # Duplicate YAML key at nested level
-            (
-                "ontology/dup.yaml",
-                "layer: ontology\ntemplate_version: 3\nconcepts:\n"
-                "  - ref: concept:air__dup_key\n    concept_type: ValueType\n"
-                "    display_name: 甲\n    display_name: 乙\n"
-                "    description: d\n    extends: String\n    origin: manual\n",
-                200,
-                "SEMANTIC_DUPLICATE_KEY",
-            ),
-            # Unknown template version
-            (
-                "ontology/badver.yaml",
-                "layer: ontology\ntemplate_version: 99\nconcepts: []\n",
-                200,
-                "SEMANTIC_UNKNOWN_TEMPLATE",
-            ),
-            # Unknown field rejected strictly
-            (
-                "ontology/unknown_fld.yaml",
-                "layer: ontology\ntemplate_version: 3\nextra_field: 1\nconcepts:\n"
-                "  - ref: concept:air__x1\n    concept_type: ValueType\n"
-                "    display_name: x\n    description: d\n"
-                "    extends: String\n    origin: manual\n",
-                200,
-                "SEMANTIC_UNKNOWN_FIELD",
-            ),
-            # Ontology embedded table_ref & formula
-            (
-                "ontology/phys.yaml",
-                "layer: ontology\ntemplate_version: 3\nconcepts:\n"
-                "  - ref: concept:air__x2\n    concept_type: ValueType\n"
-                "    display_name: x\n    description: d\n    extends: String\n    origin: manual\n"
-                "    table_ref: hive.air_dw.tbl\n",
-                200,
-                "SEMANTIC_ONTOLOGY_FORBIDDEN_PHYSICAL",
-            ),
-            # EntityType identify_by targeting another EntityType (not ValueType)
-            (
-                "ontology/bad_id.yaml",
-                "layer: ontology\ntemplate_version: 3\nconcepts:\n"
-                "  - ref: concept:air__bad_ent\n    concept_type: EntityType\n"
-                "    display_name: BadEnt\n    description: d\n    origin: manual\n"
-                "    identify_by: [plating]\n"
-                "    relations:\n"
-                "      - {name: plating, type: identified-by, "
-                "target: 'concept:air__plating_carrier', verbalizes: v}\n",
-                200,
-                "SEMANTIC_IDENTIFY_BY_TARGET_NOT_VALUE_TYPE",
-            ),
-            # Mapping self-declared verified + missing composite_keys
-            (
-                "mappings/bad.mapping.yaml",
-                "layer: mapping\ntemplate_version: 1\nref: mapping:air__bad\n"
-                "approval_policy: manual_required\nverified: true\n"
-                "datasets:\n  - name: bad_ds\n    table_ref: hive.air_dw.bad_tbl\n"
-                "    grain: [k]\n    fields:\n      k: {column: k}\n"
-                "concept_mappings:\n  - ref: binding:air__bad_b\n"
-                "    concept_ref: concept:air__plating_carrier\n"
-                "    dataset: bad_ds\n    field: k\n",
-                200,
-                "SEMANTIC_SELF_DECLARED_VERIFICATION",
-            ),
-            # Atomic metric using bare physical column instead of logical `net_amount`
-            (
-                "semantic/phys_col.yaml",
-                "layer: semantic\ntemplate_version: 2\nmetrics:\n"
-                "  - ref: metric:air__phys_col\n    display_name: bad\n    description: d\n"
-                "    origin: manual\n    approval_policy: manual_required\n"
-                "    scope: dataset\n    dataset: sales\n"
-                "    expression: {sql: 'SUM(net_sales_amt)'}\n",
-                200,
-                "SEMANTIC_BARE_PHYSICAL_COLUMN",
-            ),
-            # Derived dimension outside dependency intersection
-            (
-                "semantic/bad_dim.yaml",
-                "layer: semantic\ntemplate_version: 2\nmetrics:\n"
-                "  - ref: metric:air__bad_ratio\n    display_name: bad\n    description: d\n"
-                "    origin: manual\n    approval_policy: manual_required\n"
-                "    scope: derived\n"
-                "    depends_on_metrics:\n"
-                "      - 'metric:air__refund_ticket_cnt'\n"
-                "      - 'metric:air__raw_issue_ticket_cnt'\n"
-                "    expression:\n"
-                "      sql: 'AGG(sales.refund_ticket_cnt) / "
-                "NULLIF(AGG(sales.raw_issue_ticket_cnt), 0)'\n"
-                "    supported_dimensions: ['concept:channel__android_native_client']\n",
-                200,
-                "SEMANTIC_DERIVED_DIM_OUT_OF_INTERSECTION",
-            ),
-            # Derived depends_on mismatch + conflict
-            (
-                "semantic/bad_deps.yaml",
-                "layer: semantic\ntemplate_version: 2\nmetrics:\n"
-                "  - ref: metric:air__bad_deps\n    display_name: bad\n    description: d\n"
-                "    origin: manual\n    approval_policy: manual_required\n"
-                "    scope: derived\n"
-                "    depends_on_metrics: ['metric:air__refund_ticket_cnt']\n"
-                "    expression:\n"
-                "      sql: 'AGG(sales.refund_ticket_cnt) + AGG(sales.raw_issue_ticket_cnt)'\n",
-                200,
-                "SEMANTIC_DEPENDS_ON_MISMATCH",
-            ),
-            # Derived cycle
-            (
-                "semantic/cycle.yaml",
-                "layer: semantic\ntemplate_version: 2\nmetrics:\n"
-                "  - ref: metric:air__cyc_a\n    display_name: cyc\n    description: d\n"
-                "    origin: manual\n    approval_policy: manual_required\n"
-                "    scope: derived\n"
-                "    depends_on_metrics: ['metric:air__cyc_b']\n"
-                "    expression: {sql: 'AGG(sales.cyc_b)'}\n"
-                "  - ref: metric:air__cyc_b\n    display_name: cyc\n    description: d\n"
-                "    origin: manual\n    approval_policy: manual_required\n"
-                "    scope: derived\n"
-                "    depends_on_metrics: ['metric:air__cyc_a']\n"
-                "    expression: {sql: 'AGG(sales.cyc_a)'}\n",
-                200,
-                "SEMANTIC_DERIVED_CYCLE",
-            ),
-            # Supported vs unsupported dimensions conflict
-            (
-                "semantic/dim_conflict.yaml",
-                "layer: semantic\ntemplate_version: 2\nmetrics:\n"
-                "  - ref: metric:air__dim_conf\n    display_name: conf\n    description: d\n"
-                "    origin: manual\n    approval_policy: manual_required\n"
-                "    scope: dataset\n    dataset: sales\n    expression: {sql: 'SUM(net_amount)'}\n"
-                "    supported_dimensions: ['concept:air__plating_carrier']\n"
-                "    unsupported_dimensions: ['concept:air__plating_carrier']\n",
-                200,
-                "SEMANTIC_DIMENSION_CONFLICT",
-            ),
+        path = "semantic_models/margin.semantic_model.yaml"
+        model = yaml.safe_load(docs[MODEL])
+        model["name"] = "margin"
+        for key in ["relationships", "metrics"]:
+            model.pop(key)
+        model["datasets"] = model["datasets"][:1]
+        dataset = model["datasets"][0]
+        metric = dataset["metrics"][-1]
+        dataset["metrics"] = [metric]
+        metric["description"] = "多行公式毛利指标"
+        metric["expression"]["sql"] = "SUM(issued)\n- SUM(refunded)"
+        metric["expression"]["nonportable_dialects"] = [
+            dict(dialect=d, expression="SUM(issued) - SUM(refunded)") for d in ["Doris", "Presto"]
         ]
-        for path, yml, exp_status, exp_code in bad_cases:
-            resp = client.post(
-                "/api/v1/knowledge/proj_dw/zone-c/validate",
-                headers=admin_h,
-                json={"file_path": path, "yaml_content": yml},
+        extension = metric["nonportable_extensions"][0]["data"]
+        extension.pop("supported_dimensions")
+        extension["ref"] = "metric:air__margin"
+        url = "/api/v1/knowledge/proj_dw/zone-c/validate"
+        v_yaml_data = client.post(url, json=dict(file_path=path, structured_doc=model)).json()[
+            "data"
+        ]
+        assert v_yaml_data["valid"], v_yaml_data
+        rt = client.post(
+            url, json=dict(file_path=path, yaml_content=v_yaml_data["normalized_yaml"])
+        ).json()["data"]
+        assert rt["structured_doc"] == model
+        for invalid in [
+            "name: a\nname: b",
+            "---\n{}\n---\n{}",
+            "[invalid",
+            "layer: semantic",
+            "version: true",
+            v_yaml_data["normalized_yaml"].replace("SUM(issued)", "SUM(unmapped)"),
+        ]:
+            result = client.post(url, json=dict(file_path=path, yaml_content=invalid)).json()[
+                "data"
+            ]
+            assert not result["valid"] and result["issues"]
+        for invalid_path in [
+            "../air.yaml",
+            "a_zone/input.yaml",
+            "ontology/../air.ontology.yaml",
+            "overrides/air.ontology.yaml",
+            "scenarios/air.yaml",
+        ]:
+            assert (
+                client.post(
+                    url, json=dict(file_path=invalid_path, yaml_content=ont_yaml)
+                ).status_code
+                == 422
             )
-            assert resp.status_code == exp_status, f"Unexpected status for {path}: {resp.text}"
-            if exp_status == 200:
-                payload = resp.json()["data"]
-                assert payload["valid"] is False
-                assert exp_code in {i["code"] for i in payload["issues"]}, (
-                    f"Missing {exp_code} in {payload['issues']}"
-                )
-            else:
-                assert resp.json()["code"] == exp_code
-
         # 4. Save validated draft -> zero commits; unapproved PUT rejected 409; stale commit 409
         with sqlite3.connect(db_path) as conn:
             commits_before = conn.execute("SELECT COUNT(*) FROM zone_c_commits").fetchone()[0]
@@ -436,7 +233,7 @@ def test_zone_c_catalog_validation_drafts_and_legacy_import(
             "/api/v1/knowledge/proj_dw/zone-c/drafts",
             headers=admin_h,
             json={
-                "file_path": "ontology/air.yaml",
+                "file_path": "ontology/air.ontology.yaml",
                 "operation": "update",
                 "base_commit": "0000stalecommit",
                 "yaml_content": ont_yaml,
@@ -449,7 +246,7 @@ def test_zone_c_catalog_validation_drafts_and_legacy_import(
             "/api/v1/knowledge/proj_dw/zone-c/drafts",
             headers=admin_h,
             json={
-                "file_path": "semantic/margin.yaml",
+                "file_path": "semantic_models/margin.semantic_model.yaml",
                 "operation": "create",
                 "yaml_content": v_yaml_data["normalized_yaml"],
                 "commit_message": "add margin draft",
@@ -469,7 +266,7 @@ def test_zone_c_catalog_validation_drafts_and_legacy_import(
             "/api/v1/knowledge/proj_dw/zone-c/files",
             headers=admin_h,
             json={
-                "file_path": "semantic/margin.yaml",
+                "file_path": "semantic_models/margin.semantic_model.yaml",
                 "yaml_content": v_yaml_data["normalized_yaml"],
                 "commit_message": "bypass attempt",
                 "proposal_id": draft_data["proposal_id"],
@@ -523,7 +320,7 @@ def test_zone_c_catalog_validation_drafts_and_legacy_import(
             "/api/v1/knowledge/proj_dw/zone-c/files",
             headers=admin_h,
             json={
-                "file_path": "semantic/margin.yaml",
+                "file_path": "semantic_models/margin.semantic_model.yaml",
                 "yaml_content": v_yaml_data["normalized_yaml"].replace(
                     "多行公式毛利指标", "篡改后口径"
                 ),
@@ -540,7 +337,7 @@ def test_zone_c_catalog_validation_drafts_and_legacy_import(
             "/api/v1/knowledge/proj_dw/zone-c/files",
             headers=admin_h,
             json={
-                "file_path": "semantic/margin.yaml",
+                "file_path": "semantic_models/margin.semantic_model.yaml",
                 "yaml_content": v_yaml_data["normalized_yaml"],
                 "commit_message": "approved margin metric",
                 "proposal_id": draft_data["proposal_id"],
@@ -553,7 +350,7 @@ def test_zone_c_catalog_validation_drafts_and_legacy_import(
             "/api/v1/knowledge/proj_dw/zone-c/files",
             headers=admin_h,
             json={
-                "file_path": "semantic/margin.yaml",
+                "file_path": "semantic_models/margin.semantic_model.yaml",
                 "yaml_content": v_yaml_data["normalized_yaml"],
                 "commit_message": "approved margin metric",
                 "proposal_id": draft_data["proposal_id"],
@@ -571,21 +368,7 @@ def test_zone_c_catalog_validation_drafts_and_legacy_import(
         )
         assert kb_mapping_reject.status_code == 200
         assert kb_mapping_reject.json()["data"]["valid"] is False
-        assert "SEMANTIC_PURE_KNOWLEDGE_FORBIDS_MAPPING" in {
-            i["code"] for i in kb_mapping_reject.json()["data"]["issues"]
-        }
-
-        engine = create_db_engine(settings.database_url)
-        try:
-            commit_zone_c_file_baseline(
-                engine,
-                "proj_kb",
-                file_path="ontology/air.yaml",
-                yaml_content=ont_yaml,
-                actor_user_id=admin_res.user_id,
-            )
-        finally:
-            engine.dispose()
+        reviewed(client, "proj_kb", {ONTOLOGY: ont_yaml})
         kb_ents = client.get(
             "/api/v1/knowledge/proj_kb/zone-c/entities?entity_ref=concept:air__plating_carrier",
             headers=admin_h,
@@ -593,65 +376,6 @@ def test_zone_c_catalog_validation_drafts_and_legacy_import(
         assert kb_ents["mapping_summary"] is None
         assert kb_ents["selected_entity"]["binding_status"] == "not_applicable"
         assert kb_ents["selected_entity"]["bindings"] == []
-
-        # 6. Legacy dual-template import -> strips states, flags review_items, idempotent!
-        legacy_concepts = """concepts:
-  - ref: concept:legacy__ticket
-    concept_type: EntityType
-    display_name: 旧客票
-    description: 遗留双模板概念
-    synonyms: [客票, 客票, 电子客票]
-    evidence_refs: ['doc:legacy/ticket#s1']
-    approved: true
-    certification: {status: passed}
-    maps_to_b_zone:
-      table_ref: hive.air_dw.dwd_ticket
-      column: ticket_no
-      natural_language_condition: 仅统计已出票记录
-"""
-        legacy_metrics = """metrics:
-  - ref: metric:legacy__ticket_cnt
-    display_name: 旧客票张数
-    description: 遗留多表指标
-    base_table_refs: ['hive.air_dw.dwd_ticket', 'hive.air_dw.dim_terminal']
-    sql: COUNT(ticket_no)
-    required_filters: ['day_num >= :d']
-    metric_variants:
-      - {name: 全量, sql: COUNT(ticket_no)}
-    dialect_expressions:
-      Presto: COUNT(DISTINCT ticket_no)
-    verified: true
-"""
-        imp1 = client.post(
-            "/api/v1/knowledge/proj_dw/zone-c/import-legacy",
-            headers=admin_h,
-            json={
-                "domain": "legacy",
-                "legacy_concepts_yaml": legacy_concepts,
-                "legacy_metrics_yaml": legacy_metrics,
-            },
-        )
-        assert imp1.status_code == 200
-        imp1_d = imp1.json()["data"]
-        assert len(imp1_d["created_drafts"]) == 3
-        assert len(imp1_d["stripped_legacy_states"]) >= 3
-        cats = {r["category"] for r in imp1_d["review_items"]}
-        assert {"missing_identify_by", "unreconstructed_condition", "multi_table_formula"} <= cats
-
-        # Re-running legacy import skips duplicate drafts without duplicating
-        imp2 = client.post(
-            "/api/v1/knowledge/proj_dw/zone-c/import-legacy",
-            headers=admin_h,
-            json={
-                "domain": "legacy",
-                "legacy_concepts_yaml": legacy_concepts,
-                "legacy_metrics_yaml": legacy_metrics,
-            },
-        )
-        assert imp2.status_code == 200
-        assert imp2.json()["data"]["created_drafts"] == []
-        assert len(imp2.json()["data"]["skipped_duplicate_paths"]) == 3
-
         # Archived project refuses writes
         assert (
             client.patch(
@@ -664,8 +388,7 @@ def test_zone_c_catalog_validation_drafts_and_legacy_import(
         arch_draft = client.post(
             "/api/v1/knowledge/proj_kb/zone-c/drafts",
             headers=admin_h,
-            json={"file_path": "ontology/air.yaml", "yaml_content": ont_yaml},
+            json={"file_path": "ontology/air.ontology.yaml", "yaml_content": ont_yaml},
         )
         assert arch_draft.status_code == 409
         assert arch_draft.json()["code"] == "PROJECT_ARCHIVED_READ_ONLY"
-        assert c_ont.commit_sha

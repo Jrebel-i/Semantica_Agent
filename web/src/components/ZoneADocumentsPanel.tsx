@@ -1,5 +1,4 @@
 import { KnowledgeMigration } from './KnowledgeMigration';
-import { ScenarioReverse } from './ScenarioPanel';
 import {
   ArrowLeft,
   ChevronDown,
@@ -917,11 +916,6 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
                   </div>
 
                   <div className="flex min-w-0 flex-wrap items-center gap-2">
-                    {!docDetail.is_deprecated && docDetail.active_version.snapshot_sha256 && (
-                      <ScenarioReverse key={docDetail.active_version.version_id} projectId={projectId}
-                        warehouse={project.type === 'warehouse'} docId={docDetail.doc_id}
-                        versionId={docDetail.active_version.version_id} onUnauthorized={onUnauthorized} />
-                    )}
                     <button
                       type="button"
                       disabled={isArchived || taskActionPending}

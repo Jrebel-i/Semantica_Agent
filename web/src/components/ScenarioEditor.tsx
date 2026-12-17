@@ -114,7 +114,7 @@ export function ScenarioEditor(props: Props) {
     const controller = active.current;
     setBusy(true);
     const res = await validateZoneCDraft(projectId, {
-      filePath:path, snapshot:data.a_snapshot_ref,
+      filePath:path,
       ...(source ? {yamlContent:yaml} : {structuredDoc:doc}),
     });
     if (controller?.signal.aborted) return;
@@ -174,7 +174,7 @@ export function ScenarioEditor(props: Props) {
         file.structured_doc=withEntries(original, entries(original).filter(s=>s.ref!==ref));
       } else if (source || (!formChanged && yaml)) file.yaml_content=yaml;
       else file.structured_doc=doc;
-      const checked=await previewRevision(projectId,[file],data.a_snapshot_ref,controller?.signal);
+      const checked=await previewRevision(projectId,[file],controller?.signal);
       if (controller?.signal.aborted) return;
       setBusy(false);
       if (checked.kind === 'unauthorized') onUnauthorized?.(checked);

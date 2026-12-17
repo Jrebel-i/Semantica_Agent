@@ -40,7 +40,7 @@ export function MappingEditor({ ledger, target, onClose, onDenied, onSaved }: {
   const identity = items.find(item => item.ref === concept)?.payload?.identify_by;
   const identifiers = Array.isArray(identity) && identity.length > 1 ? identity.map(String) : [];
   const complete = dataset && field && !duplicate && (remap ? column :
-    concept && identifiers.every((_, i) => keys[i]) && new Set(keys).size === identifiers.length);
+    concept && (!identifiers.length || keys[0] === field) && identifiers.every((_, i) => keys[i]) && new Set(keys).size === identifiers.length);
 
   async function submit() {
     if (!batch_id || !complete || busy || saved) return;
@@ -87,7 +87,7 @@ export function MappingEditor({ ledger, target, onClose, onDenied, onSaved }: {
           {remap ? (
             <>
               <div className="sm:col-span-2">
-                仅修改 <code>{dataset}.fields.{field}.column</code>。原列 {target.column} 在审批发布前保持不变。
+                仅修改 <code>{dataset}.{field} 的 expression.sql</code>。原列 {target.column} 在审批发布前保持不变。
               </div>
               <label className="sm:col-span-2">新物理列
                 <select data-testid="mapping-column" className={input} value={column} onChange={e => setColumn(e.target.value)}>

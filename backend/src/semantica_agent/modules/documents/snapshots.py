@@ -369,45 +369,18 @@ def history(session: Session, project_id: str) -> SnapshotHistory:
     )
 
 
-def readable_versions(
-    session: Session,
-    project_id: str,
-    snapshot_ref: str | None,
-    ids: set[str],
-    *,
-    doc_id: str | None,
-    version_id: str | None,
-) -> tuple[str, dict[str, tuple[str, str]]]:
-    """Replay confirmed events at the exact S04 cutoff, then enforce current visibility."""
+def resolve_snapshot_ref(session: Session, project_id: str, snapshot_ref: str | None) -> str:
+    """Verify a pinned catalog cutoff without reading original documents."""
+    if not snapshot_ref:
+        return current_snapshot_ref(session, project_id)
     if snapshot_ref == "a_snap_empty":
-        return snapshot_ref, {}
-    if snapshot_ref:
-        parts = snapshot_ref.split("_")
-        cutoff = (
-            int(parts[2])
-            if len(parts) == 4 and parts[2].isascii() and parts[2].isdigit() and len(parts[2]) <= 18
-            else 0
-        )
-    elif version_id:
-        # Reverse navigation from an old S04 version pins its confirmation event.
-        if not doc_id or doc_id not in ids:
-            return "a_snap_empty", {}
-        cutoff = (
-            session.scalar(
-                select(ZoneASnapshotEvent.event_id)
-                .where(
-                    ZoneASnapshotEvent.project_id == project_id,
-                    ZoneASnapshotEvent.doc_id == doc_id,
-                    ZoneASnapshotEvent.version_id == version_id,
-                    ZoneASnapshotEvent.kind.in_(("added", "revised", "restored")),
-                )
-                .order_by(ZoneASnapshotEvent.event_id.desc())
-                .limit(1)
-            )
-            or 0
-        )
-    else:
-        cutoff = _last_event(session, project_id)
+        return snapshot_ref
+    parts = snapshot_ref.split("_")
+    cutoff = (
+        int(parts[2])
+        if len(parts) == 4 and parts[2].isascii() and parts[2].isdigit() and len(parts[2]) <= 18
+        else 0
+    )
     events = session.scalars(
         select(ZoneASnapshotEvent)
         .where(ZoneASnapshotEvent.project_id == project_id, ZoneASnapshotEvent.event_id <= cutoff)
@@ -424,35 +397,4 @@ def readable_versions(
     actual = _snapshot_ref(project_id, last, [(key, *active[key]) for key in sorted(active)])
     if snapshot_ref and actual != snapshot_ref:
         raise AppError(status_code=404, code="DOC_VERSION_NOT_FOUND", message="指定文档快照不可用")
-    if doc_id and version_id and active.get(doc_id, (None,))[0] != version_id:
-        return actual, {}
-    visible = {
-        doc.doc_id: doc
-        for doc in session.scalars(
-            select(ZoneADocument).where(
-                ZoneADocument.project_id == project_id,
-                ZoneADocument.doc_id.in_(ids & active.keys()),
-                ZoneADocument.is_deprecated.is_(False),
-                ZoneADocument.published_version_id.is_not(None),
-            )
-        )
-    }
-    if doc_id and doc_id not in visible:
-        return ("a_snap_empty" if version_id and not snapshot_ref else actual), {}
-    # Prove the reverse target before reading any other material on its page.
-    result = {}
-    for key in sorted(visible, key=lambda item: item != doc_id):
-        doc = visible[key]
-        version, digest = active[doc.doc_id]
-        try:
-            verified_payload(session, project_id, doc.doc_id, version, digest)
-        except AppError as exc:
-            if doc.doc_id == doc_id:
-                raise AppError(
-                    status_code=409,
-                    code="SCENARIO_SOURCE_UNAVAILABLE",
-                    message="指定版本的原文暂时不可用",
-                ) from exc
-            continue
-        result[doc.doc_id] = (doc.filename, version)
-    return actual, result
+    return actual

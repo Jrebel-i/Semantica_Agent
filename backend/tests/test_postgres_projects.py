@@ -125,7 +125,9 @@ def _sandbox(tmp_path_factory):
             db.exec_driver_sql(
                 Path(__file__).parents[2].joinpath("deploy/postgres/search-grants.sql").read_text()
             )
-        settings = Settings(app_env="test", database_url=url("semantica_runtime"))
+        settings = Settings(
+            app_env="test", database_url=url("semantica_runtime"), zone_c_git_root=root / "git"
+        )
         headers, user, uid = _setup_admin_and_member(settings)
         with TestClient(create_app(settings), headers=headers) as client:
             yield client, admin, url, user, uid

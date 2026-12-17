@@ -57,23 +57,33 @@ export interface FormEditBuffer {
   description: string;
 }
 
-export function getStructuredPrimaryFields(doc: Record<string, unknown>): {
-  bucketKey: 'concepts' | 'datasets' | 'metrics' | null;
-  displayName: string;
-  description: string;
-} {
-  for (const key of ['concepts', 'datasets', 'metrics'] as const) {
-    const arr = doc[key];
-    if (Array.isArray(arr) && arr.length > 0 && typeof arr[0] === 'object' && arr[0] !== null) {
-      const first = arr[0] as Record<string, unknown>;
-      return {
-        bucketKey: key,
-        displayName: typeof first.display_name === 'string' ? first.display_name : '',
-        description: typeof first.description === 'string' ? first.description : '',
-      };
-    }
+function record(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown> : undefined;
+}
+
+function first(value: unknown) {
+  return Array.isArray(value) ? record(value[0]) : undefined;
+}
+
+function firstDatasetMetric(datasets: unknown) {
+  if (!Array.isArray(datasets)) return undefined;
+  for (const item of datasets) {
+    const metric = first(record(item)?.metrics);
+    if (metric) return metric;
   }
-  return { bucketKey: null, displayName: '', description: '' };
+  return undefined;
+}
+
+export function getStructuredPrimaryFields(doc: Record<string, unknown>) {
+  const concept = first(doc.ontology);
+  const entry = concept ?? firstDatasetMetric(doc.datasets) ?? first(doc.metrics);
+  const labels = concept ? record(record(concept.annotations)?.semantica) : entry;
+  return {
+    entry, labels,
+    displayName: typeof labels?.display_name === 'string' ? labels.display_name : '',
+    description: typeof entry?.description === 'string' ? entry.description : '',
+  };
 }
 
 export function detectBlockingGate(detail: DistillationProposalDetail): {
@@ -272,12 +282,6 @@ export function OverviewTab({
             {activeView.evidence_sha256 ? `${activeView.evidence_sha256.slice(0, 20)}…` : '待补全'}
           </span>
         </div>
-        {activeView.legacy_source_manifest_sha256 && (
-          <div className="sm:col-span-2 text-[11px] text-[var(--muted)]">
-            旧导入计划来源摘要（仅追溯）：{' '}
-            <span className="font-mono">{activeView.legacy_source_manifest_sha256}</span>
-          </div>
-        )}
       </div>
 
       {detail.affected_metrics.length > 0 && (
@@ -460,7 +464,7 @@ export function FilesDiffTab({
   const activeForm = activeFile ? formBuffers[activeFile.file_path] : undefined;
   const fallbackFields = activeFile
     ? getStructuredPrimaryFields(activeFile.structured_doc)
-    : { bucketKey: null, displayName: '', description: '' };
+    : getStructuredPrimaryFields({});
 
   return (
     <div data-testid="distill-draft-editor" className="space-y-2.5">
@@ -497,7 +501,7 @@ export function FilesDiffTab({
           <button
             type="button"
             data-testid="btn-mode-form"
-            disabled={activeFile?.layer==='knowledge'}
+            disabled={!fallbackFields.labels}
             onClick={() => onChangeEditMode('form')}
             className={`rounded-md px-2 py-1 ${
               editMode === 'form' ? 'bg-[var(--tint)] font-semibold' : ''
@@ -518,7 +522,7 @@ export function FilesDiffTab({
             <span>content_sha={activeFile.content_sha256.slice(0, 12)}…</span>
           </div>
 
-          {editMode === 'yaml' || activeFile.layer==='knowledge' ? (
+          {editMode === 'yaml' || !fallbackFields.labels ? (
             <textarea
               data-testid="textarea-distill-yaml"
               rows={9}

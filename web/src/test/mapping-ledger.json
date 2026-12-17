@@ -1,41 +1,1814 @@
 {
   "project_id": "proj_air",
-  "commit_sha": "5ecc27a5b3562a444cd92d6df70671656db9383c",
+  "commit_sha": "b4952757c7b46eef91846c8b6c77a4f3ce9db6bf",
   "batch_id": "b2",
   "read_only": false,
-  "impact_refs": [],
   "items": [
-    {"ref": "mapping:air__warehouse", "kind": "mapping", "name": "mapping:air__warehouse", "file_path": "mappings/air.mapping.yaml", "yaml_content": "layer: mapping\ntemplate_version: 1\nref: mapping:air__warehouse\napproval_policy: manual_required\ndatasets:\n- name: sales\n  table_ref: hive.air_dw.dws_air_ticket_sales_1d\n  grain:\n  - day_num\n  - plating_carrier\n  - main_carrier\n  - os_type\n  fields:\n    day_num:\n      column: day_num\n      extended_metadata:\n        default_time_granularity: day\n    plating_carrier:\n      column: plating_carrier\n    main_carrier:\n      column: main_carrier\n    os_type:\n      column: os_type\n    net_amount:\n      column: net_sales_amt\n    issued:\n      column: issue_ticket_cnt\n    refunded:\n      column: refund_ticket_cnt\n- name: tickets\n  table_ref: hive.air_dw.dwd_air_order_issue_di\n  grain:\n  - order_id\n  - ticket_no\n  fields:\n    order_id:\n      column: order_id\n      extended_metadata:\n        default_aggregation: none\n    ticket_no:\n      column: ticket_no\n    terminal_id:\n      column: terminal_id\n      extended_metadata:\n        default_aggregation: none\n    day_num:\n      column: day_num\n- name: terminals\n  table_ref: hive.air_dw.dim_client_terminal\n  grain:\n  - day_num\n  - terminal_id\n  fields:\n    day_num:\n      column: day_num\n    terminal_id:\n      column: terminal_id\n    os:\n      column: os_platform_code\nconcept_mappings:\n- ref: binding:air__sales_android\n  concept_ref: concept:channel__android_native_client\n  dataset: sales\n  field: os_type\n  filter_predicate: os_type = 'android'\n- ref: binding:air__sales_plating\n  concept_ref: concept:air__plating_carrier\n  dataset: sales\n  field: plating_carrier\n  composite_keys:\n  - plating_carrier\n- ref: binding:air__sales_main\n  concept_ref: concept:air__main_carrier\n  dataset: sales\n  field: main_carrier\n  composite_keys:\n  - main_carrier\n- ref: binding:air__terminal_android\n  concept_ref: concept:channel__android_native_client\n  dataset: terminals\n  field: os\n  filter_predicate: os = 'android'\njoins:\n- ref: join:air__ticket_terminal\n  from: tickets\n  to: terminals\n  join_keys:\n  - from: terminal_id\n    to: terminal_id\n  partition_alignment:\n    from: day_num\n    to: day_num\n  cardinality: ManyToOne\n  is_default_join: true\n", "payload": {"layer": "mapping", "template_version": 1, "ref": "mapping:air__warehouse", "approval_policy": "manual_required", "datasets": [{"name": "sales", "table_ref": "hive.air_dw.dws_air_ticket_sales_1d", "grain": ["day_num", "plating_carrier", "main_carrier", "os_type"], "fields": {"day_num": {"column": "day_num", "extended_metadata": {"default_time_granularity": "day"}}, "plating_carrier": {"column": "plating_carrier"}, "main_carrier": {"column": "main_carrier"}, "os_type": {"column": "os_type"}, "net_amount": {"column": "net_sales_amt"}, "issued": {"column": "issue_ticket_cnt"}, "refunded": {"column": "refund_ticket_cnt"}}}, {"name": "tickets", "table_ref": "hive.air_dw.dwd_air_order_issue_di", "grain": ["order_id", "ticket_no"], "fields": {"order_id": {"column": "order_id", "extended_metadata": {"default_aggregation": "none"}}, "ticket_no": {"column": "ticket_no"}, "terminal_id": {"column": "terminal_id", "extended_metadata": {"default_aggregation": "none"}}, "day_num": {"column": "day_num"}}}, {"name": "terminals", "table_ref": "hive.air_dw.dim_client_terminal", "grain": ["day_num", "terminal_id"], "fields": {"day_num": {"column": "day_num"}, "terminal_id": {"column": "terminal_id"}, "os": {"column": "os_platform_code"}}}], "concept_mappings": [{"ref": "binding:air__sales_android", "concept_ref": "concept:channel__android_native_client", "dataset": "sales", "field": "os_type", "filter_predicate": "os_type = 'android'"}, {"ref": "binding:air__sales_plating", "concept_ref": "concept:air__plating_carrier", "dataset": "sales", "field": "plating_carrier", "composite_keys": ["plating_carrier"]}, {"ref": "binding:air__sales_main", "concept_ref": "concept:air__main_carrier", "dataset": "sales", "field": "main_carrier", "composite_keys": ["main_carrier"]}, {"ref": "binding:air__terminal_android", "concept_ref": "concept:channel__android_native_client", "dataset": "terminals", "field": "os", "filter_predicate": "os = 'android'"}], "joins": [{"ref": "join:air__ticket_terminal", "from": "tickets", "to": "terminals", "join_keys": [{"from": "terminal_id", "to": "terminal_id"}], "partition_alignment": {"from": "day_num", "to": "day_num"}, "cardinality": "ManyToOne", "is_default_join": true}]}, "dataset": null, "field": null, "table_ref": null, "column": null, "columns": [], "status": "valid", "sql_eligible": false, "issues": [], "sources": [], "reverse_refs": ["binding:air__sales_android", "binding:air__sales_main", "binding:air__sales_plating", "binding:air__terminal_android", "dataset:sales", "dataset:terminals", "dataset:tickets", "join:air__ticket_terminal"], "affected_metrics": ["metric:air__net_sales_amt", "metric:air__net_ticket_cnt", "metric:air__raw_issue_ticket_cnt", "metric:air__refund_ticket_cnt", "metric:air__refund_ticket_ratio"], "schema_core_hash": null},
-    {"ref": "dataset:sales", "kind": "dataset", "name": "sales", "file_path": "mappings/air.mapping.yaml", "yaml_content": "name: sales\ntable_ref: hive.air_dw.dws_air_ticket_sales_1d\ngrain:\n- day_num\n- plating_carrier\n- main_carrier\n- os_type\nfields:\n  day_num:\n    column: day_num\n    extended_metadata:\n      default_time_granularity: day\n  plating_carrier:\n    column: plating_carrier\n  main_carrier:\n    column: main_carrier\n  os_type:\n    column: os_type\n  net_amount:\n    column: net_sales_amt\n  issued:\n    column: issue_ticket_cnt\n  refunded:\n    column: refund_ticket_cnt\n", "payload": {"name": "sales", "table_ref": "hive.air_dw.dws_air_ticket_sales_1d", "grain": ["day_num", "plating_carrier", "main_carrier", "os_type"], "fields": {"day_num": {"column": "day_num", "extended_metadata": {"default_time_granularity": "day"}}, "plating_carrier": {"column": "plating_carrier"}, "main_carrier": {"column": "main_carrier"}, "os_type": {"column": "os_type"}, "net_amount": {"column": "net_sales_amt"}, "issued": {"column": "issue_ticket_cnt"}, "refunded": {"column": "refund_ticket_cnt"}}}, "dataset": "sales", "field": null, "table_ref": "hive.air_dw.dws_air_ticket_sales_1d", "column": null, "columns": ["plating_carrier", "main_carrier", "os_type", "net_sales_amt", "issue_ticket_cnt", "refund_ticket_num", "day_num"], "status": "valid", "sql_eligible": true, "issues": [], "sources": ["mapping:air__warehouse"], "reverse_refs": ["binding:air__sales_android", "binding:air__sales_main", "binding:air__sales_plating", "field:sales.day_num", "field:sales.issued", "field:sales.main_carrier", "field:sales.net_amount", "field:sales.os_type", "field:sales.plating_carrier", "field:sales.refunded", "metric:air__net_sales_amt", "metric:air__net_ticket_cnt", "metric:air__raw_issue_ticket_cnt", "metric:air__refund_ticket_cnt"], "affected_metrics": ["metric:air__net_sales_amt", "metric:air__net_ticket_cnt", "metric:air__raw_issue_ticket_cnt", "metric:air__refund_ticket_cnt", "metric:air__refund_ticket_ratio"], "schema_core_hash": "15e684c1b010e6626b2cd06634c15fdf6efcbb69990dd7450c420bdef52b4207"},
-    {"ref": "field:sales.day_num", "kind": "field", "name": "field:sales.day_num", "file_path": "mappings/air.mapping.yaml", "yaml_content": "column: day_num\nextended_metadata:\n  default_time_granularity: day\n", "payload": {"column": "day_num", "extended_metadata": {"default_time_granularity": "day"}}, "dataset": "sales", "field": "day_num", "table_ref": "hive.air_dw.dws_air_ticket_sales_1d", "column": "day_num", "columns": ["plating_carrier", "main_carrier", "os_type", "net_sales_amt", "issue_ticket_cnt", "refund_ticket_num", "day_num"], "status": "valid", "sql_eligible": true, "issues": [], "sources": ["dataset:sales"], "reverse_refs": ["metric:air__net_sales_amt", "metric:air__net_ticket_cnt", "metric:air__raw_issue_ticket_cnt", "metric:air__refund_ticket_cnt"], "affected_metrics": ["metric:air__net_sales_amt", "metric:air__net_ticket_cnt", "metric:air__raw_issue_ticket_cnt", "metric:air__refund_ticket_cnt", "metric:air__refund_ticket_ratio"], "schema_core_hash": "15e684c1b010e6626b2cd06634c15fdf6efcbb69990dd7450c420bdef52b4207"},
-    {"ref": "field:sales.plating_carrier", "kind": "field", "name": "field:sales.plating_carrier", "file_path": "mappings/air.mapping.yaml", "yaml_content": "column: plating_carrier\n", "payload": {"column": "plating_carrier"}, "dataset": "sales", "field": "plating_carrier", "table_ref": "hive.air_dw.dws_air_ticket_sales_1d", "column": "plating_carrier", "columns": ["plating_carrier", "main_carrier", "os_type", "net_sales_amt", "issue_ticket_cnt", "refund_ticket_num", "day_num"], "status": "valid", "sql_eligible": true, "issues": [], "sources": ["dataset:sales"], "reverse_refs": ["binding:air__sales_plating"], "affected_metrics": ["metric:air__net_sales_amt", "metric:air__net_ticket_cnt", "metric:air__raw_issue_ticket_cnt", "metric:air__refund_ticket_cnt", "metric:air__refund_ticket_ratio"], "schema_core_hash": "15e684c1b010e6626b2cd06634c15fdf6efcbb69990dd7450c420bdef52b4207"},
-    {"ref": "field:sales.main_carrier", "kind": "field", "name": "field:sales.main_carrier", "file_path": "mappings/air.mapping.yaml", "yaml_content": "column: main_carrier\n", "payload": {"column": "main_carrier"}, "dataset": "sales", "field": "main_carrier", "table_ref": "hive.air_dw.dws_air_ticket_sales_1d", "column": "main_carrier", "columns": ["plating_carrier", "main_carrier", "os_type", "net_sales_amt", "issue_ticket_cnt", "refund_ticket_num", "day_num"], "status": "valid", "sql_eligible": true, "issues": [], "sources": ["dataset:sales"], "reverse_refs": ["binding:air__sales_main"], "affected_metrics": ["metric:air__net_sales_amt", "metric:air__net_ticket_cnt", "metric:air__raw_issue_ticket_cnt", "metric:air__refund_ticket_cnt", "metric:air__refund_ticket_ratio"], "schema_core_hash": "15e684c1b010e6626b2cd06634c15fdf6efcbb69990dd7450c420bdef52b4207"},
-    {"ref": "field:sales.os_type", "kind": "field", "name": "field:sales.os_type", "file_path": "mappings/air.mapping.yaml", "yaml_content": "column: os_type\n", "payload": {"column": "os_type"}, "dataset": "sales", "field": "os_type", "table_ref": "hive.air_dw.dws_air_ticket_sales_1d", "column": "os_type", "columns": ["plating_carrier", "main_carrier", "os_type", "net_sales_amt", "issue_ticket_cnt", "refund_ticket_num", "day_num"], "status": "valid", "sql_eligible": true, "issues": [], "sources": ["dataset:sales"], "reverse_refs": ["binding:air__sales_android"], "affected_metrics": ["metric:air__net_sales_amt", "metric:air__net_ticket_cnt"], "schema_core_hash": "15e684c1b010e6626b2cd06634c15fdf6efcbb69990dd7450c420bdef52b4207"},
-    {"ref": "field:sales.net_amount", "kind": "field", "name": "field:sales.net_amount", "file_path": "mappings/air.mapping.yaml", "yaml_content": "column: net_sales_amt\n", "payload": {"column": "net_sales_amt"}, "dataset": "sales", "field": "net_amount", "table_ref": "hive.air_dw.dws_air_ticket_sales_1d", "column": "net_sales_amt", "columns": ["plating_carrier", "main_carrier", "os_type", "net_sales_amt", "issue_ticket_cnt", "refund_ticket_num", "day_num"], "status": "valid", "sql_eligible": true, "issues": [], "sources": ["dataset:sales"], "reverse_refs": ["metric:air__net_sales_amt"], "affected_metrics": ["metric:air__net_sales_amt"], "schema_core_hash": "15e684c1b010e6626b2cd06634c15fdf6efcbb69990dd7450c420bdef52b4207"},
-    {"ref": "field:sales.issued", "kind": "field", "name": "field:sales.issued", "file_path": "mappings/air.mapping.yaml", "yaml_content": "column: issue_ticket_cnt\n", "payload": {"column": "issue_ticket_cnt"}, "dataset": "sales", "field": "issued", "table_ref": "hive.air_dw.dws_air_ticket_sales_1d", "column": "issue_ticket_cnt", "columns": ["plating_carrier", "main_carrier", "os_type", "net_sales_amt", "issue_ticket_cnt", "refund_ticket_num", "day_num"], "status": "valid", "sql_eligible": true, "issues": [], "sources": ["dataset:sales"], "reverse_refs": ["metric:air__net_ticket_cnt", "metric:air__raw_issue_ticket_cnt"], "affected_metrics": ["metric:air__net_ticket_cnt", "metric:air__raw_issue_ticket_cnt", "metric:air__refund_ticket_ratio"], "schema_core_hash": "15e684c1b010e6626b2cd06634c15fdf6efcbb69990dd7450c420bdef52b4207"},
-    {"ref": "field:sales.refunded", "kind": "field", "name": "field:sales.refunded", "file_path": "mappings/air.mapping.yaml", "yaml_content": "column: refund_ticket_cnt\n", "payload": {"column": "refund_ticket_cnt"}, "dataset": "sales", "field": "refunded", "table_ref": "hive.air_dw.dws_air_ticket_sales_1d", "column": "refund_ticket_cnt", "columns": ["plating_carrier", "main_carrier", "os_type", "net_sales_amt", "issue_ticket_cnt", "refund_ticket_num", "day_num"], "status": "dangling", "sql_eligible": false, "issues": ["B1 未找到原物理列，请核对映射"], "sources": ["dataset:sales"], "reverse_refs": ["metric:air__net_ticket_cnt", "metric:air__refund_ticket_cnt"], "affected_metrics": ["metric:air__net_ticket_cnt", "metric:air__refund_ticket_cnt", "metric:air__refund_ticket_ratio"], "schema_core_hash": "15e684c1b010e6626b2cd06634c15fdf6efcbb69990dd7450c420bdef52b4207"},
-    {"ref": "dataset:tickets", "kind": "dataset", "name": "tickets", "file_path": "mappings/air.mapping.yaml", "yaml_content": "name: tickets\ntable_ref: hive.air_dw.dwd_air_order_issue_di\ngrain:\n- order_id\n- ticket_no\nfields:\n  order_id:\n    column: order_id\n    extended_metadata:\n      default_aggregation: none\n  ticket_no:\n    column: ticket_no\n  terminal_id:\n    column: terminal_id\n    extended_metadata:\n      default_aggregation: none\n  day_num:\n    column: day_num\n", "payload": {"name": "tickets", "table_ref": "hive.air_dw.dwd_air_order_issue_di", "grain": ["order_id", "ticket_no"], "fields": {"order_id": {"column": "order_id", "extended_metadata": {"default_aggregation": "none"}}, "ticket_no": {"column": "ticket_no"}, "terminal_id": {"column": "terminal_id", "extended_metadata": {"default_aggregation": "none"}}, "day_num": {"column": "day_num"}}}, "dataset": "tickets", "field": null, "table_ref": "hive.air_dw.dwd_air_order_issue_di", "column": null, "columns": ["order_id", "ticket_no", "terminal_id", "day_num"], "status": "valid", "sql_eligible": true, "issues": [], "sources": ["mapping:air__warehouse"], "reverse_refs": ["field:tickets.day_num", "field:tickets.order_id", "field:tickets.terminal_id", "field:tickets.ticket_no", "join:air__ticket_terminal"], "affected_metrics": [], "schema_core_hash": "2511353b4e862f09ff2da57d5c8f6417b97d22490305e7b65eaec6f77274f55c"},
-    {"ref": "field:tickets.order_id", "kind": "field", "name": "field:tickets.order_id", "file_path": "mappings/air.mapping.yaml", "yaml_content": "column: order_id\nextended_metadata:\n  default_aggregation: none\n", "payload": {"column": "order_id", "extended_metadata": {"default_aggregation": "none"}}, "dataset": "tickets", "field": "order_id", "table_ref": "hive.air_dw.dwd_air_order_issue_di", "column": "order_id", "columns": ["order_id", "ticket_no", "terminal_id", "day_num"], "status": "valid", "sql_eligible": true, "issues": [], "sources": ["dataset:tickets"], "reverse_refs": [], "affected_metrics": [], "schema_core_hash": "2511353b4e862f09ff2da57d5c8f6417b97d22490305e7b65eaec6f77274f55c"},
-    {"ref": "field:tickets.ticket_no", "kind": "field", "name": "field:tickets.ticket_no", "file_path": "mappings/air.mapping.yaml", "yaml_content": "column: ticket_no\n", "payload": {"column": "ticket_no"}, "dataset": "tickets", "field": "ticket_no", "table_ref": "hive.air_dw.dwd_air_order_issue_di", "column": "ticket_no", "columns": ["order_id", "ticket_no", "terminal_id", "day_num"], "status": "valid", "sql_eligible": true, "issues": [], "sources": ["dataset:tickets"], "reverse_refs": [], "affected_metrics": [], "schema_core_hash": "2511353b4e862f09ff2da57d5c8f6417b97d22490305e7b65eaec6f77274f55c"},
-    {"ref": "field:tickets.terminal_id", "kind": "field", "name": "field:tickets.terminal_id", "file_path": "mappings/air.mapping.yaml", "yaml_content": "column: terminal_id\nextended_metadata:\n  default_aggregation: none\n", "payload": {"column": "terminal_id", "extended_metadata": {"default_aggregation": "none"}}, "dataset": "tickets", "field": "terminal_id", "table_ref": "hive.air_dw.dwd_air_order_issue_di", "column": "terminal_id", "columns": ["order_id", "ticket_no", "terminal_id", "day_num"], "status": "valid", "sql_eligible": true, "issues": [], "sources": ["dataset:tickets"], "reverse_refs": ["join:air__ticket_terminal"], "affected_metrics": [], "schema_core_hash": "2511353b4e862f09ff2da57d5c8f6417b97d22490305e7b65eaec6f77274f55c"},
-    {"ref": "field:tickets.day_num", "kind": "field", "name": "field:tickets.day_num", "file_path": "mappings/air.mapping.yaml", "yaml_content": "column: day_num\n", "payload": {"column": "day_num"}, "dataset": "tickets", "field": "day_num", "table_ref": "hive.air_dw.dwd_air_order_issue_di", "column": "day_num", "columns": ["order_id", "ticket_no", "terminal_id", "day_num"], "status": "valid", "sql_eligible": true, "issues": [], "sources": ["dataset:tickets"], "reverse_refs": ["join:air__ticket_terminal"], "affected_metrics": [], "schema_core_hash": "2511353b4e862f09ff2da57d5c8f6417b97d22490305e7b65eaec6f77274f55c"},
-    {"ref": "dataset:terminals", "kind": "dataset", "name": "terminals", "file_path": "mappings/air.mapping.yaml", "yaml_content": "name: terminals\ntable_ref: hive.air_dw.dim_client_terminal\ngrain:\n- day_num\n- terminal_id\nfields:\n  day_num:\n    column: day_num\n  terminal_id:\n    column: terminal_id\n  os:\n    column: os_platform_code\n", "payload": {"name": "terminals", "table_ref": "hive.air_dw.dim_client_terminal", "grain": ["day_num", "terminal_id"], "fields": {"day_num": {"column": "day_num"}, "terminal_id": {"column": "terminal_id"}, "os": {"column": "os_platform_code"}}}, "dataset": "terminals", "field": null, "table_ref": "hive.air_dw.dim_client_terminal", "column": null, "columns": ["terminal_id", "os_platform_code", "day_num"], "status": "valid", "sql_eligible": true, "issues": [], "sources": ["mapping:air__warehouse"], "reverse_refs": ["binding:air__terminal_android", "field:terminals.day_num", "field:terminals.os", "field:terminals.terminal_id", "join:air__ticket_terminal"], "affected_metrics": [], "schema_core_hash": "495c48e8ac999d4acdf6f0ed1604f39feb1544f089819a365113ebdaa28727e3"},
-    {"ref": "field:terminals.day_num", "kind": "field", "name": "field:terminals.day_num", "file_path": "mappings/air.mapping.yaml", "yaml_content": "column: day_num\n", "payload": {"column": "day_num"}, "dataset": "terminals", "field": "day_num", "table_ref": "hive.air_dw.dim_client_terminal", "column": "day_num", "columns": ["terminal_id", "os_platform_code", "day_num"], "status": "valid", "sql_eligible": true, "issues": [], "sources": ["dataset:terminals"], "reverse_refs": ["join:air__ticket_terminal"], "affected_metrics": [], "schema_core_hash": "495c48e8ac999d4acdf6f0ed1604f39feb1544f089819a365113ebdaa28727e3"},
-    {"ref": "field:terminals.terminal_id", "kind": "field", "name": "field:terminals.terminal_id", "file_path": "mappings/air.mapping.yaml", "yaml_content": "column: terminal_id\n", "payload": {"column": "terminal_id"}, "dataset": "terminals", "field": "terminal_id", "table_ref": "hive.air_dw.dim_client_terminal", "column": "terminal_id", "columns": ["terminal_id", "os_platform_code", "day_num"], "status": "valid", "sql_eligible": true, "issues": [], "sources": ["dataset:terminals"], "reverse_refs": ["join:air__ticket_terminal"], "affected_metrics": [], "schema_core_hash": "495c48e8ac999d4acdf6f0ed1604f39feb1544f089819a365113ebdaa28727e3"},
-    {"ref": "field:terminals.os", "kind": "field", "name": "field:terminals.os", "file_path": "mappings/air.mapping.yaml", "yaml_content": "column: os_platform_code\n", "payload": {"column": "os_platform_code"}, "dataset": "terminals", "field": "os", "table_ref": "hive.air_dw.dim_client_terminal", "column": "os_platform_code", "columns": ["terminal_id", "os_platform_code", "day_num"], "status": "valid", "sql_eligible": true, "issues": [], "sources": ["dataset:terminals"], "reverse_refs": ["binding:air__terminal_android"], "affected_metrics": [], "schema_core_hash": "495c48e8ac999d4acdf6f0ed1604f39feb1544f089819a365113ebdaa28727e3"},
-    {"ref": "binding:air__sales_android", "kind": "binding", "name": "binding:air__sales_android", "file_path": "mappings/air.mapping.yaml", "yaml_content": "ref: binding:air__sales_android\nconcept_ref: concept:channel__android_native_client\ndataset: sales\nfield: os_type\nfilter_predicate: os_type = 'android'\n", "payload": {"ref": "binding:air__sales_android", "concept_ref": "concept:channel__android_native_client", "dataset": "sales", "field": "os_type", "filter_predicate": "os_type = 'android'"}, "dataset": "sales", "field": "os_type", "table_ref": "hive.air_dw.dws_air_ticket_sales_1d", "column": "os_type", "columns": [], "status": "valid", "sql_eligible": true, "issues": [], "sources": ["concept:channel__android_native_client", "dataset:sales", "field:sales.os_type", "mapping:air__warehouse"], "reverse_refs": ["metric:air__net_sales_amt", "metric:air__net_ticket_cnt"], "affected_metrics": ["metric:air__net_sales_amt", "metric:air__net_ticket_cnt"], "schema_core_hash": "15e684c1b010e6626b2cd06634c15fdf6efcbb69990dd7450c420bdef52b4207"},
-    {"ref": "binding:air__sales_plating", "kind": "binding", "name": "binding:air__sales_plating", "file_path": "mappings/air.mapping.yaml", "yaml_content": "ref: binding:air__sales_plating\nconcept_ref: concept:air__plating_carrier\ndataset: sales\nfield: plating_carrier\ncomposite_keys:\n- plating_carrier\n", "payload": {"ref": "binding:air__sales_plating", "concept_ref": "concept:air__plating_carrier", "dataset": "sales", "field": "plating_carrier", "composite_keys": ["plating_carrier"]}, "dataset": "sales", "field": "plating_carrier", "table_ref": "hive.air_dw.dws_air_ticket_sales_1d", "column": "plating_carrier", "columns": [], "status": "valid", "sql_eligible": true, "issues": [], "sources": ["concept:air__plating_carrier", "dataset:sales", "field:sales.plating_carrier", "mapping:air__warehouse"], "reverse_refs": ["metric:air__net_sales_amt", "metric:air__net_ticket_cnt", "metric:air__raw_issue_ticket_cnt", "metric:air__refund_ticket_cnt"], "affected_metrics": ["metric:air__net_sales_amt", "metric:air__net_ticket_cnt", "metric:air__raw_issue_ticket_cnt", "metric:air__refund_ticket_cnt", "metric:air__refund_ticket_ratio"], "schema_core_hash": "15e684c1b010e6626b2cd06634c15fdf6efcbb69990dd7450c420bdef52b4207"},
-    {"ref": "binding:air__sales_main", "kind": "binding", "name": "binding:air__sales_main", "file_path": "mappings/air.mapping.yaml", "yaml_content": "ref: binding:air__sales_main\nconcept_ref: concept:air__main_carrier\ndataset: sales\nfield: main_carrier\ncomposite_keys:\n- main_carrier\n", "payload": {"ref": "binding:air__sales_main", "concept_ref": "concept:air__main_carrier", "dataset": "sales", "field": "main_carrier", "composite_keys": ["main_carrier"]}, "dataset": "sales", "field": "main_carrier", "table_ref": "hive.air_dw.dws_air_ticket_sales_1d", "column": "main_carrier", "columns": [], "status": "valid", "sql_eligible": true, "issues": [], "sources": ["concept:air__main_carrier", "dataset:sales", "field:sales.main_carrier", "mapping:air__warehouse"], "reverse_refs": ["metric:air__net_sales_amt", "metric:air__net_ticket_cnt", "metric:air__raw_issue_ticket_cnt", "metric:air__refund_ticket_cnt"], "affected_metrics": ["metric:air__net_sales_amt", "metric:air__net_ticket_cnt", "metric:air__raw_issue_ticket_cnt", "metric:air__refund_ticket_cnt", "metric:air__refund_ticket_ratio"], "schema_core_hash": "15e684c1b010e6626b2cd06634c15fdf6efcbb69990dd7450c420bdef52b4207"},
-    {"ref": "binding:air__terminal_android", "kind": "binding", "name": "binding:air__terminal_android", "file_path": "mappings/air.mapping.yaml", "yaml_content": "ref: binding:air__terminal_android\nconcept_ref: concept:channel__android_native_client\ndataset: terminals\nfield: os\nfilter_predicate: os = 'android'\n", "payload": {"ref": "binding:air__terminal_android", "concept_ref": "concept:channel__android_native_client", "dataset": "terminals", "field": "os", "filter_predicate": "os = 'android'"}, "dataset": "terminals", "field": "os", "table_ref": "hive.air_dw.dim_client_terminal", "column": "os_platform_code", "columns": [], "status": "valid", "sql_eligible": true, "issues": [], "sources": ["concept:channel__android_native_client", "dataset:terminals", "field:terminals.os", "mapping:air__warehouse"], "reverse_refs": [], "affected_metrics": [], "schema_core_hash": "495c48e8ac999d4acdf6f0ed1604f39feb1544f089819a365113ebdaa28727e3"},
-    {"ref": "join:air__ticket_terminal", "kind": "join", "name": "join:air__ticket_terminal", "file_path": "mappings/air.mapping.yaml", "yaml_content": "ref: join:air__ticket_terminal\nfrom: tickets\nto: terminals\njoin_keys:\n- from: terminal_id\n  to: terminal_id\npartition_alignment:\n  from: day_num\n  to: day_num\ncardinality: ManyToOne\nis_default_join: true\n", "payload": {"ref": "join:air__ticket_terminal", "from": "tickets", "to": "terminals", "join_keys": [{"from": "terminal_id", "to": "terminal_id"}], "partition_alignment": {"from": "day_num", "to": "day_num"}, "cardinality": "ManyToOne", "is_default_join": true}, "dataset": null, "field": null, "table_ref": null, "column": null, "columns": [], "status": "unverified", "sql_eligible": false, "issues": ["B1 缺少右侧关联键唯一性证明，待核验"], "sources": ["dataset:terminals", "dataset:tickets", "field:terminals.day_num", "field:terminals.terminal_id", "field:tickets.day_num", "field:tickets.terminal_id", "mapping:air__warehouse"], "reverse_refs": [], "affected_metrics": [], "schema_core_hash": null},
-    {"ref": "concept:air__carrier_code", "kind": "concept", "name": "航司二字码", "file_path": "ontology/air.yaml", "yaml_content": "ref: concept:air__carrier_code\nconcept_type: ValueType\ndisplay_name: 航司二字码\ndescription: 业务中用于识别航空公司的两位大写字母或数字编码。\nextends: String\nrequires:\n  pattern: ^[A-Z0-9]{2}$\norigin: manual\n", "payload": {"ref": "concept:air__carrier_code", "concept_type": "ValueType", "display_name": "航司二字码", "description": "业务中用于识别航空公司的两位大写字母或数字编码。", "extends": "String", "requires": {"pattern": "^[A-Z0-9]{2}$"}, "origin": "manual"}, "dataset": null, "field": null, "table_ref": null, "column": null, "columns": [], "status": "unbound", "sql_eligible": false, "issues": [], "sources": [], "reverse_refs": ["concept:air__main_carrier", "concept:air__plating_carrier"], "affected_metrics": ["metric:air__net_sales_amt", "metric:air__net_ticket_cnt", "metric:air__raw_issue_ticket_cnt", "metric:air__refund_ticket_cnt", "metric:air__refund_ticket_ratio"], "schema_core_hash": null},
-    {"ref": "concept:air__plating_carrier", "kind": "concept", "name": "出票承运人", "file_path": "ontology/air.yaml", "yaml_content": "ref: concept:air__plating_carrier\nconcept_type: EntityType\ndisplay_name: 出票承运人\ndescription: 按票证签发方归集销售与结算，代码共享时仍按签发航司统计。\nidentify_by:\n- carrier_code\nrelations:\n- name: carrier_code\n  type: identified-by\n  target: concept:air__carrier_code\n  verbalizes: 出票承运人由航司二字码标识。\n- name: alternative\n  type: mutually-exclusive\n  target: concept:air__main_carrier\n  verbalizes: 同一次归属统计只能选择一种承运人口径。\nai_context:\n  instructions: 未指定承运人口径时询问用户。\n  synonyms:\n  - 票证航司\n  - 结算航司\n  examples:\n  - 上月按出票承运人统计净销售额\nboundary_notes:\n- 不用于衡量实际执飞运力\norigin: migration\nevidence_refs:\n- example:air/carrier#issuance\n", "payload": {"ref": "concept:air__plating_carrier", "concept_type": "EntityType", "display_name": "出票承运人", "description": "按票证签发方归集销售与结算，代码共享时仍按签发航司统计。", "identify_by": ["carrier_code"], "relations": [{"name": "carrier_code", "type": "identified-by", "target": "concept:air__carrier_code", "verbalizes": "出票承运人由航司二字码标识。"}, {"name": "alternative", "type": "mutually-exclusive", "target": "concept:air__main_carrier", "verbalizes": "同一次归属统计只能选择一种承运人口径。"}], "ai_context": {"instructions": "未指定承运人口径时询问用户。", "synonyms": ["票证航司", "结算航司"], "examples": ["上月按出票承运人统计净销售额"]}, "boundary_notes": ["不用于衡量实际执飞运力"], "origin": "migration", "evidence_refs": ["example:air/carrier#issuance"]}, "dataset": null, "field": null, "table_ref": null, "column": null, "columns": [], "status": "valid", "sql_eligible": true, "issues": [], "sources": ["concept:air__carrier_code", "concept:air__main_carrier"], "reverse_refs": ["binding:air__sales_plating", "metric:air__net_sales_amt", "metric:air__net_ticket_cnt", "metric:air__raw_issue_ticket_cnt", "metric:air__refund_ticket_cnt", "metric:air__refund_ticket_ratio"], "affected_metrics": ["metric:air__net_sales_amt", "metric:air__net_ticket_cnt", "metric:air__raw_issue_ticket_cnt", "metric:air__refund_ticket_cnt", "metric:air__refund_ticket_ratio"], "schema_core_hash": null},
-    {"ref": "concept:air__main_carrier", "kind": "concept", "name": "主飞承运人", "file_path": "ontology/air.yaml", "yaml_content": "ref: concept:air__main_carrier\nconcept_type: EntityType\ndisplay_name: 主飞承运人\ndescription: 按实际执飞航司统计运营表现，不用于票证结算归属。\nidentify_by:\n- carrier_code\nrelations:\n- name: carrier_code\n  type: identified-by\n  target: concept:air__carrier_code\n  verbalizes: 主飞承运人由航司二字码标识。\norigin: migration\nevidence_refs:\n- example:air/carrier#operation\n", "payload": {"ref": "concept:air__main_carrier", "concept_type": "EntityType", "display_name": "主飞承运人", "description": "按实际执飞航司统计运营表现，不用于票证结算归属。", "identify_by": ["carrier_code"], "relations": [{"name": "carrier_code", "type": "identified-by", "target": "concept:air__carrier_code", "verbalizes": "主飞承运人由航司二字码标识。"}], "origin": "migration", "evidence_refs": ["example:air/carrier#operation"]}, "dataset": null, "field": null, "table_ref": null, "column": null, "columns": [], "status": "valid", "sql_eligible": true, "issues": [], "sources": ["concept:air__carrier_code"], "reverse_refs": ["binding:air__sales_main", "concept:air__plating_carrier", "metric:air__net_sales_amt", "metric:air__net_ticket_cnt", "metric:air__raw_issue_ticket_cnt", "metric:air__refund_ticket_cnt", "metric:air__refund_ticket_ratio"], "affected_metrics": ["metric:air__net_sales_amt", "metric:air__net_ticket_cnt", "metric:air__raw_issue_ticket_cnt", "metric:air__refund_ticket_cnt", "metric:air__refund_ticket_ratio"], "schema_core_hash": null},
-    {"ref": "concept:channel__android_native_client", "kind": "concept", "name": "安卓原生客户端", "file_path": "ontology/air.yaml", "yaml_content": "ref: concept:channel__android_native_client\nconcept_type: ValueType\ndisplay_name: 安卓原生客户端\ndescription: 只统计安卓原生客户端产生的交易，排除浏览器和其他操作系统。\nextends: String\norigin: manual\nai_context:\n  synonyms:\n  - 安卓端\n  - 安卓客户端\n", "payload": {"ref": "concept:channel__android_native_client", "concept_type": "ValueType", "display_name": "安卓原生客户端", "description": "只统计安卓原生客户端产生的交易，排除浏览器和其他操作系统。", "extends": "String", "origin": "manual", "ai_context": {"synonyms": ["安卓端", "安卓客户端"]}}, "dataset": null, "field": null, "table_ref": null, "column": null, "columns": [], "status": "valid", "sql_eligible": true, "issues": [], "sources": [], "reverse_refs": ["binding:air__sales_android", "binding:air__terminal_android", "metric:air__net_sales_amt", "metric:air__net_ticket_cnt"], "affected_metrics": ["metric:air__net_sales_amt", "metric:air__net_ticket_cnt"], "schema_core_hash": null},
-    {"ref": "metric:air__net_sales_amt", "kind": "metric", "name": "机票净销售额", "file_path": "semantic/air.yaml", "yaml_content": "ref: metric:air__net_sales_amt\ndisplay_name: 机票净销售额\ndescription: 按票面销售扣减退票金额，剔除机场建设费与燃油附加费，单位为元。\norigin: migration\nevidence_refs:\n- example:air/settlement#net\napproval_policy: manual_required\nscope: dataset\ndataset: sales\nexpression:\n  sql: ROUND(SUM(net_amount), 2)\n  nonportable_dialects:\n  - dialect: Presto\n    expression: ROUND(SUM(net_amount), 2)\nrequired_filters:\n- day_num BETWEEN :start_day AND :end_day\nsupported_dimensions:\n- concept:air__plating_carrier\n- concept:air__main_carrier\n- concept:channel__android_native_client\nai_context:\n  synonyms:\n  - 净票款\n  instructions: 说明金额不含机建和燃油费。\nextended_metadata:\n  desired_direction: higher_is_better\n  group_labels:\n  - 财务\n", "payload": {"ref": "metric:air__net_sales_amt", "display_name": "机票净销售额", "description": "按票面销售扣减退票金额，剔除机场建设费与燃油附加费，单位为元。", "origin": "migration", "evidence_refs": ["example:air/settlement#net"], "approval_policy": "manual_required", "scope": "dataset", "dataset": "sales", "expression": {"sql": "ROUND(SUM(net_amount), 2)", "nonportable_dialects": [{"dialect": "Presto", "expression": "ROUND(SUM(net_amount), 2)"}]}, "required_filters": ["day_num BETWEEN :start_day AND :end_day"], "supported_dimensions": ["concept:air__plating_carrier", "concept:air__main_carrier", "concept:channel__android_native_client"], "ai_context": {"synonyms": ["净票款"], "instructions": "说明金额不含机建和燃油费。"}, "extended_metadata": {"desired_direction": "higher_is_better", "group_labels": ["财务"]}}, "dataset": "sales", "field": null, "table_ref": null, "column": null, "columns": [], "status": "valid", "sql_eligible": true, "issues": [], "sources": ["binding:air__sales_android", "binding:air__sales_main", "binding:air__sales_plating", "concept:air__main_carrier", "concept:air__plating_carrier", "concept:channel__android_native_client", "dataset:sales", "field:sales.day_num", "field:sales.net_amount"], "reverse_refs": [], "affected_metrics": [], "schema_core_hash": null},
-    {"ref": "metric:air__raw_issue_ticket_cnt", "kind": "metric", "name": "原始出票张数", "file_path": "semantic/air.yaml", "yaml_content": "ref: metric:air__raw_issue_ticket_cnt\ndisplay_name: 原始出票张数\ndescription: 按签发日期汇总当期出票张数，不扣除当期退票。\norigin: manual\napproval_policy: manual_required\nscope: dataset\ndataset: sales\nexpression:\n  sql: SUM(issued)\nrequired_filters:\n- day_num BETWEEN :start_day AND :end_day\nsupported_dimensions:\n- concept:air__plating_carrier\n- concept:air__main_carrier\n", "payload": {"ref": "metric:air__raw_issue_ticket_cnt", "display_name": "原始出票张数", "description": "按签发日期汇总当期出票张数，不扣除当期退票。", "origin": "manual", "approval_policy": "manual_required", "scope": "dataset", "dataset": "sales", "expression": {"sql": "SUM(issued)"}, "required_filters": ["day_num BETWEEN :start_day AND :end_day"], "supported_dimensions": ["concept:air__plating_carrier", "concept:air__main_carrier"]}, "dataset": "sales", "field": null, "table_ref": null, "column": null, "columns": [], "status": "valid", "sql_eligible": true, "issues": [], "sources": ["binding:air__sales_main", "binding:air__sales_plating", "concept:air__main_carrier", "concept:air__plating_carrier", "dataset:sales", "field:sales.day_num", "field:sales.issued"], "reverse_refs": ["metric:air__refund_ticket_ratio"], "affected_metrics": ["metric:air__refund_ticket_ratio"], "schema_core_hash": null},
-    {"ref": "metric:air__refund_ticket_cnt", "kind": "metric", "name": "当期退票张数", "file_path": "semantic/air.yaml", "yaml_content": "ref: metric:air__refund_ticket_cnt\ndisplay_name: 当期退票张数\ndescription: 按退票发生日期汇总当期退票张数，包含往期签发客票。\norigin: manual\napproval_policy: manual_required\nscope: dataset\ndataset: sales\nexpression:\n  sql: SUM(refunded)\nrequired_filters:\n- day_num BETWEEN :start_day AND :end_day\nsupported_dimensions:\n- concept:air__plating_carrier\n- concept:air__main_carrier\n", "payload": {"ref": "metric:air__refund_ticket_cnt", "display_name": "当期退票张数", "description": "按退票发生日期汇总当期退票张数，包含往期签发客票。", "origin": "manual", "approval_policy": "manual_required", "scope": "dataset", "dataset": "sales", "expression": {"sql": "SUM(refunded)"}, "required_filters": ["day_num BETWEEN :start_day AND :end_day"], "supported_dimensions": ["concept:air__plating_carrier", "concept:air__main_carrier"]}, "dataset": "sales", "field": null, "table_ref": null, "column": null, "columns": [], "status": "dangling", "sql_eligible": false, "issues": ["field:sales.refunded 不可用于生成 SQL"], "sources": ["binding:air__sales_main", "binding:air__sales_plating", "concept:air__main_carrier", "concept:air__plating_carrier", "dataset:sales", "field:sales.day_num", "field:sales.refunded"], "reverse_refs": ["metric:air__refund_ticket_ratio"], "affected_metrics": ["metric:air__refund_ticket_ratio"], "schema_core_hash": null},
-    {"ref": "metric:air__refund_ticket_ratio", "kind": "metric", "name": "当期退票张数率", "file_path": "semantic/air.yaml", "yaml_content": "ref: metric:air__refund_ticket_ratio\ndisplay_name: 当期退票张数率\ndescription: 当期退票张数除以当期出票张数，按百分数展示，分母为零时留空。\norigin: manual\napproval_policy: manual_required\nscope: derived\ndepends_on_metrics:\n- metric:air__refund_ticket_cnt\n- metric:air__raw_issue_ticket_cnt\nexpression:\n  sql: ROUND(100.0 * AGG(sales.refund_ticket_cnt) / NULLIF(AGG(sales.raw_issue_ticket_cnt), 0), 2)\nsupported_dimensions:\n- concept:air__plating_carrier\n- concept:air__main_carrier\nextended_metadata:\n  desired_direction: lower_is_better\n", "payload": {"ref": "metric:air__refund_ticket_ratio", "display_name": "当期退票张数率", "description": "当期退票张数除以当期出票张数，按百分数展示，分母为零时留空。", "origin": "manual", "approval_policy": "manual_required", "scope": "derived", "depends_on_metrics": ["metric:air__refund_ticket_cnt", "metric:air__raw_issue_ticket_cnt"], "expression": {"sql": "ROUND(100.0 * AGG(sales.refund_ticket_cnt) / NULLIF(AGG(sales.raw_issue_ticket_cnt), 0), 2)"}, "supported_dimensions": ["concept:air__plating_carrier", "concept:air__main_carrier"], "extended_metadata": {"desired_direction": "lower_is_better"}}, "dataset": null, "field": null, "table_ref": null, "column": null, "columns": [], "status": "dangling", "sql_eligible": false, "issues": ["当期退票张数 不可用于生成 SQL"], "sources": ["concept:air__main_carrier", "concept:air__plating_carrier", "metric:air__raw_issue_ticket_cnt", "metric:air__refund_ticket_cnt"], "reverse_refs": [], "affected_metrics": [], "schema_core_hash": null},
-    {"ref": "metric:air__net_ticket_cnt", "kind": "metric", "name": "净出票量", "file_path": "semantic/air.yaml", "yaml_content": "ref: metric:air__net_ticket_cnt\ndisplay_name: 净出票量\ndescription: 汇总统计期内的签发张数并扣减退票张数，单位为张。\norigin: manual\napproval_policy: manual_required\nscope: dataset\ndataset: sales\nexpression:\n  sql: SUM(issued - refunded)\nmetric_variants:\n- name: 扣除退票\n  sql: SUM(issued - refunded)\n- name: 原始出票\n  sql: SUM(issued)\nrequired_filters:\n- day_num BETWEEN :start_day AND :end_day\nsupported_dimensions:\n- concept:air__plating_carrier\n- concept:air__main_carrier\n- concept:channel__android_native_client\n", "payload": {"ref": "metric:air__net_ticket_cnt", "display_name": "净出票量", "description": "汇总统计期内的签发张数并扣减退票张数，单位为张。", "origin": "manual", "approval_policy": "manual_required", "scope": "dataset", "dataset": "sales", "expression": {"sql": "SUM(issued - refunded)"}, "metric_variants": [{"name": "扣除退票", "sql": "SUM(issued - refunded)"}, {"name": "原始出票", "sql": "SUM(issued)"}], "required_filters": ["day_num BETWEEN :start_day AND :end_day"], "supported_dimensions": ["concept:air__plating_carrier", "concept:air__main_carrier", "concept:channel__android_native_client"]}, "dataset": "sales", "field": null, "table_ref": null, "column": null, "columns": [], "status": "dangling", "sql_eligible": false, "issues": ["field:sales.refunded 不可用于生成 SQL"], "sources": ["binding:air__sales_android", "binding:air__sales_main", "binding:air__sales_plating", "concept:air__main_carrier", "concept:air__plating_carrier", "concept:channel__android_native_client", "dataset:sales", "field:sales.day_num", "field:sales.issued", "field:sales.refunded"], "reverse_refs": [], "affected_metrics": [], "schema_core_hash": null}
-  ]
+    {
+      "ref": "mapping:air.air",
+      "kind": "mapping",
+      "name": "air_mapping",
+      "file_path": "mappings/air.mapping.yaml",
+      "yaml_content": "name: air_mapping\nontology_ref:\n  name: air\nsemantic_model_ref:\n  name: air\n",
+      "payload": {
+        "name": "air_mapping",
+        "ontology_ref": {
+          "name": "air"
+        },
+        "semantic_model_ref": {
+          "name": "air"
+        }
+      },
+      "dataset": null,
+      "field": null,
+      "table_ref": null,
+      "column": null,
+      "columns": [],
+      "status": "valid",
+      "sql_eligible": false,
+      "issues": [],
+      "sources": [],
+      "reverse_refs": [
+        "binding:air__sales_android",
+        "binding:air__sales_main",
+        "binding:air__sales_plating",
+        "binding:air__terminal_android"
+      ],
+      "affected_metrics": [
+        "metric:air__net_sales_amt",
+        "metric:air__net_ticket_cnt",
+        "metric:air__raw_issue_ticket_cnt",
+        "metric:air__refund_ticket_cnt",
+        "metric:air__refund_ticket_ratio"
+      ],
+      "schema_core_hash": null,
+      "join_proof": null,
+      "join_scope": null
+    },
+    {
+      "ref": "binding:air__sales_android",
+      "kind": "binding",
+      "name": "binding:air__sales_android",
+      "file_path": "mappings/air.mapping.yaml",
+      "yaml_content": "ref: binding:air__sales_android\nconcept_ref: concept:channel__android_native_client\nfilter_predicate: os_type = 'android'\nfields:\n- sales.os_type\ndataset: air.sales\nfield: os_type\nontology: air\nmodel: air\n",
+      "payload": {
+        "ref": "binding:air__sales_android",
+        "concept_ref": "concept:channel__android_native_client",
+        "filter_predicate": "os_type = 'android'",
+        "fields": [
+          "sales.os_type"
+        ],
+        "dataset": "air.sales",
+        "field": "os_type",
+        "ontology": "air",
+        "model": "air"
+      },
+      "dataset": "air.sales",
+      "field": "os_type",
+      "table_ref": "hive.air_dw.dws_air_ticket_sales_1d",
+      "column": "os_type",
+      "columns": [],
+      "status": "valid",
+      "sql_eligible": true,
+      "issues": [],
+      "sources": [
+        "concept:channel__android_native_client",
+        "dataset:air.sales",
+        "field:air.sales.os_type",
+        "mapping:air.air"
+      ],
+      "reverse_refs": [
+        "metric:air__net_sales_amt",
+        "metric:air__net_ticket_cnt"
+      ],
+      "affected_metrics": [
+        "metric:air__net_sales_amt",
+        "metric:air__net_ticket_cnt"
+      ],
+      "schema_core_hash": "15e684c1b010e6626b2cd06634c15fdf6efcbb69990dd7450c420bdef52b4207",
+      "join_proof": null,
+      "join_scope": null
+    },
+    {
+      "ref": "binding:air__sales_plating",
+      "kind": "binding",
+      "name": "binding:air__sales_plating",
+      "file_path": "mappings/air.mapping.yaml",
+      "yaml_content": "ref: binding:air__sales_plating\nconcept_ref: concept:air__plating_carrier\ncomposite_keys:\n- plating_carrier\nfields:\n- sales.plating_carrier\ndataset: air.sales\nfield: plating_carrier\nontology: air\nmodel: air\n",
+      "payload": {
+        "ref": "binding:air__sales_plating",
+        "concept_ref": "concept:air__plating_carrier",
+        "composite_keys": [
+          "plating_carrier"
+        ],
+        "fields": [
+          "sales.plating_carrier"
+        ],
+        "dataset": "air.sales",
+        "field": "plating_carrier",
+        "ontology": "air",
+        "model": "air"
+      },
+      "dataset": "air.sales",
+      "field": "plating_carrier",
+      "table_ref": "hive.air_dw.dws_air_ticket_sales_1d",
+      "column": "plating_carrier",
+      "columns": [],
+      "status": "valid",
+      "sql_eligible": true,
+      "issues": [],
+      "sources": [
+        "concept:air__plating_carrier",
+        "dataset:air.sales",
+        "field:air.sales.plating_carrier",
+        "mapping:air.air"
+      ],
+      "reverse_refs": [
+        "metric:air__net_sales_amt",
+        "metric:air__net_ticket_cnt",
+        "metric:air__raw_issue_ticket_cnt",
+        "metric:air__refund_ticket_cnt"
+      ],
+      "affected_metrics": [
+        "metric:air__net_sales_amt",
+        "metric:air__net_ticket_cnt",
+        "metric:air__raw_issue_ticket_cnt",
+        "metric:air__refund_ticket_cnt",
+        "metric:air__refund_ticket_ratio"
+      ],
+      "schema_core_hash": "15e684c1b010e6626b2cd06634c15fdf6efcbb69990dd7450c420bdef52b4207",
+      "join_proof": null,
+      "join_scope": null
+    },
+    {
+      "ref": "binding:air__sales_main",
+      "kind": "binding",
+      "name": "binding:air__sales_main",
+      "file_path": "mappings/air.mapping.yaml",
+      "yaml_content": "ref: binding:air__sales_main\nconcept_ref: concept:air__main_carrier\ncomposite_keys:\n- main_carrier\nfields:\n- sales.main_carrier\ndataset: air.sales\nfield: main_carrier\nontology: air\nmodel: air\n",
+      "payload": {
+        "ref": "binding:air__sales_main",
+        "concept_ref": "concept:air__main_carrier",
+        "composite_keys": [
+          "main_carrier"
+        ],
+        "fields": [
+          "sales.main_carrier"
+        ],
+        "dataset": "air.sales",
+        "field": "main_carrier",
+        "ontology": "air",
+        "model": "air"
+      },
+      "dataset": "air.sales",
+      "field": "main_carrier",
+      "table_ref": "hive.air_dw.dws_air_ticket_sales_1d",
+      "column": "main_carrier",
+      "columns": [],
+      "status": "valid",
+      "sql_eligible": true,
+      "issues": [],
+      "sources": [
+        "concept:air__main_carrier",
+        "dataset:air.sales",
+        "field:air.sales.main_carrier",
+        "mapping:air.air"
+      ],
+      "reverse_refs": [
+        "metric:air__net_sales_amt",
+        "metric:air__net_ticket_cnt",
+        "metric:air__raw_issue_ticket_cnt",
+        "metric:air__refund_ticket_cnt"
+      ],
+      "affected_metrics": [
+        "metric:air__net_sales_amt",
+        "metric:air__net_ticket_cnt",
+        "metric:air__raw_issue_ticket_cnt",
+        "metric:air__refund_ticket_cnt",
+        "metric:air__refund_ticket_ratio"
+      ],
+      "schema_core_hash": "15e684c1b010e6626b2cd06634c15fdf6efcbb69990dd7450c420bdef52b4207",
+      "join_proof": null,
+      "join_scope": null
+    },
+    {
+      "ref": "binding:air__terminal_android",
+      "kind": "binding",
+      "name": "binding:air__terminal_android",
+      "file_path": "mappings/air.mapping.yaml",
+      "yaml_content": "ref: binding:air__terminal_android\nconcept_ref: concept:channel__android_native_client\nfilter_predicate: os = 'android' AND day_num = 1\nfields:\n- terminals.os\ndataset: air.terminals\nfield: os\nontology: air\nmodel: air\n",
+      "payload": {
+        "ref": "binding:air__terminal_android",
+        "concept_ref": "concept:channel__android_native_client",
+        "filter_predicate": "os = 'android' AND day_num = 1",
+        "fields": [
+          "terminals.os"
+        ],
+        "dataset": "air.terminals",
+        "field": "os",
+        "ontology": "air",
+        "model": "air"
+      },
+      "dataset": "air.terminals",
+      "field": "os",
+      "table_ref": "hive.air_dw.dim_client_terminal",
+      "column": "os_platform_code",
+      "columns": [],
+      "status": "valid",
+      "sql_eligible": true,
+      "issues": [],
+      "sources": [
+        "concept:channel__android_native_client",
+        "dataset:air.terminals",
+        "field:air.terminals.day_num",
+        "field:air.terminals.os",
+        "mapping:air.air"
+      ],
+      "reverse_refs": [],
+      "affected_metrics": [],
+      "schema_core_hash": "495c48e8ac999d4acdf6f0ed1604f39feb1544f089819a365113ebdaa28727e3",
+      "join_proof": null,
+      "join_scope": null
+    },
+    {
+      "ref": "concept:air__carrier_code",
+      "kind": "concept",
+      "name": "航司二字码",
+      "file_path": "ontology/air.ontology.yaml",
+      "yaml_content": "concept: CarrierCode\ntype: ValueType\ndescription: 业务中用于识别航空公司的两位大写字母或数字编码。\nannotations:\n  semantica:\n    schema_version: 1\n    ref: concept:air__carrier_code\n    display_name: 航司二字码\nextends:\n- String\nschema_version: 1\nref: concept:air__carrier_code\ndisplay_name: 航司二字码\nontology: air\nrelations: []\n",
+      "payload": {
+        "concept": "CarrierCode",
+        "type": "ValueType",
+        "description": "业务中用于识别航空公司的两位大写字母或数字编码。",
+        "annotations": {
+          "semantica": {
+            "schema_version": 1,
+            "ref": "concept:air__carrier_code",
+            "display_name": "航司二字码"
+          }
+        },
+        "extends": [
+          "String"
+        ],
+        "schema_version": 1,
+        "ref": "concept:air__carrier_code",
+        "display_name": "航司二字码",
+        "ontology": "air",
+        "relations": []
+      },
+      "dataset": null,
+      "field": null,
+      "table_ref": null,
+      "column": null,
+      "columns": [],
+      "status": "unbound",
+      "sql_eligible": false,
+      "issues": [],
+      "sources": [],
+      "reverse_refs": [
+        "concept:air__main_carrier",
+        "concept:air__plating_carrier"
+      ],
+      "affected_metrics": [
+        "metric:air__net_sales_amt",
+        "metric:air__net_ticket_cnt",
+        "metric:air__raw_issue_ticket_cnt",
+        "metric:air__refund_ticket_cnt",
+        "metric:air__refund_ticket_ratio"
+      ],
+      "schema_core_hash": null,
+      "join_proof": null,
+      "join_scope": null
+    },
+    {
+      "ref": "concept:air__plating_carrier",
+      "kind": "concept",
+      "name": "出票承运人",
+      "file_path": "ontology/air.ontology.yaml",
+      "yaml_content": "concept: PlatingCarrier\ntype: EntityType\ndescription: 按票证签发方归集销售与结算，代码共享时仍按签发航司统计。\nannotations:\n  semantica:\n    schema_version: 1\n    ref: concept:air__plating_carrier\n    display_name: 出票承运人\nidentify_by:\n- carrier_code\nrelationships:\n- name: carrier_code\n  roles:\n  - concept: CarrierCode\n  verbalizes:\n  - 出票承运人由航司二字码标识。\n  annotations:\n    semantica:\n      schema_version: 1\n      type: identified-by\n- name: alternative\n  roles:\n  - concept: MainCarrier\n  verbalizes:\n  - 同一次归属统计只能选择一种承运人口径。\n  annotations:\n    semantica:\n      schema_version: 1\n      type: mutually-exclusive\nschema_version: 1\nref: concept:air__plating_carrier\ndisplay_name: 出票承运人\nontology: air\nrelations:\n- name: carrier_code\n  target: concept:air__carrier_code\n  type: identified-by\n- name: alternative\n  target: concept:air__main_carrier\n  type: mutually-exclusive\n",
+      "payload": {
+        "concept": "PlatingCarrier",
+        "type": "EntityType",
+        "description": "按票证签发方归集销售与结算，代码共享时仍按签发航司统计。",
+        "annotations": {
+          "semantica": {
+            "schema_version": 1,
+            "ref": "concept:air__plating_carrier",
+            "display_name": "出票承运人"
+          }
+        },
+        "identify_by": [
+          "carrier_code"
+        ],
+        "relationships": [
+          {
+            "name": "carrier_code",
+            "roles": [
+              {
+                "concept": "CarrierCode"
+              }
+            ],
+            "verbalizes": [
+              "出票承运人由航司二字码标识。"
+            ],
+            "annotations": {
+              "semantica": {
+                "schema_version": 1,
+                "type": "identified-by"
+              }
+            }
+          },
+          {
+            "name": "alternative",
+            "roles": [
+              {
+                "concept": "MainCarrier"
+              }
+            ],
+            "verbalizes": [
+              "同一次归属统计只能选择一种承运人口径。"
+            ],
+            "annotations": {
+              "semantica": {
+                "schema_version": 1,
+                "type": "mutually-exclusive"
+              }
+            }
+          }
+        ],
+        "schema_version": 1,
+        "ref": "concept:air__plating_carrier",
+        "display_name": "出票承运人",
+        "ontology": "air",
+        "relations": [
+          {
+            "name": "carrier_code",
+            "target": "concept:air__carrier_code",
+            "type": "identified-by"
+          },
+          {
+            "name": "alternative",
+            "target": "concept:air__main_carrier",
+            "type": "mutually-exclusive"
+          }
+        ]
+      },
+      "dataset": null,
+      "field": null,
+      "table_ref": null,
+      "column": null,
+      "columns": [],
+      "status": "valid",
+      "sql_eligible": true,
+      "issues": [],
+      "sources": [
+        "concept:air__carrier_code",
+        "concept:air__main_carrier"
+      ],
+      "reverse_refs": [
+        "binding:air__sales_plating",
+        "metric:air__net_sales_amt",
+        "metric:air__net_ticket_cnt",
+        "metric:air__raw_issue_ticket_cnt",
+        "metric:air__refund_ticket_cnt",
+        "metric:air__refund_ticket_ratio"
+      ],
+      "affected_metrics": [
+        "metric:air__net_sales_amt",
+        "metric:air__net_ticket_cnt",
+        "metric:air__raw_issue_ticket_cnt",
+        "metric:air__refund_ticket_cnt",
+        "metric:air__refund_ticket_ratio"
+      ],
+      "schema_core_hash": null,
+      "join_proof": null,
+      "join_scope": null
+    },
+    {
+      "ref": "concept:air__main_carrier",
+      "kind": "concept",
+      "name": "主飞承运人",
+      "file_path": "ontology/air.ontology.yaml",
+      "yaml_content": "concept: MainCarrier\ntype: EntityType\ndescription: 按实际执飞航司统计运营表现，不用于票证结算归属。\nannotations:\n  semantica:\n    schema_version: 1\n    ref: concept:air__main_carrier\n    display_name: 主飞承运人\nidentify_by:\n- carrier_code\nrelationships:\n- name: carrier_code\n  roles:\n  - concept: CarrierCode\n  verbalizes:\n  - 主飞承运人由航司二字码标识。\n  annotations:\n    semantica:\n      schema_version: 1\n      type: identified-by\nschema_version: 1\nref: concept:air__main_carrier\ndisplay_name: 主飞承运人\nontology: air\nrelations:\n- name: carrier_code\n  target: concept:air__carrier_code\n  type: identified-by\n",
+      "payload": {
+        "concept": "MainCarrier",
+        "type": "EntityType",
+        "description": "按实际执飞航司统计运营表现，不用于票证结算归属。",
+        "annotations": {
+          "semantica": {
+            "schema_version": 1,
+            "ref": "concept:air__main_carrier",
+            "display_name": "主飞承运人"
+          }
+        },
+        "identify_by": [
+          "carrier_code"
+        ],
+        "relationships": [
+          {
+            "name": "carrier_code",
+            "roles": [
+              {
+                "concept": "CarrierCode"
+              }
+            ],
+            "verbalizes": [
+              "主飞承运人由航司二字码标识。"
+            ],
+            "annotations": {
+              "semantica": {
+                "schema_version": 1,
+                "type": "identified-by"
+              }
+            }
+          }
+        ],
+        "schema_version": 1,
+        "ref": "concept:air__main_carrier",
+        "display_name": "主飞承运人",
+        "ontology": "air",
+        "relations": [
+          {
+            "name": "carrier_code",
+            "target": "concept:air__carrier_code",
+            "type": "identified-by"
+          }
+        ]
+      },
+      "dataset": null,
+      "field": null,
+      "table_ref": null,
+      "column": null,
+      "columns": [],
+      "status": "valid",
+      "sql_eligible": true,
+      "issues": [],
+      "sources": [
+        "concept:air__carrier_code"
+      ],
+      "reverse_refs": [
+        "binding:air__sales_main",
+        "concept:air__plating_carrier",
+        "metric:air__net_sales_amt",
+        "metric:air__net_ticket_cnt",
+        "metric:air__raw_issue_ticket_cnt",
+        "metric:air__refund_ticket_cnt",
+        "metric:air__refund_ticket_ratio"
+      ],
+      "affected_metrics": [
+        "metric:air__net_sales_amt",
+        "metric:air__net_ticket_cnt",
+        "metric:air__raw_issue_ticket_cnt",
+        "metric:air__refund_ticket_cnt",
+        "metric:air__refund_ticket_ratio"
+      ],
+      "schema_core_hash": null,
+      "join_proof": null,
+      "join_scope": null
+    },
+    {
+      "ref": "concept:channel__android_native_client",
+      "kind": "concept",
+      "name": "安卓端",
+      "file_path": "ontology/air.ontology.yaml",
+      "yaml_content": "concept: AndroidNativeClient\ntype: ValueType\ndescription: 只统计安卓原生客户端产生的交易，排除浏览器和其他操作系统。\nannotations:\n  semantica:\n    schema_version: 1\n    ref: concept:channel__android_native_client\n    display_name: 安卓端\nextends:\n- String\nschema_version: 1\nref: concept:channel__android_native_client\ndisplay_name: 安卓端\nontology: air\nrelations: []\n",
+      "payload": {
+        "concept": "AndroidNativeClient",
+        "type": "ValueType",
+        "description": "只统计安卓原生客户端产生的交易，排除浏览器和其他操作系统。",
+        "annotations": {
+          "semantica": {
+            "schema_version": 1,
+            "ref": "concept:channel__android_native_client",
+            "display_name": "安卓端"
+          }
+        },
+        "extends": [
+          "String"
+        ],
+        "schema_version": 1,
+        "ref": "concept:channel__android_native_client",
+        "display_name": "安卓端",
+        "ontology": "air",
+        "relations": []
+      },
+      "dataset": null,
+      "field": null,
+      "table_ref": null,
+      "column": null,
+      "columns": [],
+      "status": "valid",
+      "sql_eligible": true,
+      "issues": [],
+      "sources": [],
+      "reverse_refs": [
+        "binding:air__sales_android",
+        "binding:air__terminal_android",
+        "metric:air__net_sales_amt",
+        "metric:air__net_ticket_cnt"
+      ],
+      "affected_metrics": [
+        "metric:air__net_sales_amt",
+        "metric:air__net_ticket_cnt"
+      ],
+      "schema_core_hash": null,
+      "join_proof": null,
+      "join_scope": null
+    },
+    {
+      "ref": "dataset:air.sales",
+      "kind": "dataset",
+      "name": "sales",
+      "file_path": "semantic_models/air.semantic_model.yaml",
+      "yaml_content": "model: air\nname: sales\nsource: hive.air_dw.dws_air_ticket_sales_1d\nfields:\n  day_num:\n    name: day_num\n    expression:\n      sql: day_num\n    column: day_num\n  plating_carrier:\n    name: plating_carrier\n    expression:\n      sql: plating_carrier\n    column: plating_carrier\n  main_carrier:\n    name: main_carrier\n    expression:\n      sql: main_carrier\n    column: main_carrier\n  os_type:\n    name: os_type\n    expression:\n      sql: os_type\n    column: os_type\n  net_amount:\n    name: net_amount\n    expression:\n      sql: net_sales_amt\n    column: net_sales_amt\n  issued:\n    name: issued\n    expression:\n      sql: issue_ticket_cnt\n    column: issue_ticket_cnt\n  refunded:\n    name: refunded\n    expression:\n      sql: refund_ticket_cnt\n    column: refund_ticket_cnt\ntable_ref: hive.air_dw.dws_air_ticket_sales_1d\ngrain:\n- day_num\n- plating_carrier\n- main_carrier\n- os_type\n",
+      "payload": {
+        "model": "air",
+        "name": "sales",
+        "source": "hive.air_dw.dws_air_ticket_sales_1d",
+        "fields": {
+          "day_num": {
+            "name": "day_num",
+            "expression": {
+              "sql": "day_num"
+            },
+            "column": "day_num"
+          },
+          "plating_carrier": {
+            "name": "plating_carrier",
+            "expression": {
+              "sql": "plating_carrier"
+            },
+            "column": "plating_carrier"
+          },
+          "main_carrier": {
+            "name": "main_carrier",
+            "expression": {
+              "sql": "main_carrier"
+            },
+            "column": "main_carrier"
+          },
+          "os_type": {
+            "name": "os_type",
+            "expression": {
+              "sql": "os_type"
+            },
+            "column": "os_type"
+          },
+          "net_amount": {
+            "name": "net_amount",
+            "expression": {
+              "sql": "net_sales_amt"
+            },
+            "column": "net_sales_amt"
+          },
+          "issued": {
+            "name": "issued",
+            "expression": {
+              "sql": "issue_ticket_cnt"
+            },
+            "column": "issue_ticket_cnt"
+          },
+          "refunded": {
+            "name": "refunded",
+            "expression": {
+              "sql": "refund_ticket_cnt"
+            },
+            "column": "refund_ticket_cnt"
+          }
+        },
+        "table_ref": "hive.air_dw.dws_air_ticket_sales_1d",
+        "grain": [
+          "day_num",
+          "plating_carrier",
+          "main_carrier",
+          "os_type"
+        ]
+      },
+      "dataset": "air.sales",
+      "field": null,
+      "table_ref": "hive.air_dw.dws_air_ticket_sales_1d",
+      "column": null,
+      "columns": [
+        "plating_carrier",
+        "main_carrier",
+        "os_type",
+        "net_sales_amt",
+        "issue_ticket_cnt",
+        "refund_ticket_num",
+        "day_num"
+      ],
+      "status": "valid",
+      "sql_eligible": true,
+      "issues": [],
+      "sources": [
+        "field:air.sales.day_num",
+        "field:air.sales.main_carrier",
+        "field:air.sales.os_type",
+        "field:air.sales.plating_carrier"
+      ],
+      "reverse_refs": [
+        "binding:air__sales_android",
+        "binding:air__sales_main",
+        "binding:air__sales_plating",
+        "field:air.sales.day_num",
+        "field:air.sales.issued",
+        "field:air.sales.main_carrier",
+        "field:air.sales.net_amount",
+        "field:air.sales.os_type",
+        "field:air.sales.plating_carrier",
+        "field:air.sales.refunded",
+        "metric:air__net_sales_amt",
+        "metric:air__net_ticket_cnt",
+        "metric:air__raw_issue_ticket_cnt",
+        "metric:air__refund_ticket_cnt"
+      ],
+      "affected_metrics": [
+        "metric:air__net_sales_amt",
+        "metric:air__net_ticket_cnt",
+        "metric:air__raw_issue_ticket_cnt",
+        "metric:air__refund_ticket_cnt",
+        "metric:air__refund_ticket_ratio"
+      ],
+      "schema_core_hash": "15e684c1b010e6626b2cd06634c15fdf6efcbb69990dd7450c420bdef52b4207",
+      "join_proof": null,
+      "join_scope": null
+    },
+    {
+      "ref": "field:air.sales.day_num",
+      "kind": "field",
+      "name": "day_num",
+      "file_path": "semantic_models/air.semantic_model.yaml",
+      "yaml_content": "name: day_num\nexpression:\n  sql: day_num\ncolumn: day_num\n",
+      "payload": {
+        "name": "day_num",
+        "expression": {
+          "sql": "day_num"
+        },
+        "column": "day_num"
+      },
+      "dataset": "air.sales",
+      "field": "day_num",
+      "table_ref": "hive.air_dw.dws_air_ticket_sales_1d",
+      "column": "day_num",
+      "columns": [
+        "plating_carrier",
+        "main_carrier",
+        "os_type",
+        "net_sales_amt",
+        "issue_ticket_cnt",
+        "refund_ticket_num",
+        "day_num"
+      ],
+      "status": "valid",
+      "sql_eligible": true,
+      "issues": [],
+      "sources": [
+        "dataset:air.sales"
+      ],
+      "reverse_refs": [
+        "dataset:air.sales",
+        "metric:air__net_sales_amt",
+        "metric:air__net_ticket_cnt",
+        "metric:air__raw_issue_ticket_cnt",
+        "metric:air__refund_ticket_cnt"
+      ],
+      "affected_metrics": [
+        "metric:air__net_sales_amt",
+        "metric:air__net_ticket_cnt",
+        "metric:air__raw_issue_ticket_cnt",
+        "metric:air__refund_ticket_cnt",
+        "metric:air__refund_ticket_ratio"
+      ],
+      "schema_core_hash": "15e684c1b010e6626b2cd06634c15fdf6efcbb69990dd7450c420bdef52b4207",
+      "join_proof": null,
+      "join_scope": null
+    },
+    {
+      "ref": "field:air.sales.plating_carrier",
+      "kind": "field",
+      "name": "plating_carrier",
+      "file_path": "semantic_models/air.semantic_model.yaml",
+      "yaml_content": "name: plating_carrier\nexpression:\n  sql: plating_carrier\ncolumn: plating_carrier\n",
+      "payload": {
+        "name": "plating_carrier",
+        "expression": {
+          "sql": "plating_carrier"
+        },
+        "column": "plating_carrier"
+      },
+      "dataset": "air.sales",
+      "field": "plating_carrier",
+      "table_ref": "hive.air_dw.dws_air_ticket_sales_1d",
+      "column": "plating_carrier",
+      "columns": [
+        "plating_carrier",
+        "main_carrier",
+        "os_type",
+        "net_sales_amt",
+        "issue_ticket_cnt",
+        "refund_ticket_num",
+        "day_num"
+      ],
+      "status": "valid",
+      "sql_eligible": true,
+      "issues": [],
+      "sources": [
+        "dataset:air.sales"
+      ],
+      "reverse_refs": [
+        "binding:air__sales_plating",
+        "dataset:air.sales"
+      ],
+      "affected_metrics": [
+        "metric:air__net_sales_amt",
+        "metric:air__net_ticket_cnt",
+        "metric:air__raw_issue_ticket_cnt",
+        "metric:air__refund_ticket_cnt",
+        "metric:air__refund_ticket_ratio"
+      ],
+      "schema_core_hash": "15e684c1b010e6626b2cd06634c15fdf6efcbb69990dd7450c420bdef52b4207",
+      "join_proof": null,
+      "join_scope": null
+    },
+    {
+      "ref": "field:air.sales.main_carrier",
+      "kind": "field",
+      "name": "main_carrier",
+      "file_path": "semantic_models/air.semantic_model.yaml",
+      "yaml_content": "name: main_carrier\nexpression:\n  sql: main_carrier\ncolumn: main_carrier\n",
+      "payload": {
+        "name": "main_carrier",
+        "expression": {
+          "sql": "main_carrier"
+        },
+        "column": "main_carrier"
+      },
+      "dataset": "air.sales",
+      "field": "main_carrier",
+      "table_ref": "hive.air_dw.dws_air_ticket_sales_1d",
+      "column": "main_carrier",
+      "columns": [
+        "plating_carrier",
+        "main_carrier",
+        "os_type",
+        "net_sales_amt",
+        "issue_ticket_cnt",
+        "refund_ticket_num",
+        "day_num"
+      ],
+      "status": "valid",
+      "sql_eligible": true,
+      "issues": [],
+      "sources": [
+        "dataset:air.sales"
+      ],
+      "reverse_refs": [
+        "binding:air__sales_main",
+        "dataset:air.sales"
+      ],
+      "affected_metrics": [
+        "metric:air__net_sales_amt",
+        "metric:air__net_ticket_cnt",
+        "metric:air__raw_issue_ticket_cnt",
+        "metric:air__refund_ticket_cnt",
+        "metric:air__refund_ticket_ratio"
+      ],
+      "schema_core_hash": "15e684c1b010e6626b2cd06634c15fdf6efcbb69990dd7450c420bdef52b4207",
+      "join_proof": null,
+      "join_scope": null
+    },
+    {
+      "ref": "field:air.sales.os_type",
+      "kind": "field",
+      "name": "os_type",
+      "file_path": "semantic_models/air.semantic_model.yaml",
+      "yaml_content": "name: os_type\nexpression:\n  sql: os_type\ncolumn: os_type\n",
+      "payload": {
+        "name": "os_type",
+        "expression": {
+          "sql": "os_type"
+        },
+        "column": "os_type"
+      },
+      "dataset": "air.sales",
+      "field": "os_type",
+      "table_ref": "hive.air_dw.dws_air_ticket_sales_1d",
+      "column": "os_type",
+      "columns": [
+        "plating_carrier",
+        "main_carrier",
+        "os_type",
+        "net_sales_amt",
+        "issue_ticket_cnt",
+        "refund_ticket_num",
+        "day_num"
+      ],
+      "status": "valid",
+      "sql_eligible": true,
+      "issues": [],
+      "sources": [
+        "dataset:air.sales"
+      ],
+      "reverse_refs": [
+        "binding:air__sales_android",
+        "dataset:air.sales"
+      ],
+      "affected_metrics": [
+        "metric:air__net_sales_amt",
+        "metric:air__net_ticket_cnt",
+        "metric:air__raw_issue_ticket_cnt",
+        "metric:air__refund_ticket_cnt",
+        "metric:air__refund_ticket_ratio"
+      ],
+      "schema_core_hash": "15e684c1b010e6626b2cd06634c15fdf6efcbb69990dd7450c420bdef52b4207",
+      "join_proof": null,
+      "join_scope": null
+    },
+    {
+      "ref": "field:air.sales.net_amount",
+      "kind": "field",
+      "name": "net_amount",
+      "file_path": "semantic_models/air.semantic_model.yaml",
+      "yaml_content": "name: net_amount\nexpression:\n  sql: net_sales_amt\ncolumn: net_sales_amt\n",
+      "payload": {
+        "name": "net_amount",
+        "expression": {
+          "sql": "net_sales_amt"
+        },
+        "column": "net_sales_amt"
+      },
+      "dataset": "air.sales",
+      "field": "net_amount",
+      "table_ref": "hive.air_dw.dws_air_ticket_sales_1d",
+      "column": "net_sales_amt",
+      "columns": [
+        "plating_carrier",
+        "main_carrier",
+        "os_type",
+        "net_sales_amt",
+        "issue_ticket_cnt",
+        "refund_ticket_num",
+        "day_num"
+      ],
+      "status": "valid",
+      "sql_eligible": true,
+      "issues": [],
+      "sources": [
+        "dataset:air.sales"
+      ],
+      "reverse_refs": [
+        "metric:air__net_sales_amt"
+      ],
+      "affected_metrics": [
+        "metric:air__net_sales_amt"
+      ],
+      "schema_core_hash": "15e684c1b010e6626b2cd06634c15fdf6efcbb69990dd7450c420bdef52b4207",
+      "join_proof": null,
+      "join_scope": null
+    },
+    {
+      "ref": "field:air.sales.issued",
+      "kind": "field",
+      "name": "issued",
+      "file_path": "semantic_models/air.semantic_model.yaml",
+      "yaml_content": "name: issued\nexpression:\n  sql: issue_ticket_cnt\ncolumn: issue_ticket_cnt\n",
+      "payload": {
+        "name": "issued",
+        "expression": {
+          "sql": "issue_ticket_cnt"
+        },
+        "column": "issue_ticket_cnt"
+      },
+      "dataset": "air.sales",
+      "field": "issued",
+      "table_ref": "hive.air_dw.dws_air_ticket_sales_1d",
+      "column": "issue_ticket_cnt",
+      "columns": [
+        "plating_carrier",
+        "main_carrier",
+        "os_type",
+        "net_sales_amt",
+        "issue_ticket_cnt",
+        "refund_ticket_num",
+        "day_num"
+      ],
+      "status": "valid",
+      "sql_eligible": true,
+      "issues": [],
+      "sources": [
+        "dataset:air.sales"
+      ],
+      "reverse_refs": [
+        "metric:air__net_ticket_cnt",
+        "metric:air__raw_issue_ticket_cnt"
+      ],
+      "affected_metrics": [
+        "metric:air__net_ticket_cnt",
+        "metric:air__raw_issue_ticket_cnt",
+        "metric:air__refund_ticket_ratio"
+      ],
+      "schema_core_hash": "15e684c1b010e6626b2cd06634c15fdf6efcbb69990dd7450c420bdef52b4207",
+      "join_proof": null,
+      "join_scope": null
+    },
+    {
+      "ref": "field:air.sales.refunded",
+      "kind": "field",
+      "name": "refunded",
+      "file_path": "semantic_models/air.semantic_model.yaml",
+      "yaml_content": "name: refunded\nexpression:\n  sql: refund_ticket_cnt\ncolumn: refund_ticket_cnt\n",
+      "payload": {
+        "name": "refunded",
+        "expression": {
+          "sql": "refund_ticket_cnt"
+        },
+        "column": "refund_ticket_cnt"
+      },
+      "dataset": "air.sales",
+      "field": "refunded",
+      "table_ref": "hive.air_dw.dws_air_ticket_sales_1d",
+      "column": "refund_ticket_cnt",
+      "columns": [
+        "plating_carrier",
+        "main_carrier",
+        "os_type",
+        "net_sales_amt",
+        "issue_ticket_cnt",
+        "refund_ticket_num",
+        "day_num"
+      ],
+      "status": "dangling",
+      "sql_eligible": false,
+      "issues": [
+        "B1 未找到原物理列，请核对映射"
+      ],
+      "sources": [
+        "dataset:air.sales"
+      ],
+      "reverse_refs": [
+        "metric:air__net_ticket_cnt",
+        "metric:air__refund_ticket_cnt"
+      ],
+      "affected_metrics": [
+        "metric:air__net_ticket_cnt",
+        "metric:air__refund_ticket_cnt",
+        "metric:air__refund_ticket_ratio"
+      ],
+      "schema_core_hash": "15e684c1b010e6626b2cd06634c15fdf6efcbb69990dd7450c420bdef52b4207",
+      "join_proof": null,
+      "join_scope": null
+    },
+    {
+      "ref": "metric:air__net_sales_amt",
+      "kind": "metric",
+      "name": "机票净销售额",
+      "file_path": "semantic_models/air.semantic_model.yaml",
+      "yaml_content": "name: net_sales_amt\ndescription: 按票面销售扣减退票金额，剔除机场建设费与燃油附加费，单位为元。\ndisplay_name: 机票净销售额\nexpression:\n  sql: ROUND(SUM(net_amount), 2)\nai_context:\n  synonyms:\n  - 净票款\nnonportable_extensions:\n- vendor_name: SEMANTICA\n  data:\n    schema_version: 1\n    ref: metric:air__net_sales_amt\n    required_filters: &id001\n    - day_num BETWEEN :start_day AND :end_day\n    supported_dimensions: &id002\n    - concept:air__plating_carrier\n    - concept:air__main_carrier\n    - concept:channel__android_native_client\nschema_version: 1\nref: metric:air__net_sales_amt\nrequired_filters: *id001\nsupported_dimensions: *id002\nmodel: air\nscope: dataset\ndataset: air.sales\n",
+      "payload": {
+        "name": "net_sales_amt",
+        "description": "按票面销售扣减退票金额，剔除机场建设费与燃油附加费，单位为元。",
+        "display_name": "机票净销售额",
+        "expression": {
+          "sql": "ROUND(SUM(net_amount), 2)"
+        },
+        "ai_context": {
+          "synonyms": [
+            "净票款"
+          ]
+        },
+        "nonportable_extensions": [
+          {
+            "vendor_name": "SEMANTICA",
+            "data": {
+              "schema_version": 1,
+              "ref": "metric:air__net_sales_amt",
+              "required_filters": [
+                "day_num BETWEEN :start_day AND :end_day"
+              ],
+              "supported_dimensions": [
+                "concept:air__plating_carrier",
+                "concept:air__main_carrier",
+                "concept:channel__android_native_client"
+              ]
+            }
+          }
+        ],
+        "schema_version": 1,
+        "ref": "metric:air__net_sales_amt",
+        "required_filters": [
+          "day_num BETWEEN :start_day AND :end_day"
+        ],
+        "supported_dimensions": [
+          "concept:air__plating_carrier",
+          "concept:air__main_carrier",
+          "concept:channel__android_native_client"
+        ],
+        "model": "air",
+        "scope": "dataset",
+        "dataset": "air.sales"
+      },
+      "dataset": "air.sales",
+      "field": null,
+      "table_ref": null,
+      "column": null,
+      "columns": [],
+      "status": "valid",
+      "sql_eligible": true,
+      "issues": [],
+      "sources": [
+        "binding:air__sales_android",
+        "binding:air__sales_main",
+        "binding:air__sales_plating",
+        "concept:air__main_carrier",
+        "concept:air__plating_carrier",
+        "concept:channel__android_native_client",
+        "dataset:air.sales",
+        "field:air.sales.day_num",
+        "field:air.sales.net_amount"
+      ],
+      "reverse_refs": [],
+      "affected_metrics": [],
+      "schema_core_hash": null,
+      "join_proof": null,
+      "join_scope": null
+    },
+    {
+      "ref": "metric:air__raw_issue_ticket_cnt",
+      "kind": "metric",
+      "name": "原始出票张数",
+      "file_path": "semantic_models/air.semantic_model.yaml",
+      "yaml_content": "name: raw_issue_ticket_cnt\ndescription: 按签发日期汇总当期出票张数，不扣除当期退票。\ndisplay_name: 原始出票张数\nexpression:\n  sql: SUM(issued)\nnonportable_extensions:\n- vendor_name: SEMANTICA\n  data:\n    schema_version: 1\n    ref: metric:air__raw_issue_ticket_cnt\n    required_filters: &id001\n    - day_num BETWEEN :start_day AND :end_day\n    supported_dimensions: &id002\n    - concept:air__plating_carrier\n    - concept:air__main_carrier\nschema_version: 1\nref: metric:air__raw_issue_ticket_cnt\nrequired_filters: *id001\nsupported_dimensions: *id002\nmodel: air\nscope: dataset\ndataset: air.sales\n",
+      "payload": {
+        "name": "raw_issue_ticket_cnt",
+        "description": "按签发日期汇总当期出票张数，不扣除当期退票。",
+        "display_name": "原始出票张数",
+        "expression": {
+          "sql": "SUM(issued)"
+        },
+        "nonportable_extensions": [
+          {
+            "vendor_name": "SEMANTICA",
+            "data": {
+              "schema_version": 1,
+              "ref": "metric:air__raw_issue_ticket_cnt",
+              "required_filters": [
+                "day_num BETWEEN :start_day AND :end_day"
+              ],
+              "supported_dimensions": [
+                "concept:air__plating_carrier",
+                "concept:air__main_carrier"
+              ]
+            }
+          }
+        ],
+        "schema_version": 1,
+        "ref": "metric:air__raw_issue_ticket_cnt",
+        "required_filters": [
+          "day_num BETWEEN :start_day AND :end_day"
+        ],
+        "supported_dimensions": [
+          "concept:air__plating_carrier",
+          "concept:air__main_carrier"
+        ],
+        "model": "air",
+        "scope": "dataset",
+        "dataset": "air.sales"
+      },
+      "dataset": "air.sales",
+      "field": null,
+      "table_ref": null,
+      "column": null,
+      "columns": [],
+      "status": "valid",
+      "sql_eligible": true,
+      "issues": [],
+      "sources": [
+        "binding:air__sales_main",
+        "binding:air__sales_plating",
+        "concept:air__main_carrier",
+        "concept:air__plating_carrier",
+        "dataset:air.sales",
+        "field:air.sales.day_num",
+        "field:air.sales.issued"
+      ],
+      "reverse_refs": [
+        "metric:air__refund_ticket_ratio"
+      ],
+      "affected_metrics": [
+        "metric:air__refund_ticket_ratio"
+      ],
+      "schema_core_hash": null,
+      "join_proof": null,
+      "join_scope": null
+    },
+    {
+      "ref": "metric:air__refund_ticket_cnt",
+      "kind": "metric",
+      "name": "当期退票张数",
+      "file_path": "semantic_models/air.semantic_model.yaml",
+      "yaml_content": "name: refund_ticket_cnt\ndescription: 按退票发生日期汇总当期退票张数，包含往期签发客票。\ndisplay_name: 当期退票张数\nexpression:\n  sql: SUM(refunded)\nnonportable_extensions:\n- vendor_name: SEMANTICA\n  data:\n    schema_version: 1\n    ref: metric:air__refund_ticket_cnt\n    required_filters: &id001\n    - day_num BETWEEN :start_day AND :end_day\n    supported_dimensions: &id002\n    - concept:air__plating_carrier\n    - concept:air__main_carrier\nschema_version: 1\nref: metric:air__refund_ticket_cnt\nrequired_filters: *id001\nsupported_dimensions: *id002\nmodel: air\nscope: dataset\ndataset: air.sales\n",
+      "payload": {
+        "name": "refund_ticket_cnt",
+        "description": "按退票发生日期汇总当期退票张数，包含往期签发客票。",
+        "display_name": "当期退票张数",
+        "expression": {
+          "sql": "SUM(refunded)"
+        },
+        "nonportable_extensions": [
+          {
+            "vendor_name": "SEMANTICA",
+            "data": {
+              "schema_version": 1,
+              "ref": "metric:air__refund_ticket_cnt",
+              "required_filters": [
+                "day_num BETWEEN :start_day AND :end_day"
+              ],
+              "supported_dimensions": [
+                "concept:air__plating_carrier",
+                "concept:air__main_carrier"
+              ]
+            }
+          }
+        ],
+        "schema_version": 1,
+        "ref": "metric:air__refund_ticket_cnt",
+        "required_filters": [
+          "day_num BETWEEN :start_day AND :end_day"
+        ],
+        "supported_dimensions": [
+          "concept:air__plating_carrier",
+          "concept:air__main_carrier"
+        ],
+        "model": "air",
+        "scope": "dataset",
+        "dataset": "air.sales"
+      },
+      "dataset": "air.sales",
+      "field": null,
+      "table_ref": null,
+      "column": null,
+      "columns": [],
+      "status": "dangling",
+      "sql_eligible": false,
+      "issues": [
+        "refunded 不可用于生成 SQL"
+      ],
+      "sources": [
+        "binding:air__sales_main",
+        "binding:air__sales_plating",
+        "concept:air__main_carrier",
+        "concept:air__plating_carrier",
+        "dataset:air.sales",
+        "field:air.sales.day_num",
+        "field:air.sales.refunded"
+      ],
+      "reverse_refs": [
+        "metric:air__refund_ticket_ratio"
+      ],
+      "affected_metrics": [
+        "metric:air__refund_ticket_ratio"
+      ],
+      "schema_core_hash": null,
+      "join_proof": null,
+      "join_scope": null
+    },
+    {
+      "ref": "metric:air__net_ticket_cnt",
+      "kind": "metric",
+      "name": "净出票量",
+      "file_path": "semantic_models/air.semantic_model.yaml",
+      "yaml_content": "name: net_ticket_cnt\ndescription: 汇总统计期内的签发张数并扣减退票张数，单位为张。\ndisplay_name: 净出票量\nexpression:\n  sql: SUM(issued) - SUM(refunded)\nnonportable_extensions:\n- vendor_name: SEMANTICA\n  data:\n    schema_version: 1\n    ref: metric:air__net_ticket_cnt\n    required_filters: &id001\n    - day_num BETWEEN :start_day AND :end_day\n    supported_dimensions: &id002\n    - concept:air__plating_carrier\n    - concept:air__main_carrier\n    - concept:channel__android_native_client\n    metric_variants: &id003\n    - name: 扣除退票\n      sql: SUM(issued) - SUM(refunded)\n    - name: 原始出票\n      sql: SUM(issued)\nschema_version: 1\nref: metric:air__net_ticket_cnt\nrequired_filters: *id001\nsupported_dimensions: *id002\nmetric_variants: *id003\nmodel: air\nscope: dataset\ndataset: air.sales\n",
+      "payload": {
+        "name": "net_ticket_cnt",
+        "description": "汇总统计期内的签发张数并扣减退票张数，单位为张。",
+        "display_name": "净出票量",
+        "expression": {
+          "sql": "SUM(issued) - SUM(refunded)"
+        },
+        "nonportable_extensions": [
+          {
+            "vendor_name": "SEMANTICA",
+            "data": {
+              "schema_version": 1,
+              "ref": "metric:air__net_ticket_cnt",
+              "required_filters": [
+                "day_num BETWEEN :start_day AND :end_day"
+              ],
+              "supported_dimensions": [
+                "concept:air__plating_carrier",
+                "concept:air__main_carrier",
+                "concept:channel__android_native_client"
+              ],
+              "metric_variants": [
+                {
+                  "name": "扣除退票",
+                  "sql": "SUM(issued) - SUM(refunded)"
+                },
+                {
+                  "name": "原始出票",
+                  "sql": "SUM(issued)"
+                }
+              ]
+            }
+          }
+        ],
+        "schema_version": 1,
+        "ref": "metric:air__net_ticket_cnt",
+        "required_filters": [
+          "day_num BETWEEN :start_day AND :end_day"
+        ],
+        "supported_dimensions": [
+          "concept:air__plating_carrier",
+          "concept:air__main_carrier",
+          "concept:channel__android_native_client"
+        ],
+        "metric_variants": [
+          {
+            "name": "扣除退票",
+            "sql": "SUM(issued) - SUM(refunded)"
+          },
+          {
+            "name": "原始出票",
+            "sql": "SUM(issued)"
+          }
+        ],
+        "model": "air",
+        "scope": "dataset",
+        "dataset": "air.sales"
+      },
+      "dataset": "air.sales",
+      "field": null,
+      "table_ref": null,
+      "column": null,
+      "columns": [],
+      "status": "dangling",
+      "sql_eligible": false,
+      "issues": [
+        "refunded 不可用于生成 SQL"
+      ],
+      "sources": [
+        "binding:air__sales_android",
+        "binding:air__sales_main",
+        "binding:air__sales_plating",
+        "concept:air__main_carrier",
+        "concept:air__plating_carrier",
+        "concept:channel__android_native_client",
+        "dataset:air.sales",
+        "field:air.sales.day_num",
+        "field:air.sales.issued",
+        "field:air.sales.refunded"
+      ],
+      "reverse_refs": [],
+      "affected_metrics": [],
+      "schema_core_hash": null,
+      "join_proof": null,
+      "join_scope": null
+    },
+    {
+      "ref": "dataset:air.tickets",
+      "kind": "dataset",
+      "name": "tickets",
+      "file_path": "semantic_models/air.semantic_model.yaml",
+      "yaml_content": "model: air\nname: tickets\nsource: hive.air_dw.dwd_air_order_issue_di\nfields:\n  order_id:\n    name: order_id\n    expression:\n      sql: order_id\n    column: order_id\n  ticket_no:\n    name: ticket_no\n    expression:\n      sql: ticket_no\n    column: ticket_no\n  terminal_id:\n    name: terminal_id\n    expression:\n      sql: terminal_id\n    column: terminal_id\n  day_num:\n    name: day_num\n    expression:\n      sql: day_num\n    column: day_num\ntable_ref: hive.air_dw.dwd_air_order_issue_di\ngrain:\n- order_id\n- ticket_no\n",
+      "payload": {
+        "model": "air",
+        "name": "tickets",
+        "source": "hive.air_dw.dwd_air_order_issue_di",
+        "fields": {
+          "order_id": {
+            "name": "order_id",
+            "expression": {
+              "sql": "order_id"
+            },
+            "column": "order_id"
+          },
+          "ticket_no": {
+            "name": "ticket_no",
+            "expression": {
+              "sql": "ticket_no"
+            },
+            "column": "ticket_no"
+          },
+          "terminal_id": {
+            "name": "terminal_id",
+            "expression": {
+              "sql": "terminal_id"
+            },
+            "column": "terminal_id"
+          },
+          "day_num": {
+            "name": "day_num",
+            "expression": {
+              "sql": "day_num"
+            },
+            "column": "day_num"
+          }
+        },
+        "table_ref": "hive.air_dw.dwd_air_order_issue_di",
+        "grain": [
+          "order_id",
+          "ticket_no"
+        ]
+      },
+      "dataset": "air.tickets",
+      "field": null,
+      "table_ref": "hive.air_dw.dwd_air_order_issue_di",
+      "column": null,
+      "columns": [
+        "order_id",
+        "ticket_no",
+        "terminal_id",
+        "day_num"
+      ],
+      "status": "valid",
+      "sql_eligible": true,
+      "issues": [],
+      "sources": [
+        "field:air.tickets.order_id",
+        "field:air.tickets.ticket_no"
+      ],
+      "reverse_refs": [
+        "field:air.tickets.day_num",
+        "field:air.tickets.order_id",
+        "field:air.tickets.terminal_id",
+        "field:air.tickets.ticket_no",
+        "join:air__ticket_terminal"
+      ],
+      "affected_metrics": [],
+      "schema_core_hash": "2511353b4e862f09ff2da57d5c8f6417b97d22490305e7b65eaec6f77274f55c",
+      "join_proof": null,
+      "join_scope": null
+    },
+    {
+      "ref": "field:air.tickets.order_id",
+      "kind": "field",
+      "name": "order_id",
+      "file_path": "semantic_models/air.semantic_model.yaml",
+      "yaml_content": "name: order_id\nexpression:\n  sql: order_id\ncolumn: order_id\n",
+      "payload": {
+        "name": "order_id",
+        "expression": {
+          "sql": "order_id"
+        },
+        "column": "order_id"
+      },
+      "dataset": "air.tickets",
+      "field": "order_id",
+      "table_ref": "hive.air_dw.dwd_air_order_issue_di",
+      "column": "order_id",
+      "columns": [
+        "order_id",
+        "ticket_no",
+        "terminal_id",
+        "day_num"
+      ],
+      "status": "valid",
+      "sql_eligible": true,
+      "issues": [],
+      "sources": [
+        "dataset:air.tickets"
+      ],
+      "reverse_refs": [
+        "dataset:air.tickets"
+      ],
+      "affected_metrics": [],
+      "schema_core_hash": "2511353b4e862f09ff2da57d5c8f6417b97d22490305e7b65eaec6f77274f55c",
+      "join_proof": null,
+      "join_scope": null
+    },
+    {
+      "ref": "field:air.tickets.ticket_no",
+      "kind": "field",
+      "name": "ticket_no",
+      "file_path": "semantic_models/air.semantic_model.yaml",
+      "yaml_content": "name: ticket_no\nexpression:\n  sql: ticket_no\ncolumn: ticket_no\n",
+      "payload": {
+        "name": "ticket_no",
+        "expression": {
+          "sql": "ticket_no"
+        },
+        "column": "ticket_no"
+      },
+      "dataset": "air.tickets",
+      "field": "ticket_no",
+      "table_ref": "hive.air_dw.dwd_air_order_issue_di",
+      "column": "ticket_no",
+      "columns": [
+        "order_id",
+        "ticket_no",
+        "terminal_id",
+        "day_num"
+      ],
+      "status": "valid",
+      "sql_eligible": true,
+      "issues": [],
+      "sources": [
+        "dataset:air.tickets"
+      ],
+      "reverse_refs": [
+        "dataset:air.tickets"
+      ],
+      "affected_metrics": [],
+      "schema_core_hash": "2511353b4e862f09ff2da57d5c8f6417b97d22490305e7b65eaec6f77274f55c",
+      "join_proof": null,
+      "join_scope": null
+    },
+    {
+      "ref": "field:air.tickets.terminal_id",
+      "kind": "field",
+      "name": "terminal_id",
+      "file_path": "semantic_models/air.semantic_model.yaml",
+      "yaml_content": "name: terminal_id\nexpression:\n  sql: terminal_id\ncolumn: terminal_id\n",
+      "payload": {
+        "name": "terminal_id",
+        "expression": {
+          "sql": "terminal_id"
+        },
+        "column": "terminal_id"
+      },
+      "dataset": "air.tickets",
+      "field": "terminal_id",
+      "table_ref": "hive.air_dw.dwd_air_order_issue_di",
+      "column": "terminal_id",
+      "columns": [
+        "order_id",
+        "ticket_no",
+        "terminal_id",
+        "day_num"
+      ],
+      "status": "valid",
+      "sql_eligible": true,
+      "issues": [],
+      "sources": [
+        "dataset:air.tickets"
+      ],
+      "reverse_refs": [
+        "join:air__ticket_terminal"
+      ],
+      "affected_metrics": [],
+      "schema_core_hash": "2511353b4e862f09ff2da57d5c8f6417b97d22490305e7b65eaec6f77274f55c",
+      "join_proof": null,
+      "join_scope": null
+    },
+    {
+      "ref": "field:air.tickets.day_num",
+      "kind": "field",
+      "name": "day_num",
+      "file_path": "semantic_models/air.semantic_model.yaml",
+      "yaml_content": "name: day_num\nexpression:\n  sql: day_num\ncolumn: day_num\n",
+      "payload": {
+        "name": "day_num",
+        "expression": {
+          "sql": "day_num"
+        },
+        "column": "day_num"
+      },
+      "dataset": "air.tickets",
+      "field": "day_num",
+      "table_ref": "hive.air_dw.dwd_air_order_issue_di",
+      "column": "day_num",
+      "columns": [
+        "order_id",
+        "ticket_no",
+        "terminal_id",
+        "day_num"
+      ],
+      "status": "valid",
+      "sql_eligible": true,
+      "issues": [],
+      "sources": [
+        "dataset:air.tickets"
+      ],
+      "reverse_refs": [
+        "join:air__ticket_terminal"
+      ],
+      "affected_metrics": [],
+      "schema_core_hash": "2511353b4e862f09ff2da57d5c8f6417b97d22490305e7b65eaec6f77274f55c",
+      "join_proof": null,
+      "join_scope": null
+    },
+    {
+      "ref": "dataset:air.terminals",
+      "kind": "dataset",
+      "name": "terminals",
+      "file_path": "semantic_models/air.semantic_model.yaml",
+      "yaml_content": "model: air\nname: terminals\nsource: hive.air_dw.dim_client_terminal\nfields:\n  day_num:\n    name: day_num\n    expression:\n      sql: day_num\n    column: day_num\n  terminal_id:\n    name: terminal_id\n    expression:\n      sql: terminal_id\n    column: terminal_id\n  os:\n    name: os\n    expression:\n      sql: os_platform_code\n    column: os_platform_code\ntable_ref: hive.air_dw.dim_client_terminal\ngrain:\n- day_num\n- terminal_id\n",
+      "payload": {
+        "model": "air",
+        "name": "terminals",
+        "source": "hive.air_dw.dim_client_terminal",
+        "fields": {
+          "day_num": {
+            "name": "day_num",
+            "expression": {
+              "sql": "day_num"
+            },
+            "column": "day_num"
+          },
+          "terminal_id": {
+            "name": "terminal_id",
+            "expression": {
+              "sql": "terminal_id"
+            },
+            "column": "terminal_id"
+          },
+          "os": {
+            "name": "os",
+            "expression": {
+              "sql": "os_platform_code"
+            },
+            "column": "os_platform_code"
+          }
+        },
+        "table_ref": "hive.air_dw.dim_client_terminal",
+        "grain": [
+          "day_num",
+          "terminal_id"
+        ]
+      },
+      "dataset": "air.terminals",
+      "field": null,
+      "table_ref": "hive.air_dw.dim_client_terminal",
+      "column": null,
+      "columns": [
+        "terminal_id",
+        "os_platform_code",
+        "day_num"
+      ],
+      "status": "valid",
+      "sql_eligible": true,
+      "issues": [],
+      "sources": [
+        "field:air.terminals.day_num",
+        "field:air.terminals.terminal_id"
+      ],
+      "reverse_refs": [
+        "binding:air__terminal_android",
+        "field:air.terminals.day_num",
+        "field:air.terminals.os",
+        "field:air.terminals.terminal_id",
+        "join:air__ticket_terminal"
+      ],
+      "affected_metrics": [],
+      "schema_core_hash": "495c48e8ac999d4acdf6f0ed1604f39feb1544f089819a365113ebdaa28727e3",
+      "join_proof": null,
+      "join_scope": null
+    },
+    {
+      "ref": "field:air.terminals.day_num",
+      "kind": "field",
+      "name": "day_num",
+      "file_path": "semantic_models/air.semantic_model.yaml",
+      "yaml_content": "name: day_num\nexpression:\n  sql: day_num\ncolumn: day_num\n",
+      "payload": {
+        "name": "day_num",
+        "expression": {
+          "sql": "day_num"
+        },
+        "column": "day_num"
+      },
+      "dataset": "air.terminals",
+      "field": "day_num",
+      "table_ref": "hive.air_dw.dim_client_terminal",
+      "column": "day_num",
+      "columns": [
+        "terminal_id",
+        "os_platform_code",
+        "day_num"
+      ],
+      "status": "valid",
+      "sql_eligible": true,
+      "issues": [],
+      "sources": [
+        "dataset:air.terminals"
+      ],
+      "reverse_refs": [
+        "binding:air__terminal_android",
+        "dataset:air.terminals",
+        "join:air__ticket_terminal"
+      ],
+      "affected_metrics": [],
+      "schema_core_hash": "495c48e8ac999d4acdf6f0ed1604f39feb1544f089819a365113ebdaa28727e3",
+      "join_proof": null,
+      "join_scope": null
+    },
+    {
+      "ref": "field:air.terminals.terminal_id",
+      "kind": "field",
+      "name": "terminal_id",
+      "file_path": "semantic_models/air.semantic_model.yaml",
+      "yaml_content": "name: terminal_id\nexpression:\n  sql: terminal_id\ncolumn: terminal_id\n",
+      "payload": {
+        "name": "terminal_id",
+        "expression": {
+          "sql": "terminal_id"
+        },
+        "column": "terminal_id"
+      },
+      "dataset": "air.terminals",
+      "field": "terminal_id",
+      "table_ref": "hive.air_dw.dim_client_terminal",
+      "column": "terminal_id",
+      "columns": [
+        "terminal_id",
+        "os_platform_code",
+        "day_num"
+      ],
+      "status": "valid",
+      "sql_eligible": true,
+      "issues": [],
+      "sources": [
+        "dataset:air.terminals"
+      ],
+      "reverse_refs": [
+        "dataset:air.terminals",
+        "join:air__ticket_terminal"
+      ],
+      "affected_metrics": [],
+      "schema_core_hash": "495c48e8ac999d4acdf6f0ed1604f39feb1544f089819a365113ebdaa28727e3",
+      "join_proof": null,
+      "join_scope": null
+    },
+    {
+      "ref": "field:air.terminals.os",
+      "kind": "field",
+      "name": "os",
+      "file_path": "semantic_models/air.semantic_model.yaml",
+      "yaml_content": "name: os\nexpression:\n  sql: os_platform_code\ncolumn: os_platform_code\n",
+      "payload": {
+        "name": "os",
+        "expression": {
+          "sql": "os_platform_code"
+        },
+        "column": "os_platform_code"
+      },
+      "dataset": "air.terminals",
+      "field": "os",
+      "table_ref": "hive.air_dw.dim_client_terminal",
+      "column": "os_platform_code",
+      "columns": [
+        "terminal_id",
+        "os_platform_code",
+        "day_num"
+      ],
+      "status": "valid",
+      "sql_eligible": true,
+      "issues": [],
+      "sources": [
+        "dataset:air.terminals"
+      ],
+      "reverse_refs": [
+        "binding:air__terminal_android"
+      ],
+      "affected_metrics": [],
+      "schema_core_hash": "495c48e8ac999d4acdf6f0ed1604f39feb1544f089819a365113ebdaa28727e3",
+      "join_proof": null,
+      "join_scope": null
+    },
+    {
+      "ref": "metric:air__refund_ticket_ratio",
+      "kind": "metric",
+      "name": "当期退票张数率",
+      "file_path": "semantic_models/air.semantic_model.yaml",
+      "yaml_content": "name: refund_ticket_ratio\ndescription: 当期退票张数除以当期出票张数，按百分数展示，分母为零时留空。\ndisplay_name: 当期退票张数率\nexpression:\n  sql: ROUND(100.0 * AGG(sales.refund_ticket_cnt) / NULLIF(AGG(sales.raw_issue_ticket_cnt), 0), 2)\nnonportable_extensions:\n- vendor_name: SEMANTICA\n  data:\n    schema_version: 1\n    ref: metric:air__refund_ticket_ratio\n    supported_dimensions: &id001\n    - concept:air__plating_carrier\n    - concept:air__main_carrier\n    depends_on_metrics: &id002\n    - metric:air__refund_ticket_cnt\n    - metric:air__raw_issue_ticket_cnt\nschema_version: 1\nref: metric:air__refund_ticket_ratio\nsupported_dimensions: *id001\ndepends_on_metrics: *id002\nmodel: air\nscope: derived\nexpression_dependencies:\n- metric:air__raw_issue_ticket_cnt\n- metric:air__refund_ticket_cnt\n",
+      "payload": {
+        "name": "refund_ticket_ratio",
+        "description": "当期退票张数除以当期出票张数，按百分数展示，分母为零时留空。",
+        "display_name": "当期退票张数率",
+        "expression": {
+          "sql": "ROUND(100.0 * AGG(sales.refund_ticket_cnt) / NULLIF(AGG(sales.raw_issue_ticket_cnt), 0), 2)"
+        },
+        "nonportable_extensions": [
+          {
+            "vendor_name": "SEMANTICA",
+            "data": {
+              "schema_version": 1,
+              "ref": "metric:air__refund_ticket_ratio",
+              "supported_dimensions": [
+                "concept:air__plating_carrier",
+                "concept:air__main_carrier"
+              ],
+              "depends_on_metrics": [
+                "metric:air__refund_ticket_cnt",
+                "metric:air__raw_issue_ticket_cnt"
+              ]
+            }
+          }
+        ],
+        "schema_version": 1,
+        "ref": "metric:air__refund_ticket_ratio",
+        "supported_dimensions": [
+          "concept:air__plating_carrier",
+          "concept:air__main_carrier"
+        ],
+        "depends_on_metrics": [
+          "metric:air__refund_ticket_cnt",
+          "metric:air__raw_issue_ticket_cnt"
+        ],
+        "model": "air",
+        "scope": "derived",
+        "expression_dependencies": [
+          "metric:air__raw_issue_ticket_cnt",
+          "metric:air__refund_ticket_cnt"
+        ]
+      },
+      "dataset": null,
+      "field": null,
+      "table_ref": null,
+      "column": null,
+      "columns": [],
+      "status": "dangling",
+      "sql_eligible": false,
+      "issues": [
+        "当期退票张数 不可用于生成 SQL"
+      ],
+      "sources": [
+        "concept:air__main_carrier",
+        "concept:air__plating_carrier",
+        "metric:air__raw_issue_ticket_cnt",
+        "metric:air__refund_ticket_cnt"
+      ],
+      "reverse_refs": [],
+      "affected_metrics": [],
+      "schema_core_hash": null,
+      "join_proof": null,
+      "join_scope": null
+    },
+    {
+      "ref": "join:air__ticket_terminal",
+      "kind": "join",
+      "name": "ticket_terminal",
+      "file_path": "semantic_models/air.semantic_model.yaml",
+      "yaml_content": "schema_version: 1\nref: join:air__ticket_terminal\npartition_alignment:\n  from: day_num\n  to: day_num\nis_default_join: true\nname: ticket_terminal\nmodel: air\ncardinality: ManyToOne\njoin_keys:\n- from: terminal_id\n  to: terminal_id\nfrom: air.tickets\nto: air.terminals\n",
+      "payload": {
+        "schema_version": 1,
+        "ref": "join:air__ticket_terminal",
+        "partition_alignment": {
+          "from": "day_num",
+          "to": "day_num"
+        },
+        "is_default_join": true,
+        "name": "ticket_terminal",
+        "model": "air",
+        "cardinality": "ManyToOne",
+        "join_keys": [
+          {
+            "from": "terminal_id",
+            "to": "terminal_id"
+          }
+        ],
+        "from": "air.tickets",
+        "to": "air.terminals"
+      },
+      "dataset": null,
+      "field": null,
+      "table_ref": null,
+      "column": null,
+      "columns": [],
+      "status": "unverified",
+      "sql_eligible": false,
+      "issues": [
+        "B1 缺少右侧关联键唯一性证明，待核验"
+      ],
+      "sources": [
+        "dataset:air.terminals",
+        "dataset:air.tickets",
+        "field:air.terminals.day_num",
+        "field:air.terminals.terminal_id",
+        "field:air.tickets.day_num",
+        "field:air.tickets.terminal_id"
+      ],
+      "reverse_refs": [],
+      "affected_metrics": [],
+      "schema_core_hash": null,
+      "join_proof": null,
+      "join_scope": {
+        "project_id": "proj_air",
+        "batch_id": "b2",
+        "source_sha256": null,
+        "mapping_sha256": "1215c38565223d23941ec54b4e97530d49a96e1907cfc7e2300b11df45db02ec",
+        "ref": "join:air__ticket_terminal",
+        "direction": [
+          "air.tickets",
+          "air.terminals"
+        ],
+        "tables": [
+          "hive.air_dw.dwd_air_order_issue_di",
+          "hive.air_dw.dim_client_terminal"
+        ],
+        "keys": [
+          [
+            "terminal_id",
+            "terminal_id"
+          ]
+        ],
+        "alignment": [
+          "day_num",
+          "day_num"
+        ],
+        "cardinality": "ManyToOne"
+      }
+    }
+  ],
+  "impact_refs": []
 }

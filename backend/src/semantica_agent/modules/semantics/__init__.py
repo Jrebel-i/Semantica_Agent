@@ -1,1 +1,1 @@
-"""Zone C semantic catalog, strict 3-layer validation, legacy importer, and reviewable drafts."""
+"""Zone C semantic catalog, native Ossie and topic validation, and reviewable drafts."""

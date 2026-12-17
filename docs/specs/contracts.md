@@ -8,7 +8,7 @@ S01 运维入口沿用工作台平台管理权限。系统事件和任务的列�
 
 ## [ADR 0002](../adr/0002-pg-hybrid-retrieval.md) 兼容计划
 
-以下为目标扩展，沿用原授权体系并在实施时同步 OpenAPI、前端类型与兼容反例。公共 MCP 的十项输入输出不变。当前发布只在开启新上下文时解析，后续按固定发布与实时授权判断。
+十项公共 MCP 工具名称和输入结构保持不变，输出例外见 S17.8 至 S17.10。开启新上下文时解析当前发布，后续按固定发布与实时授权判断。
 
 | 入口 | 归属与升级约束 |
 | --- | --- |
@@ -20,7 +20,7 @@ S01 运维入口沿用工作台平台管理权限。系统事件和任务的列�
 
 ## [S17 数仓目标契约](17-ossie-native-models.md) · [#119](https://github.com/Jrebel-i/Semantica_Agent/issues/119)
 
-下表约束 0003 目标版本。旧模块条目记录基线。S17.1 定义契约，S17.8 同步 MCP 消费端，S17.13 在切换前复核 ADR 0002 第 5 条的变更及全部引用。当前运行版和路由总数不因排期改变。
+本节为当前运行契约，取代下文历史基线中的冲突条目。路由与类型见 [OpenAPI](../../web/contract/openapi.json)。移除 `POST /knowledge/{project_id}/zone-c/import-legacy` 和 `POST /distillation/{project_id}/proposals/from-legacy-import`，请求返回 404。所有入口共同校验原生文件，不转换旧格式。纯知识项目沿用原有权限，可审校本体和 Markdown 专题，禁用数仓模型、B 区、DTB、物理目录和导出。
 
 | 责任入口 | 目标契约与失败行为 |
 | --- | --- |
@@ -38,15 +38,15 @@ S01 运维入口沿用工作台平台管理权限。系统事件和任务的列�
 
 | 所在对象 | 唯一可用的扩展容器 | v1 数据中除必填整数 schema_version=1 外的键 |
 | --- | --- | --- |
-| 本体根、概念 | annotations.semantica | 根可省略且无附加键。String 值类型概念须有 ref、display_name |
-| 语义模型根、数据集指标 | nonportable_extensions 中唯一 vendor_name=SEMANTICA 的 data | 根可省略且无附加键。指标须有 ref |
-| 独立 Mapping 根 | 同上 | bindings，每项仅含 ref、concept_ref、fields。按本体概念和单个 dataset.field 核对标准映射 |
+| 本体根、概念 | annotations.semantica | 根可选，承载 scenarios、pending_metrics、rules。概念须有 ref、display_name，可引用专题 |
+| 语义模型根、数据集、关系、指标 | nonportable_extensions 中唯一 vendor_name=SEMANTICA 的 data | 根可省略。数据集声明粒度，关系声明稳定键和证明，指标须有 ref。详见 S17.2 |
+| 独立 Mapping 根 | 同上 | bindings、segments。按概念、模型与有序逻辑字段核对标准映射、标识关系和角色 |
 
-仅接收 `ontology/*.ontology.yaml`、`semantic_models/*.semantic_model.yaml`、`mappings/*.mapping.yaml` 各一层。先拦截内嵌映射、两处文档 iri 和非 JSON 标量，再按 Schema 与整树名称验证。首票每模型单数据集，物理列与 SUM(逻辑字段) 均需 expression.sql。数据集内部标识为 model.dataset，字段再加 .field。不得由指标 ref 推断公式名称。未支持的角色、切片、场景、专题、派生公式和方言补充均拒绝。
+YAML 路径限 `ontology/*.ontology.yaml`、`semantic_models/*.semantic_model.yaml`、`mappings/*.mapping.yaml` 各一层。专题路径为 `knowledge/<domain>/<slug>.md`。拒绝内嵌映射、两处文档 `iri` 和非 JSON 标量。按 Schema 与整树名称验证。数据集内部标识为 `model.dataset`，字段再加 `.field`。公式名称按数据集与实际指标名解析，禁止从 `ref` 推断。
 
 单文件 validate 和批量 validate-batch 使用相同校验。批量 files_summary 回传 structured_doc、normalized_yaml 与 diff_text。传入 baseline_files 时必须与本项目当前完整基线的路径、提交及 YAML 逐一一致，重复、缺漏或内容变化均返回 valid=false 和 SEMANTIC_BASE_COMMIT_CONFLICT。手工 proposals 核验 knowledge:assets，可带 preview_manifest_sha256，重新校验不一致返回 409。其他来源、审校队列和裁决核验 distill:manage。在审校队列中改动手工稿文件还要核验 knowledge:assets。批准绑定 project_id、proposal_id、revision、base_c_commit、base_commits、manifest_sha256、evidence_sha256 和审批人。Git 完成后才由提交事件交付 commit_sha。构建复查批准记录和每个文件的摘要。GET `/api/v1/knowledge/{project_id}/zone-c/published` 要求 knowledge:assets，返回 release_id、commit_sha 和 items 中的 entity_ref、file_path、display_name、definition。省略 release_id 读取当前发布，指定时必须命中该发布。未发布不从 Git 或提案补读。共享发布读取与回滚目标须具有匹配的 ossie_revision，缺失或不匹配返回 409 OSSIE_REVISION_MISMATCH。
 
-指标 ai_context 只接受 synonyms、examples、instructions。所有公开字符串（含对象名、说明、展示名及上下文）均不接收 A 区路径、文档标识或原文链接。首票拒绝这些位置的 HTTP(S) 和 file 链接，所有键值禁止 NUL。概念名保留锁定版 BUILT_IN_CONCEPTS 以及项目额外保留的 Timestamp、Double、Binary、Time。数据集和字段归语义模型。以 dataset:<模型名>.<数据集名> 区分各自获批的 B1 快照。即使引用同一物理表，也分别按所属语义模型文件的审批修订核对。
+指标 ai_context 只接受 synonyms、examples、instructions。所有公开字符串（含对象名、说明、展示名及上下文）均不接收 A 区路径、文档标识或原文链接。拒绝这些位置的 HTTP(S) 和 file 链接，所有键值禁止 NUL。概念名保留锁定版 BUILT_IN_CONCEPTS 以及项目额外保留的 Timestamp、Double、Binary、Time。数据集和字段归语义模型。以 dataset:<模型名>.<数据集名> 区分各自获批的 B1 快照。即使引用同一物理表，也分别按所属语义模型文件的审批修订核对。
 
 S17.8 采用 0003 对 ADR 0002 第 5 条的输出调整。`search_knowledge.c_zone_hits[]` 和 Web 引用保留稳定资产标识。精读原样传 `source_path` 到 `path`。服务端逐次核验身份、项目、固定发布、文件摘要、实时撤回及已登记目标。YAML 省略锚点须恰有一个可读目标，多项返回 `ANCHOR_REQUIRED`，传行号返回 `YAML_LINES_FORBIDDEN`。单资产视图的 `references` 只列新核验并登记的目标。对整篇可见的专题只返回一条 `ref`、`source_path`、首章 `anchor`、`start_line`、`end_line` 和 `section_count`，可按需读取 `p1` 至 `pN`（N 为本版章节数）。单独搜索某章不会授予其他章的锚点权限。专题锚点如 `p1`，可选范围须在章内，无锚点且无行号只在整篇可见时读全文。两类共用 32768 字符，Web 按轮、CLI 按会话累计，重复搜索不重置，超限返回 `READ_BUDGET_EXCEEDED`。检索调试的 `ref` 与评测排名用 `knowledge:…#p1` 区分章节，命中章节也计入所属专题。纠错目标使用稳定 `ref`。定位信息不授予 SQL 资格。
 
@@ -251,9 +251,9 @@ S10 负责按轮次持久化、推送和恢复下列 12 种事件。S08 关联�
 | PUT | `/knowledge/{project_id}/zone-c/files` | `knowledge:assets` |
 | GET | `/knowledge/{project_id}/export/ossie` | `knowledge:assets` |
 
-### S06.5 三层语义扩展
+### S06.5 语义扩展
 
-原有 `knowledge:assets` 授权和审校链路不变。`zone-c/entities` 可按 `rule`、`segment` 过滤。实体详情返回当前定义摘要 `definition_sha256`，覆盖项另有 `override_source` 和 `override_diff`。绑定摘要与 `POST zone-c/mapping-ledger/preview` 的 bind 请求支持可选 `role_alias`。单文件及批量校验使用[同一套规则](../../init/c_zone/README.md)。角色不明确时按字段返回 `SEMANTIC_ROLE_REQUIRED`。不改变公共 MCP 签名。
+沿用 `knowledge:assets` 与人工审校。`zone-c/entities` 支持 `rule`、`segment`，详情返回 `definition_sha256`。`POST zone-c/mapping-ledger/preview` 使用模型限定的数据集名。`remap` 只调整语义模型字段的 `expression.sql`。`bind` 要求对应本体和模型已有唯一 Mapping，同时追加标准映射和根扩展绑定，可提供 `role_alias`、`filter_predicate` 和有序 `composite_keys`。保存时按原项目、批次和提交重验单项差异。
 
 ### [S15 场景组织与审校](15-business-scenarios.md) · Step 1 复用与扩展
 
@@ -261,7 +261,7 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 
 | 交互 | 入口与责任 | 验收 |
 | --- | --- | --- |
-| 场景校验、目录、详情、反向引用 | S06 的 `validate`、`validate-batch` 接受可选的 `a_snapshot_ref` 基准，返回 `a_snapshot_ref` 与 `document_versions`。场景引用只在本项目核验，错误定位到文件与字段。`GET /knowledge/{project_id}/zone-c/entities/scenarios` 沿用 `knowledge:assets`。按 `commit_sha`、`a_snapshot_ref` 固定版本，支持 `page`、`page_size`、`search` 及详情 `scenario_ref`，用 `target_ref` 或 `doc_id` 和 `version_id` 反查可见场景。列表及详情返回可见目标、去重数量与版本状态。反查可见文档但原文无法核验时返回 409 `SCENARIO_SOURCE_UNAVAILABLE`，已撤回或不可见文档不返回所属场景 | S15-A1、A2 |
+| 场景校验、目录、详情、反向引用 | S06 `validate`、`validate-batch` 按本体和完整候选树验证。`GET /knowledge/{project_id}/zone-c/entities/scenarios` 要求 `knowledge:assets`，支持 `commit_sha`、`a_snapshot_ref`、`page`、`page_size`、`search`、`scenario_ref` 和 `target_ref`。只按资产或专题反查，返回 `knowledge_refs` | S15-A1 至 A3、L16 |
 | 编辑、送审、裁决 | S06 场景草稿复用 S11 手工稿。编辑核对 `knowledge:assets`，裁决另验 `distill:manage`，按修订返回冲突与裁决结果。沿用手工入口，不增加蒸馏通道 | S15-A1 至 A3 |
 | 原子提交、状态与兼容性 | S06 核验获批内容并提交，S11 跟踪构建请求，S07 提供实际发布与回滚状态。沿用 S06 导出约束 | S15-A3、A4 |
 
@@ -433,6 +433,6 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 
 ### #75 手工场景审校与提交
 
-- S06 的 `validate-batch` 返回 `files_summary[].diff_text`，`impact_summary` 包含受影响场景及已核验的 `scenario_document_versions`。S11 手工稿可同时修改场景与指标、概念。联合编辑时 PATCH 草稿传 `preview_manifest_sha256`，与服务器重新校验的摘要不一致返回 409。
-- 整份删除限已有的 `scenarios/` 清单，`operation=delete` 不带正文。存储时用空串及其 SHA-256 表示删除，以文件原提交号为基准。含删除的批次使用清单 v2，摘要为 ASCII 串 `v2:` 拼接 v1 四字段摘要小写十六进制串的 SHA-256。其他修订保持 v1。恢复须核验父提交、批准摘要和删除后的完整树。
-- S11 手工提案详情的 `delivery` 为场景修订提供 S07 当前发布、对应提交和构建状态，包含合并任务或同提交重试任务编号、阶段及失败码。不开放构建载荷。S07 增量允许场景 v1 清单的出现与移除，其他模板变化仍须全量构建。
+- S06 的 `validate-batch` 返回 `files_summary[].diff_text`，`impact_summary` 包含受影响场景。联合编辑时 PATCH 草稿传 `preview_manifest_sha256`，与服务器重验的摘要不一致返回 409。
+- 单场景删除只更新本体成员。整份删除仅限已有 Markdown 专题，`operation=delete` 不带正文。含文件删除的批次使用清单 v2，摘要为 ASCII 串 `v2:` 拼接 v1 四字段摘要小写十六进制串的 SHA-256。恢复核验父提交、批准摘要和删除后的完整树。
+- `delivery` 展示 S07 实际发布、提交、合并任务或重试编号、阶段及失败码。场景随本体索引，按成员分别核验取数资格。

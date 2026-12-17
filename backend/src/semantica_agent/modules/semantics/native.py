@@ -18,6 +18,7 @@ from sqlglot import exp
 
 from semantica_agent._vendor.ossie.validation.validate import BUILT_IN_CONCEPTS
 
+from .extensions import rule_has_expression
 from .topics import PART, parse_topic
 
 REVISION = "f215e7758e62353d44f76c88f92343f33fbce4eb"
@@ -240,6 +241,14 @@ class BusinessRule(Closed):
     exceptions: list[Text] = []
     effective_from: str | None = None
     effective_to: str | None = None
+
+    @field_validator("display_name", "description", "scope", "conditions", "exceptions")
+    @classmethod
+    def non_formula(cls, value):
+        for text in value if isinstance(value, list) else [value]:
+            if rule_has_expression(text):
+                raise ValueError("业务规则不能包含表列、SQL 或计算公式")
+        return value
 
     @field_validator("effective_from", "effective_to")
     @classmethod
@@ -625,7 +634,7 @@ def validate_tree(docs, project_type, *, pending_expansions=None):
     for path, raw in docs.items():
         layer = LAYERS[path.split("/")[0]]
         try:
-            if project_type != "warehouse" and layer != "ontology":
+            if project_type != "warehouse" and layer not in {"ontology", "knowledge"}:
                 raise Invalid("file_path", "纯知识项目不支持数仓模型")
             if layer == "knowledge":
                 continue

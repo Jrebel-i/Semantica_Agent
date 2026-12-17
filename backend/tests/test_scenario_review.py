@@ -1,21 +1,13 @@
 """S15.4 manual reviews use the same S06 commit path as other semantics."""
 
 import yaml
+from native_air import air_docs, reviewed
 from test_document_snapshots import kb as kb
-from test_scenario_catalog import (
-    AIR,
-    BASE,
-    DW,
-    KB,
-    PATH,
-    SALES,
-    commit,
-    read,
-    seed_reading,
-    warehouse,
-)
+from test_scenario_catalog import AIR, BASE, KB, PATH, SALES, read, scenes
 from test_scenario_drafts import payload, zone
 from test_zone_c_git_commit import _air_docs, _interrupt_commit, _manual_repo, _seed_user_headers
+
+DW = KB.replace("proj_kb", "proj_air")
 
 
 def post(client, url, **data):
@@ -34,7 +26,7 @@ def decision(item):
 
 def test_scenario_review_keeps_decisions_and_uses_document_snapshot(kb):
     client, settings = kb
-    seed_reading(client, settings)
+    reviewed(client, "proj_kb", {PATH: BASE})
     original = read(client, zone(KB) + "/files", path=PATH)["selected_file"]["yaml_content"]
     saved = post(
         client,
@@ -56,16 +48,19 @@ def test_scenario_review_keeps_decisions_and_uses_document_snapshot(kb):
 
 def test_last_scenario_deleted_once_after_interruption(kb):
     client, settings = kb
-    warehouse(client, settings)
-    commit(client, settings, "proj_air", PATH, BASE)
+    from test_native_adp import create_project
+
+    create_project(client, "proj_air")
+    reviewed(client, "proj_air", {PATH: BASE})
     repo = _manual_repo(settings)
     before = repo.read_tree(repo.get_head_sha())
-    before.pop(PATH)
+    before = yaml.safe_load(before[PATH])
+    before["annotations"]["semantica"]["scenarios"] = []
     saved = post(client, zone(DW) + "/drafts", **payload(client, DW, "delete", None))
     url = "/api/v1/distillation/proj_air/items/" + saved["proposal_id"]
     item = read(client, url)
-    assert item["manifest_version"] == "v2"
-    assert "-layer: scenario" in item["files"][0]["diff_text"]
+    assert item["manifest_version"] == "v1"
+    assert "scenario:air__adp" in item["files"][0]["diff_text"]
     post(client, url + "/decide", **decision(item))
     target = dict(proposal_id=saved["proposal_id"], revision=1)
     _interrupt_commit(client, settings, target)
@@ -74,38 +69,26 @@ def test_last_scenario_deleted_once_after_interruption(kb):
     restored = post(client, zone(DW) + "/commits/reconcile", **target)
     assert restored["recovered_from_git"] and restored["commit_sha"] == sha
     assert post(client, zone(DW) + "/commits", **target)["build_job_id"] == restored["build_job_id"]
-    assert repo.get_head_sha() == sha and repo.read_tree(sha) == before
+    assert repo.get_head_sha() == sha and yaml.safe_load(repo.read_tree(sha)[PATH]) == before
     assert read(client, DW)["items"]["total"] == 0
 
 
 def test_joint_target_removal_must_release_all_scenarios(kb):
-    client, settings = kb
-    warehouse(client, settings)
-    path = "semantic/air.yaml"
-    doc = yaml.safe_load(_air_docs()[path])
-    doc["metrics"] = [m for m in doc["metrics"] if m["ref"] != SALES]
-    change = dict(file_path=path, operation="update", structured_doc=doc)
-    preview = post(client, zone(DW) + "/validate-batch", files=[change])
-    assert not preview["valid"]
-    assert {"scenario:air__adp", "scenario:air__market"} <= set(
-        preview["impact_summary"]["affected_entities"]
+    client, _ = kb
+    reviewed(client, "proj_kb", {PATH: scenes(count=2)})
+    doc = yaml.safe_load(scenes(count=2))
+    root = doc["annotations"]["semantica"]
+    del root["pending_metrics"]
+    changes = [dict(file_path=PATH, operation="update", structured_doc=doc)]
+    for remaining in (2, 1, 0):
+        preview = post(client, zone(KB) + "/validate-batch", files=changes)
+        assert preview["valid"] == (remaining == 0)
+        if remaining:
+            root["scenarios"].pop()
+    reviewed(client, "proj_kb", {PATH: yaml.safe_dump(doc, allow_unicode=True)}, "update")
+    assert read(client, KB)["items"]["total"] == 0 and SALES not in str(
+        read(client, zone(KB) + "/files", path=PATH)["selected_file"]
     )
-    changes = [change, dict(file_path=PATH, operation="delete")]
-    item = post(
-        client,
-        "/api/v1/distillation/proj_air/proposals",
-        source="manual",
-        title="撤销",
-        files=changes,
-    )
-    post(
-        client,
-        "/api/v1/distillation/proj_air/items/" + item["proposal_id"] + "/decide",
-        **decision(item),
-    )
-    result = post(client, zone(DW) + "/commits", proposal_id=item["proposal_id"], revision=1)
-    tree = _manual_repo(settings).read_tree(result["commit_sha"])
-    assert PATH not in tree and SALES not in tree[path]
 
 
 def test_only_file_create_then_remove_is_still_a_buildable_tree(kb):
@@ -113,6 +96,7 @@ def test_only_file_create_then_remove_is_still_a_buildable_tree(kb):
     from test_build_sources import compile_project
 
     client, _ = kb
+    reviewed(client, "proj_kb", {PATH: scenes(count=0)})
     execute(client, submit(client, "full"))
     for operation, source in [("create", BASE), ("delete", None)]:
         saved = post(client, zone(KB) + "/drafts", **payload(client, KB, operation, source))
@@ -121,8 +105,8 @@ def test_only_file_create_then_remove_is_still_a_buildable_tree(kb):
         result = post(client, zone(KB) + "/commits", proposal_id=saved["proposal_id"], revision=1)
         view = compile_project(client)
         assert view["c_commit"] == result["commit_sha"]
-        assert ("scenario" in view["templates"]) == (operation == "create")
-        assert "scenario:" not in str(view["graph"] + view["chunks"])
+        assert "scenario" not in view["templates"]
+        assert any(n["kind"] == "scenario" for n in view["graph"]) == (operation == "create")
         assert not read(client, url)["delivery"]["effective"]
         execute(client, submit(client))
         after = read(client, url)
@@ -137,10 +121,13 @@ def test_only_file_create_then_remove_is_still_a_buildable_tree(kb):
         with Session(client.app.state.engine) as db:
             args = (db, "proj_kb", after["build_job_id"], result["commit_sha"])
             assert not revision_delivery(*args, b_version="unrelated", affected=[]).effective
-            ref = "metric:blocked"
+            ref = SALES
             db.add(
                 RuntimeDisable(
-                    project_id="proj_kb", ref=ref, reasons="[]", source_job_id=delivery["job_id"]
+                    project_id="proj_kb",
+                    ref=ref,
+                    reasons='["blocked"]',
+                    source_job_id=delivery["job_id"],
                 )
             )
             db.flush()
@@ -152,14 +139,17 @@ def test_only_file_create_then_remove_is_still_a_buildable_tree(kb):
 
 def test_joint_patch_rechecks_the_preview_and_supersedes_single_approval(kb):
     client, settings = kb
-    warehouse(client, settings)
+    from test_native_adp import create_project
+
+    create_project(client, "proj_air")
+    reviewed(client, "proj_air", air_docs() | {PATH: AIR})
     target = zone(DW)
     source = AIR.replace("机票业务", "新描述")
     draft = post(client, target + "/drafts", **payload(client, DW, "update", source))
     proposal = draft["proposal_id"]
     item = "/api/v1/distillation/proj_air/items/" + proposal
     post(client, item + "/decide", **decision(read(client, item)))
-    metric = "semantic/air.yaml"
+    metric = "semantic_models/air.semantic_model.yaml"
     body = dict(
         expected_revision=1,
         files=[

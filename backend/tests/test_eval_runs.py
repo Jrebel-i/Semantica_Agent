@@ -104,9 +104,12 @@ def test_failed_inference_retry_preserves_batch(chat, monkeypatch):
     assert data(client.get(url))["items"][0]["status"] == "completed"
 
 
-def test_warehouse_pair_through_outbox(card, monkeypatch):
+def test_warehouse_pair_through_outbox(warehouse, monkeypatch):
     import secrets
 
+    from native_query_helpers import chat_path
+    from test_build_sources import prepare_warehouse
+    from test_join_proofs import release
     from test_query_mapping import PERIOD, SALES
     from test_query_sample import KEY
 
@@ -115,7 +118,10 @@ def test_warehouse_pair_through_outbox(card, monkeypatch):
     from semantica_agent.modules.query.execution import Execution
     from semantica_agent.modules.warehouse.gateway import PollQueryResult, SubmitQueryResult
 
-    client, _, _, factory = card
+    client, _, factory, _ = warehouse
+    chat_path(client)
+    prepare_warehouse(warehouse)
+    release(warehouse)
     ratio = "ROUND(100.0*SUM(refund_ticket_cnt)/NULLIF(SUM(issue_ticket_cnt),0),2)"
     sql = f"SELECT {ratio} AS rate FROM {SALES} WHERE {PERIOD}"
     state = client.app.state
@@ -241,7 +247,9 @@ def test_promoted_ticket_not_in_evaluation_and_two_pinned_releases(chat, monkeyp
     assert data(client.get(ROOT + "/" + reports[0]["run_id"])) == reports[0]
 
 
-def test_carrier_options_are_offered_before_answering(card, monkeypatch):
+def test_metric_options_are_offered_before_answering(card, monkeypatch):
+    from native_query_helpers import QUESTION
+
     from semantica_agent.modules.chat import sandbox
     from semantica_agent.modules.chat.models import ChatEvent
     from semantica_agent.modules.query.execution import Execution
@@ -256,9 +264,7 @@ def test_carrier_options_are_offered_before_answering(card, monkeypatch):
     root = ROOT.replace("kb_gamma", "proj_dw")
     approve(
         client,
-        dict(
-            question="按承运人统计上月安卓端净销售额", references=["carrier"], clarifications=titles
-        ),
+        dict(question=QUESTION, references=["GMV"], clarifications=titles),
         root.replace("/runs", "/cases"),
     )
     run = data(client.post(root, json=START))

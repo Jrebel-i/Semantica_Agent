@@ -9,8 +9,8 @@ const root='/api/v1/distillation/dw/';
 function proposal(id:string,source='manual',rev=1){
   return {project_id:'dw',source,proposal_id:id,title:'定义 '+id,status:'pending_review',
     current_revision:rev,manifest_sha256:id+'manifest'+rev,evidence_sha256:id+'anchors'+rev,base_commits:{},file_count:1,
-    files:[{file_path:'ontology/'+id+'.yaml',operation:'update',content_sha256:'sha',yaml_content:'name: '+id+rev,
-      structured_doc:{},diff_text:'+ name: '+id+rev}],file_paths:['ontology/'+id+'.yaml'],
+    files:[{file_path:'ontology/'+id+'.ontology.yaml',operation:'update',content_sha256:'sha',yaml_content:'name: '+id+rev,
+      structured_doc:{},diff_text:'+ name: '+id+rev}],file_paths:['ontology/'+id+'.ontology.yaml'],
     revisions:[],decisions:[],field_pairs:[],evidence_refs:['doc:1'],affected_metrics:[],ambiguous_candidates:[]};
 }
 function reply(data:unknown,status=200){
@@ -131,7 +131,7 @@ it('compares regeneration before adoption, never approves and can reset the init
     if(!body) return reply(null);
     writes.push([path,body]);
     if(path.endsWith('re-reason')) return reply({revision:1,status:'ready',preview_id:'prev',
-      draft:{expected_revision:1,files:[{file_path:'ontology/a.yaml',operation:'update',yaml_content:'name: revised'}],evidence_refs:['doc:2']}});
+      draft:{expected_revision:1,files:[{file_path:'ontology/a.ontology.yaml',operation:'update',yaml_content:'name: revised'}],evidence_refs:['doc:2']}});
     return reply(proposal('a','correction',++rev));
   });
   await user.type(await screen.findByLabelText('重生成提示'),'核对口径');
@@ -321,7 +321,7 @@ it('saves edited YAML and evidence together when saving from evidence',async()=>
   await user.type(screen.getByTestId('input-evidence-rationale'),'已核对');
   await user.click(screen.getByTestId('btn-save-evidence-revision'));
   expect(writes).toEqual([expect.objectContaining({expected_revision:1,decision_rationale:'已核对',
-    files:[{operation:'update',file_path:'ontology/a.yaml',yaml_content:'name: a1 changed'}]})]);
+    files:[{operation:'update',file_path:'ontology/a.ontology.yaml',yaml_content:'name: a1 changed'}]})]);
   await user.click(screen.getByTestId('tab-review-files'));
   expect(screen.getByTestId('textarea-distill-yaml')).toHaveValue('name: a1 changed');
 });
@@ -342,7 +342,7 @@ it('reads the frozen file in both modes for a historical revision with the same 
   function revision(rev:number){
     const item=proposal('a','manual',rev);
     return {...item,revision_id:'r'+rev,revision:rev,
-      files:[{...item.files[0],structured_doc:{concepts:[{display_name:'名称'+rev}]}}]};
+      files:[{...item.files[0],structured_doc:{version:'0.3.0.dev0',name:'a',ontology:[{concept:'Order',type:'ValueType',extends:['String'],description:'订单',annotations:{semantica:{schema_version:1,ref:'concept:air__order',display_name:'名称'+rev}}}]}}]};
   }
   const current={...revision(2),revisions:[revision(1),revision(2)]};
   const {user}=start(path=>{
@@ -377,7 +377,7 @@ it.each(['correction','conversation','coldstart','gaps','b_zone_alignment'])('�
       return reply({target_count:0,target_documents:0,evidence_documents:5,targets:[]});
     }
     if(path==='items/a/re-reason') return reply({revision:3,preview_id:'synth_a',status:'ready',
-      draft:{expected_revision:3,files:[{file_path:'ontology/a.yaml',operation:'update',yaml_content:'name: 归并结果'}],
+      draft:{expected_revision:3,files:[{file_path:'ontology/a.ontology.yaml',operation:'update',yaml_content:'name: 归并结果'}],
       evidence_items:[{doc_id:'doc2',version_id:'v2',start_line:2,end_line:4}]}});
     return reply(null);
   },'all',{canAlign:true});

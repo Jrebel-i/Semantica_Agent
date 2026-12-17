@@ -17,7 +17,6 @@ export type ValidationIssueModel = components['schemas']['ValidationIssueModel']
 export type ZoneCCommitData = components['schemas']['ZoneCCommitData'];
 export type ZoneCCommitRunDetail = components['schemas']['ZoneCCommitRunDetail'];
 export type ZoneCCommitRunsData = components['schemas']['ZoneCCommitRunsData'];
-export type ImportLegacyData = components['schemas']['ImportLegacyData'];
 
 export async function fetchZoneCFiles(
   projectId: string,
@@ -89,7 +88,6 @@ export async function validateZoneCDraft(
   projectId: string,
   payload: {
     filePath: string;
-    snapshot?: string;
     yamlContent?: string | null;
     structuredDoc?: Record<string, unknown> | null;
   },
@@ -100,7 +98,6 @@ export async function validateZoneCDraft(
       method: 'POST',
       body: {
         file_path: payload.filePath,
-        a_snapshot_ref: payload.snapshot,
         yaml_content: payload.yamlContent ?? null,
         structured_doc: payload.structuredDoc ?? null,
       },
@@ -142,26 +139,6 @@ export async function createZoneCDraft(
   );
 }
 
-export async function importZoneCLegacy(
-  projectId: string,
-  payload: {
-    domain: string;
-    legacyConceptsYaml?: string | null;
-    legacyMetricsYaml?: string | null;
-  },
-): Promise<ApiResult<ImportLegacyData>> {
-  return apiRequest<ImportLegacyData>(
-    `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-c/import-legacy`,
-    {
-      method: 'POST',
-      body: {
-        domain: payload.domain,
-        legacy_concepts_yaml: payload.legacyConceptsYaml ?? null,
-        legacy_metrics_yaml: payload.legacyMetricsYaml ?? null,
-      },
-    },
-  );
-}
 
 export async function listZoneCCommits(
   projectId: string,
@@ -254,7 +231,6 @@ export function downloadOssie(projectId: string, releaseId: string, signal: Abor
 export type ScenarioCatalog = components['schemas']['ScenarioCatalog'];
 export type ScenarioDetail = components['schemas']['ScenarioDetail'];
 export type ScenarioTarget = components['schemas']['ScenarioTarget'];
-export type ScenarioDocument = components['schemas']['ScenarioDocument'];
 
 export function fetchScenarios(
   projectId: string,
@@ -285,9 +261,9 @@ export function fetchScenarioEditor(projectId: string, selection: ScenarioSelect
 export type BatchChange = components['schemas']['ZoneCBatchFileInput'];
 export type BatchPreview = components['schemas']['ValidateZoneCBatchData'];
 
-export function previewRevision(projectId: string, files: BatchChange[], snapshot?: string | null, signal?: AbortSignal) {
+export function previewRevision(projectId: string, files: BatchChange[], signal?: AbortSignal) {
   return apiRequest<BatchPreview>(`/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-c/validate-batch`, {
-    method: 'POST', body: { files, a_snapshot_ref: snapshot }, signal,
+    method: 'POST', body: { files }, signal,
   });
 }
 

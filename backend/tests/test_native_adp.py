@@ -417,7 +417,7 @@ def test_legacy_endpoints_cannot_create_drafts(warehouse):
     payload = {"title": "历史模板", "domain": "air", "legacy_concepts_yaml": "concepts: []"}
     for route in (ZONE + "/import-legacy", REVIEW + "/proposals/from-legacy-import"):
         response = client.post(route, json=payload)
-        assert response.status_code == 422 and response.json()["code"] == "SEMANTIC_INVALID_PATH"
+        assert response.status_code == 404
     assert not data(client.get(ZONE + "/files"))["drafts"]
 
 

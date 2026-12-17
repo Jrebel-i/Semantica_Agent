@@ -46,7 +46,7 @@ packages = ["src/semantica_agent"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests", "../tests"]
-pythonpath = ["src"]
+pythonpath = ["src", ".."]
 
 [tool.ruff]
 extend-exclude = ["src/semantica_agent/_vendor"]

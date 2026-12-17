@@ -60,29 +60,28 @@ def test_two_facts_only_combine_after_grouping_on_the_same_complete_keys(warehou
     path = test_join_proofs.PATH
     mapping = yaml.safe_load(docs[path])
     ds = mapping["datasets"][-1]
-    ds["fields"]["revenue"] = {"column": "revenue_amt"}
-    ds["table_ref"] = "hive.air_dw.revenue_daily"
-    docs[path] = yaml.safe_dump(mapping, allow_unicode=True)
-    semantics = yaml.safe_load(docs["semantic/air.yaml"])
-    semantics["metrics"].append(
+    ds["fields"].append(dict(name="revenue", expression=dict(sql="revenue_amt")))
+    ds["source"] = "hive.air_dw.revenue_daily"
+    ds["metrics"] = [
         dict(
-            ref="metric:air__revenue",
+            name="revenue_total",
             display_name="销售金额",
             description="每日按终端汇总",
-            origin="manual",
-            approval_policy="manual_required",
-            scope="dataset",
-            dataset="terminals",
-            expression={"sql": "SUM(revenue)"},
+            expression=dict(sql="SUM(revenue)"),
+            nonportable_extensions=[
+                dict(
+                    vendor_name="SEMANTICA", data=dict(schema_version=1, ref="metric:air__revenue")
+                )
+            ],
         )
-    )
-    docs["semantic/air.yaml"] = yaml.safe_dump(semantics, allow_unicode=True)
+    ]
+    docs[path] = yaml.safe_dump(mapping, allow_unicode=True)
     for fixture in [test_build_sources, test_join_proofs]:
         monkeypatch.setattr(fixture, "_air_docs", lambda: docs)
     prepare_warehouse(warehouse)
     approved(warehouse[0])
     view = release(warehouse)().manifest
-    right = ds["table_ref"]
+    right = ds["source"]
     direct = SQL.replace(RIGHT, right).replace("COUNT(t.ticket_no)", "SUM(d.revenue_amt)")
     grouped = f"""WITH a AS (
         SELECT terminal_id,day_num,COUNT(ticket_no) AS cnt FROM {LEFT}
@@ -139,8 +138,8 @@ def test_proof_is_not_a_flag_and_cannot_be_reused_after_drift(published):
         (("join_proofs", JOIN, "decision_id"), None),
         (("join_proofs", JOIN, "commit"), "changed"),
         (("evidence", JOIN, "sql_eligible"), False),
-        (("evidence", "field:tickets.terminal_id", "sql_eligible"), False),
-        (("evidence", "dataset:terminals", "payload", "grain"), ["os"]),
+        (("evidence", "field:air.tickets.terminal_id", "sql_eligible"), False),
+        (("evidence", "dataset:air.terminals", "payload", "grain"), ["os"]),
         (("quarantine", "table:" + RIGHT), ["unavailable"]),
         (("evidence", JOIN, "payload", "is_default_join"), False),
     ):

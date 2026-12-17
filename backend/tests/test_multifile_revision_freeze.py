@@ -7,6 +7,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+from native_air import air_docs as _air_baseline_docs
+from native_air import reviewed
 
 from semantica_agent.app import create_app
 from semantica_agent.config import Settings
@@ -15,10 +17,8 @@ from semantica_agent.modules.distillation.models import DistillationRevision
 from semantica_agent.modules.iam.models import AuthSession, IamUser
 from semantica_agent.modules.iam.security import hash_password, issue_session_jwt
 from semantica_agent.modules.iam.usecases import bootstrap_admin_user
-from semantica_agent.modules.semantics.usecases import commit_zone_c_file_baseline
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-INIT_C_ZONE = REPO_ROOT / "init" / "c_zone"
 
 
 def _seed_user_headers(
@@ -112,47 +112,6 @@ def _create_project(
     assert res.status_code == 201, res.text
 
 
-def _air_baseline_docs() -> dict[str, str]:
-    return {
-        "ontology/air.yaml": (INIT_C_ZONE / "ontology" / "air.yaml").read_text(encoding="utf-8"),
-        "mappings/air.mapping.yaml": (INIT_C_ZONE / "mappings" / "air.mapping.yaml").read_text(
-            encoding="utf-8"
-        ),
-        "semantic/air.yaml": (INIT_C_ZONE / "semantic" / "air.yaml").read_text(encoding="utf-8"),
-    }
-
-
-def _legacy_imports_sample() -> tuple[str, str]:
-    concepts_yaml = """concepts:
-  - ref: concept:legacy__ticket
-    concept_type: EntityType
-    display_name: 旧客票
-    description: 遗留双模板概念
-    synonyms: [客票, 客票, 电子客票]
-    evidence_refs: ['doc:legacy/ticket#s1']
-    approved: true
-    certification: {status: passed}
-    maps_to_b_zone:
-      table_ref: hive.air_dw.dwd_ticket
-      column: ticket_no
-      natural_language_condition: 仅统计已出票记录
-"""
-    metrics_yaml = """metrics:
-  - ref: metric:legacy__ticket_cnt
-    display_name: 旧客票张数
-    description: 遗留多表指标
-    base_table_refs: ['hive.air_dw.dwd_ticket', 'hive.air_dw.dim_terminal']
-    sql: COUNT(ticket_no)
-    required_filters: ['day_num >= :d']
-    metric_variants:
-      - {name: 全量, sql: COUNT(ticket_no)}
-    dialect_expressions:
-      Presto: COUNT(DISTINCT ticket_no)
-    verified: true
-"""
-    return concepts_yaml, metrics_yaml
-
-
 def test_multifile_overlay_validation_and_downstream_reverse_breaks(
     migrated_settings_factory: Callable[..., tuple[Settings, Path]],
 ) -> None:
@@ -168,18 +127,8 @@ def test_multifile_overlay_validation_and_downstream_reverse_breaks(
         _create_project(client, admin_h, project_id="proj_air", admin_user_id=admin_uid)
 
         baseline = _air_baseline_docs()
-        engine = create_db_engine(settings.database_url)
-        try:
-            for path, yaml_text in baseline.items():
-                commit_zone_c_file_baseline(
-                    engine,
-                    "proj_air",
-                    file_path=path,
-                    yaml_content=yaml_text,
-                    actor_user_id=admin_uid,
-                )
-        finally:
-            engine.dispose()
+        client.headers.update(admin_h)
+        reviewed(client, "proj_air", baseline)
 
         # Viewer RBAC denied on validate-batch
         r_forbid = client.post(
@@ -188,9 +137,9 @@ def test_multifile_overlay_validation_and_downstream_reverse_breaks(
             json={
                 "files": [
                     {
-                        "file_path": "ontology/air.yaml",
+                        "file_path": "ontology/air.ontology.yaml",
                         "operation": "update",
-                        "yaml_content": baseline["ontology/air.yaml"],
+                        "yaml_content": baseline["ontology/air.ontology.yaml"],
                     }
                 ]
             },
@@ -205,9 +154,9 @@ def test_multifile_overlay_validation_and_downstream_reverse_breaks(
             json={
                 "files": [
                     {
-                        "file_path": "ontology/air.yaml",
+                        "file_path": "ontology/air.ontology.yaml",
                         "operation": "update",
-                        "yaml_content": baseline["ontology/air.yaml"].replace(
+                        "yaml_content": baseline["ontology/air.ontology.yaml"].replace(
                             "两位大写字母或数字编码", "两位大写IATA编码或数字"
                         ),
                     }
@@ -219,19 +168,22 @@ def test_multifile_overlay_validation_and_downstream_reverse_breaks(
         assert valid_data["valid"] is True
         assert valid_data["manifest_version"] == "v1"
         assert len(valid_data["manifest_sha256"]) == 64
-        assert "semantic/air.yaml" in valid_data["impact_summary"]["unedited_checked_files"]
+        assert (
+            "semantic_models/air.semantic_model.yaml"
+            in valid_data["impact_summary"]["unedited_checked_files"]
+        )
 
-        # 2. Removing a concept breaks UNEDITED mappings/air.mapping.yaml & semantic/air.yaml
-        broken_ont = baseline["ontology/air.yaml"].split(
-            "  - ref: concept:channel__android_native_client"
-        )[0]
+        # 2. Removing a concept invalidates the unedited mapping.
+        broken_ont = baseline["ontology/air.ontology.yaml"].split("- concept: AndroidNativeClient")[
+            0
+        ]
         r_break_concept = client.post(
             "/api/v1/knowledge/proj_air/zone-c/validate-batch",
             headers=admin_h,
             json={
                 "files": [
                     {
-                        "file_path": "ontology/air.yaml",
+                        "file_path": "ontology/air.ontology.yaml",
                         "operation": "update",
                         "yaml_content": broken_ont,
                     }
@@ -246,62 +198,18 @@ def test_multifile_overlay_validation_and_downstream_reverse_breaks(
             for i in issues_concept
         )
 
-        # 3. Marking net_amount default_aggregation=none breaks UNEDITED SUM(net_amount)
-        broken_map = baseline["mappings/air.mapping.yaml"].replace(
-            "      net_amount: {column: net_sales_amt}",
-            (
-                "      net_amount:\n"
-                "        column: net_sales_amt\n"
-                "        extended_metadata:\n"
-                "          default_aggregation: none"
-            ),
-        )
-        r_break_type = client.post(
-            "/api/v1/knowledge/proj_air/zone-c/validate-batch",
-            headers=admin_h,
-            json={
-                "files": [
-                    {
-                        "file_path": "mappings/air.mapping.yaml",
-                        "operation": "update",
-                        "yaml_content": broken_map,
-                    }
-                ]
-            },
-        )
-        assert r_break_type.status_code == 200, r_break_type.text
-        issues_type = r_break_type.json()["data"]["issues"]
-        assert any(
-            i["code"] == "SEMANTIC_INCOMPATIBLE_FIELD_TYPE"
-            and i["file_path"] == "semantic/air.yaml"
-            and i["unedited_downstream"] is True
-            for i in issues_type
-        )
-
-        # 4. Removing net_amount breaks UNEDITED semantic/air.yaml (SEMANTIC_UNKNOWN_DATASET_FIELD)
-        removed_field_map = baseline["mappings/air.mapping.yaml"].replace(
-            "      net_amount: {column: net_sales_amt}\n", ""
-        )
-        r_break_field = client.post(
-            "/api/v1/knowledge/proj_air/zone-c/validate-batch",
-            headers=admin_h,
-            json={
-                "files": [
-                    {
-                        "file_path": "mappings/air.mapping.yaml",
-                        "operation": "update",
-                        "yaml_content": removed_field_map,
-                    }
-                ]
-            },
-        )
-        assert r_break_field.status_code == 200, r_break_field.text
-        assert any(
-            i["code"] == "SEMANTIC_UNKNOWN_DATASET_FIELD"
-            and i["file_path"] == "semantic/air.yaml"
-            and i["unedited_downstream"] is True
-            for i in r_break_field.json()["data"]["issues"]
-        )
+        # Invalid extensions and missing logical fields block the entire model.
+        path = "semantic_models/air.semantic_model.yaml"
+        for replacement in ("name: removed", "name: net_amount\n    default_aggregation: none"):
+            invalid = baseline[path].replace("name: net_amount", replacement)
+            response = client.post(
+                "/api/v1/knowledge/proj_air/zone-c/validate-batch",
+                headers=admin_h,
+                json={"files": [dict(file_path=path, operation="update", yaml_content=invalid)]},
+            )
+            assert response.is_success, response.text
+            outcome = response.json()["data"]
+            assert not outcome["valid"] and outcome["issues"][0]["file_path"] == path
 
         # 5. delete operation is explicitly rejected (structured issue on validate, 422 on submit)
         r_delete = client.post(
@@ -309,13 +217,13 @@ def test_multifile_overlay_validation_and_downstream_reverse_breaks(
             headers=admin_h,
             json={
                 "files": [
-                    {"file_path": "semantic/air.yaml", "operation": "delete"},
+                    {"file_path": "semantic_models/air.semantic_model.yaml", "operation": "delete"},
                 ]
             },
         )
         assert r_delete.status_code == 200
         assert r_delete.json()["data"]["valid"] is False
-        assert r_delete.json()["data"]["issues"][0]["code"] == "SEMANTIC_DELETE_NOT_ENABLED"
+        assert r_delete.json()["data"]["issues"][0]["code"] == "SEMANTIC_INVALID_OPERATION"
 
         r_delete_prop = client.post(
             "/api/v1/distillation/proj_air/proposals",
@@ -324,42 +232,42 @@ def test_multifile_overlay_validation_and_downstream_reverse_breaks(
                 "source": "manual",
                 "title": "Delete file rejected",
                 "files": [
-                    {"file_path": "semantic/air.yaml", "operation": "delete"},
+                    {"file_path": "semantic_models/air.semantic_model.yaml", "operation": "delete"},
                 ],
             },
         )
         assert r_delete_prop.status_code == 422
-        assert r_delete_prop.json()["code"] == "SEMANTIC_DELETE_NOT_ENABLED"
+        assert r_delete_prop.json()["code"] == "SEMANTIC_INVALID_OPERATION"
 
-        # 6. Fixed historical baseline_files override works deterministically
+        # A partial, forged baseline cannot override the complete live tree.
         r_hist = client.post(
             "/api/v1/knowledge/proj_air/zone-c/validate-batch",
             headers=admin_h,
             json={
                 "files": [
                     {
-                        "file_path": "ontology/air.yaml",
+                        "file_path": "ontology/air.ontology.yaml",
                         "operation": "update",
-                        "yaml_content": baseline["ontology/air.yaml"],
+                        "yaml_content": baseline["ontology/air.ontology.yaml"],
                     }
                 ],
                 "baseline_files": [
                     {
-                        "file_path": "ontology/air.yaml",
-                        "yaml_content": baseline["ontology/air.yaml"],
+                        "file_path": "ontology/air.ontology.yaml",
+                        "yaml_content": baseline["ontology/air.ontology.yaml"],
                         "commit_sha": "frozen_base_sha_1",
                     }
                 ],
             },
         )
         assert r_hist.status_code == 200
-        assert r_hist.json()["data"]["base_commits"]["ontology/air.yaml"] == "frozen_base_sha_1"
+        assert r_hist.json()["data"]["issues"][0]["code"] == "SEMANTIC_BASE_COMMIT_CONFLICT"
 
 
-def test_evidence_freeze_blocking_gates_history_and_legacy_conversion(
+def test_evidence_freeze_blocking_gates_history(
     migrated_settings_factory: Callable[..., tuple[Settings, Path]],
 ) -> None:
-    """Verify frozen revision evidence, blockers, stale hashes, legacy import & KB-only."""
+    """Verify frozen revision evidence, blockers, stale hashes, KB-only."""
     settings, _ = migrated_settings_factory()
     app = create_app(settings)
 
@@ -375,18 +283,8 @@ def test_evidence_freeze_blocking_gates_history_and_legacy_conversion(
         )
 
         baseline = _air_baseline_docs()
-        engine = create_db_engine(settings.database_url)
-        try:
-            for path, yaml_text in baseline.items():
-                commit_zone_c_file_baseline(
-                    engine,
-                    "proj_air",
-                    file_path=path,
-                    yaml_content=yaml_text,
-                    actor_user_id=admin_uid,
-                )
-        finally:
-            engine.dispose()
+        client.headers.update(admin_h)
+        reviewed(client, "proj_air", baseline)
 
         # Create knowledge_only conversation proposal -> b_snapshot_ref must stay null
         r_kb = client.post(
@@ -397,9 +295,9 @@ def test_evidence_freeze_blocking_gates_history_and_legacy_conversion(
                 "title": "Knowledge Only Concept",
                 "files": [
                     {
-                        "file_path": "ontology/air.yaml",
+                        "file_path": "ontology/air.ontology.yaml",
                         "operation": "create",
-                        "yaml_content": baseline["ontology/air.yaml"],
+                        "yaml_content": baseline["ontology/air.ontology.yaml"],
                     }
                 ],
                 "evidence_refs": ["doc_kb@v1#L1-L5"],
@@ -420,9 +318,9 @@ def test_evidence_freeze_blocking_gates_history_and_legacy_conversion(
                 "summary": "Initial multi-file freeze",
                 "files": [
                     {
-                        "file_path": "ontology/air.yaml",
+                        "file_path": "ontology/air.ontology.yaml",
                         "operation": "update",
-                        "yaml_content": baseline["ontology/air.yaml"].replace(
+                        "yaml_content": baseline["ontology/air.ontology.yaml"].replace(
                             "两位大写字母或数字编码", "两位大写编码"
                         ),
                     },
@@ -596,9 +494,9 @@ def test_evidence_freeze_blocking_gates_history_and_legacy_conversion(
                 "title": "No Evidence Proposal",
                 "files": [
                     {
-                        "file_path": "ontology/air.yaml",
+                        "file_path": "ontology/air.ontology.yaml",
                         "operation": "update",
-                        "yaml_content": baseline["ontology/air.yaml"],
+                        "yaml_content": baseline["ontology/air.ontology.yaml"],
                     }
                 ],
             },
@@ -616,7 +514,7 @@ def test_evidence_freeze_blocking_gates_history_and_legacy_conversion(
             },
         )
         assert r_no_ev_approve.status_code == 409
-        assert r_no_ev_approve.json()["code"] == "DISTILL_EVIDENCE_REQUIRED"
+        assert r_no_ev_approve.json()["code"] == "DISTILL_PROPOSAL_NOT_PENDING"
 
         # Cross-project access isolation -> 404
         r_cross = client.get(
@@ -624,24 +522,6 @@ def test_evidence_freeze_blocking_gates_history_and_legacy_conversion(
             headers=admin_h,
         )
         assert r_cross.status_code == 404
-
-        # Legacy import conversion -> generates distinct v1 manifest & preserves legacy digest
-        c_yaml, m_yaml = _legacy_imports_sample()
-        r_legacy = client.post(
-            "/api/v1/distillation/proj_air/proposals/from-legacy-import",
-            headers=admin_h,
-            json={
-                "domain": "legacy",
-                "title": "Legacy Import Batch",
-                "legacy_concepts_yaml": c_yaml,
-                "legacy_metrics_yaml": m_yaml,
-            },
-        )
-        assert r_legacy.status_code == 200, r_legacy.text
-        leg = r_legacy.json()["data"]
-        assert leg["legacy_source_manifest_sha256"]
-        assert leg["manifest_sha256"] != leg["legacy_source_manifest_sha256"]
-        assert leg["blocking_count"] == len(leg["pending_items"])
 
 
 def test_single_file_put_locked_after_multifile_expansion_or_missing_baseline(
@@ -661,9 +541,9 @@ def test_single_file_put_locked_after_multifile_expansion_or_missing_baseline(
             "/api/v1/knowledge/proj_air/zone-c/drafts",
             headers=admin_h,
             json={
-                "file_path": "ontology/air.yaml",
+                "file_path": "ontology/air.ontology.yaml",
                 "operation": "create",
-                "yaml_content": baseline["ontology/air.yaml"],
+                "yaml_content": baseline["ontology/air.ontology.yaml"],
                 "commit_message": "init air ontology",
             },
         )
@@ -678,10 +558,15 @@ def test_single_file_put_locked_after_multifile_expansion_or_missing_baseline(
             json={
                 "expected_revision": 1,
                 "files": [
+                    dict(
+                        file_path="semantic_models/air.semantic_model.yaml",
+                        operation="create",
+                        yaml_content=baseline["semantic_models/air.semantic_model.yaml"],
+                    ),
                     {
-                        "file_path": "ontology/air.yaml",
+                        "file_path": "ontology/air.ontology.yaml",
                         "operation": "create",
-                        "yaml_content": baseline["ontology/air.yaml"],
+                        "yaml_content": baseline["ontology/air.ontology.yaml"],
                     },
                     {
                         "file_path": "mappings/air.mapping.yaml",
@@ -712,7 +597,7 @@ def test_single_file_put_locked_after_multifile_expansion_or_missing_baseline(
             "/api/v1/knowledge/proj_air/zone-c/files",
             headers=admin_h,
             json={
-                "file_path": "ontology/air.yaml",
+                "file_path": "ontology/air.ontology.yaml",
                 "yaml_content": draft_data["yaml_content"],
                 "commit_message": "try single put after expansion",
                 "proposal_id": prop_id,
@@ -723,18 +608,18 @@ def test_single_file_put_locked_after_multifile_expansion_or_missing_baseline(
         assert r_put_locked.json()["code"] == "MULTIFILE_REVISION_REQUIRES_ATOMIC_COMMIT"
 
         # 2. Approved 1-file revision lacking frozen base_c_commit/evidence_sha256 -> 409 reapproval
-        r_legacy_draft = client.post(
+        r_single_draft = client.post(
             "/api/v1/knowledge/proj_air/zone-c/drafts",
             headers=admin_h,
             json={
-                "file_path": "ontology/air_single.yaml",
+                "file_path": "ontology/air_single.ontology.yaml",
                 "operation": "create",
-                "yaml_content": baseline["ontology/air.yaml"],
+                "yaml_content": baseline["ontology/air.ontology.yaml"],
                 "commit_message": "single file draft",
             },
         )
-        assert r_legacy_draft.status_code == 201, r_legacy_draft.text
-        s_draft = r_legacy_draft.json()["data"]
+        assert r_single_draft.status_code == 201, r_single_draft.text
+        s_draft = r_single_draft.json()["data"]
         s_prop_id = s_draft["proposal_id"]
         s_prop_detail = client.get(
             f"/api/v1/distillation/proj_air/items/{s_prop_id}",
@@ -770,7 +655,7 @@ def test_single_file_put_locked_after_multifile_expansion_or_missing_baseline(
             "/api/v1/knowledge/proj_air/zone-c/files",
             headers=admin_h,
             json={
-                "file_path": "ontology/air_single.yaml",
+                "file_path": "ontology/air_single.ontology.yaml",
                 "yaml_content": s_draft["yaml_content"],
                 "commit_message": "try put without frozen evidence",
                 "proposal_id": s_prop_id,

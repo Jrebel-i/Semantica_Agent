@@ -14,15 +14,10 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import Engine, select
-from sqlalchemy.orm import Session
 
 from semantica_agent.core.envelope import PaginatedData
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory
-from semantica_agent.modules.documents.snapshots import (
-    current_snapshot_ref,
-    require_current_evidence,
-)
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import (
     SessionData,
@@ -36,7 +31,6 @@ from semantica_agent.modules.semantics.batch_validator import (
     MANIFEST_ALGORITHM_VERSION,
     BaselineFileRecord,
     BatchFileChangeInput,
-    compute_manifest_sha256_v1,
     validate_zone_c_batch_overlay,
 )
 from semantica_agent.modules.semantics.git_repo import (
@@ -81,8 +75,6 @@ class ValidateZoneCInput(BaseModel):
     yaml_content: str | None = None
     structured_doc: dict[str, Any] | None = None
 
-    a_snapshot_ref: str | None = None
-
     @field_validator("file_path", mode="before")
     @classmethod
     def _strip_path(cls, value: object) -> object:
@@ -93,8 +85,6 @@ class ValidateZoneCData(BaseModel):
     """Response payload for strict Zone C validation (and YAML<->Form conversion)."""
 
     valid: bool
-    a_snapshot_ref: str | None = None
-    document_versions: dict[str, str] = Field(default_factory=dict)
     layer: str | None = None
     template_version: int | None = None
     issues: list[ValidationIssueModel]
@@ -140,16 +130,8 @@ class ZoneCFileDetail(BaseModel):
     updated_at_utc: str
 
 
-class ZoneCReviewItemModel(BaseModel):
-    """Item flagged for human review during legacy migration or ambiguity inspection."""
-
-    target_ref: str
-    category: str
-    reason: str
-
-
 class ZoneCDraftSummary(BaseModel):
-    """Saved manual or legacy-migration draft awaiting human approval."""
+    """Saved manual draft awaiting human approval."""
 
     draft_id: str
     proposal_id: str
@@ -165,9 +147,6 @@ class ZoneCDraftSummary(BaseModel):
     diff_text: str
     status: str
     source: str
-    batch_manifest_sha256: str | None = None
-    review_items: list[ZoneCReviewItemModel] = Field(default_factory=list)
-    stripped_legacy_states: list[str] = Field(default_factory=list)
     commit_message: str | None = None
     created_at_utc: str
     updated_at_utc: str
@@ -284,8 +263,6 @@ class ZoneCEntityDetail(BaseModel):
     batch_id: str | None = None
     source_file_yaml: str
     definition_sha256: str | None = None
-    override_source: str | None = None
-    override_diff: str | None = None
     bindings: list[ZoneCBindingView] = Field(default_factory=list)
     dependency_links: list[ZoneCDependencyLink] = Field(default_factory=list)
     reverse_references: list[ZoneCDependencyLink] = Field(default_factory=list)
@@ -417,27 +394,6 @@ class ZoneCCommitRunsData(BaseModel):
     items: list[ZoneCCommitRunDetail]
 
 
-class ImportLegacyInput(BaseModel):
-    """Payload for POST /api/v1/knowledge/{project_id}/zone-c/import-legacy."""
-
-    domain: str = Field(default="air", min_length=1, max_length=48)
-    legacy_concepts_yaml: str | None = None
-    legacy_metrics_yaml: str | None = None
-
-
-class ImportLegacyData(BaseModel):
-    """Diff-only legacy import result with human-review checklist & stripped states."""
-
-    project_id: str
-    project_type: str
-    created_drafts: list[ZoneCDraftSummary]
-    skipped_unchanged_paths: list[str]
-    skipped_duplicate_paths: list[str]
-    review_items: list[ZoneCReviewItemModel]
-    stripped_legacy_states: list[str]
-    batch_manifest_sha256: str
-
-
 class ZoneCBatchFileInput(BaseModel):
     """Single file candidate inside POST /zone-c/validate-batch."""
 
@@ -460,7 +416,6 @@ class ValidateZoneCBatchInput(BaseModel):
 
     files: list[ZoneCBatchFileInput] = Field(min_length=1)
     baseline_files: list[ZoneCFixedBaselineFileInput] | None = None
-    a_snapshot_ref: str | None = None
 
 
 class BatchIssueModel(BaseModel):
@@ -492,8 +447,6 @@ class ValidateZoneCBatchData(BaseModel):
     """Full-tree overlay validation response with v1 4-field manifest & impact analysis."""
 
     valid: bool
-    a_snapshot_ref: str | None = None
-    document_versions: dict[str, str] = Field(default_factory=dict)
     manifest_version: str = MANIFEST_ALGORITHM_VERSION
     manifest_sha256: str = ""
     base_c_commit: str | None = None
@@ -576,11 +529,6 @@ def _draft_to_summary(row: ZoneCDraft) -> ZoneCDraftSummary:
         diff_text=row.diff_text,
         status=row.status,
         source=row.source,
-        batch_manifest_sha256=row.batch_manifest_sha256,
-        review_items=[
-            ZoneCReviewItemModel(**item) for item in json.loads(row.review_items_json or "[]")
-        ],
-        stripped_legacy_states=list(json.loads(row.stripped_states_json or "[]")),
         commit_message=row.commit_message,
         created_at_utc=_format_utc(row.created_at),
         updated_at_utc=_format_utc(row.updated_at),
@@ -679,31 +627,6 @@ def _reindex_project_entities(
         )
 
 
-class _ScenarioDocuments:
-    """Resolve only cited documents, pinning one S04 snapshot for the validation request."""
-
-    def __init__(self, session: Session, project_id: str, expected: str | None):
-        self.session = session
-        self.project_id = project_id
-        self.expected = expected
-        self.snapshot: str | None = None
-        self.versions: dict[str, str] = {}
-
-    def __call__(self, ids: set[str]) -> dict[str, str]:
-        self.snapshot = current_snapshot_ref(self.session, self.project_id)
-        if self.expected is not None and self.expected != self.snapshot:
-            return {}
-        try:
-            self.versions = require_current_evidence(
-                self.session, self.project_id, self.snapshot, ids
-            )
-        except AppError as error:
-            if error.code != "A_EVIDENCE_STALE":
-                raise
-            return {}
-        return self.versions
-
-
 def validate_zone_c_payload(
     engine: Engine,
     project_id: str,
@@ -716,7 +639,6 @@ def validate_zone_c_payload(
     with create_session_factory(engine)() as session:
         project = _require_zone_c_project(session, project_id, require_writable=False)
         peer_docs = _load_peer_docs(session, project_id)
-        documents = _ScenarioDocuments(session, project_id, payload.a_snapshot_ref)
         res = validate_zone_c_document(
             pending_history=lambda refs: pending_history(session, project_id, refs),
             file_path=payload.file_path,
@@ -724,12 +646,9 @@ def validate_zone_c_payload(
             structured_doc=payload.structured_doc,
             project_type=project.project_type,
             peer_docs=peer_docs,
-            resolve_documents=documents,
         )
     return ValidateZoneCData(
         valid=res.valid,
-        a_snapshot_ref=documents.snapshot if res.valid else None,
-        document_versions=documents.versions if res.valid else {},
         layer=res.layer,
         template_version=res.template_version,
         issues=[
@@ -799,11 +718,9 @@ def validate_zone_c_batch(
         else:
             base_c_commit = "empty_tree"
 
-        documents = _ScenarioDocuments(session, project_id, payload.a_snapshot_ref)
         res = validate_zone_c_batch_overlay(
             pending_history=lambda refs: pending_history(session, project_id, refs),
             allow_pending_expansions=True,
-            resolve_documents=documents,
             baseline_files=baseline_map,
             project_type=project_type,
             changes=[
@@ -818,8 +735,6 @@ def validate_zone_c_batch(
         )
     return ValidateZoneCBatchData(
         valid=res.valid,
-        a_snapshot_ref=documents.snapshot if res.valid else None,
-        document_versions=documents.versions if res.valid else {},
         manifest_version=res.manifest_version,
         manifest_sha256=res.manifest_sha256,
         base_c_commit=base_c_commit,
@@ -1014,7 +929,7 @@ def get_zone_c_entities(
             {
                 p: load_zone_c(p, f.yaml_content)
                 for p, f in file_by_path.items()
-                if f.layer != "mapping" or project.project_type == "warehouse"
+                if project.project_type == "warehouse" or f.layer in {"ontology", "knowledge"}
             },
             batch_id,
             include_yaml=False,
@@ -1030,7 +945,7 @@ def get_zone_c_entities(
 
         filtered = list(all_entities)
         if project.project_type == "knowledge_only":
-            filtered = [e for e in filtered if e.layer in {"ontology", "semantic"}]
+            filtered = [e for e in filtered if e.layer in {"ontology", "knowledge"}]
         if entity_kind:
             kinds = {"metric", "pending_metric"} if entity_kind == "metric" else {entity_kind}
             filtered = [e for e in filtered if e.entity_kind in kinds]
@@ -1057,7 +972,10 @@ def get_zone_c_entities(
         selected_detail: ZoneCEntityDetail | None = None
         if entity_ref:
             ent = ent_by_ref.get(entity_ref)
-            if ent is None or (project.project_type == "knowledge_only" and ent.layer == "mapping"):
+            if ent is None or (
+                project.project_type == "knowledge_only"
+                and ent.layer not in {"ontology", "knowledge"}
+            ):
                 raise AppError(
                     status_code=404,
                     code="SEMANTIC_ENTITY_NOT_FOUND",
@@ -1068,7 +986,6 @@ def get_zone_c_entities(
             ent_yaml = (
                 payload["markdown"] if ent.layer == "knowledge" else render_canonical_yaml(payload)
             )
-            override_source = override_diff = None
             ent_bindings: list[ZoneCBindingView] = []
             if project.project_type == "warehouse" and ent.entity_kind == "concept":
                 ent_bindings = [b for b in binding_views if b.concept_ref == ent.entity_ref]
@@ -1119,8 +1036,6 @@ def get_zone_c_entities(
                 yaml_content=ent_yaml,
                 source_file_yaml=src_file.yaml_content if src_file else ent_yaml,
                 definition_sha256=definition_digest(payload),
-                override_source=override_source,
-                override_diff=override_diff,
                 bindings=ent_bindings,
                 dependency_links=dep_links,
                 reverse_references=reverse_refs,
@@ -1281,9 +1196,6 @@ def create_zone_c_draft(
             diff_text=diff_text,
             status="pending_review",
             source="manual",
-            batch_manifest_sha256=None,
-            review_items_json="[]",
-            stripped_states_json="[]",
             commit_message=payload.commit_message,
             created_by=actor.user.user_id,
             created_at=ts,
@@ -2086,8 +1998,6 @@ def _execute_reconcile_or_commit(
                 head_info.trailers.get("Semantica-Proposal") == proposal_id
                 and head_info.trailers.get("Semantica-Revision") == str(revision)
             )
-            # A completed write reconciles against the versions reviewed before withdrawal.
-            versions = frozen.get("scenario_document_versions", {})
             if not recovering:
                 from semantica_agent.modules.distillation.approved_evidence import check_parents
                 from semantica_agent.modules.distillation.topic_evidence import verify_topics
@@ -2097,16 +2007,12 @@ def _execute_reconcile_or_commit(
                 from semantica_agent.modules.distillation.usecases import check_origin
 
                 check_origin(session, project, proposal, actor)
-                versions = _require_fresh_zone_a_evidence(
-                    session, project_id, rev, ev_refs, ev_items, conflicts, versions
+                _require_fresh_zone_a_evidence(
+                    session, project_id, rev, ev_refs, ev_items, conflicts
                 )
-
-            def frozen_versions(ids):
-                return {key: versions[key] for key in ids if key in versions}
 
             overlay_res = validate_zone_c_batch_overlay(
                 pending_history=lambda refs: pending_history(session, project_id, refs),
-                resolve_documents=frozen_versions,
                 baseline_files=baseline_map,
                 project_type=project.project_type,
                 changes=[
@@ -2533,114 +2439,4 @@ def list_zone_c_commits(
             project_id=project_id,
             current_head=project.git_head,
             items=[_commit_run_to_detail(r) for r in runs],
-        )
-
-
-def import_zone_c_legacy(
-    engine: Engine,
-    project_id: str,
-    payload: ImportLegacyInput,
-    *,
-    actor: SessionData,
-    request_id: str,
-    now: datetime | None = None,
-) -> ImportLegacyData:
-    require_permission(actor, "knowledge:assets", project_id=project_id)
-    raise AppError(
-        status_code=422,
-        code="SEMANTIC_INVALID_PATH",
-        message="已停止旧模板导入，请提交原生 Ossie 文档",
-    )
-
-
-def commit_zone_c_file_baseline(
-    engine: Engine,
-    project_id: str,
-    *,
-    file_path: str,
-    yaml_content: str,
-    actor_user_id: str,
-    commit_message: str = "seed validated baseline",
-    zone_c_git_root: Path | None = None,
-    now: datetime | None = None,
-) -> ZoneCCommitData:
-    """Internal helper for seeding validated Zone C baselines in tests & real local Git repos."""
-    norm_path = validate_zone_c_path(file_path)
-    ts = _utc_now(now)
-    with create_session_factory(engine)() as session:
-        project = _require_zone_c_project(session, project_id, require_writable=True)
-        peer_docs = _load_peer_docs(session, project_id)
-        val = validate_zone_c_document(
-            file_path=norm_path,
-            yaml_content=yaml_content,
-            project_type=project.project_type,
-            peer_docs=peer_docs,
-            resolve_documents=_ScenarioDocuments(session, project_id, None),
-        )
-        if (
-            not val.valid
-            or val.normalized_yaml is None
-            or val.layer is None
-            or val.template_version is None
-        ):
-            first_issue = val.issues[0] if val.issues else None
-            raise AppError(
-                status_code=422,
-                code=first_issue.code if first_issue else "SEMANTIC_SCHEMA_VIOLATION",
-                message=first_issue.message if first_issue else "Baseline validation failed",
-                data={"issues": [i.to_dict() for i in val.issues]},
-            )
-        content_sha = hashlib.sha256(val.normalized_yaml.encode("utf-8")).hexdigest()
-        prop_id = f"seed_{uuid4().hex[:10]}"
-        git_adapter = _resolve_git_adapter(engine, project, zone_c_git_root=zone_c_git_root)
-        with git_adapter.project_lock():
-            new_sha, parent_sha = git_adapter.commit_files_atomically(
-                files=[(norm_path, val.normalized_yaml)],
-                commit_message=commit_message,
-                trailers=_build_git_trailers(
-                    project_id=project_id,
-                    proposal_id=prop_id,
-                    revision=1,
-                    manifest_sha256=compute_manifest_sha256_v1(
-                        [
-                            {
-                                "file_path": norm_path,
-                                "operation": "create",
-                                "content_sha256": content_sha,
-                                "base_commit": None,
-                            }
-                        ]
-                    ),
-                    evidence_sha256="",
-                ),
-            )
-            commit_row = _persist_committed_file(
-                session,
-                project=project,
-                project_id=project_id,
-                project_type=project.project_type,
-                file_path=norm_path,
-                layer=val.layer,
-                template_version=val.template_version,
-                canonical_yaml=val.normalized_yaml,
-                content_sha256=content_sha,
-                proposal_id=prop_id,
-                revision=1,
-                commit_message=commit_message,
-                actor_user_id=actor_user_id,
-                ts=ts,
-                commit_sha=new_sha,
-                parent_commit_sha=parent_sha,
-            )
-            session.commit()
-        return ZoneCCommitData(
-            commit_id=commit_row.commit_id,
-            project_id=commit_row.project_id,
-            commit_sha=commit_row.commit_sha,
-            proposal_id=commit_row.proposal_id,
-            revision=int(commit_row.revision),
-            file_path=commit_row.file_path,
-            content_sha256=commit_row.content_sha256,
-            commit_message=commit_row.commit_message,
-            created_at_utc=_format_utc(commit_row.created_at),
         )

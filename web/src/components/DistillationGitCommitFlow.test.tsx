@@ -1,3 +1,4 @@
+import preview from '../test/adp-preview.json';
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -52,19 +53,18 @@ function makeProposalDetail(opts: {
     manifest_version: 'v1',
     manifest_sha256: `man_${'a'.repeat(60)}`,
     base_c_commit: 'base_sha_1234',
-    base_commits: { 'ontology/air.yaml': 'base_sha_1234' },
+    base_commits: { 'ontology/air.ontology.yaml': 'base_sha_1234' },
     a_snapshot_ref: 'a_snap_empty',
     b_snapshot_ref: 'b_snap_empty',
     config_version: 1,
     evidence_sha256: `ev_${'b'.repeat(61)}`,
     file_count: 1,
-    file_paths: ['ontology/air.yaml'],
+    file_paths: ['ontology/air.ontology.yaml'],
     affected_metrics: [],
     unresolved_ambiguities_count: 0,
     blocking_count: 0,
     open_conflicts_count: 0,
     unresolved_pending_count: 0,
-    legacy_source_manifest_sha256: null,
     created_by_user_id: 'usr_admin',
     created_by_username: 'ops-admin',
     approved_revision: opts.status === 'approved' ? 1 : null,
@@ -99,14 +99,13 @@ function makeProposalDetail(opts: {
     clarifications: {},
     files: [
       {
-        file_path: 'ontology/air.yaml',
+        file_path: 'ontology/air.ontology.yaml',
         operation: 'update',
         layer: 'ontology',
-        template_version: 3,
+        template_version: 1,
         base_commit: 'base_sha_1234',
-        yaml_content:
-          'layer: ontology\ntemplate_version: 3\nconcepts:\n  - ref: concept:air__carrier_code\n    concept_type: ValueType\n    display_name: 航司二字码\n    description: 二字代码\n    extends: String\n    origin: manual\n',
-        structured_doc: { layer: 'ontology', template_version: 3, concepts: [] },
+        yaml_content: preview.files_summary[1].normalized_yaml,
+        structured_doc: preview.files_summary[1].structured_doc,
         content_sha256: 'sha_file_1',
         diff_text: '+ 航司二字码',
       },
@@ -118,7 +117,7 @@ function makeProposalDetail(opts: {
         manifest_sha256: `man_${'a'.repeat(60)}`,
         manifest_version: 'v1',
         base_c_commit: 'base_sha_1234',
-        base_commits: { 'ontology/air.yaml': 'base_sha_1234' },
+        base_commits: { 'ontology/air.ontology.yaml': 'base_sha_1234' },
         evidence_sha256: `ev_${'b'.repeat(61)}`,
         summary_note: 'initial',
         edited_by_user_id: 'usr_admin',
@@ -139,19 +138,19 @@ describe('DistillationGitCommitFlow (#36)', () => {
 
   it('shows failed scenario delivery independently of the previous active release', async () => {
     const detail = makeProposalDetail({status:'approved',commitStatus:'committed',committedSha:'new_sha'});
-    const item={...detail,files:[{...detail.files[0],file_path:'scenarios/test.yaml',layer:'scenario'}],
+    const item={...detail,impact_summary:{changed_keys:[{kind:'scenario',ref:'scenario:air__adp'}]},files:[{...detail.files[0],file_path:'ontology/air.ontology.yaml',layer:'ontology'}],
       delivery:{job_id:'retry_2',state:'failed',failure:'INDEX_FAILED',current_commit:'prior',current_release:'active_1'}};
     vi.stubGlobal('fetch', async (url:string)=>makeJsonResponse({code:'OK',data:url.endsWith('/items')||url.includes('/items?')?{items:[item]}:item}));
     render(<DistillationReviewPanel project={WAREHOUSE_PROJECT} subView="all" />);
     expect(await screen.findByText(/INDEX_FAILED/)).toBeVisible();
     expect(screen.getByText(/active_1/)).toBeVisible();
-    expect(screen.getByText(/仅交付管理清单/)).toBeVisible();
+    expect(screen.getByText(/场景随所属本体发布/)).toBeVisible();
   });
 
   it('blocks a broken joint proposal then submits the exact previewed file set', async () => {
     const user = userEvent.setup();
     const detail = makeProposalDetail({status:'pending_review',commitStatus:null});
-    const path = 'scenarios/air/adp.yaml';
+    const path = 'ontology/adp.ontology.yaml';
     let submitted:Record<string,unknown>|undefined;
     vi.stubGlobal('fetch',async (url:string,init:RequestInit)=>{
       const body=init.body ? JSON.parse(String(init.body)) : null;
@@ -189,7 +188,7 @@ describe('DistillationGitCommitFlow (#36)', () => {
     const user = userEvent.setup();
     const detail = makeProposalDetail({ status: 'pending_review', commitStatus: null });
     const onUnauthorized = vi.fn();
-    const path = 'scenarios/air/adp.yaml';
+    const path = 'ontology/adp.ontology.yaml';
     const preview = () => makeJsonResponse({ code: 'OK', data: {
       valid: true, base_c_commit: detail.base_c_commit, manifest_sha256: 'previewed',
       files_summary: [{ file_path: path, diff_text: '审校差异' }],
@@ -228,7 +227,7 @@ describe('DistillationGitCommitFlow (#36)', () => {
   it.each([['预览整份修订', 403], ['加入现有文件', 401], ['联合送审', 403]] as const)(
     'clears inaccessible revision and edits after %s returns %i', async (action, status) => {
       const { user, fetchMock, onUnauthorized } = await openJointDraft();
-      if (action === '加入现有文件') await user.type(screen.getByLabelText('关联文件路径'), 'ontology/test.yaml');
+      if (action === '加入现有文件') await user.type(screen.getByLabelText('关联文件路径'), 'ontology/test.ontology.yaml');
       fetchMock.mockResolvedValueOnce(makeJsonResponse({
         code: 'DENIED', message: '访问已失效', request_id: 'denied',
       }, status));
@@ -368,7 +367,7 @@ describe('DistillationGitCommitFlow (#36)', () => {
             manifest_version: 'v1',
             manifest_sha256: `man_${'a'.repeat(60)}`,
             evidence_sha256: `ev_${'b'.repeat(61)}`,
-            file_paths: ['ontology/air.yaml'],
+            file_paths: ['ontology/air.ontology.yaml'],
             commit_message: 'commit msg',
             commit_job_id: 'job_commit_1',
             build_job_id: 'job_s07_build_1',

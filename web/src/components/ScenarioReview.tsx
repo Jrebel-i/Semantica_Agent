@@ -8,11 +8,8 @@ import { button, field } from './ScenarioForm';
 export function ScenarioImpact({ impact }: {impact?: Record<string, unknown>}) {
   const affected = impact?.affected_entities;
   const refs = Array.isArray(affected) ? affected.filter(ref => String(ref).startsWith('scenario:')) : [];
-  const documents = impact?.scenario_document_versions;
   return <div className="break-all text-xs">
     <p>受影响场景 · {refs.join('、') || '无'}</p>
-    {documents && typeof documents === 'object' ? Object.entries(documents).map(([id, version]) =>
-      <p key={id}>原文 {id} · {String(version)}</p>) : null}
   </div>;
 }
 
@@ -150,7 +147,7 @@ export function JointRevision({detail, edits, busy, submit, onDenied}:JointProps
   }
   async function check() {
     const {signal} = beginRequest();
-    const result = await previewRevision(detail.project_id,files,undefined,signal);
+    const result = await previewRevision(detail.project_id,files,signal);
     if (!accept(signal, result)) return;
     if (!result.ok || !result.data) return setError(result.message);
     if (result.data.base_c_commit!==detail.base_c_commit) return setError('项目基准已变化，请先核对最新文件并更新草稿');

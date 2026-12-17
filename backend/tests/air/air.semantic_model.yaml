@@ -1,0 +1,183 @@
+version: 0.3.0.dev0
+name: air
+datasets:
+- name: sales
+  source: hive.air_dw.dws_air_ticket_sales_1d
+  fields:
+  - name: day_num
+    expression:
+      sql: day_num
+  - name: plating_carrier
+    expression:
+      sql: plating_carrier
+  - name: main_carrier
+    expression:
+      sql: main_carrier
+  - name: os_type
+    expression:
+      sql: os_type
+  - name: net_amount
+    expression:
+      sql: net_sales_amt
+  - name: issued
+    expression:
+      sql: issue_ticket_cnt
+  - name: refunded
+    expression:
+      sql: refund_ticket_cnt
+  nonportable_extensions:
+  - vendor_name: SEMANTICA
+    data:
+      schema_version: 1
+      grain:
+      - day_num
+      - plating_carrier
+      - main_carrier
+      - os_type
+  metrics:
+  - name: net_sales_amt
+    description: 按票面销售扣减退票金额，剔除机场建设费与燃油附加费，单位为元。
+    display_name: 机票净销售额
+    expression:
+      sql: ROUND(SUM(net_amount), 2)
+    ai_context:
+      synonyms:
+      - 净票款
+    nonportable_extensions:
+    - vendor_name: SEMANTICA
+      data:
+        schema_version: 1
+        ref: metric:air__net_sales_amt
+        required_filters:
+        - day_num BETWEEN :start_day AND :end_day
+        supported_dimensions:
+        - concept:air__plating_carrier
+        - concept:air__main_carrier
+        - concept:channel__android_native_client
+  - name: raw_issue_ticket_cnt
+    description: 按签发日期汇总当期出票张数，不扣除当期退票。
+    display_name: 原始出票张数
+    expression:
+      sql: SUM(issued)
+    nonportable_extensions:
+    - vendor_name: SEMANTICA
+      data:
+        schema_version: 1
+        ref: metric:air__raw_issue_ticket_cnt
+        required_filters:
+        - day_num BETWEEN :start_day AND :end_day
+        supported_dimensions:
+        - concept:air__plating_carrier
+        - concept:air__main_carrier
+  - name: refund_ticket_cnt
+    description: 按退票发生日期汇总当期退票张数，包含往期签发客票。
+    display_name: 当期退票张数
+    expression:
+      sql: SUM(refunded)
+    nonportable_extensions:
+    - vendor_name: SEMANTICA
+      data:
+        schema_version: 1
+        ref: metric:air__refund_ticket_cnt
+        required_filters:
+        - day_num BETWEEN :start_day AND :end_day
+        supported_dimensions:
+        - concept:air__plating_carrier
+        - concept:air__main_carrier
+  - name: net_ticket_cnt
+    description: 汇总统计期内的签发张数并扣减退票张数，单位为张。
+    display_name: 净出票量
+    expression:
+      sql: SUM(issued) - SUM(refunded)
+    nonportable_extensions:
+    - vendor_name: SEMANTICA
+      data:
+        schema_version: 1
+        ref: metric:air__net_ticket_cnt
+        required_filters:
+        - day_num BETWEEN :start_day AND :end_day
+        supported_dimensions:
+        - concept:air__plating_carrier
+        - concept:air__main_carrier
+        - concept:channel__android_native_client
+        metric_variants:
+        - name: 扣除退票
+          sql: SUM(issued) - SUM(refunded)
+        - name: 原始出票
+          sql: SUM(issued)
+- name: tickets
+  source: hive.air_dw.dwd_air_order_issue_di
+  fields:
+  - name: order_id
+    expression:
+      sql: order_id
+  - name: ticket_no
+    expression:
+      sql: ticket_no
+  - name: terminal_id
+    expression:
+      sql: terminal_id
+  - name: day_num
+    expression:
+      sql: day_num
+  nonportable_extensions:
+  - vendor_name: SEMANTICA
+    data:
+      schema_version: 1
+      grain:
+      - order_id
+      - ticket_no
+- name: terminals
+  source: hive.air_dw.dim_client_terminal
+  fields:
+  - name: day_num
+    expression:
+      sql: day_num
+  - name: terminal_id
+    expression:
+      sql: terminal_id
+  - name: os
+    expression:
+      sql: os_platform_code
+  nonportable_extensions:
+  - vendor_name: SEMANTICA
+    data:
+      schema_version: 1
+      grain:
+      - day_num
+      - terminal_id
+metrics:
+- name: refund_ticket_ratio
+  description: 当期退票张数除以当期出票张数，按百分数展示，分母为零时留空。
+  display_name: 当期退票张数率
+  expression:
+    sql: ROUND(100.0 * AGG(sales.refund_ticket_cnt) / NULLIF(AGG(sales.raw_issue_ticket_cnt), 0), 2)
+  nonportable_extensions:
+  - vendor_name: SEMANTICA
+    data:
+      schema_version: 1
+      ref: metric:air__refund_ticket_ratio
+      supported_dimensions:
+      - concept:air__plating_carrier
+      - concept:air__main_carrier
+      depends_on_metrics:
+      - metric:air__refund_ticket_cnt
+      - metric:air__raw_issue_ticket_cnt
+relationships:
+- name: ticket_terminal
+  from: tickets
+  to: terminals
+  from_columns:
+  - terminal_id
+  to_columns:
+  - terminal_id
+  cardinality: ManyToOne
+  nonportable_extensions:
+  - vendor_name: SEMANTICA
+    data:
+      schema_version: 1
+      ref: join:air__ticket_terminal
+      partition_alignment:
+        from: day_num
+        to: day_num
+      is_default_join: true

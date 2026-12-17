@@ -1,6 +1,7 @@
 """Read fixed Zone C and B1 versions together and prepare review-only edits."""
 
 from copy import deepcopy
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -330,7 +331,23 @@ def preview_change(
             remap_field(doc, change.dataset, change.field, change.column)
             ref = field.ref
         else:
-            raise _invalid("请通过原生 Mapping 文档编辑绑定")
+            concept = assets.get(change.concept_ref)
+            if not concept or concept.kind != "concept" or change.column:
+                raise _invalid("请选择本项目已定义的概念和逻辑字段")
+            model = change.dataset.split(".", 1)[0]
+            mapping = assets.get(f"mapping:{concept.payload['ontology']}.{model}")
+            if not mapping:
+                raise _invalid("请先提交引用该本体和语义模型的独立 Mapping")
+            path = mapping.file_path
+            doc = deepcopy(docs[path])
+            keys = change.composite_keys or [change.field]
+            if keys[0] != change.field:
+                raise _invalid("请选择标识关系中的首个逻辑字段")
+            binding = _ledger_binding(
+                concept.payload, change.dataset, keys, change.role_alias, change.filter_predicate
+            )
+            ref = binding["ref"]
+            _append_binding(doc, concept.payload, binding)
         validation = validate_zone_c_document(
             file_path=path, structured_doc=doc, project_type=project.project_type, peer_docs=docs
         )
@@ -367,15 +384,57 @@ def validate_mapping_delta(
             raise _invalid(f"{item.name} · {'、'.join(item.issues)}")
 
 
+def _ledger_binding(concept, dataset, keys, role, predicate):
+    ref = concept["ref"]
+    identity = concept.get("identify_by", [])
+    if len(keys) != max(1, len(identity)) or len(set(keys)) != len(keys):
+        raise _invalid("须按标识关系顺序提供完整且不重复的逻辑字段")
+    model, name = dataset.split(".", 1)
+    fields = [f"{name}.{key}" for key in keys]
+    token = sha256("\n".join([model, ref, *fields, role or "default"]).encode()).hexdigest()[:24]
+    binding = dict(ref=f"binding:manual__b{token}", concept_ref=ref, fields=fields)
+    if role:
+        binding["role_alias"] = role
+    if predicate:
+        binding["filter_predicate"] = predicate
+    if len(keys) > 1:
+        binding["composite_keys"] = keys
+    return binding
+
+
+def _append_binding(mapping, concept, binding):
+    bindings = mapping["nonportable_extensions"][0]["data"].setdefault("bindings", [])
+    fields = binding["fields"]
+    for existing in bindings:
+        if (
+            existing["concept_ref"] == binding["concept_ref"]
+            and existing["fields"][0].split(".")[0] == fields[0].split(".")[0]
+            and existing.get("role_alias", "default") == binding.get("role_alias", "default")
+        ):
+            raise AppError(
+                status_code=422,
+                code="SEMANTIC_DUPLICATE_BINDING",
+                message="同一概念、数据集和角色只能绑定一次",
+            )
+    if len(fields) == 1:
+        target = dict(expression=fields[0])
+    else:
+        target = dict(
+            referent_mappings=[
+                dict(relationship=name, expression=field)
+                for name, field in zip(concept["identify_by"], fields, strict=True)
+            ]
+        )
+    mapping.setdefault("concept_mappings", []).append(
+        dict(concept=concept["concept"], object_mappings=[target])
+    )
+    bindings.append(binding)
+
+
 def bind_concept(mapping, concept, logical):
     ref = concept["annotations"]["semantica"]["ref"]
     binding = ref.replace("concept:", "binding:", 1)
-    mapping.setdefault("concept_mappings", []).append(
-        dict(concept=concept["concept"], object_mappings=[dict(expression=logical)])
-    )
-    mapping["nonportable_extensions"][0]["data"].setdefault("bindings", []).append(
-        dict(ref=binding, concept_ref=ref, fields=[logical])
-    )
+    _append_binding(mapping, concept, dict(ref=binding, concept_ref=ref, fields=[logical]))
     return binding
 
 
@@ -411,9 +470,20 @@ def validate_ledger_draft(
         remap_field(expected, target.dataset, target.field, target.column)
     elif target.kind == "binding" and target.ref not in before:
         concept = before.get(target.payload["concept_ref"])
-        if not concept or len(target.payload["fields"]) != 1:
+        if not concept:
             raise _invalid("请核对绑定概念和逻辑字段")
-        bind_concept(expected, concept.payload, target.payload["fields"][0])
+        data = target.payload
+        binding = _ledger_binding(
+            concept.payload,
+            target.dataset,
+            data.get("composite_keys") or [target.field],
+            data.get("role_alias"),
+            data.get("filter_predicate"),
+        )
+        # The author chooses the stable ref. Reconstruct both the standard target
+        # and the root extension so no other model edits ride along with a binding.
+        binding["ref"] = target.ref
+        _append_binding(expected, concept.payload, binding)
     if doc != expected:
         raise _invalid("草稿包含额外变更，请重新预览")
     validate_mapping_delta(before, after, target.ref)

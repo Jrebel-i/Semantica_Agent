@@ -10,7 +10,6 @@ from semantica_agent.modules.semantics.batch_validator import (
     validate_zone_c_batch_overlay,
 )
 from semantica_agent.modules.semantics.promotions import pending_history
-from semantica_agent.modules.semantics.usecases import _ScenarioDocuments
 from semantica_agent.modules.semantics.validator import require_writable_zone_c_path
 
 from .evidence_ledger import Run, coverage, invalid
@@ -55,7 +54,6 @@ def validate_candidate(
         baseline_files=_load_baseline_file_records(db, project_id),
         project_type=live.frozen["project_type"],
         changes=changes,
-        resolve_documents=_ScenarioDocuments(db, project_id, live.frozen["a_snapshot_ref"]),
     )
     if not result.valid:
         first = result.issues[0]

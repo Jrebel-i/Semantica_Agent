@@ -20,11 +20,9 @@ def cited_documents(revision):
         json.loads(revision.evidence_items_json),
         json.loads(revision.conflicts_json),
     )
-    return (
-        {doc for doc, _ in anchors}
-        | set(impact.get("scenario_document_versions") or {})
-        | {s["doc_id"] for t in impact.get("topic_evidence", []) for s in t["source_evidence_refs"]}
-    )
+    return {doc for doc, _ in anchors} | {
+        s["doc_id"] for t in impact.get("topic_evidence", []) for s in t["source_evidence_refs"]
+    }
 
 
 def prepare(db, pid, proposal_ids, *, preview=False, documents=()):

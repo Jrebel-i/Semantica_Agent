@@ -106,7 +106,8 @@ def test_warehouse_reads_only_published_symbols_and_b1(warehouse):
     assert "ticket_no" in row["columns"]
     symbol = load_sources(**read, query="metric:air__net_sales_amt", zone="C")
     assert any(
-        r["ref"] == "metric:air__net_sales_amt" and r["path"] == "semantic/air.yaml"
+        r["ref"] == "metric:air__net_sales_amt"
+        and r["path"] == "semantic_models/air.semantic_model.yaml"
         for r in symbol["items"]
     )
     bounded = load_sources(**read, query="metric:air__net_sales_amt", zone="C", max_bytes=2000)

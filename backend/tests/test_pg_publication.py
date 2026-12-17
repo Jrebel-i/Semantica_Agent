@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 
 import pytest
 import test_postgres_projects as sandbox
+from native_air import reviewed
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 from test_build_incremental import submit
@@ -13,7 +14,6 @@ from test_project_pg import BASE, PAYLOAD
 from semantica_agent.modules.builds.views import read_release
 from semantica_agent.modules.jobs.usecases import run_claimed_job
 from semantica_agent.modules.operations.models import InfraService
-from semantica_agent.modules.semantics.usecases import commit_zone_c_file_baseline
 
 pytestmark = sandbox.pytestmark
 pg = sandbox.pg
@@ -38,22 +38,21 @@ def test_pg_full_incremental_restart_and_rollback(pg, tmp_path, monkeypatch):
         return read_release(state.engine, state.settings, PID, user_id=uid, release_id=version)
 
     def add(name):
-        commit_zone_c_file_baseline(
-            state.engine,
+        reviewed(
+            client,
             PID,
-            file_path=f"ontology/{name}.yaml",
-            yaml_content=f"""layer: ontology
-template_version: 3
-concepts:
-  - ref: concept:air__{name}
-    concept_type: ValueType
-    display_name: {name}
-    description: 项目定义
-    extends: String
-    origin: manual
-""",
-            actor_user_id=uid,
-            zone_c_git_root=state.settings.zone_c_git_root,
+            {
+                f"ontology/{name}.ontology.yaml": f"""version: 0.3.0.dev0
+name: {name}
+ontology:
+- concept: {name.title()}
+  type: ValueType
+  extends: [String]
+  description: 项目定义
+  annotations:
+    semantica: {{schema_version: 1, ref: 'concept:air__{name}', display_name: {name}}}
+"""
+            },
         )
 
     from semantica_agent.modules.builds import worker

@@ -503,12 +503,13 @@ def audit_dual_model_outputs(
         )
         scope = str(m_raw.get("applicable_scope") or "").strip()
 
-        if (
+        source_note = (
             not anchor_errs
             and not eff_from
             and not eff_to
             and is_source_note(lines[start_line - 1 : end_line], m_raw["summary_claim"])
-        ):
+        )
+        if source_note:
             triage, role = "SKIP_DISTILL", "note"
 
         # Draft/temporal/discussion statements without unambiguous dates or scope raise warning.
@@ -543,8 +544,13 @@ def audit_dual_model_outputs(
             matches = generated.get(statement_key(m_raw))
             prior = matches.pop() if matches else None
             if statement in ("process", "skip", "scenario", "reference") and (
-                restricted(original, reference=statement == "reference")
-                or restricted(summary_claim, reference=statement == "reference")
+                (
+                    not source_note
+                    and (
+                        restricted(original, reference=statement == "reference")
+                        or restricted(summary_claim, reference=statement == "reference")
+                    )
+                )
                 or (scope and restricted(scope, reference=True))
                 or eff_from
                 or eff_to

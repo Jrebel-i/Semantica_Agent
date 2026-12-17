@@ -1,3 +1,4 @@
+import preview from '../test/adp-preview.json';
 import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -76,16 +77,16 @@ function makeMultifileDetail(opts: {
     manifest_version: 'v1',
     base_c_commit: 'c_head_001',
     base_commits: {
-      'ontology/air.yaml': 'c_head_001',
-      'mappings/air.mapping.yaml': 'c_head_001',
-      'semantic/air.yaml': 'c_head_001',
+      'ontology/air.ontology.yaml': 'c_head_001',
+      'mappings/air_order.mapping.yaml': 'c_head_001',
+      'semantic_models/air_order.semantic_model.yaml': 'c_head_001',
     },
     a_snapshot_ref: 'doc_air@v2',
     b_snapshot_ref: 'conn_1@snap_1',
     config_version: 1,
     evidence_sha256: `ev_${opts.revision}_${'b'.repeat(58)}`,
     file_count: 3,
-    file_paths: ['ontology/air.yaml', 'mappings/air.mapping.yaml', 'semantic/air.yaml'],
+    file_paths: ['ontology/air.ontology.yaml', 'mappings/air_order.mapping.yaml', 'semantic_models/air_order.semantic_model.yaml'],
     affected_metrics: ['metric:air__net_sales_amt', 'metric:air__refund_ticket_ratio'],
     unresolved_ambiguities_count: 0,
     open_conflicts_count: opts.conflictStatus === 'open' || !opts.conflictRationale ? 1 : 0,
@@ -153,10 +154,10 @@ function makeMultifileDetail(opts: {
     impact_summary: {
       affected_metrics: ['metric:air__net_sales_amt', 'metric:air__refund_ticket_ratio'],
       affected_entities: ['concept:air__net_sales_amt'],
-      unedited_checked_files: ['semantic/refund.yaml'],
+      unedited_checked_files: ['semantic_models/refund.semantic_model.yaml'],
       reverse_dependencies: [
         {
-          file_path: 'semantic/refund.yaml',
+          file_path: 'semantic_models/refund.semantic_model.yaml',
           ref: 'metric:air__refund_ticket_ratio',
           relation: 'derived_metric_depends_on',
         },
@@ -168,51 +169,35 @@ function makeMultifileDetail(opts: {
     clarifications: {},
     files: [
       {
-        file_path: 'ontology/air.yaml',
+        file_path: 'ontology/air.ontology.yaml',
         operation: 'update',
         layer: 'ontology',
-        template_version: 3,
+        template_version: 1,
         base_commit: 'c_head_001',
-        yaml_content:
-          'layer: ontology\ntemplate_version: 3\nconcepts:\n  - ref: concept:air__net_sales_amt\n    concept_type: MetricConcept\n    display_name: 净售票额\n    description: 财务口径\n    extends: Decimal\n    origin: manual\n',
-        structured_doc: {
-          layer: 'ontology',
-          template_version: 3,
-          concepts: [
-            {
-              ref: 'concept:air__net_sales_amt',
-              concept_type: 'MetricConcept',
-              display_name: '净售票额',
-              description: '财务口径',
-              extends: 'Decimal',
-              origin: 'manual',
-            },
-          ],
-        },
+        yaml_content: preview.files_summary[1].normalized_yaml,
+        structured_doc: preview.files_summary[1].structured_doc,
         content_sha256: 'sha_ont_1',
         diff_text: '- display_name: 旧净售票额\n+ display_name: 净售票额',
       },
       {
-        file_path: 'mappings/air.mapping.yaml',
+        file_path: 'mappings/air_order.mapping.yaml',
         operation: 'update',
-        layer: 'mappings',
-        template_version: 3,
+        layer: 'mapping',
+        template_version: 1,
         base_commit: 'c_head_001',
-        yaml_content:
-          'layer: mappings\ntemplate_version: 3\ndomain: air\n',
-        structured_doc: { layer: 'mappings', template_version: 3, domain: 'air' },
+        yaml_content: preview.files_summary[0].normalized_yaml,
+        structured_doc: preview.files_summary[0].structured_doc,
         content_sha256: 'sha_map_1',
         diff_text: '+ binding: sales.net_ticket_amt',
       },
       {
-        file_path: 'semantic/air.yaml',
+        file_path: 'semantic_models/air_order.semantic_model.yaml',
         operation: 'update',
         layer: 'semantic',
-        template_version: 3,
+        template_version: 1,
         base_commit: 'c_head_001',
-        yaml_content:
-          'layer: semantic\ntemplate_version: 3\ndomain: air\n',
-        structured_doc: { layer: 'semantic', template_version: 3, domain: 'air' },
+        yaml_content: preview.files_summary[2].normalized_yaml,
+        structured_doc: preview.files_summary[2].structured_doc,
         content_sha256: 'sha_sem_1',
         diff_text: '+ metric: air__net_sales_amt',
       },
@@ -224,7 +209,7 @@ function makeMultifileDetail(opts: {
         manifest_sha256: `manifest_${'a'.repeat(55)}`,
         manifest_version: 'v1',
         base_c_commit: 'c_head_001',
-        base_commits: { 'ontology/air.yaml': 'c_head_001' },
+        base_commits: { 'ontology/air.ontology.yaml': 'c_head_001' },
         evidence_sha256: `ev_1_${'b'.repeat(58)}`,
         summary_note: 'initial',
         edited_by_user_id: 'usr_admin',
@@ -239,7 +224,7 @@ function makeMultifileDetail(opts: {
               manifest_sha256: `manifest_${'a'.repeat(55)}`,
               manifest_version: 'v1',
               base_c_commit: 'c_head_001',
-              base_commits: { 'ontology/air.yaml': 'c_head_001' },
+              base_commits: { 'ontology/air.ontology.yaml': 'c_head_001' },
               evidence_sha256: `ev_2_${'b'.repeat(58)}`,
               summary_note: 'resolved conflict and pending item',
               edited_by_user_id: 'usr_admin',
@@ -305,7 +290,6 @@ describe('DistillationMultifileFreezeFlow (#77)', () => {
       ambiguous_candidates: baseRev1.ambiguous_candidates ?? [],
       clarifications: baseRev1.clarifications ?? {},
       decision_rationale: '',
-      legacy_source_manifest_sha256: null,
       files: baseRev1.files,
       summary_note: 'initial',
       edited_by_user_id: 'usr_admin',
@@ -428,11 +412,11 @@ describe('DistillationMultifileFreezeFlow (#77)', () => {
 
     // Files tab preserves independent buffers across file switches + 409 conflict preservation
     await user.click(screen.getByTestId('tab-review-files'));
-    await user.click(screen.getByTestId('btn-select-file-mappings/air.mapping.yaml'));
+    await user.click(screen.getByTestId('btn-select-file-mappings/air_order.mapping.yaml'));
     const yamlEditor = screen.getByTestId('textarea-distill-yaml') as HTMLTextAreaElement;
     await user.type(yamlEditor, '\n# local unsaved map edit');
-    await user.click(screen.getByTestId('btn-select-file-ontology/air.yaml'));
-    await user.click(screen.getByTestId('btn-select-file-mappings/air.mapping.yaml'));
+    await user.click(screen.getByTestId('btn-select-file-ontology/air.ontology.yaml'));
+    await user.click(screen.getByTestId('btn-select-file-mappings/air_order.mapping.yaml'));
     expect((screen.getByTestId('textarea-distill-yaml') as HTMLTextAreaElement).value).toContain(
       '# local unsaved map edit',
     );
@@ -461,7 +445,7 @@ describe('DistillationMultifileFreezeFlow (#77)', () => {
 
     // Check Impact tab shows reverse dependency
     await user.click(screen.getByTestId('tab-review-impact'));
-    expect(screen.getByTestId('review-tab-panel-impact')).toHaveTextContent('semantic/refund.yaml');
+    expect(screen.getByTestId('review-tab-panel-impact')).toHaveTextContent('semantic_models/refund.semantic_model.yaml');
 
     // Back to Overview and inspect rev 1 read-only historical view
     await user.click(screen.getByTestId('tab-review-overview'));

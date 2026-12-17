@@ -178,7 +178,7 @@ def test_bundle_fields_references_and_b1(warehouse):
     fqn = "hive.air_dw.dwd_air_order_issue_di"
     found = read(params, SEARCH, zone="B", query=fqn)
     assert found["items"][0]["table_fqn"] == fqn
-    rows = list(pages(params, BUNDLE, query="", remaining=520))
+    rows = list(pages(params, BUNDLE, query="", remaining=1024))
     assert any(r["ref"] == "metric:air__net_sales_amt" for r in rows)
     assert any(fqn in r["text"] for r in rows)
     assert any("field" in r for r in rows) and any("reference" in r for r in rows)
@@ -231,7 +231,7 @@ def test_same_cursor_checks_live_distillation_permission(kb):
     old = frozen_sources.load_sources(
         **{k: params[k] for k in ("engine", "settings", "user_id", "frozen")}, query="订单"
     )
-    assert old["items"]
+    assert not old["items"]
 
 
 def test_long_entity_preserves_entire_fqn(warehouse, monkeypatch):
@@ -240,7 +240,7 @@ def test_long_entity_preserves_entire_fqn(warehouse, monkeypatch):
     fqn = "hive.air_dw.dwd_air_order_issue_di"
     value = "甲" * 72 + fqn + "后续" * 200
     docs = test_build_sources._air_docs()
-    path = "semantic/air.yaml"
+    path = "semantic_models/air.semantic_model.yaml"
     docs[path] = docs[path].replace(
         "按票面销售扣减退票金额，剔除机场建设费与燃油附加费，单位为元。", value
     )

@@ -21,12 +21,12 @@ def test_joint_revision_publishes_without_extra_search_or_sql_and_rolls_back(war
     old = read(client, jobs)["current"]
     prior = compile_project(client, "proj_dw")
     target = zone(DW).replace("proj_air", "proj_dw")
-    changes = [dict(file_path=PATH, operation="create", yaml_content=AIR)]
-    metric = "semantic/air.yaml"
+    changes = [dict(file_path=PATH, operation="update", yaml_content=AIR)]
+    metric = "semantic_models/air.semantic_model.yaml"
     import yaml
 
     doc = yaml.safe_load(_air_docs()[metric])
-    doc["metrics"][0]["display_name"] = "净销售额（含税）"
+    doc["datasets"][0]["metrics"][0]["display_name"] = "净销售额（含税）"
     changes.append(dict(file_path=metric, operation="update", structured_doc=doc))
     preview = post(client, target + "/validate-batch", files=changes)
     assert len(preview["files_summary"]) == 2 and all(
@@ -44,15 +44,17 @@ def test_joint_revision_publishes_without_extra_search_or_sql_and_rolls_back(war
     live = read(client, item)["delivery"]
     assert live["current_commit"] == res["commit_sha"] and live["stage"] == "published"
     manifest = compile_project(client, "proj_dw")
-    assert "scenario:" not in str(manifest["graph"] + manifest["chunks"])
-    assert manifest["evidence"].keys() == prior["evidence"].keys()
-    assert "场景清单" in str(read(client, URL, preview=True))
+    assert "scenario:" in str(manifest["graph"] + manifest["chunks"])
+    assert {r for r, v in manifest["evidence"].items() if v["sql_eligible"]} == {
+        r for r, v in prior["evidence"].items() if v["sql_eligible"]
+    }
+    assert "场景扩展" in str(read(client, URL, preview=True))
     post(
         client,
         jobs.removesuffix("/jobs") + "/snapshots/" + old["release_id"] + "/rollback",
         expected_release_id=live["current_release"],
     )
-    assert "场景清单" not in str(read(client, URL, preview=True))
+    assert "场景扩展" not in str(read(client, URL, preview=True))
     assert read(client, item)["delivery"]["current_commit"] == old["c_commit"]
 
 
@@ -66,6 +68,7 @@ def test_coalesced_scenario_follows_retry_on_actual_build_commit(kb, monkeypatch
 
     client, settings = kb
     engine = client.app.state.engine
+    payload(client, KB)
     execute(client, submit(client, "full"))
 
     def commit(operation, source):
@@ -76,8 +79,10 @@ def test_coalesced_scenario_follows_retry_on_actual_build_commit(kb, monkeypatch
         return item, result
 
     item, first = commit("create", BASE)
-    _, second = commit("update", BASE.replace("机票业务", "新描述"))
+    second_item, second = commit("update", BASE.replace("机票业务", "新描述"))
     drain(engine, settings)
+    assert not read(client, item)["delivery"]["effective"]
+    item = second_item
     assert read(client, item)["delivery"]["job_id"] == second["build_job_id"]
 
     def fail(*args):

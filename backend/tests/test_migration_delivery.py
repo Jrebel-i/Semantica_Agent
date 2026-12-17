@@ -3,7 +3,6 @@
 import json
 from datetime import UTC, datetime
 
-import pytest
 from native_adp_helpers import MAPPING, MODEL, ONTOLOGY, commit_adp, native_files
 from native_governance_helpers import prepare_warehouse
 from sqlalchemy import select
@@ -317,10 +316,7 @@ def review_files(client, entry):
     )
 
 
-@pytest.mark.parametrize(
-    "source", ["conversation", "coldstart", "correction", "gaps", "b_zone_alignment", "migration"]
-)
-def test_delivery(warehouse, source, monkeypatch):
+def deliver_channel(warehouse, source, monkeypatch):
     client = warehouse[0]
     state = client.app.state
     settings = state.settings

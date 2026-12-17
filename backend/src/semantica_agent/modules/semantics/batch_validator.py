@@ -9,7 +9,6 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from semantica_agent.modules.semantics.validator import (
-    DocumentResolver,
     StrictYamlError,
     load_strict_yaml,
     load_zone_c,
@@ -295,7 +294,6 @@ def validate_zone_c_batch_overlay(
     changes: list[BatchFileChangeInput],
     pending_history=None,
     allow_pending_expansions: bool = False,
-    resolve_documents: DocumentResolver | None = None,
 ) -> BatchValidationResult:
     """Overlay full change batch onto baseline tree and validate changed + unedited peers."""
     issues: list[BatchValidationIssue] = []

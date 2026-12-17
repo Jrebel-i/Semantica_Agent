@@ -176,8 +176,11 @@ def _check_binding(
         )
         # S06 checked each native referent against identify_by in order.
         keys = keys or [binding.field]
-        if len(keys) != len(ordered) or any(
-            k and k != v for k, v in zip(ordered, keys, strict=False)
+        declared = [field.split(".", 1)[1] for field in data["fields"]]
+        if (
+            keys != declared
+            or len(keys) != len(ordered)
+            or any(k and k != v for k, v in zip(ordered, keys, strict=False))
         ):
             _block(binding, "incompatible", "复合键必须按标识关系顺序完整绑定")
             return

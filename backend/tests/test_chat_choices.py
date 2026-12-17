@@ -84,7 +84,7 @@ def test_quarantined_net_count_cannot_fall_back_to_raw_or_ask_for_carrier(publis
 
 def test_explicit_scope_uses_its_dataset_or_stops_before_sql(published):
     missing, _, _ = ask(published, "按安卓端统计原始出票张数")
-    assert missing.reason and "绑定" in missing.reason and not missing.can_generate_sql
+    assert missing.reason and not missing.can_generate_sql and not missing.selected_refs
     decision, result, refs = ask(published, "按出票承运人统计上月净销售额")
     assert not decision.reason and not decision.options and decision.can_generate_sql
     assert set(decision.selected_refs) == {SALES, PLATING}
@@ -93,23 +93,13 @@ def test_explicit_scope_uses_its_dataset_or_stops_before_sql(published):
 
 
 def test_knowledge_ambiguity_has_visible_sources_without_bindings_or_tables(kb):
+    from native_air import reviewed
     from test_build_incremental import execute, submit
     from test_zone_c_git_commit import _air_docs
 
-    from semantica_agent.modules.semantics.usecases import commit_zone_c_file_baseline
-
-    client, settings = kb
-    with Session(client.app.state.engine) as db:
-        uid = db.get(Project, "proj_kb").created_by
-    source = "ontology/air.yaml"
-    commit_zone_c_file_baseline(
-        client.app.state.engine,
-        "proj_kb",
-        file_path=source,
-        yaml_content=_air_docs()[source],
-        actor_user_id=uid,
-        zone_c_git_root=settings.resolved_zone_c_git_root,
-    )
+    client, _ = kb
+    source = "ontology/air.ontology.yaml"
+    reviewed(client, "proj_kb", {source: _air_docs()[source]})
     execute(client, submit(client, "full"))
     decision, result, refs = ask(client, "如何理解承运人", "proj_kb")
     assert len(decision.options) == 2 and not decision.reason
@@ -189,9 +179,9 @@ def test_shared_metric_alias_requires_one_verified_formula(warehouse, monkeypatc
     from test_zone_c_git_commit import _air_docs
 
     docs = _air_docs()
-    path = "semantic/air.yaml"
+    path = "semantic_models/air.semantic_model.yaml"
     semantic = yaml.safe_load(docs[path])
-    for entry in semantic["metrics"][1:3]:
+    for entry in semantic["datasets"][0]["metrics"][1:3]:
         entry["ai_context"] = {"synonyms": ["业务张数"]}
     docs[path] = yaml.safe_dump(semantic, allow_unicode=True)
     monkeypatch.setattr("test_build_sources._air_docs", lambda: docs)
@@ -238,6 +228,6 @@ def test_a_warehouse_document_alone_can_explain_but_never_authorize_sql(warehous
         "按承运人统计有效订单量",
     ):
         missing, _, _ = ask(client, question, top_k=8)
-        assert missing.reason and "绑定" in missing.reason and not missing.can_generate_sql
+        assert missing.reason and not missing.can_generate_sql and not missing.selected_refs
     physical, _, _ = ask(client, LEFT, top_k=8)
     assert physical.can_generate_sql and not physical.reason

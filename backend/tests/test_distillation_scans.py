@@ -59,11 +59,9 @@ def test_explicit_owner_scan_withdrawal_and_replay(chat):
 
 
 def test_history_bounded_grouped_and_never_saved_raw(warehouse, monkeypatch):
-    import yaml
     from test_build_sources import prepare_warehouse
     from test_join_proofs import release
     from test_query_mapping import SALES
-    from test_zone_c_git_commit import _air_docs
 
     client, _, factory, _ = warehouse
     from test_agent_runners_and_probes import PLAT_LITELLM_SECRET
@@ -128,8 +126,11 @@ def test_history_bounded_grouped_and_never_saved_raw(warehouse, monkeypatch):
     from semantica_agent.modules.jobs.usecases import run_claimed_job
 
     seen = []
-    metrics = yaml.safe_load(_air_docs()["semantic/air.yaml"])["metrics"]
-    expected = next(m for m in metrics if m["ref"] == "metric:air__net_sales_amt")
+    from native_air import air_tree
+
+    from semantica_agent.modules.semantics.mapping_types import build_assets
+
+    expected = build_assets(air_tree())["metric:air__net_sales_amt"].payload
     received = []
 
     def answer(self, **kwargs):
@@ -143,7 +144,12 @@ def test_history_bounded_grouped_and_never_saved_raw(warehouse, monkeypatch):
         citations = [
             i for i, s in enumerate(prompt["sources"], 1) if s["zone"] == "A" and claim in s["text"]
         ]
-        return dict(definition=claim, citations=citations)
+        from semantica_agent.modules.distillation.synthesis import Answer
+
+        return Answer(
+            dict(definition=claim, citations=citations),
+            dict(prompt_tokens=500, completion_tokens=70),
+        )
 
     monkeypatch.setattr(HttpInvestigator, "complete", answer)
     assert run_claimed_job(state.engine, job, settings=state.settings) == "succeeded"

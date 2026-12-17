@@ -19,7 +19,6 @@ from semantica_agent.modules.iam.models import AuthSession, IamUser
 from semantica_agent.modules.iam.security import hash_password, issue_session_jwt
 from semantica_agent.modules.iam.usecases import bootstrap_admin_user
 from semantica_agent.modules.semantics.models import ZoneCCommit, ZoneCFile
-from semantica_agent.modules.semantics.usecases import commit_zone_c_file_baseline
 
 
 def _seed_user_headers(
@@ -419,17 +418,10 @@ def test_distillation_review_queue_lifecycle_guards_and_alignment(
         assert [d["action"] for d in reopened["decisions"]] == ["approve", "reject", "reopen"]
 
         # 7. BASE_COMMIT_STALE guard when ZoneCFile advances after proposal creation
-        engine = create_db_engine(settings.database_url)
-        try:
-            commit_zone_c_file_baseline(
-                engine,
-                "proj_dw",
-                file_path="ontology/shop.ontology.yaml",
-                yaml_content=yaml.safe_dump(ont_doc),
-                actor_user_id=admin_res.user_id,
-            )
-        finally:
-            engine.dispose()
+        from native_air import reviewed
+
+        client.headers.update(admin_h)
+        reviewed(client, "proj_dw", {"ontology/shop.ontology.yaml": yaml.safe_dump(ont_doc)})
 
         r_stale_base = client.post(
             f"/api/v1/distillation/proj_dw/items/{cross_id}/decide",

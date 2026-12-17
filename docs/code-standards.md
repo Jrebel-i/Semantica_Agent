@@ -56,9 +56,7 @@
 
 ## 存量失败基线
 
-| 测试 | 失败摘要 | issue |
-| --- | --- | --- |
-| `test_build_incremental.py::test_import_fences_before_dispatch_strict_blocks_then_isolated_release` | 旧夹具 `ontology/air.yaml` 被原生路径校验拒绝（复现于 `7dd3e8f`，见 [#126 验证记录](../deploy/verification/126-withdrawal-disable-propagation.md)） | [#132](https://github.com/Jrebel-i/Semantica_Agent/issues/132) |
+当前登记 0 项。原 #132 增量构建用例已改为从原生三文件审校提交生成基线。
 
 ## 从 LESSONS 升级的规则
 

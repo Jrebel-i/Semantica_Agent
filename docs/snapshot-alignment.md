@@ -1,6 +1,6 @@
 # B 区快照差异与 B-C 双向对齐 · v1.1
 
-本页整理 [v1.0 讨论稿](../init/Semantica%20DataAgent：B%20区快照增量%20Diff%20与%20B-C%20双向语义对齐设计文档.md) 的实施建议。沿用 [ADR 0001](adr/0001-modular-monolith.md) 和[三层编译规则](../init/c_zone/README.md)。在已有增量构建、查询校验和人工审校中实现，保持十项 MCP 工具和三层文件格式。下文是待开发和验收的设计。
+本页整理 [v1.0 讨论稿](../init/Semantica%20DataAgent：B%20区快照增量%20Diff%20与%20B-C%20双向语义对齐设计文档.md) 的实施建议。沿用 [ADR 0001](adr/0001-modular-monolith.md) 和[原生编译规则](specs/contracts.md)。在已有增量构建、查询校验和人工审校中实现，保持十项 MCP 工具和三层文件格式。下文是待开发和验收的设计。
 
 ## 1. 从授权清单到变更报告
 
@@ -110,6 +110,6 @@ S09 对 Web、CLI、取样及历史 SQL 重用统一检查，解析别名、CTE�
 
 ## 4. 同一条链路验收到集群
 
-使用[现有样例](../init/c_zone/semantic/air.yaml)的独立副本。让 `dws_air_ticket_sales_1d.refund_ticket_cnt` 消失并新增 `refunded_ticket_cnt`。预期 `sales.refunded` 悬空，当期退票张数、净出票量、当期退票张数率只可解释，净销售额可独立取数。确认对齐提案仅替换 `fields.refunded.column`。先驳回并重放，再用新证据批准。批准后、Git 提交后都应继续隔离，重验发布后才恢复。
+使用[现有样例](../backend/tests/air/air.semantic_model.yaml)的独立副本。让 `dws_air_ticket_sales_1d.refund_ticket_cnt` 消失并新增 `refunded_ticket_cnt`。预期 `air.sales.refunded` 悬空，当期退票张数、净出票量、当期退票张数率只可解释，净销售额可独立取数。确认对齐提案仅替换 `fields.refunded.column`。先驳回并重放，再用新证据批准。批准后、Git 提交后都应继续隔离，重验发布后才恢复。
 
 复跑截断、收权、回滚、旧确认、解析失败与切换前基准改变。分别对照全量及增量的表、引用、隔离集和检索结果，记录重解析量、向量重建量、耗时、资源峰值和失败恢复时间。验收目标先登记，不能预设节省比例。详见[业务链路](specs/acceptance.md) L04、L05、L06、L08、L11、L12。

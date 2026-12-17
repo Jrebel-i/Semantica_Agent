@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -361,14 +360,6 @@ def active_default_join(join: dict[str, Any]) -> bool:
     return join.get("is_default_join") is True and "deprecated" not in join
 
 
-DocumentResolver = Callable[[set[str]], dict[str, str]]
-
-
-def scenario_document_ids(scenarios: list[dict[str, Any]]) -> set[str]:
-    """Collect cited IDs from schema-valid scenario entries."""
-    return {item["doc_id"] for entry in scenarios for item in entry.get("document_refs", [])}
-
-
 def load_zone_c(path: str, content: str) -> dict[str, Any]:
     validate_zone_c_path(path)
     if not path.endswith(".md"):
@@ -388,7 +379,6 @@ def validate_zone_c_document(
     structured_doc: dict[str, Any] | None = None,
     project_type: str = "warehouse",
     peer_docs: dict[str, dict[str, Any]] | None = None,
-    resolve_documents: DocumentResolver | None = None,
     pending_history=None,
 ) -> ValidationOutcome:
     """Validate path, strict YAML, closed JSON Schema, and cross references."""
