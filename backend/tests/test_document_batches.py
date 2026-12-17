@@ -671,3 +671,40 @@ def test_opt_in_generation_limits_dense_lines_without_changing_the_old_plan():
     assert len(current[1]) > 1
     assert [row for piece in current[1] for row in piece.lines] == lines
     assert batches.plan_for_task(*args, current[2], **opts) == current
+
+
+def test_renew_only_verifier_thinking_preserves_frozen_generation():
+    from semantica_agent.modules.documents import batches
+    from semantica_agent.request_budget import ModelBudget
+
+    budget = ModelBudget(window=64000, output=8192, margin=1024)
+    models = [batches.Model(name, budget) for name in ("g", "v")]
+    lines = [dict(line_no=1, text="定义", section_id="s")]
+    sections = [dict(title="定义", start_line=1, level=1)]
+    args = ({}, lines, sections, "v", "sha", "url", models)
+    prior = batches.plan_for_task(*args, None)
+    flags = dict(disable_thinking_models={"v", "g"})
+    assert batches.plan_for_task(*args, prior[2], **flags) == prior
+    updated = batches.plan_for_task(*args, prior[2], renew_verifier=True, **flags)
+    assert updated[0]["disable_thinking_models"] == ["v"]
+    assert updated[2] != prior[2] and updated[1] == prior[1]
+    assert batches.plan_for_task(*args, updated[2], **flags) == updated
+    models[1] = models[0]
+    shared = batches.plan_for_task(*args, None)
+    assert batches.plan_for_task(*args, shared[2], renew_verifier=True, **flags) == shared
+
+
+def test_single_batch_retry_keeps_generation_receipt_when_verifier_opts_out(kb):
+    client, settings = kb
+    gateway = client.app.state.zone_a_migration_client = Batches()
+    gateway.fail_verify = True
+    task = stage(client, "订单已出票")
+    assert task["batches"][0]["stage"] == "verify_failed"
+    url = f"{ZONE}/migration-tasks/{task['task_id']}"
+    settings.zone_a_disable_thinking_models = set(settings.platform_model_budgets)
+    gateway.fail_verify = False
+    assert client.post(url + "/retry").status_code == 200
+    done = client.post(url + "/run").json()["data"]
+    assert done["stage"] == "staged_candidate"
+    assert len(gateway.generate_calls) == 1 and len(gateway.verify_calls) == 2
+    assert gateway.verify_calls[-1]["disable_thinking_models"] == ["qwen-max"]

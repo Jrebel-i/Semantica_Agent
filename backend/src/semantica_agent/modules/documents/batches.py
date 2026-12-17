@@ -434,23 +434,30 @@ def plan_for_task(
     max_batch_bytes=None,
 ):
     """Only resume an exact historical plan. New tasks use compact output."""
+    verifier = models[1].name
+    verifier_only = verifier in disable_thinking_models and verifier != models[0].name
     if frozen_digest:
-        for prior in (
+        historical = [
             source,
             dict(source, anchor_rule=ANCHOR_RULE),
             dict(source, anchor_rule=COMPACT_RULE),
             dict(source, anchor_rule=VERIFY_RULE),
-        ):
+        ]
+        if verifier_only:
+            historical.append(
+                dict(source, anchor_rule=VERIFY_RULE, disable_thinking_models=[verifier])
+            )
+        for prior in historical:
             previous = plan(prior, lines, sections, *models)
             digest = plan_digest(prior, parser, content_hash, endpoint, models, previous)
             if digest == frozen_digest:
-                if (
-                    renew_verifier
-                    and prior.get("anchor_rule") == COMPACT_RULE
-                    and len(previous) == 1
-                ):
-                    revised = dict(source, anchor_rule=VERIFY_RULE)
-                    if plan(revised, lines, sections, *models) == previous:
+                if renew_verifier and len(previous) == 1:
+                    revised = prior.copy()
+                    if prior.get("anchor_rule") == COMPACT_RULE:
+                        revised["anchor_rule"] = VERIFY_RULE
+                    elif prior.get("anchor_rule") == VERIFY_RULE and verifier_only:
+                        revised["disable_thinking_models"] = [verifier]
+                    if revised != prior and plan(revised, lines, sections, *models) == previous:
                         return (
                             revised,
                             previous,

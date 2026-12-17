@@ -1608,10 +1608,27 @@ def execute_zone_a_migration_task(
         )
         checkpoints = Checkpoints(session_factory, task_id, attempt, digest)
         if renew_verifier and frozen_digest and digest != frozen_digest:
-            # Only an exact previous compact plan may carry generation forward.
-            original = dict(source, anchor_rule=batches.COMPACT_RULE)
-            if frozen_digest == batches.plan_digest(
-                original, parser_version, content_sha256, base_url, models, pieces
+            # Reuse a receipt only for a known transition with byte-identical generation.
+            original = source.copy()
+            if original.get("disable_thinking_models") == [verify.name]:
+                original.pop("disable_thinking_models")
+            else:
+                original["anchor_rule"] = batches.COMPACT_RULE
+
+            def generation_bytes(config):
+                return batches.serialize_request(
+                    "generate", generate.name, generate.budget, **pieces[0].payload(config)
+                )
+
+            if (
+                len(pieces) == 1
+                and original.get("anchor_rule") in (batches.COMPACT_RULE, batches.VERIFY_RULE)
+                and source.get("anchor_rule") == batches.VERIFY_RULE
+                and frozen_digest
+                == batches.plan_digest(
+                    original, parser_version, content_sha256, base_url, models, pieces
+                )
+                and generation_bytes(original) == generation_bytes(source)
             ):
                 prior = Checkpoints(session_factory, task_id, attempt, frozen_digest)
                 with session_factory.begin() as session:
