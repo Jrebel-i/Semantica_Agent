@@ -233,10 +233,10 @@ describe('ZoneAMigrationFlow', () => {
             code: 'OK',
             message: 'retried',
             request_id: 'r4',
-            data: { ...detailPayload().latest_task, status: 'pending' },
+            data: { ...detailPayload().latest_task, task_id: 'tsk_retry', status: 'pending' },
           });
         }
-        if (url.includes('/migration-tasks/tsk_2/run') && method === 'POST') {
+        if (url.includes(initialStage === 'awaiting_restage' ? '/migration-tasks/tsk_2/run' : '/migration-tasks/tsk_retry/run') && method === 'POST') {
           taskStatus = 'migrating';
           stage = 'staged_candidate';
           return jsonResponse({

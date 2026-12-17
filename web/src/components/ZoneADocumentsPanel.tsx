@@ -426,12 +426,12 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
       });
       return;
     }
-    if (!retryRes.ok) {
+    if (!retryRes.ok || !retryRes.data) {
       setTaskActionPending(false);
       setTaskActionError(`${retryRes.code}: ${retryRes.message}`);
       return;
     }
-    const runRes = await runZoneAMigrationTask(projectId, docDetail.latest_task.task_id);
+    const runRes = await runZoneAMigrationTask(projectId, retryRes.data.task_id);
     if (!actionGuardRef.current.isCurrent(generation)) return;
     setTaskActionPending(false);
     if (!runRes.ok) {
@@ -1028,7 +1028,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
                             onClick={() => void handleRetryMigration()}
                             className="rounded-lg border border-[var(--line)] bg-[var(--sheet)] px-2.5 py-1 text-[11px] font-medium hover:bg-[var(--hover)] disabled:opacity-50"
                           >
-                            {uncertain ? '核对后重试' : '重试迁移'} (v{docDetail.active_version.version_number})
+                            {uncertain ? '核对后重试' : task?.status === 'verify_warning' ? '重新提取并核验（将调用模型）' : '重试迁移'} (v{docDetail.active_version.version_number})
                           </button>
                         )}
                       </div>

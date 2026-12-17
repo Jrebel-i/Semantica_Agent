@@ -52,7 +52,7 @@ from semantica_agent.modules.jobs.usecases import SubmitJobInput, submit_job_in_
 from semantica_agent.modules.operations.models import PlatformModelConfig
 from semantica_agent.modules.projects.models import Project
 
-from . import batches, snapshots
+from . import batches, review, snapshots
 from .checkpoints import Checkpoints, Superseded
 
 MigrationStatus = Literal["synced", "migrating", "verify_warning", "pending", "failed"]
@@ -655,6 +655,7 @@ def _duplicate_upload(
     task = session.scalar(
         select(ZoneAMigrationTask)
         .where(ZoneAMigrationTask.version_id == version.version_id)
+        .order_by(ZoneAMigrationTask.stale_ignored.asc(), ZoneAMigrationTask.created_at.desc())
         .with_for_update()
     )
     if task is not None and task.status == "pending":
@@ -992,7 +993,7 @@ def get_zone_a_document_detail(
                 ZoneAMigrationTask.project_id == project_id,
                 ZoneAMigrationTask.version_id == active.version_id,
             )
-            .order_by(ZoneAMigrationTask.updated_at.desc())
+            .order_by(ZoneAMigrationTask.stale_ignored.asc(), ZoneAMigrationTask.created_at.desc())
         )
         mention_rows = list(
             session.scalars(
@@ -1096,8 +1097,10 @@ def get_zone_a_document_detail(
         parser_warnings=parser_warnings if isinstance(parser_warnings, list) else [],
         latest_task=_serialize_task(version_task) if version_task is not None else None,
         structured_candidates=candidates_list if isinstance(candidates_list, list) else [],
-        verification_diffs=diffs_list,
-        pending_verification_items=pending_list if isinstance(pending_list, list) else [],
+        verification_diffs=review.feedback(diffs_list),
+        pending_verification_items=review.feedback(pending_list, pending=True)
+        if isinstance(pending_list, list)
+        else [],
         mentions=[ZoneAConceptMentionItem.model_validate(m) for m in frozen["mentions"]]
         if frozen
         else [
@@ -1284,6 +1287,63 @@ def retry_zone_a_migration_task(
                 code="TASK_NOT_RETRYABLE",
                 message=f"Migration task status '{task.status}' cannot be retried",
             )
+        if task.stale_ignored:
+            raise AppError(status_code=409, code="TASK_NOT_RETRYABLE", message="请使用最新任务")
+        if task.status == "verify_warning" and not uncertain:
+            doc = session.get(ZoneADocument, task.doc_id, with_for_update=True)
+            if doc and doc.latest_version_id == version.version_id:
+                if (
+                    doc.latest_task_id != task_id
+                    or doc.is_frozen
+                    or doc.is_deprecated
+                    or version.snapshot_sha256
+                    or task.candidate_manifest_sha256
+                ):
+                    raise AppError(
+                        status_code=409,
+                        code="TASK_NOT_RETRYABLE",
+                        message="仅可重新提取当前可写的未发布警告版本",
+                    )
+                # A warning has two complete receipts. Keep them for audit, and
+                # start a new pair under today's policy only on explicit retry.
+                new_id = f"tsk_{uuid4().hex[:14]}"
+                fresh = ZoneAMigrationTask(
+                    task_id=new_id,
+                    project_id=project_id,
+                    doc_id=doc.doc_id,
+                    version_id=version.version_id,
+                    legacy_baseline=task.legacy_baseline,
+                    dedupe_key=f"zone_a:review:{task_id}",
+                    stage="queued",
+                    status="pending",
+                    attempt_count=task.attempt_count + 1,
+                    created_by=actor.user.user_id,
+                    created_at=ts,
+                    updated_at=ts,
+                )
+                task.stale_ignored = True
+                task.stage = "stale_ignored"
+                doc.latest_task_id = new_id
+                doc.migration_status = version.migration_status = "pending"
+                doc.updated_at = ts
+                session.add(fresh)
+                session.flush()
+                _ensure_migration_job(session, fresh, version, user_id=actor.user.user_id, now=ts)
+                _record_audit(
+                    session,
+                    action="zone_a_replan",
+                    outcome="retry",
+                    request_id=request_id,
+                    now=ts,
+                    actor_user_id=actor.user.user_id,
+                    actor_username=actor.user.username,
+                    session_id=actor.session_id,
+                    project_id=project_id,
+                    target_id=new_id,
+                    reason_code=task_id,
+                )
+                session.commit()
+                return _serialize_task(fresh)
         completed = _safe_json_obj(task.completed_stages_json, [])
         has_generated = isinstance(completed, list) and "generated" in completed
         if (

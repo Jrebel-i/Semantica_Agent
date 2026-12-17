@@ -22,6 +22,7 @@ from .migrator import (
     valid_mention,
 )
 from .parser import _MD_TABLE_SEP_RE
+from .review import GUIDANCE, direct_anchor, feedback
 
 Record = dict[str, Any]
 PLAN_VERSION = "physical-v1"
@@ -343,6 +344,12 @@ def combine(results: list[tuple[Piece, Record, Record]]) -> tuple[Record, Record
                 if key == "status":
                     continue
                 items = raw.get(key)
+                if key == "verification_diffs" and isinstance(items, list):
+                    items = [
+                        {"message": i} if isinstance(i, str) and i.strip() else i for i in items
+                    ]
+                    if all(isinstance(i, dict) for i in items):
+                        items = feedback(items)
                 if (
                     raw.get("truncated")
                     or not isinstance(items, list)
@@ -355,6 +362,7 @@ def combine(results: list[tuple[Piece, Record, Record]]) -> tuple[Record, Record
                     continue
                 found = Counter()
                 for item in items:
+                    item = direct_anchor(item)
                     start, end = item.get("start_line"), item.get("end_line")
                     if (
                         type(start) is not int
@@ -399,6 +407,8 @@ def combine(results: list[tuple[Piece, Record, Record]]) -> tuple[Record, Record
             codes["MENTION_COVERAGE_MISMATCH"] = "生成与核验的提及覆盖不一致"
         if codes:
             warnings.add(number)
+        if verified.get("verification_diffs") and isinstance(verified["verification_diffs"], list):
+            codes.pop("BATCH_WARNING", None)
         for code, message in codes.items():
             verification["verification_diffs"].append(
                 dict(
@@ -523,10 +533,20 @@ def migration_plan(
                 message="未配置可信的后台模型窗口、输出或安全余量",
             )
         models.append(Model(name, budget))
-    current = plan_for_task(*args, models, frozen, renew_verifier=renew_verifier, **opts)
     enabled = all(n in overrides for n in names)
-    if enabled and frozen and current[2] != frozen and len(current[1]) == 1:
-        smaller = smaller_plan(current[0], *args[1:], models)
-        if smaller and smaller[2] == frozen:
-            current = smaller
+    profiles = [source]
+    if enabled:
+        guided = dict(source, review_guidance=GUIDANCE)
+        profiles = [source, guided] if frozen else [guided]
+    for profile in profiles:
+        current = plan_for_task(
+            profile, *args[1:], models, frozen, renew_verifier=renew_verifier, **opts
+        )
+        if not frozen or current[2] == frozen:
+            break
+        if enabled and len(current[1]) == 1:
+            smaller = smaller_plan(current[0], *args[1:], models)
+            if smaller and smaller[2] == frozen:
+                current = smaller
+                break
     return models, current, enabled

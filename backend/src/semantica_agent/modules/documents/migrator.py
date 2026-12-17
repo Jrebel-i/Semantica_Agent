@@ -12,6 +12,8 @@ from typing import Any, Protocol
 
 from semantica_agent.request_budget import ModelBudget
 
+from .review import feedback
+
 TRIAGE_CATEGORIES = frozenset(
     {"DEFINITIONAL", "SCENARIO_CONTEXT", "DISCUSSION_OR_TEMPORAL", "SKIP_DISTILL"}
 )
@@ -126,6 +128,7 @@ def serialize_request(stage: str, model: str, budget: ModelBudget, **data: Any) 
     data.pop("max_batch_bytes", None)
     retry_low_effort = data.pop("retry_low_effort", False)
     disabled = data.pop("disable_thinking_models", ())
+    guidance = data.pop("review_guidance", "")
     instruction = PROMPTS[stage]
     rule = data.pop("anchor_rule", None)
     if rule == VERIFY_RULE and stage == "generate":
@@ -140,7 +143,7 @@ def serialize_request(stage: str, model: str, budget: ModelBudget, **data: Any) 
         "temperature": 0,
         "max_tokens": budget.output,
         "messages": [
-            {"role": "system", "content": instruction},
+            {"role": "system", "content": instruction + guidance},
             {
                 "role": "user",
                 "content": json.dumps(data, ensure_ascii=False, separators=(",", ":")),
@@ -548,6 +551,7 @@ def audit_dual_model_outputs(
             }
         )
 
+    pending_items = feedback(pending_items, pending=True)
     verify_status_raw = str(verification_payload.get("status") or "ok").strip().lower()
     has_warnings = (
         verify_status_raw != "ok" or len(verification_diffs) > 0 or len(pending_items) > 0

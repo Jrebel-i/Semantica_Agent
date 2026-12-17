@@ -829,3 +829,108 @@ def test_migration_deployment_sends_official_limits_and_only_retries_known_lengt
     assert requests[0]["thinking"] == {"type": "disabled"}
     assert "thinking" not in requests[1]
     assert requests[2] == dict(requests[1], reasoning_effort="low")
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_verified_direct_anchor_is_checked_against_document(kb, conflict):
+    client, _ = kb
+
+    class Nested(Batches):
+        def verify_structured_candidates(self, **kwargs):
+            result = super().verify_structured_candidates(**kwargs)
+            item = dict(result["verified_mentions"][0])
+            item["direct"] = {k: item.pop(k) for k in ("section_id", "start_line", "end_line")}
+            if conflict:
+                item["start_line"] = 99999
+            result["verified_mentions"] = [item]
+            return result
+
+    client.app.state.zone_a_migration_client = Nested()
+    task = stage(client)
+    assert task["stage"] == ("verify_warning" if conflict else "staged_candidate")
+    detail = client.get(f"{ZONE}/documents/{task['doc_id']}").json()["data"]
+    assert len(detail["mentions"]) == (0 if conflict else 1)
+
+
+def test_review_reasons_are_readable_unique_and_still_block_publication(kb):
+    client, _ = kb
+
+    class Mixed(Batches):
+        def generate_structured_candidates(self, **kwargs):
+            result = super().generate_structured_candidates(**kwargs)
+            result["pending_verification_items"] = [dict(item="口径冲突", start_line=1)]
+            return result
+
+        def verify_structured_candidates(self, **kwargs):
+            result = super().verify_structured_candidates(**kwargs)
+            result["verification_diffs"] = ["缺字段", {"detail": "未覆盖例外"}]
+            result["pending_verification_items"] = [
+                dict(start_line=1, item="口径冲突"),
+                dict(start_line=2, item="口径冲突"),
+            ]
+            return result
+
+    client.app.state.zone_a_migration_client = Mixed()
+    task = stage(client)
+    assert task["stage"] == "verify_warning"
+    detail = client.get(f"{ZONE}/documents/{task['doc_id']}").json()["data"]
+    diffs = detail["verification_diffs"]
+    assert [d["message"] for d in diffs] == ["缺字段", "未覆盖例外"]
+    assert [i["start_line"] for i in detail["pending_verification_items"]] == [1, 2]
+    assert all(i["reason"] == "口径冲突" for i in detail["pending_verification_items"])
+
+
+def test_new_migration_prompt_separates_context_from_definitions(kb, monkeypatch):
+    import io
+    import json
+
+    from semantica_agent.modules.documents.migrator import HttpPlatformDualModelClient
+
+    client, settings = kb
+    _migration_limits(settings)
+    fake = client.app.state.zone_a_migration_client
+    instructions = []
+
+    def complete(request, **_):
+        body = json.loads(request.data)
+        instructions.append(body["messages"][0]["content"])
+        data = json.loads(body["messages"][1]["content"])
+        result = (
+            fake.generate_structured_candidates
+            if len(instructions) == 1
+            else fake.verify_structured_candidates
+        )(**data)
+        return io.BytesIO(
+            json.dumps(
+                dict(choices=[dict(message=dict(content=json.dumps(result)), finish_reason="stop")])
+            ).encode()
+        )
+
+    monkeypatch.setattr("urllib.request.urlopen", complete)
+    client.app.state.zone_a_migration_client = HttpPlatformDualModelClient()
+    assert stage(client)["stage"] == "staged_candidate"
+    for prompt in instructions:
+        assert "variant_NNN.md" in prompt and "<time>" in prompt
+        assert "SKIP_DISTILL" in prompt and "conflicts" in prompt
+        assert '{"section_id":' in prompt
+
+
+def test_explicit_review_retry_reextracts_current_version_and_fences_old_job(kb):
+    client, settings = kb
+    _migration_limits(settings)
+    fake = client.app.state.zone_a_migration_client
+    fake.force_temporal_warning = True
+    old = stage(client)
+    assert old["stage"] == "verify_warning"
+    url = f"{ZONE}/migration-tasks/{old['task_id']}"
+    fake.force_temporal_warning = False
+    fresh = client.post(url + "/retry").json()["data"]
+    assert fresh["task_id"] != old["task_id"] and fresh["stage"] == "queued"
+    assert fresh["version_id"] == old["version_id"]
+    assert client.post(url + "/retry").status_code == 409
+    assert client.post(url + "/run").json()["data"]["stale_ignored"]
+    done = client.post(f"{ZONE}/migration-tasks/{fresh['task_id']}/run").json()["data"]
+    assert done["stage"] == "staged_candidate"
+    assert len(fake.generate_calls) == len(fake.verify_calls) == 2
+    detail = client.get(f"{ZONE}/documents/{old['doc_id']}").json()["data"]
+    assert detail["latest_task"]["task_id"] == fresh["task_id"]
