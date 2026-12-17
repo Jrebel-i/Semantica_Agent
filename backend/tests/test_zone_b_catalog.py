@@ -395,6 +395,25 @@ def test_zone_b_catalog_detail_diffs_and_guards_end_to_end(
         assert r_pull1.status_code == 201
         assert r_pull1.json()["data"]["status"] == "succeeded"
 
+        from semantica_agent.modules.warehouse.usecases import migration_columns
+
+        with create_session_factory(engine)() as session:
+            matches = list(
+                migration_columns(
+                    session,
+                    settings,
+                    "proj_dw",
+                    ["air_dw.orders", "hive.air_dw.orders", "doris.air_dw.orders"],
+                    {"amount", "missing"},
+                )
+            )
+            assert [(t, c) for t, c, _ in matches] == [("hive.air_dw.orders", "amount")]
+            assert not list(
+                migration_columns(
+                    session, settings, "other_project", ["hive.air_dw.orders"], {"amount"}
+                )
+            )
+
         # Maintainer without personal DTB Dev Key reads tree & details seamlessly
         r_tree = client.get("/api/v1/knowledge/proj_dw/zone-b/catalog-tree", headers=maint_h)
         assert r_tree.status_code == 200

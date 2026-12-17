@@ -2742,3 +2742,37 @@ def confirm_import(
                 reason_code=f"project={project_id};batch={batch_id}",
             )
         return _serialize_batch(batch)
+
+
+def migration_columns(session, settings, project_id, tables, words):
+    """Return schema existence only, scoped like the project table detail reader."""
+    if not tables:
+        return
+    cfg = session.get(DtbPullConfig, project_id)
+    if not cfg or not _scope(cfg, settings)[1]:
+        return
+    batch = _resolve_target_succeeded_batch(session, project_id, None)
+    if not batch:
+        return
+    model = ZoneBTableSnapshot
+    rows = session.execute(
+        select(model.table_fqn, model.columns_json)
+        .where(
+            model.project_id == project_id,
+            model.batch_id == batch.batch_id,
+            model.table_name.in_({t.split(".")[-1] for t in tables}),
+        )
+        .order_by(model.table_fqn)
+    ).all()
+    for table in sorted(tables):
+        matches = [r for r in rows if r.table_fqn == table or r.table_fqn.endswith("." + table)]
+        if len(matches) != 1:
+            continue
+        columns = _safe_json_loads(matches[0].columns_json, [])
+        for col in columns or []:
+            if (
+                isinstance(col, dict)
+                and isinstance(col.get("column_name"), str)
+                and col["column_name"] in words
+            ):
+                yield table, col["column_name"], batch.batch_id

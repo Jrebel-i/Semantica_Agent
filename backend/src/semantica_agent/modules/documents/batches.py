@@ -11,7 +11,7 @@ from typing import Any
 
 from semantica_agent.request_budget import BudgetError, ModelBudget
 
-from . import legacy_review
+from . import legacy_review, references
 from .migrator import (
     ANCHOR_RULE,
     COMPACT_RULE,
@@ -63,7 +63,13 @@ class Piece:
         )
 
     def payload(self, source: Record) -> Record:
-        return dict(**source, lines=self.lines, context=self.context)
+        result = dict(**source, lines=self.lines, context=self.context)
+        if "reference_checks" in source:
+            whole = {r["line_no"] for r in self.lines if r.get("start_offset") is None}
+            result["reference_checks"] = [
+                f for f in source["reference_checks"] if f["line"] in whole
+            ]
+        return result
 
 
 def plan_digest(
@@ -313,13 +319,16 @@ def _boundary_issues(
     return codes
 
 
-def combine(results: list[tuple[Piece, Record, Record]]) -> tuple[Record, Record, set[int]]:
+def combine(
+    results: list[tuple[Piece, Record, Record]], facts=()
+) -> tuple[Record, Record, set[int]]:
     generated = {k: [] for k in EMPTY}
     verification = dict(
         status="ok", verification_diffs=[], verified_mentions=[], pending_verification_items=[]
     )
     warnings = set()
     for number, (piece, gen, verified) in enumerate(results, 1):
+        gen = references.reconcile(piece, gen, verified, facts)
         codes = {}
         anchor = piece.anchor()
         first, last = anchor["start_line"], anchor["end_line"]
@@ -503,6 +512,8 @@ def migration_plan(
     settings, names, source, lines, sections, parser, content_hash, endpoint, frozen, renew_verifier
 ):
     """Prefer deployment-specific migration limits, preserving exact old receipts."""
+    source = source.copy()
+    facts = source.pop("reference_checks", [])
     baseline = settings.platform_model_budgets
     overrides = settings.zone_a_model_budgets
     args = (source, lines, sections, parser, content_hash, endpoint)
@@ -555,7 +566,18 @@ def migration_plan(
             )
     # Keep compact prompts usable on constrained deployments.
     if all(m.budget.window - m.budget.output - m.budget.margin >= 8192 for m in models):
-        profiles.append(guided)
+        if frozen or not facts:
+            profiles.append(guided)
+        if facts:
+            profiles.append(
+                dict(
+                    guided,
+                    reference_checks=facts,
+                    review_guidance={
+                        k: v + references.RULE for k, v in guided["review_guidance"].items()
+                    },
+                )
+            )
     elif not profiles:
         profiles.append(source)
     configurations = [opts]

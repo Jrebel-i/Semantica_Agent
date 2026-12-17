@@ -52,7 +52,7 @@ from semantica_agent.modules.jobs.usecases import SubmitJobInput, submit_job_in_
 from semantica_agent.modules.operations.models import PlatformModelConfig
 from semantica_agent.modules.projects.models import Project
 
-from . import batches, review, snapshots
+from . import batches, references, review, snapshots
 from .checkpoints import Checkpoints, Superseded
 
 MigrationStatus = Literal["synced", "migrating", "verify_warning", "pending", "failed"]
@@ -1563,6 +1563,7 @@ def execute_zone_a_migration_task(
         normalized_text = version.normalized_text
         raw_lines = _safe_json_obj(version.lines_json, [])
         raw_sections = _safe_json_obj(version.sections_json, None)
+        facts = references.checks(session, settings, doc, project_type, raw_lines)
         parser_warnings = _safe_json_obj(version.parser_warnings_json, None)
         model_cfg = session.get(PlatformModelConfig, "default")
         base_url = (model_cfg.base_url if model_cfg else "").strip()
@@ -1641,6 +1642,7 @@ def execute_zone_a_migration_task(
             raise DualModelCallError(
                 stage="plan", code="SOURCE_INCOMPLETE", message="原文和行索引不符"
             )
+        source["reference_checks"] = facts
         models, plan, recover = batches.migration_plan(
             settings,
             (gen_model, ver_model),
@@ -1766,7 +1768,9 @@ def execute_zone_a_migration_task(
                     verify_payload["retry_low_effort"] = True
                     recover = False
             results.append((piece, gen, verified))
-        generated_payload, raw_verify, warning_batches = batches.combine(results)
+        generated_payload, raw_verify, warning_batches = batches.combine(
+            results, source.get("reference_checks", [])
+        )
     except (DualModelCallError, Superseded) as exc:
         with session_factory() as session:
             _require_zone_a_project(session, project_id, require_writable=True)
@@ -1804,6 +1808,9 @@ def execute_zone_a_migration_task(
         generated_payload=generated_payload,
         verification_payload=raw_verify,
     )
+    if source.get("reference_checks"):
+        # Retain version and batch identifiers for the numbered answers in raw receipts.
+        audited["reference_checks"] = source["reference_checks"]
     completed_stages = ["generated", "verified"]
 
     end_ts = _utc_now(now)

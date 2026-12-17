@@ -1142,3 +1142,72 @@ def test_invalid_json_allowance_is_shared_across_http_stages(kb, monkeypatch, ti
         assert len(ids) == 3
         assert task["error_code"] == "MIGRATION_MODEL_INVALID_JSON"
         assert not task["outstanding_call_id"]
+
+
+@pytest.mark.parametrize("case", ["resolved", "wrong", "unanswered", "conflict", "missing"])
+def test_reference_check_requires_exact_project_evidence_and_independent_answer(kb, case):
+    client, settings = kb
+    _migration_limits(settings)
+    target = stage(client, filename="detail.md")
+
+    class Reference(Batches):
+        def generate_structured_candidates(self, **kwargs):
+            result = super().generate_structured_candidates(**kwargs)
+            result["pending_verification_items"] = [{"reason": "link_exists", "proof": 1}]
+            if case == "conflict":
+                result["pending_verification_items"].append({"reason": "两条规则互相冲突"})
+            return result
+
+        def verify_structured_candidates(self, **kwargs):
+            result = super().verify_structured_candidates(**kwargs)
+            if case != "unanswered":
+                result["confirmed_proofs"] = [2 if case == "wrong" else 1]
+            return result
+
+    fake = client.app.state.zone_a_migration_client = Reference()
+    link = "absent.md" if case == "missing" else "detail.md"
+    task = stage(client, f"[详情]({link})")
+    checks = fake.generate_calls[0].get("reference_checks", [])
+    if case == "missing":
+        assert not checks
+    else:
+        assert checks[0]["version"] == target["version_id"]
+        assert checks == fake.verify_calls[0]["reference_checks"]
+    assert task["stage"] == ("staged_candidate" if case == "resolved" else "verify_warning")
+
+
+def test_parameter_check_does_not_clear_semantic_uncertainty(kb):
+    client, settings = kb
+    _migration_limits(settings)
+
+    class Parameters(Batches):
+        def generate_structured_candidates(self, **kwargs):
+            result = super().generate_structured_candidates(**kwargs)
+            result["pending_verification_items"] = [
+                {"reason": "parameter_marker", "proof": 1, "detail": "币种未定义"}
+            ]
+            return result
+
+        def verify_structured_candidates(self, **kwargs):
+            result = super().verify_structured_candidates(**kwargs)
+            result["confirmed_proofs"] = [1]
+            return result
+
+    fake = client.app.state.zone_a_migration_client = Parameters()
+    task = stage(client, "金额单位 {{currency}}。 [外部](https://example.org/a.md)")
+    assert fake.generate_calls[0]["reference_checks"] == [
+        {"reason": "parameter_marker", "proof": 1, "line": 2, "marker": "{{currency}}"}
+    ]
+    assert task["stage"] == "verify_warning"
+
+
+def test_cross_document_preview_only_marks_exact_extension(kb):
+    client, settings = kb
+    _migration_limits(settings)
+    stage(client, "可用数量减去冻结数量后再减去预留量", filename="detail.md")
+    fake = client.app.state.zone_a_migration_client = Batches()
+    stage(client, "\n[详情](detail.md) | 可用数量减去冻结数量…\n范围 <period>")
+    checks = fake.generate_calls[0]["reference_checks"]
+    assert checks[0]["extension_line"] == 2
+    assert checks[1]["marker"] == "<period>"
+    assert "减去预留量" not in str(checks)
