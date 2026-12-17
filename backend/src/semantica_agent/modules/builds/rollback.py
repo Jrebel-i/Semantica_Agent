@@ -73,7 +73,7 @@ def rollback(
     request_id: str | None = None,
 ) -> RollbackPreview:
     factory = create_session_factory(engine)
-    with factory() as session:
+    with factory.begin() as session:
         project = project_for(session, pid, actor, write=True)
         _available(session, pid)
         current = current_id(session, pid)
@@ -84,9 +84,7 @@ def rollback(
         require_native_release(project, after)
         if after["b_version"]:
             check_scope(session, settings, pid, after)
-            blocked = _runtime_blocks(session, settings, project, after)
-        else:
-            blocked = {}
+        blocked = _runtime_blocks(session, settings, project, after)
         old, new = _dependencies(before), _dependencies(after)
         latest = latest_success(session, pid) if after["b_version"] else None
         preview = RollbackPreview(

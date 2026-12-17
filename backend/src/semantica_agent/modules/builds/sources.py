@@ -592,6 +592,10 @@ def _semantics(session, settings, project, view, nodes, allow_stale):
                 payload=_own_payload(asset),
             )
             if not asset.sql_eligible:
+                if asset.kind == "join" and asset.join_scope and not asset.join_proof:
+                    view.setdefault("join_failures", {})[ref] = (
+                        asset.payload.get("quality_report_sha256") or view["b_version"]
+                    )
                 view["quarantine"][ref] = sorted(asset.issues) or [asset.status]
                 continue
         if asset.join_proof:

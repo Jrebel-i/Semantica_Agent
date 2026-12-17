@@ -1,0 +1,447 @@
+"""Project-locked negative evidence. Only sealed releases carry positive proofs."""
+
+import json
+from collections import defaultdict, deque
+from hashlib import sha256
+
+from sqlalchemy import select
+
+from .diff import _walk
+from .models import RuntimeDisable
+from .visibility import source_failures
+
+LABELS = {
+    "business_conflict": "业务口径冲突",
+    "missing_exception": "必要例外未落实",
+    "deprecated": "指标废弃",
+    "source_withdrawn": "项目来源已撤回",
+    "evidence_damaged": "证据损坏或授权失效",
+    "physical": "物理依赖失效",
+    "join_proof": "关联证明失效",
+    "unknown": "影响范围待人工复核",
+}
+
+
+LOCAL_CAUSES = {"business_conflict", "missing_exception", "deprecated", "unknown"}
+
+
+def definition(view, ref):
+    review = view.get("asset_reviews", {}).get(ref)
+    if review:
+        return review["definition_sha256"]
+    if ref in view.get("topics", {}):
+        return view["topics"][ref]["content_sha256"]
+    payload = view["evidence"].get(ref, {}).get("payload", [ref, view["b_version"]])
+    return sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def execution_digest(view, ref):
+    payload = view["evidence"][ref]["payload"]
+    keys = (
+        "expression",
+        "required_filters",
+        "metric_variants",
+        "depends_on_metrics",
+        "dimension_roles",
+    )
+    return sha256(json.dumps([payload.get(k) for k in keys], sort_keys=True).encode()).hexdigest()
+
+
+def cause(view, ref, code, trigger, detail=None):
+    version = definition(view, ref)
+    key = [view["project_id"], ref, version, code, trigger]
+    return dict(
+        id=sha256(json.dumps(key).encode()).hexdigest(),
+        ref=ref,
+        definition_sha256=version,
+        cause_code=code,
+        trigger_evidence=trigger,
+        reason=detail or LABELS[code],
+    )
+
+
+def entries(db, view):
+    result = {}
+    for row in db.scalars(
+        select(RuntimeDisable).where(RuntimeDisable.project_id == view["project_id"])
+    ):
+        for item in json.loads(row.reasons):
+            if isinstance(item, str):
+                # Pre-S17 rows had no recovery proof. Keep them fenced for review.
+                item = cause(view, row.ref, "unknown", row.source_job_id + ":" + item, item)
+            result[item["id"]] = item
+    return result
+
+
+def save(db, build, items):
+    grouped = defaultdict(list)
+    for item in items.values():
+        grouped[item["ref"]].append(item)
+    for ref, values in grouped.items():
+        db.merge(
+            RuntimeDisable(
+                project_id=build.project_id,
+                ref=ref,
+                source_job_id=build.job_id,
+                reasons=json.dumps(values, ensure_ascii=False, sort_keys=True),
+            )
+        )
+
+
+def imported_batch(db, batch):
+    """Fence changed B paths before dispatch, even if a later C build cannot compile."""
+    from ..projects.models import Project
+    from .diff import compare
+    from .models import Build, CurrentRelease
+    from .policy import baseline
+
+    pid = batch.project_id
+    pointer = db.get(CurrentRelease, pid)
+    if not pointer:
+        return
+    prior = baseline(db, pid, pointer.release_id)
+    if not prior.get("b_version") or prior["scope_hash"] != batch.scope_hash:
+        return
+    candidate = dict(prior, b_version=batch.batch_id, manifest_sha256=batch.manifest_sha256)
+    delta = compare(db, db.get(Project, pid), prior, candidate)
+    if delta["disabled"]:
+        build = db.scalar(select(Build).filter_by(project_id=pid, release_id=pointer.release_id))
+        items = entries(db, prior)
+        for item in changes(prior, candidate, delta):
+            items.setdefault(item["id"], item)
+        save(db, build, items)
+
+
+def changes(previous, candidate, delta):
+    for ref, reasons in delta["disabled"].items():
+        # B1 diagnostics and downstream ineligibility describe the same column loss.
+        # Keep each independent root proof instead of persisting those symptoms.
+        physical = [r for r in reasons if r.startswith("B 区待重验")]
+        joins = delta.get("proof_failures", {}).get(ref, {})
+        if ref in joins:
+            yield cause(
+                previous, ref, "join_proof", joins[ref], "、".join(candidate["quarantine"][ref])
+            )
+        for reason in reasons:
+            if (
+                joins
+                and reason in candidate["quarantine"].get(ref, [])
+                and not reason.startswith("B 区待重验")
+            ):
+                continue
+            if (
+                physical
+                and reason not in physical
+                and reason in candidate["quarantine"].get(ref, [])
+            ):
+                continue
+            if reason in previous["quarantine"].get(ref, []) and reason.startswith("B 区待重验"):
+                continue
+            code = "physical"
+            trigger = candidate["b_version"] or candidate["c_commit"]
+            if reason.startswith("A 区"):
+                code, trigger = "source_withdrawn", candidate["a_version"]
+            elif reason.startswith("已废弃") or reason == "原语义引用已删除":
+                code, trigger = "deprecated", candidate["c_commit"]
+            elif not delta["impact_known"]:
+                code = "unknown"
+            item = cause(previous, ref, code, f"{trigger} · {reason}", reason)
+            if code == "source_withdrawn":
+                target = reason.partition(" · ")[2]
+                item["source_digest"] = (
+                    previous.get("asset_reviews", {}).get(target, {}).get("source_evidence_sha256")
+                )
+            yield item
+
+
+def publication_proofs(db, previous, candidate, delta, repaired):
+    """Run identically at submission and worker revalidation, including new findings."""
+    items = entries(db, previous)
+    for item in changes(previous, candidate, delta):
+        items.setdefault(item["id"], item)
+    accepted = {}
+    inherited = {}
+    for key, item in items.items():
+        ref = item["ref"]
+        evidence = candidate["evidence"].get(ref, {})
+        old = previous.get("recovery_proofs", {}).get(key)
+        review = candidate.get("asset_reviews", {}).get(ref, {})
+        code = item["cause_code"]
+        if code == "evidence_damaged":
+            records = [r for r in candidate["evidence_manifest"] if r["entity_ref"] == ref]
+            if records and not damaged_approvals(item, records):
+                accepted[key] = dict(
+                    definition=definition(candidate, ref), basis=candidate["evidence_sha256"]
+                )
+            continue
+        if code == "physical":
+            if item["reason"] in repaired.get(ref, set()):
+                accepted[key] = dict(
+                    definition=definition(candidate, ref),
+                    basis=f"{candidate['b_version']} · {candidate['c_commit']}",
+                )
+            elif old and item["reason"] not in delta["disabled"].get(ref, []):
+                accepted[key] = old
+            continue
+        if (
+            code in LOCAL_CAUSES
+            and not old
+            and ref in candidate["evidence"]
+            and (
+                applies(previous, item)
+                or previous.get("pending_disables", {}).get(key) == definition(previous, ref)
+            )
+        ):
+            # Carry an unresolved decision forward only along its own release lineage.
+            if definition(candidate, ref) != item["definition_sha256"]:
+                inherited[key] = definition(candidate, ref)
+        if ref in candidate["quarantine"] or not evidence.get("sql_eligible"):
+            continue
+        if old and old["definition"] == definition(candidate, ref):
+            accepted[key] = old
+            continue
+        if item["cause_code"] == "source_withdrawn":
+            target = item["reason"].partition(" · ")[2]
+            renewed = candidate.get("asset_reviews", {}).get(target)
+            if (
+                renewed
+                and renewed["source_evidence_sha256"] != item.get("source_digest")
+                and renewed["anchors"]
+                and not any(
+                    target in r.get("stale_targets", []) for r in candidate["reviews"].values()
+                )
+            ):
+                accepted[key] = dict(
+                    definition=definition(candidate, ref), basis=renewed["evidence_sha256"]
+                )
+            continue
+        proof = item.get("review")
+        join = candidate.get("join_proofs", {}).get(ref)
+        if (
+            item["cause_code"] == "join_proof"
+            and join
+            and join["report_sha256"] != item["trigger_evidence"]
+            and review
+            and candidate["b_version"] == join["scope"]["batch_id"]
+        ):
+            accepted[key] = dict(definition=definition(candidate, ref), basis=join["report_sha256"])
+            continue
+        if (
+            proof
+            and proof["commit"]
+            in (
+                candidate["c_commit"],
+                candidate["reviews"].get(evidence.get("file_path"), {}).get("commit"),
+            )
+            and proof["proposal"] == review.get("proposal_id")
+            and proof["revision"] == review["revision"]
+            and review["definition_sha256"] != item["definition_sha256"]
+            and (
+                item["cause_code"] == "deprecated"
+                or execution_digest(candidate, ref) != item["execution"]
+            )
+        ):
+            accepted[key] = dict(
+                definition=definition(candidate, ref),
+                basis=f"{proof['commit']} · {review['evidence_sha256']}",
+            )
+    # Unresolved local causes must follow the release lineage even if only description changes.
+    pending = {key: value for key, value in inherited.items() if key not in accepted}
+    if pending:
+        candidate["pending_disables"] = pending
+    if accepted:
+        candidate["recovery_proofs"] = accepted
+
+
+def carry_pending(db, previous, candidate):
+    """Preserve unresolved local disables across non-comparable full rebuilds."""
+    if not previous:
+        return
+    pending = {}
+    for key, item in entries(db, previous).items():
+        ref = item["ref"]
+        if (
+            item["cause_code"] in LOCAL_CAUSES
+            and key not in previous.get("recovery_proofs", {})
+            and ref in candidate["evidence"]
+            and (
+                applies(previous, item)
+                or previous.get("pending_disables", {}).get(key) == definition(previous, ref)
+            )
+            and definition(candidate, ref) != item["definition_sha256"]
+        ):
+            pending[key] = definition(candidate, ref)
+    if pending:
+        candidate["pending_disables"] = pending
+
+
+def dependencies(view):
+    edges = defaultdict(set)
+    metrics = {ref for ref in view["evidence"] if ref.startswith("metric:")}
+    incoming = dict.fromkeys(metrics, 0)
+    unresolved = set()
+    for ref, node in view["evidence"].items():
+        data = node.get("payload", {})
+        sources = set(node["sources"])
+        if ref in metrics:
+            sources.update(data.get("depends_on_metrics", []))
+            sources.update(data.get("expression_dependencies", []))
+            replacement = data.get("deprecated", {}).get("replacement_ref")
+            if replacement:
+                sources.add(replacement)
+        for parent in sources:
+            if parent.startswith("knowledge:"):
+                continue
+            edges[parent].add(ref)
+            if ref in metrics and parent.startswith("metric:"):
+                if parent not in metrics:
+                    unresolved.add(ref)
+                incoming[ref] += 1
+    # Unconsumed nodes are cycles, missing dependencies or their downstream users.
+    ready = deque(ref for ref, count in incoming.items() if not count)
+    while ready:
+        for child in edges[ready.popleft()] & metrics:
+            incoming[child] -= 1
+            if not incoming[child]:
+                ready.append(child)
+    return edges, unresolved | {ref for ref, count in incoming.items() if count}
+
+
+def damaged_approvals(item, records):
+    return any(
+        [r["proposal_id"], r["revision"]] in item["approvals"]
+        for r in records
+        if r["entity_ref"] == item["ref"]
+    )
+
+
+def applies(view, item):
+    if item["cause_code"] in LOCAL_CAUSES:
+        version = definition(view, item["ref"])
+        return version == item["definition_sha256"]
+    if item["cause_code"] == "evidence_damaged":
+        return damaged_approvals(item, view.get("evidence_manifest", []))
+    return True
+
+
+def remember_damage(db, view, items):
+    from ..warehouse.publication import lock_project
+    from .models import Build
+    from .policy import digest
+
+    pid = view["project_id"]
+    lock_project(db, pid)
+    build = db.scalar(
+        select(Build).filter_by(
+            project_id=pid,
+            stage="published",
+            published_digest=digest(
+                json.dumps(view, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            ),
+        )
+    )
+    if not build:
+        raise ValueError("Unverified evidence manifest")
+    current = entries(db, view)
+    for item in items:
+        current.setdefault(item["id"], item)
+    save(db, build, current)
+    db.flush()
+    return current
+
+
+def impacts(db, view, failures=None):
+    edges, unknown = dependencies(view)
+    rows = entries(db, view)
+    if failures is None:
+        failures = source_failures(db, view)
+    damage = []
+    transient = {}
+    for ref, findings in failures.items():
+        for code, trigger in findings:
+            if code == "evidence_damaged":
+                approvals = [
+                    [r["proposal_id"], r["revision"]]
+                    for r in view["evidence_manifest"]
+                    if r["entity_ref"] == ref
+                    and trigger in (r["source_evidence_sha256"], r["evidence_sha256"])
+                ]
+                owner = sha256(json.dumps(sorted(approvals)).encode()).hexdigest()
+                item = cause(view, ref, code, f"{trigger} · {owner}")
+                item["approvals"] = approvals
+                if item["id"] not in rows:
+                    damage.append(item)
+            else:
+                item = cause(view, ref, code, trigger)
+            transient[item["id"]] = item
+    if damage:
+        rows = remember_damage(db, view, damage)
+    rows.update(transient)
+    for ref in unknown:
+        item = cause(view, ref, "unknown", view["c_commit"])
+        rows[item["id"]] = item
+    result = defaultdict(list)
+    for key, item in sorted(rows.items()):
+        # A partially reviewed release seals the remaining findings against its own digest.
+        pending = view.get("pending_disables", {}).get(key)
+        if pending and item["cause_code"] in LOCAL_CAUSES:
+            item = dict(item, definition_sha256=pending)
+        proof = view.get("recovery_proofs", {}).get(key) if key not in transient else None
+        if not proof and not applies(view, item):
+            continue
+        root = item["ref"]
+        targets = _walk(edges, [root])
+        if item["cause_code"] == "unknown" and item.get("confirmed_at"):
+            # Bound unresolved impact to the reviewed model and its consumers.
+            model = view["evidence"].get(root, {}).get("payload", {}).get("model")
+            targets |= _walk(
+                edges,
+                [
+                    r
+                    for r, n in view["evidence"].items()
+                    if r.startswith("metric:") and (not model or n["payload"].get("model") == model)
+                ],
+            )
+        for target in sorted(targets):
+            result[target].append(
+                {k: v for k, v in item.items() if k != "review"}
+                | dict(recovery_basis=proof["basis"] if proof else None)
+            )
+    return result
+
+
+def commit_blocks(db, pid, sha, assets):
+    """A commit cannot disambiguate evidence-only releases. Intersect topic visibility."""
+    from .models import Build, CurrentRelease
+    from .policy import baseline
+
+    current = db.get(CurrentRelease, pid)
+    selected = None
+    blocked = {}
+    topics = {ref for ref, asset in assets.items() if asset.kind == "knowledge"}
+    visible = set(topics)
+    versions = db.scalars(
+        select(Build.release_id).filter_by(project_id=pid, c_commit=sha, stage="published")
+    ).all()
+    for version in versions:
+        view = baseline(db, pid, version)
+        restrictions = active_blocks(db, view)
+        visible.intersection_update(view.get("topics", {}))
+        visible.difference_update(restrictions)
+        if current and current.release_id == version:
+            selected, blocked = view, restrictions
+    # Commit-only reads have no approved publication to attest an unpublished topic.
+    hidden = topics - visible if versions else topics
+    return selected, blocked, hidden
+
+
+def active_blocks(db, view, failures=None):
+    return blocking_reasons(impacts(db, view, failures))
+
+
+def blocking_reasons(report):
+    return {
+        ref: reasons
+        for ref, items in report.items()
+        if (reasons := sorted({i["reason"] for i in items if not i["recovery_basis"]}))
+    }

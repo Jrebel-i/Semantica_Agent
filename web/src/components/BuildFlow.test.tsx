@@ -26,8 +26,9 @@ function response(data: unknown, status = 200, code = 'OK') {
 }
 
 function page(items: BuildItem[] = [], current: BuildItem | null = null,
-  report: components['schemas']['BuildPage']['report'] = null) {
+  report: components['schemas']['BuildPage']['report'] = null, verified = true) {
   return response({
+    impacts_verified: verified,
     items, page: 1, page_size: 20, total: items.length, total_pages: items.length ? 1 : 0,
     active_job_id: items.find(job => job.status === 'running')?.job_id ?? null, current, report,
   } satisfies components['schemas']['BuildPage']);
@@ -65,6 +66,12 @@ function view(id = 'kb', status: ProjectItem['status'] = 'active', allowed = tru
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+});
+
+it('shows the unknown impact warning on an unverifiable release', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(page([published], published, null, false)));
+  render(view('dw', 'active', true, 'pipeline', 'warehouse'));
+  expect(await screen.findByText('当前发布清单摘要无法核验，影响状态未知')).toBeVisible();
 });
 
 async function startBuild(name = '全量构建') {

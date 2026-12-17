@@ -101,12 +101,13 @@ def list_builds(
     page: int,
     size: int,
     *,
+    settings: Settings,
     job_id: str | None = None,
     risk: str | None = None,
     cursor: int = 0,
 ) -> BuildPage:
-    with create_session_factory(engine)() as session:
-        project_for(session, pid, actor)
+    with create_session_factory(engine).begin() as session:
+        project = project_for(session, pid, actor)
         current = session.execute(
             _history(pid).join(
                 CurrentRelease,
@@ -132,7 +133,21 @@ def list_builds(
         ).first()
         if job_id and not target:
             raise AppError(status_code=404, code="BUILD_NOT_FOUND", message="未找到指定构建")
+        from .schemas import AssetImpact
+        from .views import runtime_impacts
+
+        affected = []
+        verified = not current or current[0].published_digest == digest(current[0].manifest)
+        if current and verified:
+            view = json.loads(current[0].manifest)
+            for ref, causes in sorted(runtime_impacts(session, settings, project, view).items()):
+                status = "hidden" if ref in view.get("topics", {}) else "quarantine"
+                if all(c["recovery_basis"] for c in causes) and ref not in view["quarantine"]:
+                    status = "recovered"
+                affected.append(AssetImpact(ref=ref, status=status, causes=causes))
         return BuildPage(
+            impacts_verified=verified,
+            impacts=affected,
             report=report_for(target, current_id(session, pid), risk, cursor),
             items=[_item(*row) for row in rows],
             page=page,

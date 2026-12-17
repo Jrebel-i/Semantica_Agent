@@ -7,7 +7,8 @@ from sqlalchemy import select
 
 from semantica_agent.modules.jobs.models import BackgroundJob
 
-from .models import Build, CurrentRelease, RuntimeDisable
+from .impacts import active_blocks
+from .models import Build, CurrentRelease
 
 
 class RevisionDelivery(BaseModel):
@@ -90,11 +91,7 @@ def revision_delivery(session, pid, event_id, commit, *, b_version, affected):
             and event.state == "succeeded"
             and build.c_commit == (built_commit or commit)
             and (not b_version or build.b_version == b_version)
-            and not session.scalar(
-                select(RuntimeDisable.ref)
-                .where(RuntimeDisable.project_id == pid, RuntimeDisable.ref.in_(affected))
-                .limit(1)
-            )
+            and not (set(affected) & active_blocks(session, json.loads(current.manifest)).keys())
         )
         result.stage = build.stage
         result.build_commit = build.c_commit

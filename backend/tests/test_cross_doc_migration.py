@@ -470,7 +470,7 @@ def test_published_synonym_is_reviewed_when_basis_changes(warehouse, sources):
     prepare(warehouse)
     upload(client, "新口径", [("GMV", "formula", "GMV=订单净额。")])
     commit_adp(client, native_files())
-    build_release(client)
+    rid = build_release(client)
     (run,) = migrate(client, "different")
     assert run["phase"] == "blocked" and not run["proposal_id"]
     (item,) = data(client.get(REVIEW + "/synthesis-runs/" + run["synthesis_run_id"] + "/evidence"))[
@@ -480,6 +480,26 @@ def test_published_synonym_is_reviewed_when_basis_changes(warehouse, sources):
     assert link["conflict_quote"] == "GMV=订单净额。"
     assert link["alternatives"][0]["ref"] == "metric:air__gmv"
     assert "订单支付金额" in link["alternatives"][0]["definition"]
+    from native_adp_helpers import JOBS
+
+    path = REVIEW + "/synthesis-runs/" + run["synthesis_run_id"]
+    version = data(client.get(path + "/evidence"))["version"]
+    decision = dict(
+        release_id=rid,
+        ref="metric:air__gmv",
+        version=version,
+        fingerprint=link["fingerprint"],
+        cause_code="business_conflict",
+    )
+    assert (
+        client.post(path + "/metric-impact", json=dict(decision, version=version + 1)).status_code
+        == 409
+    )
+    assert not data(client.get(JOBS))["impacts"]
+    key = data(client.post(path + "/metric-impact", json=decision))
+    (impact,) = data(client.get(JOBS))["impacts"]
+    assert impact["status"] == "quarantine" and impact["ref"] == decision["ref"]
+    assert impact["causes"][0]["id"] == key
 
 
 def test_seven_sources_resume_and_retry_with_one_topic(warehouse, sources):

@@ -12,7 +12,8 @@ from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.semantics.promotions import dependencies_match, pending_history
 from semantica_agent.modules.warehouse.models import DtbPullBatch
 
-from .models import Build, RuntimeDisable
+from .impacts import carry_pending, changes, entries, publication_proofs, save
+from .models import Build
 from .schemas import BuildDiff
 
 
@@ -112,20 +113,33 @@ def assess(
             status_code=409, code="FULL_BUILD_REQUIRED", message="请先按当前范围和配置全量构建"
         )
     if not compatible:
+        carry_pending(session, previous, inputs)
         _require_promotions(inputs, promotions)
         if any(review.get("stale_targets") for review in inputs["reviews"].values()):
             raise ValueError("Cannot verify stale review across scope change")
         return None
-    from .diff import compare, repaired
+    from .diff import compare, repaired_reasons
 
     delta = compare(session, project, previous, inputs)
-    proven = repaired(previous, inputs, delta)
-    disabled = {k: v for k, v in delta["disabled"].items() if k not in proven}
+    proven = repaired_reasons(previous, inputs, delta)
+    disabled = {
+        ref: pending
+        for ref, reasons in delta["disabled"].items()
+        if (pending := [reason for reason in reasons if reason not in proven.get(ref, set())])
+    }
+    publication_proofs(session, previous, inputs, delta, proven)
     restrict(inputs, disabled)
     _require_promotions(inputs, promotions)
     delta["gate"] = (
         "blocked"
         if not delta["impact_known"]
+        or (
+            inputs.get("ossie_revision")
+            and any(
+                set(review.get("stale_documents", [])) & inputs["documents"].keys()
+                for review in inputs["reviews"].values()
+            )
+        )
         or delta["counts"]["REMOVED"] > inputs["policy"].get("max_deletions", 0)
         or (strict and (disabled or inputs["quarantine"]))
         else "ready"
@@ -137,29 +151,13 @@ def assess(
 
 
 def record_disables(session: Session, build: Build, delta: dict):
-    for ref, reasons in delta["disabled"].items():
-        session.merge(
-            RuntimeDisable(
-                project_id=build.project_id,
-                ref=ref,
-                reasons=json.dumps(reasons, ensure_ascii=False),
-                source_job_id=build.job_id,
-            )
-        )
-
-
-def current_disables(session: Session, pid: str):
-    return list(session.scalars(select(RuntimeDisable).where(RuntimeDisable.project_id == pid)))
-
-
-def clear_repaired(session: Session, build: Build, inputs: dict):
-    tables = {n["id"] for n in inputs["graph"] if n["kind"] == "table"}
-    for row in current_disables(session, build.project_id):
-        evidence = inputs["evidence"].get(row.ref)
-        if (row.ref in tables or evidence and evidence["sql_eligible"]) and row.ref not in inputs[
-            "quarantine"
-        ]:
-            session.delete(row)
+    if not delta["disabled"]:
+        return
+    prior = baseline(session, build.project_id, build.base_release)
+    items = entries(session, prior)
+    for item in changes(prior, json.loads(build.manifest), delta):
+        items.setdefault(item["id"], item)
+    save(session, build, items)
 
 
 def report_for(row, version: str | None, risk: str | None, cursor: int) -> BuildDiff | None:

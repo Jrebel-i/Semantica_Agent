@@ -3,7 +3,7 @@
 import json
 from dataclasses import dataclass
 
-from sqlalchemy import Engine, func, select
+from sqlalchemy import Engine, select
 
 from semantica_agent.config import Settings
 from semantica_agent.core.errors import AppError
@@ -14,8 +14,9 @@ from semantica_agent.modules.projects.models import Project
 
 from .indexes import verify_published
 from .models import Build
-from .policy import baseline, comparable, current_disables, digest, restrict
+from .policy import baseline, comparable, digest, restrict
 from .usecases import check_scope, current_id
+from .visibility import hide_topics, withdrawals
 
 
 @dataclass(frozen=True)
@@ -169,25 +170,21 @@ def _read(
             status_code=503, code="RELEASE_UNAVAILABLE", message="发布索引无法核验"
         ) from exc
     withdrawn = frozenset()
-    if inputs["b_version"] or (
-        (search or inputs.get("evidence_manifest")) and inputs.get("documents")
+    if (
+        inputs["b_version"]
+        or inputs.get("evidence_manifest")
+        or (search and inputs.get("documents"))
     ):
-        with create_session_factory(engine)() as session:
+        with create_session_factory(engine).begin() as session:
             if inputs["b_version"]:
                 check_scope(session, settings, pid, inputs)
-                restrict(inputs, _runtime_blocks(session, settings, project, inputs))
-            if inputs.get("evidence_manifest"):
-                blocked = _withdrawn_documents(session, pid, inputs["documents"])
-                restrict(
-                    inputs,
-                    {
-                        r["entity_ref"]: ["审核来源已撤回"]
-                        for r in inputs["evidence_manifest"]
-                        if any(doc in blocked for doc, _ in r["anchors"])
-                    },
-                )
-            if search and inputs.get("documents"):
-                withdrawn = _exclude_withdrawn(session, pid, inputs)
+            blocked = _runtime_blocks(session, settings, project, inputs)
+            restrict(inputs, blocked)
+            hidden = blocked.keys() & inputs.get("topics", {}).keys()
+            hide_topics(inputs, hidden)
+            for ref in hidden:
+                inputs["quarantine"].pop(ref, None)
+            withdrawn = frozenset(hidden) | _exclude_withdrawn(session, pid, inputs)
     if vectors is not None:
         vectors = {chunk["id"]: vectors[chunk["id"]] for chunk in inputs["chunks"]}
     return ReleaseView(
@@ -220,19 +217,7 @@ def effective_document_versions(session, pid: str) -> dict[str, str]:
 
 
 def _withdrawn_documents(session, pid, docs):
-    from semantica_agent.modules.documents.models import ZoneASnapshotEvent
-
-    if not docs:
-        return set()
-    earliest = min(meta.get("event_id", 0) for meta in docs.values())
-    event = ZoneASnapshotEvent
-    withdrawals = session.execute(
-        select(event.doc_id, func.max(event.event_id))
-        .where(event.project_id == pid, event.kind == "withdrawn", event.event_id > earliest)
-        .group_by(event.doc_id)
-    )
-    # Restoring a document only makes it searchable in a newly published snapshot.
-    return {doc for doc, last in withdrawals if doc in docs and last > docs[doc].get("event_id", 0)}
+    return set(withdrawals(session, pid, docs))
 
 
 def _exclude_withdrawn(session, pid, inputs):
@@ -251,16 +236,24 @@ def _exclude_withdrawn(session, pid, inputs):
 
 
 def _runtime_blocks(session, settings, project, inputs):
+    from .impacts import blocking_reasons
+
+    return blocking_reasons(runtime_impacts(session, settings, project, inputs))
+
+
+def runtime_impacts(session, settings, project, inputs):
     """Apply negative evidence only. Never add an unpublished asset to a pinned read."""
-    from semantica_agent.modules.documents.snapshots import current_snapshot_ref
     from semantica_agent.modules.warehouse.models import DtbPullBatch
 
     from .diff import compare
+    from .impacts import cause, changes, impacts
     from .join_guard import join_blocks
     from .sources import compile_sources
 
     pid = project.project_id
-    blocked = {r.ref: json.loads(r.reasons) for r in current_disables(session, pid)}
+    blocked = impacts(session, inputs)
+    if not inputs["b_version"]:
+        return blocked
     latest = session.scalar(
         select(DtbPullBatch.batch_id)
         .where(
@@ -271,20 +264,43 @@ def _runtime_blocks(session, settings, project, inputs):
         .order_by(DtbPullBatch.created_at.desc())
         .limit(1)
     )
+
+    def merge(ref, item):
+        if not any(row["id"] == item["id"] and not row["recovery_basis"] for row in blocked[ref]):
+            blocked[ref].append(dict(item, recovery_basis=None))
+
     try:
-        blocked.update(join_blocks(session, project, inputs))
-        if (
-            latest == inputs["b_version"]
-            and current_snapshot_ref(session, pid) == inputs["a_version"]
-            and comparable(session, inputs, inputs)
-        ):
+        for ref, diagnostics in join_blocks(session, project, inputs).items():
+            for join, report, reason in diagnostics:
+                merge(ref, cause(inputs, join, "join_proof", report, f"{join} · {reason}"))
+        if latest == inputs["b_version"] and comparable(session, inputs, inputs):
             return blocked
-        candidate = compile_sources(session, settings, session.get(Project, pid), allow_stale=True)
+        try:
+            candidate = compile_sources(
+                session, settings, session.get(Project, pid), allow_stale=True
+            )
+        except (AppError, ValueError, OSError, KeyError, TypeError):
+            # A draft or stale topic must not prevent checking the live B snapshot.
+            from .sources import _warehouse
+
+            candidate = dict(inputs, chunks=[], policy=dict(inputs["policy"]), quarantine={})
+            _warehouse(session, settings, pid, candidate, {})
         if not comparable(session, inputs, candidate):
             raise ValueError("Scope baseline required")
-        blocked.update(compare(session, project, inputs, candidate)["disabled"])
+        delta = compare(session, project, inputs, candidate)
+        for item in changes(inputs, candidate, delta):
+            merge(item["ref"], item)
     except (AppError, ValueError, OSError, KeyError, TypeError):
         for node in inputs["graph"]:
             if node["zone"] == "B" or node.get("sql_eligible"):
-                blocked[node["id"]] = ["来源变更尚无法核验"]
+                merge(
+                    node["id"],
+                    cause(
+                        inputs,
+                        node["id"],
+                        "unknown",
+                        latest or inputs["b_version"],
+                        "来源变更尚无法核验",
+                    ),
+                )
     return blocked

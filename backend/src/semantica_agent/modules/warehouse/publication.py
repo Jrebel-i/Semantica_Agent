@@ -251,6 +251,9 @@ def enqueue_verified(
     batch.snapshot_status = "imported"
     batch.build_status = "queued"
     batch.updated_at = ts
+    from ..builds.impacts import imported_batch
+
+    imported_batch(session, batch)
     session.add(
         BackgroundJob(
             job_id=batch.build_job_id,

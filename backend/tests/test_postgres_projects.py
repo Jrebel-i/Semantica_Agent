@@ -422,6 +422,47 @@ def _release(s, pid, rid, owner):
     )
 
 
+def test_pg_runtime_causes_and_withdrawals_are_project_local(pg):
+    from sqlalchemy.orm import Session
+
+    from semantica_agent.modules.builds.impacts import active_blocks, cause, save
+    from semantica_agent.modules.builds.visibility import withdrawals
+    from semantica_agent.modules.documents.models import ZoneASnapshotEvent
+
+    client, _, url, _, uid = pg
+    reader = create_engine(url("semantica_runtime"), pool_size=1, max_overflow=0)
+    ref = "metric:air__gmv"
+    view = dict(project_id="impact_a", b_version="b1", evidence={ref: dict(sources=[], payload={})})
+    for pid in ("impact_a", "impact_b"):
+        assert client.post(BASE, json={**PAYLOAD, "id": pid}).is_success
+    try:
+        with Session(reader) as db, db.begin():
+            _release(db, "impact_a", "impact126", uid)
+            db.flush()
+            item = cause(view, ref, "business_conflict", "review126")
+            save(db, db.get(Build, "impact126"), {item["id"]: item})
+            db.add(
+                ZoneASnapshotEvent(
+                    project_id="impact_a",
+                    doc_id="shared",
+                    version_id="v1",
+                    kind="withdrawn",
+                    snapshot_sha256="a" * 64,
+                    created_at=datetime.now(UTC),
+                )
+            )
+        for pid in ("impact_b", "impact_a", "impact_b"):
+            with Session(reader) as db:
+                assert (ref in active_blocks(db, dict(view, project_id=pid), {})) == (
+                    pid == "impact_a"
+                )
+                assert bool(withdrawals(db, pid, {"shared": {"event_id": 0}})) == (
+                    pid == "impact_a"
+                )
+    finally:
+        reader.dispose()
+
+
 def test_pg_only_upgrade_preserves_registration_and_rejects_other_backends(pg):
     from alembic.migration import MigrationContext
     from alembic.operations import Operations

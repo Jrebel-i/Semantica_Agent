@@ -33,9 +33,31 @@ from semantica_agent.modules.distillation.usecases import (
 )
 from semantica_agent.modules.iam.usecases import SessionData, resolve_authenticated_session
 
+from .metric_impact import ImpactDecision, decide_impact
 from .topic_evidence import TopicComparison
 
 router = APIRouter(tags=["distillation"])
+
+
+@router.post("/api/v1/distillation/{project_id}/items/{proposal_id}/metric-impact")
+def confirm_metric_impact(
+    request: Request, project_id: str, proposal_id: str, payload: ImpactDecision
+) -> ApiEnvelope[str]:
+    key = decide_impact(
+        request.app.state.engine,
+        project_id,
+        proposal_id,
+        _require_actor(request),
+        payload,
+        get_request_id(request),
+    )
+    return make_envelope(
+        code="OK",
+        message="success",
+        request_id=get_request_id(request),
+        trace_id=get_trace_id(request),
+        data=key,
+    )
 
 
 class DistillationItemsListData(BaseModel):

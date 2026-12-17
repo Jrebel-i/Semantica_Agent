@@ -68,7 +68,25 @@ class BuildDiff(BaseModel):
     stale: bool
 
 
+class ImpactReason(BaseModel):
+    id: str
+    ref: str
+    definition_sha256: str
+    cause_code: str
+    trigger_evidence: str
+    reason: str
+    recovery_basis: str | None
+
+
+class AssetImpact(BaseModel):
+    ref: str
+    status: Literal["hidden", "quarantine", "recovered"]
+    causes: list[ImpactReason]
+
+
 class BuildPage(PaginatedData[BuildItem]):
+    impacts_verified: bool = True
+    impacts: list[AssetImpact] = Field(default_factory=list)
     active_job_id: str | None
     current: BuildItem | None
     report: BuildDiff | None

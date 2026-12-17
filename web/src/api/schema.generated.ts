@@ -1149,6 +1149,23 @@ export interface paths {
         patch: operations["patch_distillation_queue_item_draft_api_v1_distillation__project_id__items__proposal_id__draft_patch"];
         trace?: never;
     };
+    "/api/v1/distillation/{project_id}/items/{proposal_id}/metric-impact": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Confirm Metric Impact */
+        post: operations["confirm_metric_impact_api_v1_distillation__project_id__items__proposal_id__metric_impact_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/distillation/{project_id}/items/{proposal_id}/re-reason": {
         parameters: {
             query?: never;
@@ -1377,6 +1394,23 @@ export interface paths {
         put?: never;
         /** Exclude Evidence */
         post: operations["exclude_evidence_api_v1_distillation__project_id__synthesis_runs__synthesis_run_id__evidence__fingerprint__exclude_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/distillation/{project_id}/synthesis-runs/{synthesis_run_id}/metric-impact": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Confirm Coverage Impact */
+        post: operations["confirm_coverage_impact_api_v1_distillation__project_id__synthesis_runs__synthesis_run_id__metric_impact_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4718,6 +4752,31 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[str] */
+        ApiEnvelope_str_: {
+            /** Code */
+            code: string;
+            /** Data */
+            data?: string | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** AssetImpact */
+        AssetImpact: {
+            /** Causes */
+            causes: components["schemas"]["ImpactReason"][];
+            /** Ref */
+            ref: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "hidden" | "quarantine" | "recovered";
+        };
         /** AttachmentItem */
         AttachmentItem: {
             /** Attachment Id */
@@ -5064,6 +5123,13 @@ export interface components {
             /** Active Job Id */
             active_job_id: string | null;
             current: components["schemas"]["BuildItem"] | null;
+            /** Impacts */
+            impacts?: components["schemas"]["AssetImpact"][];
+            /**
+             * Impacts Verified
+             * @default true
+             */
+            impacts_verified: boolean;
             /** Items */
             items: components["schemas"]["BuildItem"][];
             /** Page */
@@ -5387,6 +5453,22 @@ export interface components {
             reason: string;
             /** Target Entity Ref */
             target_entity_ref?: string | null;
+        };
+        /** CoverageImpact */
+        CoverageImpact: {
+            /**
+             * Cause Code
+             * @enum {string}
+             */
+            cause_code: "business_conflict" | "missing_exception" | "unknown";
+            /** Fingerprint */
+            fingerprint: string;
+            /** Ref */
+            ref: string;
+            /** Release Id */
+            release_id: string;
+            /** Version */
+            version: number;
         };
         /**
          * CreateAgentRunnerInput
@@ -7041,6 +7123,41 @@ export interface components {
             user_id: string;
             /** Username */
             username: string;
+        };
+        /** ImpactDecision */
+        ImpactDecision: {
+            /**
+             * Cause Code
+             * @enum {string}
+             */
+            cause_code: "business_conflict" | "missing_exception" | "deprecated" | "unknown";
+            /** Evidence Sha256 */
+            evidence_sha256: string;
+            /** Recovery For */
+            recovery_for?: string | null;
+            /** Ref */
+            ref: string;
+            /** Release Id */
+            release_id: string;
+            /** Revision */
+            revision: number;
+        };
+        /** ImpactReason */
+        ImpactReason: {
+            /** Cause Code */
+            cause_code: string;
+            /** Definition Sha256 */
+            definition_sha256: string;
+            /** Id */
+            id: string;
+            /** Reason */
+            reason: string;
+            /** Recovery Basis */
+            recovery_basis: string | null;
+            /** Ref */
+            ref: string;
+            /** Trigger Evidence */
+            trigger_evidence: string;
         };
         /**
          * ImportLegacyData
@@ -14286,6 +14403,42 @@ export interface operations {
             };
         };
     };
+    confirm_metric_impact_api_v1_distillation__project_id__items__proposal_id__metric_impact_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                proposal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ImpactDecision"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_str_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_api_v1_distillation__project_id__items__proposal_id__re_reason_get: {
         parameters: {
             query?: never;
@@ -14763,6 +14916,42 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_RunReference_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    confirm_coverage_impact_api_v1_distillation__project_id__synthesis_runs__synthesis_run_id__metric_impact_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                synthesis_run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CoverageImpact"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_str_"];
                 };
             };
             /** @description Validation Error */

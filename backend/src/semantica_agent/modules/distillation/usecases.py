@@ -3219,6 +3219,22 @@ def revoke_join(engine, project_id, proposal_id, actor, payload: RevokeJoinReque
                 created_at=ts,
             )
         )
+        from ..builds.impacts import cause, entries, save
+        from ..builds.models import Build, CurrentRelease
+        from ..builds.policy import baseline
+
+        current = session.get(CurrentRelease, project_id)
+        if current:
+            view = baseline(session, project_id, current.release_id)
+            proof = view.get("join_proofs", {}).get(payload.ref)
+            if proof and proof["report_sha256"] == payload.report_sha256:
+                build = session.scalar(
+                    select(Build).filter_by(project_id=project_id, release_id=current.release_id)
+                )
+                items = entries(session, view)
+                finding = cause(view, payload.ref, "join_proof", payload.report_sha256)
+                items[finding["id"]] = finding
+                save(session, build, items)
         _record_audit(
             session,
             action="join_proof_revoked",

@@ -46,5 +46,5 @@ def join_blocks(session, project, inputs):
                 raise ValueError("关联证明摘要不符")
         except ValueError as exc:
             for target in _walk(edges, [ref]):
-                disabled.setdefault(target, []).append(f"{ref} · {exc}")
+                disabled.setdefault(target, []).append((ref, proof["report_sha256"], str(exc)))
     return disabled

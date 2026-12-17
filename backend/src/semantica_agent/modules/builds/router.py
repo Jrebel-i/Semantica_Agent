@@ -60,6 +60,7 @@ def history(
             _actor(request),
             page,
             page_size,
+            settings=request.app.state.settings,
             job_id=job_id,
             risk=risk,
             cursor=cursor,

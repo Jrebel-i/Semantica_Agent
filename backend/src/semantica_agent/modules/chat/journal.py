@@ -76,13 +76,50 @@ def cancel(db, sid, rid=None):
     return None
 
 
+def visible_events(db, run, events, cache=None):
+    from ..builds.impacts import active_blocks
+    from ..builds.policy import baseline
+    from ..builds.visibility import withdrawals
+
+    if cache is None:
+        cache = {}
+    for event in events:
+        citations = event.data.get("citations")
+        if not citations:
+            continue
+        key = (run.project_id, run.release_id)
+        if key not in cache:
+            try:
+                view = baseline(db, *key)
+                cache[key] = (
+                    active_blocks(db, view).keys() & view.get("topics", {}).keys(),
+                    withdrawals(db, run.project_id, view["documents"])
+                    if view["policy"]["project_type"] == "warehouse"
+                    else {},
+                )
+            except (AppError, KeyError, ValueError):
+                cache[key] = None
+        allowed = cache[key]
+        visible = [
+            c
+            for c in citations
+            if allowed and c.get("ref") not in allowed[0] and c.get("doc_id") not in allowed[1]
+        ]
+        if len(visible) != len(citations):
+            event.data = dict(
+                event.data, citations=visible, summary=f"当前可见 {len(visible)} 条证据"
+            )
+            event.data.pop("ranked_refs", None)
+    return events
+
+
 def frames(db, run, after):
     rows = db.scalars(
         select(ChatEvent)
         .where(ChatEvent.run_id == run.run_id, ChatEvent.seq > after, ChatEvent.seq <= run.seq)
         .order_by(ChatEvent.seq)
     )
-    return [RunEvent(event=e.event, data=e.payload) for e in rows]
+    return visible_events(db, run, [RunEvent(event=e.event, data=e.payload) for e in rows])
 
 
 def item(db, run, events=None):
@@ -136,7 +173,8 @@ def history(db, sid):
             )
         )
     }
-    result = [item(db, r, grouped[r.run_id]) for r in runs]
+    cache = {}
+    result = [item(db, r, visible_events(db, r, grouped[r.run_id], cache)) for r in runs]
     for row in result:
         row.ticket = receipts.get(row.message_id)
     return result

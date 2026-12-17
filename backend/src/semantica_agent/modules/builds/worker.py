@@ -19,7 +19,7 @@ from semantica_agent.modules.warehouse.publication import latest_success, lock_p
 from .events import check_approvals, complete_covered
 from .indexes import open_embedder, open_indexes
 from .models import Build, CurrentRelease
-from .policy import baseline, clear_repaired
+from .policy import baseline
 from .usecases import check_scope, compile_manifest, current_id, digest, project_for
 
 
@@ -123,7 +123,7 @@ def _publish(engine: Engine, job: ClaimedJob, version: str, inputs: dict, settin
             from .pg_store import publish
 
             publish(session, job, version, inputs)
-        clear_repaired(session, build, inputs)
+        # Recovery proofs belong to this immutable release. Never delete historical fences.
         session.merge(CurrentRelease(project_id=pid, release_id=version))
         session.flush()
         complete_covered(session, build)

@@ -114,6 +114,19 @@ S01 运维入口沿用工作台平台管理权限。系统事件和任务的列�
 - 审批重新核对每个结构化目标的冻结语义摘要、专题段落内容及原文版本行范围。单目标重新分析使用同修订、同冻结发布的其他有效目标共同规划，采纳预览时同步推进其余目标的修订号。未采纳前保留原稿和原依据。
 - 本体根 `annotations.semantica.rules[]` 为闭合的非公式规则。必填 `ref=rule:<domain>__<key>`、`display_name`、`description`、`scope`、非空 `concept_refs`，可选 `conditions`、`exceptions`、ISO 日期 `effective_from`、`effective_to`。整树检查标识、概念引用和日期顺序。仅在有明确逻辑字段、既有数据集与映射且通过 B 区校验时新增绑定或正式聚合候选。专题按 S17.4 绑定段落，来源位置不写入 C 区。十个 MCP 工具的输入输出保持不变。
 
+### S17.7 来源撤回与逐项恢复 · #126
+
+数仓当前身份按请求重新判权。移除成员、撤销权限或 SA 只限制对应身份。普通原文改版保留已审发布，待新修订复核。项目撤回、审批失效或取证损坏按固定发布逐篇过滤专题、分片、历史引用、目录和导出。背景引用不提供 SQL 资格。即使回滚，旧发布仍须复查授权与运行时禁用。
+
+- 审校人确认影响当前口径时，调用 `POST /api/v1/distillation/{project_id}/items/{proposal_id}/metric-impact`。请求包含 `release_id`、`ref`、`revision`、`evidence_sha256` 和 `cause_code`，可选 `recovery_for`。须同时具备 `distill:manage` 和 `knowledge:assets`。支持 `business_conflict`、`missing_exception`、`deprecated`、`unknown`。无法穷尽时按模型及其下游阻断，交人工复核。
+- 未形成提案的覆盖分歧可由审校人调用 `POST /api/v1/distillation/{project_id}/synthesis-runs/{synthesis_run_id}/metric-impact`，提交 `release_id`、`ref`、执行 `version`、规则 `fingerprint` 及 `cause_code`。沿用 S16 冻结来源授权，另需 `ask:chat`。冲突须匹配原规则的目标或对照项，必要例外或范围不明须指向必要陈述。未确认的分歧沿用原候选阻断流程。两个接口均返回信封内的原因 ID 字符串。发布、证据或执行版本冲突返回 409，拒绝以 Markdown 推断执行资格。
+- 运行时账本按项目、稳定引用、定义摘要、原因码和触发证据去重。物理批次、关联报告、来源事件和证据核验另产生 `physical`、`join_proof`、`source_withdrawn`、`evidence_damaged`。固定发布展开公式和声明依赖，环及其下游隔离。禁用时 `sql_eligible=false`。历史负面记录独立于生效指针。
+- 解除业务原因时，在修复提案审批并提交后，用该提案的修订和证据摘要调用第一条接口，`recovery_for` 指定原原因 ID，`ref` 和 `cause_code` 必须一致。此操作只登记待发布复核。构建复查目标审批、提交、定义、执行条件及资格，成功发布才封存对应 `recovery_proofs`。物理缺列须匹配原缺列和有效 B 批次的已审重绑，关联须重新取得有效证明。其他未解原因仍然阻断，旧版不继承新证明。
+- `GET /api/v1/builds/{project_id}/jobs` 返回 `impacts_verified` 和 `impacts[]`。当生效清单与发布摘要不一致时，`impacts_verified=false`，空列表不代表安全，工作台显示「当前发布清单摘要无法核验，影响状态未知」。清单可核验时，工作台与查询按相同的实时关联证明、最新物理批次和禁用账本判定。列表按当前发布返回 `ref`、`status`（`hidden`、`quarantine`、`recovered`）及 `causes[]`。每项包含 `id`、原因源头 `ref`、`definition_sha256`、`cause_code`、`reason`、`trigger_evidence` 和可空 `recovery_basis`。空恢复依据表示仍阻断。只返回标识、批次、摘要或提交等定位信息。十个 MCP 工具及其 Schema 保持不变。
+
+- `mapping-ledger` 和 `entities/scenarios` 只指定 `commit_sha` 时，专题须在该提交的每份已发布证据清单中都可见。缺少可核验发布时不输出专题。`published?release_id=…` 则按指定发布的审批修订判定。发现快照或审批损坏时持久化 `evidence_damaged`，即使还原底层数据，原审批仍被隔离。后续版本需通过替换受损依据的审校和发布。历史引用按项目类型处理，数仓过滤撤回来源和不可见专题，纯知识项目保留已签发的历史锚点。
+- 关联质量证明按关联引用和报告摘要归类，过期、撤销、报告不可核验均为 `join_proof`。独立物理缺列按原因逐批累计恢复依据，存在未解除项时仍禁止取数。业务冲突、必要例外、废弃和范围不明按所读定义摘要判定。部分裁决发布把尚未解除的同指标原因绑定到该次发布的定义，不反向污染其他历史定义。恢复可匹配目标文件实际提交或候选树提交，仍须核对目标审批修订。
+
 ## MCP 工具与 SSE 事件
 
 S08 持有项目 MCP 传输及工具注册，以下模块提供用例。工具参数、样例和项目类型以契约 §3 为准。

@@ -115,6 +115,9 @@ def _document_impact(old, new, edges, nodes, affected, disabled):
             messages.append(f"已审依据失效 · {target}")
             impacted = _walk(edges, [target])
             affected.update(impacted)
+            # A new edition requires review, but the previous approved release remains valid.
+            if new.get("ossie_revision") and set(review.get("stale_documents", [])) <= after.keys():
+                continue
             for ref in impacted & nodes:
                 disabled[ref].add(f"A 区已审依据失效 · {target}")
     return messages
@@ -223,6 +226,11 @@ def _compare(session, project, previous, candidate):
             if pending:
                 for target in _walk(edges, [ref]) & sql_refs:
                     disabled[target].update(pending)
+    # Keep the proof owner separate from downstream diagnostic text.
+    proof_failures = {}
+    for root, report in candidate.get("join_failures", {}).items():
+        for ref in _walk(edges, [root]) & sql_refs:
+            proof_failures.setdefault(ref, {})[root] = report
     for ref in sql_refs:
         if (
             ref in previous["evidence"]
@@ -245,6 +253,7 @@ def _compare(session, project, previous, candidate):
         entries=entries,
         documents=messages,
         impact_known=known,
+        proof_failures=proof_failures,
         affected=sorted(affected),
         disabled={ref: sorted(disabled[ref]) for ref in sorted(disabled)},
     )
@@ -257,7 +266,7 @@ def compare(session: Session, project: Project, previous: dict, candidate: dict)
         raise ValueError("Incomplete comparison input") from exc
 
 
-def repaired(previous: dict, candidate: dict, delta: dict) -> set[str]:
+def repaired_reasons(previous: dict, candidate: dict, delta: dict) -> dict[str, set[str]]:
     """Permit a candidate remap without unblocking the old release before publication.
 
     A mapping edit elsewhere in the same file proves nothing for a damaged path.
@@ -265,7 +274,7 @@ def repaired(previous: dict, candidate: dict, delta: dict) -> set[str]:
     review and all its required checks must pass in the candidate.
     """
     if not delta["impact_known"] or not candidate["b_version"]:
-        return set()
+        return {}
     reviewed = {
         path
         for path, review in candidate["reviews"].items()
@@ -299,6 +308,11 @@ def repaired(previous: dict, candidate: dict, delta: dict) -> set[str]:
     for reason, roots in proofs.items():
         for ref in _walk(edges, roots):
             covered[ref].add(reason)
+    return covered
+
+
+def repaired(previous: dict, candidate: dict, delta: dict) -> set[str]:
+    covered = repaired_reasons(previous, candidate, delta)
     return {
         ref
         for ref, reasons in delta["disabled"].items()

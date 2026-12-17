@@ -1,5 +1,6 @@
 import { Link } from 'react-router-dom';
 import { buildWorkbenchPath } from '../lib/routes';
+import { AssetImpacts } from './AssetImpacts';
 import { BuildImpact } from './BuildDiffPanel';
 import { ArrowRight } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
@@ -249,6 +250,7 @@ export function BuildPanel({ project, canGovernDocuments, onUnauthorized }: Prop
             onClick={() => openConfirmation('incremental')}>增量构建</button>
         </div>
       </header>
+      <AssetImpacts items={history.impacts} verified={history.impacts_verified} />
       {rollbackError && <p role="alert">{rollbackError}</p>}
       {notice && <p role="status">{notice}</p>}
       {problem && <RequestStateView state={problem} />}

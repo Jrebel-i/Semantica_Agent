@@ -220,7 +220,7 @@ def read_ledger(
     git_root: Path | None,
 ) -> MappingLedger:
     require_permission(actor, "knowledge:assets", project_id=project_id)
-    with create_session_factory(engine)() as session:
+    with create_session_factory(engine).begin() as session:
         project = _require_zone_c_project(session, project_id, require_writable=False)
         if project.project_type != "warehouse":
             raise AppError(
@@ -248,6 +248,23 @@ def read_ledger(
         items = analyze(
             session, project, docs, version, current_tree=target == head and batch == latest
         )
+        from ..builds.impacts import commit_blocks
+        from ..builds.visibility import clean_links
+
+        _, blocked, hidden = commit_blocks(session, project_id, target, items)
+        for ref in hidden:
+            items.pop(ref, None)
+        for ref, asset in items.items():
+            if hidden and asset.kind != "knowledge":
+                from .validator import render_canonical_yaml
+
+                clean_links(asset.payload, hidden)
+                asset.sources = [ref for ref in asset.sources if ref not in hidden]
+                asset.reverse_refs = [ref for ref in asset.reverse_refs if ref not in hidden]
+                asset.yaml_content = render_canonical_yaml(asset.payload)
+            if ref in blocked:
+                asset.sql_eligible = False
+                asset.issues.extend(blocked[ref])
         if (
             entity_ref
             and entity_ref not in items
