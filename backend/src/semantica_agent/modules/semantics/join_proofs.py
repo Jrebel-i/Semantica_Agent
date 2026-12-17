@@ -144,10 +144,10 @@ def report_for(session, expected, digest):
 def review_reports(session, project, files, batch_id):
     """Validate the actual proposed bytes, before both S11 approval and Git commit."""
     from .ledger import _current_files, analyze
-    from .validator import load_strict_yaml
+    from .validator import load_zone_c
 
     changed = {
-        row["file_path"]: load_strict_yaml(row["yaml_content"])
+        row["file_path"]: load_zone_c(row["file_path"], row["yaml_content"])
         for row in files
         if row["layer"] == "semantic"
     }
@@ -161,7 +161,7 @@ def review_reports(session, project, files, batch_id):
     if not targets:
         return {}
     docs = {
-        k: load_strict_yaml(v.yaml_content)
+        k: load_zone_c(k, v.yaml_content)
         for k, v in _current_files(session, project.project_id).items()
     }
     items = analyze(

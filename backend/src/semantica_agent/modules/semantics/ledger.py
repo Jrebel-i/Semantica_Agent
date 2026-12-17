@@ -22,7 +22,7 @@ from .mapping_types import MappingAsset, MappingChange, MappingLedger, MappingPr
 from .models import ZoneCCommit, ZoneCFile
 from .physical import check_physical
 from .usecases import _require_zone_c_project, _resolve_git_adapter
-from .validator import load_strict_yaml, validate_zone_c_document
+from .validator import load_zone_c, validate_zone_c_document
 
 
 def _not_found():
@@ -170,7 +170,7 @@ def analyze(
             check_physical(items, tables, previous, verify_join=verify_join if batch else None)
         else:
             for item in items.values():
-                if item.kind == "rule":
+                if item.kind in {"rule", "knowledge"}:
                     continue
                 item.status = "unverified"
                 item.issues.append("暂无成功的 B1 快照")
@@ -182,10 +182,15 @@ def require_promotions(session, project, files, batch_id, impact):
     if not (promotions := impact.get("promotions")):
         return
     docs = {
-        p: load_strict_yaml(row.yaml_content)
+        p: load_zone_c(p, row.yaml_content)
         for p, row in _current_files(session, project.project_id).items()
     }
-    docs.update({f["file_path"]: load_strict_yaml(f["yaml_content"]) for f in files})
+    for f in files:
+        path = f["file_path"]
+        if f["operation"] == "delete":
+            docs.pop(path, None)
+        else:
+            docs[path] = load_zone_c(path, f["yaml_content"])
     items = analyze(
         session,
         project,
@@ -238,7 +243,7 @@ def read_ledger(
             if not known:
                 raise _not_found()
             raw = _resolve_git_adapter(engine, project, zone_c_git_root=git_root).read_tree(known)
-        docs = {path: load_strict_yaml(text) for path, text in raw.items()}
+        docs = {path: load_zone_c(path, text) for path, text in raw.items()}
         version = batch.batch_id if batch else None
         items = analyze(
             session, project, docs, version, current_tree=target == head and batch == latest
@@ -291,7 +296,7 @@ def preview_change(
         project = _require_zone_c_project(session, project_id, require_writable=True)
         require_mapping_versions(session, project, change.batch_id, change.commit_sha)
         files = _current_files(session, project_id)
-        docs = {k: load_strict_yaml(v.yaml_content) for k, v in files.items()}
+        docs = {k: load_zone_c(k, v.yaml_content) for k, v in files.items()}
         assets = analyze(session, project, docs, change.batch_id, include_yaml=False)
         field = assets.get(f"field:{change.dataset}.{change.field}")
         if not field:
@@ -356,7 +361,7 @@ def validate_ledger_draft(
 ) -> None:
     """Recheck a single ledger edit against the frozen source, including unchanged metrics."""
     docs = {
-        k: load_strict_yaml(v.yaml_content)
+        k: load_zone_c(k, v.yaml_content)
         for k, v in _current_files(session, project.project_id).items()
     }
     if path not in docs or not path.startswith("semantic_models/"):

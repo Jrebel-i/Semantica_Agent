@@ -37,7 +37,6 @@ from semantica_agent.modules.semantics.batch_validator import (
     BaselineFileRecord,
     BatchFileChangeInput,
     compute_manifest_sha256_v1,
-    parse_doc_safely,
     validate_zone_c_batch_overlay,
 )
 from semantica_agent.modules.semantics.git_repo import (
@@ -61,7 +60,7 @@ from semantica_agent.modules.semantics.validator import (
 
 from .mapping_types import build_assets
 from .promotions import pending_history
-from .validator import load_strict_yaml
+from .validator import load_zone_c
 
 EntityKind = Literal["concept", "metric", "mapping", "dataset", "binding", "join"]
 DraftOperation = Literal["create", "update", "delete"]
@@ -530,7 +529,7 @@ def _require_zone_c_project(session, project_id: str, *, require_writable: bool)
 
 def _load_peer_docs(session, project_id: str) -> dict[str, dict[str, Any]]:  # type: ignore[no-untyped-def]
     rows = session.scalars(select(ZoneCFile).where(ZoneCFile.project_id == project_id)).all()
-    return {row.file_path: load_strict_yaml(row.yaml_content) for row in rows}
+    return {row.file_path: load_zone_c(row.file_path, row.yaml_content) for row in rows}
 
 
 def _build_folder_tree(files: list[ZoneCFile]) -> list[ZoneCFolderNode]:
@@ -592,7 +591,7 @@ def _extract_mapping_artifacts(
     files: list[ZoneCFile],
 ) -> tuple[list[ZoneCDatasetView], list[ZoneCBindingView], list[ZoneCJoinView], set[str]]:
     assets = build_assets(
-        {f.file_path: load_strict_yaml(f.yaml_content) for f in files}, include_yaml=False
+        {f.file_path: load_zone_c(f.file_path, f.yaml_content) for f in files}, include_yaml=False
     )
     datasets = []
     bindings = []
@@ -639,7 +638,7 @@ def _reindex_project_entities(
 
     by_path = {row.file_path: row for row in files}
     assets = build_assets(
-        {f.file_path: load_strict_yaml(f.yaml_content) for f in files}, include_yaml=False
+        {f.file_path: load_zone_c(f.file_path, f.yaml_content) for f in files}, include_yaml=False
     )
     bound = {item.payload["concept_ref"] for item in assets.values() if item.kind == "binding"}
     # Delete existing entities and insert cleanly
@@ -762,7 +761,7 @@ def validate_zone_c_batch(
                 file_path=row.file_path,
                 yaml_content=row.yaml_content,
                 commit_sha=row.commit_sha,
-                structured_doc=parse_doc_safely(row.yaml_content),
+                structured_doc=load_zone_c(row.file_path, row.yaml_content),
             )
             for row in file_rows
         }
@@ -978,7 +977,6 @@ def get_zone_c_entities(
 
     from .dependencies import impact_refs
     from .ledger import analyze
-    from .validator import load_strict_yaml
 
     with create_session_factory(engine)() as session:
         project = _require_zone_c_project(session, project_id, require_writable=False)
@@ -1014,7 +1012,7 @@ def get_zone_c_entities(
             session,
             project,
             {
-                p: load_strict_yaml(f.yaml_content)
+                p: load_zone_c(p, f.yaml_content)
                 for p, f in file_by_path.items()
                 if f.layer != "mapping" or project.project_type == "warehouse"
             },
@@ -1067,7 +1065,9 @@ def get_zone_c_entities(
                 )
             payload = json.loads(ent.payload_json)
             src_file = file_by_path.get(ent.file_path)
-            ent_yaml = render_canonical_yaml(payload)
+            ent_yaml = (
+                payload["markdown"] if ent.layer == "knowledge" else render_canonical_yaml(payload)
+            )
             override_source = override_diff = None
             ent_bindings: list[ZoneCBindingView] = []
             if project.project_type == "warehouse" and ent.entity_kind == "concept":
@@ -1235,17 +1235,22 @@ def create_zone_c_draft(
         canonical_yaml = val.normalized_yaml
         if payload.mapping_batch_id:
             from .ledger import validate_ledger_draft
-            from .validator import load_strict_yaml
 
             validate_ledger_draft(
                 session,
                 project,
                 payload.mapping_batch_id,
                 norm_path,
-                load_strict_yaml(canonical_yaml),
+                load_zone_c(norm_path, canonical_yaml),
             )
         content_sha = hashlib.sha256(canonical_yaml.encode("utf-8")).hexdigest()
         old_yaml = existing_file.yaml_content if existing_file else ""
+        if val.layer == "knowledge" and existing_file is not None and old_yaml == canonical_yaml:
+            raise AppError(
+                status_code=409,
+                code="TOPIC_NO_CHANGE",
+                message="正文没有变化，无需提交",
+            )
         diff_text = (
             "".join(
                 difflib.unified_diff(
@@ -2080,6 +2085,9 @@ def _execute_reconcile_or_commit(
             # A completed write reconciles against the versions reviewed before withdrawal.
             versions = frozen.get("scenario_document_versions", {})
             if not recovering:
+                from semantica_agent.modules.distillation.topic_evidence import verify_topics
+
+                verify_topics(session, rev, raw_files, frozen, fresh=True)
                 from semantica_agent.modules.distillation.usecases import check_origin
 
                 check_origin(session, project, proposal, actor)

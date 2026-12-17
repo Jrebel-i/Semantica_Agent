@@ -12,7 +12,7 @@ from semantica_agent.modules.semantics.dependencies import impact_refs, index_de
 from semantica_agent.modules.semantics.ledger import _current_files, _review_baselines, remap_field
 from semantica_agent.modules.semantics.mapping_types import build_assets
 from semantica_agent.modules.semantics.physical import _TYPES
-from semantica_agent.modules.semantics.validator import load_strict_yaml
+from semantica_agent.modules.semantics.validator import load_zone_c
 from semantica_agent.modules.warehouse.models import DtbPullBatch
 
 from .feedback import digest
@@ -319,7 +319,7 @@ def _terms(view, docs, assets, columns):
 def candidates(db, view, tables):
     pid = view["project_id"]
     docs = {
-        path: load_strict_yaml(row.yaml_content) for path, row in _current_files(db, pid).items()
+        path: load_zone_c(path, row.yaml_content) for path, row in _current_files(db, pid).items()
     }
     assets = build_assets(docs, include_yaml=False)
     index_dependencies(assets)

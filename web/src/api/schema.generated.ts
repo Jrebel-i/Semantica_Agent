@@ -1224,6 +1224,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/distillation/{project_id}/items/{proposal_id}/revisions/{revision}/topic-sources": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Topic Sources */
+        get: operations["topic_sources_api_v1_distillation__project_id__items__proposal_id__revisions__revision__topic_sources_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/distillation/{project_id}/items/{proposal_id}/revoke-join": {
         parameters: {
             query?: never;
@@ -4671,6 +4688,19 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[list[TopicComparison]] */
+        ApiEnvelope_list_TopicComparison__: {
+            /** Code */
+            code: string;
+            /** Data */
+            data?: components["schemas"]["TopicComparison"][] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** AttachmentItem */
         AttachmentItem: {
             /** Attachment Id */
@@ -5500,6 +5530,8 @@ export interface components {
             summary: string;
             /** Title */
             title: string;
+            /** Topic Bindings */
+            topic_bindings?: components["schemas"]["TopicBinding"][];
             unassigned_metric?: components["schemas"]["PendingMetric"] | null;
         };
         /**
@@ -5750,6 +5782,8 @@ export interface components {
              * @default
              */
             comment: string;
+            /** Disclosure */
+            disclosure?: ("confirmed" | "cannot_redact") | null;
             /** Expected Evidence Sha256 */
             expected_evidence_sha256?: string | null;
             /** Expected Manifest Sha256 */
@@ -7211,6 +7245,16 @@ export interface components {
             /** User Id */
             user_id: string;
         };
+        /** KnowledgeRef */
+        KnowledgeRef: {
+            /**
+             * Purpose
+             * @enum {string}
+             */
+            purpose: "background" | "explanation";
+            /** Ref */
+            ref: string;
+        };
         /**
          * LogoutData
          * @description Response payload for POST /api/v1/auth/logout.
@@ -7751,6 +7795,8 @@ export interface components {
             summary_note: string;
             /** Title */
             title?: string | null;
+            /** Topic Bindings */
+            topic_bindings?: components["schemas"]["TopicBinding"][];
         };
         /** PendingMetric */
         PendingMetric: {
@@ -7763,6 +7809,8 @@ export interface components {
             depends_on_metrics: string[];
             /** Display Name */
             display_name: string;
+            /** Knowledge Refs */
+            knowledge_refs?: components["schemas"]["KnowledgeRef"][];
             /** Pending Reason */
             pending_reason: string;
             /** Ref */
@@ -8680,6 +8728,8 @@ export interface components {
              * @default
              */
             comment: string;
+            /** Disclosure */
+            disclosure?: ("confirmed" | "cannot_redact") | null;
             /** Expected Evidence Sha256 */
             expected_evidence_sha256: string;
             /** Expected Manifest Sha256 */
@@ -8988,6 +9038,8 @@ export interface components {
             file_path: string;
             /** Groups */
             groups: components["schemas"]["ScenarioGroup"][];
+            /** Knowledge Refs */
+            knowledge_refs?: components["schemas"]["KnowledgeRef"][];
             /** Metric Count */
             metric_count: number;
             /** Overview */
@@ -9445,6 +9497,27 @@ export interface components {
             /** Snapshot Ref */
             snapshot_ref: string;
         };
+        /** SourceExcerpt */
+        SourceExcerpt: {
+            /** Content Sha256 */
+            content_sha256: string;
+            /** Doc Id */
+            doc_id: string;
+            /** End Line */
+            end_line: number;
+            /** Excerpt */
+            excerpt: string;
+            /** Parser Version */
+            parser_version: string;
+            /** Section Id */
+            section_id: string;
+            /** Snapshot Sha256 */
+            snapshot_sha256: string;
+            /** Start Line */
+            start_line: number;
+            /** Version Id */
+            version_id: string;
+        };
         /** SourceReview */
         SourceReview: {
             /** Evidence Refs */
@@ -9453,6 +9526,17 @@ export interface components {
             filename: string;
             /** Terms */
             terms: string[];
+            /** Version Id */
+            version_id: string;
+        };
+        /** SourceSpan */
+        SourceSpan: {
+            /** Doc Id */
+            doc_id: string;
+            /** End Line */
+            end_line: number;
+            /** Start Line */
+            start_line: number;
             /** Version Id */
             version_id: string;
         };
@@ -9809,6 +9893,38 @@ export interface components {
             status: "pending" | "approved" | "removed";
             /** Ticket Id */
             ticket_id: string;
+        };
+        /** TopicBinding */
+        TopicBinding: {
+            /** Content Sha256 */
+            content_sha256: string;
+            /** Knowledge Ref */
+            knowledge_ref: string;
+            /** Section Anchor */
+            section_anchor: string;
+            /** Source Evidence Refs */
+            source_evidence_refs: components["schemas"]["SourceSpan"][];
+        };
+        /** TopicComparison */
+        TopicComparison: {
+            /** Content Sha256 */
+            content_sha256: string;
+            /** End Line */
+            end_line: number;
+            /** Heading Path */
+            heading_path: string[];
+            /** Knowledge Ref */
+            knowledge_ref: string;
+            /** Needs Rebind */
+            needs_rebind: boolean;
+            /** Review Revision */
+            review_revision: number;
+            /** Section Anchor */
+            section_anchor: string;
+            /** Source Evidence Refs */
+            source_evidence_refs: components["schemas"]["SourceExcerpt"][];
+            /** Start Line */
+            start_line: number;
         };
         /**
          * TriggerDtbPullInput
@@ -14242,6 +14358,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_DistillationRevisionDetail_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    topic_sources_api_v1_distillation__project_id__items__proposal_id__revisions__revision__topic_sources_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                proposal_id: string;
+                revision: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_list_TopicComparison__"];
                 };
             };
             /** @description Validation Error */

@@ -33,6 +33,8 @@ from semantica_agent.modules.distillation.usecases import (
 )
 from semantica_agent.modules.iam.usecases import SessionData, resolve_authenticated_session
 
+from .topic_evidence import TopicComparison
+
 router = APIRouter(tags=["distillation"])
 
 
@@ -238,6 +240,53 @@ def post_distillation_queue_item_reopen(
         request_id=get_request_id(request),
         trace_id=get_trace_id(request),
         data=detail,
+    )
+
+
+@router.get(
+    "/api/v1/distillation/{project_id}/items/{proposal_id}/revisions/{revision}/topic-sources"
+)
+def topic_sources(
+    request: Request, project_id: str, proposal_id: str, revision: int
+) -> ApiEnvelope[list[TopicComparison]]:
+    from sqlalchemy import select
+
+    from semantica_agent.db.engine import create_session_factory
+    from semantica_agent.modules.iam.authz import require_permission
+    from semantica_agent.modules.semantics.usecases import lock_revision_actor
+
+    from .models import DistillationRevision
+    from .topic_evidence import invalid, verify_topics
+    from .usecases import _require_project, reviewed_files, verify_review_evidence
+
+    actor = _require_actor(request)
+    with create_session_factory(request.app.state.engine).begin() as db:
+        actor = lock_revision_actor(db, project_id, actor, "distill:manage")
+        require_permission(actor, "knowledge:assets", project_id=project_id)
+        _require_project(db, project_id)
+        rev = db.scalar(
+            select(DistillationRevision).where(
+                DistillationRevision.project_id == project_id,
+                DistillationRevision.proposal_id == proposal_id,
+                DistillationRevision.revision == revision,
+            )
+        )
+        if rev is None:
+            raise invalid()
+        rows = verify_topics(
+            db,
+            rev,
+            reviewed_files(rev)[0],
+            verify_review_evidence(rev),
+            comparison=True,
+            fresh=True,
+        )
+    return make_envelope(
+        code="OK",
+        message="success",
+        request_id=get_request_id(request),
+        trace_id=get_trace_id(request),
+        data=rows,
     )
 
 

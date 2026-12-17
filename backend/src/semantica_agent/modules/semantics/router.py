@@ -127,7 +127,8 @@ def published_catalog(
         )
         for node in view.manifest["graph"]
         if node["zone"] == "C"
-        and node["kind"] in {"concept", "metric", "binding", "scenario", "pending_metric"}
+        and node["kind"]
+        in {"concept", "metric", "binding", "scenario", "pending_metric", "knowledge"}
     ]
     return make_envelope(
         code="OK",

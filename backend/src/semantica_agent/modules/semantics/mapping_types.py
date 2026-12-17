@@ -90,14 +90,18 @@ def build_assets(
             kind=kind,
             name=obj.get("display_name") or obj.get("name") or ref,
             file_path=path,
-            yaml_content=render_canonical_yaml(obj) if include_yaml else "",
+            yaml_content=(obj["markdown"] if kind == "knowledge" else render_canonical_yaml(obj))
+            if include_yaml
+            else "",
             payload=obj,
             **context,
         )
 
     for path, doc in sorted(docs.items()):
         layer = LAYERS[path.split("/")[0]]
-        if layer == "ontology":
+        if layer == "knowledge":
+            add(path, layer, doc["ref"], doc)
+        elif layer == "ontology":
             root = ontology_data(doc)
             for kind in ("scenario", "pending_metric"):
                 for entry in root.get(kind + "s", []):

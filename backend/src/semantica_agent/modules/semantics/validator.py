@@ -11,7 +11,8 @@ import yaml
 
 from semantica_agent.core.errors import AppError
 
-from .native import LAYERS, SUFFIXES, validate_tree
+from .native import LAYERS, SUFFIXES, Invalid, validate_tree
+from .topics import TOPIC, parse_topic
 
 LAYER_VERSION_MAP = dict.fromkeys(LAYERS.values(), 1)
 _UNSAFE_SQL_RE = re.compile(
@@ -181,6 +182,8 @@ def render_canonical_yaml(doc: dict[str, Any]) -> str:
 
 def validate_zone_c_path(raw_path: str) -> str:
     if isinstance(raw_path, str):
+        if TOPIC.fullmatch(raw_path):
+            return raw_path
         directory, _, name = raw_path.partition("/")
         if directory in SUFFIXES and re.fullmatch(
             rf"[a-zA-Z][a-zA-Z0-9_]*\.{SUFFIXES[directory]}\.yaml", name
@@ -189,7 +192,7 @@ def validate_zone_c_path(raw_path: str) -> str:
     raise AppError(
         status_code=422,
         code="SEMANTIC_INVALID_PATH",
-        message=f"只支持原生本体、语义模型或独立映射路径: {raw_path}",
+        message=f"只支持原生本体、语义模型、独立映射或专题路径: {raw_path}",
     )
 
 
@@ -366,6 +369,18 @@ def scenario_document_ids(scenarios: list[dict[str, Any]]) -> set[str]:
     return {item["doc_id"] for entry in scenarios for item in entry.get("document_refs", [])}
 
 
+def load_zone_c(path: str, content: str) -> dict[str, Any]:
+    validate_zone_c_path(path)
+    if not path.endswith(".md"):
+        return load_strict_yaml(content)
+    try:
+        return parse_topic(path, content)
+    except Invalid as exc:
+        raise StrictYamlError(
+            code="SEMANTIC_INVALID_MARKDOWN", path=exc.path, message=str(exc)
+        ) from exc
+
+
 def validate_zone_c_document(
     *,
     file_path: str,
@@ -380,9 +395,16 @@ def validate_zone_c_document(
     normalized_path = validate_zone_c_path(file_path)
     issues: list[ValidationIssue] = []
 
+    if normalized_path.endswith(".md") and (structured_doc is not None or yaml_content is None):
+        return ValidationOutcome(
+            False,
+            "knowledge",
+            1,
+            [ValidationIssue("$", "SEMANTIC_INVALID_MARKDOWN", "专题仅接受原始 Markdown")],
+        )
     if yaml_content is not None:
         try:
-            doc = load_strict_yaml(yaml_content)
+            doc = load_zone_c(normalized_path, yaml_content)
         except StrictYamlError as exc:
             return ValidationOutcome(
                 valid=False,
@@ -436,4 +458,11 @@ def validate_zone_c_document(
                 )
     if issues:
         return ValidationOutcome(False, layer, 1, issues)
-    return ValidationOutcome(True, layer, 1, [], doc, render_canonical_yaml(doc))
+    return ValidationOutcome(
+        True,
+        layer,
+        1,
+        [],
+        doc,
+        yaml_content if layer == "knowledge" else render_canonical_yaml(doc),
+    )

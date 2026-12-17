@@ -27,6 +27,7 @@ from .usecases import (
 )
 from .validator import (
     load_strict_yaml,
+    load_zone_c,
     validate_zone_c_document,
     validate_zone_c_path,
 )
@@ -134,12 +135,13 @@ def editor_data(engine, pid, actor, ref, proposal_id):
     with Session(engine) as session:
         project = _require_zone_c_project(session, pid, require_writable=False)
         files = _files(session, pid)
-        docs = {path: load_strict_yaml(f.yaml_content) for path, f in files.items()}
+        docs = {path: load_zone_c(path, f.yaml_content) for path, f in files.items()}
         assets = build_assets(docs, include_yaml=False)
         choices = [
             ScenarioChoice(ref=a.ref, name=a.name)
             for a in assets.values()
-            if a.kind in {"metric", "concept", "pending_metric"} and "deprecated" not in a.payload
+            if a.kind in {"metric", "concept", "pending_metric", "knowledge"}
+            and "deprecated" not in a.payload
         ]
         result = ScenarioEditorData(
             project_id=pid,
@@ -200,7 +202,7 @@ def save_scenario(engine, pid, payload: CreateZoneCDraftInput, actor, request_id
             session.execute(text("BEGIN IMMEDIATE"))
         project = _require_zone_c_project(session, pid, require_writable=True)
         files = _files(session, pid)
-        docs = {p: load_strict_yaml(f.yaml_content) for p, f in files.items()}
+        docs = {p: load_zone_c(p, f.yaml_content) for p, f in files.items()}
         original = ontology_data(docs.get(path, {})).get("scenarios", [])
         exists = any(item["ref"] == ref for item in original)
         _require_base(session, project, payload)

@@ -72,6 +72,7 @@ function Details({ row, visit }: { row: ScenarioDetail; visit: (asset: Destinati
       <h3 className="text-xl font-semibold">{row.display_name}</h3>
       <p className={subtle}>{row.ref} · {row.file_path}</p>
       <p>{row.description}</p>
+      {row.knowledge_refs?.map(k=><p key={k.ref}>{k.purpose==='background'?'背景专题':'口径解释'} · {k.ref}</p>)}
       {row.unavailable && <p role="status">部分引用在指定版本中缺失、已撤回或无权查看。</p>}
       <h4 className={heading}>原文出处</h4>
       {row.documents.map(d => <div key={d.doc_id}>{assetButton(d,d.doc_id)}</div>)}

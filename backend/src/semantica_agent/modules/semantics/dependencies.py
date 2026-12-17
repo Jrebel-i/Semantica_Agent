@@ -127,6 +127,7 @@ def index_dependencies(items: dict[str, MappingAsset]) -> None:
                 } == datasets - {root}:
                     candidates.append([ref for ref, _ in edges])
             sources.update(candidates[0] if len(candidates) == 1 else ["unresolved:" + item.ref])
+        sources.update(entry["ref"] for entry in item.payload.get("knowledge_refs", []))
         item.sources = sorted(sources)
         item.reverse_refs.clear()
     for ref in sorted(items):
@@ -196,6 +197,6 @@ def link_dependencies(items: dict[str, MappingAsset], *, include_impact: bool = 
             if ref not in items:
                 item.status = "unbound"
                 item.issues.append(f"缺少依赖 {ref}")
-            elif items[ref].kind != "concept":
+            elif items[ref].kind not in {"concept", "knowledge"}:
                 dependencies.append(items[ref])
         _propagate(item, dependencies)

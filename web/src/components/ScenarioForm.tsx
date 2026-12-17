@@ -6,6 +6,7 @@ export type Entry = {
   display_name: string;
   description: string;
   ai_context?: {synonyms?:string[]; examples?:string[]; instructions?:string};
+  knowledge_refs?: {ref:string;purpose:'background'|'explanation'}[];
   concept_refs?: string[];
   metric_groups?: Group[];
   overview_metrics?: string[];
@@ -75,6 +76,9 @@ export function ScenarioForm({ entry, choices, locked, change, onMetric }: {
     <label>场景名称<input className={field} value={entry.display_name} onChange={e => update({display_name:e.target.value})} /></label>
     <label>场景说明<textarea className={field} value={entry.description} onChange={e => update({description:e.target.value})} /></label>
     <div className="grid min-w-0 gap-4 md:grid-cols-2">
+      <References label="背景专题" choices={choices.filter(c => c.ref.startsWith('knowledge:'))}
+        selected={entry.knowledge_refs?.map(k=>k.ref) ?? []}
+        change={refs=>update({knowledge_refs:refs.map(ref=>entry.knowledge_refs?.find(k=>k.ref===ref) ?? {ref,purpose:'background'})})} />
       <References label="概念" choices={choices.filter(c => c.ref.startsWith('concept:'))} selected={entry.concept_refs ?? []}
         change={concept_refs => update({concept_refs})} />
     </div>

@@ -362,6 +362,8 @@ def read_yaml(state, view, context, refs, args):
     from semantica_agent.modules.semantics.validator import load_strict_yaml
 
     path = args["path"].removeprefix("c_zone/")
+    if not path.endswith(".yaml"):
+        raise unavailable()
     if "anchor" in args and args["anchor"] not in refs:
         raise unavailable()
     active = {

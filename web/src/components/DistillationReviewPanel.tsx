@@ -29,6 +29,7 @@ import {
   type EvidenceConflictInput,
   type PendingVerificationItemInput,
 } from '../lib/distillationApi';
+import { TopicReview, type Binding, type Row as TopicRow } from './KnowledgeTopics';
 import ontologyTemplate from './adp/ontology/air.ontology.yaml?raw';
 import { AssignOntology, JointRevision, ScenarioDelivery } from './ScenarioReview';
 import { commitApprovedRevision, reconcileZoneCCommit, type BatchChange } from '../lib/semanticsApi';
@@ -177,6 +178,8 @@ function ProposalReviewPanel({
   const [conflictsDraft, setConflictsDraft] = useState<ConflictRecord[]>([]);
   const [pendingDraft, setPendingDraft] = useState<PendingItemRecord[]>([]);
   const [rationaleDraft, setRationaleDraft] = useState<string>('');
+  const [topicBindings,setTopicBindings]=useState<Binding[]>([]);
+  const [disclosed,setDisclosed]=useState(false);
   const [summaryNote, setSummaryNote] = useState<string>('');
   const [reviewComment, setReviewComment] = useState<string>('');
   const [clarificationDraft, setClarificationDraft] = useState<Record<string, string>>({});
@@ -248,6 +251,8 @@ function ProposalReviewPanel({
 
   const syncDraftBuffers = useCallback((loaded: DistillationProposalDetail) => {
     setOlder(null);
+    setTopicBindings([]);
+    setDisclosed(false);
     const yamlMap: Record<string, string> = {};
     const formMap: Record<string, FormEditBuffer> = {};
     for (const f of loaded.files ?? []) {
@@ -423,7 +428,7 @@ function ProposalReviewPanel({
           if (f.operation === 'delete') return {file_path:f.file_path,operation:'delete' as const};
           const editedYaml = editedYamls[f.file_path];
           const formBuf = formBuffers[f.file_path];
-          if (editMode === 'form' && formBuf) {
+          if (f.layer !== 'knowledge' && editMode === 'form' && formBuf) {
             const cloned = structuredClone(f.structured_doc) as Record<string, unknown>;
             const primary = getStructuredPrimaryFields(cloned);
             if (primary.bucketKey && Array.isArray(cloned[primary.bucketKey])) {
@@ -461,6 +466,7 @@ function ProposalReviewPanel({
             ? 'Form revision update'
             : 'YAML revision update'
           : 'Evidence & conflict resolution update'),
+      ...(topicBindings.length ? {topic_bindings: topicBindings} : {}),
       files: joint ?? filePayloads,
       preview_manifest_sha256:digest,
       conflicts: conflictsDraft as EvidenceConflictInput[],
@@ -506,6 +512,7 @@ function ProposalReviewPanel({
     const {signal}=patchGuardRef.current.next();
     const res = await decideDistillationItem(project.project_id, detail.proposal_id, {
       action,
+      ...(action==='approve' && disclosed && hasTopic ? {disclosure:'confirmed' as const} : {}),
       expected_revision: detail.current_revision,
       expected_manifest_sha256: detail.manifest_sha256,
       expected_evidence_sha256: detail.evidence_sha256 ?? null,
@@ -689,7 +696,7 @@ function ProposalReviewPanel({
     const form=formBuffers[f.file_path];
     return f.yaml_content!==editedYamls[f.file_path] || original.displayName!==form?.displayName || original.description!==form?.description;
   });
-  const dirty=!!detail && (!!summaryNote || fileDirty || rationaleDraft!==(detail.decision_rationale ?? '') ||
+  const dirty=!!detail && (topicBindings.length>0 || !!summaryNote || fileDirty || rationaleDraft!==(detail.decision_rationale ?? '') ||
     JSON.stringify([conflictsDraft,pendingDraft,clarificationDraft])!==JSON.stringify([detail.conflicts ?? [],detail.pending_items ?? [],detail.clarifications ?? {}]));
   useEffect(()=>{
     if(!detail || detail.proposal_id!==selectedId || older) return;
@@ -704,6 +711,8 @@ function ProposalReviewPanel({
     inspectedRevision?.project_id === project.project_id ? inspectedRevision : null;
   const activeView = scopedInspected ?? scopedDetail;
   const isHistoricalView = scopedInspected !== null;
+  const hasTopic = activeView?.files.some(f=>f.layer==='knowledge');
+  const topicRows = (activeView?.impact_summary?.topic_evidence ?? []) as TopicRow[];
 
   return (
     <section
@@ -1023,6 +1032,14 @@ function ProposalReviewPanel({
                       setActionNotice('已保存待审修订 rev '+row.current_revision+'，请重新核对。');
                       void loadQueue(row.proposal_id);
                     }}/>}
+                {hasTopic && <>
+                  <TopicReview key={[project.project_id,detail.proposal_id,activeView.evidence_sha256].join('/')}
+                    project={project.project_id} proposal={detail.proposal_id} revision={scopedInspected?.revision ?? detail.current_revision}
+                    files={activeView.files} rows={topicRows} bindings={topicBindings} change={setTopicBindings}
+                    disabled={isHistoricalView || submitting || detail.status!=='pending_review' || !!older || fileDirty} />
+                  {!!topicBindings.length && !isHistoricalView && <button className={field} disabled={submitting || fileDirty} onClick={()=>void submitPatchDraft(false)}>保存专题依据并重新审校</button>}
+                  {!isHistoricalView && detail.status==='pending_review' && <label className="block text-sm"><input type="checkbox" checked={disclosed} disabled={dirty || submitting} onChange={e=>setDisclosed(e.target.checked)} /> 已核对标题、正文、示例、摘要和引用，确认可向项目知识读者披露。无法脱敏请驳回。</label>}
+                </>}
                 {activeTab==='evidence' && fileDirty && !isHistoricalView &&
                   <p role="status">保存证据时将同时保存本次文件修改，生成一份完整修订。</p>}
                 {!isHistoricalView && detail.synthesis_blocked && <p role="status">{detectBlockingGate(detail).message}</p>}
@@ -1184,7 +1201,7 @@ function ProposalReviewPanel({
                         <>
                           <button
                             type="button"
-                            disabled={submitting || dirty || !!older || assetsRequired || conflictStale || detail.synthesis_blocked || !detail.files.length}
+                            disabled={submitting || dirty || !!older || (hasTopic && (!disclosed || topicRows.some(r=>r.needs_rebind))) || assetsRequired || conflictStale || detail.synthesis_blocked || !detail.files.length}
                             data-testid="btn-distill-approve"
                             onClick={() => void handleDecide('approve')}
                             className="inline-flex items-center gap-1 rounded-[9px] bg-[var(--primary)] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-50"

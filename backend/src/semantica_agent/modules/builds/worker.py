@@ -68,7 +68,7 @@ def _publish(engine: Engine, job: ClaimedJob, version: str, inputs: dict, settin
             or project.default_dialect != inputs["policy"]["dialect"]
         ):
             raise AppError(status_code=409, code="BUILD_BASE_CHANGED", message="构建基准已变更")
-        if project.project_type == "warehouse":
+        if project.project_type == "warehouse" and inputs["b_version"]:
             cfg = check_scope(session, settings, pid, inputs)
             latest = latest_success(session, pid)
             if (

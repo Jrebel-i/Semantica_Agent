@@ -133,7 +133,7 @@ export function JointRevision({detail, edits, busy, submit, onDenied}:JointProps
   }
 
   async function add() {
-    if (!/^(ontology|semantic_models|mappings)\//.test(path.trim())) return setError('请选择本体、语义模型或映射文件');
+    if (!/^(ontology|semantic_models|mappings|knowledge)\//.test(path.trim())) return setError('请选择模型或专题文件');
     if (files.some(f => f.file_path === path.trim())) return setError('文件已在本修订中');
     const {signal} = beginRequest();
     const result = await fetchZoneCFiles(detail.project_id,{path:path.trim()},signal);

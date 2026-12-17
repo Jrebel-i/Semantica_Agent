@@ -39,6 +39,33 @@ function ok(data: unknown) {
 }
 const empty = () => ok({ items: { items: [], total: 0 }, folders: [] });
 
+it('previews a standalone topic without activating links or parsing YAML', async () => {
+  const user = userEvent.setup();
+  const path = 'knowledge/air/adp_flow.md';
+  const text = '# 结算流程\n\n核对支付日期。';
+  const posts: unknown[] = [];
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (init.method === 'POST') posts.push(JSON.parse(String(init.body)));
+    if (url.endsWith('/validate-batch')) return ok({valid:true, manifest_sha256:'hash', files_summary:[{file_path:path,normalized_yaml:text,diff_text:'+核对支付日期。'}]});
+    if (url.endsWith('/proposals')) return ok({proposal_id:'flow-proposal'});
+    return empty();
+  });
+  const {container} = render(panel());
+  await user.click(screen.getByTestId('tab-zone-c-knowledge'));
+  await user.click(screen.getByTestId('btn-open-zone-c-editor'));
+  const input = screen.getByLabelText(path);
+  fireEvent.change(input,{target:{value:'# 草稿\n<img src="//outside">\n<script>alert()</script>\n![x](//outside)'}});
+  expect(container.querySelector('img,script,iframe')).toBeNull();
+  expect(screen.getByText('<script>alert()</script>')).toBeVisible();
+  fireEvent.change(input,{target:{value:text}});
+  expect(screen.getByRole('heading',{name:'结算流程'})).toBeVisible();
+  await user.click(screen.getByText('预览校验'));
+  await user.click(await screen.findByText(/核对差异/));
+  expect(screen.getByText('+核对支付日期。')).toBeVisible();
+  await user.click(screen.getByText('保存草稿并送审'));
+  expect(posts[1]).toMatchObject({files:[{file_path:path,operation:'create',yaml_content:text}]});
+});
+
 it('previews native YAML and form through the same batch API, then submits only the previewed revision', async () => {
   const user = userEvent.setup();
   const requests: { url: string; body: string }[] = [];
@@ -279,4 +306,69 @@ it('caps the revision title without truncating the approved model display name',
   expect(await screen.findByText(/revision-1/)).toBeVisible();
   expect(submissions[0].title).toBe('修订 ' + '额'.repeat(253));
   expect(submissions[0].files[0].yaml_content).toContain(name);
+});
+
+it('moves an existing topic and attaches a referencing YAML file in one atomic batch', async () => {
+  const user = userEvent.setup();
+  const oldPath = 'knowledge/air/adp_settlement.md';
+  const newPath = 'knowledge/air/adp_settlement_v2.md';
+  const ontPath = 'ontology/air.ontology.yaml';
+  const topicDetail = {
+    entity_id: 'ent_topic',
+    entity_ref: 'knowledge:air__adp_settlement',
+    entity_kind: 'knowledge',
+    display_name: 'ADP 结算',
+    file_path: oldPath,
+    commit_sha: 'c1',
+    source_file_yaml: '# ADP 结算\n\n结算口径说明。\n',
+    structured_payload: {},
+  };
+  const submissions: { files: { file_path: string; operation: string; yaml_content?: string }[] }[] = [];
+  vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+    if (url.includes('/entities')) {
+      return ok({ items: { items: [topicDetail], total: 1 }, selected_entity: topicDetail });
+    }
+    if (url.includes('/zone-c/files') && url.includes(encodeURIComponent(ontPath))) {
+      return ok({
+        folders: [],
+        drafts: [],
+        items: { items: [], total: 0 },
+        selected_file: { file_path: ontPath, yaml_content: 'name: air\n# ref: knowledge:air__adp_settlement\n' },
+      });
+    }
+    if (url.endsWith('/validate-batch')) {
+      return ok({
+        valid: true,
+        manifest_sha256: 'b'.repeat(64),
+        base_commits: { [oldPath]: 'c1', [ontPath]: 'c1' },
+        files_summary: [],
+      });
+    }
+    if (url.endsWith('/proposals')) {
+      submissions.push(JSON.parse(String(init?.body)));
+      return ok({ proposal_id: 'move-1' });
+    }
+    return empty();
+  });
+  render(
+    <MemoryRouter initialEntries={['/?tab=concepts&entity_ref=knowledge:air__adp_settlement']}>
+      <ZoneCSemanticsPanel project={project} />
+    </MemoryRouter>,
+  );
+  await user.click(await screen.findByTestId('btn-edit-selected-entity'));
+  await user.click(screen.getByText('移动/改键'));
+  const path2 = screen.getByLabelText('文件路径 2') as HTMLInputElement;
+  await user.clear(path2);
+  await user.type(path2, newPath);
+  await user.type(screen.getByLabelText('关联已有文件路径'), ontPath);
+  await user.click(screen.getByText('添加已有文件'));
+  await waitFor(() => expect(screen.getByLabelText(ontPath)).toBeVisible());
+  await user.click(screen.getByText('预览校验'));
+  await user.click(screen.getByText('保存草稿并送审'));
+  expect(await screen.findByText(/move-1/)).toBeVisible();
+  expect(submissions[0].files.map((f) => [f.file_path, f.operation])).toEqual([
+    [oldPath, 'delete'],
+    [newPath, 'create'],
+    [ontPath, 'update'],
+  ]);
 });

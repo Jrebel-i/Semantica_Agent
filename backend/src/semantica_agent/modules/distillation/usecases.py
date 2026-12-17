@@ -60,8 +60,10 @@ from semantica_agent.modules.semantics.usecases import (
     _resolve_git_adapter,
     lock_revision_actor,
 )
-from semantica_agent.modules.semantics.validator import require_writable_zone_c_path
+from semantica_agent.modules.semantics.validator import load_zone_c, require_writable_zone_c_path
 from semantica_agent.modules.warehouse.usecases import _resolve_target_succeeded_batch
+
+from .topic_evidence import TopicBinding, freeze_topics, previous_revision, verify_topics
 
 ALLOWED_PROPOSAL_SOURCES = frozenset(
     {"conversation", "coldstart", "correction", "gaps", "manual", "b_zone_alignment", "migration"}
@@ -172,6 +174,7 @@ class CreateProposalRequest(BaseModel):
     title: str = Field(min_length=1, max_length=256)
     summary: str = ""
     preview_manifest_sha256: str | None = Field(default=None, min_length=64, max_length=64)
+    topic_bindings: list[TopicBinding] = Field(default_factory=list)
     files: list[FileChangeInput] = Field(default_factory=list)
     unassigned_metric: PendingMetric | None = None
     evidence_refs: list[str] = Field(default_factory=list)
@@ -194,6 +197,7 @@ class PatchDraftRequest(BaseModel):
     summary: str | None = None
     summary_note: str = ""
     ontology_path: str | None = Field(default=None, max_length=255)
+    topic_bindings: list[TopicBinding] = Field(default_factory=list)
     files: list[FileChangeInput] | None = None
     evidence_refs: list[str] | None = None
     evidence_items: list[EvidenceAnchorInput] | None = None
@@ -207,6 +211,7 @@ class PatchDraftRequest(BaseModel):
 class DecideProposalRequest(BaseModel):
     """Approve or reject the current revision without performing any Zone C Git writes."""
 
+    disclosure: Literal["confirmed", "cannot_redact"] | None = None
     action: Literal["approve", "reject"]
     expected_revision: int = Field(ge=1)
     expected_manifest_sha256: str | None = None
@@ -475,25 +480,28 @@ def reviewed_files(rev: DistillationRevision):
     )
 
 
+def _revision_digest(rev, impact):
+    return _compute_evidence_sha256(
+        impact_summary=impact,
+        base_c_commit=rev.base_c_commit,
+        a_snapshot_ref=rev.a_snapshot_ref,
+        b_snapshot_ref=rev.b_snapshot_ref,
+        config_version=rev.config_version,
+        evidence_refs=json.loads(rev.evidence_refs_json),
+        evidence_items=json.loads(rev.evidence_items_json),
+        pending_items=json.loads(rev.pending_items_json),
+        conflicts=json.loads(rev.conflicts_json),
+        field_pairs=json.loads(rev.field_pairs_json),
+        ambiguous_candidates=json.loads(rev.ambiguous_candidates_json),
+        clarifications=json.loads(rev.clarifications_json),
+        decision_rationale=rev.decision_rationale,
+    )
+
+
 def verify_review_evidence(rev: DistillationRevision) -> dict:
     try:
         impact = json.loads(rev.impact_summary_json)
-        actual = _compute_evidence_sha256(
-            impact_summary=impact,
-            base_c_commit=rev.base_c_commit,
-            a_snapshot_ref=rev.a_snapshot_ref,
-            b_snapshot_ref=rev.b_snapshot_ref,
-            config_version=rev.config_version,
-            evidence_refs=json.loads(rev.evidence_refs_json),
-            evidence_items=json.loads(rev.evidence_items_json),
-            pending_items=json.loads(rev.pending_items_json),
-            conflicts=json.loads(rev.conflicts_json),
-            field_pairs=json.loads(rev.field_pairs_json),
-            ambiguous_candidates=json.loads(rev.ambiguous_candidates_json),
-            clarifications=json.loads(rev.clarifications_json),
-            decision_rationale=rev.decision_rationale,
-        )
-        if isinstance(impact, dict) and actual == rev.evidence_sha256:
+        if isinstance(impact, dict) and _revision_digest(rev, impact) == rev.evidence_sha256:
             return impact
     except (ValueError, TypeError, AttributeError):
         pass
@@ -680,7 +688,7 @@ def _load_baseline_file_records(
             file_path=row.file_path,
             yaml_content=row.yaml_content,
             commit_sha=row.commit_sha,
-            structured_doc=parse_doc_safely(row.yaml_content),
+            structured_doc=load_zone_c(row.file_path, row.yaml_content),
         )
         for row in rows
     }
@@ -1129,7 +1137,7 @@ def register_manual_zone_c_draft_proposal(
                 file_path=file_path,
                 operation=operation,
                 yaml_content=canonical_yaml,
-                structured_doc=structured_doc,
+                structured_doc=None if file_path.endswith(".md") else structured_doc,
             )
         ],
     )
@@ -1144,6 +1152,8 @@ def register_manual_zone_c_draft_proposal(
             message=f"{issue.file_path} · {issue.path} · {issue.message}",
         )
     impact_summary = overlay_res.impact_summary if overlay_res.valid else {}
+    if file_path.endswith(".md"):
+        freeze_topics(session, project.project_id, [file_entry], impact_summary, [], 1)
     affected_metrics = list(impact_summary.get("affected_metrics") or [])
     evidence_sha256 = _compute_evidence_sha256(
         impact_summary=impact_summary,
@@ -1547,7 +1557,7 @@ def create_distillation_proposal(
 ) -> DistillationProposalDetail:
     """Create a multi-file review proposal with frozen snapshots and evidence."""
     permission = "knowledge:assets" if payload.source == "manual" else "distill:manage"
-    require_permission(actor, permission, project_id=project_id)
+    grants = require_permission(actor, permission, project_id=project_id)
     ts = _utc_now(now)
     with create_session_factory(engine).begin() as session:
         if payload.unassigned_metric:
@@ -1562,11 +1572,28 @@ def create_distillation_proposal(
             raise AppError(
                 status_code=422, code="DISTILL_EMPTY_FILES", message="请选择文件或待归属指标"
             )
-        return _register_draft(session, project, actor, payload, request_id, ts)
+        if payload.topic_bindings:
+            require_permission(actor, "distill:manage", project_id=project_id)
+            require_permission(actor, "knowledge:assets", project_id=project_id)
+        result = _register_draft(session, project, actor, payload, request_id, ts)
+        if (
+            not {"admin:platform", "distill:manage"}.intersection(grants)
+            and "topic_evidence" in result.impact_summary
+        ):
+            # A writer can submit a topic without access to the restricted review ledger.
+            result.impact_summary.pop("topic_evidence")
+        return result
+
+
+def _pending_definition(metric):
+    data = metric.model_dump(exclude_none=True)
+    if not data["knowledge_refs"]:
+        del data["knowledge_refs"]
+    return data
 
 
 def _unassigned(session, project, actor, payload, request_id, ts):
-    metric = payload.unassigned_metric.model_dump(exclude_none=True)
+    metric = _pending_definition(payload.unassigned_metric)
     ref = metric["ref"]
     if (
         project.project_type != "warehouse"
@@ -1703,7 +1730,7 @@ def _active_metric_proposals(session, pid, ref):
         yield (
             proposal,
             rev,
-            PendingMetric.model_validate(match).model_dump(exclude_none=True) if match else None,
+            _pending_definition(PendingMetric.model_validate(match)) if match else None,
         )
 
 
@@ -1775,6 +1802,26 @@ def _register_draft(session, project, actor, payload, request_id, ts):
         actor=actor,
         file_inputs=payload.files,
     )
+    freeze_topics(
+        session, project.project_id, prepared_files, impact_summary, payload.topic_bindings, 1
+    )
+    if (
+        impact_summary.get("topic_evidence")
+        and all(f["layer"] == "knowledge" and f["operation"] == "update" for f in prepared_files)
+        and not impact_summary["changed_keys"]
+    ):
+        old = previous_revision(session, project.project_id, prepared_files[0])
+        if old:
+            prior = verify_review_evidence(old)
+            verify_topics(session, old, reviewed_files(old)[0], prior, fresh=True)
+            if [
+                dict(row, review_revision=1) for row in prior.get("topic_evidence", [])
+            ] == impact_summary["topic_evidence"]:
+                require_permission(actor, "distill:manage", project_id=project.project_id)
+                return _build_proposal_detail(
+                    session, session.get(DistillationProposal, old.proposal_id)
+                )
+        raise AppError(status_code=409, code="TOPIC_NO_CHANGE", message="正文没有变化，无需提交")
     _check_active_metric_conflicts(session, project.project_id, impact_summary)
     if (
         payload.preview_manifest_sha256 is not None
@@ -2087,6 +2134,17 @@ def patch_distillation_draft(
                     draft.operation,
                 )
                 target["scenario_ref"] = scenario_ref
+        if payload.topic_bindings:
+            require_permission(actor, "knowledge:assets", project_id=project_id)
+        freeze_topics(
+            session,
+            project_id,
+            prepared_files,
+            impact_summary,
+            payload.topic_bindings,
+            proposal.current_revision + 1,
+            current_rev,
+        )
         old_refs = _revision_evidence_refs(current_rev, proposal)
         old_items = [
             x for x in _parse_json_list(current_rev.evidence_items_json) if isinstance(x, dict)
@@ -2152,7 +2210,7 @@ def patch_distillation_draft(
         actor = lock_revision_actor(session, project_id, actor, "distill:manage")
         session.refresh(project)
         session.refresh(proposal)
-        if proposal.source == "manual" and payload.files is not None:
+        if (proposal.source == "manual" and payload.files is not None) or payload.topic_bindings:
             require_permission(actor, "knowledge:assets", project_id=project_id)
         _require_zone_c_project(session, project_id, require_writable=True)
         if proposal.current_revision != payload.expected_revision or before != (
@@ -2537,6 +2595,18 @@ def decide_distillation_item(
                 check_origin(session, project, proposal, actor)
                 raise
             raw_files, recorded_base_commits = reviewed_files(current_rev)
+            if any(f["file_path"].endswith(".md") for f in raw_files):
+                if payload.disclosure != "confirmed":
+                    raise AppError(
+                        status_code=409,
+                        code="TOPIC_DISCLOSURE_REQUIRED",
+                        message="须确认专题可向项目知识读者披露，无法脱敏时请驳回",
+                    )
+                verify_topics(session, current_rev, raw_files, reviewed, fresh=True)
+                if not reviewed.get("changed_keys"):
+                    raise AppError(
+                        status_code=409, code="TOPIC_NO_CHANGE", message="无正文变更，无需提交"
+                    )
             if recorded_base_commits:
                 current_files = {
                     row.file_path: row.commit_sha
@@ -2763,7 +2833,12 @@ def decide_distillation_item(
             action=payload.action,
             reviewer_user_id=actor.user.user_id,
             reviewer_username=actor.user.username,
-            comment=payload.comment.strip(),
+            comment=(
+                "已确认项目知识读者可见。"
+                if payload.action == "approve" and payload.disclosure == "confirmed"
+                else ""
+            )
+            + payload.comment.strip(),
             manifest_sha256=current_rev.manifest_sha256,
             manifest_version=current_rev.manifest_version or MANIFEST_ALGORITHM_VERSION,
             evidence_sha256=current_rev.evidence_sha256,
@@ -2917,6 +2992,11 @@ def reopen_distillation_item(
             edited_by_username=actor.user.username,
             created_at=ts,
         )
+        if reviewed.get("topic_evidence"):
+            for row in reviewed["topic_evidence"]:
+                row["review_revision"] = next_revision
+            new_rev.impact_summary_json = json.dumps(reviewed, ensure_ascii=False)
+            new_rev.evidence_sha256 = _revision_digest(new_rev, reviewed)
         decision = DistillationDecision(
             decision_id=f"ddec_{uuid4().hex[:12]}",
             proposal_id=proposal_id,

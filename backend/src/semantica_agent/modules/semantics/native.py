@@ -18,6 +18,8 @@ from sqlglot import exp
 
 from semantica_agent._vendor.ossie.validation.validate import BUILT_IN_CONCEPTS
 
+from .topics import PART, parse_topic
+
 REVISION = "f215e7758e62353d44f76c88f92343f33fbce4eb"
 ROOT = Path(__file__).resolve().parents[2] / "_vendor/ossie"
 SCHEMAS = {
@@ -34,7 +36,12 @@ SCHEMAS = {
         "dfeb28d3be05d1bd0645dfdd42924155c17c3b5ab6ad10ae297e6e8c8f7909bd",
     ),
 }
-LAYERS = {"ontology": "ontology", "semantic_models": "semantic", "mappings": "mapping"}
+LAYERS = {
+    "knowledge": "knowledge",
+    "ontology": "ontology",
+    "semantic_models": "semantic",
+    "mappings": "mapping",
+}
 SUFFIXES = {"ontology": "ontology", "semantic_models": "semantic_model", "mappings": "mapping"}
 
 
@@ -70,7 +77,13 @@ class Versioned(Closed):
     schema_version: Annotated[StrictInt, Field(ge=1, le=1)]
 
 
+class KnowledgeRef(Closed):
+    ref: str = Field(pattern=rf"^knowledge:{PART}__{PART}$", max_length=192)
+    purpose: Literal["background", "explanation"]
+
+
 class ConceptData(Versioned):
+    knowledge_refs: list[KnowledgeRef] = []
     ref: ConceptRef
     display_name: Label
 
@@ -86,6 +99,7 @@ class Variant(Closed):
 
 
 class MetricData(Versioned):
+    knowledge_refs: list[KnowledgeRef] = []
     ref: MetricRef
     required_filters: list[Text] = []
     supported_dimensions: list[ConceptRef] = []
@@ -182,6 +196,7 @@ class MetricGroup(Closed):
 
 
 class Scenario(Closed):
+    knowledge_refs: list[KnowledgeRef] = []
     ref: Annotated[
         str, Field(pattern=r"^scenario:[a-z][a-z0-9_]*__[a-z][a-z0-9_]*$", max_length=160)
     ]
@@ -194,6 +209,7 @@ class Scenario(Closed):
 
 
 class PendingMetric(Closed):
+    knowledge_refs: list[KnowledgeRef] = Field(default_factory=list)
     ref: MetricRef
     display_name: Label
     business_formula: Text
@@ -566,6 +582,10 @@ def validate_tree(docs, project_type, *, pending_expansions=None):
     """Yield (file, field, reason). No path resolution based on user input."""
     for path, raw in docs.items():
         try:
+            if path.startswith("knowledge/"):
+                if raw != parse_topic(path, raw.get("markdown")):
+                    raise Invalid("$", "专题内容与解析结果不一致")
+                continue
             preflight(raw)
         except Invalid as exc:
             yield path, exc.path, str(exc)
@@ -578,6 +598,8 @@ def validate_tree(docs, project_type, *, pending_expansions=None):
         try:
             if project_type != "warehouse" and layer != "ontology":
                 raise Invalid("file_path", "纯知识项目不支持数仓模型")
+            if layer == "knowledge":
+                continue
             doc = TYPES[layer].model_validate(raw)
             error = next(validators()[layer].iter_errors(raw), None)
             if error:
@@ -606,6 +628,10 @@ def validate_tree(docs, project_type, *, pending_expansions=None):
 
     yield from _check_members(docs, refs)
     items = build_assets(docs, include_yaml=False)
+    for item in items.values():
+        topics = [entry["ref"] for entry in item.payload.get("knowledge_refs", [])]
+        if len(topics) != len(set(topics)) or set(topics) - items.keys():
+            yield item.file_path, "knowledge_refs", f"{item.ref} 引用的专题不存在或重复"
     for errors in (check_expansion(items, pending_expansions), check_dimensions(items)):
         for ref, reason in errors:
             path = items[ref].file_path

@@ -239,7 +239,7 @@ class ZoneCGitAdapter:
             if not path_tok.startswith("c_zone/") or status_tok not in {"A", "M", "D"}:
                 has_non_zone_c = True
                 continue
-            rel_path = path_tok.removeprefix("c_zone/")
+            rel_path = validate_zone_c_path(path_tok.removeprefix("c_zone/"))
             if status_tok == "D":
                 changed_files[rel_path] = hashlib.sha256(b"").hexdigest()
                 continue

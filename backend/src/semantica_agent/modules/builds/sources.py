@@ -30,6 +30,7 @@ from semantica_agent.modules.semantics.validator import (
     LAYER_VERSION_MAP,
     StrictYamlError,
     load_strict_yaml,
+    load_zone_c,
     validate_zone_c_path,
 )
 from semantica_agent.modules.warehouse.models import DtbPullConfig, ZoneBTableSnapshot
@@ -42,6 +43,8 @@ _CHUNK_SIZE = 1500
 
 def _chunks(view, source, zone, text, **metadata):
     prefix = f"{source}:{metadata['start_line']}" if zone == "A" else source
+    if zone == "C" and "section_anchor" in metadata:
+        prefix = f"{source}:{metadata['section_anchor']}"
     for offset in range(0, len(text), _CHUNK_SIZE):
         body = text[offset : offset + _CHUNK_SIZE]
         if body.strip():
@@ -248,7 +251,7 @@ def _tree(session, settings, project, view):
         )
     ):
         raise ValueError("Unreconciled Git files")
-    docs = {k: load_strict_yaml(v) for k, v in raw.items()}
+    docs = {k: load_zone_c(k, v) for k, v in raw.items()}
 
     for path in docs:
         validate_zone_c_path(path)
@@ -374,6 +377,27 @@ def _reviewed_links(session, project_id, view, assets, allow_stale):
             raise ValueError("Missing approval")
         if rev.revision_id not in reviewed:
             frozen, _ = reviewed_files(rev)
+            current_topics = [
+                f
+                for f in frozen
+                if f["file_path"].endswith(".md")
+                and f["file_path"] in files
+                and files[f["file_path"]].commit_sha == commit.commit_sha
+            ]
+            if current_topics:
+                from semantica_agent.modules.distillation.topic_evidence import verify_topics
+
+                try:
+                    impact = verify_review_evidence(rev)
+                    verify_topics(
+                        session,
+                        rev,
+                        frozen,
+                        impact,
+                        active_paths={f["file_path"] for f in current_topics},
+                    )
+                except AppError as exc:
+                    raise ValueError("Invalid topic evidence") from exc
             reviewed[rev.revision_id] = {f["file_path"]: f["content_sha256"] for f in frozen}
         if reviewed[rev.revision_id].get(path) != commit.content_sha256:
             raise ValueError("File not covered by approval")
@@ -494,7 +518,26 @@ def _semantics(session, settings, project, view, nodes, allow_stale):
         if "deprecated" in asset.payload:
             view["quarantine"][ref] = ["已废弃：" + asset.payload["deprecated"]["reason"]]
             continue
-        physical = asset.kind not in {"concept", "rule", "mapping", "scenario", "pending_metric"}
+        if asset.kind == "knowledge":
+            review = view["reviews"].get(asset.file_path)
+            if not review:
+                raise ValueError("Missing topic approval")
+            view.setdefault("topics", {})[ref] = dict(
+                file_path=asset.file_path,
+                content_sha256=asset.payload["content_sha256"],
+                sections=asset.payload["sections"],
+                review_revision=review["revision"],
+                proposal_id=review["proposal_id"],
+                commit=review["commit"],
+            )
+        physical = asset.kind not in {
+            "concept",
+            "rule",
+            "mapping",
+            "scenario",
+            "pending_metric",
+            "knowledge",
+        }
         sources = set(asset.sources) | links[ref]
         if asset.kind == "dataset":
             sources.add("table:" + asset.table_ref)
@@ -525,6 +568,14 @@ def _semantics(session, settings, project, view, nodes, allow_stale):
             sql_eligible=physical and asset.sql_eligible,
             payload=_own_payload(asset),
         )
+        if asset.kind == "knowledge":
+            lines = asset.payload["markdown"].split("\n")
+            for section in asset.payload["sections"]:
+                body = "\n".join(
+                    lines[section["start_line"] - 1 : section["end_line"]]
+                ).removesuffix("\r")
+                _chunks(view, ref, "C", body, source_path=asset.file_path, **section)
+            continue
         _chunks(
             view, ref, "C", json.dumps(nodes[ref]["payload"], ensure_ascii=False, sort_keys=True)
         )
@@ -567,7 +618,13 @@ def compile_sources(
     try:
         _documents(session, project.project_id, view, nodes)
         if project.project_type == "warehouse":
-            _warehouse(session, settings, project.project_id, view, nodes)
+            files = _current_files(session, project.project_id)
+            if not (
+                (files or project.git_head)
+                and all(path.endswith(".md") for path in files)
+                and not latest_success(session, project.project_id)
+            ):
+                _warehouse(session, settings, project.project_id, view, nodes)
         _semantics(session, settings, project, view, nodes, allow_stale)
         for node in nodes.values():
             node["reverse_refs"] = []

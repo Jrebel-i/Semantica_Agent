@@ -36,6 +36,32 @@ describe('DistillationReviewFlow', () => {
     vi.unstubAllGlobals();
   });
 
+  it('compares original lines only on demand and requires project disclosure before approving a topic', async () => {
+    const user = userEvent.setup();
+    const path = 'knowledge/air/adp_flow.md';
+    const ref = 'knowledge:air__adp_flow';
+    const row = {knowledge_ref:ref,heading_path:['结算'],section_anchor:'p1',start_line:3,end_line:3,source_evidence_refs:[{doc_id:'doc_1'}]};
+    const detail = {proposal_id:'flow',project_id:'proj_dw',source:'manual',status:'pending_review',current_revision:1,title:'结算专题',summary:'核对流程',
+      manifest_sha256:'abc',evidence_sha256:'def',base_commits:{[path]:null},file_count:1,file_paths:[path],affected_metrics:[],unresolved_ambiguities_count:0,
+      evidence_refs:[],field_pairs:[],ambiguous_candidates:[],clarifications:{},revisions:[],decisions:[],impact_summary:{topic_evidence:[row]},
+      files:[{file_path:path,operation:'create',layer:'knowledge',yaml_content:'# 结算\n\n核对付款。',structured_doc:{ref},diff_text:'+核对付款。'}]};
+    let approval: unknown;
+    vi.stubGlobal('fetch', async (url:string,init:RequestInit) => {
+      const ok = (data:unknown)=>jsonResponse({code:'OK',message:'success',request_id:'topic',data});
+      if (url.endsWith('/revisions/1/topic-sources')) return ok([{...row,source_evidence_refs:[{excerpt:'原文仅审校可见'}]}]);
+      if (url.endsWith('/decide')) approval=JSON.parse(String(init.body));
+      return ok(url.includes('/items/flow')?detail:{items:[detail]});
+    });
+    render(<DistillationReviewPanel project={WAREHOUSE_PROJECT} subView={null} />);
+    expect(await screen.findByTestId('btn-distill-approve')).toBeDisabled();
+    expect(screen.queryByText('原文仅审校可见')).toBeNull();
+    await user.click(screen.getByText('按当前权限对照原文'));
+    expect(await screen.findByText('原文仅审校可见')).toBeVisible();
+    await user.click(screen.getByLabelText(/确认可向项目知识读者披露/));
+    await user.click(screen.getByTestId('btn-distill-approve'));
+    expect(approval).toMatchObject({action:'approve',disclosure:'confirmed',expected_revision:1});
+  });
+
   it(
     'supports Form/YAML editing, ambiguity gating, clarification save, approve, reject, and reopen',
     async () => {

@@ -83,6 +83,13 @@ S01 运维入口沿用工作台平台管理权限。系统事件和任务的列�
 - 待归属提案绑定本体后至提交前，同口径重跑关联原提案，保留已冻结文件与修订。不同口径或绑定时与其他活跃提案冲突返回 409。PATCH 逐一比对原修订涉及的本体文件提交号，变更后须重载复核，不能用旧正文刷新基准。
 - 转正批次同时移除待绑定条目并补齐正式指标与必要映射，`impact_summary.promotions` 记录原定义。先移除再新增同标识时，仍从本项目已提交的本体历史恢复最近的待绑定定义，重验业务依赖和 B1 物理资格。S07 完成隔离后复查转正节点和执行证据，缺失、被隔离或失去资格均阻断发布。场景和待绑定项写入发布图与 `zone-c/published`，待绑定项不进入执行索引。S09 在所选发布内拒绝取数。MCP 工具输入输出结构未变。
 
+### S17.4 专题、段落取证与披露 · #123
+
+- 数仓项目在同一文件入口接收 `knowledge/<domain>/<topic_key>.md`。域和主题键各自匹配 `^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$`，按 `knowledge:<domain>__<topic_key>` 定位。首个 `#` 标题供展示。沿用 `yaml_content` 传递 Markdown 原文，`normalized_yaml` 原样返回，`structured_doc` 只作服务端派生的预览。删除旧路径用 `operation=delete`，同批新增新路径并更新全部引用。
+- 概念的 `annotations.semantica`、场景、待绑定指标及正式指标的 SEMANTICA 扩展支持 `knowledge_refs[]`。仅允许 `ref` 和 `purpose`（`background` 或 `explanation`）。整树核对存在性及条目内唯一性。`entities` 支持 `entity_kind=knowledge`，详情列出反向引用。场景列表支持按专题 `target_ref` 过滤。阅读引用不授予 SQL 执行资格。
+- S11 创建提案和修订草稿可传 `topic_bindings[]`。每项传 `knowledge_ref`、`section_anchor`、`content_sha256`，以及非空 `source_evidence_refs[]`，每处填写 `doc_id`、`version_id`、`start_line`、`end_line`。服务端从项目已确认快照核对版本、解析器、章节、原文行和摘要。行号从 1 开始，含首尾。`impact_summary.topic_evidence` 按修订保存证据。仅原有证据与标题路径、段落摘要唯一对应时自动迁移。缺证或有歧义的段落标记 `needs_rebind`，须重绑后送审。
+- 绑定与 `GET /api/v1/distillation/{project_id}/items/{proposal_id}/revisions/{revision}/topic-sources` 需要当前项目 `distill:manage` 与 `knowledge:assets`，原文对照仅返回该版引用的行。含专题的 `decide` 批准须传 `disclosure=confirmed`，缺失或 `cannot_redact` 返回 409。Git 与 S07 复验获批摘要。发布清单 `topics` 固定路径、提交、正文摘要、章节范围和获批提案修订，`zone-c/published?release_id=...` 仅返回固定发布中的公开专题定义。仅专题项目可以没有 B 区快照。证据单独发布和 MCP 章节精读分别由 #124、#127 交付。
+
 ## MCP 工具与 SSE 事件
 
 S08 持有项目 MCP 传输及工具注册，以下模块提供用例。工具参数、样例和项目类型以契约 §3 为准。

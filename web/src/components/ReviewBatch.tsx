@@ -51,7 +51,8 @@ export function ReviewWorkspace({projectId,children,onUnauthorized,canAlign}:{
   const reasons=new Map<string,string>();
   for(const {detail} of reviewable){
     const gate=detectBlockingGate(detail);
-    if(detail.alignment_generated && !canAlign) reasons.set(detail.proposal_id,'缺少知识资产权限');
+    if(detail.files.some(f=>f.layer==='knowledge')) reasons.set(detail.proposal_id,'请单独核对专题披露范围');
+    else if(detail.alignment_generated && !canAlign) reasons.set(detail.proposal_id,'缺少知识资产权限');
     else if(gate.blocked || detail.blocking_count>0) reasons.set(detail.proposal_id,gate.message || '存在未决事项');
   }
   const approvable=reviewable.filter(row=>!reasons.has(row.detail.proposal_id));

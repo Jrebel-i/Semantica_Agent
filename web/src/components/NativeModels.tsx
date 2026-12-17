@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import { RequestGenerationGuard } from '../lib/apiClient';
 import { createDistillationProposal } from '../lib/distillationApi';
 import {
+  fetchZoneCFiles,
   previewRevision,
   readPublishedModels,
   type BatchChange,
@@ -11,6 +12,7 @@ import {
   type ZoneCEntityDetail,
 } from '../lib/semanticsApi';
 import { AccessibleModal } from './AccessibleModal';
+import { TopicPreview } from './KnowledgeTopics';
 import ontology from './adp/ontology/air.ontology.yaml?raw';
 import model from './adp/semantic_models/air_order.semantic_model.yaml?raw';
 import mapping from './adp/mappings/air_order.mapping.yaml?raw';
@@ -91,9 +93,8 @@ export function PublishedModels({ projectId, onUnauthorized }: Props) {
               <summary className="cursor-pointer break-all text-sm">
                 {asset.display_name} · {asset.entity_ref}
               </summary>
-              <pre className="overflow-auto p-2 text-xs">
-                {JSON.stringify(asset.definition, null, 2)}
-              </pre>
+              {typeof asset.definition.markdown === 'string' ? <TopicPreview text={asset.definition.markdown} /> :
+                <pre className="overflow-auto p-2 text-xs">{JSON.stringify(asset.definition, null, 2)}</pre>}
             </details>
           ))}
         </>
@@ -205,12 +206,14 @@ function ScopePreview({ preview }: { preview: BatchPreview }) {
 }
 
 export function NativeEditor({
+  topicOnly,
   projectId,
   detail,
   knowledgeOnly,
   close,
   onUnauthorized,
 }: Props & {
+  topicOnly?: boolean;
   detail: ZoneCEntityDetail | null;
   knowledgeOnly: boolean;
   close: () => void;
@@ -225,13 +228,49 @@ export function NativeEditor({
             yaml_content: detail.source_file_yaml,
           },
         ]
-      : sample.slice(0, knowledgeOnly ? 1 : 3),
+      : topicOnly ? [{file_path:'knowledge/air/adp_flow.md',operation:'create',yaml_content:'# '}] : sample.slice(0, knowledgeOnly ? 1 : 3),
   );
   const [form, setForm] = useState(false);
   const [preview, setPreview] = useState<BatchPreview | null>(null);
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
   const [sent, setSent] = useState(false);
+  const [extraPath, setExtraPath] = useState('');
+  const isMovedTopic = !!detail?.file_path.endsWith('.md') && files.some((f) => f.operation === 'delete' && f.file_path === detail.file_path);
+  function moveTopic() {
+    if (!detail || !detail.file_path.endsWith('.md') || isMovedTopic) return;
+    const current = files[0];
+    setPreview(null);
+    setMessage('');
+    setFiles([
+      { file_path: detail.file_path, operation: 'delete' },
+      { file_path: detail.file_path, operation: 'create', yaml_content: current?.yaml_content ?? detail.source_file_yaml },
+      ...files.slice(1),
+    ]);
+  }
+  async function attachExistingFile() {
+    const target = extraPath.trim();
+    if (!target) return;
+    if (files.some((f) => f.file_path === target)) {
+      setMessage('该文件已在当前批次中');
+      return;
+    }
+    const { generation, signal } = guard.next();
+    setBusy(true);
+    setMessage('');
+    const res = await fetchZoneCFiles(projectId, { path: target }, signal);
+    if (!guard.isCurrent(generation)) return;
+    setBusy(false);
+    if (res.kind === 'unauthorized') onUnauthorized?.(res);
+    const content = res.data?.selected_file?.yaml_content;
+    if (!res.ok || typeof content !== 'string') {
+      setMessage(res.message || '未找到目标文件');
+      return;
+    }
+    setPreview(null);
+    setExtraPath('');
+    setFiles([...files, { file_path: target, operation: 'update', yaml_content: content }]);
+  }
   function update(i: number, patch: Partial<BatchChange>) {
     setFiles(files.map((f, j) => (i === j ? { ...f, ...patch } : f)));
     setPreview(null);
@@ -337,7 +376,7 @@ export function NativeEditor({
         <div className="flex flex-wrap gap-2">
           <button
             className={control}
-            disabled={busy || sent || form}
+            disabled={busy || sent || form || files.some(f => f.file_path.endsWith('.md'))}
             onClick={() => void validate(true)}
           >
             表单
@@ -349,52 +388,93 @@ export function NativeEditor({
           >
             YAML
           </button>
+          {!knowledgeOnly && !form && <button className={control} disabled={busy || sent} onClick={()=>{
+            setPreview(null);
+            setFiles([...files,{file_path:'knowledge/air/adp_flow.md',operation:'create',yaml_content:'# '}]);
+          }}>添加专题</button>}
+          {detail?.file_path.endsWith('.md') && !form && !isMovedTopic && (
+            <button className={control} disabled={busy || sent} onClick={moveTopic}>
+              移动/改键
+            </button>
+          )}
           <button className={control} disabled={busy || sent} onClick={() => void validate()}>
             预览校验
           </button>
         </div>
+        {!form && (
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              aria-label="关联已有文件路径"
+              className={control + ' min-w-[220px] flex-1'}
+              placeholder="输入已有引用文件路径（如 ontology/air.ontology.yaml）"
+              disabled={busy || sent}
+              value={extraPath}
+              onChange={(e) => setExtraPath(e.target.value)}
+            />
+            <button
+              type="button"
+              className={control}
+              disabled={busy || sent || !extraPath.trim()}
+              onClick={() => void attachExistingFile()}
+            >
+              添加已有文件
+            </button>
+          </div>
+        )}
         {preview && <ScopePreview preview={preview} />}
         <fieldset disabled={busy || sent} className="space-y-3">
           {files.map((file, i) => (
             <section key={i} className="space-y-2 rounded-xl border border-[var(--line)] p-3">
-              <input
-                className={input}
-                aria-label={'文件路径 ' + (i + 1)}
-                readOnly={!!detail}
-                value={file.file_path}
-                onChange={(e) => update(i, { file_path: e.target.value })}
-              />
-              {!form && (
-                <label className="block text-xs">
-                  导入 YAML · {i + 1}
-                  <input
-                    type="file"
-                    className="ml-2 max-w-full"
-                    accept=".yaml"
-                    onChange={(e) => {
-                      const selected = e.target.files?.[0];
-                      if (selected) importYaml(i, selected);
-                      e.target.value = '';
-                    }}
-                  />
-                </label>
-              )}
-              {form ? (
-                <div className="grid gap-2 md:grid-cols-2">
-                  <Fields
-                    value={file.structured_doc}
-                    path=""
-                    change={(v) => update(i, { structured_doc: v as Record<string, unknown> })}
-                  />
-                </div>
-              ) : (
-                <textarea
-                  className={input + ' font-mono'}
-                  aria-label={file.file_path}
-                  rows={10}
-                  value={file.yaml_content ?? ''}
-                  onChange={(e) => update(i, { yaml_content: e.target.value })}
+              <div className="flex items-center gap-2">
+                <input
+                  className={input}
+                  aria-label={'文件路径 ' + (i + 1)}
+                  readOnly={(!!detail && i===0) || form || file.operation === 'delete'}
+                  value={file.file_path}
+                  onChange={(e) => update(i, { file_path: e.target.value })}
                 />
+                <span className="shrink-0 font-mono text-xs text-[var(--muted)]">
+                  {file.operation}
+                </span>
+              </div>
+              {file.operation === 'delete' ? (
+                <p className="text-xs text-[var(--muted)]">将随本批原子删除旧路径</p>
+              ) : (
+                <>
+                  {!form && (
+                    <label className="block text-xs">
+                      导入 {file.file_path.endsWith('.md')?'Markdown':'YAML'} · {i + 1}
+                      <input
+                        type="file"
+                        className="ml-2 max-w-full"
+                        accept=".yaml,.md"
+                        onChange={(e) => {
+                          const selected = e.target.files?.[0];
+                          if (selected) importYaml(i, selected);
+                          e.target.value = '';
+                        }}
+                      />
+                    </label>
+                  )}
+                  {file.file_path.endsWith('.md') && <TopicPreview text={file.yaml_content ?? ''} />}
+                  {form ? (
+                    <div className="grid gap-2 md:grid-cols-2">
+                      <Fields
+                        value={file.structured_doc}
+                        path=""
+                        change={(v) => update(i, { structured_doc: v as Record<string, unknown> })}
+                      />
+                    </div>
+                  ) : (
+                    <textarea
+                      className={input + ' font-mono'}
+                      aria-label={file.file_path}
+                      rows={10}
+                      value={file.yaml_content ?? ''}
+                      onChange={(e) => update(i, { yaml_content: e.target.value })}
+                    />
+                  )}
+                </>
               )}
             </section>
           ))}

@@ -18,10 +18,10 @@ def join_blocks(session, project, inputs):
     current = proofs
     if project.git_head != inputs["c_commit"]:
         from semantica_agent.modules.semantics.ledger import _current_files, analyze
-        from semantica_agent.modules.semantics.validator import load_strict_yaml
+        from semantica_agent.modules.semantics.validator import load_zone_c
 
         docs = {
-            path: load_strict_yaml(row.yaml_content)
+            path: load_zone_c(path, row.yaml_content)
             for path, row in _current_files(session, project.project_id).items()
             if row.layer == "semantic"
         }

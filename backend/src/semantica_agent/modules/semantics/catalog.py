@@ -4,7 +4,7 @@ from math import ceil
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import Engine, select
 
 from semantica_agent.core.envelope import PaginatedData
@@ -19,8 +19,9 @@ from semantica_agent.modules.jobs.models import BackgroundJob
 
 from .mapping_types import MappingAsset, build_assets
 from .models import ZoneCCommit
+from .native import KnowledgeRef
 from .usecases import _require_zone_c_project, _resolve_git_adapter
-from .validator import load_strict_yaml, scenario_document_ids
+from .validator import load_zone_c, scenario_document_ids
 
 
 class ScenarioTarget(BaseModel):
@@ -46,6 +47,7 @@ class ScenarioGroup(BaseModel):
 
 
 class ScenarioDetail(BaseModel):
+    knowledge_refs: list[KnowledgeRef] = Field(default_factory=list)
     file_path: str
     ref: str
     display_name: str
@@ -141,6 +143,7 @@ def _detail(entry, assets, documents, warehouse):
         for g in entry.get("metric_groups", [])
     ]
     return ScenarioDetail(
+        knowledge_refs=entry.get("knowledge_refs", []),
         file_path=assets[entry["ref"]].file_path,
         ref=entry["ref"],
         display_name=entry["display_name"],
@@ -187,7 +190,7 @@ def browse(
                 raise _missing()
             raw = _resolve_git_adapter(engine, project, zone_c_git_root=git_root).read_tree(known)
         assets = build_assets(
-            {path: load_strict_yaml(text) for path, text in raw.items()}, include_yaml=False
+            {path: load_zone_c(path, text) for path, text in raw.items()}, include_yaml=False
         )
         entries = [
             v.payload
@@ -213,12 +216,16 @@ def browse(
             if target_ref:
                 if (
                     not target
-                    or target.kind not in {"metric", "pending_metric", "concept"}
+                    or target.kind not in {"metric", "pending_metric", "concept", "knowledge"}
                     or "deprecated" in target.payload
                 ):
                     continue
-                if target_ref not in entry.get("concept_refs", []) and not any(
-                    target_ref in group["metrics"] for group in entry.get("metric_groups", [])
+                if (
+                    target_ref not in {r["ref"] for r in entry.get("knowledge_refs", [])}
+                    and target_ref not in entry.get("concept_refs", [])
+                    and not any(
+                        target_ref in group["metrics"] for group in entry.get("metric_groups", [])
+                    )
                 ):
                     continue
             if (doc_id or version_id) and doc_id not in scenario_document_ids([entry]):

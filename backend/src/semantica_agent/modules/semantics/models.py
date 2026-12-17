@@ -9,7 +9,7 @@ from semantica_agent.db.base import Base
 
 
 class ZoneCFile(Base):
-    """Committed Zone C YAML file under a project's `c_zone/` repository."""
+    """Committed C file. yaml_content stores canonical YAML or exact Markdown by path."""
 
     __tablename__ = "zone_c_files"
     __table_args__ = (

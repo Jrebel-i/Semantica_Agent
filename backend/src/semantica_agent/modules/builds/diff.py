@@ -124,8 +124,14 @@ def _compare(session, project, previous, candidate):
     if previous["scope_hash"] != candidate["scope_hash"]:
         raise ValueError("Incomparable scopes")
     for view in (previous, candidate):
-        if view["project_id"] != project.project_id or bool(view["b_version"]) != (
-            project.project_type == "warehouse"
+        topic_only = (
+            (bool(view.get("topics")) or view.get("c_commit") not in (None, "empty_tree"))
+            and not view["evidence"]
+            and all(n["zone"] == "A" or n["kind"] == "knowledge" for n in view["graph"])
+        )
+        if view["project_id"] != project.project_id or (
+            bool(view["b_version"]) != (project.project_type == "warehouse")
+            and not (topic_only and project.project_type == "warehouse" and not view["b_version"])
         ):
             raise ValueError("Incomparable projects")
     _check_documents(session, previous, candidate)
@@ -150,7 +156,7 @@ def _compare(session, project, previous, candidate):
     affected = _walk(edges, changed)
     messages = _document_impact(previous, candidate, edges, sql_refs, affected, disabled)
     old, new = ({}, {})
-    if project.project_type == "warehouse":
+    if candidate["b_version"]:
         old, new = (tables(session, v) for v in (previous, candidate))
     unknown = set()
     physical_change = False

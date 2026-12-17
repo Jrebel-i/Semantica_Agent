@@ -26,10 +26,11 @@ import {
 } from '../lib/semanticsApi';
 import { MappingLedgerPanel, mappingStatuses } from './MappingLedgerPanel';
 import { ZoneCOssieExport } from './ZoneCOssieExport';
+import { TopicPreview } from './KnowledgeTopics';
 import { NativeEditor, PublishedModels } from './NativeModels';
 import { RequestStateView } from './RequestStateView';
 
-type ZoneCTab = 'scenarios' | 'rules' | 'segments' | 'concepts' | 'metrics' | 'mapping' | 'contracts';
+type ZoneCTab = 'knowledge' | 'scenarios' | 'rules' | 'segments' | 'concepts' | 'metrics' | 'mapping' | 'contracts';
 
 interface ZoneCSemanticsPanelProps {
   project: ProjectItem;
@@ -54,7 +55,7 @@ function ProjectSemantics({
   const initialTab = useMemo<ZoneCTab>(() => {
     const qp = searchParams.get('tab');
     if (!isKnowledgeOnly && searchParams.has('commit_sha') && searchParams.has('entity_ref')) return 'mapping';
-    if (qp === 'scenarios') return qp;
+    if (qp === 'scenarios' || qp === 'knowledge') return qp;
     if (qp === 'rules' || (qp === 'segments' && !isKnowledgeOnly) || qp === 'concepts' || qp === 'metrics' || qp === 'contracts') {
       return qp;
     }
@@ -143,7 +144,7 @@ function ProjectSemantics({
     setEntitiesError(null);
 
     const entityKind =
-      activeTab === 'rules' ? 'rule' : activeTab === 'segments' ? 'segment' : activeTab === 'concepts' ? 'concept' : activeTab === 'metrics' ? 'metric' : undefined;
+      activeTab === 'knowledge' ? 'knowledge' : activeTab === 'rules' ? 'rule' : activeTab === 'segments' ? 'segment' : activeTab === 'concepts' ? 'concept' : activeTab === 'metrics' ? 'metric' : undefined;
     const res = await fetchZoneCEntities(
       projectId,
       {
@@ -238,7 +239,7 @@ function ProjectSemantics({
     if (listScrollRef.current) {
       savedScrollTopRef.current = listScrollRef.current.scrollTop;
     }
-    const targetTab: ZoneCTab = ref.startsWith('rule:') ? 'rules' : ref.startsWith('segment:') ? 'segments' : ref.startsWith('metric:')
+    const targetTab: ZoneCTab = ref.startsWith('knowledge:') ? 'knowledge' : ref.startsWith('rule:') ? 'rules' : ref.startsWith('segment:') ? 'segments' : ref.startsWith('metric:')
       ? 'metrics'
       : ref.startsWith('concept:')
         ? 'concepts'
@@ -290,7 +291,7 @@ function ProjectSemantics({
   const mappingRef = searchParams.get('entity_ref');
   const draftsList = filesData?.drafts ?? [];
   const openDependency = (ref: string) => {
-    if (isKnowledgeOnly || !selectedEntity?.tree_commit_sha) return handleSelectEntity(ref);
+    if (ref.startsWith('knowledge:') || selectedEntity?.entity_kind==='knowledge' || isKnowledgeOnly || !selectedEntity?.tree_commit_sha) return handleSelectEntity(ref);
     syncQuery({
       tab: 'mapping', entity_ref: ref, commit_sha: selectedEntity.tree_commit_sha,
       batch_id: selectedEntity.batch_id ?? null,
@@ -344,6 +345,7 @@ function ProjectSemantics({
         {(
           [
             { id: 'concepts', label: '概念 (Ontology)' },
+            ...(!isKnowledgeOnly ? [{ id: 'knowledge' as const, label: '知识专题' }] : []),
             { id: 'rules', label: '业务规则' },
             ...(!isKnowledgeOnly ? [{ id: 'segments' as const, label: '筛选切片' }] : []),
             { id: 'metrics', label: '指标 (Semantic Model)' },
@@ -718,6 +720,7 @@ function ProjectSemantics({
                     </button>
                   </div>
 
+                  {selectedEntity.entity_kind==='knowledge' && <TopicPreview text={selectedEntity.source_file_yaml} />}
                   <p className="text-[13px] leading-relaxed">{selectedEntity.description}</p>
                   {selectedEntity.tree_commit_sha && ['concept', 'metric','pending_metric'].includes(selectedEntity.entity_kind) && (
                     <ScenarioReverse key={selectedEntity.entity_ref} projectId={projectId} warehouse={!isKnowledgeOnly}
@@ -848,7 +851,7 @@ function ProjectSemantics({
                         C · {selectedEntity.tree_commit_sha.slice(0, 10)}
                         {!isKnowledgeOnly && selectedEntity.batch_id && '　B1 · ' + selectedEntity.batch_id}
                       </p>
-                      {!isKnowledgeOnly && !selectedEntity.sql_eligible && (
+                      {!isKnowledgeOnly && selectedEntity.entity_kind!=='knowledge' && !selectedEntity.sql_eligible && (
                         <p>{mappingStatuses[selectedEntity.binding_status]} · 不可用于自动生成 SQL</p>
                       )}
                       {selectedEntity.physical_issues?.map((issue, i) => <p key={i}>{issue}</p>)}
@@ -896,7 +899,7 @@ function ProjectSemantics({
                     <div>
                       <div className="mb-1 flex items-center gap-1.5 font-semibold">
                         <Code2 className="h-3.5 w-3.5 text-[var(--accent)]" />
-                        <span>规范化 YAML 原文</span>
+                        <span>{selectedEntity.entity_kind==='knowledge'?'Markdown 原文':'规范化 YAML 原文'}</span>
                       </div>
                       <pre className="max-h-56 overflow-auto rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3 font-mono text-[12px]">
                         {selectedEntity.yaml_content}
@@ -919,7 +922,7 @@ function ProjectSemantics({
         </div>
       )}
 
-      {editor && !isArchived && <NativeEditor projectId={projectId} detail={editor.detail}
+      {editor && !isArchived && <NativeEditor projectId={projectId} detail={editor.detail} topicOnly={activeTab==='knowledge'}
         knowledgeOnly={isKnowledgeOnly} onUnauthorized={onUnauthorized} close={() => setEditor(null)} />}
     </div>
   );

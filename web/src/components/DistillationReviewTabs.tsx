@@ -492,11 +492,12 @@ export function FilesDiffTab({
               editMode === 'yaml' ? 'bg-[var(--tint)] font-semibold' : ''
             }`}
           >
-            YAML 视图
+            {activeFile?.layer==='knowledge'?'Markdown 视图':'YAML 视图'}
           </button>
           <button
             type="button"
             data-testid="btn-mode-form"
+            disabled={activeFile?.layer==='knowledge'}
             onClick={() => onChangeEditMode('form')}
             className={`rounded-md px-2 py-1 ${
               editMode === 'form' ? 'bg-[var(--tint)] font-semibold' : ''
@@ -517,7 +518,7 @@ export function FilesDiffTab({
             <span>content_sha={activeFile.content_sha256.slice(0, 12)}…</span>
           </div>
 
-          {editMode === 'yaml' ? (
+          {editMode === 'yaml' || activeFile.layer==='knowledge' ? (
             <textarea
               data-testid="textarea-distill-yaml"
               rows={9}

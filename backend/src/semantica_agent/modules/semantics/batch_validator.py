@@ -12,6 +12,7 @@ from semantica_agent.modules.semantics.validator import (
     DocumentResolver,
     StrictYamlError,
     load_strict_yaml,
+    load_zone_c,
     render_canonical_yaml,
     validate_zone_c_path,
 )
@@ -179,7 +180,11 @@ def needs_b_snapshot(summary):
 def matches_review(frozen, current):
     # Files outside the closure are validated, but not part of the approval.
     def scope(summary):
-        return {k: v for k, v in summary.items() if k != "unedited_checked_files"}
+        return {
+            k: v
+            for k, v in summary.items()
+            if k not in {"unedited_checked_files", "topic_evidence"}
+        }
 
     return bool(frozen.get("review_dependencies")) and scope(frozen) == scope(current)
 
@@ -338,6 +343,22 @@ def validate_zone_c_batch_overlay(
         seen_paths.add(norm_path)
 
         op = item.operation
+        if (
+            op == "delete"
+            and norm_path.endswith(".md")
+            and norm_path in baseline_files
+            and item.yaml_content in (None, "")
+            and item.structured_doc is None
+        ):
+            parsed_entries.append((norm_path, op, {}))
+            continue
+        if norm_path.endswith(".md") and item.structured_doc is not None:
+            issues.append(
+                BatchValidationIssue(
+                    norm_path, "$", "SEMANTIC_INVALID_MARKDOWN", "专题仅接受原始 Markdown"
+                )
+            )
+            continue
         if op not in {"create", "update"}:
             issues.append(
                 BatchValidationIssue(
@@ -387,7 +408,7 @@ def validate_zone_c_batch_overlay(
         yaml_doc: dict[str, Any] | None = None
         if item.yaml_content is not None:
             try:
-                yaml_doc = load_strict_yaml(item.yaml_content)
+                yaml_doc = load_zone_c(norm_path, item.yaml_content)
             except StrictYamlError as exc:
                 issues.append(
                     BatchValidationIssue(
@@ -422,6 +443,9 @@ def validate_zone_c_batch_overlay(
         path: rec.structured_doc for path, rec in baseline_files.items()
     }
     overlaid_docs.update(incoming_docs)
+    for path, op, _ in parsed_entries:
+        if op == "delete":
+            del overlaid_docs[path]
     for path in overlaid_docs:
         validate_zone_c_path(path)
     pending = [] if allow_pending_expansions else None
@@ -445,7 +469,9 @@ def validate_zone_c_batch_overlay(
         baseline_rec = baseline_files.get(norm_path)
         old_yaml = baseline_rec.yaml_content if baseline_rec else ""
         base_commit = baseline_rec.commit_sha if baseline_rec else None
-        canonical_yaml = render_canonical_yaml(doc)
+        canonical_yaml = (
+            doc.get("markdown", "") if norm_path.endswith(".md") else render_canonical_yaml(doc)
+        )
         content_sha = hashlib.sha256(canonical_yaml.encode("utf-8")).hexdigest()
         diff_text = (
             "".join(

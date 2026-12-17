@@ -6032,6 +6032,54 @@
         "title": "ApiEnvelope[list[ScanReport]]",
         "type": "object"
       },
+      "ApiEnvelope_list_TopicComparison__": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/TopicComparison"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Data"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[list[TopicComparison]]",
+        "type": "object"
+      },
       "AttachmentItem": {
         "properties": {
           "attachment_id": {
@@ -8359,6 +8407,13 @@
             "title": "Title",
             "type": "string"
           },
+          "topic_bindings": {
+            "items": {
+              "$ref": "#/components/schemas/TopicBinding"
+            },
+            "title": "Topic Bindings",
+            "type": "array"
+          },
           "unassigned_metric": {
             "anyOf": [
               {
@@ -9033,6 +9088,21 @@
             "default": "",
             "title": "Comment",
             "type": "string"
+          },
+          "disclosure": {
+            "anyOf": [
+              {
+                "enum": [
+                  "confirmed",
+                  "cannot_redact"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Disclosure"
           },
           "expected_evidence_sha256": {
             "anyOf": [
@@ -13058,6 +13128,31 @@
         "title": "JobItem",
         "type": "object"
       },
+      "KnowledgeRef": {
+        "additionalProperties": false,
+        "properties": {
+          "purpose": {
+            "enum": [
+              "background",
+              "explanation"
+            ],
+            "title": "Purpose",
+            "type": "string"
+          },
+          "ref": {
+            "maxLength": 192,
+            "pattern": "^knowledge:[a-z][a-z0-9]*(?:_[a-z0-9]+)*__[a-z][a-z0-9]*(?:_[a-z0-9]+)*$",
+            "title": "Ref",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ref",
+          "purpose"
+        ],
+        "title": "KnowledgeRef",
+        "type": "object"
+      },
       "LogoutData": {
         "description": "Response payload for POST /api/v1/auth/logout.",
         "properties": {
@@ -14675,6 +14770,13 @@
               }
             ],
             "title": "Title"
+          },
+          "topic_bindings": {
+            "items": {
+              "$ref": "#/components/schemas/TopicBinding"
+            },
+            "title": "Topic Bindings",
+            "type": "array"
           }
         },
         "required": [
@@ -14708,6 +14810,13 @@
             "pattern": "\\S",
             "title": "Display Name",
             "type": "string"
+          },
+          "knowledge_refs": {
+            "items": {
+              "$ref": "#/components/schemas/KnowledgeRef"
+            },
+            "title": "Knowledge Refs",
+            "type": "array"
           },
           "pending_reason": {
             "minLength": 1,
@@ -17019,6 +17128,21 @@
             "title": "Comment",
             "type": "string"
           },
+          "disclosure": {
+            "anyOf": [
+              {
+                "enum": [
+                  "confirmed",
+                  "cannot_redact"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Disclosure"
+          },
           "expected_evidence_sha256": {
             "pattern": "^[0-9a-f]{64}$",
             "title": "Expected Evidence Sha256",
@@ -17817,6 +17941,13 @@
               "$ref": "#/components/schemas/ScenarioGroup"
             },
             "title": "Groups",
+            "type": "array"
+          },
+          "knowledge_refs": {
+            "items": {
+              "$ref": "#/components/schemas/KnowledgeRef"
+            },
+            "title": "Knowledge Refs",
             "type": "array"
           },
           "metric_count": {
@@ -19050,6 +19181,66 @@
         "title": "SnapshotHistory",
         "type": "object"
       },
+      "SourceExcerpt": {
+        "additionalProperties": false,
+        "properties": {
+          "content_sha256": {
+            "title": "Content Sha256",
+            "type": "string"
+          },
+          "doc_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Doc Id",
+            "type": "string"
+          },
+          "end_line": {
+            "minimum": 1.0,
+            "title": "End Line",
+            "type": "integer"
+          },
+          "excerpt": {
+            "title": "Excerpt",
+            "type": "string"
+          },
+          "parser_version": {
+            "title": "Parser Version",
+            "type": "string"
+          },
+          "section_id": {
+            "title": "Section Id",
+            "type": "string"
+          },
+          "snapshot_sha256": {
+            "title": "Snapshot Sha256",
+            "type": "string"
+          },
+          "start_line": {
+            "minimum": 1.0,
+            "title": "Start Line",
+            "type": "integer"
+          },
+          "version_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Version Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "doc_id",
+          "version_id",
+          "start_line",
+          "end_line",
+          "parser_version",
+          "section_id",
+          "content_sha256",
+          "snapshot_sha256",
+          "excerpt"
+        ],
+        "title": "SourceExcerpt",
+        "type": "object"
+      },
       "SourceReview": {
         "properties": {
           "evidence_refs": {
@@ -19082,6 +19273,41 @@
           "terms"
         ],
         "title": "SourceReview",
+        "type": "object"
+      },
+      "SourceSpan": {
+        "additionalProperties": false,
+        "properties": {
+          "doc_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Doc Id",
+            "type": "string"
+          },
+          "end_line": {
+            "minimum": 1.0,
+            "title": "End Line",
+            "type": "integer"
+          },
+          "start_line": {
+            "minimum": 1.0,
+            "title": "Start Line",
+            "type": "integer"
+          },
+          "version_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Version Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "doc_id",
+          "version_id",
+          "start_line",
+          "end_line"
+        ],
+        "title": "SourceSpan",
         "type": "object"
       },
       "Start": {
@@ -20043,6 +20269,98 @@
           "status"
         ],
         "title": "TicketReceipt",
+        "type": "object"
+      },
+      "TopicBinding": {
+        "additionalProperties": false,
+        "properties": {
+          "content_sha256": {
+            "title": "Content Sha256",
+            "type": "string"
+          },
+          "knowledge_ref": {
+            "title": "Knowledge Ref",
+            "type": "string"
+          },
+          "section_anchor": {
+            "title": "Section Anchor",
+            "type": "string"
+          },
+          "source_evidence_refs": {
+            "items": {
+              "$ref": "#/components/schemas/SourceSpan"
+            },
+            "minItems": 1,
+            "title": "Source Evidence Refs",
+            "type": "array"
+          }
+        },
+        "required": [
+          "knowledge_ref",
+          "section_anchor",
+          "content_sha256",
+          "source_evidence_refs"
+        ],
+        "title": "TopicBinding",
+        "type": "object"
+      },
+      "TopicComparison": {
+        "properties": {
+          "content_sha256": {
+            "title": "Content Sha256",
+            "type": "string"
+          },
+          "end_line": {
+            "title": "End Line",
+            "type": "integer"
+          },
+          "heading_path": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Heading Path",
+            "type": "array"
+          },
+          "knowledge_ref": {
+            "title": "Knowledge Ref",
+            "type": "string"
+          },
+          "needs_rebind": {
+            "title": "Needs Rebind",
+            "type": "boolean"
+          },
+          "review_revision": {
+            "title": "Review Revision",
+            "type": "integer"
+          },
+          "section_anchor": {
+            "title": "Section Anchor",
+            "type": "string"
+          },
+          "source_evidence_refs": {
+            "items": {
+              "$ref": "#/components/schemas/SourceExcerpt"
+            },
+            "title": "Source Evidence Refs",
+            "type": "array"
+          },
+          "start_line": {
+            "title": "Start Line",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "knowledge_ref",
+          "section_anchor",
+          "heading_path",
+          "content_sha256",
+          "start_line",
+          "end_line",
+          "source_evidence_refs",
+          "review_revision",
+          "needs_rebind"
+        ],
+        "title": "TopicComparison",
         "type": "object"
       },
       "TriggerDtbPullInput": {
@@ -29431,6 +29749,66 @@
           }
         },
         "summary": "Get Distillation Queue Item Revision",
+        "tags": [
+          "distillation"
+        ]
+      }
+    },
+    "/api/v1/distillation/{project_id}/items/{proposal_id}/revisions/{revision}/topic-sources": {
+      "get": {
+        "operationId": "topic_sources_api_v1_distillation__project_id__items__proposal_id__revisions__revision__topic_sources_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "proposal_id",
+            "required": true,
+            "schema": {
+              "title": "Proposal Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "revision",
+            "required": true,
+            "schema": {
+              "title": "Revision",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_list_TopicComparison__"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Topic Sources",
         "tags": [
           "distillation"
         ]
