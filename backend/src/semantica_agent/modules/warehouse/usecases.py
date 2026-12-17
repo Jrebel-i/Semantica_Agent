@@ -2776,3 +2776,54 @@ def migration_columns(session, settings, project_id, tables, words):
                 and col["column_name"] in words
             ):
                 yield table, col["column_name"], batch.batch_id
+
+
+def migration_lineage(session, settings, project_id, facts):
+    """Expose only resolved, current-scope column dependencies. Never include SQL."""
+    columns = [f for f in facts if f["reason"] == "column_exists"]
+    if not columns:
+        return []
+    cfg = session.get(DtbPullConfig, project_id)
+    if not cfg or not cfg.include_lineage or not _scope(cfg, settings)[1]:
+        return []
+    batch = _resolve_target_succeeded_batch(session, project_id, None)
+    if not batch or any(f["batch"] != batch.batch_id for f in columns):
+        return []
+    edge = ZoneBLineageEdge
+    stmt = (
+        select(edge.target_table_fqn, edge.target_column, edge.source_table_fqn, edge.source_column)
+        .where(
+            edge.project_id == project_id,
+            edge.batch_id == batch.batch_id,
+            edge.edge_level == "column",
+            edge.parse_status == "parsed",
+            edge.source_resolution_status == "resolved",
+            edge.target_resolution_status == "resolved",
+            edge.resolution_warning.is_(None),
+            edge.target_column.in_({f["column"] for f in columns}),
+            edge.source_column.is_not(None),
+            edge.source_table_fqn.is_not(None),
+            edge.target_table_fqn.is_not(None),
+        )
+        .distinct()
+        .order_by(
+            edge.target_table_fqn, edge.target_column, edge.source_table_fqn, edge.source_column
+        )
+    )
+    results = []
+    for target, column, source, upstream in session.execute(stmt):
+        for fact in columns:
+            if column == fact["column"] and (
+                target == fact["table"] or target.endswith("." + fact["table"])
+            ):
+                results.append(
+                    dict(
+                        line=fact["line"],
+                        target=f"{target}.{column}",
+                        source=f"{source}.{upstream}",
+                    )
+                )
+                break
+        if len(results) >= 12:
+            break
+    return results

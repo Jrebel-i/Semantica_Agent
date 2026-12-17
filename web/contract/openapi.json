@@ -21492,6 +21492,14 @@
             "title": "Requires Human Review",
             "type": "boolean"
           },
+          "review_notices": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Review Notices",
+            "type": "array"
+          },
           "sections": {
             "items": {
               "$ref": "#/components/schemas/DocumentSectionItem"

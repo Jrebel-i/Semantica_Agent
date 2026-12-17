@@ -656,6 +656,23 @@ def test_zone_b_lineage_graph_api_hops_cycles_ambiguity_conflict_and_rbac(
         check_eng = create_db_engine(settings.database_url)
         try:
             with create_session_factory(check_eng)() as session:
+                from semantica_agent.modules.warehouse.usecases import migration_lineage
+
+                facts = [
+                    dict(
+                        reason="column_exists",
+                        table="hive.air_dw.orders",
+                        column="net_amt",
+                        line=8,
+                        batch=batch_id,
+                    )
+                ]
+                deps = migration_lineage(session, settings, "proj_dw", facts)
+                assert any(row["source"] == "hive.air_ods.raw_orders.raw_amt" for row in deps)
+                assert not migration_lineage(
+                    session, settings, "proj_dw", [dict(facts[0], batch="stale")]
+                )
+                assert not migration_lineage(session, settings, "another", facts)
                 persisted_tasks = list(
                     session.scalars(
                         select(ZoneBTaskSnapshot).where(

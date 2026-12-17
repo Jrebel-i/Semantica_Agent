@@ -52,7 +52,7 @@ from semantica_agent.modules.jobs.usecases import SubmitJobInput, submit_job_in_
 from semantica_agent.modules.operations.models import PlatformModelConfig
 from semantica_agent.modules.projects.models import Project
 
-from . import batches, references, review, snapshots
+from . import batches, notices, references, review, snapshots
 from .checkpoints import Checkpoints, Superseded
 
 MigrationStatus = Literal["synced", "migrating", "verify_warning", "pending", "failed"]
@@ -290,6 +290,7 @@ class ZoneADocumentDetailData(BaseModel):
     latest_task: ZoneAMigrationTaskItem | None = None
     structured_candidates: list[dict[str, Any]] = Field(default_factory=list)
     verification_diffs: list[dict[str, Any]] = Field(default_factory=list)
+    review_notices: list[dict[str, Any]] = Field(default_factory=list)
     pending_verification_items: list[dict[str, Any]] = Field(default_factory=list)
     mentions: list[ZoneAConceptMentionItem] = Field(default_factory=list)
     requires_human_review: bool = True
@@ -1097,6 +1098,7 @@ def get_zone_a_document_detail(
         parser_warnings=parser_warnings if isinstance(parser_warnings, list) else [],
         latest_task=_serialize_task(version_task) if version_task is not None else None,
         structured_candidates=candidates_list if isinstance(candidates_list, list) else [],
+        review_notices=ver_payload.get("review_notices", []),
         verification_diffs=review.feedback(diffs_list),
         pending_verification_items=review.feedback(pending_list, pending=True)
         if isinstance(pending_list, list)
@@ -1564,6 +1566,13 @@ def execute_zone_a_migration_task(
         raw_lines = _safe_json_obj(version.lines_json, [])
         raw_sections = _safe_json_obj(version.sections_json, None)
         facts = references.checks(session, settings, doc, project_type, raw_lines)
+        lineage = []
+        if project_type == "warehouse":
+            from ..warehouse.usecases import migration_lineage
+
+            lineage = migration_lineage(session, settings, project_id, facts)
+        notes = notices.collect(raw_lines, facts, lineage)
+        linked = notices.excerpts(session, project_id, raw_lines, facts, notes)
         parser_warnings = _safe_json_obj(version.parser_warnings_json, None)
         model_cfg = session.get(PlatformModelConfig, "default")
         base_url = (model_cfg.base_url if model_cfg else "").strip()
@@ -1643,6 +1652,8 @@ def execute_zone_a_migration_task(
                 stage="plan", code="SOURCE_INCOMPLETE", message="原文和行索引不符"
             )
         source["reference_checks"] = facts
+        source["review_notices"] = notes
+        source["linked_excerpts"] = linked
         models, plan, recover = batches.migration_plan(
             settings,
             (gen_model, ver_model),
@@ -1794,6 +1805,7 @@ def execute_zone_a_migration_task(
             session.commit()
             return _serialize_task(row)
 
+    notices.guard(raw_verify, source.get("review_notices", []))
     audited = audit_dual_model_outputs(
         project_id=project_id,
         project_type=project_type,
@@ -1808,6 +1820,12 @@ def execute_zone_a_migration_task(
         generated_payload=generated_payload,
         verification_payload=raw_verify,
     )
+    if source.get("linked_excerpts"):
+        audited["linked_ranges"] = [
+            {k: v for k, v in i.items() if k != "text"} for i in source["linked_excerpts"]
+        ]
+    if source.get("review_notices"):
+        audited["review_notices"] = source["review_notices"]
     if source.get("reference_checks"):
         # Retain version and batch identifiers for the numbered answers in raw receipts.
         audited["reference_checks"] = source["reference_checks"]

@@ -1129,6 +1129,25 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
                     <div className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1.5 text-[11px]">
                       双模型一致仍须人工审校，候选与提及只作证据，不直接写入 C 区。
                     </div>
+                    {(docDetail.review_notices ?? []).length > 0 && (
+                      <section className="space-y-2 rounded-lg border border-[var(--line)] p-2.5">
+                        <h4 className="font-semibold">核验提示（不阻断候选提取）</h4>
+                        {(docDetail.review_notices ?? []).map((note, index) => (
+                          <div key={index} className="flex items-center justify-between gap-2">
+                            <span className="break-all">{String(note.message ?? '')}</span>
+                            {typeof note.start_line === 'number' && (
+                              <button
+                                type="button"
+                                className="shrink-0 rounded border border-[var(--line)] px-2 py-0.5 text-[11px]"
+                                onClick={() => handleJumpToLines(Number(note.start_line), Number(note.start_line))}
+                              >
+                                定位原文 L{note.start_line}
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                      </section>
+                    )}
                     {(docDetail.pending_verification_items ?? []).length > 0 && (
                       <div className="space-y-1 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5">
                         <div className="font-semibold text-amber-900 dark:text-amber-200">

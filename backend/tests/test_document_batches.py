@@ -1211,3 +1211,90 @@ def test_cross_document_preview_only_marks_exact_extension(kb):
     assert checks[0]["extension_line"] == 2
     assert checks[1]["marker"] == "<period>"
     assert "减去预留量" not in str(checks)
+
+
+@pytest.mark.parametrize("mode", ["navigation", "conflict", "misclassified", "independent"])
+def test_preview_notices_keep_business_conflicts_blocking(kb, mode):
+    client, settings = kb
+    _migration_limits(settings)
+    stage(client, "库存可用量扣减冻结数量及在途占用", filename="stock.md")
+
+    class Preview(Batches):
+        def generate_structured_candidates(self, **kwargs):
+            gen = super().generate_structured_candidates(**kwargs)
+            if mode == "misclassified":
+                for field in ("mentions", "candidates"):
+                    gen[field][0].update(
+                        start_line=4, end_line=4, section_id=kwargs["lines"][3]["section_id"]
+                    )
+            if mode == "conflict":
+                gen["pending_verification_items"] = [
+                    dict(reason="冻结库存口径冲突", start_line=4, end_line=4, severity="info")
+                ]
+            return gen
+
+    client.app.state.zone_a_migration_client = Preview()
+    heading = "核算规则" if mode == "independent" else "导航目录"
+    task = stage(client, f"\n## {heading}\n| [库存](stock.md) | 库存可用量扣减冻结数量… |")
+    detail = client.get(f"{ZONE}/documents/{task['doc_id']}").json()["data"]
+    notices = detail.get("review_notices", [])
+    if mode == "independent":
+        assert not any(x["code"] == "NAVIGATION_PREVIEW" for x in notices)
+        return
+    assert any(x["code"] == "NAVIGATION_PREVIEW" and x["start_line"] == 4 for x in notices)
+    if mode == "navigation":
+        assert task["stage"] == "staged_candidate"
+    else:
+        assert task["stage"] == "verify_warning"
+        if mode == "conflict":
+            assert detail["pending_verification_items"][0]["reason"] == "冻结库存口径冲突"
+
+
+def test_review_front_matter_is_not_an_effective_date(kb):
+    client, _ = kb
+    md = '---\nstatus: reviewing\nreview_due: ""\n---\n# 采购\n税率按下单日确定。'
+    item = client.post(
+        ZONE + "/documents", files=[("files", ("tax.md", md.encode(), "text/markdown"))]
+    ).json()["data"]["items"][0]
+    client.app.state.zone_a_migration_client = Batches()
+    task = client.post(f"{ZONE}/migration-tasks/{item['task_id']}/run").json()["data"]
+    detail = client.get(f"{ZONE}/documents/{task['doc_id']}").json()["data"]
+    assert any(
+        i["code"] == "DOCUMENT_REVIEW" and i["start_line"] == 2
+        for i in detail.get("review_notices", [])
+    )
+    assert task["stage"] == "staged_candidate"
+
+
+def test_linked_excerpt_is_untrusted_context_never_an_independent_definition(kb):
+    client, settings = kb
+    _migration_limits(settings)
+    target = stage(
+        client,
+        "\n## 请假审批\n审批记录使用工作日。\n## 年度结算\n匿名无关段落。",
+        filename="leave.md",
+    )
+    fake = client.app.state.zone_a_migration_client = Batches()
+    stage(client, "\n按[请假细则](leave.md)中的请假审批要求确认。")
+    for call in [fake.generate_calls[0], fake.verify_calls[0]]:
+        excerpts = call.get("linked_excerpts", [])
+        assert excerpts and excerpts[0]["version"] == target["version_id"]
+        assert "审批记录使用工作日" in str(excerpts)
+        assert "匿名无关段落" not in str(excerpts)
+        assert "审批记录使用工作日" not in str(call["review_guidance"])
+        assert "审批记录使用工作日" not in str(call["lines"])
+
+
+def test_separate_references_keep_both_relevant_sections_in_same_document(kb):
+    client, settings = kb
+    _migration_limits(settings)
+    stage(
+        client,
+        "\n## 领用流程\n工单登记。\n## 返库流程\n按批号登记。\n## 无关主题\n忽略本段。",
+        filename="stock.md",
+    )
+    fake = client.app.state.zone_a_migration_client = Batches()
+    stage(client, "\n领用流程参考[库存](stock.md)。\n返库流程参考[库存](stock.md)。")
+    excerpts = fake.verify_calls[0].get("linked_excerpts", [])
+    assert [(r["line"], r["start_line"]) for r in excerpts] == [(3, 3), (4, 5)]
+    assert "忽略本段" not in str(excerpts)

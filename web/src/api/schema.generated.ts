@@ -10338,6 +10338,10 @@ export interface components {
              * @default true
              */
             requires_human_review: boolean;
+            /** Review Notices */
+            review_notices?: {
+                [key: string]: unknown;
+            }[];
             /** Sections */
             sections: components["schemas"]["DocumentSectionItem"][];
             /** Structured Candidates */

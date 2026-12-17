@@ -11,7 +11,7 @@ from typing import Any
 
 from semantica_agent.request_budget import BudgetError, ModelBudget
 
-from . import legacy_review, references
+from . import legacy_review, notices, references
 from .migrator import (
     ANCHOR_RULE,
     COMPACT_RULE,
@@ -64,11 +64,19 @@ class Piece:
 
     def payload(self, source: Record) -> Record:
         result = dict(**source, lines=self.lines, context=self.context)
-        if "reference_checks" in source:
+        if "reference_checks" in source or "review_notices" in source:
             whole = {r["line_no"] for r in self.lines if r.get("start_offset") is None}
             result["reference_checks"] = [
-                f for f in source["reference_checks"] if f["line"] in whole
+                f for f in source.get("reference_checks", []) if f["line"] in whole
             ]
+            if "linked_excerpts" in source:
+                result["linked_excerpts"] = [
+                    r for r in source["linked_excerpts"] if r["line"] in whole
+                ]
+            if "review_notices" in source:
+                result["review_notices"] = [
+                    n for n in source["review_notices"] if n["start_line"] in whole
+                ]
         return result
 
 
@@ -514,6 +522,8 @@ def migration_plan(
     """Prefer deployment-specific migration limits, preserving exact old receipts."""
     source = source.copy()
     facts = source.pop("reference_checks", [])
+    notes = source.pop("review_notices", [])
+    linked = source.pop("linked_excerpts", [])
     baseline = settings.platform_model_budgets
     overrides = settings.zone_a_model_budgets
     args = (source, lines, sections, parser, content_hash, endpoint)
@@ -566,15 +576,35 @@ def migration_plan(
             )
     # Keep compact prompts usable on constrained deployments.
     if all(m.budget.window - m.budget.output - m.budget.margin >= 8192 for m in models):
-        if frozen or not facts:
+        if frozen or not (facts or notes):
             profiles.append(guided)
-        if facts:
+        if not all(m.budget.window - m.budget.output - m.budget.margin >= 32000 for m in models):
+            linked = []
+        if facts and (frozen or not (notes or linked)):
             profiles.append(
                 dict(
                     guided,
                     reference_checks=facts,
                     review_guidance={
                         k: v + references.RULE for k, v in guided["review_guidance"].items()
+                    },
+                )
+            )
+        if notes or linked:
+            extra = (
+                notices.CONTEXT_RULE
+                if linked or any(n["code"] != "NAVIGATION_PREVIEW" for n in notes)
+                else ""
+            )
+            profiles.append(
+                dict(
+                    guided,
+                    reference_checks=facts,
+                    review_notices=notes,
+                    **({"linked_excerpts": linked} if linked else {}),
+                    review_guidance={
+                        k: v + references.RULE + notices.RULE + extra
+                        for k, v in guided["review_guidance"].items()
                     },
                 )
             )

@@ -168,6 +168,7 @@ describe('ZoneAMigrationFlow', () => {
               ]
             : [],
         pending_verification_items: [],
+        review_notices: [{ code: 'NAVIGATION_PREVIEW', start_line: 2, message: '已定位详情文档' }],
         mentions: [
           {
             mention_id: 'men_1',
@@ -297,6 +298,7 @@ describe('ZoneAMigrationFlow', () => {
         await user.click(screen.getByRole('button', { name: /表头 L1/ }));
         await waitFor(() => expect(screen.getByTestId('doc-line-1')).toHaveAttribute('data-highlighted', 'true'));
         await user.click(screen.getByTestId('tab-doc-candidates'));
+        expect(screen.getByText('已定位详情文档')).toBeVisible();
         await user.click(screen.getByTestId('btn-jump-mention-men_1'));
         await waitFor(() => expect(screen.getByTestId('doc-line-3').querySelector('mark')).toHaveTextContent('测试单'));
         // Toggle `已废弃` independently from `verify_warning`
