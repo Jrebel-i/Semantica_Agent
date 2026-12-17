@@ -15,6 +15,7 @@ from .migrator import (
     ANCHOR_RULE,
     COMPACT_RULE,
     PROMPTS,
+    SOURCE_RULE,
     VERIFY_RULE,
     DualModelCallError,
     serialize_request,
@@ -80,6 +81,15 @@ def plan_digest(
         endpoint,
         [(model.name, model.budget.model_dump(exclude={"target_input"})) for model in models],
     ]
+    # Preserve existing digests. For new options bind the exact effective instructions
+    # and request flags, including the stage-specific base prompt.
+    if (
+        source.get("anchor_rule") == SOURCE_RULE
+        or "disable_thinking_models" in source
+        or "max_batch_bytes" in source
+    ):
+        for stage, model in zip(("generate", "verify"), models, strict=True):
+            identity.append(serialize_request(stage, model.name, model.budget, **source).decode())
     state = hashlib.sha256(json.dumps(identity, sort_keys=True).encode())
     for piece in pieces:
         state.update(json.dumps(piece.payload({}), sort_keys=True, ensure_ascii=False).encode())
@@ -161,6 +171,13 @@ def plan(
         )
 
     def check(piece: Piece):
+        # A large context can still yield a truncated list of claims. Bound numbered
+        # source rows separately, then check both complete requests as usual.
+        limit = source.get("max_batch_bytes")
+        if limit and len(json.dumps(piece.lines, ensure_ascii=False).encode()) > limit:
+            raise DualModelCallError(
+                stage="generate", code="MODEL_WINDOW_EXCEEDED", message="原文超过单片字节上限"
+            )
         payload = piece.payload(source)
         generate.check("generate", payload)
         # Leave room for candidate JSON. Check the actual serialized output again
@@ -412,6 +429,9 @@ def plan_for_task(
     frozen_digest,
     *,
     renew_verifier=False,
+    navigation_context=False,
+    disable_thinking_models=(),
+    max_batch_bytes=None,
 ):
     """Only resume an exact historical plan. New tasks use compact output."""
     if frozen_digest:
@@ -419,6 +439,7 @@ def plan_for_task(
             source,
             dict(source, anchor_rule=ANCHOR_RULE),
             dict(source, anchor_rule=COMPACT_RULE),
+            dict(source, anchor_rule=VERIFY_RULE),
         ):
             previous = plan(prior, lines, sections, *models)
             digest = plan_digest(prior, parser, content_hash, endpoint, models, previous)
@@ -436,7 +457,12 @@ def plan_for_task(
                             plan_digest(revised, parser, content_hash, endpoint, models, previous),
                         )
                 return prior, previous, digest
-    source = dict(source, anchor_rule=VERIFY_RULE)
+    disabled = sorted({model.name for model in models}.intersection(disable_thinking_models))
+    source = dict(source, anchor_rule=SOURCE_RULE if navigation_context else VERIFY_RULE)
+    if max_batch_bytes:
+        source["max_batch_bytes"] = max_batch_bytes
+    if disabled:
+        source["disable_thinking_models"] = disabled
     pieces = plan(source, lines, sections, *models)
     digest = plan_digest(source, parser, content_hash, endpoint, models, pieces)
     return source, pieces, digest

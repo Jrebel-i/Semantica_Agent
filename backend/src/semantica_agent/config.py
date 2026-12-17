@@ -111,6 +111,9 @@ class Settings(BaseSettings):
     )
     approved_litellm_base_urls: str = "https://litellm-gateway.internal.corp/v1"
     platform_model_budgets: dict[str, ModelBudget] = Field(default_factory=dict)
+    zone_a_navigation_context: bool = False
+    zone_a_disable_thinking_models: set[str] = Field(default_factory=set)
+    zone_a_max_batch_bytes: int | None = Field(default=None, ge=1024)
     zone_a_max_upload_bytes: int = Field(default=10 * 1024 * 1024, ge=1024, le=100 * 1024 * 1024)
     zone_a_max_uncompressed_bytes: int = Field(
         default=30 * 1024 * 1024, ge=4096, le=200 * 1024 * 1024

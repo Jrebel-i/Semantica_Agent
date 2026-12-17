@@ -15,7 +15,10 @@ def test_missing_verifier_window_stops_before_generation(kb):
     assert not client.app.state.zone_a_migration_client.generate_calls
 
 
-def test_short_document_sends_numbered_text_once_with_independent_reserves(kb, monkeypatch):
+@pytest.mark.parametrize("compact", [False, True])
+def test_short_document_sends_numbered_text_once_with_independent_reserves(
+    kb, monkeypatch, compact
+):
     import io
     import json
 
@@ -23,6 +26,8 @@ def test_short_document_sends_numbered_text_once_with_independent_reserves(kb, m
 
     client, settings = kb
     gateway = client.app.state.zone_a_migration_client
+    if compact:
+        settings.zone_a_disable_thinking_models = {"qwen-plus"}
     requests = []
 
     def complete(request, **_):
@@ -48,6 +53,11 @@ def test_short_document_sends_numbered_text_once_with_independent_reserves(kb, m
         body = json.loads(request)
         assert request.decode().count("有效订单需已出票且非测试单。") == 1
         instruction = body["messages"][0]["content"]
+        assert "disable_thinking" not in request.decode()
+        if compact and body["model"] == "qwen-plus":
+            assert body["thinking"] == {"type": "disabled"}
+        else:
+            assert "thinking" not in body
         assert "direct fields" in instruction and "nested evidence" in instruction
         assert "compact JSON" in instruction and "missing external" in instruction
         assert "normalized_term" in instruction and "summary_claim" in instruction
@@ -605,3 +615,59 @@ def test_compact_verifier_upgrade_preserves_exact_generation_request():
         batches.serialize_request("generate", "g", budget, **updated)
     )
     assert b"summary_claim" in batches.serialize_request("verify", "v", budget, **updated)
+
+
+def test_metadata_navigation_is_context_and_frozen_requests_stay_identical(monkeypatch):
+    from semantica_agent.modules.documents import batches
+    from semantica_agent.request_budget import ModelBudget
+
+    budget = ModelBudget(window=64000, output=8192, margin=1024)
+    models = [batches.Model(name, budget) for name in ("g", "v")]
+    lines = [dict(line_no=1, text="| [定义](variant.md) |", section_id="s")]
+    sections = [dict(title="目录", start_line=1, level=1)]
+    source = dict(filename="overview.md")
+    prior = dict(source, anchor_rule=batches.VERIFY_RULE)
+    pieces = batches.plan(prior, lines, sections, *models)
+    digest = batches.plan_digest(prior, "v", "sha", "url", models, pieces)
+    args = (source, lines, sections, "v", "sha", "url", models)
+    assert batches.plan_for_task(*args, digest) == (prior, pieces, digest)
+    opts = dict(navigation_context=True)
+    assert batches.plan_for_task(*args, digest, **opts) == (prior, pieces, digest)
+    new, windows, current = batches.plan_for_task(*args, None, **opts)
+    assert current != digest and windows == pieces
+    for phase in ("generate", "verify"):
+        payload = batches.serialize_request(phase, "m", budget, **windows[0].payload(new))
+        assert b"navigation" in payload and b"SCENARIO_CONTEXT" in payload
+        assert b"contradictions" in payload and b"pending" in payload
+    assert batches.plan_for_task(*args, current, **opts) == (new, windows, current)
+    from semantica_agent.modules.documents import migrator
+
+    monkeypatch.setattr(migrator, "COMPACT_RULE", migrator.COMPACT_RULE + " changed")
+    assert batches.plan_for_task(*args, current, **opts)[2] != current
+
+
+def test_opt_in_generation_limits_dense_lines_without_changing_the_old_plan():
+    from semantica_agent.modules.documents import batches
+    from semantica_agent.request_budget import ModelBudget
+
+    budget = ModelBudget(window=128000, output=8192, margin=8192)
+    models = [batches.Model(name, budget) for name in ("g", "v")]
+    lines = [
+        dict(line_no=n, text=f"规则{n}：排除未支付订单", section_id="s") for n in range(1, 141)
+    ]
+    sections = [dict(title="定义", start_line=1, level=1)]
+    args = ({}, lines, sections, "v", "sha", "url", models)
+    prior = batches.plan_for_task(*args, None)
+    assert len(prior[1]) == 1
+    verifier_only = batches.plan_for_task(*args, None, disable_thinking_models={"v"})
+    assert verifier_only[2] != prior[2]
+    assert batches.serialize_request("generate", "g", budget, **prior[0]) == (
+        batches.serialize_request("generate", "g", budget, **verifier_only[0])
+    )
+    assert b'"thinking"' in batches.serialize_request("verify", "v", budget, **verifier_only[0])
+    opts = dict(max_batch_bytes=8192)
+    assert batches.plan_for_task(*args, prior[2], **opts) == prior
+    current = batches.plan_for_task(*args, None, **opts)
+    assert len(current[1]) > 1
+    assert [row for piece in current[1] for row in piece.lines] == lines
+    assert batches.plan_for_task(*args, current[2], **opts) == current

@@ -1602,6 +1602,9 @@ def execute_zone_a_migration_task(
             models,
             frozen_digest,
             renew_verifier=renew_verifier,
+            navigation_context=settings.zone_a_navigation_context,
+            disable_thinking_models=settings.zone_a_disable_thinking_models,
+            max_batch_bytes=settings.zone_a_max_batch_bytes,
         )
         checkpoints = Checkpoints(session_factory, task_id, attempt, digest)
         if renew_verifier and frozen_digest and digest != frozen_digest:

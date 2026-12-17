@@ -111,12 +111,28 @@ VERIFY_RULE = (
 )
 
 
+# Version both stages together so a retry cannot silently reuse different instructions.
+SOURCE_RULE = (
+    " Extract only claims in these lines. Treat navigation, links, identifiers and "
+    "provenance as SCENARIO_CONTEXT, grouped by subject. Never infer definitions from "
+    "linked files. Preserve every explicit rule, formula, condition, scope and exception "
+    "even in a catalogue. Report contradictions, ambiguous rules and omissions as pending. "
+    "Missing details outside a claim are not discrepancies. Keep term and physical range "
+    "identical across candidates, mentions and verified_mentions."
+)
+
+
 def serialize_request(stage: str, model: str, budget: ModelBudget, **data: Any) -> bytes:
+    data.pop("max_batch_bytes", None)
+    disabled = data.pop("disable_thinking_models", ())
     instruction = PROMPTS[stage]
     rule = data.pop("anchor_rule", None)
     if rule == VERIFY_RULE and stage == "generate":
         rule = COMPACT_RULE
-    if rule in (ANCHOR_RULE, COMPACT_RULE, VERIFY_RULE):
+    if rule == SOURCE_RULE:
+        base = COMPACT_RULE if stage == "generate" else VERIFY_RULE
+        instruction = instruction.removesuffix(RULES) + base + SOURCE_RULE
+    elif rule in (ANCHOR_RULE, COMPACT_RULE, VERIFY_RULE):
         instruction = instruction.removesuffix(RULES) + rule
     body = {
         "model": model,
@@ -130,6 +146,8 @@ def serialize_request(stage: str, model: str, budget: ModelBudget, **data: Any) 
             },
         ],
     }
+    if model in disabled:
+        body["thinking"] = {"type": "disabled"}
     return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
 
 
