@@ -799,7 +799,7 @@ def test_migration_deployment_sends_official_limits_and_only_retries_known_lengt
         "qwen-plus": ModelBudget(**limits["deepseek-v4.1-flash#claude"]),
         "qwen-max": ModelBudget(**limits["glm-5.3-flash#claude"]),
     }
-    settings.zone_a_disable_thinking_models = {"qwen-plus"}
+    settings.zone_a_disable_thinking_models = {"qwen-plus", "qwen-max"}
     settings.zone_a_retry_low_effort_models = {"qwen-max"}
     fake = client.app.state.zone_a_migration_client
     requests = []
@@ -827,7 +827,7 @@ def test_migration_deployment_sends_official_limits_and_only_retries_known_lengt
     assert stage(client)["stage"] == "staged_candidate"
     assert [b["max_tokens"] for b in requests] == [393216, 131072, 131072]
     assert requests[0]["thinking"] == {"type": "disabled"}
-    assert "thinking" not in requests[1]
+    assert requests[1].pop("thinking") == {"type": "disabled"}
     assert requests[2] == dict(requests[1], reasoning_effort="low")
 
 
@@ -934,3 +934,55 @@ def test_explicit_review_retry_reextracts_current_version_and_fences_old_job(kb)
     assert len(fake.generate_calls) == len(fake.verify_calls) == 2
     detail = client.get(f"{ZONE}/documents/{old['doc_id']}").json()["data"]
     assert detail["latest_task"]["task_id"] == fresh["task_id"]
+
+
+def test_boolean_direct_flag_does_not_replace_flat_location(kb):
+    client, _ = kb
+
+    class Flat(Batches):
+        def verify_structured_candidates(self, **kwargs):
+            result = super().verify_structured_candidates(**kwargs)
+            result["verified_mentions"] = [dict(result["verified_mentions"][0], direct=True)]
+            return result
+
+    client.app.state.zone_a_migration_client = Flat()
+    assert stage(client)["stage"] == "staged_candidate"
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_real_gateway_term_alias_is_canonical_before_verification(kb, conflict):
+    client, _ = kb
+
+    class Alias(Batches):
+        def generate_structured_candidates(self, **kwargs):
+            result = super().generate_structured_candidates(**kwargs)
+            m = result["mentions"][0]
+            m["term"] = m.pop("normalized_term")
+            if conflict:
+                m["normalized_term"] = "另一指标"
+            return result
+
+    fake = client.app.state.zone_a_migration_client = Alias()
+    task = stage(client)
+    if conflict:
+        assert task["error_code"] == "INVALID_MENTION"
+        assert not fake.verify_calls
+    else:
+        assert task["stage"] == "staged_candidate"
+        assert fake.verify_calls[0]["generated_payload"]["mentions"][0]["normalized_term"] == "订单"
+
+
+def test_reviewer_mode_switch_preserves_inflight_verification(kb):
+    client, settings = kb
+    _migration_limits(settings)
+    settings.zone_a_disable_thinking_models = {"qwen-plus"}
+    fake = client.app.state.zone_a_migration_client
+    fake.fail_verify = True
+    task = stage(client)
+    url = f"{ZONE}/migration-tasks/{task['task_id']}"
+    settings.zone_a_disable_thinking_models = {"qwen-plus", "qwen-max"}
+    fake.fail_verify = False
+    assert client.post(url + "/retry").status_code == 200
+    assert client.post(url + "/run").json()["data"]["stage"] == "staged_candidate"
+    assert len(fake.generate_calls) == 1
+    assert fake.verify_calls[-1]["disable_thinking_models"] == ["qwen-plus"]

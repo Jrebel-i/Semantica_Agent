@@ -129,6 +129,8 @@ def serialize_request(stage: str, model: str, budget: ModelBudget, **data: Any) 
     retry_low_effort = data.pop("retry_low_effort", False)
     disabled = data.pop("disable_thinking_models", ())
     guidance = data.pop("review_guidance", "")
+    if isinstance(guidance, dict):
+        guidance = guidance[stage]
     instruction = PROMPTS[stage]
     rule = data.pop("anchor_rule", None)
     if rule == VERIFY_RULE and stage == "generate":

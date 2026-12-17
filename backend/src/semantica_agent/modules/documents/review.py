@@ -11,6 +11,8 @@ def direct_anchor(item: Record) -> Record:
     if "direct" not in item:
         return item
     nested = item["direct"]
+    if isinstance(nested, bool):
+        return item
     if not isinstance(nested, dict) or nested.keys() != ANCHOR or ANCHOR.intersection(item):
         # Never choose between different claims about the same evidence.
         return dict(item, section_id=None)
@@ -68,3 +70,49 @@ GUIDANCE = (
     "message 和定位字段的对象。不要重复列出已满足的检查、导航元数据或正常的动态取"
     "值。无问题返回空列表。\n"
 )
+
+
+def canonical_mention(item: Any) -> Any:
+    if not isinstance(item, dict) or "term" not in item:
+        return item
+    result = item.copy()
+    term = result.pop("term")
+    if "normalized_term" in result and result["normalized_term"] != term:
+        result["normalized_term"] = None
+    else:
+        result["normalized_term"] = term
+    return result
+
+
+EXAMPLES = {
+    "generate": (
+        "\n严格输出如下 JSON 结构（数组可为空），替换示例值。每条 menti"
+        "on 必须独立写全 normalized_term、summary_cla"
+        "im、triage_category 以及三个定位字段，不能用 term、"
+        "summary、category 替代，不用索引引用 candidates"
+        '。\n{"candidates":[{"term":"术语","summar'
+        'y":"陈述","section_id":"sec_1","start_l'
+        'ine":1,"end_line":1}],"mentions":[{"n'
+        'ormalized_term":"术语","summary_claim":'
+        '"完整陈述","triage_category":"DEFINITIONA'
+        'L","section_id":"sec_1","start_line":'
+        '1,"end_line":1}],"pending_verificatio'
+        'n_items":[]}'
+    ),
+    "verify": (
+        "\n严格返回 JSON。verified_mentions 每条必须独立写全"
+        " normalized_term、summary_claim、triage"
+        "_category、section_id、start_line、end_l"
+        "ine。status 只能为 ok 或 warning。不要把正常证据和一"
+        '致性说明写入差异。完整示例（数组可为空，按实际内容替换）\n{"status'
+        '":"ok","verified_mentions":[{"normali'
+        'zed_term":"术语","summary_claim":"完整陈述"'
+        ',"triage_category":"DEFINITIONAL","se'
+        'ction_id":"sec_1","start_line":1,"end'
+        '_line":1}],"verification_diffs":[],"p'
+        'ending_verification_items":[],"covere'
+        'd_ranges":[{"start_line":1,"end_line"'
+        ':1,"start_offset":null,"end_offset":n'
+        'ull}],"boundary_status":"ok"}'
+    ),
+}

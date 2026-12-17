@@ -22,7 +22,7 @@ from .migrator import (
     valid_mention,
 )
 from .parser import _MD_TABLE_SEP_RE
-from .review import GUIDANCE, direct_anchor, feedback
+from .review import EXAMPLES, GUIDANCE, direct_anchor, feedback
 
 Record = dict[str, Any]
 PLAN_VERSION = "physical-v1"
@@ -536,17 +536,27 @@ def migration_plan(
     enabled = all(n in overrides for n in names)
     profiles = [source]
     if enabled:
-        guided = dict(source, review_guidance=GUIDANCE)
-        profiles = [source, guided] if frozen else [guided]
-    for profile in profiles:
-        current = plan_for_task(
-            profile, *args[1:], models, frozen, renew_verifier=renew_verifier, **opts
+        guided = dict(source, review_guidance={k: GUIDANCE + v for k, v in EXAMPLES.items()})
+        profiles = [source, dict(source, review_guidance=GUIDANCE), guided] if frozen else [guided]
+    configurations = [opts]
+    if enabled and frozen and names[1] in opts["disable_thinking_models"]:
+        configurations.append(
+            opts | {"disable_thinking_models": set(opts["disable_thinking_models"]) - {names[1]}}
         )
-        if not frozen or current[2] == frozen:
-            break
-        if enabled and len(current[1]) == 1:
-            smaller = smaller_plan(current[0], *args[1:], models)
-            if smaller and smaller[2] == frozen:
-                current = smaller
-                break
+    for profile in profiles:
+        for config in configurations:
+            try:
+                current = plan_for_task(
+                    profile, *args[1:], models, frozen, renew_verifier=renew_verifier, **config
+                )
+            except DualModelCallError:
+                if frozen and (profile is not profiles[-1] or config is not configurations[-1]):
+                    continue
+                raise
+            if not frozen or current[2] == frozen:
+                return models, current, enabled
+            if enabled and len(current[1]) == 1:
+                smaller = smaller_plan(current[0], *args[1:], models)
+                if smaller and smaller[2] == frozen:
+                    return models, smaller, enabled
     return models, current, enabled

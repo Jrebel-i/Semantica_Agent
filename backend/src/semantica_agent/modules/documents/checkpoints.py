@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from .batches import EMPTY, Model, Piece, Record
 from .migrator import DualModelCallError, valid_mention
 from .models import ZoneADocument, ZoneADocumentVersion, ZoneAMigrationBatch, ZoneAMigrationTask
+from .review import canonical_mention
 
 
 class Superseded(Exception):
@@ -184,7 +185,11 @@ class Checkpoints:
                     code="MODEL_RESPONSE_INCOMPLETE",
                     message="生成结果被截断或缺少必要列表",
                 )
-            mentions = reply.get("mentions" if generating else "verified_mentions")
+            field = "mentions" if generating else "verified_mentions"
+            mentions = reply.get(field)
+            if isinstance(mentions, list):
+                mentions = [canonical_mention(item) for item in mentions]
+                reply = dict(reply, **{field: mentions})
             if isinstance(mentions, list) and not all(map(valid_mention, mentions)):
                 raise DualModelCallError(
                     stage=stage, code="INVALID_MENTION", message="提及缺少术语、陈述或有效分类"

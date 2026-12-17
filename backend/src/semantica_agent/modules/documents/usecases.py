@@ -1348,7 +1348,7 @@ def retry_zone_a_migration_task(
         has_generated = isinstance(completed, list) and "generated" in completed
         if (
             not uncertain
-            and task.error_code == "MIGRATION_MODEL_OUTPUT_LIMIT"
+            and task.error_code in {"MIGRATION_MODEL_OUTPUT_LIMIT", "INVALID_MENTION"}
             and task.failure_stage == "generate"
             and task.batch_plan_sha256
             and completed == []
@@ -1760,7 +1760,6 @@ def execute_zone_a_migration_task(
                         or not recover
                         or error.code != "MIGRATION_MODEL_OUTPUT_LIMIT"
                         or ver_model not in settings.zone_a_retry_low_effort_models
-                        or ver_model in source.get("disable_thinking_models", ())
                     ):
                         raise
                     checkpoints.recover_limit(number, "verify")
