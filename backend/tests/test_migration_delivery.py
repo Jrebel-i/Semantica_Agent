@@ -86,7 +86,13 @@ def baseline(warehouse, source):
                 client, "\n" + TICKET_CLAIM if filename == "sales.md" else "", "proj_dw", filename
             ),
         )
-    prepare_warehouse(warehouse)
+    if source == "migration":
+        from native_adp_helpers import commit_adp, native_files, prepare
+
+        prepare(warehouse)
+        commit_adp(client, native_files())
+    else:
+        prepare_warehouse(warehouse)
     if source == "b_zone_alignment":
         field = next(r for r in warehouse[1].tables_rows if r["column_name"] == "ticket_no")
         field["column_comment"] = "航司二字码"
@@ -168,13 +174,20 @@ def synthesize(warehouse, prior):
         proposal = ok(client.get(path + "/re-reason"))
         payload = dict(preview_id=proposal["preview_id"])
     else:
+        from native_adp_helpers import native_files
+
         (first,) = item["files"]
-        assert first["file_path"].startswith("ontology/")
+        assert first["file_path"].endswith(".ontology.yaml")
+        updated = []
+        for f in native_files()[1:]:
+            content = f["yaml_content"].replace(
+                "汇总符合统计范围的订单支付金额", "汇总已核实的订单支付金额"
+            )
+            if f["file_path"].startswith("mappings/"):
+                content += "description: 已核实订单编号绑定\n"
+            updated.append(dict(f, operation="update", yaml_content=content))
         payload = dict(
-            files=[
-                {k: first[k] for k in ("file_path", "operation", "yaml_content")},
-                *(f for f in changes() if not f["file_path"].startswith("ontology/")),
-            ]
+            files=[{k: first[k] for k in ("file_path", "operation", "yaml_content")}, *updated]
         )
     return ok(
         client.patch(
@@ -295,7 +308,8 @@ def test_delivery(warehouse, source, monkeypatch):
     item = synthesize(warehouse, prior)
     assert item["source"] == source and item["file_count"] == 3
     assert not item["synthesis_blocked"]
-    assert {p.split("/")[0] for p in item["file_paths"]} == {"ontology", "mappings", "semantic"}
+    model_dir = "semantic_models" if source == "migration" else "semantic"
+    assert {p.split("/")[0] for p in item["file_paths"]} == {"ontology", "mappings", model_dir}
     if prior:
         assert item["proposal_id"] == prior["proposal_id"]
         assert item["files"] == prior["files"]
@@ -333,11 +347,10 @@ def test_delivery(warehouse, source, monkeypatch):
     retrieved = search(
         client,
         "/api/v1/retrieval/proj_dw/debug-search",
-        query="metric:air__net_sales_amt",
+        query="metric:air__gmv" if source == "migration" else "metric:air__net_sales_amt",
         channels=["c_graph", "lexical"],
         zones=["C"],
     )
     assert retrieved["release_id"] == current["release_id"]
-    assert any("按实收票款扣减退票与税费" in str(h) for h in retrieved["hits"]), str(
-        retrieved["hits"]
-    )[:600]
+    expected = "汇总已核实的订单支付金额" if source == "migration" else "按实收票款扣减退票与税费"
+    assert any(expected in str(h) for h in retrieved["hits"]), str(retrieved["hits"])[:600]

@@ -1,6 +1,7 @@
 import {useEffect,useState} from 'react';
 import {fetchZoneADocumentDetail} from '../lib/documentsApi';
 import {SourceLine} from './DocumentBatchProgress';
+import {StatementRoutes} from './MigrationReview';
 import {Pager} from './MigrationProgress';
 import {field,useMigration,type Access,type Run,type Schema} from './useMigration';
 
@@ -68,8 +69,8 @@ function Source({access,item,run,path,refresh}:Props & {item:Evidence}){
   return <article className="min-w-0 space-y-2 rounded-lg border border-[var(--line)] p-3">
     <h4 className="font-semibold">{states[item.status]} · {a.doc_id} · {a.version_id}</h4>
     <p>{a.section_id} · 第 {a.start_line}–{a.end_line} 行</p>
-    <p>{item.reason}</p>
-    {item.rules.map(link=><p key={link.fingerprint}>{states[link.status]} · {link.reason}</p>)}
+    {(!item.rules.length || item.status==='EXCLUDED')?<p>{item.reason}</p>:
+      <StatementRoutes item={item} projectId={access.projectId}/>}
     {error && <p role="alert">{error}</p>}
     <button className={field} disabled={busy} aria-expanded={!!lines}
       onClick={()=>lines?setLines(undefined):void read()}>{lines?'收起原文':'核对原文'}</button>

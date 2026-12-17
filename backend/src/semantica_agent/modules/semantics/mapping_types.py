@@ -103,7 +103,7 @@ def build_assets(
             add(path, layer, doc["ref"], doc)
         elif layer == "ontology":
             root = ontology_data(doc)
-            for kind in ("scenario", "pending_metric"):
+            for kind in ("scenario", "pending_metric", "rule"):
                 for entry in root.get(kind + "s", []):
                     add(path, kind, entry["ref"], entry)
             concepts = {c["concept"]: c["annotations"]["semantica"]["ref"] for c in doc["ontology"]}

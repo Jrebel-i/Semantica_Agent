@@ -1,0 +1,598 @@
+"""Reduce verified statements against the frozen native tree, without writing Zone C."""
+
+import re
+from collections import defaultdict
+from copy import deepcopy
+from dataclasses import dataclass, field
+
+from pydantic import ValidationError
+
+from semantica_agent.modules.semantics.batch_validator import BatchFileChangeInput
+from semantica_agent.modules.semantics.mapping_types import build_assets
+from semantica_agent.modules.semantics.native import PendingMetric
+from semantica_agent.modules.semantics.topics import parse_topic, sha
+
+from .evidence_identity import Rule, Statement, overlaps
+from .feedback import digest
+from .statement_identity import (
+    applicable,
+    formula_identity,
+    rule_identity,
+    same_metric,
+    scenario_identity,
+)
+from .topic_evidence import SourceSpan, TopicBinding
+
+
+@dataclass
+class Claim:
+    statement: Statement
+    sources: list = field(default_factory=list)
+    destination: str = ""
+    ref: str = ""
+    reason: str = ""
+    paragraph: str = ""
+    paragraph_sha256: str = ""
+    other: list = field(default_factory=list)
+
+    def route(self, destination, ref, reason):
+        self.destination, self.ref, self.reason = destination, ref, reason
+
+    def conflict(self, candidates):
+        self.other = [
+            dict(
+                ref=a.ref,
+                path=a.file_path,
+                definition=a.payload.get("business_formula")
+                or a.payload.get("description")
+                or a.name,
+            )
+            for a in candidates
+        ]
+        self.route(
+            "conflict",
+            "",
+            "业务分歧 · 同名或同义定义的对象、范围、有效期或口径不唯一，请对照双方依据",
+        )
+
+    def spans(self):
+        for row in self.sources:
+            yield SourceSpan(**{k: row.anchor[k] for k in SourceSpan.model_fields})
+
+
+def _scope(r):
+    return " · ".join(
+        (
+            r.business_domain,
+            r.object,
+            r.applicable_scope,
+            r.grain,
+            r.precision,
+            r.effective_from or "起始不限",
+            r.effective_to or "截止不限",
+        )
+    )
+
+
+def _extension(doc):
+    return doc.setdefault("annotations", {}).setdefault("semantica", {"schema_version": 1})
+
+
+def _aliases(asset):
+    data = asset.payload
+    return {
+        s.casefold()
+        for s in (asset.name, data.get("name", ""), *data.get("ai_context", {}).get("synonyms", []))
+        if s
+    }
+
+
+def _domain(domain):
+    return "d" + digest(domain)[:16]
+
+
+class NativePlan:
+    def __init__(self, docs, claims, warehouse):
+        self.before = docs
+        self.docs = deepcopy(docs)
+        self.claims = claims
+        self.warehouse = warehouse
+        self.bindings = []
+        self.unassigned = {}
+        self.topics = {}
+        self.physical = set()
+        self.names = defaultdict(list)
+        self.owners = {}
+        for path, doc in self.docs.items():
+            if path.startswith("ontology/"):
+                self.owners[path] = doc
+        self.assets = build_assets(docs, include_yaml=False)
+        for asset in self.assets.values():
+            for name in _aliases(asset):
+                self.names[name].append(asset)
+
+    def owner(self, domain):
+        matches = [
+            (path, doc)
+            for path, doc in self.owners.items()
+            if domain
+            and (
+                doc["name"].casefold() in (domain.casefold(), _domain(domain))
+                or doc.get("description") in (domain, domain + "业务")
+            )
+        ]
+        if len(matches) > 1:
+            raise ValueError("业务域命中多个本体，需核实归属")
+        return matches[0] if matches else (None, None)
+
+    def matches(self, r, kinds, *, ignore_window=False):
+        _, owner = self.owner(r.business_domain)
+        refs = (
+            {
+                c["annotations"]["semantica"]["ref"].split(":")[1].split("__")[0]
+                for c in owner["ontology"]
+            }
+            if owner
+            else set()
+        )
+        refs.add(_domain(r.business_domain))
+        return [
+            a
+            for a in self.names[r.target.casefold()]
+            if a.kind in kinds
+            and (ignore_window or not isinstance(r, Rule) or applicable(r, a))
+            and (
+                a.ref.split(":")[1].split("__")[0] in refs
+                or (owner and a.file_path in self.owners and self.owners[a.file_path] is owner)
+            )
+        ]
+
+    def topic(self, domain, group):
+        flows = [c for c in group if c.statement.statement_type == "process"]
+        if not flows:
+            return
+        paragraphs = defaultdict(list)
+        for claim in group:
+            s = claim.statement
+            if s.statement_type in ("skip", "reference"):
+                continue
+            text = s.assertion.strip()
+            if s.statement_type == "formula":
+                if not self.owner(domain)[1] and not any(
+                    v.statement.statement_type == "definition" for v in group
+                ):
+                    continue
+                text = f"{s.target} 的适用范围为{s.applicable_scope}，具体口径见指标定义。"
+            paragraphs[text].append(claim)
+        title = flows[0].statement.target
+        path = f"knowledge/{_domain(domain)}/t{digest(title)[:16]}.md"
+        body = f"# {title}\n\n" + "\n\n".join(paragraphs) + "\n"
+        doc = parse_topic(path, body)
+        matches = [
+            d
+            for p, d in self.before.items()
+            if p.startswith("knowledge/") and d["content_sha256"] == doc["content_sha256"]
+        ]
+        if len(matches) > 1:
+            raise ValueError("专题内容命中多解")
+        if matches:
+            doc = matches[0]
+        elif path in self.before:
+            # Never replace a manually edited paragraph by regenerating its file.
+            old = self.before[path]
+            lines = old["markdown"].split("\n")
+            prior = ["\n".join(lines[p["start_line"] - 1 : p["end_line"]]) for p in old["sections"]]
+            if not set(prior) <= paragraphs.keys():
+                raise ValueError("专题段落或原文已改变，需重新绑定证据")
+            extra = [p for p in paragraphs if p not in prior]
+            doc = (
+                parse_topic(path, old["markdown"].rstrip() + "\n\n" + "\n\n".join(extra) + "\n")
+                if extra
+                else old
+            )
+        if not matches:
+            self.docs[path] = doc
+        ref = doc["ref"]
+        self.topics[domain] = [dict(ref=ref, purpose="background")]
+        by_hash = {sha(p): cs for p, cs in paragraphs.items()}
+        if len(doc["sections"]) != len(by_hash):
+            raise ValueError("段落无法唯一绑定")
+        for section in doc["sections"]:
+            cs = by_hash[section["content_sha256"]]
+            anchor = section["section_anchor"]
+            spans = {tuple(span.model_dump().values()): span for c in cs for span in c.spans()}
+            if not matches and self.before.get(path) != doc:
+                self.bindings.append(
+                    TopicBinding(
+                        knowledge_ref=ref,
+                        section_anchor=anchor,
+                        content_sha256=section["content_sha256"],
+                        source_evidence_refs=list(spans.values()),
+                    )
+                )
+            for c in cs:
+                c.paragraph = ref + "#" + anchor
+                c.paragraph_sha256 = section["content_sha256"]
+                if c.statement.statement_type == "process":
+                    c.route("reuse" if matches else "topic", ref, "按原文段落绑定流程依据")
+
+    def mapping(self, r, owner, concept):
+        # Only an explicit logical-field declaration can request a new binding.
+        names = re.findall(r"逻辑字段[ ：:]*([A-Za-z][A-Za-z0-9_]*)", r.assertion)
+        if not names or not self.warehouse:
+            return
+        candidates = []
+        for path, mapping in self.docs.items():
+            if not path.startswith("mappings/") or mapping["ontology_ref"]["name"] != owner["name"]:
+                continue
+            for file, model in self.docs.items():
+                if (
+                    not file.startswith("semantic_models/")
+                    or model["name"] != mapping["semantic_model_ref"]["name"]
+                ):
+                    continue
+                for dataset in model["datasets"]:
+                    if names[0] in {f["name"] for f in dataset["fields"]}:
+                        candidates.append((mapping, dataset["name"] + "." + names[0]))
+        if not candidates:
+            return
+        if len(candidates) != 1 or len(names) != 1:
+            raise ValueError("逻辑字段或映射归属有歧义")
+        mapping, logical = candidates[0]
+        ref = concept["annotations"]["semantica"]["ref"]
+        binding = ref.replace("concept:", "binding:", 1)
+        mapping.setdefault("concept_mappings", []).append(
+            dict(concept=concept["concept"], object_mappings=[dict(expression=logical)])
+        )
+        mapping["nonportable_extensions"][0]["data"].setdefault("bindings", []).append(
+            dict(ref=binding, concept_ref=ref, fields=[logical])
+        )
+        self.physical.add(binding)
+
+    def business(self, claim):
+        r = claim.statement
+        domain = r.business_domain
+        path, owner = self.owner(domain)
+        key = digest(domain, r.target.casefold(), r.object, r.applicable_scope)[:20]
+        concept_ref = f"concept:{_domain(domain)}__c{key}"
+        concepts = self.matches(r, {"concept"})
+        if len(concepts) > 1:
+            return claim.conflict(concepts)
+        if concepts:
+            concept_ref = concepts[0].ref
+        entry = dict(
+            ref=f"rule:{_domain(domain)}__r{digest(r.model_dump())[:24]}",
+            display_name=r.target,
+            description=r.assertion,
+            scope=_scope(r),
+            concept_refs=[concept_ref],
+            conditions=r.conditions,
+            exceptions=r.exceptions,
+        )
+        for field_name in ("effective_from", "effective_to"):
+            if value := getattr(r, field_name):
+                entry[field_name] = value
+        rules = self.matches(r, {"rule"})
+        if rules:
+            expected = [rule_identity(entry)]
+            if r.object in r.assertion and r.grain == r.precision == "不适用":
+                expected.append(rule_identity(dict(entry, scope=r.applicable_scope)))
+            exact = [a for a in rules if rule_identity(a.payload) in expected]
+            if len(exact) == 1:
+                return claim.route("reuse", exact[0].ref, "已发布规则的范围、条件及口径一致")
+            return claim.conflict(rules)
+        if concepts and r.statement_type == "definition":
+            if (
+                concepts[0].payload["description"] == r.assertion
+                and not (r.conditions or r.exceptions or r.effective_from or r.effective_to)
+                and r.object in r.assertion
+                and r.applicable_scope in r.assertion
+            ):
+                return claim.route("reuse", concept_ref, "已发布概念及适用对象一致")
+            if not (
+                (r.effective_from or r.effective_to)
+                and self.matches(r, {"rule"}, ignore_window=True)
+            ):
+                return claim.conflict(concepts)
+        if not owner:
+            if r.statement_type != "definition":
+                raise ValueError("例外缺少可核实的归属概念")
+            name = _domain(domain)
+            path = f"ontology/{name}.ontology.yaml"
+            owner = self.docs[path] = self.owners[path] = dict(
+                version="0.3.0.dev0", name=name, description=domain, ontology=[]
+            )
+        if not any(c["annotations"]["semantica"]["ref"] == concept_ref for c in owner["ontology"]):
+            if r.statement_type != "definition":
+                raise ValueError("业务例外不能仅写入专题，须核对概念与执行口径")
+            data = dict(schema_version=1, ref=concept_ref, display_name=r.target)
+            if domain in self.topics:
+                data["knowledge_refs"] = deepcopy(self.topics[domain])
+            owner["ontology"].append(
+                dict(
+                    concept="C" + key,
+                    type="ValueType",
+                    extends=["String"],
+                    description=r.assertion,
+                    annotations=dict(semantica=data),
+                )
+            )
+            self.mapping(r, owner, owner["ontology"][-1])
+        _extension(owner).setdefault("rules", []).append(entry)
+        claim.route("rule", entry["ref"], "本体概念与结构化业务规则，保留条件及例外")
+
+    def dependencies(self, rule, metrics):
+        # Match only operands. A name on the left of '=' is never a dependency.
+        expression = rule.formula.split("=", 1)[-1].casefold()
+        names = {name: {ref} for name, ref in metrics.items()}
+        for name, assets in self.names.items():
+            if name not in expression or not any(
+                a.kind in ("metric", "pending_metric") for a in assets
+            ):
+                continue
+            candidates = self.matches(
+                rule.model_copy(update={"target": name}), {"metric", "pending_metric"}
+            )
+            if candidates:
+                names.setdefault(name, set()).update(a.ref for a in candidates)
+        found = set()
+        for name in sorted(names, key=len, reverse=True):
+            if name not in expression:
+                continue
+            if len(names[name]) != 1:
+                raise ValueError("依赖指标存在多个同义定义，需人工核实")
+            found.update(names[name])
+            expression = expression.replace(name, "\x00")
+        if metrics[rule.target.casefold()] in found:
+            raise ValueError("公式不能引用自身")
+        return sorted(found)
+
+    def metric(self, claim, metrics):
+        r = claim.statement
+        if not self.warehouse or not r.formula or r.formula not in r.assertion:
+            raise ValueError("公式缺少数仓项目或原文依据")
+        domain = r.business_domain
+        _, owner = self.owner(domain)
+        existing = self.matches(r, {"metric", "pending_metric"})
+        deps = self.dependencies(r, metrics)
+        if existing:
+            if len(existing) == 1:
+                a = existing[0]
+                p = a.payload
+                same = p.get("scope") == _scope(r) and (p.get("unit") or "不适用") == r.unit
+                if a.kind == "pending_metric":
+                    same = (
+                        same
+                        and p["business_formula"] == r.assertion
+                        and sorted(p.get("depends_on_metrics", [])) == deps
+                    )
+                if a.kind == "metric":
+                    same = not deps and same_metric(r, a, _scope(r), self.assets)
+                if same:
+                    metrics[r.target.casefold()] = a.ref
+                    return claim.route("reuse", a.ref, "已发布指标及口径一致")
+            return claim.conflict(existing)
+        ref = metrics[r.target.casefold()]
+        if not deps and owner and self.formal(r, owner, ref):
+            return claim.route("metric", ref, "已核对逻辑字段与 B 区来源，正式指标候选仍须审批")
+        entry = dict(
+            ref=ref,
+            display_name=r.target,
+            business_formula=r.assertion,
+            pending_reason="缺少可核验的物理绑定或执行条件",
+            scope=_scope(r),
+            depends_on_metrics=deps,
+        )
+        if r.unit != "不适用":
+            entry["unit"] = r.unit
+        try:
+            PendingMetric.model_validate(entry)
+        except ValidationError:
+            raise ValueError("物理字段或执行条件未核实，须补充合法业务公式或核实绑定") from None
+        if owner is None:
+            self.unassigned[ref] = entry
+            return claim.route("unassigned", ref, "待归属本体，保留原公式和拟用标识")
+        if domain in self.topics:
+            entry["knowledge_refs"] = deepcopy(self.topics[domain])
+        _extension(owner).setdefault("pending_metrics", []).append(entry)
+        claim.route("pending_metrics", ref, "待绑定，不能取数")
+
+    def formal(self, r, owner, ref):
+        expression = r.formula.partition("=")[2].strip()
+        match = re.fullmatch(r"(SUM|COUNT|AVG|MIN|MAX)\(([A-Za-z][A-Za-z0-9_]*)\)", expression)
+        if (
+            not match
+            or r.conditions
+            or r.exceptions
+            or r.effective_from
+            or r.effective_to
+            or "不适用" in (r.unit, r.grain, r.precision)
+        ):
+            return False
+        if r.target.casefold() in expression.casefold() or not r.object or not r.applicable_scope:
+            return False
+        models = {
+            d["semantic_model_ref"]["name"]
+            for p, d in self.docs.items()
+            if p.startswith("mappings/") and d["ontology_ref"]["name"] == owner["name"]
+        }
+        datasets = [
+            ds
+            for p, d in self.docs.items()
+            if p.startswith("semantic_models/") and d["name"] in models
+            for ds in d["datasets"]
+            if match[2] in {f["name"] for f in ds["fields"]}
+            and [r.grain]
+            == (ds.get("nonportable_extensions") or [{"data": {}}])[0]["data"].get("grain")
+        ]
+        if len(datasets) != 1:
+            return False
+        data = dict(schema_version=1, ref=ref, unit=r.unit)
+        if r.business_domain in self.topics:
+            data["knowledge_refs"] = deepcopy(self.topics[r.business_domain])
+        datasets[0].setdefault("metrics", []).append(
+            dict(
+                name=ref.split("__")[1],
+                display_name=r.target,
+                description=r.assertion + "\n" + _scope(r),
+                expression={"sql": expression},
+                nonportable_extensions=[dict(vendor_name="SEMANTICA", data=data)],
+            )
+        )
+        self.physical.add(ref)
+        return True
+
+    def scenario(self, claim, metrics):
+        r = claim.statement
+        _, owner = self.owner(r.business_domain)
+        if not owner:
+            raise ValueError("场景须有真实归属本体")
+        members = []
+        for name in r.metric_names:
+            refs = {
+                a.ref
+                for a in self.matches(
+                    r.model_copy(update={"target": name}), {"metric", "pending_metric"}
+                )
+            }
+            if name.casefold() in metrics:
+                refs.add(metrics[name.casefold()])
+            if len(refs) != 1 or refs & self.unassigned.keys():
+                raise ValueError("场景指标缺失、歧义或尚未归属本体")
+            members.extend(refs)
+        ref = f"scenario:{_domain(r.business_domain)}__s{digest(r.target)[:20]}"
+        entry = dict(
+            ref=ref,
+            display_name=r.target,
+            description=r.assertion,
+            metric_groups=[dict(name="业务指标", metrics=list(dict.fromkeys(members)))],
+        )
+        if r.business_domain in self.topics:
+            entry["knowledge_refs"] = deepcopy(self.topics[r.business_domain])
+        existing = self.matches(r, {"scenario"})
+        if existing:
+            if len(existing) == 1 and scenario_identity(existing[0].payload) == scenario_identity(
+                entry
+            ):
+                return claim.route("reuse", existing[0].ref, "复用已发布场景")
+            return claim.conflict(existing)
+        _extension(owner).setdefault("scenarios", []).append(entry)
+        claim.route("scenario", ref, "场景按稳定标识引用同一指标")
+
+    def plan_metrics(self, domain, group, formulas):
+        versions = defaultdict(list)
+        for key, claims in formulas.items():
+            for c in claims:
+                r = c.statement
+                matches = self.matches(r, {"metric", "pending_metric"})
+                suffix = (
+                    digest(key, r.effective_from, r.effective_to)
+                    if r.effective_from or r.effective_to
+                    else digest(key)
+                )
+                ref = (
+                    matches[0].ref
+                    if len(matches) == 1
+                    else f"metric:{_domain(domain)}__m{suffix[:20]}"
+                )
+                versions[key].append((c, ref))
+        for key, items in versions.items():
+            for c, ref in items:
+                r = c.statement
+                peers = [
+                    (other, other_ref)
+                    for other, other_ref in items
+                    if other is not c
+                    and formula_identity(other.statement) != formula_identity(r)
+                    and overlaps(
+                        r.effective_from,
+                        r.effective_to,
+                        other.statement.effective_from,
+                        other.statement.effective_to,
+                    )
+                ]
+                if peers:
+                    c.route(
+                        "conflict",
+                        "",
+                        "业务分歧 · 同名指标有效期交叠且业务口径不同，请核对双方依据",
+                    )
+                    c.other = [
+                        dict(ref=other_ref, path="同批原文", definition=other.statement.assertion)
+                        for other, other_ref in peers
+                    ]
+                    continue
+                metrics = {key: ref}
+                for name, candidates in versions.items():
+                    if name == key or name not in r.formula.split("=", 1)[-1].casefold():
+                        continue
+                    active = [
+                        v
+                        for peer, v in candidates
+                        if overlaps(
+                            r.effective_from,
+                            r.effective_to,
+                            peer.statement.effective_from,
+                            peer.statement.effective_to,
+                        )
+                    ]
+                    if len(active) != 1:
+                        raise ValueError("指标依赖的有效期缺失或有歧义")
+                    metrics[name] = active[0]
+                self.metric(c, metrics)
+        for c in group:
+            if c.statement.statement_type == "scenario":
+                if any(
+                    len(versions.get(name.casefold(), [])) > 1 for name in c.statement.metric_names
+                ):
+                    raise ValueError("场景引用多个时期的同名指标，须明确有效期")
+                self.scenario(c, {key: values[0][1] for key, values in versions.items()})
+
+    def build(self):
+        groups = defaultdict(list)
+        for c in self.claims:
+            s = c.statement
+            if s.statement_type == "skip":
+                c.route("skip", "", "已确认跳过，无需生成资产")
+            elif s.statement_type == "reference":
+                hits = [a for a in self.names[s.target.casefold()] if a.kind == "knowledge"]
+                if len(hits) != 1:
+                    raise ValueError("引用专题不存在或不唯一")
+                c.route("reference", hits[0].ref, "仅引用已审专题，保留原文依据")
+            else:
+                groups[s.business_domain].append(c)
+        for domain, group in groups.items():
+            group.sort(
+                key=lambda c: (
+                    c.statement.statement_type != "process",
+                    c.statement.statement_type != "definition",
+                    c.statement.target,
+                    c.statement.assertion,
+                )
+            )
+            if self.warehouse:
+                self.topic(domain, group)
+            formulas = defaultdict(list)
+            for c in group:
+                r = c.statement
+                if isinstance(r, Rule) and r.statement_type != "formula":
+                    self.business(c)
+                elif r.statement_type == "formula":
+                    key = r.target.casefold()
+                    formulas[key].append(c)
+            self.plan_metrics(domain, group, formulas)
+        if any(not c.destination for c in self.claims):
+            raise ValueError("必要陈述未完成分流")
+        return [
+            BatchFileChangeInput(
+                path,
+                "update" if path in self.before else "create",
+                **(
+                    {"yaml_content": doc["markdown"]}
+                    if path.endswith(".md")
+                    else {"structured_doc": doc}
+                ),
+            )
+            for path, doc in self.docs.items()
+            if self.before.get(path) != doc
+        ]

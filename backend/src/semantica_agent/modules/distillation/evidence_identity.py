@@ -2,11 +2,12 @@
 
 import hashlib
 import json
-import re
 from datetime import date
 from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
+
+from semantica_agent.modules.documents.statements import restricted
 
 _SOURCE = ("project_id", "doc_id", "version_id", "parser_version", "section_id")
 
@@ -71,16 +72,6 @@ _UNKNOWN = {
     "tbd",
     "unspecified",
 }
-_CAVEAT = re.compile(
-    r"大于|小于|等于|计入|方可|至多|至少|高于|低于|超过|须|免单|以内|以上|以下|满足|满|每|[0-9%％]|"
-    r"不|非|否|勿|无|未|除|禁|仅|只|但|限|例外|特殊|豁免|排|必须|若|条件|否则|另有|其他|其它|"
-    r"见|参照|参考|依据|按照|同上|同下|如上|如下|引用|附表|附件|详述|第.{1,16}[条节章]|《|https?://|\]\(|"
-    r"有效|生效|失效|废止|适用|截至|截止|开始|起算|期间|临时|暂|草案|试行|历史|讨论|变更|更新|"
-    r"定义|公式|口径|枚举|边界|[=<>≤≥≠]|[0-9]{4}[-年/.]|"
-    r"\b(?:no|not|never|except\w*|exclud\w*|unless|without|excluding|only|if|but|until|"
-    r"enum|boundary|temporal|discussion|filter|before|after|since|effective|valid|draft|see|refer\w*|per|definition|formula|must)\b|n't\b",
-    re.IGNORECASE,
-)
 
 
 def _known(value: object) -> bool:
@@ -102,6 +93,8 @@ def classify(mention: dict, text: str) -> tuple[str, str]:
     substantive = role in ("primary_def", "boundary_patch", "enum_dict", "formula")
     if (background and substantive) or (kind == "DEFINITIONAL" and role in ("context", "note")):
         return "CONFLICTED", "提及分类与角色不一致，需回读原文"
+    if background and mention.get("statement_type") in ("process", "reference", "skip", "scenario"):
+        return "PENDING", "需核对原文与陈述去向"
     if not all(_specific(mention.get(k)) for k in ("business_domain", "applicable_scope")):
         return "PENDING", "业务域或适用范围待核实"
     if (
@@ -125,7 +118,7 @@ def classify(mention: dict, text: str) -> tuple[str, str]:
     if (
         mention.get("conditions")
         or mention.get("exceptions")
-        or any(not isinstance(value, str) or _CAVEAT.search(value) for value in context)
+        or any(not isinstance(value, str) or (value and restricted(value)) for value in context)
     ):
         return "PENDING", "可能含限制、时效或引用，需核实"
     if kind == "SKIP_DISTILL":
@@ -194,7 +187,23 @@ class Rule(BaseModel):
         return self
 
 
-def semantic_fingerprint(rule: Rule) -> str:
+class Narrative(BaseModel):
+    """Non-computational claims never pass through Rule's measurement requirements."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
+    target: _Label
+    assertion: str = Field(min_length=1)
+    statement_type: Literal["process", "reference", "skip", "scenario"]
+    business_domain: str | None = None
+    applicable_scope: str | None = None
+    metric_names: list[_Label] = Field(default_factory=list, max_length=64)
+
+
+Statement = Annotated[Narrative | Rule, Field(discriminator="statement_type")]
+parse_statement = TypeAdapter(Statement).validate_python
+
+
+def semantic_fingerprint(rule: Statement) -> str:
     return _fingerprint("semantic-v1", rule.model_dump())
 
 
@@ -215,12 +224,21 @@ def subject(rule: Rule) -> tuple:
 
 def conflicts(left: Rule, right: Rule) -> bool:
     """Flag divergent assertions for review. ISO day strings compare chronologically."""
-    if subject(left) != subject(right):
-        return False
-    for end, start in (
-        (left.effective_to, right.effective_from),
-        (right.effective_to, left.effective_from),
+    if (
+        isinstance(left, Narrative)
+        or isinstance(right, Narrative)
+        or subject(left) != subject(right)
     ):
-        if end and start and end < start:
-            return False
+        return False
+    if not overlaps(
+        left.effective_from, left.effective_to, right.effective_from, right.effective_to
+    ):
+        return False
     return any(getattr(left, k) != getattr(right, k) for k in _ASSERTION)
+
+
+def overlaps(start, end, other_start, other_end):
+    """ISO dates are inclusive. An absent endpoint is unbounded."""
+    return not (
+        (end and other_start and end < other_start) or (other_end and start and other_end < start)
+    )

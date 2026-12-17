@@ -62,9 +62,10 @@ def test_three_sources_reconcile_one_commit_and_one_publication(kb):
     assert len(item["evidence_items"]) == 3
     (file,) = item["files"]
     document = file["structured_doc"]
-    (concept,) = document["concepts"]
-    assert len(concept["evidence_refs"]) == 3
-    assert len(document["rules"]) == 3
+    (concept,) = document["ontology"]
+    rules = document["annotations"]["semantica"]["rules"]
+    assert len(rules) == 3
+    assert {r["ref"] for r in rules} == {e["target_ref"] for e in item["evidence_items"]}
     assert data(approve(client, item))["commit_status"] == "queued"
 
     target = dict(proposal_id=result.proposal_id, revision=1)
@@ -122,5 +123,5 @@ def test_three_sources_reconcile_one_commit_and_one_publication(kb):
     assert not search(jobs["current"]["release_id"])["hits"]
     published = search(after["current"]["release_id"])
     assert published["release_id"] == after["current"]["release_id"]
-    assert concept["ref"] in {hit["ref"] for hit in published["hits"]}
+    assert concept["annotations"]["semantica"]["ref"] in {hit["ref"] for hit in published["hits"]}
     assert all(not hit["sql_eligible"] for hit in published["hits"])

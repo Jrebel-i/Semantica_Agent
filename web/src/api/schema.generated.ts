@@ -1298,6 +1298,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/distillation/{project_id}/synthesis-reviews/{proposal_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Review Statements */
+        get: operations["review_statements_api_v1_distillation__project_id__synthesis_reviews__proposal_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/distillation/{project_id}/synthesis-runs/{synthesis_run_id}": {
         parameters: {
             query?: never;
@@ -9651,6 +9668,15 @@ export interface components {
              */
             project_id: string;
         };
+        /** SynthesisAlternative */
+        SynthesisAlternative: {
+            /** Definition */
+            definition: string;
+            /** Path */
+            path: string;
+            /** Ref */
+            ref: string;
+        };
         /** SynthesisAnchor */
         SynthesisAnchor: {
             /** Doc Id */
@@ -9705,6 +9731,10 @@ export interface components {
             };
             /** Denominator */
             denominator: number;
+            /** Destinations */
+            destinations: {
+                [key: string]: number;
+            };
             /** Excluded */
             excluded: number;
             /** Merge Rate */
@@ -9713,6 +9743,12 @@ export interface components {
             merged: number;
             /** Raw Mentions */
             raw_mentions: number;
+            /** Recovery */
+            recovery?: string | null;
+            /** Required Statements */
+            required_statements: number;
+            /** Routed Statements */
+            routed_statements: number;
             /** Unique Rules */
             unique_rules: number;
             /** Unique Sources */
@@ -9758,15 +9794,36 @@ export interface components {
         };
         /** SynthesisRuleLink */
         SynthesisRuleLink: {
+            /**
+             * Alternatives
+             * @default []
+             */
+            alternatives: components["schemas"]["SynthesisAlternative"][];
+            /** Conflict Quote */
+            conflict_quote?: string | null;
+            /** Destination */
+            destination?: string | null;
+            /** Effective From */
+            effective_from?: string | null;
+            /** Effective To */
+            effective_to?: string | null;
             /** Fingerprint */
             fingerprint: string;
+            /** Paragraph */
+            paragraph?: string | null;
+            /** Proposal Id */
+            proposal_id?: string | null;
             /** Reason */
             reason: string;
+            /** Scope */
+            scope?: string | null;
             /**
              * Status
              * @enum {string}
              */
             status: "PENDING" | "EXTRACTED" | "VERIFIED" | "MERGED" | "CONFLICTED" | "EXCLUDED" | "FAILED";
+            /** Target Ref */
+            target_ref?: string | null;
         };
         /** SynthesisRunDetail */
         SynthesisRunDetail: {
@@ -14528,6 +14585,42 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_DistillationProposalDetail_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    review_statements_api_v1_distillation__project_id__synthesis_reviews__proposal_id__get: {
+        parameters: {
+            query: {
+                expected_revision: number;
+                page?: number;
+                page_size?: number;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+                proposal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_SynthesisEvidencePage_"];
                 };
             };
             /** @description Validation Error */

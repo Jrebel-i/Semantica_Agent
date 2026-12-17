@@ -1,182 +1,376 @@
-"""Materialize verified business rules in a worker transaction. Never write Zone C."""
+"""Materialize one task's verified native changes in the fenced worker transaction."""
 
+import json
 from dataclasses import asdict
 
-from pydantic import ValidationError
 from sqlalchemy import select
 
 from semantica_agent.modules.iam.usecases import _utc_now, resolve_job_actor
 from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.semantics.batch_validator import BatchFileChangeInput
-from semantica_agent.modules.semantics.models import ZoneCFile
-from semantica_agent.modules.semantics.validator import load_strict_yaml
+from semantica_agent.modules.semantics.ledger import analyze
+from semantica_agent.modules.semantics.mapping_types import build_assets
+from semantica_agent.modules.semantics.validator import load_zone_c
 from semantica_agent.modules.warehouse.publication import lock_project
 
-from .evidence_identity import Rule, semantic_fingerprint
-from .evidence_ledger import Evidence, Run, coverage, invalid
+from .evidence_identity import parse_statement, semantic_fingerprint
+from .evidence_ledger import Evidence, Run, _record, coverage, invalid
 from .evidence_sources import reauthorize
 from .feedback import digest
 from .models import DistillationProposal, DistillationRevision
+from .native_plan import Claim, NativePlan
+from .statement_identity import asset_identity
 from .synthesis_candidate import validate_candidate
-from .synthesis_preview import merged_anchors, prepare_preview
-from .usecases import _create_frozen_proposal_record, reviewed_files, verify_review_evidence
+from .synthesis_preview import current_runs, prepare_preview
+from .topic_evidence import freeze_topics
+from .usecases import (
+    CreateProposalRequest,
+    EvidenceAnchorInput,
+    _create_frozen_proposal_record,
+    _load_baseline_file_records,
+    _unassigned,
+    reviewed_files,
+    verify_review_evidence,
+)
 
 
-def _ontology(db, run):
-    concepts = {}
-    rules = {}
-    rows = db.scalars(
-        select(Evidence)
-        .where(Evidence.run_id == run.run_id, Evidence.status == "MERGED")
-        .order_by(Evidence.fingerprint)
+def check_routes(db, proposal, runs):
+    """An edited draft must still implement its verified statements at approval time."""
+    revision = db.scalar(
+        select(DistillationRevision).filter_by(
+            project_id=proposal.project_id,
+            proposal_id=proposal.proposal_id,
+            revision=proposal.current_revision,
+        )
     )
-    for source in rows:
-        for link in source.rules:
-            try:
-                rule = Rule.model_validate(link.get("rule"))
-            except ValidationError:
-                raise invalid() from None
-            key = semantic_fingerprint(rule)
+    if not revision:
+        raise invalid()
+    docs = {
+        p: r.structured_doc for p, r in _load_baseline_file_records(db, proposal.project_id).items()
+    }
+    topics = verify_review_evidence(revision).get("topic_evidence", [])
+    changed_topics = set()
+    for file in reviewed_files(revision)[0]:
+        path = file["file_path"]
+        if file["operation"] == "delete":
+            docs.pop(path, None)
+        else:
+            docs[path] = load_zone_c(path, file["yaml_content"])
+            if file["layer"] == "knowledge":
+                changed_topics.add(docs[path]["ref"])
+    assets = build_assets(docs, include_yaml=False)
+    for row in db.scalars(
+        select(Evidence).where(
+            Evidence.run_id.in_([r.run_id for r in runs]), Evidence.status == "MERGED"
+        )
+    ):
+        for link in row.rules:
+            if link.get("destination") in ("skip", "unassigned"):
+                continue
+            asset = assets.get(link.get("target_ref"))
+            if not asset:
+                raise invalid()
+            if asset_identity(asset) != link.get("asset_identity"):
+                raise invalid()
+            if paragraph := link.get("paragraph"):
+                ref = paragraph.partition("#")[0]
+                if (
+                    ref not in assets
+                    or sum(
+                        p["content_sha256"] == link.get("paragraph_sha256")
+                        for p in assets[ref].payload["sections"]
+                    )
+                    != 1
+                ):
+                    raise invalid()
+                if ref in changed_topics:
+                    fields = ("doc_id", "version_id", "start_line", "end_line")
+                    original = tuple(row.anchor[k] for k in fields)
+                    if not any(
+                        t["knowledge_ref"] == ref
+                        and t["content_sha256"] == link["paragraph_sha256"]
+                        and not t["needs_rebind"]
+                        and any(
+                            tuple(span.get(k) for k in fields) == original
+                            for span in t["source_evidence_refs"]
+                        )
+                        for t in topics
+                    ):
+                        raise invalid()
+                elif link.get("topic_binding_required"):
+                    raise invalid()
+
+
+def _claims(db, runs):
+    claims = {}
+    targets = {run.run_id: run.target for run in runs}
+    for row in db.scalars(
+        select(Evidence)
+        .where(Evidence.run_id.in_(targets), Evidence.status == "MERGED")
+        .order_by(Evidence.fingerprint)
+    ):
+        for link in row.rules:
+            statement = parse_statement(link["rule"])
+            key = semantic_fingerprint(statement)
             if (
-                link["status"] != "MERGED"
-                or key != link["fingerprint"]
-                or rule.target != run.target
-                or rule.formula is not None
-                or rule.statement_type == "formula"
+                key != link["fingerprint"]
+                or statement.target != targets[row.run_id]
+                or link["status"] != "MERGED"
             ):
                 raise invalid()
-            subject = (rule.target, rule.business_domain, rule.object, rule.applicable_scope)
-            ref = "concept:migration__c" + digest(*subject)[:24]
-            scope = " · ".join(subject[1:])
-            concept = concepts.setdefault(
-                ref,
-                dict(
-                    ref=ref,
-                    display_name=run.target,
-                    description=scope,
-                    concept_type="ValueType",
-                    extends="String",
-                    origin="migration",
-                    evidence_refs=[],
-                ),
-            )
-            if source.fingerprint not in concept["evidence_refs"]:
-                concept["evidence_refs"].append(source.fingerprint)
-            if key in rules:
-                continue
-            details = [rule.assertion, *["条件 · " + term for term in rule.conditions]]
-            details.extend([f"单位 {rule.unit} · 精度 {rule.precision} · 粒度 {rule.grain}"])
-            item = dict(
-                ref="rule:migration__r" + key,
-                display_name=run.target,
-                description="\n".join(details),
-                scope=scope,
-                concept_refs=[ref],
-            )
-            for field in ("effective_from", "effective_to", "exceptions"):
-                if value := getattr(rule, field):
-                    item[field] = value
-            rules[key] = item
-    if not rules:
-        raise invalid()
-    return dict(
-        layer="ontology",
-        template_version=3,
-        concepts=[concepts[k] for k in sorted(concepts)],
-        rules=[rules[k] for k in sorted(rules)],
-    )
+            claims.setdefault(key, Claim(statement)).sources.append(row)
+    return claims
 
 
-def _changes(db, run, path, doc):
-    files = []
-    existing = db.scalar(select(ZoneCFile).filter_by(project_id=run.project_id, file_path=path))
-    prior = load_strict_yaml(existing.yaml_content) if existing else None
-    if run.proposal_id:
-        revision = db.scalar(
-            select(DistillationRevision).filter_by(
-                project_id=run.project_id, proposal_id=run.proposal_id, revision=run.revision
+def _anchors(claims):
+    for c in claims:
+        for span in c.spans():
+            yield EvidenceAnchorInput(
+                evidence_id=digest(c.ref, span.model_dump()), target_ref=c.ref, **span.model_dump()
             )
-        )
-        if not revision:
-            raise invalid()
-        verify_review_evidence(revision)
-        for file in reviewed_files(revision)[0]:
-            if file["file_path"] == path:
-                prior = load_strict_yaml(file["yaml_content"])
-            else:
-                files.append(
-                    BatchFileChangeInput(
-                        file["file_path"], file["operation"], yaml_content=file["yaml_content"]
+
+
+def _record_routes(db, runs, claims, user_id, plan):
+    assets = build_assets(plan.docs, include_yaml=False)
+    bound = {binding.knowledge_ref for binding in plan.bindings}
+    for run in runs:
+        run.version += 1
+        rows = db.scalars(select(Evidence).filter_by(run_id=run.run_id, status="MERGED"))
+        for row in rows:
+            links = []
+            for link in row.rules:
+                c = claims[link["fingerprint"]]
+                status = "CONFLICTED" if c.destination == "conflict" else "MERGED"
+                links.append(
+                    dict(
+                        link,
+                        asset_identity=asset_identity(assets[c.ref]) if c.ref in assets else None,
+                        topic_binding_required=c.paragraph.partition("#")[0] in bound,
+                        destination=c.destination,
+                        target_ref=c.ref,
+                        paragraph=c.paragraph,
+                        paragraph_sha256=c.paragraph_sha256,
+                        reason=c.reason,
+                        status=status,
+                        alternatives=c.other,
                     )
                 )
-    if prior:
-        parent = db.get(Run, run.previous_id) if run.previous_id else None
-        if prior == doc and not (parent and run.proposal_id and parent.revision == run.revision):
-            return []
-        if not all(
-            c.get("origin") == "migration" and c["ref"].startswith("concept:migration__")
-            for c in prior["concepts"]
-        ) or any(not r["ref"].startswith("rule:migration__") for r in prior.get("rules", [])):
-            raise invalid()
-    files.append(BatchFileChangeInput(path, "update" if existing else "create", structured_doc=doc))
-    return files
+                if status == "CONFLICTED":
+                    row.status = status
+                    run.phase, run.blocker = "blocked", c.reason
+            row.rules = links
+            row.reason = next(link["reason"] for link in links if link["status"] == row.status)
+            _record(db, run, row, user_id)
+    db.flush()
+
+
+def _preview(db, run, changes, bindings, settings, user_id):
+    prior = db.scalar(
+        select(DistillationRevision).filter_by(
+            project_id=run.project_id, proposal_id=run.proposal_id, revision=run.revision
+        )
+    )
+    if not prior:
+        raise invalid()
+    verify_review_evidence(prior)
+    paths = {f.file_path: f for f in changes}
+    for f in reviewed_files(prior)[0]:
+        path = f["file_path"]
+        if path in paths:
+            change = paths[path]
+            if (
+                f["structured_doc"] != change.structured_doc
+                and f["yaml_content"] != change.yaml_content
+            ):
+                raise invalid()
+        else:
+            changes.append(
+                BatchFileChangeInput(path, f["operation"], yaml_content=f["yaml_content"])
+            )
+    if not run.previous_id and len(changes) == len(reviewed_files(prior)[0]):
+        return None
+    return prepare_preview(
+        db, run, settings=settings, user_id=user_id, changes=changes, topic_bindings=bindings
+    )
 
 
 def materialize(db, run, *, settings, user_id):
-    """Called only by the guarded migration worker when all required evidence has merged."""
     db.flush()
+    lock_project(db, run.project_id)
     live = db.get(Run, run.run_id, with_for_update=True, populate_existing=True)
     if (
         not live
-        or live.project_id != run.project_id
         or live.version != run.version
         or live.frozen.get("project_id") != live.project_id
         or live.source != "migration"
         or live.phase != "merged"
         or live.blocker
-        or coverage(db, live.run_id)["blocked"]
+        or coverage(db, live.run_id, before_routing=True)["blocked"]
     ):
         raise invalid()
-    lock_project(db, live.project_id)
     reauthorize(db, user_id=user_id, settings=settings, frozen=live.frozen)
-    path = f"ontology/migration_{digest(live.target)[:24]}.yaml"
-    changes = _changes(db, live, path, _ontology(db, live))
+    warehouse = live.frozen["project_type"] == "warehouse"
+    runs = [live]
+    if warehouse and not live.proposal_id:
+        # The last completed target sees all committed peers under the project lock.
+        runs = list(
+            db.scalars(
+                select(Run)
+                .filter_by(project_id=live.project_id, task_id=live.task_id, source="migration")
+                .order_by(Run.target)
+                .with_for_update()
+            )
+        )
+        if any(r.phase != "merged" or r.blocker for r in runs):
+            return None
+        if any(
+            r.frozen != live.frozen
+            or r.user_id != live.user_id
+            or coverage(db, r.run_id, before_routing=True)["blocked"]
+            for r in runs
+        ):
+            raise invalid()
+    planning_runs = runs
+    if warehouse and live.proposal_id and live.previous_id:
+        proposal = db.scalar(
+            select(DistillationProposal)
+            .filter_by(project_id=live.project_id, proposal_id=live.proposal_id)
+            .with_for_update()
+        )
+        if not proposal or proposal.current_revision != live.revision:
+            raise invalid()
+        active = current_runs(db, proposal)
+        if not any(
+            peer.run_id == live.previous_id and peer.target == live.target for peer in active
+        ):
+            raise invalid()
+        planning_runs = [live]
+        for peer in active:
+            if peer.target == live.target:
+                continue
+            if (
+                peer.revision != live.revision
+                or peer.frozen != live.frozen
+                or peer.phase != "merged"
+                or peer.blocker
+            ):
+                live.phase, live.blocker = (
+                    "blocked",
+                    "同提案其他目标的冻结版本已变化，请重建完整迁移任务",
+                )
+                return None
+            planning_runs.append(peer)
+    claims = _claims(db, planning_runs)
+    docs = {
+        path: row.structured_doc
+        for path, row in _load_baseline_file_records(db, live.project_id).items()
+    }
+    plan = NativePlan(docs, list(claims.values()), warehouse)
+    try:
+        changes = plan.build()
+    except ValueError as exc:
+        if not warehouse:
+            raise invalid() from None
+        live.phase, live.blocker = (
+            "blocked",
+            str(exc)[:256] if type(exc) is ValueError else "候选格式错误，需复核原文",
+        )
+        return None
+    _record_routes(db, runs, claims, user_id, plan)
+    if (
+        len(planning_runs) > 1
+        and live.proposal_id
+        and any(c.destination == "conflict" for c in claims.values())
+    ):
+        live.phase, live.blocker = "blocked", "业务分歧 · 关联目标仍有未核实的口径"
+        return None
+    if any(r.blocker for r in runs):
+        return None
+    project = db.get(Project, live.project_id)
+    actor = resolve_job_actor(db, user_id=user_id, job_id=live.run_id)
+    for ref, metric in plan.unassigned.items():
+        selected = [c for c in claims.values() if c.ref == ref]
+        payload = CreateProposalRequest(
+            title=metric["display_name"],
+            unassigned_metric=metric,
+            evidence_items=list(_anchors(selected)),
+        )
+        item = _unassigned(db, project, actor, payload, live.run_id, _utc_now())
+        for c in selected:
+            for row in c.sources:
+                row.rules = [
+                    dict(link, proposal_id=item.proposal_id)
+                    if link.get("target_ref") == ref
+                    else link
+                    for link in row.rules
+                ]
     if not changes:
         return None
     if live.proposal_id:
-        return prepare_preview(db, live, settings=settings, user_id=user_id, changes=changes)
+        return _preview(db, live, changes, plan.bindings, settings, user_id)
     result = validate_candidate(db, live, user_id=user_id, settings=settings, changes=changes)
-    duplicate = db.scalar(
-        select(DistillationRevision)
+    if plan.physical:
+        assets = analyze(
+            db,
+            project,
+            plan.docs,
+            live.frozen["b_snapshot_ref"],
+            current_tree=False,
+            include_yaml=False,
+        )
+        if any(not assets[ref].sql_eligible for ref in plan.physical):
+            raise invalid()
+    files = [asdict(f) for f in result.prepared_files]
+    freeze_topics(db, live.project_id, files, result.impact_summary, plan.bindings, 1)
+    anchors = [
+        a.model_dump()
+        for a in _anchors(
+            c
+            for c in claims.values()
+            if c.destination not in ("skip", "unassigned", "reference", "reuse")
+        )
+    ]
+    prior = db.execute(
+        select(DistillationProposal, DistillationRevision)
         .join(
-            DistillationProposal,
-            DistillationProposal.proposal_id == DistillationRevision.proposal_id,
+            DistillationRevision,
+            (DistillationProposal.proposal_id == DistillationRevision.proposal_id)
+            & (DistillationProposal.current_revision == DistillationRevision.revision),
         )
         .where(
-            DistillationRevision.project_id == live.project_id,
+            DistillationProposal.project_id == live.project_id,
             DistillationProposal.source == "migration",
+            DistillationProposal.status.in_(("pending_review", "approved")),
             DistillationRevision.manifest_sha256 == result.manifest_sha256,
         )
     )
-    if duplicate:
-        return None
-    actor = resolve_job_actor(db, user_id=user_id, job_id=live.run_id)
-    anchors = merged_anchors(db, live)
+    for proposal, revision in prior:
+        if json.loads(revision.evidence_items_json) == anchors and verify_review_evidence(
+            revision
+        ).get("topic_evidence") == result.impact_summary.get("topic_evidence"):
+            for peer in runs:
+                peer.proposal_id = proposal.proposal_id
+                peer.revision = proposal.current_revision
+            db.flush()
+            return None
+    title = next(
+        (c.statement.target for c in claims.values() if c.destination == "topic"), runs[0].target
+    )
     item = _create_frozen_proposal_record(
         db,
-        project=db.get(Project, live.project_id),
+        project=project,
         actor=actor,
         request_id=live.run_id,
         ts=_utc_now(),
         source="migration",
-        title=live.target,
-        summary="业务文档归并，待人工核对",
-        prepared_files=[asdict(file) for file in result.prepared_files],
+        title=title,
+        summary="跨篇迁移，待人工核对",
+        prepared_files=files,
         base_commits=result.base_commits,
         manifest_sha256=result.manifest_sha256,
         impact_summary=result.impact_summary,
         evidence_refs=[],
-        evidence_items=[a.model_dump() for a in anchors.values()],
+        evidence_items=anchors,
         pending_items=[],
         conflicts=[],
         field_pairs=[],
@@ -184,7 +378,8 @@ def materialize(db, run, *, settings, user_id):
         clarifications={},
         decision_rationale="",
     )
-    live.proposal_id = item.proposal_id
-    live.revision = item.current_revision
+    for peer in runs:
+        peer.proposal_id = item.proposal_id
+        peer.revision = item.current_revision
     db.flush()
     return item

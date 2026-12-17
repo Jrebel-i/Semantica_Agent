@@ -1,9 +1,9 @@
 """S11 and S06 must not promote stale Zone A evidence."""
 
 import pytest
+from native_adp_helpers import native_files
 from test_document_snapshots import kb as kb
 from test_document_snapshots import publish_version, stage
-from test_multifile_revision_freeze import _air_baseline_docs
 
 from semantica_agent.modules.distillation.usecases import _zone_a_anchors
 
@@ -17,13 +17,7 @@ def proposal(client, **evidence):
         json={
             "source": "manual",
             "title": "知识术语",
-            "files": [
-                {
-                    "file_path": "ontology/air.yaml",
-                    "operation": "create",
-                    "yaml_content": _air_baseline_docs()["ontology/air.yaml"],
-                }
-            ],
+            "files": native_files()[:1],
             **evidence,
         },
     )

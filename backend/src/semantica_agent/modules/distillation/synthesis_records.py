@@ -12,7 +12,7 @@ from semantica_agent.db.engine import create_session_factory
 from semantica_agent.request_budget import BudgetError
 
 from . import semantic_extract, semantic_reduce
-from .evidence_identity import Rule
+from .evidence_identity import Rule, parse_statement
 from .evidence_ledger import Run, invalid
 from .evidence_sources import reauthorize
 from .semantic_batches import encoded, request_id
@@ -213,7 +213,7 @@ class Journal:
     def extract(self, batch, extract):
         cached = self.begin("map", [batch.generate, batch.verify], [s["id"] for s in batch.sources])
         if cached is not None:
-            return {k: [Rule.model_validate(v) for v in values] for k, values in cached.items()}, {}
+            return {k: [parse_statement(v) for v in values] for k, values in cached.items()}, {}
         try:
             rules, issues = extract(batch, self.calls.run.target, self.calls)
         except (TypeError, ValueError, KeyError, IndexError):

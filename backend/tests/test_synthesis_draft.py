@@ -25,12 +25,14 @@ def test_worker_registers_one_pending_ontology_revision_for_two_identical_rules(
     assert item["decisions"] == [] and len(item["evidence_items"]) == 2
     (file,) = item["files"]
     assert file["operation"] == "create" and file["file_path"].startswith("ontology/")
-    (concept,) = file["structured_doc"]["concepts"]
-    (rule,) = file["structured_doc"]["rules"]
-    assert "有效订单" in concept["display_name"]
-    assert rule["concept_refs"] == [concept["ref"]]
+    assert file["file_path"].endswith(".ontology.yaml")
+    (concept,) = file["structured_doc"]["ontology"]
+    (rule,) = file["structured_doc"]["annotations"]["semantica"]["rules"]
+    meta = concept["annotations"]["semantica"]
+    assert "有效订单" in meta["display_name"]
+    assert rule["concept_refs"] == [meta["ref"]]
     assert "非测试单" in rule["exceptions"] and "运营订单" in rule["scope"]
-    assert len(concept["evidence_refs"]) == 2
+    assert {e["target_ref"] for e in item["evidence_items"]} == {rule["ref"]}
     with create_session_factory(engine)() as db:
         assert db.scalar(select(ZoneCFile)) is None
         assert db.scalars(select(DistillationProposal)).one().proposal_id == result.proposal_id
@@ -80,7 +82,8 @@ def test_reanalysis_keeps_one_file_and_does_not_overwrite_existing_manual_edits(
         materialize(db, child, settings=settings, user_id=uid)
     replaced = data(client.get(path + "/re-reason"))["draft"]
     assert {f["file_path"] for f in replaced["files"]} == {f["file_path"] for f in updated["files"]}
-    assert replaced["preview_manifest_sha256"] != updated["manifest_sha256"]
+    assert replaced["preview_manifest_sha256"] == updated["manifest_sha256"]
+    assert replaced["evidence_items"] != updated["evidence_items"]
     assert data(client.get(path))["files"] == updated["files"]
 
 

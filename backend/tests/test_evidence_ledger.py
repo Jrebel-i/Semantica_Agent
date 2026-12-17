@@ -4,7 +4,7 @@ import pytest
 from sqlalchemy.orm import Session
 from test_budget_ledger import engine as engine
 from test_document_snapshots import kb as kb
-from test_zone_c_git_commit import manual_revision as manual_revision
+from test_snapshot_approval import QUEUE, proposal
 
 from semantica_agent.modules.distillation import evidence_ledger as ledger
 
@@ -62,12 +62,13 @@ def test_empty_is_not_success(engine):
         assert stats["verification_rate"] is None and stats["merge_rate"] is None
 
 
-def test_unfinished_sources_block_single_and_batch_approval(manual_revision):
+def test_unfinished_sources_block_single_and_batch_approval(kb):
     from test_chat_sessions import data
-    from test_review_batch import ITEMS, ROOT, decision, detail
+    from test_review_batch import decision
 
-    client, _, draft = manual_revision
-    saved = detail(client, draft)
+    client, _ = kb
+    saved = proposal(client)
+    path = QUEUE + "/items/" + saved["proposal_id"]
     with Session(client.app.state.engine) as db, db.begin():
         run = ledger.create(
             db,
@@ -75,7 +76,7 @@ def test_unfinished_sources_block_single_and_batch_approval(manual_revision):
             task_id="t",
             target="订单",
             source="migration",
-            frozen={"project_id": "proj_air"},
+            frozen={"project_id": "proj_kb"},
         )
         run.proposal_id = saved["proposal_id"]
         run.revision = saved["current_revision"]
@@ -92,12 +93,12 @@ def test_unfinished_sources_block_single_and_batch_approval(manual_revision):
             )
         )
     body = decision(saved)
-    batch = data(client.post(ROOT + "/batch-decision", json=dict(items=[body])))
+    batch = data(client.post(QUEUE + "/batch-decision", json=dict(items=[body])))
     assert batch["items"][0]["code"] == "SYNTHESIS_UNRESOLVED"
     del body["proposal_id"]
-    resp = client.post(ITEMS + "/" + saved["proposal_id"] + "/decide", json=body)
+    resp = client.post(path + "/decide", json=body)
     assert resp.status_code == 409 and resp.json()["code"] == "SYNTHESIS_UNRESOLVED"
-    assert detail(client, draft)["status"] == "pending_review"
+    assert data(client.get(path))["status"] == "pending_review"
 
 
 def rule(**changes):

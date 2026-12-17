@@ -19650,6 +19650,29 @@
         "title": "SubmitJobInput",
         "type": "object"
       },
+      "SynthesisAlternative": {
+        "properties": {
+          "definition": {
+            "title": "Definition",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "ref": {
+            "title": "Ref",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ref",
+          "path",
+          "definition"
+        ],
+        "title": "SynthesisAlternative",
+        "type": "object"
+      },
       "SynthesisAnchor": {
         "properties": {
           "doc_id": {
@@ -19804,6 +19827,13 @@
             "title": "Denominator",
             "type": "integer"
           },
+          "destinations": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Destinations",
+            "type": "object"
+          },
           "excluded": {
             "title": "Excluded",
             "type": "integer"
@@ -19825,6 +19855,25 @@
           },
           "raw_mentions": {
             "title": "Raw Mentions",
+            "type": "integer"
+          },
+          "recovery": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Recovery"
+          },
+          "required_statements": {
+            "title": "Required Statements",
+            "type": "integer"
+          },
+          "routed_statements": {
+            "title": "Routed Statements",
             "type": "integer"
           },
           "unique_rules": {
@@ -19862,6 +19911,9 @@
           "verification_rate",
           "merge_rate",
           "by_status",
+          "required_statements",
+          "routed_statements",
+          "destinations",
           "blocked"
         ],
         "title": "SynthesisCoverage",
@@ -19964,13 +20016,98 @@
       },
       "SynthesisRuleLink": {
         "properties": {
+          "alternatives": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/SynthesisAlternative"
+            },
+            "title": "Alternatives",
+            "type": "array"
+          },
+          "conflict_quote": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Conflict Quote"
+          },
+          "destination": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Destination"
+          },
+          "effective_from": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Effective From"
+          },
+          "effective_to": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Effective To"
+          },
           "fingerprint": {
             "title": "Fingerprint",
             "type": "string"
           },
+          "paragraph": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Paragraph"
+          },
+          "proposal_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proposal Id"
+          },
           "reason": {
             "title": "Reason",
             "type": "string"
+          },
+          "scope": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Scope"
           },
           "status": {
             "enum": [
@@ -19984,6 +20121,17 @@
             ],
             "title": "Status",
             "type": "string"
+          },
+          "target_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Ref"
           }
         },
         "required": [
@@ -30092,6 +30240,90 @@
           }
         },
         "summary": "Post Distillation Convert Legacy Import",
+        "tags": [
+          "distillation"
+        ]
+      }
+    },
+    "/api/v1/distillation/{project_id}/synthesis-reviews/{proposal_id}": {
+      "get": {
+        "operationId": "review_statements_api_v1_distillation__project_id__synthesis_reviews__proposal_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "proposal_id",
+            "required": true,
+            "schema": {
+              "title": "Proposal Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "expected_revision",
+            "required": true,
+            "schema": {
+              "minimum": 1,
+              "title": "Expected Revision",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "default": 1,
+              "minimum": 1,
+              "title": "Page",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Page Size",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_SynthesisEvidencePage_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Review Statements",
         "tags": [
           "distillation"
         ]

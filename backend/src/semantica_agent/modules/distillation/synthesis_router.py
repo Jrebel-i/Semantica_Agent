@@ -70,6 +70,7 @@ def _read_run(request, project_id, run_id):
 
 
 class SynthesisCoverage(BaseModel):
+    recovery: str | None = None
     raw_mentions: int
     unique_sources: int
     unique_rules: int
@@ -80,6 +81,9 @@ class SynthesisCoverage(BaseModel):
     verification_rate: float | None
     merge_rate: float | None
     by_status: dict[str, int]
+    required_statements: int
+    routed_statements: int
+    destinations: dict[str, int]
     blocked: bool
 
 
@@ -148,6 +152,7 @@ def run_detail(db, run):
     usage = SynthesisUsage.model_validate(scope.usage if scope else run.usage)
     usage.input_limit = scope.limits["input_tokens"] if scope else _CONCEPT.input_tokens
     usage.output_limit = scope.limits["output_tokens"] if scope else _CONCEPT.output_tokens
+    stats = coverage(db, run.run_id)
     return SynthesisRunDetail(
         usage=usage,
         uncertain_batches=uncertain,
@@ -162,12 +167,12 @@ def run_detail(db, run):
         backend=run.frozen["backend"],
         manifest_digest=run.frozen["manifest_digest"],
         phase=phase,
-        coverage=coverage(db, run.run_id),
+        coverage=stats,
         available_actions=actions(phase),
         proposal_id=run.proposal_id,
         revision=run.revision,
         previous_id=run.previous_id,
-        blocker=run.blocker,
+        blocker=stats["recovery"] or run.blocker,
     )
 
 
@@ -187,10 +192,25 @@ class SynthesisAnchor(BaseModel):
     end_offset: int | None
 
 
+class SynthesisAlternative(BaseModel):
+    ref: str
+    path: str
+    definition: str
+
+
 class SynthesisRuleLink(BaseModel):
     fingerprint: str
     status: EvidenceStatus
     reason: str
+    destination: str | None = None
+    target_ref: str | None = None
+    paragraph: str | None = None
+    proposal_id: str | None = None
+    alternatives: list[SynthesisAlternative] = []
+    conflict_quote: str | None = None
+    scope: str | None = None
+    effective_from: str | None = None
+    effective_to: str | None = None
 
 
 class SynthesisEvidenceItem(BaseModel):
@@ -205,6 +225,91 @@ class SynthesisEvidenceItem(BaseModel):
 
 class SynthesisEvidencePage(PaginatedData[SynthesisEvidenceItem]):
     version: int
+
+
+def _item(row, project_id):
+    if row.anchor.get("project_id") != project_id:
+        raise AppError(status_code=409, code="A_EVIDENCE_STALE", message="请重新核对来源")
+    links = []
+    for link in row.rules:
+        rule = link["rule"]
+        conflict = link["status"] == "CONFLICTED" and row.status == "CONFLICTED"
+        links.append(
+            SynthesisRuleLink.model_validate(
+                dict(
+                    link,
+                    conflict_quote=rule["assertion"] if conflict else None,
+                    scope=rule.get("applicable_scope"),
+                    effective_from=rule.get("effective_from"),
+                    effective_to=rule.get("effective_to"),
+                )
+            )
+        )
+    return SynthesisEvidenceItem(
+        fingerprint=row.fingerprint,
+        anchor=row.anchor,
+        status=row.status,
+        required=row.required,
+        reason=row.reason,
+        mention_count=len(row.mentions),
+        rules=links,
+    )
+
+
+@router.get("/api/v1/distillation/{project_id}/synthesis-reviews/{proposal_id}")
+def review_statements(
+    request: Request,
+    response: Response,
+    project_id: str,
+    proposal_id: str,
+    expected_revision: int = Query(ge=1),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+) -> ApiEnvelope[SynthesisEvidencePage]:
+    from .models import DistillationProposal
+    from .synthesis_preview import current_runs
+
+    actor = _actor(request, project_id)
+    with create_session_factory(request.app.state.engine).begin() as db:
+        proposal = db.scalar(
+            select(DistillationProposal)
+            .filter_by(project_id=project_id, proposal_id=proposal_id, source="migration")
+            .with_for_update(read=True)
+        )
+        if not proposal or proposal.current_revision != expected_revision:
+            raise _version_changed()
+        runs = current_runs(db, proposal)
+        if not runs or any(
+            r.revision != expected_revision
+            or r.frozen != runs[0].frozen
+            or r.frozen.get("project_id") != project_id
+            for r in runs
+        ):
+            raise _version_changed()
+        reauthorize(
+            db,
+            settings=request.app.state.settings,
+            user_id=actor.user.user_id,
+            frozen=runs[0].frozen,
+        )
+        # Identical reruns keep their audit trail. Show one copy per target.
+        unique = {r.target: r.run_id for r in sorted(runs, key=lambda r: r.created_at)}
+        query = select(Evidence).where(Evidence.run_id.in_(unique.values()))
+        total = db.scalar(select(func.count()).select_from(query.subquery()))
+        rows = db.scalars(
+            query.order_by(Evidence.run_id, Evidence.fingerprint)
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+        result = SynthesisEvidencePage(
+            version=expected_revision,
+            items=[_item(row, project_id) for row in rows],
+            page=page,
+            page_size=page_size,
+            total=total,
+            total_pages=(total + page_size - 1) // page_size,
+        )
+        return _reply(request, response, result)
 
 
 @router.get(ROOT + "/evidence")
@@ -232,21 +337,7 @@ def list_synthesis_evidence(
             .offset((page - 1) * page_size)
             .limit(page_size)
         )
-        items = []
-        for row in rows:
-            if row.anchor.get("project_id") != project_id:
-                raise AppError(status_code=409, code="A_EVIDENCE_STALE", message="请重新核对来源")
-            items.append(
-                SynthesisEvidenceItem(
-                    fingerprint=row.fingerprint,
-                    anchor=row.anchor,
-                    status=row.status,
-                    required=row.required,
-                    reason=row.reason,
-                    mention_count=len(row.mentions),
-                    rules=row.rules,
-                )
-            )
+        items = [_item(row, project_id) for row in rows]
         data = SynthesisEvidencePage(
             version=run.version,
             items=items,

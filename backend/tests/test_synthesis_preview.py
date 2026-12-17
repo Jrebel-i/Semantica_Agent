@@ -4,8 +4,7 @@ import pytest
 from test_document_snapshots import kb as kb
 from test_evidence_ledger import pair
 from test_snapshot_approval import QUEUE, approve, proposal
-from test_synthesis_candidate import ONT, _merge
-from test_zone_c_git_commit import _air_docs
+from test_synthesis_candidate import ONT, _air_docs, _merge
 
 from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.distillation.evidence_ledger import Run
@@ -13,7 +12,7 @@ from semantica_agent.modules.semantics.batch_validator import BatchFileChangeInp
 
 
 def changes(label="候选释义"):
-    content = _air_docs()[ONT].replace("业务中用于识别航空公司的", label)
+    content = _air_docs()[ONT].replace("订单编号", label)
     return [BatchFileChangeInput(ONT, "create", yaml_content=content)]
 
 

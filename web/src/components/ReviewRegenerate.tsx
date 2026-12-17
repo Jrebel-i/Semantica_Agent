@@ -1,3 +1,4 @@
+import {MigrationReview} from './MigrationReview';
 import {KnowledgeMigration} from './KnowledgeMigration';
 import {useEffect,useRef,useState} from 'react';
 import type {components} from '../api/schema.generated';
@@ -82,6 +83,7 @@ export function ReviewRegenerate({detail:d,canGenerate,canMigrate,blocked,busy,o
       </>}
       <button className={field} disabled={busy || pending || blocked} onClick={()=>setReset(true)}>恢复初稿</button>
     </div>
+    {canMigrate && d.source==='migration' && <MigrationReview access={{projectId:d.project_id,onDenied:()=>setError('无权核对迁移依据，请刷新项目授权。')}} proposal={d.proposal_id} revision={expected_revision}/>}
     {error && <p role="alert">{error}</p>}
     {preview?.status==='queued' && <p role="status">正在重生成，已有修订保持不变。</p>}
     {preview?.status==='failed' && <p role="alert">重生成失败 · {preview.error_code}，人工稿未更改。</p>}

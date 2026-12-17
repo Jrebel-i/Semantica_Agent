@@ -53,11 +53,12 @@ export function MigrationRun({access,id,onChange}:Props){
         <p>核实 {c.verified} · 归并 {c.merged} · 未读 {c.by_status.PENDING ?? 0} · 冲突 {c.by_status.CONFLICTED ?? 0}</p>
         {c.denominator>0 && <p>核实率 {(c.verified*100/c.denominator).toFixed(1)}% · 归并率 {(c.merged*100/c.denominator).toFixed(1)}%</p>}
         <p>已用 {run.usage.batches} 批 · 输入 {run.usage.input_tokens}/{run.usage.input_limit} · 输出 {run.usage.output_tokens}/{run.usage.output_limit} tokens</p>
-        {run.blocker && <p>{run.blocker}</p>}
+        {c.required_statements>0 && <p>必要陈述 {c.required_statements} 条 · 已确认去向 {c.routed_statements} 条</p>}
+        {run.blocker && <p>{run.blocker.startsWith('业务分歧')?'':'技术阻断 · '}{run.blocker}</p>}
         {c.blocked && <p>整份修订暂不能批准，请逐条核对依据。</p>}
         {run.proposal_id?<a className="block underline" target="_blank" rel="noopener noreferrer"
           href={'/p/'+encodeURIComponent(access.projectId)+'/distillation/all?proposal='+encodeURIComponent(run.proposal_id)}>
-          核对审校提案 {run.proposal_id} · 修订 {run.revision}（新窗口）</a>:<p>尚无提案</p>}
+          核对审校提案 {run.proposal_id} · 修订 {run.revision}（新窗口）</a>:<p>{c.destinations?.skip===c.required_statements && c.required_statements>0?'无需生成资产':'尚无提案'}</p>}
       </div>
       <fieldset className="flex flex-wrap gap-2" disabled={busy || !!error}>
         {run.available_actions.filter(a=>actions[a]).map(a=><button key={a} className={field}

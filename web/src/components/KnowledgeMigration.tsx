@@ -101,6 +101,7 @@ function Workspace(props:Props & Access){
     {busy && <p role="status">正在核对范围…</p>}
     {preview && <section className="space-y-2 rounded-xl bg-[var(--tint)] p-3">
       <h3 className="font-semibold">目标文档 {preview.target_documents} 篇 · 授权取证 {preview.evidence_documents} 篇</h3>
+      <p>跨篇核对流程、指标与业务例外。迁移结果按陈述列出去向，未绑定的指标不能取数。</p>
       <p>发布基准 {preview.release_id} · {preview.backend}</p>
       <p>每次最多 {preview.batch_limit} 批 · 任务输入上限 {preview.input_limit} / 输出上限 {preview.output_limit} tokens</p>
       {preview.target_count?<><p>{preview.target_count} 个概念{preview.target_count>preview.targets.length?'（仅展示前 '+preview.targets.length+' 个）':''}</p>

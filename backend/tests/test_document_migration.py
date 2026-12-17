@@ -67,7 +67,12 @@ class _FakeDualModelClient:
                     "normalized_term": "有效订单",
                     "triage_category": triage,
                     "mention_role": "primary_def",
-                    "summary_claim": "已出票且非测试单",
+                    "summary_claim": "\n".join(
+                        line["text"].replace("有效订单需", "有效订单须")
+                        for line in kwargs["lines"]
+                        if 2 <= line["line_no"] <= 3
+                    )
+                    or "已出票且非测试单",
                     "unresolved_terms": ["已出票"],
                     "business_domain": "机票",
                     "applicable_scope": "" if self.force_temporal_warning else "运营订单",

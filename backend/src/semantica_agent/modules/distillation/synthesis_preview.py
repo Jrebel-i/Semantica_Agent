@@ -88,13 +88,16 @@ def merged_anchors(db, run):
         anchor = source.anchor
         if anchor["project_id"] != run.project_id:
             raise stale()
-        fresh[source.fingerprint] = EvidenceAnchorInput(
-            evidence_id=source.fingerprint,
-            doc_id=anchor["doc_id"],
-            version_id=anchor["version_id"],
-            start_line=anchor["start_line"],
-            end_line=anchor["end_line"],
-        )
+        targets = {
+            link.get("target_ref")
+            for link in source.rules
+            if link.get("target_ref")
+            and link.get("destination") not in ("reuse", "reference", "unassigned")
+        }
+        span = {key: anchor[key] for key in ("doc_id", "version_id", "start_line", "end_line")}
+        for target in sorted(targets or {""}):
+            key = digest(target, span) if target else source.fingerprint
+            fresh[key] = EvidenceAnchorInput(evidence_id=key, target_ref=target, **span)
     return fresh
 
 
@@ -141,7 +144,7 @@ def refresh_evidence(db, run, *, settings, user_id=None):
     return prepare_preview(db, run, settings=settings, changes=changes, user_id=user_id)
 
 
-def prepare_preview(db, run, *, settings, changes, user_id=None):
+def prepare_preview(db, run, *, settings, changes, user_id=None, topic_bindings=None):
     """Store an idempotent preview in the worker's fenced result transaction."""
     uid = run.user_id if user_id is None else user_id
     result = validate_candidate(db, run, settings=settings, user_id=uid, changes=changes)
@@ -181,6 +184,7 @@ def prepare_preview(db, run, *, settings, changes, user_id=None):
         ],
         evidence_refs=refs,
         evidence_items=items,
+        **({"topic_bindings": topic_bindings} if topic_bindings else {}),
         summary_note="采纳知识归并预览",
     ).model_dump(mode="json", exclude_unset=True)
     previous = db.scalar(
@@ -247,6 +251,16 @@ def checked_preview(db, proposal, revision, preview_id, *, user_id, settings, ad
             or latest_preview(db, proposal) is not row
         ):
             raise stale()
+        if proposal.source == "migration" and run.previous_id:
+            # The adopted target replaces its parent. Other targets remain part of this revision.
+            for peer in current_runs(db, proposal):
+                if peer.run_id == run.previous_id:
+                    continue
+                if peer.revision != row.revision or peer.frozen != run.frozen:
+                    raise stale()
+                peer.revision = row.revision + 1
+                peer.version += 1
+                peer.updated_at = _utc_now()
         row.adopted_revision = run.revision = row.revision + 1
         run.version += 1
         run.updated_at = _utc_now()

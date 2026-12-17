@@ -39,7 +39,13 @@ def validate_candidate(
     ):
         raise invalid()
     reauthorize(db, user_id=user_id, settings=settings, frozen=live.frozen)
-    if live.phase != "merged" or live.blocker or coverage(db, live.run_id)["blocked"]:
+    # Overlay validation also runs while computing destinations. Publication and approval
+    # require the final per-statement routes and independently recheck their targets.
+    if (
+        live.phase != "merged"
+        or live.blocker
+        or coverage(db, live.run_id, before_routing=True)["blocked"]
+    ):
         raise invalid()
     for item in changes:
         require_writable_zone_c_path(item.file_path)

@@ -101,6 +101,19 @@ S01 运维入口沿用工作台平台管理权限。系统事件和任务的列�
 - S07 以确定性完整清单去重，包含项目、A 快照、B 批次、C 提交、索引配置、`build_contract_version` 和 `evidence_sha256`（按稳定标识、段落排序的获批清单摘要）。`GET /api/v1/knowledge/{project_id}/zone-c/published?release_id=...` 可固定读取本项目已发布历史版本。仍需当前 `knowledge:assets`，撤回即时过滤。未指定版本读当前。未命中、跨项目发布或缺少本版清单返回 409。导出仍校验当前版本。
 - 发布目录新增 `build_contract_version`、`evidence_sha256` 与 `evidence_manifest[]`。可见条目包含 `entity_ref`、可空 `section_anchor`、`definition_sha256`（段落为正文摘要）、`proposal_id`、`revision`、`source_evidence_sha256` 和该修订的 `evidence_sha256`。原文定位留在受限审校侧。MCP 十项工具与输入输出不变。
 
+### S17.6 跨篇迁移与逐条审校 · #125
+
+业务文档沿用 S16 的 `full`、`incremental`、`selected` 预览及发起接口。目标范围决定要迁移的术语，取证仍限同一项目的授权冻结发布。数仓任务保留逐目标的预算、检查点和独立核验，最后一个完成的目标在项目锁内归并同批候选。单篇确认、迁移、审批、发布与获得取数资格分别判断。
+
+- S04 生成和核验按 `statement_type` 区分 `process`、`definition`、`formula`、`exception` / `boundary`、`reference`、`skip`，明确的场景成员关系用 `scenario`。S16 对说明类只核对原文、范围和类别。否定、条件、公式不能借跳过或仅引用消失。确认跳过须有已确认来源和两阶段一致结果，无需生成资产。
+- `GET /distillation/{project_id}/synthesis-runs/{synthesis_run_id}` 和任务执行列表的 `coverage` 新增 `required_statements`、`routed_statements` 与 `destinations`。原分母和核实率按出处统计。一处多条陈述分别计数，同一条陈述在不同原文出现时保留每处依据。
+- 原 `GET .../synthesis-runs/{synthesis_run_id}/evidence` 和新增 `GET /distillation/{project_id}/synthesis-reviews/{proposal_id}?expected_revision=1&page=1&page_size=20` 均返回 `SynthesisEvidencePage`。前者按执行版本读取，后者只查当前迁移修订，`version` 为修订号，过期返回 409。需要当前项目 `distill:manage`、`knowledge:assets`、`ask:chat` 和冻结来源授权，响应 `no-store`。未成稿的分歧在执行证据中核对。
+- `rules[]` 保留指纹、状态和理由，增加 `destination`、`target_ref`、`paragraph`、`proposal_id`、`scope`、`effective_from`、`effective_to`、`conflict_quote` 与 `alternatives[]`。仅业务分歧返回冲突陈述，双方按 `anchor` 追溯。已发布对照项含 `ref`、`path`、`definition`。缺证、格式、调用或预算失败不作为双方口径。`process`、`metric_candidate` 为归并中间状态。终态包括 `topic`、`rule`、`concept`、`scenario`、`metric`、`pending_metrics`、`unassigned`、`reuse`、`reference`、`skip`，`conflict` 需审校。待归属提案单独保存，沿用 S17.3，待绑定标明不能取数。
+- `coverage.recovery` 为可空的恢复提示。历史迁移 `MERGED` 链接缺少去向、应有的目标标识或结构化语义摘要时，`blocked=true`，执行详情 `blocker` 同步提示。审批返回 HTTP 409 和 `SYNTHESIS_REANALYSIS_REQUIRED`。按执行版本调用 `reanalyze` 后，需在原提案显式采纳新预览。原生候选无法恢复或其他目标的冻结发布已变时，重新发起完整迁移。旧记录不自动补造去向。
+- 同一术语、同一物理位置的陈述按规范化摘要及出现次数核对，顺序不影响结果。否定、条件、例外和生效限定不可归为背景或跳过。有效期按闭区间比较，不交叠的同名口径可分别登记。匹配规则和场景时采用业务内容及成员集合，复用人工标识。正式指标核对表达式、单位、适用范围、过滤及变体，不能证明绑定的 SQL 公式留在执行阻断项，不写进待绑定条目。
+- 审批重新核对每个结构化目标的冻结语义摘要、专题段落内容及原文版本行范围。单目标重新分析使用同修订、同冻结发布的其他有效目标共同规划，采纳预览时同步推进其余目标的修订号。未采纳前保留原稿和原依据。
+- 本体根 `annotations.semantica.rules[]` 为闭合的非公式规则。必填 `ref=rule:<domain>__<key>`、`display_name`、`description`、`scope`、非空 `concept_refs`，可选 `conditions`、`exceptions`、ISO 日期 `effective_from`、`effective_to`。整树检查标识、概念引用和日期顺序。仅在有明确逻辑字段、既有数据集与映射且通过 B 区校验时新增绑定或正式聚合候选。专题按 S17.4 绑定段落，来源位置不写入 C 区。十个 MCP 工具的输入输出保持不变。
+
 ## MCP 工具与 SSE 事件
 
 S08 持有项目 MCP 传输及工具注册，以下模块提供用例。工具参数、样例和项目类型以契约 §3 为准。
@@ -277,6 +290,7 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 | GET | `/distillation/{project_id}/synthesis-tasks/{task_id}/references` | 同上，仅执行 ID 和版本 |
 | POST | `/distillation/{project_id}/synthesis-runs/{synthesis_run_id}/evidence/{fingerprint}/exclude` | 同上，版本、单条理由与幂等键必填 |
 | GET | `/distillation/{project_id}/synthesis-runs/{synthesis_run_id}/evidence` | 同上 |
+| GET | `/distillation/{project_id}/synthesis-reviews/{proposal_id}` | 同上，必填 `expected_revision`，按页核对当前迁移修订的陈述去向 |
 | POST | `/distillation/{project_id}/synthesis-runs/{synthesis_run_id}/{pause,resume,reanalyze,cancel}` | 同上，执行版本与幂等键必填 |
 | GET | `/distillation/{project_id}/{channel}/items` | `distill:manage` |
 | GET | `/distillation/{project_id}/{channel}/items/{item_id}` | `distill:manage` |

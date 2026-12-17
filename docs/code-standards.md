@@ -58,8 +58,11 @@
 
 | 测试 | 失败摘要 | issue |
 | --- | --- | --- |
-
-（首次全量跑完后填入。）
+| `test_migration_delivery.py::test_delivery[conversation]` | 旧通道准备 `ontology/air.yaml` 被原生路径校验拒绝（基线 `174a7ef`） | [#131](https://github.com/Jrebel-i/Semantica_Agent/issues/131) |
+| `test_migration_delivery.py::test_delivery[coldstart]` | 同上 | [#131](https://github.com/Jrebel-i/Semantica_Agent/issues/131) |
+| `test_migration_delivery.py::test_delivery[correction]` | 同上 | [#131](https://github.com/Jrebel-i/Semantica_Agent/issues/131) |
+| `test_migration_delivery.py::test_delivery[gaps]` | 同上 | [#131](https://github.com/Jrebel-i/Semantica_Agent/issues/131) |
+| `test_migration_delivery.py::test_delivery[b_zone_alignment]` | 同上 | [#131](https://github.com/Jrebel-i/Semantica_Agent/issues/131) |
 
 ## 从 LESSONS 升级的规则
 

@@ -12,7 +12,12 @@ from semantica_agent.request_budget import BudgetError
 from . import evidence_ledger as ledger
 from . import semantic_batches, semantic_extract, semantic_reduce
 from . import synthesis_records as records
-from .evidence_identity import evidence_fingerprint, semantic_fingerprint
+from .evidence_identity import (
+    Narrative,
+    evidence_fingerprint,
+    parse_statement,
+    semantic_fingerprint,
+)
 from .evidence_sources import iter_sources
 
 _FAILURES = (
@@ -62,6 +67,10 @@ def _pending(engine, settings, run, user_id, pending):
             if evidence_fingerprint(anchor, text) != row["id"]:
                 raise ledger.invalid()
             source["text"] = text
+            if mention.get("triage_category") == "SKIP_DISTILL" and not mention.get(
+                "statement_type"
+            ):
+                mention = dict(mention, statement_type="skip")
             source["mentions"].append(
                 {
                     name: mention.get(name)
@@ -169,8 +178,15 @@ def _save(engine, settings, run, calls, rules, issues, blocker, job):
                 item.rules = [dict(link, status="CONFLICTED", reason=reason) for link in item.rules]
             ledger._record(db, live, item, user_id)
         db.flush()
-        stats = ledger.coverage(db, live.run_id)
+        stats = ledger.coverage(db, live.run_id, before_routing=True)
         live.blocker = blocker or ("仍有来源或规则待核实" if stats["blocked"] else None)
+        if stats["by_status"]["CONFLICTED"] and any(
+            row.rules
+            for row in db.scalars(
+                select(ledger.Evidence).filter_by(run_id=live.run_id, status="CONFLICTED")
+            )
+        ):
+            live.blocker = "业务分歧 · 两阶段已核实双方原文，请核对范围、有效期和口径"
         live.phase = "blocked" if live.blocker else "merged"
         live.updated_at = _utc_now()
         if job:
@@ -199,7 +215,7 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
             raise ledger.invalid()
         user_id = records.authorize(db, run, settings, job)
         rules = {
-            item.fingerprint: [records.Rule.model_validate(link["rule"]) for link in item.rules]
+            item.fingerprint: [parse_statement(link["rule"]) for link in item.rules]
             for item in db.scalars(select(ledger.Evidence).filter_by(run_id=run_id))
             if item.status in ("VERIFIED", "MERGED")
         }
@@ -229,11 +245,15 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
                 issues.update(pending)
         if rules and not blocker:
             model = calls.models[0]
+            structured = {
+                key: [r for r in values if not isinstance(r, Narrative)]
+                for key, values in rules.items()
+            }
             merged, review = semantic_reduce.reduce_rules(
-                rules, window=model.window, model=model.model, invoke=journal.reduce
+                structured, window=model.window, model=model.model, invoke=journal.reduce
             )
             issues.update(review)
-            for key, values in rules.items():
+            for key, values in structured.items():
                 if any(semantic_fingerprint(r) not in merged for r in values):
                     issues.setdefault(key, "归并未覆盖全部规则")
         calls.check()

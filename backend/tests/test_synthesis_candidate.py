@@ -1,12 +1,14 @@
 """S16.3 candidate checks on published A/B/C snapshots before any proposal is created."""
 
 import pytest
+from native_adp_helpers import MAPPING as MAP
+from native_adp_helpers import ONTOLOGY as ONT
+from native_adp_helpers import commit_adp, native_files, prepare
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from test_document_snapshots import kb as kb
 from test_evidence_ledger import pair, rule, step
 from test_zone_b_publication import warehouse as warehouse
-from test_zone_c_git_commit import _air_docs
 
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory
@@ -14,8 +16,9 @@ from semantica_agent.modules.distillation import evidence_ledger as ledger
 from semantica_agent.modules.distillation.synthesis_candidate import validate_candidate
 from semantica_agent.modules.semantics.batch_validator import BatchFileChangeInput
 
-ONT = "ontology/air.yaml"
-MAP = "mappings/air.mapping.yaml"
+
+def _air_docs():
+    return {f["file_path"]: f["yaml_content"] for f in native_files()}
 
 
 def _merge(db, run, settings):
@@ -81,12 +84,12 @@ def test_rechecks_ledger_blockers_and_forbids_mapping_in_knowledge_only(kb):
         args["changes"].append(BatchFileChangeInput(MAP, "create", yaml_content=_air_docs()[MAP]))
         with pytest.raises(AppError) as blocked:
             validate_candidate(db, run, **args)
-        assert blocked.value.code == "SEMANTIC_PURE_KNOWLEDGE_FORBIDS_MAPPING"
+        assert blocked.value.code == "SEMANTIC_SCHEMA_VIOLATION"
+        assert "纯知识项目" in blocked.value.message
 
 
 def test_three_layers_change_together_and_unedited_consumers_must_still_resolve(warehouse):
     from test_agent_runners_and_probes import PLAT_LITELLM_SECRET
-    from test_build_sources import prepare_warehouse
     from test_document_migration import _FakeDualModelClient
     from test_document_snapshots import publish_version
     from test_frozen_sources import publish
@@ -109,7 +112,8 @@ def test_three_layers_change_together_and_unedited_consumers_must_still_resolve(
         ),
     ).is_success
     publish_version(client, state.settings, "有效订单", "proj_dw")
-    prepare_warehouse(warehouse)
+    prepare(warehouse)
+    commit_adp(client, native_files())
     params = publish(client, "proj_dw")
     args = dict(user_id=params["user_id"], settings=state.settings)
     run = ledger.discover(
@@ -123,9 +127,7 @@ def test_three_layers_change_together_and_unedited_consumers_must_still_resolve(
         BatchFileChangeInput(
             path,
             "update",
-            yaml_content=content.replace(
-                "concept:channel__android_native_client", "concept:channel__android_app"
-            ),
+            yaml_content=content.replace("concept:air__order_code", "concept:air__order_no"),
         )
         for path, content in _air_docs().items()
     ]

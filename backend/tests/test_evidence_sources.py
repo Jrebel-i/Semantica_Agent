@@ -65,7 +65,18 @@ def test_offsets_reconstruct_exact_unicode_line(kb):
 
     client, settings = kb
     settings.platform_model_budgets["qwen-max"] = ModelBudget(window=5500, output=1024, margin=512)
-    client.app.state.zone_a_migration_client = Batches()
+
+    class OffsetBatches(Batches):
+        def generate_structured_candidates(self, **kwargs):
+            result = super().generate_structured_candidates(**kwargs)
+            if "非测试单" in kwargs["lines"][-1]["text"]:
+                result["mentions"][0].update(
+                    normalized_term="有效订单", summary_claim="已出票且非测试单"
+                )
+                result["candidates"][0].update(term="有效订单", summary="已出票且非测试单")
+            return result
+
+    client.app.state.zone_a_migration_client = OffsetBatches()
     long = "订单" * 1600
     publish_version(client, settings, "\n" + long)
     rows = list(read(scope(client), "订单"))
@@ -185,12 +196,12 @@ def test_version_change_between_mentions_invalidates_next_anchor(kb):
 
 
 def test_warehouse_detail_rechecks_live_b_scope(warehouse):
-    from test_build_sources import prepare_warehouse
+    from native_adp_helpers import prepare
 
     from semantica_agent.modules.distillation.evidence_sources import reauthorize
     from semantica_agent.modules.warehouse.models import DtbPullConfig
 
-    prepare_warehouse(warehouse)
+    prepare(warehouse)
     params = publish(warehouse[0], "proj_dw")
     frozen = freeze_sources(**params)
     settings = params["settings"]

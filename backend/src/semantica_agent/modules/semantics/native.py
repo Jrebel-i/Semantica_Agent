@@ -230,7 +230,29 @@ class PendingMetric(Closed):
         return value
 
 
+class BusinessRule(Closed):
+    ref: str = Field(pattern=r"^rule:[a-z][a-z0-9_]*__[a-z][a-z0-9_]*$", max_length=160)
+    display_name: Label
+    description: Text
+    scope: Text
+    concept_refs: list[ConceptRef] = Field(min_length=1)
+    conditions: list[Text] = []
+    exceptions: list[Text] = []
+    effective_from: str | None = None
+    effective_to: str | None = None
+
+    @field_validator("effective_from", "effective_to")
+    @classmethod
+    def day(cls, value):
+        from datetime import date
+
+        if value is not None and date.fromisoformat(value).isoformat() != value:
+            raise ValueError("有效期须为 ISO 日期")
+        return value
+
+
 class OntologyData(Versioned):
+    rules: list[BusinessRule] = []
     scenarios: list[Scenario] = []
     pending_metrics: list[PendingMetric] = []
 
@@ -424,7 +446,7 @@ def index_document(doc, refs):
     if isinstance(doc, Ontology):
         _check_business_text("description", doc.description or "")
         if doc.annotations:
-            for key in ("scenarios", "pending_metrics"):
+            for key in ("scenarios", "pending_metrics", "rules"):
                 for i, entry in enumerate(getattr(doc.annotations.semantica, key)):
                     prefix = f"annotations.semantica.{key}[{i}]"
                     unique(refs, entry.ref, prefix + ".ref")
@@ -546,6 +568,13 @@ def _check_members(docs, refs):
     locations = {}
     for path, doc in docs.items():
         root = ontology_data(doc)
+        for i, entry in enumerate(root.get("rules", [])):
+            field = f"annotations.semantica.rules[{i}]"
+            concepts = entry["concept_refs"]
+            if set(concepts) - refs or len(set(concepts)) != len(concepts):
+                yield path, field, "规则概念引用缺失或重复"
+            if (entry.get("effective_from") or "") > (entry.get("effective_to") or "9999-12-31"):
+                yield path, field, "规则有效期倒置"
         for i, entry in enumerate(root.get("pending_metrics", [])):
             field = f"annotations.semantica.pending_metrics[{i}].depends_on_metrics"
             deps = entry.get("depends_on_metrics", [])

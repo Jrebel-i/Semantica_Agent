@@ -24,6 +24,9 @@ def prepare(kb, count=1, unresolved=False, tails=None):
         if not unresolved:
             mention["unresolved_terms"] = []
         mention["end_line"] = 2
+        mention["summary_claim"] = next(
+            line["text"] for line in kw["lines"] if line["line_no"] == 2
+        )
         return data
 
     fake.generate_structured_candidates = candidates

@@ -119,7 +119,7 @@ def test_page_fences_revision_and_only_returns_anchor_and_rule_references(publis
     data = response.json()["data"]
     assert data["total"] == 1 and data["version"] == 2
     (ref,) = data["items"][0]["rules"]
-    assert set(ref) == {"fingerprint", "status", "reason"}
+    assert ref["fingerprint"] and ref["conflict_quote"] is None and not ref["alternatives"]
     assert ref["status"] == "EXTRACTED" and ref["reason"] == "待交叉核对"
     counts = client.get(ROOT + run.run_id).json()["data"]["coverage"]
     assert counts["unique_rules"] == counts["by_status"]["PENDING"] == 1

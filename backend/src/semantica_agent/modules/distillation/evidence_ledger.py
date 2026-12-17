@@ -100,11 +100,16 @@ def create(db, *, user_id, task_id, frozen, target, source):
     return run
 
 
-def coverage(db, run_id):
+def coverage(db, run_id, *, before_routing=False):
     db.flush()
     counts = Counter(dict.fromkeys(STATES, 0))
     raw = 0
     distinct = set()
+    destinations = Counter()
+    required_statements = 0
+    recovery = None
+    run = db.get(Run, run_id)
+    missing_routes = False
     blocked = False
     rows = db.execute(
         select(Evidence.status, Evidence.mentions, Evidence.rules, Evidence.required)
@@ -119,13 +124,81 @@ def coverage(db, run_id):
             status != "MERGED" or not rules or any(r["status"] != "MERGED" for r in rules)
         ):
             blocked = True
+        if required:
+            assigned = {mid for link in rules for mid in link.get("mention_ids", [])}
+            required_statements += len(rules) + sum(
+                m.get("mention_id") not in assigned for m in mentions
+            )
+        if status == "MERGED":
+            if (
+                not required
+                or not mentions
+                or any(m.get("mention_id") not in assigned for m in mentions)
+            ):
+                blocked = True
+            for link in rules:
+                destination = link.get("destination")
+                if (
+                    not destination
+                    or (
+                        destination != "skip"
+                        and not link.get("target_ref")
+                        and run
+                        and run.proposal_id
+                    )
+                    or (
+                        (link.get("target_ref") or "").startswith(("rule:", "metric:", "scenario:"))
+                        and destination != "unassigned"
+                        and not link.get("asset_identity")
+                    )
+                ):
+                    missing_routes = True
+                kind = link.get("rule", {}).get("statement_type")
+                if not kind:
+                    blocked = True
+                    continue
+                allowed = {
+                    "process": {"process", "topic", "reuse"},
+                    "scenario": {"scenario", "reuse"},
+                    "reference": {"reference"},
+                    "skip": {"skip"},
+                    "formula": {
+                        "metric_candidate",
+                        "metric",
+                        "pending_metrics",
+                        "unassigned",
+                        "reuse",
+                    },
+                }.get(
+                    kind,
+                    {"rule", "reuse", "concept"} if kind == "definition" else {"rule", "reuse"},
+                )
+                if link.get("destination") not in allowed or not link.get("reason"):
+                    blocked = True
+                elif link.get("target_ref") or link["destination"] == "skip":
+                    destinations[link["destination"]] += 1
         if required and status == "EXCLUDED":
+            blocked = True
+    if missing_routes and run and run.source == "migration" and not before_routing:
+        from .models import DistillationProposal
+
+        # A linked manual preview can use the same extraction ledger without creating assets.
+        linked = db.get(DistillationProposal, run.proposal_id) if run.proposal_id else None
+        if not linked or linked.source == "migration":
+            recovery = "历史迁移缺少去向，请重新分析并采纳预览。旧格式或基准失效时请重建任务"
+            blocked = True
+    if not before_routing and required_statements != destinations.total():
+        if run and run.source == "migration" and run.frozen.get("project_type") == "warehouse":
             blocked = True
     total = counts.total()
     n = total - counts["EXCLUDED"]
     merged = counts["MERGED"]
     verified = merged + counts["VERIFIED"]
     return dict(
+        recovery=recovery,
+        required_statements=required_statements,
+        routed_statements=destinations.total(),
+        destinations=dict(destinations),
         raw_mentions=raw,
         unique_sources=total,
         unique_rules=len(distinct),
@@ -172,6 +245,18 @@ def gather_many(engine, settings, *, user_id, frozen, targets):
         gathered = groups[names[mention["normalized_term"].strip().casefold()]]
         key = evidence_fingerprint(anchor, text)
         status, reason = classify(mention, text)
+        if status == "EXCLUDED" and mention.get("triage_category") in (
+            "SCENARIO_CONTEXT",
+            "SKIP_DISTILL",
+        ):
+            status, reason = "PENDING", "核对背景或跳过依据"
+            if not mention.get("statement_type"):
+                mention = dict(
+                    mention,
+                    statement_type="skip"
+                    if mention["triage_category"] == "SKIP_DISTILL"
+                    else "process",
+                )
         item = gathered.setdefault(
             key,
             Evidence(
@@ -248,8 +333,13 @@ def require_reviewed(db, proposal, user_id, settings=None):
     """Both individual and batch decisions pass through this fence."""
     from .evidence_sources import reauthorize
 
-    for run in reviewed_runs(db, proposal, lock=True):
+    runs = reviewed_runs(db, proposal, lock=True)
+    for run in runs:
         reauthorize(db, user_id=user_id, settings=settings, frozen=run.frozen)
+    if proposal.source == "migration":
+        from .synthesis_draft import check_routes
+
+        check_routes(db, proposal, runs)
 
 
 def reviewed_runs(db, proposal, *, lock=False):
@@ -265,12 +355,21 @@ def reviewed_runs(db, proposal, *, lock=False):
             .order_by(SynthesisPreview.sequence.desc())
             .limit(1)
         )
+        stats = coverage(db, run.run_id)
+        if stats["recovery"]:
+            raise AppError(
+                status_code=409, code="SYNTHESIS_REANALYSIS_REQUIRED", message=stats["recovery"]
+            )
         if (
             run.revision != proposal.current_revision
             or run.phase != "merged"
             or (last is not None and last.adopted_revision is None)
             or run.blocker
-            or coverage(db, run.run_id)["blocked"]
+            or stats["blocked"]
+            or (
+                proposal.source == "migration"
+                and stats["routed_statements"] != stats["required_statements"]
+            )
         ):
             raise invalid()
     return runs
@@ -327,7 +426,7 @@ def _missing_mentions(item):
 
 
 def _advance(target, item, links):
-    from .evidence_identity import Rule, semantic_fingerprint
+    from .evidence_identity import Narrative, parse_statement, semantic_fingerprint
 
     if not links:
         raise invalid()
@@ -340,7 +439,7 @@ def _advance(target, item, links):
     }
     seen = set()
     for entry in links:
-        rule = Rule.model_validate(entry["rule"])
+        rule = parse_statement(entry["rule"])
         key = semantic_fingerprint(rule)
         status = entry["status"]
         reason = entry["reason"].strip()
@@ -379,12 +478,19 @@ def _advance(target, item, links):
             status=status,
             reason=reason,
             rule=rule.model_dump(mode="json"),
+            destination=(
+                rule.statement_type
+                if isinstance(rule, Narrative)
+                else "metric_candidate"
+                if rule.statement_type == "formula"
+                else "rule"
+            ),
         )
     return list(by_id.values())
 
 
 def _check_conflicts(db, run, touched, active):
-    from .evidence_identity import Rule, conflicts, subject
+    from .evidence_identity import Narrative, conflicts, parse_statement, subject
 
     # Compare distinct rules once. Every location keeps its own verification state.
     rules = {}
@@ -394,11 +500,14 @@ def _check_conflicts(db, run, touched, active):
         for entry in row.rules:
             key = entry["fingerprint"]
             if key not in rules:
-                rules[key] = Rule.model_validate(entry["rule"])
+                candidate = parse_statement(entry["rule"])
+                if isinstance(candidate, Narrative):
+                    continue
+                rules[key] = candidate
                 groups.setdefault(subject(rules[key]), []).append(key)
             sources.setdefault(key, []).append(row)
     disputed = set()
-    for key in active:
+    for key in active & rules.keys():
         for other in groups[subject(rules[key])]:
             if key != other and conflicts(rules[key], rules[other]):
                 disputed.update((key, other))

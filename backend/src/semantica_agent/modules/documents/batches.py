@@ -24,6 +24,7 @@ from .migrator import (
 )
 from .parser import _MD_TABLE_SEP_RE
 from .review import EXAMPLES, GUIDANCE, direct_anchor, feedback, template_guidance
+from .statements import statement_key
 
 Record = dict[str, Any]
 PLAN_VERSION = "physical-v1"
@@ -478,9 +479,12 @@ def combine(
                     term = str(
                         item.get("term" if key == "candidates" else "normalized_term") or ""
                     ).strip()
-                    identity = (start, end, term)
                     if key == "candidates":
-                        candidates.add(identity)
+                        candidates.add((str(start), str(end), term))
+                    summary = item.get("summary" if key == "candidates" else "summary_claim")
+                    identity = statement_key(
+                        dict(item, normalized_term=term, summary_claim=str(summary))
+                    )
                     found[identity] += 1
                     if found[identity] > 1:
                         codes["DUPLICATE_EVIDENCE"] = "同一出处重复计入"
@@ -491,7 +495,7 @@ def combine(
         if (
             len(coverage) != 2
             or coverage[0] != coverage[1]
-            or (len(results) > 1 and not candidates.issubset(coverage[0]))
+            or (len(results) > 1 and not candidates.issubset(k[:3] for k in coverage[0]))
         ):
             codes["MENTION_COVERAGE_MISMATCH"] = "生成与核验的提及覆盖不一致"
         if codes:

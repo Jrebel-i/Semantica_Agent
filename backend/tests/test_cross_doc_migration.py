@@ -1,0 +1,1083 @@
+"""S17.6 public extraction and frozen migration boundaries."""
+
+import json
+
+import pytest
+from native_adp_helpers import REVIEW, build_release, data, prepare
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+from test_document_snapshots import confirm
+from test_native_knowledge_topics import decide
+from test_native_knowledge_topics import sources as sources
+from test_zone_b_publication import warehouse as warehouse
+
+from semantica_agent.modules.distillation.evidence_identity import evidence_fingerprint
+from semantica_agent.modules.distillation.models import DistillationProposal
+from semantica_agent.modules.distillation.semantic_extract import validate_extract
+from semantica_agent.modules.distillation.semantic_pipeline import analyze
+from semantica_agent.modules.jobs.models import BackgroundJob
+from semantica_agent.modules.jobs.usecases import claim_job
+
+
+def narrative(text, kind="process", target="ADP"):
+    anchor = dict(
+        project_id="proj_dw",
+        doc_id="adp",
+        version_id="v1",
+        parser_version="v2",
+        section_id="sec_1",
+        start_line=2,
+        end_line=2,
+    )
+    key = evidence_fingerprint(anchor, text)
+    mention = dict(
+        mention_id="m",
+        statement_type=kind,
+        triage_category="SCENARIO_CONTEXT",
+        mention_role="context",
+        unresolved_terms=[],
+    )
+    source = dict(id=key, anchor=anchor, text=text, mentions=[mention])
+    answer = dict(
+        core_definitions=[],
+        formulas_and_grains=[],
+        filters_and_exclusions=[],
+        exceptions_and_boundaries=[],
+        intra_batch_conflicts=[],
+        unresolved_subterms=[],
+        source_coverage=[dict(source_id=key, rule_ids=["p"])],
+    )
+    answer["core_definitions"].append(
+        dict(
+            id="p",
+            source_id=key,
+            quote=text,
+            rule=dict(statement_type=kind, target=target, assertion=text),
+        )
+    )
+    return source, answer
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "退款不予结算。",
+        "退款无需计费。",
+        "订单永不结算。",
+        "仅本月有效。",
+        "本月起执行。",
+        "Excluded orders are never settled.",
+    ],
+)
+def test_restricted_statements_never_become_skip_or_process(text):
+    for kind in ("skip", "process"):
+        source, answer = narrative(text, kind)
+        if kind == "skip":
+            source["mentions"][0].update(triage_category="SKIP_DISTILL", mention_role="note")
+        assert validate_extract("ADP", [source], answer)[1], text
+        from semantica_agent.modules.distillation.evidence_identity import classify
+
+        mention = dict(
+            source["mentions"][0],
+            normalized_term="订单",
+            summary_claim=text,
+            section_id="sec_1",
+            start_line=1,
+            end_line=1,
+            business_domain="机票",
+            applicable_scope="订单",
+        )
+        assert classify(mention, text)[0] == "PENDING"
+        assert "RESTRICTED_STATEMENT" in {
+            d["code"] for d in audit_statements(text, [mention], [mention])["verification_diffs"]
+        }
+
+
+def test_same_anchor_requires_each_distinct_statement():
+
+    claims = ["订单按原价结算。", "订单按月入账。"]
+    text = "".join(claims)
+    mentions = [
+        dict(
+            normalized_term="订单",
+            summary_claim=s,
+            section_id="sec_1",
+            start_line=1,
+            end_line=1,
+            triage_category="DEFINITIONAL",
+        )
+        for s in claims
+    ]
+
+    for checked in (mentions[:1], mentions[1:], mentions[:1] * 2):
+        assert "MISSING_STATEMENT" in {
+            x["code"] for x in audit_statements(text, mentions, checked)["verification_diffs"]
+        }
+    assert not audit_statements(text, mentions, mentions[::-1])["verification_diffs"]
+
+
+def audit_statements(text, mentions, checked):
+    from semantica_agent.modules.documents.migrator import audit_dual_model_outputs
+
+    return audit_dual_model_outputs(
+        project_id="proj_dw",
+        project_type="warehouse",
+        doc_id="doc",
+        version_id="v1",
+        content_sha256="a" * 64,
+        parser_version="v2",
+        normalized_text=text,
+        lines=[dict(text=text, line_no=1, section_id="sec_1")],
+        sections=[dict(section_id="sec_1")],
+        parser_warnings=[],
+        generated_payload=dict(mentions=mentions, candidates=[]),
+        verification_payload=dict(
+            status="ok",
+            verified_mentions=checked,
+            verification_diffs=[],
+            pending_verification_items=[],
+        ),
+    )
+
+
+def test_flow_without_unit_or_grain_is_a_verified_statement():
+    source, answer = narrative("支付与结算可能发生在不同日期。")
+    try:
+        claims, issues = validate_extract("ADP", [source], answer)
+    except ValueError as exc:
+        raise AssertionError("纯流程被强制要求提供量纲") from exc
+    assert not issues and claims[source["id"]][0].assertion == source["text"]
+    for text in ("退款不计入成交额", "仅自2025年起生效", "例外订单须扣减", "GMV=支付金额"):
+        source, answer = narrative(text)
+        assert validate_extract("ADP", [source], answer)[1]
+
+
+TASKS = REVIEW + "/synthesis-tasks"
+ZONE = "/api/v1/knowledge/proj_dw/zone-a"
+
+
+def upload(client, name, statements):
+    def generate(**kwargs):
+        mentions = []
+        candidates = []
+        for i, (target, kind, text) in enumerate(statements, 2):
+            anchor = dict(section_id="sec_1", start_line=i, end_line=i)
+            role = {
+                "process": "context",
+                "scenario": "context",
+                "definition": "primary_def",
+                "formula": "formula",
+                "skip": "note",
+                "reference": "context",
+                "exception": "boundary_patch",
+            }[kind]
+            category = (
+                "SKIP_DISTILL"
+                if kind == "skip"
+                else "SCENARIO_CONTEXT"
+                if role == "context"
+                else "DEFINITIONAL"
+            )
+            mentions.append(
+                dict(
+                    **anchor,
+                    normalized_term=target,
+                    statement_type=kind,
+                    mention_role=role,
+                    triage_category=category,
+                    summary_claim=text,
+                    unresolved_terms=[],
+                    business_domain="机票",
+                    applicable_scope="订单",
+                )
+            )
+            candidates.append(dict(**anchor, term=target, summary=text))
+        return dict(mentions=mentions, candidates=candidates, pending_verification_items=[])
+
+    client.app.state.zone_a_migration_client.generate_structured_candidates = generate
+    body = "\n".join(["# " + name, *[s[2] for s in statements]]) + "\n"
+    item = data(
+        client.post(
+            ZONE + "/documents", files=[("files", (name + ".md", body.encode(), "text/markdown"))]
+        )
+    )["items"][0]
+    task = data(client.post(f"{ZONE}/migration-tasks/{item['task_id']}/run"))
+    assert task["status"] == "migrating", task
+    return confirm(client, client.app.state.settings, task)
+
+
+class MapClient:
+    def complete(self, **kwargs):
+        payload = json.loads(json.loads(kwargs["request"])["messages"][1]["content"])
+        answer = narrative("流程")[1]
+        answer["source_coverage"].clear()
+        answer["core_definitions"].clear()
+        for i, source in enumerate(payload["sources"]):
+            text = source["text"]
+            kind = source["mentions"][0]["statement_type"]
+            rule = dict(
+                statement_type=kind,
+                target=payload["target"],
+                assertion=text,
+                business_domain="机票",
+                applicable_scope="订单",
+            )
+            if kind == "scenario":
+                rule["metric_names"] = ["GMV"]
+            group = "core_definitions"
+            if kind in ("formula", "definition", "exception"):
+                rule.update(
+                    object="订单",
+                    unit="不适用",
+                    precision="不适用",
+                    grain="不适用",
+                    effective_from=None,
+                    effective_to=None,
+                    formula=None,
+                    conditions=[],
+                    exceptions=["退款排除"] if "退款排除" in text else [],
+                )
+                if kind == "formula":
+                    group = "formulas_and_grains"
+                    rule["formula"] = text.rstrip("。").split("，")[0]
+                    if "SUM(" in text and "order_code" in text:
+                        rule.update(unit="元", precision="0.01", grain="order_code")
+                if kind == "exception":
+                    group = "exceptions_and_boundaries"
+            answer[group].append(dict(id=str(i), source_id=source["id"], quote=text, rule=rule))
+            answer["source_coverage"].append(dict(source_id=source["id"], rule_ids=[str(i)]))
+        return answer
+
+
+def migrate(client, key):
+    preview = data(client.post(TASKS + "/preview", json=dict(mode="full")))
+    body = dict(mode="full", preview_digest=preview["preview_digest"], idempotency_key=key)
+    task = data(client.post(TASKS, json=body))
+    assert task == data(client.post(TASKS, json=body))
+    path = TASKS + "/" + task["task_id"]
+    state = client.app.state
+    for run in data(client.get(path))["items"]:
+        rid = run["synthesis_run_id"]
+        with Session(state.engine) as db:
+            jid = db.scalar(
+                select(BackgroundJob.job_id).filter_by(
+                    kind="synthesis", dedupe_key=f"{rid}:{run['version']}"
+                )
+            )
+        assert jid, run
+        analyze(
+            state.engine, state.settings, rid, client=MapClient(), job=claim_job(state.engine, jid)
+        )
+    return data(client.get(path))["items"]
+
+
+def test_three_documents_one_topic_two_scenarios_and_one_pending_metric(warehouse, sources):
+    client = warehouse[0]
+    prepare(warehouse)
+    upload(
+        client,
+        "ADP 流程",
+        [
+            ("ADP 流程", "process", "出票后按订单结算。"),
+            ("ADP", "scenario", "ADP 查看 GMV。"),
+            ("大盘", "scenario", "大盘查看 GMV。"),
+        ],
+    )
+    upload(client, "指标字典", [("GMV", "formula", "GMV=订单成交金额。")])
+    upload(client, "结算政策", [("结算订单", "definition", "结算订单指已支付订单，退款排除。")])
+    build_release(client)
+    runs = migrate(client, "first")
+    assert all(r["phase"] == "merged" for r in runs), [(r["target"], r["blocker"]) for r in runs]
+    ids = {r["proposal_id"] for r in runs}
+    assert len(ids) == 1 and None not in ids
+    pid = ids.pop()
+    item = data(client.get(REVIEW + "/items/" + pid))
+    assert {f["layer"] for f in item["files"]} == {"knowledge", "ontology"}
+    root = next(f for f in item["files"] if f["layer"] == "ontology")["structured_doc"][
+        "annotations"
+    ]["semantica"]
+    (metric,) = root["pending_metrics"]
+    assert len(root["scenarios"]) == 2 and all(
+        s["metric_groups"][0]["metrics"] == [metric["ref"]] for s in root["scenarios"]
+    )
+    assert root["rules"][0]["exceptions"] == ["退款排除"]
+    assert (
+        len(
+            {
+                s["doc_id"]
+                for row in item["impact_summary"]["topic_evidence"]
+                for s in row["source_evidence_refs"]
+            }
+        )
+        == 3
+    )
+    assert {r["proposal_id"] for r in migrate(client, "repeat")} == {pid}
+    with warehouse[2]() as db:
+        assert len(list(db.scalars(select(DistillationProposal)))) == 1
+    page = REVIEW + "/synthesis-reviews/" + pid
+    review = data(client.get(page, params={"expected_revision": 1}))
+    assert {link["destination"] for row in review["items"] for link in row["rules"]} == {
+        "topic",
+        "rule",
+        "scenario",
+        "pending_metrics",
+    }
+    assert all(link["paragraph"] for row in review["items"] for link in row["rules"])
+    assert client.get(page, params={"expected_revision": 2}).status_code == 409
+    assert (
+        client.get(page, params={"expected_revision": 1}, headers={"Authorization": ""}).status_code
+        == 401
+    )
+    from test_native_knowledge_topics import commit
+
+    commit(client, item)
+    build_release(client)
+    published = migrate(client, "published")
+    assert all(
+        not r["proposal_id"] and r["coverage"]["destinations"] == {"reuse": 1} for r in published
+    ), published
+    with warehouse[2]() as db:
+        assert len(list(db.scalars(select(DistillationProposal)))) == 1
+
+
+@pytest.mark.parametrize(
+    "kind,text",
+    [
+        ("process", "订单支付后进入结算。"),
+        ("formula", "利润率=订单利润/订单金额。"),
+        ("skip", "会议签到。"),
+    ],
+)
+def test_single_destination_without_invented_dataset(warehouse, sources, kind, text):
+    client = warehouse[0]
+    prepare(warehouse)
+    upload(client, "结算", [("利润率" if kind == "formula" else "结算", kind, text)])
+    build_release(client)
+    for key in ["first", "repeat"]:
+        (run,) = migrate(client, key)
+        assert run["phase"] == "merged" and not run["coverage"]["blocked"], run
+    with warehouse[2]() as db:
+        proposals = list(db.scalars(select(DistillationProposal)))
+        if kind == "skip":
+            assert proposals == []
+            return
+        (proposal,) = proposals
+        item = data(client.get(REVIEW + "/items/" + proposal.proposal_id))
+        if kind == "process":
+            assert [f["layer"] for f in item["files"]] == ["knowledge"]
+        else:
+            assert (
+                not item["files"]
+                and item["impact_summary"]["unassigned_metric"]["business_formula"] == text
+            )
+            assert item["current_revision"] == 1
+
+
+@pytest.mark.parametrize(
+    "a,b",
+    [
+        ("订单金额按含税计算。", "订单金额按净额计算。"),
+        ("退款计入订单金额。", "订单金额中退款排除。"),
+    ],
+)
+def test_disagreement_preserves_both_originals(warehouse, sources, a, b):
+    client = warehouse[0]
+    prepare(warehouse)
+    for name, text in [("字典", a), ("政策", b)]:
+        upload(client, name, [("订单金额", "definition", text)])
+    build_release(client)
+    (run,) = migrate(client, "review")
+    assert run["phase"] == "blocked" and run["blocker"].startswith("业务分歧"), run
+    evidence = data(client.get(REVIEW + "/synthesis-runs/" + run["synthesis_run_id"] + "/evidence"))
+    assert {r["rules"][0]["conflict_quote"] for r in evidence["items"]} == {a, b}
+    assert len({r["anchor"]["doc_id"] for r in evidence["items"]}) == 2
+    assert not run["proposal_id"]
+
+
+@pytest.mark.parametrize("edit", [None, "sql", "unit", "required_filters", "dataset"])
+def test_verified_logical_mapping_and_metric_change_together(warehouse, sources, edit):
+    import yaml
+    from native_adp_helpers import MAPPING, MODEL, ONTOLOGY, commit_adp, native_files
+
+    client = warehouse[0]
+    prepare(warehouse)
+    docs = {f["file_path"]: yaml.safe_load(f["yaml_content"]) for f in native_files()}
+    ds = docs[MODEL]["datasets"][0]
+    ds["nonportable_extensions"] = [
+        dict(vendor_name="SEMANTICA", data=dict(schema_version=1, grain=["order_code"]))
+    ]
+    upload(
+        client,
+        "运营分析",
+        [
+            ("订单终端", "definition", "订单终端对应逻辑字段 os_type。"),
+            ("订单实收", "formula", "订单实收=SUM(pay_amount)，单位元，精度0.01，粒度order_code。"),
+            ("支付流程", "process", "订单支付后进入结算。"),
+        ],
+    )
+    commit_adp(
+        client, [dict(file_path=p, structured_doc=d, operation="create") for p, d in docs.items()]
+    )
+    build_release(client)
+    runs = migrate(client, "logical")
+    assert all(r["phase"] == "merged" for r in runs), runs
+    item = data(client.get(REVIEW + "/items/" + runs[0]["proposal_id"]))
+    files = {f["file_path"]: f["structured_doc"] for f in item["files"]}
+    assert set(files) >= {MODEL, MAPPING, ONTOLOGY} and len(files) == 4
+    assert files[ONTOLOGY]["ontology"][0] == docs[ONTOLOGY]["ontology"][0]
+    assert files[MAPPING]["concept_mappings"][0] == docs[MAPPING]["concept_mappings"][0]
+    assert (
+        files[MAPPING]["concept_mappings"][1]["object_mappings"][0]["expression"]
+        == "orders.os_type"
+    )
+    assert files[MODEL]["datasets"][0]["metrics"][0] == ds["metrics"][0]
+    assert files[MODEL]["datasets"][0]["metrics"][1]["expression"]["sql"] == "SUM(pay_amount)"
+    if edit is None:
+        data(decide(client, item))
+        return
+    changes = [{k: f[k] for k in ("file_path", "operation", "yaml_content")} for f in item["files"]]
+    model = next(f for f in changes if f["file_path"] == MODEL)
+    doc = yaml.safe_load(model.pop("yaml_content"))
+    model["structured_doc"] = doc
+    metric = doc["datasets"][0]["metrics"][1]
+    ext = metric["nonportable_extensions"][0]["data"]
+    if edit == "sql":
+        metric["expression"]["sql"] = "AVG(pay_amount)"
+    elif edit == "dataset":
+        from copy import deepcopy
+
+        ds = deepcopy(doc["datasets"][0])
+        ds["name"] = "other_orders"
+        ds["metrics"] = [doc["datasets"][0]["metrics"].pop()]
+        doc["datasets"].append(ds)
+    elif edit == "unit":
+        ext["unit"] = "万元"
+    else:
+        ext["required_filters"] = ["pay_amount > 0"]
+    path = REVIEW + "/items/" + item["proposal_id"]
+    edited = data(client.patch(path + "/draft", json=dict(expected_revision=1, files=changes)))
+    response = decide(client, edited)
+    assert response.status_code == 409 and response.json()["code"] == "SYNTHESIS_UNRESOLVED", (
+        response.text[:300]
+    )
+    assert not data(client.get(path))["decisions"]
+
+
+def test_published_synonym_is_reviewed_when_basis_changes(warehouse, sources):
+    from native_adp_helpers import commit_adp, native_files
+
+    client = warehouse[0]
+    prepare(warehouse)
+    upload(client, "新口径", [("GMV", "formula", "GMV=订单净额。")])
+    commit_adp(client, native_files())
+    build_release(client)
+    (run,) = migrate(client, "different")
+    assert run["phase"] == "blocked" and not run["proposal_id"]
+    (item,) = data(client.get(REVIEW + "/synthesis-runs/" + run["synthesis_run_id"] + "/evidence"))[
+        "items"
+    ]
+    (link,) = item["rules"]
+    assert link["conflict_quote"] == "GMV=订单净额。"
+    assert link["alternatives"][0]["ref"] == "metric:air__gmv"
+    assert "订单支付金额" in link["alternatives"][0]["definition"]
+
+
+def test_seven_sources_resume_and_retry_with_one_topic(warehouse, sources):
+    client = warehouse[0]
+    prepare(warehouse)
+    for i in range(7):
+        upload(client, f"流程{i}", [("支付", "process", "订单支付后进入结算。")])
+    build_release(client)
+    state = client.app.state
+    budgets = state.settings.platform_model_budgets
+    for name, limit in list(budgets.items()):
+        budgets[name] = limit.model_copy(update={"output": 1350})
+    (run,) = migrate(client, "seven")
+    assert run["phase"] == "blocked" and run["coverage"]["verified"] == 6, run
+    path = REVIEW + "/synthesis-runs/" + run["synthesis_run_id"]
+
+    class Missing(MapClient):
+        def complete(self, **kwargs):
+            return {}
+
+    for key, model in [("invalid", Missing()), ("retry", MapClient())]:
+        receipt = data(
+            client.post(
+                path + "/resume", json=dict(expected_version=run["version"], idempotency_key=key)
+            )
+        )
+        analyze(
+            state.engine,
+            state.settings,
+            run["synthesis_run_id"],
+            client=model,
+            job=claim_job(state.engine, receipt["job_id"]),
+        )
+        run = data(client.get(path))
+        if key == "invalid":
+            assert (
+                run["phase"] == "blocked"
+                and not run["proposal_id"]
+                and run["coverage"]["verified"] == 6
+            )
+    assert run["phase"] == "merged" and run["coverage"]["routed_statements"] == 7, run
+    item = data(client.get(REVIEW + "/items/" + run["proposal_id"]))
+    (section,) = item["impact_summary"]["topic_evidence"]
+    assert len(section["source_evidence_refs"]) == 7
+    with warehouse[2]() as db:
+        assert db.scalars(select(DistillationProposal)).one().proposal_id == run["proposal_id"]
+
+
+def test_reference_needs_uniquely_published_topic(warehouse, sources):
+    from test_native_knowledge_topics import bind, commit, propose, topic
+
+    client = warehouse[0]
+    prepare(warehouse)
+    span = upload(client, "索引", [("ADP 流程", "reference", "详见 ADP 流程。")])
+    origin = {k: span[k] for k in ("doc_id", "version_id")}
+    commit(client, propose(client, [topic()], bind([dict(**origin, start_line=2, end_line=2)])))
+    build_release(client)
+    (run,) = migrate(client, "reference")
+    assert run["coverage"]["destinations"] == {"reference": 1} and not run["proposal_id"], run
+
+
+def test_missing_negation_blocks_before_extraction(warehouse, sources):
+    client = warehouse[0]
+    fake = client.app.state.zone_a_migration_client
+    verify = fake.verify_structured_candidates
+
+    def omit(**kwargs):
+        result = verify(**kwargs)
+        result["verified_mentions"][0]["summary_claim"] = "退款计入订单金额"
+        return result
+
+    fake.verify_structured_candidates = omit
+    from test_document_snapshots import stage
+
+    task = stage(client, "退款不计入订单金额。", "proj_dw")
+    assert task["status"] == "verify_warning"
+    detail = data(client.get(f"{ZONE}/documents/{task['doc_id']}"))
+    assert "MISSING_QUALIFIER" in {d["code"] for d in detail["verification_diffs"]}
+
+
+def test_edited_draft_cannot_drop_verified_exception(warehouse, sources):
+    client = warehouse[0]
+    prepare(warehouse)
+    upload(client, "结算", [("订单", "definition", "订单按原价结算，退款排除。")])
+    build_release(client)
+    (run,) = migrate(client, "exception")
+    path = REVIEW + "/items/" + run["proposal_id"]
+    proposal = data(client.get(path))
+    (file,) = proposal["files"]
+    doc = file["structured_doc"]
+    doc["annotations"]["semantica"]["rules"][0]["exceptions"] = []
+    edited = data(
+        client.patch(
+            path + "/draft",
+            json=dict(
+                expected_revision=1,
+                files=[dict(file_path=file["file_path"], operation="create", structured_doc=doc)],
+            ),
+        )
+    )
+    response = decide(client, edited)
+    assert response.status_code == 409 and response.json()["code"] == "SYNTHESIS_UNRESOLVED"
+    assert not data(client.get(path))["decisions"]
+
+
+def test_pending_chain_keeps_direct_dependencies_out_of_model(warehouse, sources):
+    client = warehouse[0]
+    prepare(warehouse)
+    upload(
+        client,
+        "利润字典",
+        [
+            ("订单", "definition", "订单指已出票订单。"),
+            ("利润", "formula", "利润=订单收入-成本。"),
+            ("利润率", "formula", "利润率=利润/订单收入。"),
+            ("利润率同比", "formula", "利润率同比=利润率/去年同期，按订单统计。"),
+        ],
+    )
+    build_release(client)
+    runs = migrate(client, "chain")
+    assert all(r["phase"] == "merged" for r in runs), runs
+    item = data(client.get(REVIEW + "/items/" + runs[0]["proposal_id"]))
+    (file,) = item["files"]
+    assert file["layer"] == "ontology"
+    pending = {
+        m["display_name"]: m
+        for m in file["structured_doc"]["annotations"]["semantica"]["pending_metrics"]
+    }
+    assert pending["利润率同比"]["depends_on_metrics"] == [pending["利润率"]["ref"]]
+    assert pending["利润率"]["depends_on_metrics"] == [pending["利润"]["ref"]]
+    assert not pending["利润"]["depends_on_metrics"]
+
+
+def combined(warehouse):
+    client = warehouse[0]
+    prepare(warehouse)
+    upload(
+        client,
+        "流程",
+        [("流程", "process", "出票后按订单结算。"), ("大盘", "scenario", "大盘查看 GMV。")],
+    )
+    upload(
+        client,
+        "指标",
+        [("GMV", "formula", "GMV=订单成交金额。"), ("利润率", "formula", "利润率=订单利润/GMV。")],
+    )
+    upload(
+        client,
+        "结算",
+        [("订单", "definition", "订单指出票订单。"), ("票价", "definition", "票价是订单金额。")],
+    )
+    build_release(client)
+    runs = migrate(client, "combined")
+    assert all(r["phase"] == "merged" for r in runs), runs
+    path = REVIEW + "/items/" + runs[0]["proposal_id"]
+    return client, runs, path, data(client.get(path))
+
+
+@pytest.mark.parametrize(
+    "change", ["concept_refs", "scope", "depends_on_metrics", "unit", "members", "topic_source"]
+)
+def test_approval_checks_original_semantics_and_source(warehouse, sources, change):
+    client, _, path, item = combined(warehouse)
+    files = [{k: f[k] for k in ("file_path", "operation", "yaml_content")} for f in item["files"]]
+    ontology = next(f for f in files if f["file_path"].endswith(".yaml"))
+    import yaml
+
+    doc = yaml.safe_load(ontology.pop("yaml_content"))
+    ontology["structured_doc"] = doc
+    root = doc["annotations"]["semantica"]
+    metrics = {m["display_name"]: m for m in root["pending_metrics"]}
+    payload = dict(expected_revision=1, files=files)
+    if change == "concept_refs":
+        root["rules"][0][change] = list(root["rules"][1][change])
+    elif change == "scope":
+        root["rules"][0][change] = "所有渠道"
+    elif change == "depends_on_metrics":
+        assert metrics["利润率"][change] == [metrics["GMV"]["ref"]]
+        metrics["利润率"][change] = []
+    elif change == "unit":
+        metrics["GMV"][change] = "万元"
+    elif change == "members":
+        root["scenarios"][0]["metric_groups"][0]["metrics"] = [metrics["利润率"]["ref"]]
+    else:
+        rows = item["impact_summary"]["topic_evidence"]
+        binding = {k: rows[0][k] for k in ("knowledge_ref", "section_anchor", "content_sha256")}
+        first = rows[0]["source_evidence_refs"][0]
+        other = next(
+            r["source_evidence_refs"][0]
+            for r in rows
+            if r["source_evidence_refs"][0]["doc_id"] != first["doc_id"]
+        )
+        binding["source_evidence_refs"] = [
+            {k: other[k] for k in ("doc_id", "version_id", "start_line", "end_line")}
+        ]
+        payload = dict(expected_revision=1, topic_bindings=[binding])
+    edited = data(client.patch(path + "/draft", json=payload))
+    response = decide(client, edited)
+    assert response.status_code == 409 and response.json()["code"] == "SYNTHESIS_UNRESOLVED", (
+        response.text[:300]
+    )
+    assert not data(client.get(path))["decisions"]
+
+
+def reanalyze(client, run, path):
+    receipt = data(
+        client.post(
+            REVIEW + "/synthesis-runs/" + run["synthesis_run_id"] + "/reanalyze",
+            json=dict(expected_version=run["version"], idempotency_key="again"),
+        )
+    )
+    state = client.app.state
+    result = analyze(
+        state.engine,
+        state.settings,
+        receipt["synthesis_run_id"],
+        client=MapClient(),
+        job=claim_job(state.engine, receipt["job_id"]),
+    )
+    assert result.phase == "merged", result.blocker
+    preview = data(client.get(path + "/re-reason"))
+    assert preview and preview["draft"]["files"]
+    return data(
+        client.patch(
+            path + "/draft",
+            json=dict(expected_revision=run["revision"], preview_id=preview["preview_id"]),
+        )
+    )
+
+
+@pytest.mark.parametrize("target", ["大盘", "流程"])
+def test_single_target_reanalysis_preserves_other_targets(warehouse, sources, target):
+    client, runs, path, item = combined(warehouse)
+    updated = reanalyze(client, next(r for r in runs if r["target"] == target), path)
+    assert updated["manifest_sha256"] == item["manifest_sha256"]
+    assert sorted(e["evidence_id"] for e in updated["evidence_items"]) == sorted(
+        e["evidence_id"] for e in item["evidence_items"]
+    )
+    assert len(updated["impact_summary"]["topic_evidence"]) == len(
+        item["impact_summary"]["topic_evidence"]
+    )
+    assert not updated["synthesis_blocked"]
+    data(decide(client, updated))
+
+
+def test_old_merged_run_requires_reanalysis_before_approval(warehouse, sources):
+    from semantica_agent.modules.distillation.evidence_ledger import Evidence
+
+    client = warehouse[0]
+    prepare(warehouse)
+    upload(client, "订单", [("订单", "definition", "订单指出票订单。")])
+    build_release(client)
+    (run,) = migrate(client, "old")
+    path = REVIEW + "/items/" + run["proposal_id"]
+    with warehouse[2].begin() as db:
+        row = db.scalar(select(Evidence).filter_by(run_id=run["synthesis_run_id"]))
+        row.rules = [
+            {
+                k: v
+                for k, v in link.items()
+                if k in ("fingerprint", "mention_ids", "rule", "status", "reason")
+            }
+            for link in row.rules
+        ]
+    old = data(client.get(REVIEW + "/synthesis-runs/" + run["synthesis_run_id"]))
+    assert old["coverage"]["blocked"] and "重新分析" in (old["blocker"] or "")
+    denied = decide(client, data(client.get(path)))
+    assert denied.status_code == 409 and "重新分析" in denied.json()["message"]
+    data(decide(client, reanalyze(client, old, path)))
+
+
+def test_reviews_require_all_grants_and_migration_ownership(warehouse, sources):
+    from test_native_adp import create_project, member
+    from test_native_knowledge_topics import propose, topic
+
+    from semantica_agent.modules.iam.models import IamRole
+
+    client, _, _, item = combined(warehouse)
+    url = REVIEW + "/synthesis-reviews/" + item["proposal_id"] + "?expected_revision=1"
+    response = client.get(url)
+    assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+    headers = member(warehouse, "reviewer", "ask:chat")
+    required = {"distill:manage", "knowledge:assets", "ask:chat"}
+    for perm in [None, *sorted(required)]:
+        with warehouse[2].begin() as db:
+            db.get(IamRole, "reviewer").permissions_json = json.dumps(sorted(required - {perm}))
+        response = client.get(url, headers=headers)
+        assert response.status_code == (403 if perm else 200), response.text[:200]
+        if perm:
+            assert not response.json()["data"]
+    create_project(client, "proj_other", "knowledge_only")
+    manual = propose(client, [topic()])
+    for other in [
+        url.replace("proj_dw", "proj_other"),
+        url.replace(item["proposal_id"], manual["proposal_id"]),
+    ]:
+        response = client.get(other)
+        assert response.status_code in (404, 409) and not response.json()["data"]
+
+
+def test_missing_sql_field_stays_blocked_without_fake_dataset(warehouse, sources):
+    from native_adp_helpers import commit_adp, native_files
+
+    client = warehouse[0]
+    prepare(warehouse)
+    upload(client, "实收", [("实收", "formula", "实收=SUM(pay_amount)，按订单统计。")])
+    commit_adp(client, native_files()[:1])
+    build_release(client)
+    (run,) = migrate(client, "sql")
+    assert run["phase"] == "blocked" and not run["proposal_id"] and "物理" in run["blocker"], run
+    with warehouse[2]() as db:
+        assert not db.scalar(select(DistillationProposal).filter_by(source="migration"))
+
+
+def test_effective_periods_coexist_and_overlapping_variants_keep_both_sides():
+    import yaml
+    from native_adp_helpers import ONTOLOGY, native_files
+
+    from semantica_agent.modules.distillation.evidence_identity import Rule
+    from semantica_agent.modules.distillation.native_plan import Claim, NativePlan
+
+    docs = {ONTOLOGY: yaml.safe_load(native_files()[0]["yaml_content"])}
+
+    def formula(start, end, basis):
+        text = f"GMV=订单{basis}"
+        return Claim(
+            Rule(
+                target="GMV",
+                business_domain="机票",
+                object="订单",
+                applicable_scope="订单",
+                effective_from=start,
+                effective_to=end,
+                statement_type="formula",
+                assertion=text,
+                formula=text,
+                unit="元",
+                precision="0.01",
+                grain="订单",
+                conditions=[],
+                exceptions=[],
+            )
+        )
+
+    a = formula(None, "2025-01-31", "含税金额")
+    b = formula("2025-02-01", None, "净额")
+    plan = NativePlan(docs, [a, b], True)
+    (change,) = plan.build()
+    entries = change.structured_doc["annotations"]["semantica"]["pending_metrics"]
+    assert len(entries) == 2 and a.ref != b.ref
+    again = NativePlan(plan.docs, [Claim(a.statement), Claim(b.statement)], True)
+    assert not again.build() and all(c.destination == "reuse" for c in again.claims)
+    c = formula("2025-01-31", None, "净额")
+    conflict = NativePlan(docs, [a, c], True)
+    assert not conflict.build()
+    identical = Claim(a.statement.model_copy(update={"effective_to": "2025-02-10"}))
+    matching = NativePlan(docs, [Claim(a.statement), identical], True)
+    assert matching.build() and all(x.destination == "pending_metrics" for x in matching.claims)
+    assert a.destination == c.destination == "conflict"
+    assert (
+        a.other[0]["definition"] == c.statement.assertion
+        and c.other[0]["definition"] == a.statement.assertion
+    )
+
+
+def test_manual_rule_scenario_and_formal_metric_reuse_independent_of_generator_ids(
+    warehouse, sources
+):
+    import yaml
+    from native_adp_helpers import MODEL, ONTOLOGY, commit_adp, native_files
+
+    client = warehouse[0]
+    prepare(warehouse)
+    docs = {f["file_path"]: yaml.safe_load(f["yaml_content"]) for f in native_files()}
+    ds = docs[MODEL]["datasets"][0]
+    ds["metrics"][0]["nonportable_extensions"][0]["data"]["unit"] = "元"
+    ds["metrics"][0]["description"] = "对订单实付金额求和，精度0.01。"
+    docs[ONTOLOGY]["annotations"] = dict(
+        semantica=dict(
+            schema_version=1,
+            rules=[
+                dict(
+                    ref="rule:air__manual",
+                    display_name="订单编号",
+                    scope="订单",
+                    description="订单编号用于识别订单。",
+                    concept_refs=["concept:air__order_code"],
+                )
+            ],
+            scenarios=[
+                dict(
+                    ref="scenario:air__manual",
+                    display_name="大盘",
+                    description="大盘查看 GMV。",
+                    metric_groups=[dict(name="收入", metrics=["metric:air__gmv"])],
+                )
+            ],
+        )
+    )
+    upload(
+        client,
+        "说明",
+        [
+            (
+                "GMV",
+                "formula",
+                "GMV=SUM(pay_amount)，单位元，精度0.01，粒度order_code，按订单统计。",
+            ),
+            ("大盘", "scenario", "大盘查看 GMV。"),
+            ("订单编号", "definition", "订单编号用于识别订单。"),
+        ],
+    )
+    commit_adp(
+        client, [dict(file_path=p, structured_doc=d, operation="create") for p, d in docs.items()]
+    )
+    build_release(client)
+    runs = migrate(client, "manual")
+    assert len(runs) == 3 and all(
+        r["coverage"]["destinations"] == {"reuse": 1} and not r["proposal_id"] for r in runs
+    ), [(r["target"], r["blocker"]) for r in runs]
+    refs = {
+        link["target_ref"]
+        for run in runs
+        for row in data(
+            client.get(REVIEW + "/synthesis-runs/" + run["synthesis_run_id"] + "/evidence")
+        )["items"]
+        for link in row["rules"]
+    }
+    assert refs == {"rule:air__manual", "scenario:air__manual", "metric:air__gmv"}
+
+
+def test_review_round2_guards_statements_identity_and_non_overlapping_concept_rules():
+    from copy import deepcopy
+
+    from semantica_agent.modules.distillation.evidence_identity import Rule
+    from semantica_agent.modules.distillation.native_plan import Claim, NativePlan
+    from semantica_agent.modules.distillation.statement_identity import asset_identity, same_metric
+    from semantica_agent.modules.documents.statements import restricted, statement_key
+    from semantica_agent.modules.semantics.mapping_types import build_assets
+
+    # B1: qualifiers reject "下周起按月结算" and "Refunds cannot be settled"
+    assert restricted("下周起按月结算。")
+    assert restricted("Refunds cannot be settled.")
+
+    # B2: statement_key distinguishes same-anchor same-summary with different scope/effective window
+    base = dict(
+        section_id="sec_1",
+        start_line=2,
+        end_line=2,
+        normalized_term="订单",
+        summary_claim="订单按原价结算。",
+    )
+    assert statement_key({**base, "applicable_scope": "国内"}) != statement_key(
+        {**base, "applicable_scope": "海外"}
+    )
+    assert statement_key({**base, "effective_from": "2025-01-01"}) != statement_key(
+        {**base, "effective_from": "2026-01-01"}
+    )
+
+    # B3: asset_identity detects scenario metric_groups edits and formal metric semantic edits
+    docs = {
+        "ontology/air.ontology.yaml": dict(
+            version="0.3.0.dev0",
+            name="air",
+            description="航旅",
+            ontology=[
+                dict(
+                    concept="Order",
+                    type="ValueType",
+                    extends=["String"],
+                    description="订单按原价结算",
+                    annotations=dict(
+                        semantica=dict(
+                            schema_version=1, ref="concept:air__order", display_name="订单"
+                        )
+                    ),
+                )
+            ],
+            annotations=dict(
+                semantica=dict(
+                    schema_version=1,
+                    rules=[
+                        dict(
+                            ref="rule:air__order_2025",
+                            display_name="订单",
+                            scope="订单",
+                            description="2025年订单按原价结算",
+                            concept_refs=["concept:air__order"],
+                            effective_from="2025-01-01",
+                            effective_to="2025-12-31",
+                        )
+                    ],
+                    scenarios=[
+                        dict(
+                            ref="scenario:air__board",
+                            display_name="大盘",
+                            description="大盘",
+                            metric_groups=[dict(name="核心", metrics=["metric:air__gmv"])],
+                        )
+                    ],
+                )
+            ),
+        ),
+        "semantic_models/air.semantic_model.yaml": dict(
+            version="0.3.0.dev0",
+            name="air_model",
+            datasets=[
+                dict(
+                    name="orders",
+                    source="dw.orders",
+                    fields=[
+                        dict(
+                            name="pay_amount",
+                            type="DOUBLE",
+                            expression=dict(sql="pay_amount"),
+                        )
+                    ],
+                    nonportable_extensions=[
+                        dict(
+                            vendor_name="SEMANTICA", data=dict(schema_version=1, grain=["order_id"])
+                        )
+                    ],
+                    metrics=[
+                        dict(
+                            name="gmv",
+                            display_name="GMV",
+                            description="对订单实付金额求和，精度0.01",
+                            expression=dict(sql="SUM(pay_amount)"),
+                            nonportable_extensions=[
+                                dict(
+                                    vendor_name="SEMANTICA",
+                                    data=dict(
+                                        schema_version=1,
+                                        ref="metric:air__gmv",
+                                        unit="元",
+                                        supported_dimensions=["biz_date"],
+                                    ),
+                                )
+                            ],
+                        )
+                    ],
+                )
+            ],
+        ),
+    }
+    assets_a = build_assets(docs, include_yaml=False)
+    docs_edited = deepcopy(docs)
+    docs_edited["ontology/air.ontology.yaml"]["annotations"]["semantica"]["scenarios"][0][
+        "metric_groups"
+    ] = [dict(name="改名分组", metrics=["metric:air__gmv"])]
+    docs_edited["semantic_models/air.semantic_model.yaml"]["datasets"][0]["metrics"][0][
+        "nonportable_extensions"
+    ][0]["data"]["supported_dimensions"] = ["channel"]
+    assets_b = build_assets(docs_edited, include_yaml=False)
+    assert asset_identity(assets_a["scenario:air__board"]) != asset_identity(
+        assets_b["scenario:air__board"]
+    )
+    assert asset_identity(assets_a["metric:air__gmv"]) != asset_identity(
+        assets_b["metric:air__gmv"]
+    )
+
+    # B5a: manual formal metric with precision mismatch does NOT reuse
+    r_bad_prec = Rule(
+        target="GMV",
+        business_domain="航旅",
+        object="订单",
+        applicable_scope="订单",
+        effective_from=None,
+        effective_to=None,
+        assertion="GMV=SUM(pay_amount)，按订单统计。",
+        statement_type="formula",
+        formula="GMV=SUM(pay_amount)",
+        unit="元",
+        precision="1",
+        grain="order_id",
+        conditions=[],
+        exceptions=[],
+    )
+    assert not same_metric(r_bad_prec, assets_a["metric:air__gmv"], "scope", assets_a)
+
+    # B5b: non-overlapping time-windowed definition on existing concept+rule adds new rule cleanly
+    r_2026 = Rule(
+        target="订单",
+        business_domain="航旅",
+        object="订单",
+        applicable_scope="订单",
+        assertion="2026年订单按净额结算",
+        statement_type="definition",
+        formula=None,
+        unit="不适用",
+        precision="不适用",
+        grain="不适用",
+        conditions=[],
+        exceptions=[],
+        effective_from="2026-01-01",
+        effective_to="2026-12-31",
+    )
+    claim = Claim(statement=r_2026)
+    plan = NativePlan(docs, [claim], warehouse=True)
+    changes = plan.build()
+    assert claim.destination == "rule" and changes
