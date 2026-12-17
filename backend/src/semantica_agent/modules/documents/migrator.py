@@ -12,7 +12,7 @@ from typing import Any, Protocol
 
 from semantica_agent.request_budget import ModelBudget
 
-from .review import feedback
+from .review import feedback, is_source_note
 
 TRIAGE_CATEGORIES = frozenset(
     {"DEFINITIONAL", "SCENARIO_CONTEXT", "DISCUSSION_OR_TEMPORAL", "SKIP_DISTILL"}
@@ -485,6 +485,14 @@ def audit_dual_model_outputs(
             else None
         )
         scope = str(m_raw.get("applicable_scope") or "").strip()
+
+        if (
+            not anchor_errs
+            and not eff_from
+            and not eff_to
+            and is_source_note(lines[start_line - 1 : end_line], m_raw["summary_claim"])
+        ):
+            triage, role = "SKIP_DISTILL", "note"
 
         # Draft/temporal/discussion statements without unambiguous dates or scope raise warning.
         if triage == "DISCUSSION_OR_TEMPORAL" and not (eff_from and scope):

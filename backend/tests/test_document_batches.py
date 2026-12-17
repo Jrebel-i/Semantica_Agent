@@ -910,7 +910,8 @@ def test_new_migration_prompt_separates_context_from_definitions(kb, monkeypatch
     client.app.state.zone_a_migration_client = HttpPlatformDualModelClient()
     assert stage(client)["stage"] == "staged_candidate"
     for prompt in instructions:
-        assert "variant_NNN.md" in prompt and "<time>" in prompt
+        assert "variant_NNN.md" not in prompt and "<time>" not in prompt
+        assert "占位符" in prompt and "链接" in prompt
         assert "SKIP_DISTILL" in prompt and "conflicts" in prompt
         assert '{"section_id":' in prompt
 
@@ -986,3 +987,81 @@ def test_reviewer_mode_switch_preserves_inflight_verification(kb):
     assert client.post(url + "/run").json()["data"]["stage"] == "staged_candidate"
     assert len(fake.generate_calls) == 1
     assert fake.verify_calls[-1]["disable_thinking_models"] == ["qwen-plus"]
+
+
+def test_review_template_is_pinned_to_original_lines_without_suppressing_conflicts(kb):
+    client, settings = kb
+    _migration_limits(settings)
+    fake = client.app.state.zone_a_migration_client
+    text = (
+        "\n## 变体对比（消歧用，一次读全）\n"
+        "| [variant_001](variant_001.md) | fp_deadbeef | SUM(...) |\n"
+        "## 置信度\n- 表达式归一化可能丢失边界情况\n"
+        "| event_date >= '<time>' | 时间筛选(值仅示例) |\n"
+        "- 表达式归一化可能丢失边界情况，退票是否扣减有冲突"
+    )
+    stage(client, text)
+    for call in [fake.generate_calls[0], fake.verify_calls[0]]:
+        for prompt in call["review_guidance"].values():
+            assert "导航预览行=[4]" in prompt
+            assert "来源声明行=[6]" in prompt
+            assert "动态参数行=[7]" in prompt
+            assert "fp_deadbeef" not in prompt
+        assert "退票是否扣减有冲突" in call["lines"][7]["text"]
+
+
+@pytest.mark.parametrize("business", [False, True])
+def test_template_note_never_makes_an_effective_definition(kb, business):
+    client, _ = kb
+    note = "生成时间：2026-10-01 06:30"
+    if business:
+        note += "，下期起改为按净额结算"
+
+    class Note(Batches):
+        def generate_structured_candidates(self, **kwargs):
+            result = super().generate_structured_candidates(**kwargs)
+            row = next(r for r in kwargs["lines"] if r["text"] == "- " + note)
+            for key in ("mentions", "candidates"):
+                result[key][0].update(
+                    section_id=row["section_id"], start_line=row["line_no"], end_line=row["line_no"]
+                )
+            result["mentions"][0].update(
+                triage_category="DISCUSSION_OR_TEMPORAL", summary_claim=note
+            )
+            return result
+
+    client.app.state.zone_a_migration_client = Note()
+    task = stage(client, "\n## 文件信息\n- " + note)
+    detail = client.get(f"{ZONE}/documents/{task['doc_id']}").json()["data"]
+    if business:
+        assert task["stage"] == "verify_warning"
+    else:
+        assert detail["mentions"][0]["triage_category"] == "SKIP_DISTILL"
+        assert task["stage"] == "staged_candidate"
+
+
+@pytest.mark.parametrize(
+    "domain,link,param",
+    [
+        ("仓储库存", "inventory/policy.md", "{{location}}"),
+        ("员工假勤", "calendar.docx", "${shift}"),
+        ("零售促销", "pricing.pdf", "<region>"),
+    ],
+)
+def test_review_across_domains_with_standard_platform_config(kb, domain, link, param):
+    client, _ = kb
+    fake = client.app.state.zone_a_migration_client
+    stage(
+        client,
+        f"\n## {domain}\n| [详情]({link}) | 适用条件… |\n"
+        f"生成时间：2026-10-01 06:30\n输入参数 {param}\n"
+        "生效时间：2026-10-01，例外规则仍有冲突",
+    )
+    for call in [fake.generate_calls[0], fake.verify_calls[0]]:
+        for prompt in call["review_guidance"].values():
+            assert "导航预览行=[4]" in prompt
+            assert "来源声明行=[5]" in prompt
+            assert "动态参数行=[6]" in prompt
+            assert domain not in prompt and link not in prompt and param not in prompt
+            assert "variant_" not in prompt and "QuickBI" not in prompt
+        assert "例外规则仍有冲突" in call["lines"][6]["text"]

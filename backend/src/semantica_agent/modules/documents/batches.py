@@ -11,6 +11,7 @@ from typing import Any
 
 from semantica_agent.request_budget import BudgetError, ModelBudget
 
+from . import legacy_review
 from .migrator import (
     ANCHOR_RULE,
     COMPACT_RULE,
@@ -22,7 +23,7 @@ from .migrator import (
     valid_mention,
 )
 from .parser import _MD_TABLE_SEP_RE
-from .review import EXAMPLES, GUIDANCE, direct_anchor, feedback
+from .review import EXAMPLES, GUIDANCE, direct_anchor, feedback, template_guidance
 
 Record = dict[str, Any]
 PLAN_VERSION = "physical-v1"
@@ -510,19 +511,26 @@ def migration_plan(
         max_batch_bytes=settings.zone_a_max_batch_bytes,
         disable_thinking_models=settings.zone_a_disable_thinking_models,
     )
+    hints = template_guidance(lines)
+    guided = dict(source, review_guidance={k: GUIDANCE + v + hints for k, v in EXAMPLES.items()})
     if frozen and overrides and all(name in baseline for name in names):
         old = [Model(name, baseline[name]) for name in names]
         # The pilot also used the disabled flag on both models. Only accept
         # a historical configuration if the entire stored digest matches.
-        for flags in (opts["disable_thinking_models"], names):
-            try:
-                previous = plan_for_task(
-                    *args, old, frozen, **(opts | dict(disable_thinking_models=flags))
-                )
-            except DualModelCallError:
-                continue
-            if previous[2] == frozen:
-                return old, previous, False
+        for old_source in (source, guided):
+            for flags in (opts["disable_thinking_models"], names):
+                try:
+                    previous = plan_for_task(
+                        old_source,
+                        *args[1:],
+                        old,
+                        frozen,
+                        **(opts | dict(disable_thinking_models=flags)),
+                    )
+                except DualModelCallError:
+                    continue
+                if previous[2] == frozen:
+                    return old, previous, False
     models = []
     for stage, name in zip(("generate", "verify"), names, strict=True):
         budget = overrides.get(name) or baseline.get(name)
@@ -534,10 +542,22 @@ def migration_plan(
             )
         models.append(Model(name, budget))
     enabled = all(n in overrides for n in names)
-    profiles = [source]
-    if enabled:
-        guided = dict(source, review_guidance={k: GUIDANCE + v for k, v in EXAMPLES.items()})
-        profiles = [source, dict(source, review_guidance=GUIDANCE), guided] if frozen else [guided]
+    profiles = []
+    if frozen:
+        profiles.append(source)
+        if enabled:
+            legacy = legacy_review.GUIDANCE
+            profiles.extend(
+                [
+                    dict(source, review_guidance=legacy),
+                    dict(source, review_guidance={k: legacy + v for k, v in EXAMPLES.items()}),
+                ]
+            )
+    # Keep compact prompts usable on constrained deployments.
+    if all(m.budget.window - m.budget.output - m.budget.margin >= 8192 for m in models):
+        profiles.append(guided)
+    elif not profiles:
+        profiles.append(source)
     configurations = [opts]
     if enabled and frozen and names[1] in opts["disable_thinking_models"]:
         configurations.append(
