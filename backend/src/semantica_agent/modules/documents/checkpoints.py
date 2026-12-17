@@ -25,6 +25,7 @@ class Checkpoints:
     attempt: int
     digest: str
     limited_call: str | None = None
+    retried_json: bool = False
 
     def lock(self, session: Session) -> ZoneAMigrationTask:
         if session.get_bind().dialect.name == "sqlite":
@@ -167,7 +168,22 @@ class Checkpoints:
             task.updated_at = datetime.now(UTC)
 
         try:
-            reply = call(call_id)
+            try:
+                reply = call(call_id)
+            except DualModelCallError as error:
+                # A complete response with malformed JSON is a known receipt.
+                # Allow one extra call across all pieces of this task attempt.
+                if error.code != "MIGRATION_MODEL_INVALID_JSON" or self.retried_json:
+                    raise
+                with self.factory.begin() as session:
+                    task = self.lock(session)
+                    batch = session.get(ZoneAMigrationBatch, key)
+                    if task.outstanding_call_id != call_id or batch.stage != active:
+                        raise Superseded from error
+                    task.outstanding_call_id = call_id = uuid4().hex
+                    task.updated_at = datetime.now(UTC)
+                self.retried_json = True
+                reply = call(call_id)
             if not isinstance(reply, dict):
                 raise DualModelCallError(
                     stage=stage, code="MODEL_RESPONSE_INVALID", message="模型响应不完整"
@@ -205,6 +221,8 @@ class Checkpoints:
                 code="MODEL_RESULT_UNKNOWN",
                 message="外部调用尚未确认，请核对网关记录后重试",
             ) from exc
+        except Superseded:
+            raise
         except Exception as exc:
             raise DualModelCallError(
                 stage=stage,

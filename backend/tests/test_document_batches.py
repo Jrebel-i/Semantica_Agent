@@ -1065,3 +1065,39 @@ def test_review_across_domains_with_standard_platform_config(kb, domain, link, p
             assert domain not in prompt and link not in prompt and param not in prompt
             assert "variant_" not in prompt and "QuickBI" not in prompt
         assert "例外规则仍有冲突" in call["lines"][6]["text"]
+
+
+@pytest.mark.parametrize("phase", ["generate", "verify"])
+@pytest.mark.parametrize("persistent", [False, True])
+def test_invalid_json_retry_is_bounded_and_reuses_prior_stage(kb, phase, persistent):
+    from semantica_agent.modules.documents.migrator import DualModelCallError
+
+    client, _ = kb
+    calls = []
+
+    class Broken(Batches):
+        def invoke(self, name, method, kwargs):
+            calls.append((name, kwargs["call_id"]))
+            if name == phase and (persistent or sum(s == name for s, _ in calls) == 1):
+                raise DualModelCallError(
+                    stage=name, code="MIGRATION_MODEL_INVALID_JSON", message="invalid JSON"
+                )
+            return method(**kwargs)
+
+        def generate_structured_candidates(self, **kwargs):
+            return self.invoke("generate", super().generate_structured_candidates, kwargs)
+
+        def verify_structured_candidates(self, **kwargs):
+            return self.invoke("verify", super().verify_structured_candidates, kwargs)
+
+    client.app.state.zone_a_migration_client = Broken()
+    task = stage(client)
+    expected = ["generate", phase]
+    if not persistent or phase == "verify":
+        expected.append("verify")
+    assert [s for s, _ in calls] == expected
+    assert len({i for _, i in calls}) == len(calls)
+    if persistent:
+        assert task["error_code"] == "MIGRATION_MODEL_INVALID_JSON"
+    else:
+        assert task["stage"] == "staged_candidate"
