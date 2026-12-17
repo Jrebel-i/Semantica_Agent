@@ -238,12 +238,17 @@ function ossiePath(projectId: string) {
   return `/api/v1/knowledge/${encodeURIComponent(projectId)}/export/ossie`;
 }
 
-export function previewOssie(projectId: string, signal: AbortSignal) {
-  return apiRequest<OssieReport>(`${ossiePath(projectId)}?preview=true`, { signal });
+export type OssieScope = OssieReport['export_scope'];
+
+export function previewOssie(projectId: string, signal: AbortSignal, scope: OssieScope, releaseId?: string) {
+  const params = new URLSearchParams({ preview: 'true', scope });
+  if (releaseId) params.set('release_id', releaseId);
+  return apiRequest<OssieReport>(`${ossiePath(projectId)}?${params}`, { signal, cache: 'no-store' });
 }
 
-export function downloadOssie(projectId: string, releaseId: string, signal: AbortSignal) {
-  return requestZip(`${ossiePath(projectId)}?release_id=${encodeURIComponent(releaseId)}`, signal);
+export function downloadOssie(projectId: string, releaseId: string, signal: AbortSignal, scope: OssieScope, digest: string) {
+  const params = new URLSearchParams({ release_id: releaseId, scope, expected_sha256: digest });
+  return requestZip(`${ossiePath(projectId)}?${params}`, signal, digest);
 }
 
 export type ScenarioCatalog = components['schemas']['ScenarioCatalog'];

@@ -209,29 +209,31 @@ def test_compiled_knowledge_rule_is_explainable_and_historical_items_are_exclude
 
 
 def test_ossie_reports_unrepresentable_assets(warehouse):
-    from test_build_sources import compile_project, prepare_warehouse
+    from native_adp_helpers import ONTOLOGY, build_release, commit_adp, data
+    from test_native_scoped_metrics import files, prepare_tables, roles
 
-    from semantica_agent.modules.builds.views import ReleaseView
-    from semantica_agent.modules.semantics.ossie import convert
-    from semantica_agent.modules.semantics.usecases import commit_zone_c_file_baseline
-
-    client, *_ = warehouse
-    prepare_warehouse(warehouse)
-    docs = tree()
-    for path in (ONT, MAP, SEM):
-        commit_zone_c_file_baseline(
-            client.app.state.engine,
-            "proj_dw",
-            file_path=path,
-            yaml_content=yaml.safe_dump(docs[path], allow_unicode=True),
-            actor_user_id="maintainer",
-            zone_c_git_root=client.app.state.settings.resolved_zone_c_git_root,
-        )
-    view = compile_project(client, "proj_dw")
-    report, _ = convert(ReleaseView("proj_dw", "r1", view))
-    refs = {i.ref for i in report.issues}
-    assert {RULE, SEG} <= refs
-    assert any("role_alias" in i.reason for i in report.issues)
+    client = warehouse[0]
+    prepare_tables(warehouse, routes=True)
+    docs = roles()
+    docs[ONTOLOGY]["annotations"] = {
+        "semantica": {
+            "schema_version": 1,
+            "rules": [
+                dict(
+                    ref=RULE,
+                    display_name="退款",
+                    description="核对退款",
+                    scope="机票",
+                    concept_refs=[AIRPORT],
+                )
+            ],
+        }
+    }
+    commit_adp(client, files(docs))
+    build_release(client)
+    issues = data(client.get("/api/v1/knowledge/proj_dw/export/ossie?preview=true"))["issues"]
+    assert {RULE, SEG} <= {issue["ref"] for issue in issues}
+    assert any("role_alias" in issue["reason"] for issue in issues)
 
 
 @pytest.mark.parametrize(

@@ -53,6 +53,7 @@ export interface ApiResult<T> {
   data: T | null;
   fieldErrors: ValidationFieldError[];
   aborted?: boolean;
+  archiveSha256?: string;
 }
 
 export interface ApiEnvelopeLike<T> {
@@ -124,11 +125,15 @@ export function apiRequest<T>(
   return request<T>(path, options);
 }
 
-export function requestZip(path: string, signal: AbortSignal): Promise<ApiResult<Blob>> {
-  const options = { headers: { Accept: 'application/zip, application/json' }, signal };
+export function requestZip(path: string, signal: AbortSignal, expectedSha256: string): Promise<ApiResult<Blob>> {
+  const options = { headers: { Accept: 'application/zip, application/json' }, signal, cache: 'no-store' as const };
   return request(path, options, async (response) => {
-    if (response.headers.get('Content-Type')?.split(';')[0] !== 'application/zip') return null;
-    return response.blob();
+    if (response.headers.get('Content-Type')?.split(';')[0] !== 'application/zip' ||
+        response.headers.get('X-Archive-SHA256') !== expectedSha256) return null;
+    const bytes = await response.arrayBuffer();
+    const hash = await crypto.subtle.digest('SHA-256', bytes);
+    const actual = Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('');
+    return actual === expectedSha256 ? new Blob([bytes], { type: 'application/zip' }) : null;
   });
 }
 
@@ -266,7 +271,9 @@ async function request<T>(
     }
 
     if (response.ok && parsed.code === 'OK') {
+      const archiveSha256 = response.headers.get('X-Archive-SHA256');
       return {
+        ...(archiveSha256 && { archiveSha256 }),
         kind: 'ok',
         ok: true,
         httpStatus: response.status,

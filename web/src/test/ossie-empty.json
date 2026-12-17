@@ -1,24 +1,28 @@
 {
-  "project_id": "proj_other",
-  "release_id": "6512350f61834f82a3bcbe46aa040ba5",
-  "c_commit": "empty_tree",
-  "b_version": "dtb_53d5c8fedf8d",
-  "scope_hash": "44951e87bf0c7c6586faedcddf07e19a1a062affe56b20ec8d9af46d04de2dfe",
-  "scope": [
-    "hive"
-  ],
-  "model_sha256": null,
-  "target_version": "0.3.0.dev0",
-  "validator": "apache/ossie@f215e7758e62353d44f76c88f92343f33fbce4eb validation/validate.py",
-  "datasets": 0,
-  "fields": 0,
-  "metrics": 0,
-  "relationships": 0,
-  "issues": [
-    {
-      "ref": "model",
-      "reason": "当前发布没有可导出的数据集"
-    }
-  ],
-  "compatible": false
+  "report": {
+    "project_id": "proj_dw",
+    "release_id": "d9b0338a270342a6bdb2d5c53bfda540",
+    "c_commit": "empty_tree",
+    "b_version": "dtb_e6b2aa5cafed",
+    "scope_hash": "70550c6f8e8809215e0ee0a7fcab5c9bc779809ab6bc4cc43935a473e99b89b9",
+    "scope": [
+      "hive"
+    ],
+    "export_scope": "bundle",
+    "scope_description": "全部可移植的本体、语义模型和映射",
+    "files": [],
+    "unattached_topics": [],
+    "target_version": "0.3.0.dev0",
+    "validator": "apache/ossie@f215e7758e62353d44f76c88f92343f33fbce4eb validation/validate.py",
+    "concepts": 0,
+    "bindings": 0,
+    "datasets": 0,
+    "fields": 0,
+    "metrics": 0,
+    "relationships": 0,
+    "issues": [],
+    "compatible": false
+  },
+  "digest": "c982b0fb3d0305a04a90aab08c9acdad9a36ff6f336388e3455c3dbe5810374b",
+  "base64": "UEsDBBQAAAAIAAAAIQCpSNqisAEAAKICAAALAAAAcmVwb3J0Lmpzb25NUsGKFDEQve9XDH2W2Wyn0+nsyf8QaZJKZTvS0x06mdFFBMX1ICqCXkREFATnoKxXEb/G7Vn9C9PTvUzfqvJevXqpqodHi0XiuvYeQiitTk7HrNT3k1sD1GGN0uMEaaEIpYVMOaFZKnOlVaoZMKqMliwjYw2U0K5WNgwVuHLhvAwd4oipcoOdt22zlwuqxFylUjKQBvVI8dA6LCvpq4HDCWMEclNgURCRnjAkiERyA1IxEAo4FxGQKleQAWRUUCYzTlEIVQglZppR7k5MYlrZDSYxvLsH8YFru1DecBK1bnSNczMaPXTWhcl3/2z77+m2f315/fXX7sur6/cXuw/frn6//fP4yd/L71c/n++2n/uPL/o3L3fvPvU/LkYpY2v0g4ex67qRIUioUJehdRZmUJDdGYb5pMiSLslS42Ya8UbWVsvQdgMo3SBz3Hpv8bYZRsQ5KzBPKaM6ywzPoSiMSGlGDaVGAWaoFpNEbHA8hbh059MG2wbQhcESGddmG22bs8NDpMezmDGMxVof0hWGbvwTubmjfS9fWXd4td6v5zOJd+MiTdXDHoysPR49+g9QSwECFAMUAAAACAAAACEAqUjaorABAACiAgAACwAAAAAAAAAAAAAAgAEAAAAAcmVwb3J0Lmpzb25QSwUGAAAAAAEAAQA5AAAA2QEAAAAA"
 }

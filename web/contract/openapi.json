@@ -14391,6 +14391,24 @@
         "title": "ModelCapabilityProbeResultData",
         "type": "object"
       },
+      "OssieFile": {
+        "properties": {
+          "file_path": {
+            "title": "File Path",
+            "type": "string"
+          },
+          "sha256": {
+            "title": "Sha256",
+            "type": "string"
+          }
+        },
+        "required": [
+          "file_path",
+          "sha256"
+        ],
+        "title": "OssieFile",
+        "type": "object"
+      },
       "OssieIssue": {
         "properties": {
           "reason": {
@@ -14415,6 +14433,10 @@
             "title": "B Version",
             "type": "string"
           },
+          "bindings": {
+            "title": "Bindings",
+            "type": "integer"
+          },
           "c_commit": {
             "title": "C Commit",
             "type": "string"
@@ -14423,13 +14445,34 @@
             "title": "Compatible",
             "type": "boolean"
           },
+          "concepts": {
+            "title": "Concepts",
+            "type": "integer"
+          },
           "datasets": {
             "title": "Datasets",
             "type": "integer"
           },
+          "export_scope": {
+            "enum": [
+              "bundle",
+              "ontology",
+              "semantic",
+              "mapping"
+            ],
+            "title": "Export Scope",
+            "type": "string"
+          },
           "fields": {
             "title": "Fields",
             "type": "integer"
+          },
+          "files": {
+            "items": {
+              "$ref": "#/components/schemas/OssieFile"
+            },
+            "title": "Files",
+            "type": "array"
           },
           "issues": {
             "items": {
@@ -14441,17 +14484,6 @@
           "metrics": {
             "title": "Metrics",
             "type": "integer"
-          },
-          "model_sha256": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Model Sha256"
           },
           "project_id": {
             "title": "Project Id",
@@ -14472,6 +14504,10 @@
             "title": "Scope",
             "type": "array"
           },
+          "scope_description": {
+            "title": "Scope Description",
+            "type": "string"
+          },
           "scope_hash": {
             "title": "Scope Hash",
             "type": "string"
@@ -14479,6 +14515,13 @@
           "target_version": {
             "title": "Target Version",
             "type": "string"
+          },
+          "unattached_topics": {
+            "items": {
+              "$ref": "#/components/schemas/OssieTopic"
+            },
+            "title": "Unattached Topics",
+            "type": "array"
           },
           "validator": {
             "title": "Validator",
@@ -14492,9 +14535,14 @@
           "b_version",
           "scope_hash",
           "scope",
-          "model_sha256",
+          "export_scope",
+          "scope_description",
+          "files",
+          "unattached_topics",
           "target_version",
           "validator",
+          "concepts",
+          "bindings",
           "datasets",
           "fields",
           "metrics",
@@ -14503,6 +14551,29 @@
           "compatible"
         ],
         "title": "OssieReport",
+        "type": "object"
+      },
+      "OssieTopic": {
+        "properties": {
+          "display_name": {
+            "title": "Display Name",
+            "type": "string"
+          },
+          "file_path": {
+            "title": "File Path",
+            "type": "string"
+          },
+          "ref": {
+            "title": "Ref",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ref",
+          "display_name",
+          "file_path"
+        ],
+        "title": "OssieTopic",
         "type": "object"
       },
       "Outcome": {
@@ -33188,7 +33259,7 @@
     },
     "/api/v1/knowledge/{project_id}/export/ossie": {
       "get": {
-        "description": "Preview the current release or download its validated model and conversion report.",
+        "description": "Preview or download a verified current or historical native release.",
         "operationId": "export_ossie_api_v1_knowledge__project_id__export_ossie_get",
         "parameters": [
           {
@@ -33218,6 +33289,7 @@
               "anyOf": [
                 {
                   "maxLength": 64,
+                  "minLength": 1,
                   "type": "string"
                 },
                 {
@@ -33225,6 +33297,39 @@
                 }
               ],
               "title": "Release Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "scope",
+            "required": false,
+            "schema": {
+              "default": "bundle",
+              "enum": [
+                "bundle",
+                "ontology",
+                "semantic",
+                "mapping"
+              ],
+              "title": "Scope",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "expected_sha256",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Expected Sha256"
             }
           }
         ],
@@ -33243,7 +33348,16 @@
                 }
               }
             },
-            "description": "Successful Response"
+            "description": "Successful Response",
+            "headers": {
+              "X-Archive-SHA256": {
+                "description": "\u9884\u89c8\u548c\u4e0b\u8f7d\u5bf9\u5e94\u7684\u5b8c\u6574 ZIP \u6458\u8981",
+                "schema": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                }
+              }
+            }
           },
           "422": {
             "content": {

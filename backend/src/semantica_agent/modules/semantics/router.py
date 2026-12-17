@@ -1,5 +1,6 @@
 """FastAPI routes for Zone C semantic catalog, strict 3-layer validation, and drafts."""
 
+from hashlib import sha256
 from typing import Annotated
 
 from fastapi import APIRouter, Query, Request, Response
@@ -500,7 +501,15 @@ def preview_mapping_change(
     "/api/v1/knowledge/{project_id}/export/ossie",
     response_model=ApiEnvelope[ossie.OssieReport],
     responses={
-        200: {"content": {"application/zip": {"schema": {"type": "string", "format": "binary"}}}}
+        200: {
+            "content": {"application/zip": {"schema": {"type": "string", "format": "binary"}}},
+            "headers": {
+                "X-Archive-SHA256": {
+                    "description": "预览和下载对应的完整 ZIP 摘要",
+                    "schema": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                }
+            },
+        }
     },
 )
 def export_ossie(
@@ -508,16 +517,29 @@ def export_ossie(
     response: Response,
     project_id: str,
     preview: bool = False,
-    release_id: Annotated[str | None, Query(max_length=64)] = None,
+    release_id: Annotated[str | None, Query(min_length=1, max_length=64)] = None,
+    scope: ossie.Scope = "bundle",
+    expected_sha256: Annotated[str | None, Query(pattern="^[0-9a-f]{64}$")] = None,
 ):
-    """Preview the current release or download its validated model and conversion report."""
+    """Preview or download a verified current or historical native release."""
+    from semantica_agent.core.errors import AppError
+
     actor = _require_actor(request)
     state = request.app.state
     view = current_for_export(
-        state.engine, state.settings, project_id, user_id=actor.user.user_id, expected=release_id
+        state.engine,
+        state.settings,
+        project_id,
+        user_id=actor.user.user_id,
+        expected=release_id,
+        catalog=True,
     )
-    report, model = ossie.convert(view)
+    report, content = ossie.export(state.engine, state.settings, view, scope)
+    digest = sha256(content).hexdigest()
+    if expected_sha256 is not None and digest != expected_sha256:
+        raise AppError(status_code=409, code="EXPORT_CHANGED", message="导出内容已变化，请重新预览")
     if preview:
+        response.headers["X-Archive-SHA256"] = digest
         response.headers["Cache-Control"] = "no-store"
         return make_envelope(
             code="OK",
@@ -528,9 +550,10 @@ def export_ossie(
         )
     filename = f"ossie-{project_id}-{view.release_id}.zip"
     return Response(
-        ossie.archive(report, model),
+        content,
         media_type="application/zip",
         headers={
+            "X-Archive-SHA256": digest,
             "Cache-Control": "no-store",
             "Content-Disposition": f'attachment; filename="{filename}"',
         },

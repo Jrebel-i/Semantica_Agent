@@ -116,7 +116,7 @@ S17.5 的证据事件与固定发布回读见下文。
 - 文档治理预览的 `pending_reviews` 计入待审校提案、尚待提交的文件修订和当前发布未覆盖的获批纯证据修订。当前发布清单已完整覆盖该提案及修订号时，不再因其没有 Git 提交而阻塞关闭在线召回或冻结归档。
 - 详情 `impact_summary.evidence_only=true` 时，`evidence_changes[]` 按 `entity_ref`、可空 `section_anchor` 展示 `definition_sha256`、`previous_proposal_id`、`previous_revision`、`added` 和 `removed`。批准须核对 `expected_revision`、`expected_manifest_sha256`、`expected_evidence_sha256`，专题仍须确认披露。已批准的纯证据提案保持不可变，后续换证重新送审。`commit_status=evidence_only`，不创建 Git 提交任务。`build_job_id` 为待构建事件，`delivery` 另列执行任务、失败、`published_release`、`current_release` 和 `effective`。
 - 审批和 `s07_build` 的 `pending_dispatch` 事件同事务写入。载荷为 `project_id`、`proposal_id`、`revision`、`base_commit_sha`（修订的 `base_c_commit`）、`manifest_sha256`、`evidence_sha256`（审批证据摘要）。文件变更仍只由成功的 `ZoneCCommitRun` 产生提交事件。首次发布沿用全量构建。增量消费与发布切换复核基准、事件归属和当前权限，待发布换证还须有 `builds:manage`。发布事务仅确认实际覆盖的批次、提交或完整修订。失败保留原指针和待处理换证事件，已被后续修订替换的事件保留待处理记录。
-- S07 以确定性完整清单去重，包含项目、A 快照、B 批次、C 提交、索引配置、`build_contract_version` 和 `evidence_sha256`（按稳定标识、段落排序的获批清单摘要）。`GET /api/v1/knowledge/{project_id}/zone-c/published?release_id=...` 可固定读取本项目已发布历史版本。仍需当前 `knowledge:assets`，撤回即时过滤。未指定版本读当前。未命中、跨项目发布或缺少本版清单返回 409。导出仍校验当前版本。
+- S07 以确定性完整清单去重，包含项目、A 快照、B 批次、C 提交、索引配置、`build_contract_version` 和 `evidence_sha256`（按稳定标识、段落排序的获批清单摘要）。`GET /api/v1/knowledge/{project_id}/zone-c/published?release_id=...` 可固定读取本项目已发布历史版本。仍需当前 `knowledge:assets`，撤回即时过滤。未指定版本读当前。未命中、跨项目发布或缺少本版清单返回 409。导出和目录均可固定历史发布，均按当前授权和证据复查。
 - 发布目录新增 `build_contract_version`、`evidence_sha256` 与 `evidence_manifest[]`。可见条目包含 `entity_ref`、可空 `section_anchor`、`definition_sha256`（段落为正文摘要）、`proposal_id`、`revision`、`source_evidence_sha256` 和该修订的 `evidence_sha256`。原文定位留在受限审校侧。MCP 十项工具与输入输出不变。
 
 ### S17.6 跨篇迁移与逐条审校 · #125
@@ -144,6 +144,23 @@ S17.5 的证据事件与固定发布回读见下文。
 
 - `mapping-ledger` 和 `entities/scenarios` 只指定 `commit_sha` 时，专题须在该提交的每份已发布证据清单中都可见。缺少可核验发布时不输出专题。`published?release_id=…` 则按指定发布的审批修订判定。发现快照或审批损坏时持久化 `evidence_damaged`，即使还原底层数据，原审批仍被隔离。后续版本需通过替换受损依据的审校和发布。历史引用按项目类型处理，数仓过滤撤回来源和不可见专题，纯知识项目保留已签发的历史锚点。
 - 关联质量证明按关联引用和报告摘要归类，过期、撤销、报告不可核验均为 `join_proof`。独立物理缺列按原因逐批累计恢复依据，存在未解除项时仍禁止取数。业务冲突、必要例外、废弃和范围不明按所读定义摘要判定。部分裁决发布把尚未解除的同指标原因绑定到该次发布的定义，不反向污染其他历史定义。恢复可匹配目标文件实际提交或候选树提交，仍须核对目标审批修订。
+
+### S17.11 原生 Ossie 导出 · #130
+
+`GET /api/v1/knowledge/{project_id}/export/ossie` 要求活跃数仓项目和当前 `knowledge:assets`。省略 `release_id` 读取当前发布，指定时只读取本项目已发布的该版本。每次预览和下载复查成员、权限、B 区授权范围、撤回、证据损坏、关联证明与运行时禁用。无当前发布返回 404，指定版本不可用或跨项目返回 409，权限撤销返回 403。固定 Git 树或锁定校验器不可核验返回 503，输出引用或 Schema 校验失败返回 409。
+
+| `scope` | 随附文件 |
+| --- | --- |
+| `bundle`（默认） | 可移植的 `ontology/*.ontology.yaml`、`semantic_models/*.semantic_model.yaml`、`mappings/*.mapping.yaml` |
+| `ontology` | 仅本体 |
+| `semantic` | 仅语义模型 |
+| `mapping` | 独立 Mapping 及其按名称引用的本体和语义模型。没有可移植绑定时仅提供报告 |
+
+`preview=true` 返回信封内的 `OssieReport`。默认下载 ZIP，其中 `report.json` 与预览 data 相同。`export_scope` 和 `scope_description` 描述选择的范围，`scope` 和 `scope_hash` 记录 B 区目录范围。`files[]` 列出每份原生 YAML 的 `file_path` 和字节级 `sha256`。`concepts`、`bindings`、`datasets`、`fields`、`metrics`、`relationships` 仅统计随附的概念、绑定、数据集、字段、指标和数据集关联。`compatible` 表示存在已通过校验的文件，空清单仍可下载报告。
+
+`issues[]` 按稳定 `ref` 和 `reason` 列出该发布的损失。整包和 Mapping 共用绑定、切片、指标约束、方言、关联证明及分区检查，剔除受影响项及下游，重新校验引用和三份锁定 Schema。场景、规则、待绑定指标和受限证据不写入原生文件。`unattached_topics[]` 仅含本版当前可见专题的 `ref`、`display_name`、`file_path`，不含正文或 A 区出处。
+
+两种响应均为 `Cache-Control: no-store`，`X-Archive-SHA256` 是完整 ZIP 的 SHA-256。工作台下载传回预览的 `release_id`、同一 `scope` 和 `expected_sha256`。服务端重新生成归档，摘要变化返回 409 `EXPORT_CHANGED`，浏览器再次比对响应头和实际字节后保存。直接调用可省略 `expected_sha256`。十项 MCP 工具无变化。
 
 ## MCP 工具与 SSE 事件
 

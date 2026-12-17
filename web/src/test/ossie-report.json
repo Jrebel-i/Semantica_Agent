@@ -1,184 +1,47 @@
 {
-  "project_id": "proj_dw",
-  "release_id": "75fd9dccbe3c43d7a09285ce00988d1a",
-  "c_commit": "9064c38eff30243c9e84c4ed45a52c2cf5d9f10b",
-  "b_version": "dtb_34a0cd7b97d8",
-  "scope_hash": "44951e87bf0c7c6586faedcddf07e19a1a062affe56b20ec8d9af46d04de2dfe",
-  "scope": [
-    "hive"
-  ],
-  "model_sha256": "76dea552ea7dbe9e727c5d6942091354feeb88d080251d23fd7487c151f95784",
-  "target_version": "0.3.0.dev0",
-  "validator": "apache/ossie@f215e7758e62353d44f76c88f92343f33fbce4eb validation/validate.py",
-  "datasets": 3,
-  "fields": 14,
-  "metrics": 0,
-  "relationships": 0,
-  "issues": [
-    {
-      "ref": "concept:air__carrier_code",
-      "reason": "核心模型不包含本体概念及其关系"
-    },
-    {
-      "ref": "concept:air__main_carrier",
-      "reason": "核心模型不包含本体概念及其关系"
-    },
-    {
-      "ref": "concept:air__plating_carrier",
-      "reason": "未导出 AI 上下文及示例"
-    },
-    {
-      "ref": "concept:air__plating_carrier",
-      "reason": "核心模型不包含本体概念及其关系"
-    },
-    {
-      "ref": "concept:channel__android_native_client",
-      "reason": "未导出 AI 上下文及示例"
-    },
-    {
-      "ref": "concept:channel__android_native_client",
-      "reason": "核心模型不包含本体概念及其关系"
-    },
-    {
-      "ref": "dataset:sales",
-      "reason": "粒度 grain 不等同于已证明的主键，未声明主键"
-    },
-    {
-      "ref": "dataset:terminals",
-      "reason": "粒度 grain 不等同于已证明的主键，未声明主键"
-    },
-    {
-      "ref": "dataset:tickets",
-      "reason": "粒度 grain 不等同于已证明的主键，未声明主键"
-    },
-    {
-      "ref": "metric:air__net_sales_amt",
-      "reason": "未导出 AI 上下文及示例"
-    },
-    {
-      "ref": "binding:air__sales_android",
-      "reason": "核心模型不包含概念绑定"
-    },
-    {
-      "ref": "binding:air__sales_android",
-      "reason": "绑定约束 filter_predicate 无法无损表示，已排除"
-    },
-    {
-      "ref": "binding:air__sales_main",
-      "reason": "核心模型不包含概念绑定"
-    },
-    {
-      "ref": "binding:air__sales_main",
-      "reason": "绑定约束 composite_keys 无法无损表示，已排除"
-    },
-    {
-      "ref": "binding:air__sales_plating",
-      "reason": "核心模型不包含概念绑定"
-    },
-    {
-      "ref": "binding:air__sales_plating",
-      "reason": "绑定约束 composite_keys 无法无损表示，已排除"
-    },
-    {
-      "ref": "binding:air__terminal_android",
-      "reason": "核心模型不包含概念绑定"
-    },
-    {
-      "ref": "binding:air__terminal_android",
-      "reason": "绑定约束 filter_predicate 无法无损表示，已排除"
-    },
-    {
-      "ref": "join:air__ticket_terminal",
-      "reason": "绑定或关联证明不足，已隔离"
-    },
-    {
-      "ref": "join:air__ticket_terminal",
-      "reason": "关联约束 join_keys 未导出"
-    },
-    {
-      "ref": "join:air__ticket_terminal",
-      "reason": "关联约束 partition_alignment 未导出"
-    },
-    {
-      "ref": "join:air__ticket_terminal",
-      "reason": "关联约束 cardinality 未导出"
-    },
-    {
-      "ref": "join:air__ticket_terminal",
-      "reason": "关联约束 is_default_join 未导出"
-    },
-    {
-      "ref": "metric:air__net_sales_amt",
-      "reason": "必选过滤条件 required_filters[0] 无法无损表示，已排除"
-    },
-    {
-      "ref": "metric:air__net_sales_amt",
-      "reason": "允许维度 supported_dimensions[0] 无法无损表示，已排除"
-    },
-    {
-      "ref": "metric:air__net_sales_amt",
-      "reason": "允许维度 supported_dimensions[1] 无法无损表示，已排除"
-    },
-    {
-      "ref": "metric:air__net_sales_amt",
-      "reason": "允许维度 supported_dimensions[2] 无法无损表示，已排除"
-    },
-    {
-      "ref": "metric:air__net_ticket_cnt",
-      "reason": "必选过滤条件 required_filters[0] 无法无损表示，已排除"
-    },
-    {
-      "ref": "metric:air__net_ticket_cnt",
-      "reason": "允许维度 supported_dimensions[0] 无法无损表示，已排除"
-    },
-    {
-      "ref": "metric:air__net_ticket_cnt",
-      "reason": "允许维度 supported_dimensions[1] 无法无损表示，已排除"
-    },
-    {
-      "ref": "metric:air__net_ticket_cnt",
-      "reason": "允许维度 supported_dimensions[2] 无法无损表示，已排除"
-    },
-    {
-      "ref": "metric:air__net_ticket_cnt",
-      "reason": "口径变体 metric_variants[0] 无法无损表示，已排除"
-    },
-    {
-      "ref": "metric:air__net_ticket_cnt",
-      "reason": "口径变体 metric_variants[1] 无法无损表示，已排除"
-    },
-    {
-      "ref": "metric:air__raw_issue_ticket_cnt",
-      "reason": "必选过滤条件 required_filters[0] 无法无损表示，已排除"
-    },
-    {
-      "ref": "metric:air__raw_issue_ticket_cnt",
-      "reason": "允许维度 supported_dimensions[0] 无法无损表示，已排除"
-    },
-    {
-      "ref": "metric:air__raw_issue_ticket_cnt",
-      "reason": "允许维度 supported_dimensions[1] 无法无损表示，已排除"
-    },
-    {
-      "ref": "metric:air__refund_ticket_cnt",
-      "reason": "必选过滤条件 required_filters[0] 无法无损表示，已排除"
-    },
-    {
-      "ref": "metric:air__refund_ticket_cnt",
-      "reason": "允许维度 supported_dimensions[0] 无法无损表示，已排除"
-    },
-    {
-      "ref": "metric:air__refund_ticket_cnt",
-      "reason": "允许维度 supported_dimensions[1] 无法无损表示，已排除"
-    },
-    {
-      "ref": "metric:air__refund_ticket_ratio",
-      "reason": "允许维度 supported_dimensions[0] 无法无损表示，已排除"
-    },
-    {
-      "ref": "metric:air__refund_ticket_ratio",
-      "reason": "允许维度 supported_dimensions[1] 无法无损表示，已排除"
-    }
-  ],
-  "compatible": true
+  "report": {
+    "project_id": "proj_dw",
+    "release_id": "80f7ccc1f4c14a04953eb777c382b26e",
+    "c_commit": "70f0c923a52054365cb07dad75a5830590cd0056",
+    "b_version": "dtb_88944cf500d7",
+    "scope_hash": "70550c6f8e8809215e0ee0a7fcab5c9bc779809ab6bc4cc43935a473e99b89b9",
+    "scope": [
+      "hive"
+    ],
+    "export_scope": "bundle",
+    "scope_description": "全部可移植的本体、语义模型和映射",
+    "files": [
+      {
+        "file_path": "mappings/air_order.mapping.yaml",
+        "sha256": "c751ce9417505e275ac7b4d68a849171ef43a481ce03e4c97bc681cb75d74b79"
+      },
+      {
+        "file_path": "ontology/air.ontology.yaml",
+        "sha256": "2189a3f5b2f433bf5b2ec0ea41513f17c7c8e1919b8d6b01a8068063ed9c4555"
+      },
+      {
+        "file_path": "semantic_models/air_order.semantic_model.yaml",
+        "sha256": "5a21116e112cebc91b8848b13f66443225a4fa15b8c2ec8754747a5cf2a0ee58"
+      }
+    ],
+    "unattached_topics": [
+      {
+        "ref": "knowledge:air__adp_flow",
+        "display_name": "ADP 流程",
+        "file_path": "knowledge/air/adp_flow.md"
+      }
+    ],
+    "target_version": "0.3.0.dev0",
+    "validator": "apache/ossie@f215e7758e62353d44f76c88f92343f33fbce4eb validation/validate.py",
+    "concepts": 1,
+    "bindings": 1,
+    "datasets": 1,
+    "fields": 4,
+    "metrics": 4,
+    "relationships": 0,
+    "issues": [],
+    "compatible": true
+  },
+  "digest": "49ed4eb124eb8b1bbcb79738170671fe6de3a8d7d801f84da42c5faab1a996c5",
+  "base64": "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"
 }

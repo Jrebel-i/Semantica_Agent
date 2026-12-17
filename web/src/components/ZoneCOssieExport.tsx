@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { RequestGenerationGuard, type ApiRequestOptions, type ApiResult } from '../lib/apiClient';
-import { downloadOssie, previewOssie, type OssieReport } from '../lib/semanticsApi';
+import { downloadOssie, previewOssie, type OssieReport, type OssieScope } from '../lib/semanticsApi';
 import { AccessibleModal } from './AccessibleModal';
 import { RequestStateView, type RequestViewState } from './RequestStateView';
 
@@ -10,14 +10,24 @@ interface ExportProps {
   onUnauthorized: ApiRequestOptions['onUnauthorized'];
 }
 
+type Preview = { kind: 'ready'; report: OssieReport; digest: string };
+const scopes: Record<OssieScope, string> = {
+  bundle: '整包', ontology: '本体', semantic: '语义模型', mapping: 'Mapping 及引用文件',
+};
+const control = 'block w-full rounded-lg border border-[var(--line)] bg-[var(--sheet)] px-2 py-1.5';
+
 export function ZoneCOssieExport({ disabled, projectId, onUnauthorized }: ExportProps) {
   const guard = useRef(new RequestGenerationGuard()).current;
-  const [state, setState] = useState<RequestViewState | { kind: 'ready'; report: OssieReport } | null>(null);
+  const [state, setState] = useState<RequestViewState | Preview | { kind: 'editing' } | null>(null);
+  const [scope, setScope] = useState<OssieScope>('bundle');
+  const [release, setRelease] = useState('');
   useEffect(() => () => guard.abort(), [guard]);
 
   function close() {
     guard.abort();
     setState(null);
+    setScope('bundle');
+    setRelease('');
   }
 
   function fail({ kind, code, message, requestId }: ApiResult<unknown>) {
@@ -29,76 +39,105 @@ export function ZoneCOssieExport({ disabled, projectId, onUnauthorized }: Export
 
   async function preview() {
     const { signal, generation } = guard.next();
-    setState({ kind: 'loading', label: '正在检查当前生效版本…' });
-    const result = await previewOssie(projectId, signal);
+    setState({ kind: 'loading', label: '正在核对发布文件与权限…' });
+    const result = await previewOssie(projectId, signal, scope, release.trim());
     if (!guard.isCurrent(generation)) return;
     if (!result.ok) return fail(result);
-    const report = result.data;
-    if (report?.project_id !== projectId || !report.release_id || !Array.isArray(report.scope) || !Array.isArray(report.issues)) {
+    const { data: report, archiveSha256: digest } = result;
+    if (report?.project_id !== projectId || !report.release_id || (release.trim() && report.release_id !== release.trim()) ||
+        report.export_scope !== scope || !digest || !/^[a-f0-9]{64}$/.test(digest) ||
+        !Array.isArray(report.scope) || !Array.isArray(report.issues) || !Array.isArray(report.unattached_topics) ||
+        !Array.isArray(report.files) || report.compatible !== (report.files.length > 0)) {
       setState({ kind: 'error', message: '预览与当前项目或发布版本不匹配', onRetry: preview });
       return;
     }
-    setState({ kind: 'ready', report });
+    setState({ kind: 'ready', report, digest });
   }
 
-  async function download(report: OssieReport) {
+  async function download({ report, digest }: Preview) {
     const { signal, generation } = guard.next();
     setState({ kind: 'loading', label: '正在下载归档…' });
-    const result = await downloadOssie(projectId, report.release_id, signal);
+    const result = await downloadOssie(projectId, report.release_id, signal, report.export_scope, digest);
     if (!guard.isCurrent(generation)) return;
+    if (result.kind === 'unauthorized' || result.kind === 'forbidden') return fail(result);
+    if (result.code === 'INVALID_RESPONSE') {
+      setState({ kind: 'error', message: '下载文件与预览不一致，请重新预览', onRetry: preview });
+      return;
+    }
     if (!result.ok || !result.data) return fail(result);
     const link = document.createElement('a');
     link.href = URL.createObjectURL(result.data);
-    link.download = `ossie-${projectId}-${report.release_id}.zip`;
+    link.download = `ossie-${projectId}-${report.release_id}-${scope}.zip`;
     link.click();
     URL.revokeObjectURL(link.href);
     close();
   }
 
-  const report = state?.kind === 'ready' ? state.report : null;
+  function edit() {
+    guard.abort();
+    setState({ kind: 'editing' });
+  }
+
   return (
     <>
       <button type="button" disabled={disabled} onClick={preview}
         className="rounded-[9px] border border-[var(--line)] px-3 py-1.5 text-[13px] font-medium hover:bg-[var(--hover)] disabled:opacity-50">
         导出 Ossie
       </button>
-      <AccessibleModal open={!!state} onClose={close} title="导出 Ossie"
-        description="仅导出当前生效版本，不包含内部三层 YAML、待审草稿或个人样本。">
-        {state && state.kind !== 'ready' && <RequestStateView state={state} />}
-        {report && (
-          <div className="space-y-4 break-words text-[13px]">
-            <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1.5 [&_dt]:text-[var(--muted)] [&_dd]:break-all">
-              <dt>项目</dt><dd>{report.project_id}</dd>
-              <dt>生效版本</dt><dd>{report.release_id}</dd>
-              <dt>C 区提交</dt><dd>{report.c_commit}</dd>
-              <dt>B 区快照</dt><dd>{report.b_version}</dd>
-              <dt>目录范围</dt><dd>{report.scope.join("、")}</dd>
-              <dt>范围摘要</dt><dd>{report.scope_hash}</dd>
-              <dt>目标版本</dt><dd>Ossie {report.target_version}</dd>
-              <dt>校验器</dt><dd>{report.validator}</dd>
-            </dl>
-            {report.datasets === 0 && <p>没有可导出的数据集，归档仅包含转换报告。</p>}
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <p>{report.datasets} 个数据集 · {report.fields} 个字段 · {report.metrics} 个指标 · {report.relationships} 条关系</p>
-              <button type="button" disabled={!report.compatible && report.datasets !== 0} onClick={() => download(report)}
-                className="rounded-[9px] bg-[var(--primary)] px-3.5 py-1.5 font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-50">
-                {report.datasets === 0 ? '下载报告 ZIP' : report.compatible ? '下载 ZIP' : '校验未通过，无法下载'}
-              </button>
-            </div>
-            <section className="border-t border-[var(--line)] pt-3">
-              <h3 className="font-semibold">无法无损表示的内容（{report.issues.length}）</h3>
-              <ul className="mt-2 max-h-32 space-y-2 overflow-y-auto sm:max-h-52">
-                {report.issues.map(({ ref, reason }, index) => (
-                  <li key={index}>
-                    <code className="break-all">{ref}</code>
-                    <p className="text-[var(--muted)]">{reason}</p>
-                  </li>
-                ))}
-              </ul>
-            </section>
-          </div>
-        )}
+      <AccessibleModal open={!!state} onClose={close} title="导出 Ossie" maxWidthClass="max-w-2xl"
+        description="按当前权限核对已发布模型。ZIP 包含校验报告，不含专题正文、来源证据和待审草稿。">
+        <form className="mb-4 flex flex-wrap items-end gap-2 text-[13px]" onSubmit={event => { event.preventDefault(); void preview(); }}>
+          <label className="min-w-0 grow">导出范围
+            <select className={control} value={scope} onChange={event => { edit(); setScope(event.target.value as OssieScope); }}>
+              {Object.entries(scopes).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+            </select>
+          </label>
+          <label className="min-w-0 grow">发布 ID
+            <input className={control} value={release} maxLength={64} placeholder="留空使用当前发布"
+              onChange={event => { edit(); setRelease(event.target.value); }} />
+          </label>
+          <button type="submit" className="rounded-lg border border-[var(--line)] px-3 py-1.5 hover:bg-[var(--hover)]">预览</button>
+        </form>
+        {state && state.kind !== 'ready' && state.kind !== 'editing' && <RequestStateView state={state} />}
+        {state?.kind === 'ready' && <Report report={state.report} download={() => download(state)} />}
       </AccessibleModal>
     </>
+  );
+}
+
+function Report({ report, download }: { report: OssieReport; download: () => void }) {
+  return (
+    <div className="space-y-4 break-words text-[13px]">
+      <p>{report.scope_description}</p>
+      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1.5 [&_dt]:text-[var(--muted)] [&_dd]:break-all">
+        <dt>项目</dt><dd>{report.project_id}</dd>
+        <dt>固定发布</dt><dd>{report.release_id}</dd>
+        <dt>C 区提交</dt><dd>{report.c_commit}</dd>
+        <dt>B 区快照</dt><dd>{report.b_version}</dd>
+        <dt>目录范围</dt><dd>{report.scope.join('、')}</dd>
+        <dt>范围摘要</dt><dd>{report.scope_hash}</dd>
+        <dt>目标版本</dt><dd>Ossie {report.target_version}</dd>
+        <dt>校验器</dt><dd>{report.validator}</dd>
+      </dl>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p>{report.concepts} 个概念 · {report.bindings} 个绑定 · {report.datasets} 个数据集 · {report.fields} 个字段 · {report.metrics} 个指标 · {report.relationships} 条关联</p>
+        <button type="button" onClick={download} className="rounded-[9px] bg-[var(--primary)] px-3.5 py-1.5 font-medium text-white hover:bg-[var(--primary-hover)]">
+          {report.files.length ? '下载 ZIP' : '下载报告 ZIP'}
+        </button>
+      </div>
+      <h3 className="font-semibold">导出文件与 SHA-256（{report.files.length}）</h3>
+      {!report.files.length && <p>所选范围没有可导出的文件，归档仅包含报告。</p>}
+      <ul className="space-y-2 break-all">{report.files.map(file => (
+        <li key={file.file_path}>{file.file_path}<code className="block text-xs text-[var(--muted)]">{file.sha256}</code></li>
+      ))}</ul>
+      <h3 className="font-semibold">发布中的映射、指标及其他损失（{report.issues.length}）</h3>
+      <ul className="max-h-52 space-y-2 overflow-y-auto">{report.issues.map(({ ref, reason }) => (
+        <li key={`${ref}-${reason}`}><code className="break-all">{ref}</code><p className="text-[var(--muted)]">{reason}</p></li>
+      ))}</ul>
+      <h3 className="font-semibold">可见但未随附的专题（{report.unattached_topics.length}）</h3>
+      <ul className="space-y-2 break-all">{report.unattached_topics.map(topic => (
+        <li key={topic.ref}>{topic.display_name} · {topic.ref}<p className="text-[var(--muted)]">{topic.file_path}</p></li>
+      ))}</ul>
+    </div>
   );
 }

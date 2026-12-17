@@ -12,8 +12,9 @@ it.each([
   vi.stubGlobal('fetch', fetch);
   const { signal } = new AbortController();
   const path = `/api/v1/knowledge/${segment}/export/ossie`;
-  await previewOssie(id, signal);
-  await downloadOssie(id, 'one&preview=true', signal);
-  expect(fetch).toHaveBeenNthCalledWith(1, `${path}?preview=true`, expect.anything());
-  expect(fetch).toHaveBeenNthCalledWith(2, `${path}?release_id=one%26preview%3Dtrue`, expect.anything());
+  const digest = 'a'.repeat(64);
+  await previewOssie(id, signal, 'mapping', 'one&preview=true');
+  await downloadOssie(id, 'one&preview=true', signal, 'mapping', digest);
+  expect(fetch).toHaveBeenNthCalledWith(1, `${path}?preview=true&scope=mapping&release_id=one%26preview%3Dtrue`, expect.anything());
+  expect(fetch).toHaveBeenNthCalledWith(2, `${path}?release_id=one%26preview%3Dtrue&scope=mapping&expected_sha256=${digest}`, expect.anything());
 });

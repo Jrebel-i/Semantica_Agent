@@ -1839,7 +1839,7 @@ export interface paths {
         };
         /**
          * Export Ossie
-         * @description Preview the current release or download its validated model and conversion report.
+         * @description Preview or download a verified current or historical native release.
          */
         get: operations["export_ossie_api_v1_knowledge__project_id__export_ossie_get"];
         put?: never;
@@ -7745,6 +7745,13 @@ export interface components {
              */
             vision_status: "supported" | "unsupported" | "unknown";
         };
+        /** OssieFile */
+        OssieFile: {
+            /** File Path */
+            file_path: string;
+            /** Sha256 */
+            sha256: string;
+        };
         /** OssieIssue */
         OssieIssue: {
             /** Reason */
@@ -7756,20 +7763,29 @@ export interface components {
         OssieReport: {
             /** B Version */
             b_version: string;
+            /** Bindings */
+            bindings: number;
             /** C Commit */
             c_commit: string;
             /** Compatible */
             compatible: boolean;
+            /** Concepts */
+            concepts: number;
             /** Datasets */
             datasets: number;
+            /**
+             * Export Scope
+             * @enum {string}
+             */
+            export_scope: "bundle" | "ontology" | "semantic" | "mapping";
             /** Fields */
             fields: number;
+            /** Files */
+            files: components["schemas"]["OssieFile"][];
             /** Issues */
             issues: components["schemas"]["OssieIssue"][];
             /** Metrics */
             metrics: number;
-            /** Model Sha256 */
-            model_sha256: string | null;
             /** Project Id */
             project_id: string;
             /** Relationships */
@@ -7778,12 +7794,25 @@ export interface components {
             release_id: string;
             /** Scope */
             scope: string[];
+            /** Scope Description */
+            scope_description: string;
             /** Scope Hash */
             scope_hash: string;
             /** Target Version */
             target_version: string;
+            /** Unattached Topics */
+            unattached_topics: components["schemas"]["OssieTopic"][];
             /** Validator */
             validator: string;
+        };
+        /** OssieTopic */
+        OssieTopic: {
+            /** Display Name */
+            display_name: string;
+            /** File Path */
+            file_path: string;
+            /** Ref */
+            ref: string;
         };
         /** Outcome */
         Outcome: {
@@ -16079,6 +16108,8 @@ export interface operations {
             query?: {
                 preview?: boolean;
                 release_id?: string | null;
+                scope?: "bundle" | "ontology" | "semantic" | "mapping";
+                expected_sha256?: string | null;
             };
             header?: never;
             path: {
@@ -16091,6 +16122,8 @@ export interface operations {
             /** @description Successful Response */
             200: {
                 headers: {
+                    /** @description 预览和下载对应的完整 ZIP 摘要 */
+                    "X-Archive-SHA256"?: string;
                     [name: string]: unknown;
                 };
                 content: {

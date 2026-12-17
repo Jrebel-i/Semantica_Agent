@@ -1,0 +1,90 @@
+{
+  "report": {
+    "project_id": "proj_dw",
+    "release_id": "0ac54d7be80d41c9b58a02c6e18570a6",
+    "c_commit": "8cc7c887673d8813b24330cf85c414db4a5f7191",
+    "b_version": "dtb_64f295e8911f",
+    "scope_hash": "70550c6f8e8809215e0ee0a7fcab5c9bc779809ab6bc4cc43935a473e99b89b9",
+    "scope": [
+      "hive"
+    ],
+    "export_scope": "mapping",
+    "scope_description": "仅保留可移植映射，并随附所引用的本体和语义模型",
+    "files": [
+      {
+        "file_path": "mappings/air_order.mapping.yaml",
+        "sha256": "c751ce9417505e275ac7b4d68a849171ef43a481ce03e4c97bc681cb75d74b79"
+      },
+      {
+        "file_path": "ontology/air.ontology.yaml",
+        "sha256": "0e4164357d2b25b6b74430df5c5c6a8143440b592b3ce34b1b15a67b485323bc"
+      },
+      {
+        "file_path": "semantic_models/air_order.semantic_model.yaml",
+        "sha256": "7ff6c7a7cb69d6505fa297df3d84343bb78dc83d8ad8e09f3fdd1d9e43d7bb88"
+      }
+    ],
+    "unattached_topics": [],
+    "target_version": "0.3.0.dev0",
+    "validator": "apache/ossie@f215e7758e62353d44f76c88f92343f33fbce4eb validation/validate.py",
+    "concepts": 2,
+    "bindings": 1,
+    "datasets": 1,
+    "fields": 6,
+    "metrics": 1,
+    "relationships": 0,
+    "issues": [
+      {
+        "ref": "binding:air__arrival",
+        "reason": "无法等价保留绑定过滤（filter_predicate）"
+      },
+      {
+        "ref": "binding:air__arrival",
+        "reason": "无法保留角色别名（role_alias）"
+      },
+      {
+        "ref": "binding:air__departure",
+        "reason": "无法等价保留绑定过滤（filter_predicate）"
+      },
+      {
+        "ref": "binding:air__departure",
+        "reason": "无法保留角色别名（role_alias）"
+      },
+      {
+        "ref": "metric:air__gmv",
+        "reason": "无法等价保留必选过滤条件（required_filters）"
+      },
+      {
+        "ref": "metric:air__gmv",
+        "reason": "无法等价保留分组角色（dimension_roles）"
+      },
+      {
+        "ref": "metric:air__gmv",
+        "reason": "无法等价保留口径变体（metric_variants）"
+      },
+      {
+        "ref": "metric:air__gmv",
+        "reason": "无法等价保留允许维度（supported_dimensions）"
+      },
+      {
+        "ref": "metric:air__gmv",
+        "reason": "无法等价保留排除维度（unsupported_dimensions）"
+      },
+      {
+        "ref": "metric:air__gmv",
+        "reason": "无法等价保留单位（unit）"
+      },
+      {
+        "ref": "metric:air__total",
+        "reason": "依赖已排除：metric:air__gmv"
+      },
+      {
+        "ref": "segment:air__android",
+        "reason": "独立切片 segments 及其筛选条件"
+      }
+    ],
+    "compatible": true
+  },
+  "digest": "c5e6ff54d3bf487b89a0ba383fecc2466cc480a82b185a935965ef2ca4fbdf2a",
+  "base64": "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"
+}
