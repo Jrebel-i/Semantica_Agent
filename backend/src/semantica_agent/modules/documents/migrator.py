@@ -124,6 +124,7 @@ SOURCE_RULE = (
 
 def serialize_request(stage: str, model: str, budget: ModelBudget, **data: Any) -> bytes:
     data.pop("max_batch_bytes", None)
+    retry_low_effort = data.pop("retry_low_effort", False)
     disabled = data.pop("disable_thinking_models", ())
     instruction = PROMPTS[stage]
     rule = data.pop("anchor_rule", None)
@@ -146,7 +147,9 @@ def serialize_request(stage: str, model: str, budget: ModelBudget, **data: Any) 
             },
         ],
     }
-    if model in disabled:
+    if retry_low_effort:
+        body["reasoning_effort"] = "low"
+    elif model in disabled:
         body["thinking"] = {"type": "disabled"}
     return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
 

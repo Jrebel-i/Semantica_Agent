@@ -473,3 +473,60 @@ def plan_for_task(
     pieces = plan(source, lines, sections, *models)
     digest = plan_digest(source, parser, content_hash, endpoint, models, pieces)
     return source, pieces, digest
+
+
+def smaller_plan(source, lines, sections, parser, content_hash, endpoint, models):
+    """Bound one replan to four pieces. Never loop on an oversized row."""
+    limit = (len(json.dumps(lines, ensure_ascii=False).encode()) + 1) // 2
+    revised = dict(source, max_batch_bytes=limit)
+    try:
+        pieces = plan(revised, lines, sections, *models)
+    except DualModelCallError:
+        return None
+    if 2 <= len(pieces) <= 4:
+        return revised, pieces, plan_digest(revised, parser, content_hash, endpoint, models, pieces)
+    return None
+
+
+def migration_plan(
+    settings, names, source, lines, sections, parser, content_hash, endpoint, frozen, renew_verifier
+):
+    """Prefer deployment-specific migration limits, preserving exact old receipts."""
+    baseline = settings.platform_model_budgets
+    overrides = settings.zone_a_model_budgets
+    args = (source, lines, sections, parser, content_hash, endpoint)
+    opts = dict(
+        navigation_context=settings.zone_a_navigation_context,
+        max_batch_bytes=settings.zone_a_max_batch_bytes,
+        disable_thinking_models=settings.zone_a_disable_thinking_models,
+    )
+    if frozen and overrides and all(name in baseline for name in names):
+        old = [Model(name, baseline[name]) for name in names]
+        # The pilot also used the disabled flag on both models. Only accept
+        # a historical configuration if the entire stored digest matches.
+        for flags in (opts["disable_thinking_models"], names):
+            try:
+                previous = plan_for_task(
+                    *args, old, frozen, **(opts | dict(disable_thinking_models=flags))
+                )
+            except DualModelCallError:
+                continue
+            if previous[2] == frozen:
+                return old, previous, False
+    models = []
+    for stage, name in zip(("generate", "verify"), names, strict=True):
+        budget = overrides.get(name) or baseline.get(name)
+        if not budget:
+            raise DualModelCallError(
+                stage=stage,
+                code="MODEL_WINDOW_UNKNOWN",
+                message="未配置可信的后台模型窗口、输出或安全余量",
+            )
+        models.append(Model(name, budget))
+    current = plan_for_task(*args, models, frozen, renew_verifier=renew_verifier, **opts)
+    enabled = all(n in overrides for n in names)
+    if enabled and frozen and current[2] != frozen and len(current[1]) == 1:
+        smaller = smaller_plan(current[0], *args[1:], models)
+        if smaller and smaller[2] == frozen:
+            current = smaller
+    return models, current, enabled

@@ -6,6 +6,9 @@ metadata:
   labels:
     app.kubernetes.io/part-of: semantica-agent
 data:
+  SEMANTICA_ZONE_A_MODEL_BUDGETS: '{"deepseek-v4.1-flash#claude":{"window":1000000,"output":393216,"margin":8192},"glm-5.3-flash#claude":{"window":262144,"output":131072,"margin":8192}}'
+  SEMANTICA_ZONE_A_DISABLE_THINKING_MODELS: '["deepseek-v4.1-flash#claude"]'
+  SEMANTICA_ZONE_A_RETRY_LOW_EFFORT_MODELS: '["glm-5.3-flash#claude"]'
   SEMANTICA_ZONE_A_SNAPSHOT_ROOT: "/snapshots/zone-a"
   SEMANTICA_APP_ENV: "staging"
   SEMANTICA_APP_VERSION: "__APP_VERSION__"

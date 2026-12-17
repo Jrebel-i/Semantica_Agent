@@ -111,6 +111,8 @@ class Settings(BaseSettings):
     )
     approved_litellm_base_urls: str = "https://litellm-gateway.internal.corp/v1"
     platform_model_budgets: dict[str, ModelBudget] = Field(default_factory=dict)
+    zone_a_model_budgets: dict[str, ModelBudget] = Field(default_factory=dict)
+    zone_a_retry_low_effort_models: set[str] = Field(default_factory=set)
     zone_a_navigation_context: bool = False
     zone_a_disable_thinking_models: set[str] = Field(default_factory=set)
     zone_a_max_batch_bytes: int | None = Field(default=None, ge=1024)

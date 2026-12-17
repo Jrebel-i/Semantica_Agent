@@ -1571,17 +1571,6 @@ def execute_zone_a_migration_task(
     )
     number = None
     try:
-        models = []
-        for stage, name in (("generate", gen_model), ("verify", ver_model)):
-            budget = settings.platform_model_budgets.get(name)
-            if not budget:
-                raise DualModelCallError(
-                    stage=stage,
-                    code="MODEL_WINDOW_UNKNOWN",
-                    message="未配置可信的后台模型窗口、输出或安全余量",
-                )
-            models.append(batches.Model(name, budget))
-        generate, verify = models
         if not isinstance(parser_warnings, list) or not all(
             isinstance(w, dict) for w in parser_warnings
         ):
@@ -1592,20 +1581,20 @@ def execute_zone_a_migration_task(
             raise DualModelCallError(
                 stage="plan", code="SOURCE_INCOMPLETE", message="原文和行索引不符"
             )
-        source, pieces, digest = batches.plan_for_task(
+        models, plan, recover = batches.migration_plan(
+            settings,
+            (gen_model, ver_model),
             source,
             raw_lines,
             raw_sections,
             parser_version,
             content_sha256,
             base_url,
-            models,
             frozen_digest,
-            renew_verifier=renew_verifier,
-            navigation_context=settings.zone_a_navigation_context,
-            disable_thinking_models=settings.zone_a_disable_thinking_models,
-            max_batch_bytes=settings.zone_a_max_batch_bytes,
+            renew_verifier,
         )
+        generate, verify = models
+        source, pieces, digest = plan
         checkpoints = Checkpoints(session_factory, task_id, attempt, digest)
         if renew_verifier and frozen_digest and digest != frozen_digest:
             # Reuse a receipt only for a known transition with byte-identical generation.
@@ -1642,41 +1631,81 @@ def execute_zone_a_migration_task(
                     row.batch_plan_sha256 = digest
         checkpoints.freeze(pieces, generate, verify)
         results = []
-        for number, piece in enumerate(pieces, 1):
+        while len(results) < len(pieces):
+            number = len(results) + 1
+            piece = pieces[number - 1]
             payload = piece.payload(source)
-            gen = checkpoints.invoke(
-                number,
-                number == len(pieces),
-                "generate",
-                generate,
-                payload,
-                lambda call_id, payload=payload: migration_client.generate_structured_candidates(
-                    base_url=base_url,
-                    api_key=platform_sk,
-                    call_id=call_id,
-                    model=gen_model,
-                    budget=generate.budget,
-                    **payload,
-                ),
-            )
+            try:
+                gen = checkpoints.invoke(
+                    number,
+                    number == len(pieces),
+                    "generate",
+                    generate,
+                    payload,
+                    lambda call_id, payload=payload: (
+                        migration_client.generate_structured_candidates(
+                            base_url=base_url,
+                            api_key=platform_sk,
+                            call_id=call_id,
+                            model=gen_model,
+                            budget=generate.budget,
+                            **payload,
+                        )
+                    ),
+                )
+            except DualModelCallError as error:
+                if not recover or len(pieces) != 1 or error.code != "MIGRATION_MODEL_OUTPUT_LIMIT":
+                    raise
+                smaller = batches.smaller_plan(
+                    source,
+                    raw_lines,
+                    raw_sections,
+                    parser_version,
+                    content_sha256,
+                    base_url,
+                    models,
+                )
+                if not smaller:
+                    raise
+                checkpoints.recover_limit(number, "generate", smaller)
+                source, pieces, digest = smaller
+                recover = False
+                continue
             verify_payload = dict(
                 **payload, generated_payload={key: gen.get(key) for key in batches.EMPTY}
             )
-            verified = checkpoints.invoke(
-                number,
-                number == len(pieces),
-                "verify",
-                verify,
-                verify_payload,
-                lambda call_id, data=verify_payload: migration_client.verify_structured_candidates(
-                    base_url=base_url,
-                    api_key=platform_sk,
-                    call_id=call_id,
-                    model=ver_model,
-                    budget=verify.budget,
-                    **data,
-                ),
-            )
+            for retry in (False, True):
+                try:
+                    verified = checkpoints.invoke(
+                        number,
+                        number == len(pieces),
+                        "verify",
+                        verify,
+                        verify_payload,
+                        lambda call_id, data=verify_payload: (
+                            migration_client.verify_structured_candidates(
+                                base_url=base_url,
+                                api_key=platform_sk,
+                                call_id=call_id,
+                                model=ver_model,
+                                budget=verify.budget,
+                                **data,
+                            )
+                        ),
+                    )
+                    break
+                except DualModelCallError as error:
+                    if (
+                        retry
+                        or not recover
+                        or error.code != "MIGRATION_MODEL_OUTPUT_LIMIT"
+                        or ver_model not in settings.zone_a_retry_low_effort_models
+                        or ver_model in source.get("disable_thinking_models", ())
+                    ):
+                        raise
+                    checkpoints.recover_limit(number, "verify")
+                    verify_payload["retry_low_effort"] = True
+                    recover = False
             results.append((piece, gen, verified))
         generated_payload, raw_verify, warning_batches = batches.combine(results)
     except (DualModelCallError, Superseded) as exc:

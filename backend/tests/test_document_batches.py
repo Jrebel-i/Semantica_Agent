@@ -334,14 +334,18 @@ def test_gateway_timeout_requires_manual_reconciliation(kb, monkeypatch):
 
     from semantica_agent.modules.documents.migrator import HttpPlatformDualModelClient
 
-    client, _ = kb
+    client, settings = kb
+    _migration_limits(settings)
+    requests = []
 
     def timeout(request, **_):
+        requests.append(request)
         raise urllib.error.HTTPError(request.full_url, 504, "Gateway Timeout", {}, None)
 
     monkeypatch.setattr("urllib.request.urlopen", timeout)
     client.app.state.zone_a_migration_client = HttpPlatformDualModelClient()
     task = stage(client)
+    assert len(requests) == 1
     assert task["error_code"] == "MODEL_RESULT_UNKNOWN"
     assert task["outstanding_call_id"]
     assert client.post(f"{ZONE}/migration-tasks/{task['task_id']}/retry").status_code == 409
@@ -708,3 +712,120 @@ def test_single_batch_retry_keeps_generation_receipt_when_verifier_opts_out(kb):
     assert done["stage"] == "staged_candidate"
     assert len(gateway.generate_calls) == 1 and len(gateway.verify_calls) == 2
     assert gateway.verify_calls[-1]["disable_thinking_models"] == ["qwen-max"]
+
+
+def _migration_limits(settings):
+    from semantica_agent.request_budget import ModelBudget
+
+    settings.zone_a_model_budgets = {
+        name: ModelBudget(window=1_000_000, output=output, margin=8192)
+        for name, output in [("qwen-plus", 393216), ("qwen-max", 131072)]
+    }
+    settings.zone_a_retry_low_effort_models = {"qwen-max"}
+
+
+@pytest.mark.parametrize("phase", ["generate", "verify"])
+@pytest.mark.parametrize("persistent", [False, True])
+def test_migration_limits_and_bounded_recovery(kb, phase, persistent):
+    from semantica_agent.modules.documents.migrator import DualModelCallError
+
+    client, settings = kb
+    _migration_limits(settings)
+    gateway = client.app.state.zone_a_migration_client = Batches()
+    calls = []
+    method = phase + "_structured_candidates"
+    complete = getattr(gateway, method)
+
+    def capped(**kwargs):
+        calls.append(kwargs)
+        if persistent or len(calls) == 1:
+            raise DualModelCallError(
+                stage=phase, code="MIGRATION_MODEL_OUTPUT_LIMIT", message="length"
+            )
+        return complete(**kwargs)
+
+    setattr(gateway, method, capped)
+    task = stage(client, "订单已出票\n" * 80)
+    assert 2 <= len(calls) <= 5
+    assert len({c["call_id"] for c in calls}) == len(calls)
+    assert calls[0]["budget"].output == (393216 if phase == "generate" else 131072)
+    if phase == "verify":
+        assert len(gateway.generate_calls) == 1
+        assert calls[1]["generated_payload"] == calls[0]["generated_payload"]
+        assert calls[1]["retry_low_effort"] is True
+    else:
+        assert len(calls[1]["lines"]) < len(calls[0]["lines"])
+        if not persistent:
+            assert [r for c in calls[1:] for r in c["lines"]] == calls[0]["lines"]
+    if persistent:
+        assert len(calls) == 2 and task["error_code"] == "MIGRATION_MODEL_OUTPUT_LIMIT"
+        setattr(gateway, method, complete)
+        url = f"{ZONE}/migration-tasks/{task['task_id']}"
+        assert client.post(url + "/retry").status_code == 200
+        assert client.post(url + "/run").json()["data"]["stage"] == "staged_candidate"
+    else:
+        assert task["stage"] == "staged_candidate"
+
+
+def test_migration_limits_preserve_legacy_receipt(kb):
+    client, settings = kb
+    gateway = client.app.state.zone_a_migration_client = Batches()
+    gateway.fail_verify = True
+    task = stage(client)
+    _migration_limits(settings)
+    gateway.fail_verify = False
+    url = f"{ZONE}/migration-tasks/{task['task_id']}"
+    assert client.post(url + "/retry").status_code == 200
+    assert client.post(url + "/run").json()["data"]["stage"] == "staged_candidate"
+    assert len(gateway.generate_calls) == 1
+    assert gateway.verify_calls[-1]["budget"] == settings.platform_model_budgets["qwen-max"]
+
+
+def test_migration_deployment_sends_official_limits_and_only_retries_known_length(kb, monkeypatch):
+    import io
+    import json
+    from pathlib import Path
+
+    import yaml
+
+    from semantica_agent.modules.documents.migrator import HttpPlatformDualModelClient
+    from semantica_agent.request_budget import ModelBudget
+
+    client, settings = kb
+    profile = Path(__file__).resolve().parents[2] / "deploy/k8s/base/configmap.yaml"
+    config = yaml.safe_load(profile.read_text())["data"]
+    limits = json.loads(config["SEMANTICA_ZONE_A_MODEL_BUDGETS"])
+    settings.zone_a_model_budgets = {
+        "qwen-plus": ModelBudget(**limits["deepseek-v4.1-flash#claude"]),
+        "qwen-max": ModelBudget(**limits["glm-5.3-flash#claude"]),
+    }
+    settings.zone_a_disable_thinking_models = {"qwen-plus"}
+    settings.zone_a_retry_low_effort_models = {"qwen-max"}
+    fake = client.app.state.zone_a_migration_client
+    requests = []
+
+    def complete(request, **_):
+        body = json.loads(request.data)
+        requests.append(body)
+        data = json.loads(body["messages"][1]["content"])
+        assert "retry_low_effort" not in data
+        if len(requests) == 2:
+            return io.BytesIO(b'{"choices":[{"finish_reason":"length"}]}')
+        reply = (
+            fake.generate_structured_candidates
+            if len(requests) == 1
+            else fake.verify_structured_candidates
+        )(**data)
+        return io.BytesIO(
+            json.dumps(
+                dict(choices=[dict(message=dict(content=json.dumps(reply)), finish_reason="stop")])
+            ).encode()
+        )
+
+    monkeypatch.setattr("urllib.request.urlopen", complete)
+    client.app.state.zone_a_migration_client = HttpPlatformDualModelClient()
+    assert stage(client)["stage"] == "staged_candidate"
+    assert [b["max_tokens"] for b in requests] == [393216, 131072, 131072]
+    assert requests[0]["thinking"] == {"type": "disabled"}
+    assert "thinking" not in requests[1]
+    assert requests[2] == dict(requests[1], reasoning_effort="low")

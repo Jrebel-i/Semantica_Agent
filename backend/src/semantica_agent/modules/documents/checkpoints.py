@@ -23,6 +23,7 @@ class Checkpoints:
     task_id: str
     attempt: int
     digest: str
+    limited_call: str | None = None
 
     def lock(self, session: Session) -> ZoneAMigrationTask:
         if session.get_bind().dialect.name == "sqlite":
@@ -95,6 +96,48 @@ class Checkpoints:
             task.stage = "planned"
             task.completed_stages_json = json.dumps(["generated"] if legacy else [])
 
+    def recover_limit(self, number: int, stage: str, replacement=None) -> None:
+        """Fence the confirmed length receipt before issuing a new call ID."""
+        with self.factory.begin() as session:
+            task = self.lock(session)
+            batch = session.get(ZoneAMigrationBatch, (self.task_id, number))
+            if (
+                not self.limited_call
+                or task.outstanding_call_id != self.limited_call
+                or batch.verified_json is not None
+            ):
+                raise Superseded
+            if stage == "verify":
+                if batch.stage != "verifying" or not batch.generated_json:
+                    raise Superseded
+                task.stage = batch.stage = "generated"
+            else:
+                if (
+                    batch.stage != "generating"
+                    or batch.generated_json
+                    or len(task.batches) != 1
+                    or task.generated_payload_json
+                    or task.verification_payload_json
+                    or json.loads(task.completed_stages_json)
+                    or not replacement
+                ):
+                    raise Superseded
+                _, pieces, digest = replacement
+                batch.anchor_json = json.dumps(pieces[0].anchor())
+                batch.stage = "pending"
+                for n, piece in enumerate(pieces[1:], 2):
+                    task.batches.append(
+                        ZoneAMigrationBatch(
+                            number=n, anchor_json=json.dumps(piece.anchor()), stage="pending"
+                        )
+                    )
+                task.stage = "planned"
+                task.batch_plan_sha256 = digest
+            task.outstanding_call_id = None
+        self.limited_call = None
+        if replacement:
+            self.digest = replacement[2]
+
     def invoke(
         self,
         number: int,
@@ -148,6 +191,8 @@ class Checkpoints:
                 )
             encoded = json.dumps(reply, ensure_ascii=False, allow_nan=False)
         except DualModelCallError as exc:
+            if exc.code == "MIGRATION_MODEL_OUTPUT_LIMIT":
+                self.limited_call = call_id
             if exc.code != "MIGRATION_MODEL_UNREACHABLE" and "TIMEOUT" not in exc.code:
                 raise
             raise DualModelCallError(
