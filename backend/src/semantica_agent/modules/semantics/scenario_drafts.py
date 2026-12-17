@@ -3,6 +3,7 @@
 import difflib
 import hashlib
 import json
+from copy import deepcopy
 from typing import Any
 from uuid import uuid4
 
@@ -12,22 +13,20 @@ from sqlalchemy.orm import Session
 
 from semantica_agent.core.errors import AppError
 from semantica_agent.modules.distillation.models import DistillationProposal, DistillationRevision
-from semantica_agent.modules.documents.models import ZoneADocument
 from semantica_agent.modules.documents.snapshots import current_snapshot_ref
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import resolve_job_actor
 
 from .mapping_types import build_assets
 from .models import ZoneCDraft, ZoneCFile
+from .native import ontology_data
 from .usecases import (
     CreateZoneCDraftInput,
     _draft_to_summary,
     _require_zone_c_project,
-    _ScenarioDocuments,
 )
 from .validator import (
     load_strict_yaml,
-    scenario_document_ids,
     validate_zone_c_document,
     validate_zone_c_path,
 )
@@ -51,6 +50,7 @@ class ScenarioEditorData(BaseModel):
     yaml_content: str = ""
     structured_doc: dict[str, Any] | None = None
     choices: list[ScenarioChoice]
+    ontologies: dict[str, dict[str, Any]] = {}
     stale: bool = False
 
 
@@ -119,7 +119,13 @@ def _require_base(session, project, payload):
             status_code=409,
             code="SEMANTIC_BASE_COMMIT_CONFLICT",
             message="提交或文档版本已变化，请查看最新内容",
-            data={"current": {"yaml_content": latest or ""}},
+            data={
+                "current": {
+                    "yaml_content": latest or "",
+                    "base_commit": project.git_head or "empty_tree",
+                    "a_snapshot_ref": current_snapshot_ref(session, project.project_id),
+                }
+            },
         )
 
 
@@ -133,23 +139,16 @@ def editor_data(engine, pid, actor, ref, proposal_id):
         choices = [
             ScenarioChoice(ref=a.ref, name=a.name)
             for a in assets.values()
-            if a.kind in {"metric", "concept"} and "deprecated" not in a.payload
+            if a.kind in {"metric", "concept", "pending_metric"} and "deprecated" not in a.payload
         ]
-        choices.extend(
-            ScenarioChoice(ref=d.doc_id, name=d.filename, version=d.published_version_id)
-            for d in session.scalars(
-                select(ZoneADocument).where(
-                    ZoneADocument.project_id == pid,
-                    ZoneADocument.is_deprecated.is_(False),
-                    ZoneADocument.published_version_id.is_not(None),
-                )
-            )
-        )
         result = ScenarioEditorData(
             project_id=pid,
             base_commit=project.git_head or "empty_tree",
             a_snapshot_ref=current_snapshot_ref(session, pid),
             choices=choices,
+            ontologies={p: d for p, d in docs.items() if p.startswith("ontology/")}
+            if not ref and not proposal_id
+            else {},
         )
         if proposal_id:
             for draft, _, rev in _pending(session, pid):
@@ -188,7 +187,7 @@ def save_scenario(engine, pid, payload: CreateZoneCDraftInput, actor, request_id
     path = validate_zone_c_path(payload.file_path)
     ref = payload.scenario_ref
     if (
-        not path.startswith("scenarios/")
+        not path.startswith("ontology/")
         or not ref
         or not payload.base_commit
         or not payload.a_snapshot_ref
@@ -202,27 +201,12 @@ def save_scenario(engine, pid, payload: CreateZoneCDraftInput, actor, request_id
         project = _require_zone_c_project(session, pid, require_writable=True)
         files = _files(session, pid)
         docs = {p: load_strict_yaml(f.yaml_content) for p, f in files.items()}
-        original = docs.get(path, {}).get("scenarios", [])
+        original = ontology_data(docs.get(path, {})).get("scenarios", [])
         exists = any(item["ref"] == ref for item in original)
         _require_base(session, project, payload)
-        if (payload.operation == "create" and path in files) or (
-            payload.operation != "create" and not exists
-        ):
+        if path not in files or (payload.operation == "create") == exists:
             raise _invalid("操作与场景基准不一致")
-        peer_ids = {
-            key
-            for name, peer in docs.items()
-            if name != path and peer.get("layer") == "scenario"
-            for key in scenario_document_ids(peer["scenarios"])
-        }
-        resolver = _ScenarioDocuments(session, pid, payload.a_snapshot_ref)
-
-        def resolve(ids):
-            return resolver(ids | peer_ids)
-
-        doc, source, canonical, operation = _prepare(resolve, project, payload, docs, original)
-        if peer_ids and resolver.snapshot is None:
-            resolve(set())
+        doc, source, canonical = _prepare(project, payload, docs)
         session.refresh(project, with_for_update=True)
         _require_zone_c_project(session, pid, require_writable=True)
         fresh = resolve_job_actor(session, user_id=actor.user.user_id, job_id=actor.session_id)
@@ -242,7 +226,7 @@ def save_scenario(engine, pid, payload: CreateZoneCDraftInput, actor, request_id
                     raise _conflict(row)
                 draft, previous = row, proposal
             elif (
-                (_ref(rev) == ref or (row.file_path == path and payload.operation == "create"))
+                _ref(rev) == ref
                 and rev.base_c_commit == payload.base_commit
                 and rev.a_snapshot_ref == payload.a_snapshot_ref
             ):
@@ -264,7 +248,7 @@ def save_scenario(engine, pid, payload: CreateZoneCDraftInput, actor, request_id
             )
             session.add(draft)
         draft.yaml_content = source
-        draft.operation = operation
+        draft.operation = payload.operation
         draft.content_sha256 = hashlib.sha256(source.encode()).hexdigest()
         draft.revision = payload.expected_revision + 1
         draft.updated_at = now
@@ -281,8 +265,8 @@ def save_scenario(engine, pid, payload: CreateZoneCDraftInput, actor, request_id
             proposal_id=draft.proposal_id,
             draft_id=draft.draft_id,
             file_path=path,
-            operation=operation,
-            layer="scenario",
+            operation="update",
+            layer="ontology",
             template_version=1,
             base_commit=draft.base_commit,
             # S06 retains the editable source. S11 signs the exact normalized overlay bytes.
@@ -292,7 +276,6 @@ def save_scenario(engine, pid, payload: CreateZoneCDraftInput, actor, request_id
             diff_text=_diff(path, baseline, canonical),
             commit_message=draft.commit_message,
             scenario_ref=ref,
-            scenario_versions=resolver.versions,
             previous=previous,
         )
         return _draft_to_summary(draft)
@@ -309,29 +292,45 @@ def _diff(path: str, baseline: str, source: str) -> str:
     )
 
 
-def _prepare(resolve, project, payload, docs, original):
+def require_local_edit(before, after, ref, operation):
+    expected = deepcopy(before)
+    entries = (
+        expected.setdefault("annotations", {})
+        .setdefault("semantica", {"schema_version": 1})
+        .setdefault("scenarios", [])
+    )
+    targets = [s for s in ontology_data(after).get("scenarios", []) if s["ref"] == ref]
+    if operation == "delete":
+        entries[:] = [s for s in entries if s["ref"] != ref]
+    elif len(targets) != 1:
+        raise _invalid("请保留场景稳定键")
+    elif operation == "create":
+        entries.append(targets[0])
+    else:
+        entries[:] = [targets[0] if s["ref"] == ref else s for s in entries]
+    if expected != after:
+        raise _invalid("请仅编辑指定场景，保留同文件其他定义和顺序")
+
+
+def _prepare(project, payload, docs):
     ref = payload.scenario_ref
-    untouched = [s for s in original if s["ref"] != ref]
-    operation = payload.operation
+    original = docs[payload.file_path]
     structured = payload.structured_doc
     source = payload.yaml_content
     if source is not None and structured is not None:
         raise _invalid("请仅提交 YAML 或表单之一")
-    if operation == "delete":
+    if payload.operation == "delete":
         if source is not None or structured is not None:
             raise _invalid("删除申请不能夹带正文")
-        if not untouched:
-            return {}, "", "", "delete"
-        structured = dict(layer="scenario", template_version=1, scenarios=untouched)
-        source = None
-        operation = "update"
+        structured = deepcopy(original)
+        root = ontology_data(structured)
+        root["scenarios"] = [s for s in root["scenarios"] if s["ref"] != ref]
     result = validate_zone_c_document(
         file_path=payload.file_path,
         yaml_content=source,
         structured_doc=structured,
         project_type=project.project_type,
         peer_docs=docs,
-        resolve_documents=resolve,
     )
     if not result.valid:
         first = result.issues[0]
@@ -342,15 +341,5 @@ def _prepare(resolve, project, payload, docs, original):
             data={"issues": [i.to_dict() for i in result.issues]},
         )
     doc = result.structured_doc
-    if (
-        original
-        and payload.operation == "update"
-        and [s["ref"] for s in doc["scenarios"]] != [s["ref"] for s in original]
-    ):
-        raise _invalid("请保留场景稳定键和场景顺序")
-    if payload.operation != "delete" and (
-        not any(s["ref"] == ref for s in doc["scenarios"])
-        or [s for s in doc["scenarios"] if s["ref"] != ref] != untouched
-    ):
-        raise _invalid("请仅编辑指定场景并保留稳定键和同文件其他场景")
-    return doc, source or result.normalized_yaml, result.normalized_yaml, operation
+    require_local_edit(original, doc, ref, payload.operation)
+    return doc, source or result.normalized_yaml, result.normalized_yaml

@@ -2,6 +2,7 @@
 
 from math import ceil
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel
 from sqlalchemy import Engine, select
@@ -9,7 +10,8 @@ from sqlalchemy import Engine, select
 from semantica_agent.core.envelope import PaginatedData
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory
-from semantica_agent.modules.builds.models import Build, CurrentRelease
+from semantica_agent.modules.builds.models import Build, CurrentRelease, RuntimeDisable
+from semantica_agent.modules.builds.policy import baseline
 from semantica_agent.modules.documents.snapshots import readable_versions
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import SessionData
@@ -27,6 +29,9 @@ class ScenarioTarget(BaseModel):
     description: str
     unit: str | None
     tables: list[str]
+    binding_status: Literal["bound", "pending_binding"]
+    pending_reason: str | None
+    sql_eligible: bool
 
 
 class ScenarioDocument(BaseModel):
@@ -41,6 +46,7 @@ class ScenarioGroup(BaseModel):
 
 
 class ScenarioDetail(BaseModel):
+    file_path: str
     ref: str
     display_name: str
     description: str
@@ -98,11 +104,12 @@ def _detail(entry, assets, documents, warehouse):
         targets = []
         for ref in refs:
             asset = assets.get(ref)
-            if not asset or asset.kind != kind or "deprecated" in asset.payload:
+            pending = kind == "metric" and asset and asset.kind == "pending_metric"
+            if not asset or (asset.kind != kind and not pending) or "deprecated" in asset.payload:
                 unavailable = True
                 continue
             tables = []
-            if warehouse and kind == "metric":
+            if warehouse and kind == "metric" and not pending:
                 tables, complete = _tables(asset, assets)
                 if not complete or not tables:
                     unavailable = True
@@ -110,7 +117,11 @@ def _detail(entry, assets, documents, warehouse):
                 ScenarioTarget(
                     ref=ref,
                     name=asset.name,
-                    description=asset.payload["description"],
+                    description=asset.payload.get("description")
+                    or asset.payload.get("business_formula", ""),
+                    binding_status="pending_binding" if pending else "bound",
+                    pending_reason=asset.payload.get("pending_reason"),
+                    sql_eligible=asset.sql_eligible and not pending,
                     unit=asset.payload.get("unit"),
                     tables=tables,
                 )
@@ -130,6 +141,7 @@ def _detail(entry, assets, documents, warehouse):
         for g in entry.get("metric_groups", [])
     ]
     return ScenarioDetail(
+        file_path=assets[entry["ref"]].file_path,
         ref=entry["ref"],
         display_name=entry["display_name"],
         description=entry["description"],
@@ -201,7 +213,7 @@ def browse(
             if target_ref:
                 if (
                     not target
-                    or target.kind not in {"metric", "concept"}
+                    or target.kind not in {"metric", "pending_metric", "concept"}
                     or "deprecated" in target.payload
                 ):
                     continue
@@ -223,9 +235,6 @@ def browse(
         if doc_id and doc_id not in docs:
             matches = []
             window = []
-        rows = [
-            _detail(entry, assets, docs, project.project_type == "warehouse") for entry in window
-        ]
         builds = select(Build).where(
             Build.project_id == project_id, Build.c_commit == sha, Build.a_version == snapshot
         )
@@ -233,6 +242,20 @@ def browse(
         published = bool(
             current and session.scalar(builds.where(Build.release_id == current.release_id))
         )
+        if published and project.status == "active":
+            manifest = baseline(session, project_id, current.release_id)
+            disabled = set(
+                session.scalars(
+                    select(RuntimeDisable.ref).where(RuntimeDisable.project_id == project_id)
+                )
+            )
+            for node in manifest["graph"]:
+                ref = node["id"]
+                if ref in assets and ref not in disabled and node["kind"] == "metric":
+                    assets[ref].sql_eligible = node["sql_eligible"]
+        rows = [
+            _detail(entry, assets, docs, project.project_type == "warehouse") for entry in window
+        ]
         state = session.scalar(
             builds.join(BackgroundJob)
             .with_only_columns(BackgroundJob.state)

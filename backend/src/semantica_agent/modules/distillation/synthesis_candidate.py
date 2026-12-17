@@ -9,6 +9,7 @@ from semantica_agent.modules.semantics.batch_validator import (
     BatchValidationResult,
     validate_zone_c_batch_overlay,
 )
+from semantica_agent.modules.semantics.promotions import pending_history
 from semantica_agent.modules.semantics.usecases import _ScenarioDocuments
 from semantica_agent.modules.semantics.validator import require_writable_zone_c_path
 
@@ -43,6 +44,7 @@ def validate_candidate(
     for item in changes:
         require_writable_zone_c_path(item.file_path)
     result = validate_zone_c_batch_overlay(
+        pending_history=lambda refs: pending_history(db, project_id, refs),
         baseline_files=_load_baseline_file_records(db, project_id),
         project_type=live.frozen["project_type"],
         changes=changes,

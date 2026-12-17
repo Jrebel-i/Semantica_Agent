@@ -11,7 +11,7 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
-from sqlalchemy import Engine, func, select, update
+from sqlalchemy import Engine, func, select, text, update
 from sqlalchemy.orm import Session
 
 from semantica_agent.core.errors import AppError
@@ -41,12 +41,20 @@ from semantica_agent.modules.semantics.batch_validator import (
     parse_doc_safely,
     validate_zone_c_batch_overlay,
 )
+from semantica_agent.modules.semantics.mapping_types import build_assets
 from semantica_agent.modules.semantics.models import (
     ZoneCCommit,
     ZoneCCommitRun,
     ZoneCDraft,
     ZoneCFile,
 )
+from semantica_agent.modules.semantics.native import (
+    Invalid,
+    PendingMetric,
+    check_scalars,
+    ontology_data,
+)
+from semantica_agent.modules.semantics.promotions import pending_history
 from semantica_agent.modules.semantics.usecases import (
     _require_zone_c_project,
     _resolve_git_adapter,
@@ -164,7 +172,8 @@ class CreateProposalRequest(BaseModel):
     title: str = Field(min_length=1, max_length=256)
     summary: str = ""
     preview_manifest_sha256: str | None = Field(default=None, min_length=64, max_length=64)
-    files: list[FileChangeInput] = Field(min_length=1)
+    files: list[FileChangeInput] = Field(default_factory=list)
+    unassigned_metric: PendingMetric | None = None
     evidence_refs: list[str] = Field(default_factory=list)
     evidence_items: list[EvidenceAnchorInput] = Field(default_factory=list)
     pending_items: list[PendingVerificationItemInput] = Field(default_factory=list)
@@ -184,6 +193,7 @@ class PatchDraftRequest(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=256)
     summary: str | None = None
     summary_note: str = ""
+    ontology_path: str | None = Field(default=None, max_length=255)
     files: list[FileChangeInput] | None = None
     evidence_refs: list[str] | None = None
     evidence_items: list[EvidenceAnchorInput] | None = None
@@ -689,7 +699,11 @@ def _validate_and_prepare_files(
     """Overlay full change batch onto Zone C baseline and validate changed + unedited files."""
     from semantica_agent.modules.semantics.usecases import _ScenarioDocuments
 
-    if manual and any(item.file_path.strip().startswith("scenarios/") for item in file_inputs):
+    if (
+        manual
+        and draft
+        and any(item.file_path.strip().startswith("ontology/") for item in file_inputs)
+    ):
         require_permission(actor, "knowledge:assets", project_id=project.project_id)
     if not manual:
         for item in file_inputs:
@@ -700,6 +714,7 @@ def _validate_and_prepare_files(
         return {key: value for key, value in (verified_versions or {}).items() if key in ids}
 
     res = validate_zone_c_batch_overlay(
+        pending_history=lambda refs: pending_history(session, project.project_id, refs),
         allow_pending_expansions=manual and draft,
         resolve_documents=checked
         if verified_versions is not None
@@ -1105,6 +1120,7 @@ def register_manual_zone_c_draft_proposal(
     manifest_sha256 = _compute_manifest_sha256([file_entry])
     baseline = _load_baseline_file_records(session, project.project_id)
     overlay_res = validate_zone_c_batch_overlay(
+        pending_history=lambda refs: pending_history(session, project.project_id, refs),
         baseline_files=baseline,
         resolve_documents=resolver,
         project_type=project.project_type,
@@ -1117,7 +1133,10 @@ def register_manual_zone_c_draft_proposal(
             )
         ],
     )
-    if scenario_ref and not overlay_res.valid:
+    if not overlay_res.valid and (
+        scenario_ref
+        or any(issue.code == "METRIC_DEPENDENCY_CHANGED" for issue in overlay_res.issues)
+    ):
         issue = overlay_res.issues[0]
         raise AppError(
             status_code=422,
@@ -1266,8 +1285,11 @@ def list_distillation_items(
                 | p.proposal_id.contains(term, autoescape=True)
                 | p.summary.contains(term, autoescape=True)
             )
-        if layer:
-            stmt = stmt.where(r.files_json.contains('"file_path": "' + layer + "/"))
+        if layer == "scenarios":
+            stmt = stmt.where(r.impact_summary_json.contains('"ref": "scenario:'))
+        elif layer:
+            prefix = "semantic_models" if layer == "semantic" else layer
+            stmt = stmt.where(r.files_json.contains('"file_path": "' + prefix + "/"))
         total = session.scalar(select(func.count()).select_from(stmt.subquery()))
         stmt = stmt.add_columns(r).order_by(p.updated_at.desc(), p.proposal_id)
         if page_size is not None:
@@ -1397,6 +1419,7 @@ def _create_frozen_proposal_record(
     decision_rationale: str,
     legacy_source_manifest_sha256: str | None = None,
     summary_note: str = "Initial proposal revision",
+    previous: DistillationProposal | None = None,
 ) -> DistillationProposalDetail:
     ctx = _resolve_frozen_project_context(session, project)
     evidence_sha256 = _compute_evidence_sha256(
@@ -1440,8 +1463,8 @@ def _create_frozen_proposal_record(
         )
 
     affected_metrics = list(impact_summary.get("affected_metrics") or [])
-    proposal_id = f"prop_{uuid4().hex[:12]}"
-    proposal = DistillationProposal(
+    proposal_id = previous.proposal_id if previous else f"prop_{uuid4().hex[:12]}"
+    proposal = previous or DistillationProposal(
         proposal_id=proposal_id,
         project_id=project.project_id,
         source=source,
@@ -1461,11 +1484,16 @@ def _create_frozen_proposal_record(
         created_at=ts,
         updated_at=ts,
     )
+    if previous:
+        proposal.current_revision += 1
+        proposal.evidence_fingerprint = fingerprint
+        proposal.evidence_refs_json = json.dumps(evidence_refs, ensure_ascii=False)
+        proposal.updated_at = ts
     revision = DistillationRevision(
         revision_id=f"drev_{uuid4().hex[:12]}",
         proposal_id=proposal_id,
         project_id=project.project_id,
-        revision=1,
+        revision=proposal.current_revision,
         manifest_sha256=manifest_sha256,
         manifest_version=manifest_version(prepared_files),
         base_c_commit=ctx["base_c_commit"],
@@ -1495,7 +1523,7 @@ def _create_frozen_proposal_record(
     session.add(revision)
     _record_audit(
         session,
-        action="distillation_proposal_created",
+        action="distillation_draft_saved" if previous else "distillation_proposal_created",
         outcome="success",
         request_id=request_id,
         now=ts,
@@ -1522,8 +1550,204 @@ def create_distillation_proposal(
     require_permission(actor, permission, project_id=project_id)
     ts = _utc_now(now)
     with create_session_factory(engine).begin() as session:
+        if payload.unassigned_metric:
+            require_permission(actor, "distill:manage", project_id=project_id)
+            if engine.dialect.name == "sqlite":
+                session.execute(text("BEGIN IMMEDIATE"))
         project = _require_zone_c_project(session, project_id, require_writable=True)
+        if payload.unassigned_metric:
+            session.refresh(project, with_for_update=True)
+            return _unassigned(session, project, actor, payload, request_id, ts)
+        if not payload.files:
+            raise AppError(
+                status_code=422, code="DISTILL_EMPTY_FILES", message="请选择文件或待归属指标"
+            )
         return _register_draft(session, project, actor, payload, request_id, ts)
+
+
+def _unassigned(session, project, actor, payload, request_id, ts):
+    metric = payload.unassigned_metric.model_dump(exclude_none=True)
+    ref = metric["ref"]
+    if (
+        project.project_type != "warehouse"
+        or payload.files
+        or payload.source != "manual"
+        or payload.model_fields_set
+        - {
+            "title",
+            "summary",
+            "source",
+            "decision_rationale",
+            "unassigned_metric",
+            "files",
+            "evidence_refs",
+            "evidence_items",
+        }
+        or not (
+            any(s.strip() for s in payload.evidence_refs)
+            or any(e.excerpt.strip() or (e.doc_id and e.version_id) for e in payload.evidence_items)
+        )
+        or any(e.target_ref and e.target_ref != ref for e in payload.evidence_items)
+    ):
+        raise AppError(
+            status_code=422,
+            code="INVALID_PENDING_METRIC",
+            message="待归属本体提案须单独提交指标及证据",
+        )
+    try:
+        check_scalars(metric)
+    except Invalid as exc:
+        raise AppError(status_code=422, code="INVALID_PENDING_METRIC", message=str(exc)) from exc
+    _require_free_ref(session, project, ref)
+    refs = list(dict.fromkeys(payload.evidence_refs))
+    items = [dict(e.model_dump(), target_ref=ref) for e in payload.evidence_items]
+    previous = None
+    active = list(_active_metric_proposals(session, project.project_id, ref))
+    if len(active) > 1:
+        raise AppError(
+            status_code=409,
+            code="METRIC_REF_CONFLICT",
+            message="多个活跃提案使用同一指标标识，请人工复核",
+        )
+    for proposal, rev, saved in active:
+        if saved != metric:
+            raise AppError(
+                status_code=409,
+                code="METRIC_REF_CONFLICT",
+                message="拟用标识已有不同口径，请人工复核",
+            )
+        if json.loads(rev.files_json) or proposal.status == "approved":
+            # A file-backed or approved revision is frozen. Never replace it with a fileless draft.
+            return _build_proposal_detail(session, proposal)
+        previous = proposal
+        old_refs = json.loads(rev.evidence_refs_json)
+        old_items = json.loads(rev.evidence_items_json)
+        refs = list(dict.fromkeys(old_refs + refs))
+
+        def identity(item):
+            return {k: v for k, v in item.items() if k != "evidence_id"}
+
+        items = old_items + [
+            i for i in items if not any(identity(i) == identity(j) for j in old_items)
+        ]
+        if refs == old_refs and items == old_items:
+            return _build_proposal_detail(session, proposal)
+        break
+    return _create_frozen_proposal_record(
+        session,
+        project=project,
+        actor=actor,
+        request_id=request_id,
+        ts=ts,
+        source="manual",
+        title=payload.title,
+        summary="待归属本体 · " + ref,
+        prepared_files=[],
+        base_commits={},
+        manifest_sha256=manifest_digest([]),
+        impact_summary={"unassigned_metric": metric, "affected_metrics": [ref]},
+        evidence_refs=refs,
+        evidence_items=items,
+        pending_items=[
+            PendingVerificationItemInput(target_ref=ref, description="待归属本体").model_dump()
+        ],
+        conflicts=[],
+        field_pairs=[],
+        ambiguities=[],
+        clarifications={},
+        decision_rationale=payload.decision_rationale.strip(),
+        previous=previous,
+    )
+
+
+def _active_metric_proposals(session, pid, ref):
+    from semantica_agent.modules.semantics.validator import load_strict_yaml
+
+    p, r = DistillationProposal, DistillationRevision
+    candidates = (
+        select(p, r)
+        .join(
+            r,
+            (r.project_id == p.project_id)
+            & (r.proposal_id == p.proposal_id)
+            & (r.revision == p.current_revision),
+        )
+        .where(
+            p.project_id == pid,
+            p.status.in_(["pending_review", "approved"]),
+            p.committed_sha.is_(None),
+            r.impact_summary_json.contains(ref, autoescape=True),
+        )
+        .order_by(p.created_at, p.proposal_id)
+    )
+    for proposal, rev in session.execute(candidates):
+        impact = verify_review_evidence(rev)
+        saved = impact.get("unassigned_metric")
+        if saved and saved["ref"] == ref:
+            yield proposal, rev, saved
+            continue
+        # Unchanged siblings in another ontology edit do not reserve the ref.
+        if not any(
+            c["ref"] == ref and c["change"] != "removed" for c in impact.get("changed_keys", [])
+        ):
+            continue
+        frozen, _ = reviewed_files(rev)
+        pending = (
+            m
+            for f in frozen
+            if f["file_path"].startswith("ontology/")
+            for m in ontology_data(load_strict_yaml(f["yaml_content"])).get("pending_metrics", [])
+            if m["ref"] == ref
+        )
+        match = next(pending, None)
+        yield (
+            proposal,
+            rev,
+            PendingMetric.model_validate(match).model_dump(exclude_none=True) if match else None,
+        )
+
+
+def _require_free_ref(session, project, ref, *, binding_proposal=None):
+    docs = {
+        p: f.structured_doc
+        for p, f in _load_baseline_file_records(session, project.project_id).items()
+    }
+    if ref in build_assets(docs, include_yaml=False) or (
+        binding_proposal
+        and any(
+            p.proposal_id != binding_proposal
+            for p, _, _ in _active_metric_proposals(session, project.project_id, ref)
+        )
+    ):
+        raise AppError(
+            status_code=409, code="METRIC_REF_CONFLICT", message="指标标识已被占用，请人工消解"
+        )
+    return docs
+
+
+def _check_active_metric_conflicts(
+    session: Session,
+    project_id: str,
+    impact_summary: dict[str, Any],
+    *,
+    exclude_proposal: str | None = None,
+) -> None:
+    for entry in impact_summary.get("changed_keys", []):
+        if (
+            entry.get("kind") not in {"metric", "pending_metric"}
+            or entry.get("change") == "removed"
+        ):
+            continue
+        ref = entry["ref"]
+        for active_prop, _, saved in _active_metric_proposals(session, project_id, ref):
+            if active_prop.proposal_id != exclude_proposal and (
+                entry.get("change") == "added" or saved is not None
+            ):
+                raise AppError(
+                    status_code=409,
+                    code="METRIC_REF_CONFLICT",
+                    message="指标标识已被活跃提案占用，请人工消解",
+                )
 
 
 def _expansion_requirements(impact):
@@ -1551,6 +1775,7 @@ def _register_draft(session, project, actor, payload, request_id, ts):
         actor=actor,
         file_inputs=payload.files,
     )
+    _check_active_metric_conflicts(session, project.project_id, impact_summary)
     if (
         payload.preview_manifest_sha256 is not None
         and payload.preview_manifest_sha256 != manifest_sha256
@@ -1708,8 +1933,31 @@ def patch_distillation_draft(
                 message="Current proposal revision not found",
             )
 
-        verify_review_evidence(current_rev)
-        reviewed_files(current_rev)
+        current_impact = verify_review_evidence(current_rev)
+        originals, bases = reviewed_files(current_rev)
+        ontology_bases = {path: sha for path, sha in bases.items() if path.startswith("ontology/")}
+        if ontology_bases:
+            live = dict(
+                session.execute(
+                    select(ZoneCFile.file_path, ZoneCFile.commit_sha).where(
+                        ZoneCFile.project_id == project_id, ZoneCFile.file_path.in_(ontology_bases)
+                    )
+                ).all()
+            )
+            for path, expected in ontology_bases.items():
+                if live.get(path) != expected:
+                    raise AppError(
+                        status_code=409,
+                        code="BASE_COMMIT_STALE",
+                        message="所属本体已变化，请重载复核",
+                        data={
+                            "current": {
+                                "base_commit": project.git_head,
+                                "file_path": path,
+                                "file_commit": live.get(path),
+                            }
+                        },
+                    )
         from .synthesis_preview import advance_review, current_runs
 
         if proposal.status != "pending_review" and current_runs(session, proposal):
@@ -1744,6 +1992,30 @@ def patch_distillation_draft(
 
                 payload = initial_draft(session, proposal, current_rev)
 
+        unassigned = current_impact.get("unassigned_metric")
+        if unassigned or payload.ontology_path:
+            path = payload.ontology_path
+            if (
+                not unassigned
+                or not path
+                or not path.startswith("ontology/")
+                or payload.model_fields_set - {"ontology_path", "expected_revision", "summary_note"}
+            ):
+                raise AppError(
+                    status_code=422,
+                    code="ONTOLOGY_REQUIRED",
+                    message="请选择归属本体，保留原提案口径与证据",
+                )
+            docs = _require_free_ref(
+                session, project, unassigned["ref"], binding_proposal=proposal_id
+            )
+            if path not in docs:
+                raise AppError(status_code=422, code="ONTOLOGY_REQUIRED", message="归属本体不存在")
+            doc = docs[path]
+            doc.setdefault("annotations", {}).setdefault(
+                "semantica", {"schema_version": 1}
+            ).setdefault("pending_metrics", []).append(unassigned)
+            payload.files = [FileChangeInput(file_path=path, structured_doc=doc)]
         if payload.files is not None:
             if proposal.source == "manual":
                 require_permission(actor, "knowledge:assets", project_id=project_id)
@@ -1762,6 +2034,9 @@ def patch_distillation_draft(
                     actor=actor,
                     file_inputs=payload.files,
                 )
+            )
+            _check_active_metric_conflicts(
+                session, project.project_id, impact_summary, exclude_proposal=proposal_id
             )
         else:
             existing_files_raw = _parse_json_list(current_rev.files_json)
@@ -1791,13 +2066,27 @@ def patch_distillation_draft(
             raise AppError(
                 status_code=409, code="BASE_COMMIT_STALE", message="预览所用文件已变化，请重新核对"
             )
-        if len(prepared_files) == 1 and prepared_files[0]["layer"] == "scenario":
-            for original in _parse_json_list(current_rev.files_json):
-                if (
-                    original.get("scenario_ref")
-                    and original["file_path"] == prepared_files[0]["file_path"]
-                ):
-                    prepared_files[0]["scenario_ref"] = original["scenario_ref"]
+        for original in originals:
+            if scenario_ref := original.get("scenario_ref"):
+                from semantica_agent.modules.semantics.scenario_drafts import require_local_edit
+
+                path = original["file_path"]
+                target = next((f for f in prepared_files if f["file_path"] == path), None)
+                if not target or target["base_commit"] != original["base_commit"]:
+                    raise AppError(
+                        status_code=409,
+                        code="BASE_COMMIT_STALE",
+                        message="所属本体已变化，请重载复核",
+                        data={"current": {"base_commit": project.git_head}},
+                    )
+                draft = session.get(ZoneCDraft, proposal.linked_draft_id)
+                require_local_edit(
+                    _load_baseline_file_records(session, project_id)[path].structured_doc,
+                    target["structured_doc"],
+                    scenario_ref,
+                    draft.operation,
+                )
+                target["scenario_ref"] = scenario_ref
         old_refs = _revision_evidence_refs(current_rev, proposal)
         old_items = [
             x for x in _parse_json_list(current_rev.evidence_items_json) if isinstance(x, dict)
@@ -1833,6 +2122,10 @@ def patch_distillation_draft(
             if "depends_on_metrics" in item
         }
         pending_items = [item for item in pending_items if item["item_id"] not in generated]
+        if unassigned:
+            for item in pending_items:
+                item.update(status="RESOLVED", resolution_note=payload.ontology_path)
+            payload.summary = "待绑定，不能取数 · " + unassigned["ref"]
         preserve_requirements(current_rev, [*pending_items, *generated.values()], conflicts)
         pending_items.extend(_expansion_requirements(impact_summary))
         rationale = (
@@ -2012,9 +2305,10 @@ def patch_distillation_draft(
                 ):
                     f0 = prepared_files[0]
                     linked_draft.file_path = f0["file_path"]
-                    linked_draft.operation = f0["operation"]
+                    if not f0.get("scenario_ref"):
+                        linked_draft.operation = f0["operation"]
+                        linked_draft.layer = f0["layer"]
                     linked_draft.base_commit = f0["base_commit"]
-                    linked_draft.layer = f0["layer"]
                     linked_draft.template_version = f0["template_version"]
                     linked_draft.yaml_content = f0["yaml_content"]
                     linked_draft.content_sha256 = f0["content_sha256"]
@@ -2139,7 +2433,9 @@ def _recheck_dependencies(session, project, proposal, actor, current_rev, review
             message="文件、关联依赖或影响范围已变化，请重新审校",
         )
     from semantica_agent.modules.semantics.join_proofs import require_join_reports
+    from semantica_agent.modules.semantics.ledger import require_promotions
 
+    require_promotions(session, project, raw_files, current_rev.b_snapshot_ref, reviewed)
     require_join_reports(session, project, raw_files, current_rev.b_snapshot_ref)
 
 
@@ -2257,6 +2553,12 @@ def decide_distillation_item(
                         raise AppError(
                             status_code=409,
                             code="BASE_COMMIT_STALE",
+                            data={
+                                "current": {
+                                    "base_commit": project.git_head,
+                                    "file_commit": live_sha,
+                                }
+                            },
                             message=(
                                 f"Base commit for '{path}' drifted from "
                                 f"'{recorded_sha}' to '{live_sha}'"

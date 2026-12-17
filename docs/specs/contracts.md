@@ -68,6 +68,21 @@ S01 运维入口沿用工作台平台管理权限。系统事件和任务的列�
 
 选择绑定必须实际使用其全部物理字段，只有切片或绑定时，分组及额外过滤也须受所选绑定约束。复合键的物理来源必须互异。关联证明摘要保留原始表达式，排除运行时派生的 `blocked_dialects`。方言补充在 AST 等价对比前按 S09 白名单检查原始函数名。
 
+### S17.3 本体场景与待绑定指标 · #122
+
+本节取代 S17.1 的本体根限制及 S15 独立场景文件和原文引用约定。仅在 `ontology/*.ontology.yaml` 根 `annotations.semantica` 内增设下列可选数组，`schema_version` 仍为整数 1。项目内按稳定标识唯一，跨域引用只在同项目完整候选树内解析。
+
+| 数组 | 条目契约 |
+| --- | --- |
+| `scenarios` | `ref` 为 `scenario:<domain>__<key>`，必填 `display_name`、`description`、非空 `metric_groups`。每组含 `name`、非空 `metrics`。可选 `concept_refs`、`ai_context`（`synonyms`、`examples`、`instructions`）、`overview_metrics`。概览须为分组成员子集。 |
+| `pending_metrics` | `ref` 与正式指标共用 `metric:<domain>__<key>`，必填 `display_name`、`business_formula` 和 `pending_reason`，可选 `scope`、`unit`、`depends_on_metrics`。业务公式禁止物理 SQL 和表列。直接依赖须存在且无环，正式指标禁止依赖待绑定项。 |
+
+- `GET /api/v1/knowledge/{project_id}/zone-c/scenario-editor` 无选择时返回 `ontologies`，以本体路径为键。传 `scenario_ref` 或 `proposal_id` 加载整份本体。`POST .../zone-c/drafts` 使用 `file_path`、`scenario_ref`、`base_commit`、`a_snapshot_ref`、`expected_revision`，修订时附 `proposal_id`。`operation` 针对场景，新增时追加到末尾，删除时省略正文。预览与 S11 文件操作均为本体 `update`。保存冲突返回 409，基准冲突在 `data.current` 返回最新基准及正文。保留当前输入，手动重载后复核。
+- `GET .../zone-c/entities/scenarios` 支持 `target_ref` 反查，详情含 `file_path`。分组与概览逐成员返回 `binding_status`、`pending_reason`、`sql_eligible`。`pending_binding` 保留业务说明，永不授予 SQL 资格。`bound` 仍需核对当前发布和执行资格。`GET .../zone-c/entities?entity_kind=metric&binding_status=pending_binding` 可筛选待绑定项。
+- `POST /api/v1/distillation/{project_id}/proposals` 可用 `source=manual`、`title`、`unassigned_metric`（同待绑定条目）和 `evidence_items` 或 `evidence_refs` 单独登记待归属本体，须有 `knowledge:assets` 与 `distill:manage`。无文件、不可批准，详情在 `impact_summary.unassigned_metric` 保存口径。同项目同标识重复证据复用原修订，新证据合入同提案的新修订。不同口径或标识已占用返回 409。`PATCH .../items/{proposal_id}/draft` 提交 `expected_revision`、`ontology_path` 和可选 `summary_note`，服务端用原标识和证据生成本体修订，再走人工审批。
+- 待归属提案绑定本体后至提交前，同口径重跑关联原提案，保留已冻结文件与修订。不同口径或绑定时与其他活跃提案冲突返回 409。PATCH 逐一比对原修订涉及的本体文件提交号，变更后须重载复核，不能用旧正文刷新基准。
+- 转正批次同时移除待绑定条目并补齐正式指标与必要映射，`impact_summary.promotions` 记录原定义。先移除再新增同标识时，仍从本项目已提交的本体历史恢复最近的待绑定定义，重验业务依赖和 B1 物理资格。S07 完成隔离后复查转正节点和执行证据，缺失、被隔离或失去资格均阻断发布。场景和待绑定项写入发布图与 `zone-c/published`，待绑定项不进入执行索引。S09 在所选发布内拒绝取数。MCP 工具输入输出结构未变。
+
 ## MCP 工具与 SSE 事件
 
 S08 持有项目 MCP 传输及工具注册，以下模块提供用例。工具参数、样例和项目类型以契约 §3 为准。

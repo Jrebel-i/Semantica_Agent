@@ -178,6 +178,32 @@ def analyze(
     return items
 
 
+def require_promotions(session, project, files, batch_id, impact):
+    if not (promotions := impact.get("promotions")):
+        return
+    docs = {
+        p: load_strict_yaml(row.yaml_content)
+        for p, row in _current_files(session, project.project_id).items()
+    }
+    docs.update({f["file_path"]: load_strict_yaml(f["yaml_content"]) for f in files})
+    items = analyze(
+        session,
+        project,
+        docs,
+        batch_id,
+        include_yaml=False,
+        current_tree=False,
+        reviewing={change["ref"] for change in impact["changed_keys"] if change["kind"] == "join"},
+    )
+    for ref in promotions:
+        if not items[ref].sql_eligible:
+            raise AppError(
+                status_code=409,
+                code="PROMOTION_UNVERIFIED",
+                message=f"{ref} 转正缺少 B1 物理或映射证明",
+            )
+
+
 def read_ledger(
     engine: Engine,
     project_id: str,

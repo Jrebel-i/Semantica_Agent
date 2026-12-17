@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { RequestGenerationGuard, type ApiResult } from '../lib/apiClient';
-import type { DistillationProposalDetail } from '../lib/distillationApi';
+import { patchDistillationDraft, type DistillationProposalDetail } from '../lib/distillationApi';
+import { fetchScenarioEditor } from '../lib/semanticsApi';
 import { fetchZoneCFiles, previewRevision, type BatchChange, type BatchPreview } from '../lib/semanticsApi';
 import { button, field } from './ScenarioForm';
 
@@ -27,7 +28,9 @@ export function RevisionPreview({data}: {data: BatchPreview}) {
   </section>;
 }
 
-export function ScenarioDelivery({detail, refresh}: {detail:DistillationProposalDetail; refresh:()=>void}) {
+export function ScenarioDelivery({detail, refresh}: {detail:Pick<DistillationProposalDetail,'delivery'|'committed_sha'|'status'|'approved_by_username'|'commit_status'|'impact_summary'>; refresh:()=>void}) {
+  const changes=detail.impact_summary?.changed_keys;
+  const kinds=new Set(Array.isArray(changes) ? changes.map(change=>change.kind) : []);
   const row = detail.delivery;
   if (!row) return null;
   const active=row.effective===true && detail.committed_sha && row.current_release && row.state==='succeeded' &&
@@ -44,12 +47,54 @@ export function ScenarioDelivery({detail, refresh}: {detail:DistillationProposal
       <p>当前发布 · {row.current_release || '暂无'} {row.current_commit}</p>
     </div>
     {row.build_commit && row.build_commit !== detail.committed_sha && <p>合并构建的提交 {row.build_commit}</p>}
-    {detail.files.some(f=>f.file_path.startsWith('scenarios/')) && <>
-      <p>场景仅交付管理清单，不生成 SQL 或在线检索条目。</p>
+    {kinds.has('scenario') && <>
+      <p>场景随所属本体发布，可检索和浏览。取数资格按成员分别核验。</p>
       <ScenarioImpact impact={detail.impact_summary} />
     </>}
+    {kinds.has('pending_metric') && <p>待绑定指标发布后仅供检索和解释，不能取数。</p>}
+    {!!detail.impact_summary?.promotions && <p>指标转正须通过依赖和物理资格核验，发布后生效。</p>}
     <button className={button} onClick={refresh}>刷新交付状态</button>
   </section>;
+}
+
+type Assignment = Pick<DistillationProposalDetail, 'project_id' | 'proposal_id' | 'current_revision' | 'status' | 'impact_summary'>;
+
+export function AssignOntology({detail,refresh,onDenied,busy}:{detail:Assignment;refresh:()=>void;onDenied:(result:ApiResult<unknown>)=>void;busy:boolean}) {
+  const [paths,setPaths]=useState<string[]>([]);
+  const [path,setPath]=useState('');
+  const [error,setError]=useState('');
+  const [pending,setPending]=useState(false);
+  const [guard]=useState(()=>new RequestGenerationGuard());
+  const metric=detail.impact_summary?.unassigned_metric as Record<string,string>;
+  useEffect(()=>()=>guard.abort(),[guard]);
+  async function request(assign:boolean) {
+    const {signal}=guard.next();
+    setPending(true);
+    setError('');
+    const res=assign ? await patchDistillationDraft(detail.project_id,detail.proposal_id,{
+      expected_revision:detail.current_revision,ontology_path:path,summary_note:'绑定归属本体',
+    },signal) : await fetchScenarioEditor(detail.project_id,{},signal);
+    if(signal.aborted) return;
+    setPending(false);
+    if([401,403].includes(res.httpStatus)) return onDenied(res);
+    if(!res.ok || !res.data || res.data.project_id!==detail.project_id) return setError(res.message);
+    if('ontologies' in res.data) {
+      const options=Object.keys(res.data.ontologies);
+      setPaths(options);
+      if(!options.length) setError('尚无可选本体，请先建立真实本体。');
+    } else refresh();
+  }
+  return <fieldset disabled={pending || busy} className="space-y-2 rounded-xl bg-[var(--tint)] p-3 text-sm">
+    <legend>待归属本体 · {metric.display_name}</legend>
+    <p>{metric.ref} · {metric.business_formula}</p><p>{metric.pending_reason}</p>
+    {detail.status==='pending_review' && (paths.length ? <>
+      <label>归属本体<select className={field} value={path} onChange={e=>setPath(e.target.value)}>
+        <option value="">请选择本体</option>{paths.map(p=><option key={p}>{p}</option>)}
+      </select></label>
+      <button className={button} disabled={!path} onClick={()=>void request(true)}>沿用原标识送审</button>
+    </> : <button className={button} onClick={()=>void request(false)}>选择归属本体</button>)}
+    {error && <p role="alert">{error}</p>}
+  </fieldset>;
 }
 
 type JointProps = {
@@ -88,7 +133,7 @@ export function JointRevision({detail, edits, busy, submit, onDenied}:JointProps
   }
 
   async function add() {
-    if (!/^(scenarios|ontology|semantic)\//.test(path.trim())) return setError('请选择场景、概念或指标文件');
+    if (!/^(ontology|semantic_models|mappings)\//.test(path.trim())) return setError('请选择本体、语义模型或映射文件');
     if (files.some(f => f.file_path === path.trim())) return setError('文件已在本修订中');
     const {signal} = beginRequest();
     const result = await fetchZoneCFiles(detail.project_id,{path:path.trim()},signal);
@@ -113,7 +158,7 @@ export function JointRevision({detail, edits, busy, submit, onDenied}:JointProps
   return <fieldset disabled={pending || busy} className="min-w-0 space-y-2 rounded-xl border border-[var(--line)] p-3 text-xs">
     <legend>联合修改场景与目标</legend>
     <div className="flex flex-wrap gap-2">
-      <input className={field} aria-label="关联文件路径" placeholder="semantic/air.yaml" value={path} onChange={e=>setPath(e.target.value)} />
+      <input className={field} aria-label="关联文件路径" placeholder="semantic_models/air_order.semantic_model.yaml" value={path} onChange={e=>setPath(e.target.value)} />
       <button className={button} disabled={!path.trim()} onClick={()=>void add()}>加入现有文件</button>
     </div>
     {extra.map(f=><div key={f.file_path}>

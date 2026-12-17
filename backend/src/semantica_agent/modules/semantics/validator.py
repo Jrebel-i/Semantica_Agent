@@ -374,6 +374,7 @@ def validate_zone_c_document(
     project_type: str = "warehouse",
     peer_docs: dict[str, dict[str, Any]] | None = None,
     resolve_documents: DocumentResolver | None = None,
+    pending_history=None,
 ) -> ValidationOutcome:
     """Validate path, strict YAML, closed JSON Schema, and cross references."""
     normalized_path = validate_zone_c_path(file_path)
@@ -419,6 +420,20 @@ def validate_zone_c_document(
         issues.append(
             ValidationIssue("$", "DISTILL_CONFLICTING_FILE_FORMATS", "表单和 YAML 内容不同")
         )
+    if not issues and layer == "semantic" and pending_history:
+        from .mapping_types import build_assets
+        from .promotions import dependencies_match
+
+        before = build_assets(peer_docs or {}, include_yaml=False)
+        after = build_assets({normalized_path: doc}, include_yaml=False)
+        added = {ref for ref, item in after.items() if item.kind == "metric" and ref not in before}
+        for ref, original in pending_history(added).items():
+            if not dependencies_match(original, after[ref].payload):
+                issues.append(
+                    ValidationIssue(
+                        "metrics", "METRIC_DEPENDENCY_CHANGED", f"{ref} 转正须保留已审业务依赖"
+                    )
+                )
     if issues:
         return ValidationOutcome(False, layer, 1, issues)
     return ValidationOutcome(True, layer, 1, [], doc, render_canonical_yaml(doc))

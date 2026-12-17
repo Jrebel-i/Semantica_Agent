@@ -5,13 +5,14 @@ import json
 import math
 import re
 from functools import lru_cache
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import unquote
 
 import sqlglot
 from jsonschema import Draft202012Validator
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, field_validator
 from referencing import Registry, Resource
 from sqlglot import exp
 
@@ -169,8 +170,61 @@ class Concept(Closed):
     annotations: Annotations[ConceptData]
 
 
+class AiContext(Closed):
+    synonyms: list[Label] | None = None
+    examples: list[Text] | None = None
+    instructions: Text | None = None
+
+
+class MetricGroup(Closed):
+    name: Label
+    metrics: list[MetricRef] = Field(min_length=1)
+
+
+class Scenario(Closed):
+    ref: Annotated[
+        str, Field(pattern=r"^scenario:[a-z][a-z0-9_]*__[a-z][a-z0-9_]*$", max_length=160)
+    ]
+    display_name: Label
+    description: Text
+    ai_context: AiContext | None = None
+    concept_refs: list[ConceptRef] = []
+    metric_groups: list[MetricGroup] = Field(min_length=1)
+    overview_metrics: list[MetricRef] = []
+
+
+class PendingMetric(Closed):
+    ref: MetricRef
+    display_name: Label
+    business_formula: Text
+    pending_reason: Text
+    scope: Text | None = None
+    unit: Label | None = None
+    depends_on_metrics: list[MetricRef] = []
+
+    @field_validator("business_formula")
+    @classmethod
+    def business_only(cls, value):
+        if re.search(
+            r"[`;]|--|/\*|[a-z_]\w*\s*\.\s*[a-z_]|[a-z_]\w*\s*\(|\b(?:select|from|where|join|union|insert|update|delete|drop|case|when|group\s+by)\b|[a-z]+_\w+",
+            value,
+            re.I | re.ASCII,
+        ):
+            raise ValueError("业务公式不能包含 SQL 或物理表列")
+        return value
+
+
+class OntologyData(Versioned):
+    scenarios: list[Scenario] = []
+    pending_metrics: list[PendingMetric] = []
+
+
+def ontology_data(doc):
+    return doc.get("annotations", {}).get("semantica", {})
+
+
 class Ontology(Document):
-    annotations: Annotations[Versioned] | None = None
+    annotations: Annotations[OntologyData] | None = None
     ontology: list[Concept] = Field(min_length=1)
 
 
@@ -189,12 +243,6 @@ class LogicalField(Closed):
     expression: Expression
     description: Text | None = None
     display_name: Label | None = None
-
-
-class AiContext(Closed):
-    synonyms: list[Label] | None = None
-    examples: list[Text] | None = None
-    instructions: Text | None = None
 
 
 class Metric(LogicalField):
@@ -359,6 +407,15 @@ def _check_business_text(path, value):
 def index_document(doc, refs):
     if isinstance(doc, Ontology):
         _check_business_text("description", doc.description or "")
+        if doc.annotations:
+            for key in ("scenarios", "pending_metrics"):
+                for i, entry in enumerate(getattr(doc.annotations.semantica, key)):
+                    prefix = f"annotations.semantica.{key}[{i}]"
+                    unique(refs, entry.ref, prefix + ".ref")
+                    for field, value in entry.model_dump(exclude_none=True).items():
+                        _check_business_text(
+                            prefix + "." + field, json.dumps(value, ensure_ascii=False)
+                        )
         names = set()
         for i, concept in enumerate(doc.ontology):
             prefix = f"ontology[{i}]"
@@ -468,6 +525,43 @@ def check_mapping(doc, ontologies, models, pairs, refs, bound):
         predicate(segment.filter_predicate, datasets[segment.dataset], p + ".filter_predicate")
 
 
+def _check_members(docs, refs):
+    graph = {}
+    locations = {}
+    for path, doc in docs.items():
+        root = ontology_data(doc)
+        for i, entry in enumerate(root.get("pending_metrics", [])):
+            field = f"annotations.semantica.pending_metrics[{i}].depends_on_metrics"
+            deps = entry.get("depends_on_metrics", [])
+            if set(deps) - refs or len(set(deps)) != len(deps):
+                yield path, field, "指标依赖缺失或重复"
+            graph[entry["ref"]] = deps
+            locations[entry["ref"]] = path, field
+        for i, entry in enumerate(root.get("scenarios", [])):
+            field = f"annotations.semantica.scenarios[{i}]"
+            members = set()
+            names = set()
+            for j, group in enumerate(entry["metric_groups"]):
+                metrics = group["metrics"]
+                if (
+                    group["name"] in names
+                    or set(metrics) - refs
+                    or len(set(metrics)) != len(metrics)
+                ):
+                    yield path, f"{field}.metric_groups[{j}]", "分组重复或指标缺失、重复"
+                names.add(group["name"])
+                members.update(metrics)
+            for key, allowed in [("concept_refs", refs), ("overview_metrics", members)]:
+                values = entry.get(key, [])
+                if set(values) - allowed or len(values) != len(set(values)):
+                    yield path, field + "." + key, "引用缺失、重复或不属于场景分组"
+    try:
+        TopologicalSorter(graph).prepare()
+    except CycleError as exc:
+        path, field = locations[exc.args[1][0]]
+        yield path, field, "待绑定指标依赖成环"
+
+
 def validate_tree(docs, project_type, *, pending_expansions=None):
     """Yield (file, field, reason). No path resolution based on user input."""
     for path, raw in docs.items():
@@ -510,6 +604,7 @@ def validate_tree(docs, project_type, *, pending_expansions=None):
     from .mapping_types import build_assets
     from .scoped import check_dimensions, check_expansion
 
+    yield from _check_members(docs, refs)
     items = build_assets(docs, include_yaml=False)
     for errors in (check_expansion(items, pending_expansions), check_dimensions(items)):
         for ref, reason in errors:

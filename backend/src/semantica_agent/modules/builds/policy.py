@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from semantica_agent.core.errors import AppError
 from semantica_agent.modules.iam.usecases import _format_utc
 from semantica_agent.modules.projects.models import Project
+from semantica_agent.modules.semantics.promotions import dependencies_match, pending_history
 from semantica_agent.modules.warehouse.models import DtbPullBatch
 
 from .models import Build, RuntimeDisable
@@ -69,20 +70,49 @@ def restrict(inputs: dict, disabled: dict[str, list[str]]) -> None:
     inputs["chunks"] = [c for c in inputs["chunks"] if c["source"] not in blocked]
 
 
+def _require_promotions(inputs, promotions):
+    if not promotions:
+        return
+    nodes = {node["id"]: node for node in inputs["graph"]}
+    for ref, original in promotions.items():
+        node = nodes.get(ref)
+        evidence = inputs["evidence"].get(ref)
+        if (
+            not node
+            or node["kind"] != "metric"
+            or not node.get("sql_eligible")
+            or not evidence
+            or not evidence.get("sql_eligible")
+            or ref in inputs["quarantine"]
+            or not dependencies_match(original, node["payload"])
+        ):
+            raise ValueError("待绑定指标转正缺少物理资格或业务依赖变化")
+
+
 def assess(
     session: Session, project: Project, previous: dict | None, inputs: dict, mode: str, strict: bool
 ) -> dict | None:
+    prior = {node["id"]: node for node in (previous or {}).get("graph", [])}
+    formal = set(inputs.get("metric_index", {}).get("by_ref", {})) | {
+        r for r in inputs["evidence"] if r.startswith("metric:")
+    }
+    promotions = {
+        ref: prior[ref]["payload"]
+        for ref in formal & prior.keys()
+        if prior[ref]["kind"] == "pending_metric"
+    }
+    promotions.update(pending_history(session, project.project_id, formal - prior.keys()))
     compatible = previous is not None and comparable(session, previous, inputs)
     if mode == "incremental" and (
         not compatible
         or any(previous[k] != inputs[k] for k in ("parser_versions", "index_config"))
-        # Optional management manifests never contribute graph nodes or embeddings.
-        or ({"scenario": 1} | previous["templates"]) != ({"scenario": 1} | inputs["templates"])
+        or previous["templates"] != inputs["templates"]
     ):
         raise AppError(
             status_code=409, code="FULL_BUILD_REQUIRED", message="请先按当前范围和配置全量构建"
         )
     if not compatible:
+        _require_promotions(inputs, promotions)
         if any(review.get("stale_targets") for review in inputs["reviews"].values()):
             raise ValueError("Cannot verify stale review across scope change")
         return None
@@ -92,6 +122,7 @@ def assess(
     proven = repaired(previous, inputs, delta)
     disabled = {k: v for k, v in delta["disabled"].items() if k not in proven}
     restrict(inputs, disabled)
+    _require_promotions(inputs, promotions)
     delta["gate"] = (
         "blocked"
         if not delta["impact_known"]

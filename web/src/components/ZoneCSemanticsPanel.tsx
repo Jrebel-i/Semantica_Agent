@@ -555,6 +555,7 @@ function ProjectSemantics({
                   {[
                     { id: '', label: '全部绑定状态' },
                     { id: 'bound', label: '已绑定' },
+                    ...(activeTab==='metrics' ? [{id:'pending_binding',label:'待绑定'}] : []),
                     { id: 'unbound', label: '未绑定' },
                     { id: 'dangling', label: '悬空' },
                     { id: 'incompatible', label: '不兼容' },
@@ -718,7 +719,7 @@ function ProjectSemantics({
                   </div>
 
                   <p className="text-[13px] leading-relaxed">{selectedEntity.description}</p>
-                  {selectedEntity.tree_commit_sha && ['concept', 'metric'].includes(selectedEntity.entity_kind) && (
+                  {selectedEntity.tree_commit_sha && ['concept', 'metric','pending_metric'].includes(selectedEntity.entity_kind) && (
                     <ScenarioReverse key={selectedEntity.entity_ref} projectId={projectId} warehouse={!isKnowledgeOnly}
                       commit={selectedEntity.tree_commit_sha} target={selectedEntity.entity_ref} onUnauthorized={onUnauthorized} />
                   )}
@@ -734,6 +735,10 @@ function ProjectSemantics({
                     </details>}
                     <p>影响范围 · {selectedEntity.impact_refs?.join('、') || '无'}</p>
                   </section>
+                  {selectedEntity.entity_kind === 'pending_metric' && <section>
+                    <p>待绑定，不能取数 · {String(selectedEntity.structured_payload.pending_reason)}</p>
+                    <p>{String(selectedEntity.structured_payload.business_formula)}</p>
+                  </section>}
                   {selectedEntity.entity_kind === 'metric' && (
                     <div className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--rail)] p-3 text-[12px]">
                       <div>

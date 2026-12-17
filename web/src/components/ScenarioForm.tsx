@@ -5,12 +5,16 @@ export type Entry = {
   ref: string;
   display_name: string;
   description: string;
-  document_refs?: {doc_id:string}[];
+  ai_context?: {synonyms?:string[]; examples?:string[]; instructions?:string};
   concept_refs?: string[];
   metric_groups?: Group[];
   overview_metrics?: string[];
 };
-export type Manifest = { layer: 'scenario'; template_version: 1; scenarios: Entry[] };
+export type Manifest = { annotations?: { semantica: {schema_version: 1; scenarios?: Entry[]; pending_metrics?: unknown[]} } } & Record<string,unknown>;
+export const entries = (doc:Manifest) => doc.annotations?.semantica.scenarios ?? [];
+export const withEntries = (doc:Manifest, scenarios:Entry[]):Manifest => ({...doc,
+  annotations:{semantica:{schema_version:1,...doc.annotations?.semantica,scenarios}},
+});
 type Choice = ScenarioEditorData['choices'][number];
 export const button = 'rounded-lg border border-[var(--line)] px-3 py-2 text-[var(--accent)] hover:bg-[var(--tint)] disabled:opacity-40';
 export const field = 'block w-full min-w-0 rounded-lg border border-[var(--line)] bg-[var(--paper)] p-2';
@@ -71,8 +75,6 @@ export function ScenarioForm({ entry, choices, locked, change, onMetric }: {
     <label>场景名称<input className={field} value={entry.display_name} onChange={e => update({display_name:e.target.value})} /></label>
     <label>场景说明<textarea className={field} value={entry.description} onChange={e => update({description:e.target.value})} /></label>
     <div className="grid min-w-0 gap-4 md:grid-cols-2">
-      <References label="文档" choices={choices.filter(c => c.version)} selected={entry.document_refs?.map(d => d.doc_id) ?? []}
-        change={refs => update({document_refs:refs.map(doc_id => ({doc_id}))})} />
       <References label="概念" choices={choices.filter(c => c.ref.startsWith('concept:'))} selected={entry.concept_refs ?? []}
         change={concept_refs => update({concept_refs})} />
     </div>

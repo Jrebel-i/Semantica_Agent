@@ -19,6 +19,7 @@ from semantica_agent.modules.semantics.validator import (
 from .dependencies import downstream, index_dependencies
 from .mapping_types import MappingAsset, build_assets
 from .native import LAYERS, validate_tree
+from .promotions import dependencies_match
 
 MANIFEST_ALGORITHM_VERSION = "v1"
 
@@ -263,6 +264,11 @@ def _compute_impact_summary(
             continue
         scoped.append(dict(ref=ref, scope=scope, detail=detail))
     return {
+        "promotions": {
+            ref: old[ref].payload
+            for ref in sorted(old.keys() & new.keys())
+            if old[ref].kind == "pending_metric" and new[ref].kind == "metric"
+        },
         "scoped_assets": scoped,
         "review_dependencies": [
             _review_dependencies(items, affected, paths) for items in (old, new)
@@ -282,6 +288,7 @@ def validate_zone_c_batch_overlay(
     baseline_files: dict[str, BaselineFileRecord],
     project_type: str,
     changes: list[BatchFileChangeInput],
+    pending_history=None,
     allow_pending_expansions: bool = False,
     resolve_documents: DocumentResolver | None = None,
 ) -> BatchValidationResult:
@@ -470,6 +477,30 @@ def validate_zone_c_batch_overlay(
         baseline_files=baseline_files,
         overlaid_docs=overlaid_docs,
     )
+    if pending_history:
+        added = {
+            change["ref"]
+            for change in impact_summary["changed_keys"]
+            if change["kind"] == "metric" and change["change"] == "added"
+        }
+        impact_summary["promotions"].update(pending_history(added))
+    if impact_summary["promotions"]:
+        assets = build_assets(overlaid_docs, include_yaml=False)
+        for ref, old in impact_summary["promotions"].items():
+            item = assets[ref]
+            if not dependencies_match(old, item.payload):
+                issues.append(
+                    BatchValidationIssue(
+                        item.file_path,
+                        "metrics",
+                        "METRIC_DEPENDENCY_CHANGED",
+                        f"{ref} 转正须保留已审业务依赖",
+                    )
+                )
+        if issues:
+            return BatchValidationResult(valid=False, issues=issues)
+    else:
+        del impact_summary["promotions"]
     if pending:
         impact_summary["pending_expansions"] = pending
     prepared_files.sort(key=lambda item: item.file_path)

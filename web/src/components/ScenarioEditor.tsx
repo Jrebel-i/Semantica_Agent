@@ -5,7 +5,7 @@ import {
 } from '../lib/semanticsApi';
 import { RevisionPreview } from './ScenarioReview';
 import { AccessibleModal } from './AccessibleModal';
-import { button, field, ScenarioForm, type Entry, type Manifest } from './ScenarioForm';
+import { button, field, entries, withEntries, ScenarioForm, type Entry, type Manifest } from './ScenarioForm';
 
 type Props = {
   projectId: string;
@@ -18,10 +18,8 @@ type Props = {
   onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
 };
 
-const empty: Manifest = {
-  layer: 'scenario', template_version: 1,
-  scenarios: [{ ref:'', display_name:'', description:'' }],
-};
+const blank:Entry = {ref:'', display_name:'', description:''};
+const empty = withEntries({},[blank]);
 
 export function ScenarioEditor(props: Props) {
   const { projectId, selection, commit, snapshot, onClose, onUnauthorized } = props;
@@ -58,7 +56,7 @@ export function ScenarioEditor(props: Props) {
         return;
       }
       setData(loaded);
-      setPath(loaded.file_path || 'scenarios/');
+      setPath(loaded.file_path);
       setDoc(loaded.structured_doc as Manifest | null ?? empty);
       setYaml(loaded.yaml_content);
       setSource(false);
@@ -79,8 +77,9 @@ export function ScenarioEditor(props: Props) {
   },[dirty]);
 
   const locked = !!data?.scenario_ref;
-  const index = locked ? doc.scenarios.findIndex(s => s.ref === data?.scenario_ref) : 0;
-  const entry = doc.scenarios[index];
+  const scenarios = entries(doc);
+  const index = locked ? scenarios.findIndex(s => s.ref === data?.scenario_ref) : scenarios.length-1;
+  const entry = scenarios[index];
   const removed = locked && (index < 0 || data?.operation === 'delete');
   function modify() {
     setDirty(true);
@@ -90,7 +89,7 @@ export function ScenarioEditor(props: Props) {
   function change(next: Entry) {
     modify();
     setFormChanged(true);
-    setDoc({...doc, scenarios:doc.scenarios.map((s,i) => i === index ? next : s)});
+    setDoc(withEntries(doc, scenarios.map((s,i) => i === index ? next : s)));
   }
   function leave(metric?: string) {
     if (busy) return;
@@ -127,8 +126,8 @@ export function ScenarioEditor(props: Props) {
       return;
     }
     const next = parsed.structured_doc as Manifest;
-    if (!next.scenarios?.length || (locked && !next.scenarios.some(s => s.ref === data.scenario_ref)) ||
-      (!locked && next.scenarios.length !== 1)) {
+    if (!entries(next).length || (locked && !entries(next).some(s => s.ref === data.scenario_ref)) ||
+      (!locked && entries(next).length !== scenarios.length)) {
       setError('scenarios · 请保留原场景稳定键，每次仅编辑一个场景');
       return;
     }
@@ -140,6 +139,20 @@ export function ScenarioEditor(props: Props) {
     return next;
   }
 
+  async function switchOntology(selected:string) {
+    if (!data || selected===path) return;
+    const base=data.ontologies[selected] as Manifest;
+    // Parse the current YAML against its original file before moving only the new entry.
+    const current=source ? await convert() : doc;
+    if (!current) return;
+    setDoc(withEntries(base,[...entries(base),entries(current)[index]]));
+    setPath(selected);
+    setYaml('');
+    setSource(false);
+    setFormChanged(true);
+    modify();
+  }
+
   async function save(deleting = false, confirmed = false) {
     if (!data || data.stale || busy) return;
     if (deleting && !confirmed && !window.confirm('提交删除场景申请？未保存修改将丢弃，引用的指标、概念和文档会保留。')) return;
@@ -149,28 +162,27 @@ export function ScenarioEditor(props: Props) {
       const parsed = await convert();
       if (!parsed || controller?.signal.aborted) return;
       setSource(true);
-      ref = parsed.scenarios[0].ref;
+      ref = entries(parsed)[index].ref;
     }
     const operation = deleting ? 'delete' : data.operation === 'create' ? 'create' : 'update';
     setBusy(true);
     setMessage('');
     if (!confirmed) {
-      const file:BatchChange={file_path:path,operation};
+      const file:BatchChange={file_path:path,operation:'update'};
       if (deleting) {
         const original=data.structured_doc as Manifest;
-        const remaining=original.scenarios.filter(s=>s.ref!==ref);
-        if (remaining.length) {
-          file.operation='update';
-          file.structured_doc={...original,scenarios:remaining};
-        }
+        file.structured_doc=withEntries(original, entries(original).filter(s=>s.ref!==ref));
       } else if (source || (!formChanged && yaml)) file.yaml_content=yaml;
       else file.structured_doc=doc;
       const checked=await previewRevision(projectId,[file],data.a_snapshot_ref,controller?.signal);
       if (controller?.signal.aborted) return;
       setBusy(false);
       if (checked.kind === 'unauthorized') onUnauthorized?.(checked);
+      if (checked.httpStatus === 409 || (checked.ok && checked.data?.base_c_commit !== data.base_commit)) {
+        setConflict({base_commit:checked.data?.base_c_commit});
+        return setError('基准已变化，请重载最新修订并复核输入');
+      }
       if (!checked.ok || !checked.data) return setError(checked.message);
-      if (checked.data.base_c_commit !== data.base_commit) return setError('基准已变化，请刷新目录');
       setError('');
       setPreview({data:checked.data,deleting});
       return;
@@ -206,10 +218,15 @@ export function ScenarioEditor(props: Props) {
     {data?.stale && <p role="alert">基准已变化，此稿仅供查看。请按最新提交重新编辑。</p>}
     {removed && <p>该场景已申请删除，等待人工审校。</p>}
     {data && !removed && <fieldset disabled={busy || data.stale || !!preview} className="min-w-0 space-y-4">
-      <label className="block">场景文件
-        <input className={field} value={path} disabled={locked} placeholder="scenarios/air/adp.yaml"
-          onChange={e => { modify(); setPath(e.target.value); }} />
+      <label className="block">所属本体
+        {locked ? <input className={field} value={path} readOnly /> :
+          <select className={field} value={path} onChange={e => void switchOntology(e.target.value)}>
+            <option disabled value="">请选择已建立的本体</option>
+            {Object.keys(data.ontologies).map(p=><option key={p} value={p}>{p}</option>)}
+          </select>}
       </label>
+      {!path && <p>请先选择真实本体，再添加场景。</p>}
+      {path && <>
       <div className="flex gap-2">
         <button className={button} aria-pressed={!source} disabled={!source} onClick={() => void convert()}>表单</button>
         <button className={button} aria-pressed={source} disabled={source} onClick={() => void convert()}>YAML</button>
@@ -220,7 +237,7 @@ export function ScenarioEditor(props: Props) {
       <div className="flex flex-wrap justify-between gap-2">
         <button className="rounded-lg bg-[var(--primary)] px-4 py-2 text-white" onClick={() => void save()}>保存场景草稿</button>
         {data.operation === 'update' && <button className={button} onClick={() => void save(true)}>申请删除场景</button>}
-      </div>
+      </div></>}
     </fieldset>}
     {preview && <div>
       <RevisionPreview data={preview.data} />
@@ -234,7 +251,7 @@ export function ScenarioEditor(props: Props) {
     {conflict && <section className="mt-3 space-y-2">
       <div className="grid gap-3 sm:grid-cols-2">
         <div className="min-w-0">我的输入<pre className="overflow-auto text-xs">{source ? yaml : JSON.stringify(doc,null,2)}</pre></div>
-        <div className="min-w-0">最新修订<pre className="overflow-auto text-xs">{conflict.yaml_content ?? '基准已变化，请刷新目录'}</pre></div>
+        <div className="min-w-0">最新修订 {conflict.base_commit} · 重载后请人工复核<pre className="overflow-auto text-xs">{conflict.yaml_content ?? '基准已变化，请刷新目录'}</pre></div>
       </div>
       <button className={button} disabled={busy} onClick={() => {
         if (window.confirm('放弃当前输入并加载最新修订？')) {

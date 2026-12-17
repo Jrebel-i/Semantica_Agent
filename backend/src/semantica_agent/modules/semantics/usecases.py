@@ -60,6 +60,7 @@ from semantica_agent.modules.semantics.validator import (
 )
 
 from .mapping_types import build_assets
+from .promotions import pending_history
 from .validator import load_strict_yaml
 
 EntityKind = Literal["concept", "metric", "mapping", "dataset", "binding", "join"]
@@ -655,15 +656,19 @@ def _reindex_project_entities(
         row = by_path[item.file_path]
         payload = item.payload
         status = "bound" if item.kind != "concept" or item.ref in bound else "unbound"
+        if item.kind == "pending_metric":
+            status = "pending_binding"
         session.add(
             ZoneCEntity(
                 entity_id=f"ent_{uuid4().hex[:14]}",
                 project_id=project_id,
                 entity_ref=item.ref,
                 entity_kind=item.kind,
-                sub_type=payload.get("type") or payload.get("scope"),
+                sub_type="pending_binding"
+                if item.kind == "pending_metric"
+                else payload.get("type") or payload.get("scope"),
                 display_name=item.name,
-                description=payload.get("description", ""),
+                description=payload.get("description") or payload.get("business_formula", ""),
                 file_path=row.file_path,
                 layer=row.layer,
                 origin="manual",
@@ -714,6 +719,7 @@ def validate_zone_c_payload(
         peer_docs = _load_peer_docs(session, project_id)
         documents = _ScenarioDocuments(session, project_id, payload.a_snapshot_ref)
         res = validate_zone_c_document(
+            pending_history=lambda refs: pending_history(session, project_id, refs),
             file_path=payload.file_path,
             yaml_content=payload.yaml_content,
             structured_doc=payload.structured_doc,
@@ -796,6 +802,7 @@ def validate_zone_c_batch(
 
         documents = _ScenarioDocuments(session, project_id, payload.a_snapshot_ref)
         res = validate_zone_c_batch_overlay(
+            pending_history=lambda refs: pending_history(session, project_id, refs),
             allow_pending_expansions=True,
             resolve_documents=documents,
             baseline_files=baseline_map,
@@ -1027,7 +1034,8 @@ def get_zone_c_entities(
         if project.project_type == "knowledge_only":
             filtered = [e for e in filtered if e.layer in {"ontology", "semantic"}]
         if entity_kind:
-            filtered = [e for e in filtered if e.entity_kind == entity_kind]
+            kinds = {"metric", "pending_metric"} if entity_kind == "metric" else {entity_kind}
+            filtered = [e for e in filtered if e.entity_kind in kinds]
         if origin:
             filtered = [e for e in filtered if e.origin == origin]
         if binding_status:
@@ -1162,7 +1170,7 @@ def create_zone_c_draft(
 ) -> ZoneCDraftSummary:
     """Validate and save a reviewable manual draft without modifying files or Git history."""
     require_permission(actor, "knowledge:assets", project_id=project_id)
-    if validate_zone_c_path(payload.file_path).startswith("scenarios/") or payload.scenario_ref:
+    if payload.scenario_ref:
         from .scenario_drafts import save_scenario
 
         return save_scenario(engine, project_id, payload, actor, request_id, _utc_now(now))
@@ -1203,6 +1211,7 @@ def create_zone_c_draft(
 
         peer_docs = _load_peer_docs(session, project_id)
         val = validate_zone_c_document(
+            pending_history=lambda refs: pending_history(session, project_id, refs),
             file_path=norm_path,
             yaml_content=payload.yaml_content,
             structured_doc=payload.structured_doc,
@@ -1763,6 +1772,7 @@ def put_zone_c_file(
         project = _require_zone_c_project(session, project_id, require_writable=True)
         peer_docs = _load_peer_docs(session, project_id)
         val = validate_zone_c_document(
+            pending_history=lambda refs: pending_history(session, project_id, refs),
             file_path=norm_path,
             yaml_content=payload.yaml_content,
             project_type=project.project_type,
@@ -2081,6 +2091,7 @@ def _execute_reconcile_or_commit(
                 return {key: versions[key] for key in ids if key in versions}
 
             overlay_res = validate_zone_c_batch_overlay(
+                pending_history=lambda refs: pending_history(session, project_id, refs),
                 resolve_documents=frozen_versions,
                 baseline_files=baseline_map,
                 project_type=project.project_type,
@@ -2376,6 +2387,9 @@ def _execute_reconcile_or_commit(
 
             from semantica_agent.modules.semantics.join_proofs import require_join_reports
 
+            from .ledger import require_promotions
+
+            require_promotions(session, project, raw_files, rev.b_snapshot_ref, frozen)
             require_join_reports(session, project, raw_files, rev.b_snapshot_ref)
 
             new_sha, parent_sha = git_adapter.commit_files_atomically(

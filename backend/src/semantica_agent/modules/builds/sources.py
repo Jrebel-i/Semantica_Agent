@@ -21,6 +21,7 @@ from semantica_agent.modules.documents.parser import PARSER_VERSION
 from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.semantics.batch_validator import _own_payload
 from semantica_agent.modules.semantics.ledger import _current_files, analyze
+from semantica_agent.modules.semantics.mapping_types import build_assets
 from semantica_agent.modules.semantics.models import ZoneCCommit
 from semantica_agent.modules.semantics.native import REVISION, validate_tree
 from semantica_agent.modules.semantics.scoped import metric_index
@@ -269,6 +270,45 @@ def _tree(session, settings, project, view):
     return docs
 
 
+def _ontology_history(session, pid, commit, revision, assets):
+    """Follow approved bases while the exact definition survives in the file."""
+    path = commit.file_path
+    refs = {r for r, a in assets.items() if a.file_path == path}
+    visited = set()
+    while refs:
+        if commit.commit_sha in visited or not revision:
+            raise ValueError("Invalid ontology history")
+        visited.add(commit.commit_sha)
+        frozen, bases = reviewed_files(revision)
+        file = next(f for f in frozen if f["file_path"] == path)
+        previous = build_assets({path: load_strict_yaml(file["yaml_content"])}, include_yaml=False)
+        refs = {r for r in refs if r in previous and previous[r].payload == assets[r].payload}
+        if not refs:
+            break
+        yield commit, revision, refs
+        replacements = [
+            *json.loads(revision.evidence_items_json),
+            *json.loads(revision.conflicts_json),
+        ]
+        refs = refs - {i.get("target_ref") for i in replacements}
+        if not bases[path] or not refs:
+            break
+        commit, revision = session.execute(
+            select(ZoneCCommit, DistillationRevision)
+            .join(
+                DistillationRevision,
+                (DistillationRevision.project_id == ZoneCCommit.project_id)
+                & (DistillationRevision.proposal_id == ZoneCCommit.proposal_id)
+                & (DistillationRevision.revision == ZoneCCommit.revision),
+            )
+            .where(
+                ZoneCCommit.project_id == pid,
+                ZoneCCommit.file_path == path,
+                ZoneCCommit.commit_sha == bases[path],
+            )
+        ).one()
+
+
 def _reviewed_links(session, project_id, view, assets, allow_stale):
     """Only a committed S11 target and exact anchor can connect a mention to a C asset."""
     links = defaultdict(set)
@@ -290,6 +330,17 @@ def _reviewed_links(session, project_id, view, assets, allow_stale):
         )
         .order_by(ZoneCCommit.file_path)
     ).all()
+    history = []
+    for commit, rev in revisions:
+        path = commit.file_path
+        if path not in files or files[path].commit_sha != commit.commit_sha:
+            continue
+        if files[path].content_sha256 != commit.content_sha256:
+            raise ValueError("Commit mismatch")
+        if path.startswith("ontology/"):
+            history.extend(_ontology_history(session, project_id, commit, rev, assets))
+        else:
+            history.append((commit, rev, None))
     approved = set(
         session.execute(
             select(
@@ -301,19 +352,16 @@ def _reviewed_links(session, project_id, view, assets, allow_stale):
                 DistillationDecision.project_id == project_id,
                 DistillationDecision.action == "approve",
                 DistillationDecision.proposal_id.in_(
-                    {commit.proposal_id for commit, _ in revisions}
+                    {commit.proposal_id for commit, _, _ in history}
                 ),
             )
         )
     )
     reviewed = {}
     seen = set()
-    for commit, rev in revisions:
+    for commit, rev, surviving in history:
         path = commit.file_path
-        if path not in files or files[path].commit_sha != commit.commit_sha:
-            continue
-        if files[path].content_sha256 != commit.content_sha256:
-            raise ValueError("Commit mismatch")
+        inherited = path in seen
         seen.add(path)
         if not rev or rev.manifest_sha256 != commit.manifest_sha256:
             raise ValueError("Missing review")
@@ -335,8 +383,27 @@ def _reviewed_links(session, project_id, view, assets, allow_stale):
             verify_review_evidence(rev)
         except AppError as exc:
             raise ValueError("Damaged review evidence") from exc
-        anchors = _zone_a_anchors(refs, items, conflicts)
-        view["reviews"][path] = dict(
+        in_file = (
+            surviving
+            if surviving is not None
+            else {r for r, a in assets.items() if a.file_path == path}
+        )
+        # A bare evidence_ref has no target. Scope it to all surviving definitions,
+        # while keeping both sides of a conflict on its explicitly reviewed asset.
+        shared = _zone_a_anchors(refs, [], [])
+        targeted = defaultdict(set)
+        for group, is_conflict in ((items, False), (conflicts, True)):
+            for entry in group:
+                target = entry.get("target_ref")
+                anchors_for_entry = _zone_a_anchors(
+                    [], [] if is_conflict else [entry], [entry] if is_conflict else []
+                )
+                if not target:
+                    shared.update(anchors_for_entry)
+                elif target in in_file:
+                    targeted[target].update(anchors_for_entry)
+        anchors = shared.union(*targeted.values())
+        record = dict(
             commit=commit.commit_sha,
             proposal_id=commit.proposal_id,
             revision=commit.revision,
@@ -345,6 +412,25 @@ def _reviewed_links(session, project_id, view, assets, allow_stale):
             evidence_sha256=rev.evidence_sha256,
             anchors=[list(pair) for pair in sorted(anchors)],
         )
+        if not inherited:
+            view["reviews"][path] = record
+        else:
+            review = view["reviews"][path]
+            review["anchors"] = [
+                list(pair) for pair in sorted(anchors.union(map(tuple, review["anchors"])))
+            ]
+        if surviving is not None:
+            for target in sorted(surviving):
+                records = view.setdefault("asset_reviews", {})
+                prior = records.get(target, {})
+                applicable = shared.union(targeted[target], map(tuple, prior.get("anchors", [])))
+                records[target] = dict(
+                    record,
+                    anchors=[list(pair) for pair in sorted(applicable)],
+                    definition_sha256=hashlib.sha256(
+                        json.dumps(assets[target].payload, sort_keys=True).encode()
+                    ).hexdigest(),
+                )
         stale = set()
         for doc, version in sorted(anchors):
             if rev.a_snapshot_ref == "a_snap_empty" and not version.startswith("ver_"):
@@ -358,26 +444,24 @@ def _reviewed_links(session, project_id, view, assets, allow_stale):
                 if not allow_stale:
                     raise ValueError("Stale approved evidence")
                 stale.add(doc)
+        for target in in_file:
+            for doc, _ in shared | targeted[target]:
+                if doc in view["documents"] and doc not in stale:
+                    links[target].add(doc)
         if stale:
-            # A legacy review can anchor a whole file without specifying an entity.
-            # Keep the immutable anchor for audit only and fence all such targets.
-            targets = set()
-            in_file = {ref for ref, asset in assets.items() if asset.file_path == path}
-            for doc in sorted(stale):
-                linked = {i.get("target_ref") for i in items if i.get("doc_id") == doc}
-                targets.update(linked & in_file if linked and linked <= assets.keys() else in_file)
-            view["reviews"][path].update(
-                stale_targets=sorted(targets), stale_documents=sorted(stale)
+            targets = {
+                target
+                for target in in_file
+                if any(doc in stale for doc, _ in shared | targeted[target])
+            }
+            review = view["reviews"][path]
+            review.update(
+                stale_targets=sorted(targets.union(review.get("stale_targets", []))),
+                stale_documents=sorted(stale.union(review.get("stale_documents", []))),
             )
         for item in items:
             ref, doc = item.get("target_ref"), item.get("doc_id")
-            if (
-                not doc
-                or doc in stale
-                or doc not in view["documents"]
-                or ref not in assets
-                or assets[ref].file_path != path
-            ):
+            if not doc or doc in stale or doc not in view["documents"] or ref not in in_file:
                 continue
             links[ref].add(doc)
             start, end = item.get("start_line"), item.get("end_line")
@@ -407,12 +491,10 @@ def _semantics(session, settings, project, view, nodes, allow_stale):
     view["metric_index"] = metric_index(assets)
     links = _reviewed_links(session, project.project_id, view, assets, allow_stale)
     for ref, asset in sorted(assets.items()):
-        if asset.kind == "scenario":
-            continue
         if "deprecated" in asset.payload:
             view["quarantine"][ref] = ["已废弃：" + asset.payload["deprecated"]["reason"]]
             continue
-        physical = asset.kind not in {"concept", "rule", "mapping"}
+        physical = asset.kind not in {"concept", "rule", "mapping", "scenario", "pending_metric"}
         sources = set(asset.sources) | links[ref]
         if asset.kind == "dataset":
             sources.add("table:" + asset.table_ref)
@@ -490,7 +572,10 @@ def compile_sources(
         for node in nodes.values():
             node["reverse_refs"] = []
         for ref in sorted(nodes):
-            for source in nodes[ref]["sources"]:
+            node = nodes[ref]
+            if node["kind"] in {"scenario", "pending_metric"}:
+                node["sources"] = [s for s in node["sources"] if s in nodes]
+            for source in node["sources"]:
                 nodes[source]["reverse_refs"].append(ref)
             view["graph"].append(nodes[ref])
     except (StrictYamlError, KeyError, TypeError, IndexError, AttributeError) as exc:

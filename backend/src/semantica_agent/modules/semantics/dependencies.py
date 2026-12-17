@@ -10,7 +10,7 @@ from .mapping_types import MappingAsset
 from .validator import logical_fields
 
 _LAYER_KINDS = {
-    "ontology": {"concept", "rule"},
+    "ontology": {"concept", "rule", "scenario", "pending_metric"},
     "mapping": {"mapping", "segment", "binding", "join"},
     "semantic": {"dataset", "field", "metric"},
 }
@@ -48,6 +48,8 @@ def _sources(
         yield from data.get("concept_refs", [])
         for group in data.get("metric_groups", []):
             yield from group["metrics"]
+    elif item.kind == "pending_metric":
+        yield from data.get("depends_on_metrics", [])
     elif item.kind == "rule":
         yield from data["concept_refs"]
     elif item.kind == "segment":
@@ -154,6 +156,10 @@ def link_dependencies(items: dict[str, MappingAsset], *, include_impact: bool = 
             item.affected_metrics = [
                 ref for ref in impact_refs(items, item.ref) if items[ref].kind == "metric"
             ]
+        if item.kind == "pending_metric":
+            item.status = "pending_binding"
+            item.sql_eligible = False
+            item.issues.append(item.payload["pending_reason"])
         if item.status == "deprecated":
             continue
         if item.kind == "concept":

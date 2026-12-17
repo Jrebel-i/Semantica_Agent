@@ -29,7 +29,8 @@ import {
   type EvidenceConflictInput,
   type PendingVerificationItemInput,
 } from '../lib/distillationApi';
-import { JointRevision, ScenarioDelivery } from './ScenarioReview';
+import ontologyTemplate from './adp/ontology/air.ontology.yaml?raw';
+import { AssignOntology, JointRevision, ScenarioDelivery } from './ScenarioReview';
 import { commitApprovedRevision, reconcileZoneCCommit, type BatchChange } from '../lib/semanticsApi';
 import { AccessibleModal } from './AccessibleModal';
 import {
@@ -181,24 +182,13 @@ function ProposalReviewPanel({
   const [clarificationDraft, setClarificationDraft] = useState<Record<string, string>>({});
 
   const [createOpen, setCreateOpen] = useState<boolean>(false);
-  const [newSource, setNewSource] = useState<'manual' | 'b_zone_alignment'>('manual');
+  const [newSource, setNewSource] = useState<'manual' | 'b_zone_alignment' | 'unassigned'>('manual');
+  const [pendingMetric,setPendingMetric]=useState({ref:'',display_name:'',business_formula:'',pending_reason:'',dependencies:'',evidence:''});
   const [newTitle, setNewTitle] = useState<string>('');
   const [newSummary, setNewSummary] = useState<string>('');
-  const [newFilePath, setNewFilePath] = useState<string>('ontology/review_item.yaml');
+  const [newFilePath, setNewFilePath] = useState<string>('ontology/air.ontology.yaml');
   const [newOperation, setNewOperation] = useState<'create' | 'update'>('create');
-  const [newYaml, setNewYaml] = useState<string>(
-    [
-      'layer: ontology',
-      'template_version: 3',
-      'concepts:',
-      '  - ref: concept:demo__region',
-      '    concept_type: ValueType',
-      '    display_name: 销售区域',
-      '    description: 待审校示例概念',
-      '    extends: String',
-      '    origin: manual',
-    ].join('\n'),
-  );
+  const [newYaml, setNewYaml] = useState(ontologyTemplate);
   const [newOldField, setNewOldField] = useState<string>('');
   const [newNewField, setNewNewField] = useState<string>('');
 
@@ -655,7 +645,12 @@ function ProposalReviewPanel({
           ]
         : [];
     const {signal}=patchGuardRef.current.next();
-    const res = await createDistillationProposal(project.project_id, {
+    const {dependencies,evidence,...metric}=pendingMetric;
+    const res = await createDistillationProposal(project.project_id, newSource==='unassigned' ? {
+      source:'manual', title:newTitle.trim() || metric.display_name,summary:'待归属本体',decision_rationale:'',
+      unassigned_metric:{...metric,depends_on_metrics:dependencies.split(/[,，\s]+/).filter(Boolean)},
+      evidence_items:[{source_type:'manual',excerpt:evidence,scope:'',target_ref:metric.ref}],
+    } : {
       source: newSource,
       title: newTitle.trim() || newFilePath.trim(),
       summary: newSummary.trim(),
@@ -678,6 +673,7 @@ function ProposalReviewPanel({
     }
     setCreateOpen(false);
     setNewTitle('');
+    setPendingMetric({ref:'',display_name:'',business_formula:'',pending_reason:'',dependencies:'',evidence:''});
     setNewSummary('');
     setDetail(res.data);
     syncDraftBuffers(res.data);
@@ -995,6 +991,9 @@ function ProposalReviewPanel({
                     </div>)}
                   </div>
                 </div>}
+                {!isHistoricalView && !!detail.impact_summary?.unassigned_metric && <AssignOntology
+                  key={detail.proposal_id+detail.current_revision} detail={detail} busy={dirty || submitting || !!older}
+                  onDenied={denyReview} refresh={()=>void loadDetail(detail.proposal_id)} />}
                 {!isHistoricalView && <ScenarioDelivery detail={detail} refresh={()=>void loadDetail(detail.proposal_id)} />}
                 {!isHistoricalView && detail.status!=='pending_review' && dirty && <p role="status">存在未保存修改，请核对后再重开。</p>}
                 {older && <div role="alert">
@@ -1185,7 +1184,7 @@ function ProposalReviewPanel({
                         <>
                           <button
                             type="button"
-                            disabled={submitting || dirty || !!older || assetsRequired || conflictStale || detail.synthesis_blocked}
+                            disabled={submitting || dirty || !!older || assetsRequired || conflictStale || detail.synthesis_blocked || !detail.files.length}
                             data-testid="btn-distill-approve"
                             onClick={() => void handleDecide('approve')}
                             className="inline-flex items-center gap-1 rounded-[9px] bg-[var(--primary)] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-50"
@@ -1240,16 +1239,17 @@ function ProposalReviewPanel({
               <select
                 data-testid="create-proposal-source"
                 value={newSource}
-                onChange={(e) => setNewSource(e.target.value as 'manual' | 'b_zone_alignment')}
+                onChange={(e) => setNewSource(e.target.value as typeof newSource)}
                 className="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1.5"
               >
+                {project.type==='warehouse' && <option value="unassigned">待归属本体</option>}
                 <option value="manual">manual</option>
                 {project.type !== 'knowledge_only' && (
                   <option value="b_zone_alignment">b_zone_alignment</option>
                 )}
               </select>
             </label>
-            <label>
+            {newSource!=='unassigned' && <label>
               <span className="text-[var(--muted)]">操作类型</span>
               <select
                 data-testid="create-proposal-op"
@@ -1260,7 +1260,7 @@ function ProposalReviewPanel({
                 <option value="create">create</option>
                 <option value="update">update</option>
               </select>
-            </label>
+            </label>}
           </div>
           <label className="block">
             <span className="text-[var(--muted)]">提案标题</span>
@@ -1272,6 +1272,14 @@ function ProposalReviewPanel({
               className="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1.5"
             />
           </label>
+          {newSource==='unassigned' ? <>
+            <p>仅保存审校提案。待归属本体并获批发布后，指标才可检索和解释。</p>
+            {([['ref','拟用指标标识'],['display_name','指标名称'],['business_formula','业务公式'],
+              ['pending_reason','待绑定原因'],['dependencies','直接依赖的指标标识（可选，逗号分隔）'],['evidence','口径证据']] as const)
+              .map(([key,label])=><label className="block" key={key}>{label}
+                <input className={field} value={pendingMetric[key]} onChange={e=>setPendingMetric({...pendingMetric,[key]:e.target.value})}/>
+              </label>)}
+          </> : <>
           <label className="block">
             <span className="text-[var(--muted)]">Zone C 文件路径</span>
             <input
@@ -1313,6 +1321,7 @@ function ProposalReviewPanel({
               className="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] p-2 font-mono text-[12px]"
             />
           </label>
+          </>}
           <div className="flex justify-end gap-2 pt-2">
             <button
               type="button"

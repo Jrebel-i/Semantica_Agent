@@ -64,12 +64,13 @@ function Details({ row, visit }: { row: ScenarioDetail; visit: (asset: Destinati
   function assetButton(asset: Destination, id:string) {
     return <button key={id} type="button" className={link} data-location={id} onClick={() => visit(asset,id)}>
       {asset.name}{'version_id' in asset && ' · ' + asset.version_id}
+      {'binding_status' in asset && asset.binding_status === 'pending_binding' && <span className="block text-xs text-[var(--muted)]">待绑定，不能取数 · {asset.pending_reason}</span>}
     </button>;
   }
   return <article className="space-y-4">
     <header className={card}>
       <h3 className="text-xl font-semibold">{row.display_name}</h3>
-      <p className={subtle}>{row.ref}</p>
+      <p className={subtle}>{row.ref} · {row.file_path}</p>
       <p>{row.description}</p>
       {row.unavailable && <p role="status">部分引用在指定版本中缺失、已撤回或无权查看。</p>}
       <h4 className={heading}>原文出处</h4>
@@ -81,6 +82,7 @@ function Details({ row, visit }: { row: ScenarioDetail; visit: (asset: Destinati
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
         {row.overview.map(m => <div className={card} key={m.ref}>
           {assetButton(m,'overview-'+m.ref)}
+          {m.binding_status === 'pending_binding' && <p>本项未取数</p>}
           <p>{m.description}</p><p className={subtle}>单位 · {m.unit || '未标注'}</p>
         </div>)}
       </div>
@@ -210,6 +212,7 @@ function PinnedScenarios(props: Props) {
     {asset ? ('doc_id' in asset ? <Original {...props} doc={asset}/> : <article className={card}>
       <h3 className={heading}>{asset.name}</h3>
       <p className={subtle}>{asset.ref} · {commit_sha}</p><p>{asset.description}</p>
+      {asset.binding_status === 'pending_binding' && <p>待绑定，不能取数 · {asset.pending_reason}</p>}
       {asset.unit && <p>单位 · {asset.unit}</p>}
       {warehouse && !!asset.tables.length && <section>
         <h4 className={heading}>同版映射物理表</h4>{asset.tables.map(t => <p key={t} className="font-mono">{t}</p>)}

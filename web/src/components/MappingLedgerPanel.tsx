@@ -8,6 +8,7 @@ import { MappingEditor } from './MappingEditor';
 const tabs = { binding: '概念绑定', dataset: '数据集', join: '表关联' };
 type Tab = keyof typeof tabs;
 export const mappingStatuses: Record<string, string> = {
+  pending_binding: '待绑定，不能取数',
   deprecated: '已废弃', valid: '正常', unverified: '待核验', dangling: '悬空', incompatible: '不兼容', unbound: '未绑定',
 };
 const link = 'text-left font-medium text-[var(--accent)] hover:underline';

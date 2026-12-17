@@ -16,6 +16,8 @@ class Mapping:
             raise ValueError("缺少物理映射版本")
         self.used = set()
         self.nodes = {node["id"]: node for node in manifest["graph"]}
+        if any(self.nodes.get(ref, {}).get("kind") == "pending_metric" for ref in selected):
+            raise ValueError("待绑定指标不能取数")
         self.items = {
             ref: item
             for ref, item in manifest["evidence"].items()

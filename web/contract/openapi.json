@@ -8312,7 +8312,6 @@
             "items": {
               "$ref": "#/components/schemas/FileChangeInput"
             },
-            "minItems": 1,
             "title": "Files",
             "type": "array"
           },
@@ -8359,11 +8358,20 @@
             "minLength": 1,
             "title": "Title",
             "type": "string"
+          },
+          "unassigned_metric": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PendingMetric"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
-          "title",
-          "files"
+          "title"
         ],
         "title": "CreateProposalRequest",
         "type": "object"
@@ -14588,6 +14596,18 @@
             ],
             "title": "Files"
           },
+          "ontology_path": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ontology Path"
+          },
           "pending_items": {
             "anyOf": [
               {
@@ -14661,6 +14681,81 @@
           "expected_revision"
         ],
         "title": "PatchDraftRequest",
+        "type": "object"
+      },
+      "PendingMetric": {
+        "additionalProperties": false,
+        "properties": {
+          "business_formula": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Business Formula",
+            "type": "string"
+          },
+          "depends_on_metrics": {
+            "default": [],
+            "items": {
+              "maxLength": 160,
+              "pattern": "^metric:[a-z][a-z0-9_]*__[a-z][a-z0-9_]*$",
+              "type": "string"
+            },
+            "title": "Depends On Metrics",
+            "type": "array"
+          },
+          "display_name": {
+            "maxLength": 256,
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Display Name",
+            "type": "string"
+          },
+          "pending_reason": {
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Pending Reason",
+            "type": "string"
+          },
+          "ref": {
+            "maxLength": 160,
+            "pattern": "^metric:[a-z][a-z0-9_]*__[a-z][a-z0-9_]*$",
+            "title": "Ref",
+            "type": "string"
+          },
+          "scope": {
+            "anyOf": [
+              {
+                "minLength": 1,
+                "pattern": "\\S",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Scope"
+          },
+          "unit": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "pattern": "\\S",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unit"
+          }
+        },
+        "required": [
+          "ref",
+          "display_name",
+          "business_formula",
+          "pending_reason"
+        ],
+        "title": "PendingMetric",
         "type": "object"
       },
       "PendingVerificationItemInput": {
@@ -17713,6 +17808,10 @@
             "title": "Documents",
             "type": "array"
           },
+          "file_path": {
+            "title": "File Path",
+            "type": "string"
+          },
           "groups": {
             "items": {
               "$ref": "#/components/schemas/ScenarioGroup"
@@ -17748,6 +17847,7 @@
           }
         },
         "required": [
+          "file_path",
           "ref",
           "display_name",
           "description",
@@ -17806,6 +17906,15 @@
             "default": "",
             "title": "File Path",
             "type": "string"
+          },
+          "ontologies": {
+            "additionalProperties": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "default": {},
+            "title": "Ontologies",
+            "type": "object"
           },
           "operation": {
             "default": "create",
@@ -17892,6 +18001,14 @@
       },
       "ScenarioTarget": {
         "properties": {
+          "binding_status": {
+            "enum": [
+              "bound",
+              "pending_binding"
+            ],
+            "title": "Binding Status",
+            "type": "string"
+          },
           "description": {
             "title": "Description",
             "type": "string"
@@ -17900,9 +18017,24 @@
             "title": "Name",
             "type": "string"
           },
+          "pending_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pending Reason"
+          },
           "ref": {
             "title": "Ref",
             "type": "string"
+          },
+          "sql_eligible": {
+            "title": "Sql Eligible",
+            "type": "boolean"
           },
           "tables": {
             "items": {
@@ -17928,7 +18060,10 @@
           "name",
           "description",
           "unit",
-          "tables"
+          "tables",
+          "binding_status",
+          "pending_reason",
+          "sql_eligible"
         ],
         "title": "ScenarioTarget",
         "type": "object"

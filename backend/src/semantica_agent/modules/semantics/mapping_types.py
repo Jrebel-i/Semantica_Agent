@@ -63,7 +63,7 @@ def build_assets(
     docs: dict[str, dict[str, Any]], *, include_yaml: bool = True
 ) -> dict[str, MappingAsset]:
     """Index one fixed tree by stable ref, including individual logical fields."""
-    from .native import LAYERS
+    from .native import LAYERS, ontology_data
     from .scoped import blocked_dialects, formula
     from .validator import render_canonical_yaml
 
@@ -98,6 +98,10 @@ def build_assets(
     for path, doc in sorted(docs.items()):
         layer = LAYERS[path.split("/")[0]]
         if layer == "ontology":
+            root = ontology_data(doc)
+            for kind in ("scenario", "pending_metric"):
+                for entry in root.get(kind + "s", []):
+                    add(path, kind, entry["ref"], entry)
             concepts = {c["concept"]: c["annotations"]["semantica"]["ref"] for c in doc["ontology"]}
             for c in doc["ontology"]:
                 data = c["annotations"]["semantica"]

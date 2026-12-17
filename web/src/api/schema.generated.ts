@@ -5482,7 +5482,7 @@ export interface components {
             /** Field Pairs */
             field_pairs?: components["schemas"]["FieldPairInput"][];
             /** Files */
-            files: components["schemas"]["FileChangeInput"][];
+            files?: components["schemas"]["FileChangeInput"][];
             /** Pending Items */
             pending_items?: components["schemas"]["PendingVerificationItemInput"][];
             /** Preview Manifest Sha256 */
@@ -5500,6 +5500,7 @@ export interface components {
             summary: string;
             /** Title */
             title: string;
+            unassigned_metric?: components["schemas"]["PendingMetric"] | null;
         };
         /**
          * CreateRoleInput
@@ -7733,6 +7734,8 @@ export interface components {
             field_pairs?: components["schemas"]["FieldPairInput"][] | null;
             /** Files */
             files?: components["schemas"]["FileChangeInput"][] | null;
+            /** Ontology Path */
+            ontology_path?: string | null;
             /** Pending Items */
             pending_items?: components["schemas"]["PendingVerificationItemInput"][] | null;
             /** Preview Id */
@@ -7748,6 +7751,26 @@ export interface components {
             summary_note: string;
             /** Title */
             title?: string | null;
+        };
+        /** PendingMetric */
+        PendingMetric: {
+            /** Business Formula */
+            business_formula: string;
+            /**
+             * Depends On Metrics
+             * @default []
+             */
+            depends_on_metrics: string[];
+            /** Display Name */
+            display_name: string;
+            /** Pending Reason */
+            pending_reason: string;
+            /** Ref */
+            ref: string;
+            /** Scope */
+            scope?: string | null;
+            /** Unit */
+            unit?: string | null;
         };
         /**
          * PendingVerificationItemInput
@@ -8961,6 +8984,8 @@ export interface components {
             display_name: string;
             /** Documents */
             documents: components["schemas"]["ScenarioDocument"][];
+            /** File Path */
+            file_path: string;
             /** Groups */
             groups: components["schemas"]["ScenarioGroup"][];
             /** Metric Count */
@@ -8996,6 +9021,15 @@ export interface components {
              * @default
              */
             file_path: string;
+            /**
+             * Ontologies
+             * @default {}
+             */
+            ontologies: {
+                [key: string]: {
+                    [key: string]: unknown;
+                };
+            };
             /**
              * Operation
              * @default create
@@ -9039,12 +9073,21 @@ export interface components {
         };
         /** ScenarioTarget */
         ScenarioTarget: {
+            /**
+             * Binding Status
+             * @enum {string}
+             */
+            binding_status: "bound" | "pending_binding";
             /** Description */
             description: string;
             /** Name */
             name: string;
+            /** Pending Reason */
+            pending_reason: string | null;
             /** Ref */
             ref: string;
+            /** Sql Eligible */
+            sql_eligible: boolean;
             /** Tables */
             tables: string[];
             /** Unit */
