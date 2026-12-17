@@ -20,6 +20,33 @@ export function EvidenceChanges({ impact }: { impact: Record<string, unknown> })
   </section>;
 }
 
+export function PublishedRevision({projectId,proposal,revision}:{projectId:string;proposal:string;revision:number}) {
+  const [catalog,setCatalog]=useState<PublishedCatalog>();
+  const [message,setMessage]=useState('');
+  const request=useRef<AbortController|null>(null);
+  useEffect(()=>()=>request.current?.abort(),[]);
+  async function check(){
+    request.current?.abort();
+    request.current=new AbortController();
+    const {signal}=request.current;
+    setCatalog(undefined);
+    setMessage('正在核对当前发布…');
+    const result=await readPublishedModels(projectId,'',signal);
+    if(signal.aborted) return;
+    const current=result.data;
+    if(!result.ok || !current) return setMessage('无法核对当前发布，请刷新项目权限和构建状态。');
+    const entries=current.evidence_manifest.filter(row=>row.proposal_id===proposal && row.revision===revision);
+    if(!entries.length) return setMessage(`当前发布 ${current.release_id} 未查到本次获批修订。`);
+    setMessage('');
+    setCatalog({...current,evidence_manifest:entries});
+  }
+  return <section className="space-y-2 text-xs">
+    <button className={control} onClick={()=>void check()}>核对当前发布与获批修订</button>
+    {message && <p role="status">{message}</p>}
+    {catalog && <EvidenceList catalog={catalog}/>}
+  </section>;
+}
+
 export function EvidenceList({ catalog }: { catalog: PublishedCatalog }) {
   return <section className="space-y-2 break-all text-xs">
     <strong>发布 {catalog.release_id} · 证据清单 {catalog.evidence_sha256}</strong>

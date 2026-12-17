@@ -9,7 +9,6 @@ from semantica_agent.request_budget import BudgetError
 
 from . import investigation, semantic_extract, synthesis
 from .budget_ledger import Ledger
-from .evidence_sources import reauthorize
 
 
 def encoded(data):
@@ -113,17 +112,15 @@ class Calls:
         self.usage = {}
 
     def check(self):
-        with create_session_factory(self.engine).begin() as db:
-            if self.job:
-                from .synthesis_worker import guard
+        from .synthesis_records import authorize
 
-                guard(db, self.job, self.run)
-            reauthorize(
-                db,
-                user_id=self.job.user_id if self.job else self.run.user_id,
-                frozen=self.run.frozen,
-                settings=self.settings,
-            )
+        with create_session_factory(self.engine).begin() as db:
+            from .synthesis_locks import lock_run
+
+            live = lock_run(db, self.run.run_id)
+            if not live or live.version != self.run.version:
+                raise BudgetError("执行版本已变化")
+            authorize(db, live, self.settings, self.job)
         if self.models != platform(self.engine, self.settings):
             raise BudgetError("平台模型配置已变化")
 

@@ -1,7 +1,7 @@
 """S11.4 exercise the public scan, proposal, and decision boundaries."""
 
+from native_governance_helpers import prepare_warehouse
 from test_build_diff import _next
-from test_build_sources import prepare_warehouse
 from test_zone_b_publication import warehouse as warehouse
 
 ROOT = "/api/v1/distillation/proj_dw"
@@ -22,14 +22,14 @@ def test_renamed_physical_field_is_only_a_reviewable_patch(warehouse):
     report = data(client.post(SCAN, json={"limit": 1}))
     assert report["processed"] == 1 and not report["failed"], report
     first = report["items"][0]
-    assert first["target"] == "field:sales.refunded" and first["direction"] == "b_to_c"
+    assert first["target"] == "field:air_order.orders.refunded" and first["direction"] == "b_to_c"
     detail = data(client.get(ROOT + "/items/" + first["proposal_id"]))
     assert detail["source"] == "b_zone_alignment" and detail["status"] == "pending_review"
     assert detail["blocking_count"] and detail["b_snapshot_ref"] == view["b_version"]
     assert "metric:air__refund_ticket_cnt" in detail["affected_metrics"]
     assert detail["field_pairs"][0]["new_field"] == "refunded_ticket_cnt"
-    assert detail["files"][0]["structured_doc"]["datasets"][0]["fields"]["refunded"] == {
-        "column": "refunded_ticket_cnt"
+    assert detail["files"][0]["structured_doc"]["datasets"][0]["fields"][3]["expression"] == {
+        "sql": "refunded_ticket_cnt"
     }
 
 
@@ -59,8 +59,10 @@ def test_term_search_and_offline_lineage_are_separate_resumable_work(warehouse):
     draft = data(client.get(ROOT + "/items/" + term["proposal_id"]))
     assert draft["blocking_count"] and draft["status"] == "pending_review"
     binding = draft["files"][0]["structured_doc"]["concept_mappings"][-1]
-    assert binding["field"] == "ticket_no" and "filter_predicate" not in binding
-    reverse = next(i for i in items if i["target"] == "field:sales.issued")
+    assert binding == dict(
+        concept="CarrierCode", object_mappings=[dict(expression="issues.ticket_no")]
+    )
+    reverse = next(i for i in items if i["target"] == "field:air_order.orders.issued")
     assert reverse["direction"] == "b_to_c"
     assert all(s in str(reverse["evidence"]) for s in ("B2", "B3", "聚合", "过滤", "关联"))
     assert "20250101" not in str(items) and "SELECT" not in str(items)
@@ -215,7 +217,10 @@ def test_ambiguous_term_is_not_bound_by_rank(warehouse):
     client, gateway, _, _ = warehouse
     prepare_warehouse(warehouse)
     for row in gateway.tables_rows:
-        if row["column_name"] in {"order_id", "ticket_no"}:
+        if row["table_name"] == "dwd_air_order_issue_di" and row["column_name"] in {
+            "order_id",
+            "ticket_no",
+        }:
             row["column_comment"] = "航司二字码"
     _next(warehouse)
     items = data(client.post(SCAN, json={}))["items"]

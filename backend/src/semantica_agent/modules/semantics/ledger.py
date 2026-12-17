@@ -367,6 +367,18 @@ def validate_mapping_delta(
             raise _invalid(f"{item.name} · {'、'.join(item.issues)}")
 
 
+def bind_concept(mapping, concept, logical):
+    ref = concept["annotations"]["semantica"]["ref"]
+    binding = ref.replace("concept:", "binding:", 1)
+    mapping.setdefault("concept_mappings", []).append(
+        dict(concept=concept["concept"], object_mappings=[dict(expression=logical)])
+    )
+    mapping["nonportable_extensions"][0]["data"].setdefault("bindings", []).append(
+        dict(ref=binding, concept_ref=ref, fields=[logical])
+    )
+    return binding
+
+
 def remap_field(doc, dataset, field, column):
     ds = next(d for d in doc["datasets"] if doc["name"] + "." + d["name"] == dataset)
     target = next(f for f in ds["fields"] if f["name"] == field)
@@ -381,7 +393,7 @@ def validate_ledger_draft(
         k: load_zone_c(k, v.yaml_content)
         for k, v in _current_files(session, project.project_id).items()
     }
-    if path not in docs or not path.startswith("semantic_models/"):
+    if path not in docs or not path.startswith(("semantic_models/", "mappings/")):
         raise _invalid("映射台账仅支持修改现有映射文件")
     before = analyze(session, project, docs, batch_id, include_yaml=False)
     after = analyze(session, project, {**docs, path: doc}, batch_id, include_yaml=False)
@@ -397,6 +409,11 @@ def validate_ledger_draft(
     expected = deepcopy(docs[path])
     if target.kind == "field" and target.ref in before:
         remap_field(expected, target.dataset, target.field, target.column)
+    elif target.kind == "binding" and target.ref not in before:
+        concept = before.get(target.payload["concept_ref"])
+        if not concept or len(target.payload["fields"]) != 1:
+            raise _invalid("请核对绑定概念和逻辑字段")
+        bind_concept(expected, concept.payload, target.payload["fields"][0])
     if doc != expected:
         raise _invalid("草稿包含额外变更，请重新预览")
     validate_mapping_delta(before, after, target.ref)

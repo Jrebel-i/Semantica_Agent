@@ -26,10 +26,10 @@ class Clue:
     target: str
 
 
-def _events(uid, pid, release_id):
+def _events(uid, pid, release_id, *, require_current: bool = True):
     # Select scalar projections, never load transcripts or attachment manifests.
     def source(kind, time, tie, ref, question, detail, target=None):
-        return (
+        stmt = (
             select(
                 ChatRun.message_id,
                 literal(kind).label("kind"),
@@ -43,19 +43,21 @@ def _events(uid, pid, release_id):
             .select_from(ChatRun)
             .join(ChatSession, ChatSession.session_id == ChatRun.session_id)
             .join(Build, Build.release_id == ChatRun.release_id)
-            .join(CurrentRelease, CurrentRelease.release_id == Build.release_id)
-            .where(
-                ChatRun.project_id == pid,
-                ChatSession.project_id == pid,
-                ChatSession.owner_user_id == ChatRun.user_id,
-                ChatRun.status == "completed",
-                ChatRun.is_evaluation.is_(False),
-                ChatRun.release_id == release_id,
-                ChatRun.backend == Build.storage_backend,
-                Build.stage == "published",
-                Build.project_id == pid,
-                CurrentRelease.project_id == pid,
+        )
+        if require_current:
+            stmt = stmt.join(CurrentRelease, CurrentRelease.release_id == Build.release_id).where(
+                CurrentRelease.project_id == pid
             )
+        return stmt.where(
+            ChatRun.project_id == pid,
+            ChatSession.project_id == pid,
+            ChatSession.owner_user_id == ChatRun.user_id,
+            ChatRun.status == "completed",
+            ChatRun.is_evaluation.is_(False),
+            ChatRun.release_id == release_id,
+            ChatRun.backend == Build.storage_backend,
+            Build.stage == "published",
+            Build.project_id == pid,
         )
 
     corrections = (
@@ -181,9 +183,9 @@ def collect(db, *, uid, pid, release_id, start, end, limit, exclude_messages=())
     return results
 
 
-def still_valid(db, *, uid, pid, release_id, source_ref) -> bool:
+def still_valid(db, *, uid, pid, release_id, source_ref, require_current: bool = True) -> bool:
     kind, _, mid = source_ref.partition(":")
-    events = _events(uid, pid, release_id)
+    events = _events(uid, pid, release_id, require_current=require_current)
     query = select(events).where(events.c.kind == kind, events.c.message_id == mid)
     for row in db.execute(query):
         try:

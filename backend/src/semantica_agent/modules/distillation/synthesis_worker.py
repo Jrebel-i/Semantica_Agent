@@ -18,6 +18,7 @@ from semantica_agent.modules.jobs.usecases import (
 
 from . import semantic_pipeline
 from .evidence_ledger import Run
+from .synthesis_locks import lock_run
 
 KIND = "synthesis"
 LEASE_LOST = "SYNTHESIS_LEASE_LOST"
@@ -65,16 +66,15 @@ def guard(db, job: ClaimedJob, run: Run) -> None:
     """Always lock run before job. A detached caller's run is not a lease."""
     if not _bound(job, job.payload, run):
         raise _lost()
-    live = db.scalar(
-        select(Run.run_id)
-        .where(
-            Run.run_id == run.run_id,
-            Run.project_id == job.project_id,
-            Run.phase == "queued",
-            Run.version == job.payload["version"],
-        )
-        .with_for_update()
+    stmt = select(Run.run_id).where(
+        Run.run_id == run.run_id,
+        Run.project_id == job.project_id,
+        Run.phase == "queued",
+        Run.version == job.payload["version"],
     )
+    if db.info.get("synthesis_locked") != (db.get_transaction(), run.run_id):
+        stmt = stmt.with_for_update()
+    live = db.scalar(stmt)
     if live is None:
         raise _lost()
     row = _active(db, job, run)
@@ -155,13 +155,13 @@ def exhausted(db, row, now):
     payload = _safe_json_loads(row.payload_json) or {}
     rid = payload.get("run_id")
     if isinstance(rid, str):
-        run = db.get(Run, rid, with_for_update=True)
+        run = lock_run(db, rid, pid=row.project_id, preflight=False)
         if _bound(row, payload, run):
             _block(run, "任务重试次数已用尽，请核对检查点后续扫", now)
 
 
 def _failed(db, job, code, message):
-    run = db.get(Run, job.payload["run_id"], with_for_update=True)
+    run = lock_run(db, job.payload["run_id"], pid=job.project_id, preflight=False)
     guard(db, job, run)
     now = _utc_now()
     row = db.get(BackgroundJob, job.job_id)
@@ -177,7 +177,7 @@ def _failed(db, job, code, message):
 def _run(engine, settings, job, factory):
     rid = job.payload["run_id"]
     with factory.begin() as db:
-        guard(db, job, db.get(Run, rid))
+        guard(db, job, lock_run(db, rid, pid=job.project_id, preflight=False))
     try:
         run = semantic_pipeline.analyze(engine, settings, rid, job=job)
     except Paused:

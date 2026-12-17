@@ -81,6 +81,12 @@ def asset_identity(asset):
             sorted(p.get("blocked_dialects", [])),
             p.get("time_dimension"),
         )
+    elif asset.kind == "concept":
+        identity = (
+            (p.get("description") or "").strip(),
+            p.get("type"),
+            p.get("extends"),
+        )
     else:
         return None
     return digest(asset.kind, asset.ref, identity)

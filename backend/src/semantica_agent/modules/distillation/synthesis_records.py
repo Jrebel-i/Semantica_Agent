@@ -103,7 +103,26 @@ def authorize(db, run, settings, job):
         guard(db, job, run)
     user_id = job.user_id if job else run.user_id
     reauthorize(db, user_id=user_id, frozen=run.frozen, settings=settings)
+    verify_run_origin(db, run, user_id)
     return user_id
+
+
+def verify_run_origin(db, run, user_id, *, latest=False):
+    if run.source != "migration":
+        from .models import DistillationProposal
+        from .regeneration_sources import verify_link
+
+        proposal = db.get(DistillationProposal, run.proposal_id)
+        if (
+            not proposal
+            or proposal.project_id != run.project_id
+            or proposal.source != run.source
+            or proposal.current_revision != run.revision
+        ):
+            raise invalid()
+        verify_link(
+            db, proposal, run.frozen, user_id, provenance_only=latest or bool(run.previous_id)
+        )
 
 
 class Journal:
@@ -129,7 +148,9 @@ class Journal:
 
     def lock(self, db):
         expected = self.calls.run
-        run = db.get(Run, expected.run_id, with_for_update=True)
+        from .synthesis_locks import lock_run
+
+        run = lock_run(db, expected.run_id)
         if not run or run.version != expected.version or run.phase != expected.phase:
             raise invalid()
         authorize(db, run, self.calls.settings, self.job)
@@ -151,6 +172,35 @@ class Journal:
 
                 check_next_batch(db, self.job, run)
             row = db.get(BatchRecord, key)
+            if not row and run.previous_id:
+                parent = db.get(Run, run.previous_id)
+                if (
+                    parent
+                    and parent.project_id == run.project_id
+                    and parent.target == run.target
+                    and parent.proposal_id == run.proposal_id
+                    and parent.source == run.source
+                    and parent.frozen == run.frozen
+                    and parent.config == self.config
+                ):
+                    prior = db.get(BatchRecord, (parent.run_id, stage, key[2]))
+                    if prior and prior.state == "verified" and prior.inputs == inputs:
+                        if digest(prior.result) != prior.checksum:
+                            raise invalid()
+                        # Keep the original billing and attempts on the parent only.
+                        db.add(
+                            BatchRecord(
+                                run_id=run.run_id,
+                                stage=stage,
+                                digest=key[2],
+                                ordinal=self.ordinal,
+                                inputs=inputs,
+                                state="verified",
+                                result=prior.result,
+                                checksum=prior.checksum,
+                            )
+                        )
+                        return prior.result
             if row:
                 if row.inputs != inputs:
                     raise invalid()

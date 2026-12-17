@@ -20815,6 +20815,14 @@
             "title": "Page Size",
             "type": "integer"
           },
+          "runs": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/SynthesisRunDetail"
+            },
+            "title": "Runs",
+            "type": "array"
+          },
           "total": {
             "title": "Total",
             "type": "integer"

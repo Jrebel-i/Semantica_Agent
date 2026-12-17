@@ -1,5 +1,7 @@
 import {useState} from 'react';
-import {Pager} from './MigrationProgress';
+import {AccessibleModal} from './AccessibleModal';
+import {MigrationRun} from './MigrationRun';
+import {Pager,phase,RunProgress} from './MigrationProgress';
 import {field,useMigrationPage,type Access,type Schema} from './useMigration';
 
 const labels:Record<string,string>={
@@ -30,20 +32,44 @@ export function MigrationReview({access,proposal,revision}:{access:Access;propos
   const [open,setOpen]=useState(false);
   return <section className="space-y-2">
     <button className={field} aria-expanded={open} onClick={()=>setOpen(!open)}>核对迁移去向与出处</button>
-    {open && <ReviewPage access={access} proposal={proposal} revision={revision}/>}
+    {open && <ReviewPage key={JSON.stringify([access.projectId,proposal,revision])} access={access} proposal={proposal} revision={revision}/>}
   </section>;
 }
+function nextStep(run:Schema['SynthesisRunDetail']){
+  const reason=run.blocker ?? '';
+  if(reason.startsWith('业务分歧') || run.coverage.by_status.CONFLICTED)
+    return '先核对双方出处和适用范围，消解分歧后重新分析。';
+  if(reason.includes('人工稿')) return '先核对人工稿与候选文件的差异，保存修订后重新分析。';
+  if(run.uncertain_batches || run.unconfirmed_request_ids?.length) return '先核对未确认的请求回执，避免重复计费。';
+  if(/续扫|额度|预算/.test(reason) || (run.coverage.by_status.PENDING && run.available_actions?.includes('resume')))
+    return '核对剩余出处和可用额度后继续原任务。';
+  return '请在执行详情中核对阻断原因和可用操作。';
+}
+
 function ReviewPage({access,proposal,revision}:{access:Access;proposal:string;revision:number}){
+  const [execution,setExecution]=useState('');
   const [page,setPage]=useState(1);
-  const {data,busy,error,refresh}=useMigrationPage<Evidence>(access,'reviews/'+encodeURIComponent(proposal)+'?expected_revision='+revision+'&page='+page);
+  const {data,busy,error,refresh}=useMigrationPage<Evidence,Schema['SynthesisEvidencePage']>(access,'reviews/'+encodeURIComponent(proposal)+'?expected_revision='+revision+'&page='+page);
+  if(data && (data.version!==revision || data.runs?.some(r=>r.project_id!==access.projectId || r.proposal_id!==proposal || r.revision!==revision))) return <p role="alert">提案或修订已变化，请重新核对。</p>;
   return <>
     <p>迁移完成后仍需审校、验证绑定并发布，才能按获准口径取数。</p>
     {busy && <p role="status">正在核对迁移依据…</p>}
     {error && <p role="alert">{error} <button className={field} onClick={refresh}>重试</button></p>}
+    {data && <button className={field} disabled={busy} onClick={refresh}>刷新证据与预算</button>}
+    {data?.total===0 && !data.runs?.length && <p>未关联跨篇执行，可从「跨篇归并」选择术语。</p>}
+    {data?.runs?.map(run=><section key={run.synthesis_run_id} className="space-y-2 text-sm">
+      <h4>{run.target} · {phase(run)} · 补证预算与续扫进度</h4>
+      <RunProgress run={run}/>
+      {run.phase==='blocked' && <p>{nextStep(run)}</p>}
+      <button className={field} onClick={()=>setExecution(run.synthesis_run_id)}>查看{run.target}的执行详情</button>
+    </section>)}
+    <AccessibleModal open={!!execution} title="跨篇执行详情" onClose={()=>{setExecution('');refresh();}} maxWidthClass="max-w-3xl">
+      {execution && <MigrationRun key={execution} access={access} id={execution} onChange={setExecution}/>}
+    </AccessibleModal>
     <div className="grid gap-3 md:grid-cols-2">
       {data?.items.map((item,i)=><article key={item.fingerprint+i} className="min-w-0 rounded-lg border border-[var(--line)] p-3 [overflow-wrap:anywhere]">
         <h4>{item.anchor.doc_id} · {item.anchor.version_id} · {item.anchor.section_id} · 第 {item.anchor.start_line}–{item.anchor.end_line} 行</h4>
-        {item.status==='EXCLUDED'?<p>已排除 · {item.reason}</p>:<StatementRoutes item={item} projectId={access.projectId}/>}
+        {item.status==='EXCLUDED'?<p>已排除 · {item.reason}</p>:item.rules.length?<StatementRoutes item={item} projectId={access.projectId}/>:<p>待核实 · {item.reason}</p>}
       </article>)}
     </div>
     <Pager page={page} pages={data?.total_pages ?? 0} change={setPage}/>

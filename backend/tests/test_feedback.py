@@ -80,12 +80,15 @@ def test_budget_retry_preserves_evidence_and_only_creates_review(chat, monkeypat
                 "BUDGET_EXHAUSTED", evidence=[anchor], calls=12
             )
         concept = dict(
-            ref="concept:review__order",
-            display_name="有效订单",
+            concept="Order",
+            type="ValueType",
+            extends=["String"],
             description="已出票",
-            origin="distillation",
-            concept_type="ValueType",
-            extends="String",
+            annotations=dict(
+                semantica=dict(
+                    schema_version=1, ref="concept:review__order", display_name="有效订单"
+                )
+            ),
         )
         draft = CreateProposalRequest(
             source="correction",
@@ -94,9 +97,11 @@ def test_budget_retry_preserves_evidence_and_only_creates_review(chat, monkeypat
             evidence_refs=[key],
             files=[
                 dict(
-                    file_path="ontology/order.yaml",
+                    file_path="ontology/order.ontology.yaml",
                     operation="create",
-                    structured_doc=dict(layer="ontology", template_version=3, concepts=[concept]),
+                    structured_doc=dict(
+                        version="0.3.0.dev0", name="order", description="订单", ontology=[concept]
+                    ),
                 )
             ],
         )

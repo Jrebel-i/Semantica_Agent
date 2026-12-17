@@ -84,7 +84,7 @@ def authorize(db, pid, user):
     project_lock(db, pid, user)
 
 
-def linked(db, pid, scope):
+def linked(db, pid, scope, frozen, user):
     if scope.proposal_id is None and scope.expected_revision is None:
         return None
     row = db.scalar(
@@ -108,6 +108,9 @@ def linked(db, pid, scope):
             code="SYNTHESIS_ALREADY_LINKED",
             message="提案已关联执行，请从迁移任务继续或重分析",
         )
+    from .regeneration_sources import verify_link
+
+    verify_link(db, row, frozen, user)
     return row
 
 
@@ -202,14 +205,13 @@ def preview(engine, settings, pid, user, scope):
     for doc in docs.values():
         doc["terms"] = sorted(set(doc["terms"]))
     with factory.begin() as db:
+        from .synthesis_locks import prepare
+
+        if scope.proposal_id:
+            prepare(db, pid, {scope.proposal_id})
+            authorize(db, pid, user)
         reauthorize(db, user_id=user, settings=settings, frozen=frozen)
-        proposal = linked(db, pid, scope)
-        if (
-            proposal
-            and proposal.source == "b_zone_alignment"
-            and frozen["project_type"] == "knowledge_only"
-        ):
-            raise conflict()
+        linked(db, pid, scope, frozen, user)
         count, targets = select_targets(db, pid, scope, docs, frozen)
     signature = digest(
         [user, frozen, scope.model_dump(include=set(MigrationScope.model_fields)), count, targets]
@@ -247,13 +249,17 @@ def start(engine, settings, pid, user, body):
         raise conflict()
     gathered = ledger.gather_many(engine, settings, user_id=user, frozen=frozen, targets=targets)
     with factory.begin() as db:
+        from .synthesis_locks import prepare
+
+        if body.proposal_id:
+            prepare(db, pid, {body.proposal_id})
         if db.get_bind().dialect.name == "sqlite":
             db.connection().exec_driver_sql("BEGIN IMMEDIATE")
         existing = _existing(db, pid, user, body)
         if existing:
             return MigrationReceipt(task_id=existing.task_id)
         reauthorize(db, user_id=user, settings=settings, frozen=frozen)
-        proposal = linked(db, pid, body)
+        proposal = linked(db, pid, body, frozen, user)
         if select_targets(db, pid, body, docs, frozen) != (info.target_documents, targets):
             raise conflict()
         task = Task(
@@ -316,11 +322,15 @@ def exclude(engine, settings, pid, user, rid, key, body):
     signature = digest([key, body.reason, body.expected_version])
 
     def check(db):
-        authorize(db, pid, user)
-        run = db.scalar(select(ledger.Run).filter_by(project_id=pid, run_id=rid).with_for_update())
+        from .synthesis_locks import lock_run
+
+        run = lock_run(db, rid, pid=pid)
         if not run:
             raise ledger.invalid()
         reauthorize(db, user_id=user, settings=settings, frozen=run.frozen)
+        from .synthesis_records import verify_run_origin
+
+        verify_run_origin(db, run, user)
         old = db.scalar(
             select(Operation).filter_by(run_id=rid, user_id=user, key=body.idempotency_key)
         )

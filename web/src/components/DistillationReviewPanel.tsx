@@ -1,4 +1,4 @@
-import { EvidenceChanges } from './EvidenceRelease';
+import { EvidenceChanges, PublishedRevision } from './EvidenceRelease';
 import {AlignmentReview} from './AlignmentReview';
 import {ReviewRegenerate} from './ReviewRegenerate';
 import {ReviewWorkspace,ReviewChoice,useReview,field,type Draft} from './ReviewBatch';
@@ -1006,6 +1006,9 @@ function ProposalReviewPanel({
                   onDenied={denyReview} refresh={()=>void loadDetail(detail.proposal_id)} />}
                 <EvidenceChanges impact={activeView.impact_summary ?? {}} />
                 {!isHistoricalView && <ScenarioDelivery detail={detail} refresh={()=>void loadDetail(detail.proposal_id)} />}
+                {!isHistoricalView && canAlign && detail.status==='approved' && detail.source!=='manual' &&
+                  <PublishedRevision key={[detail.project_id,detail.proposal_id,detail.current_revision,detail.delivery?.current_release].join('/')}
+                    projectId={detail.project_id} proposal={detail.proposal_id} revision={detail.current_revision}/>}
                 {!isHistoricalView && detail.status!=='pending_review' && dirty && <p role="status">存在未保存修改，请核对后再重开。</p>}
                 {older && <div role="alert">
                   <p>服务器修订已变化，已保留旧版人工稿（rev {older.detail.current_revision}）。请核对差异并复制需要保留的内容。</p>

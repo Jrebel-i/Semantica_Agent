@@ -167,20 +167,8 @@ def test_existing_proposal_entries_require_current_revision_and_project_kind(pub
             == 409
         )
         result = client.post(TASKS + "/preview", json=scope)
-        if source in ("manual", "b_zone_alignment"):
-            assert result.status_code == 409
-            continue
-        preview = ok(result)
-        ok(
-            client.post(
-                TASKS,
-                json=scope | dict(preview_digest=preview["preview_digest"], idempotency_key=source),
-            )
-        )
-        duplicate = scope | dict(
-            preview_digest=preview["preview_digest"], idempotency_key=source + "2"
-        )
-        assert client.post(TASKS, json=duplicate).status_code == 409
+        # Changing the source label cannot manufacture an original scan or feedback receipt.
+        assert result.status_code == 409 and not result.json()["data"]
 
 
 def test_reanalysis_is_visible_after_leaving_the_dialog(published):

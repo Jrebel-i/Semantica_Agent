@@ -70,6 +70,9 @@ def context(db, pid, proposal_id, uid, *, reading=False):
     actor = resolve_job_actor(db, user_id=uid, job_id="regeneration")
     for perm in ("distill:manage", "ask:chat"):
         require_permission(actor, perm, project_id=pid)
+    from .synthesis_locks import prepare
+
+    prepare(db, pid, {proposal_id}, preview=reading)
     prior = db.scalar(
         select(DistillationRevision)
         .join(
@@ -81,11 +84,6 @@ def context(db, pid, proposal_id, uid, *, reading=False):
             DistillationRevision.project_id == pid, DistillationRevision.proposal_id == proposal_id
         )
     )
-    if prior:
-        from .synthesis_preview import latest_preview
-
-        if not reading or not latest_preview(db, db.get(DistillationProposal, proposal_id)):
-            verify_documents(db, pid, prior)
     project = project_lock(db, pid, uid, "distill:manage", "ask:chat")
     proposal = db.scalar(
         select(DistillationProposal)
@@ -106,6 +104,10 @@ def context(db, pid, proposal_id, uid, *, reading=False):
     )
     if not revision or revision is not prior:
         raise stale()
+    from .synthesis_preview import latest_preview
+
+    if not reading or not latest_preview(db, proposal):
+        verify_documents(db, pid, revision)
     return project, proposal, revision
 
 

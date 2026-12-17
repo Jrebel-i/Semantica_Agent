@@ -72,16 +72,17 @@ def _actor(request, project_id):
 def _read_run(request, project_id, run_id):
     actor = _actor(request, project_id)
     with create_session_factory(request.app.state.engine).begin() as db:
-        run = db.scalar(
-            select(Run)
-            .where(Run.project_id == project_id, Run.run_id == run_id)
-            .with_for_update(read=True)
-        )
+        from .synthesis_locks import lock_run
+
+        run = lock_run(db, run_id, pid=project_id, read=True)
         if not run or run.frozen.get("project_id") != project_id:
             raise AppError(status_code=404, code="SYNTHESIS_RUN_NOT_FOUND", message="未找到该执行")
         reauthorize(
             db, settings=request.app.state.settings, user_id=actor.user.user_id, frozen=run.frozen
         )
+        from .synthesis_records import verify_run_origin
+
+        verify_run_origin(db, run, actor.user.user_id)
         yield db, run
         # SQLite ignores FOR SHARE. Check the version again after scanning the ledger.
         if db.scalar(select(Run.version).where(Run.run_id == run_id)) != run.version:
@@ -247,6 +248,7 @@ class SynthesisEvidenceItem(BaseModel):
 
 class SynthesisEvidencePage(PaginatedData[SynthesisEvidenceItem]):
     version: int
+    runs: list[SynthesisRunDetail] = []
 
 
 def _item(row, project_id):
@@ -293,16 +295,38 @@ def review_statements(
 
     actor = _actor(request, project_id)
     with create_session_factory(request.app.state.engine).begin() as db:
+        from .synthesis_locks import lock_scope, prepare
+
+        prepare(db, project_id, {proposal_id})
+        lock_scope(db, project_id, {proposal_id}, read=True)
         proposal = db.scalar(
             select(DistillationProposal)
-            .filter_by(project_id=project_id, proposal_id=proposal_id, source="migration")
-            .with_for_update(read=True)
+            .filter_by(project_id=project_id, proposal_id=proposal_id)
+            .execution_options(populate_existing=True)
         )
-        if not proposal or proposal.current_revision != expected_revision:
+        if (
+            not proposal
+            or proposal.current_revision != expected_revision
+            or proposal.source == "manual"
+        ):
             raise _version_changed()
-        runs = current_runs(db, proposal)
+        runs = current_runs(db, proposal, lock=False)
+        if not runs and proposal.source != "migration":
+            return _reply(
+                request,
+                response,
+                SynthesisEvidencePage(
+                    version=expected_revision,
+                    items=[],
+                    page=page,
+                    page_size=page_size,
+                    total=0,
+                    total_pages=0,
+                ),
+            )
         if not runs or any(
-            r.revision != expected_revision
+            r.source != proposal.source
+            or r.revision != expected_revision
             or r.frozen != runs[0].frozen
             or r.frozen.get("project_id") != project_id
             for r in runs
@@ -314,6 +338,16 @@ def review_statements(
             user_id=actor.user.user_id,
             frozen=runs[0].frozen,
         )
+        if proposal.source != "migration":
+            from .regeneration_sources import verify_link
+
+            verify_link(
+                db,
+                proposal,
+                runs[0].frozen,
+                actor.user.user_id,
+                refreshed=bool(runs[0].previous_id),
+            )
         # Identical reruns keep their audit trail. Show one copy per target.
         unique = {r.target: r.run_id for r in sorted(runs, key=lambda r: r.created_at)}
         query = select(Evidence).where(Evidence.run_id.in_(unique.values()))
@@ -323,9 +357,12 @@ def review_statements(
             .offset((page - 1) * page_size)
             .limit(page_size)
         )
+        entries = list(rows)
+        page_ids = {row.run_id for row in entries}
         result = SynthesisEvidencePage(
             version=expected_revision,
-            items=[_item(row, project_id) for row in rows],
+            runs=[run_detail(db, r) for r in runs if r.run_id in page_ids or not total],
+            items=[_item(row, project_id) for row in entries],
             page=page,
             page_size=page_size,
             total=total,

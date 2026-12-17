@@ -22,11 +22,7 @@ from .usecases import (
 
 
 def verify_documents(db, pid, rev):
-    # require_current_evidence reads immutable payloads before taking the
-    # project lock. A second check in this transaction can reuse that proof.
-    key = (db.get_transaction(), pid, rev.revision_id, rev.evidence_sha256)
-    if db.info.get("regeneration_documents") == key:
-        return
+    # Recheck live metadata even when an earlier unlocked pass verified the same bytes.
     verify_review_evidence(rev)
     _require_fresh_zone_a_evidence(
         db,
@@ -36,7 +32,51 @@ def verify_documents(db, pid, rev):
         json.loads(rev.evidence_items_json),
         json.loads(rev.conflicts_json),
     )
-    db.info["regeneration_documents"] = key
+
+
+def verify_link(db, proposal, frozen, user_id, *, provenance_only=False, refreshed=False):
+    """Only the original feedback or scan can authorize a linked synthesis."""
+    from semantica_agent.modules.iam.usecases import resolve_job_actor
+    from semantica_agent.modules.projects.models import Project
+
+    from .alignment import Target, check_alignment
+
+    pid = proposal.project_id
+    project = db.get(Project, pid)
+    rev = db.scalar(
+        select(DistillationRevision).filter_by(
+            project_id=pid, proposal_id=proposal.proposal_id, revision=proposal.current_revision
+        )
+    )
+    if (
+        not rev
+        or proposal.status != "pending_review"
+        or (
+            not provenance_only
+            and any(
+                getattr(rev, k) != frozen[k]
+                for k in ("a_snapshot_ref", "b_snapshot_ref", "base_c_commit")
+            )
+        )
+    ):
+        raise stale()
+    if proposal.source == "b_zone_alignment":
+        if not db.scalar(
+            select(Target).filter_by(project_id=pid, proposal_id=proposal.proposal_id)
+        ):
+            raise stale()
+        if provenance_only:
+            return
+        actor = resolve_job_actor(db, user_id=user_id, job_id="synthesis_evidence")
+        check_alignment(db, project, proposal.proposal_id, actor)
+    elif provenance_only or refreshed:
+        feedback_origin(db, proposal)
+        if refreshed:
+            verify_documents(db, pid, rev)
+    else:
+        feedback, _ = source(db, project, proposal, rev)
+        if feedback.details["frozen"] != frozen:
+            raise stale()
 
 
 def source(db, project, proposal, rev):
@@ -61,29 +101,9 @@ def source(db, project, proposal, rev):
     )
     if any(paths.get(path) != sha for path, sha in bases.items()):
         raise stale()
-    initial = db.scalar(
-        select(DistillationRevision).where(
-            DistillationRevision.project_id == pid,
-            DistillationRevision.proposal_id == proposal.proposal_id,
-            DistillationRevision.revision == 1,
-        )
-    )
-    if not initial:
+    feedback = feedback_origin(db, proposal)
+    if feedback.release_id != current_id(db, pid):
         raise stale()
-    verify_review_evidence(initial)
-    refs = json.loads(initial.evidence_refs_json)
-    if len(refs) != 1 or not refs[0].startswith(PREFIXES[proposal.source]):
-        raise stale()
-    feedback = db.get(Feedback, refs[0])
-    if (
-        not feedback
-        or feedback.project_id != pid
-        or feedback.channel != proposal.source
-        or feedback.details.get("proposal_id") != proposal.proposal_id
-        or feedback.release_id != current_id(db, pid)
-    ):
-        raise stale()
-    check_scan_sources(db, feedback)
     frozen = feedback.details["frozen"]
     current = _resolve_frozen_project_context(db, project)
     build = db.scalar(
@@ -112,3 +132,32 @@ def source(db, project, proposal, rev):
         rev.evidence_sha256,
         disabled,
     )
+
+
+def feedback_origin(db, proposal):
+    pid = proposal.project_id
+    if proposal.source not in PREFIXES:
+        raise stale()
+    initial = db.scalar(
+        select(DistillationRevision).where(
+            DistillationRevision.project_id == pid,
+            DistillationRevision.proposal_id == proposal.proposal_id,
+            DistillationRevision.revision == 1,
+        )
+    )
+    if not initial:
+        raise stale()
+    verify_review_evidence(initial)
+    refs = json.loads(initial.evidence_refs_json)
+    if len(refs) != 1 or not refs[0].startswith(PREFIXES[proposal.source]):
+        raise stale()
+    feedback = db.get(Feedback, refs[0], populate_existing=True)
+    if (
+        not feedback
+        or feedback.project_id != pid
+        or feedback.channel != proposal.source
+        or feedback.details.get("proposal_id") != proposal.proposal_id
+    ):
+        raise stale()
+    check_scan_sources(db, feedback, require_current=False)
+    return feedback

@@ -58,13 +58,7 @@
 
 | 测试 | 失败摘要 | issue |
 | --- | --- | --- |
-| `test_migration_delivery.py::test_delivery[conversation]` | 旧通道准备 `ontology/air.yaml` 被原生路径校验拒绝（基线 `174a7ef`） | [#131](https://github.com/Jrebel-i/Semantica_Agent/issues/131) |
-| `test_migration_delivery.py::test_delivery[coldstart]` | 同上 | [#131](https://github.com/Jrebel-i/Semantica_Agent/issues/131) |
-| `test_migration_delivery.py::test_delivery[correction]` | 同上 | [#131](https://github.com/Jrebel-i/Semantica_Agent/issues/131) |
-| `test_migration_delivery.py::test_delivery[gaps]` | 同上 | [#131](https://github.com/Jrebel-i/Semantica_Agent/issues/131) |
-| `test_migration_delivery.py::test_delivery[b_zone_alignment]` | 同上 | [#131](https://github.com/Jrebel-i/Semantica_Agent/issues/131) |
-| `test_build_incremental.py::test_import_fences_before_dispatch_strict_blocks_then_isolated_release` | 旧夹具 `ontology/air.yaml` 被原生路径校验拒绝（本项与下一项复现于 `7dd3e8f`，见 [#126 验证记录](../deploy/verification/126-withdrawal-disable-propagation.md)） | [#132](https://github.com/Jrebel-i/Semantica_Agent/issues/132) |
-| `test_regeneration.py::test_scope_and_provenance_are_rechecked_before_revealing_a_preview` | 再生成夹具 `proposal_id` 为空，拼接路径触发 `TypeError` | [#131](https://github.com/Jrebel-i/Semantica_Agent/issues/131) |
+| `test_build_incremental.py::test_import_fences_before_dispatch_strict_blocks_then_isolated_release` | 旧夹具 `ontology/air.yaml` 被原生路径校验拒绝（复现于 `7dd3e8f`，见 [#126 验证记录](../deploy/verification/126-withdrawal-disable-propagation.md)） | [#132](https://github.com/Jrebel-i/Semantica_Agent/issues/132) |
 
 ## 从 LESSONS 升级的规则
 

@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pydantic import ValidationError
 
 from semantica_agent.modules.semantics.batch_validator import BatchFileChangeInput
+from semantica_agent.modules.semantics.ledger import bind_concept
 from semantica_agent.modules.semantics.mapping_types import build_assets
 from semantica_agent.modules.semantics.native import PendingMetric
 from semantica_agent.modules.semantics.topics import parse_topic, sha
@@ -91,6 +92,16 @@ def _domain(domain):
     return "d" + digest(domain)[:16]
 
 
+def native_concept(name, ref, label, description):
+    return dict(
+        concept=name,
+        type="ValueType",
+        extends=["String"],
+        description=description,
+        annotations=dict(semantica=dict(schema_version=1, ref=ref, display_name=label)),
+    )
+
+
 class NativePlan:
     def __init__(self, docs, claims, warehouse):
         self.before = docs
@@ -101,6 +112,8 @@ class NativePlan:
         self.unassigned = {}
         self.topics = {}
         self.physical = set()
+        self.draft_concepts = defaultdict(list)
+        self.augmented = set()
         self.names = defaultdict(list)
         self.owners = {}
         for path, doc in self.docs.items():
@@ -239,15 +252,58 @@ class NativePlan:
         if len(candidates) != 1 or len(names) != 1:
             raise ValueError("逻辑字段或映射归属有歧义")
         mapping, logical = candidates[0]
-        ref = concept["annotations"]["semantica"]["ref"]
-        binding = ref.replace("concept:", "binding:", 1)
-        mapping.setdefault("concept_mappings", []).append(
-            dict(concept=concept["concept"], object_mappings=[dict(expression=logical)])
-        )
-        mapping["nonportable_extensions"][0]["data"].setdefault("bindings", []).append(
-            dict(ref=binding, concept_ref=ref, fields=[logical])
-        )
-        self.physical.add(binding)
+        self.physical.add(bind_concept(mapping, concept, logical))
+
+    def include_draft(self, path, doc):
+        # Index uncommitted draft concepts only; drafts are never proof of a published definition.
+        committed = {
+            c["annotations"]["semantica"]["ref"]
+            for c in self.before.get(path, {}).get("ontology", [])
+        }
+        for concept in doc["ontology"]:
+            data = concept["annotations"]["semantica"]
+            if data["ref"] in committed:
+                continue
+            self.draft_concepts[data["display_name"].strip().casefold()].append(
+                (path, doc, data["ref"])
+            )
+
+    def _draft_definition(self, r, concepts):
+        candidates = self.draft_concepts.get(r.target.strip().casefold(), [])
+        if not candidates:
+            return None
+        if len(candidates) != 1 or concepts:
+            raise ValueError("业务分歧 · 人工稿与已发布概念的归属不唯一，请核对定义")
+        path, original, ref = candidates[0]
+        if path in self.docs and path not in self.augmented:
+            base = self.before.get(path)
+            if base is not None:
+                committed = {c["annotations"]["semantica"]["ref"] for c in base.get("ontology", [])}
+                stripped = deepcopy(original)
+                stripped["ontology"] = [
+                    c
+                    for c in stripped.get("ontology", [])
+                    if c["annotations"]["semantica"]["ref"] in committed
+                ]
+                if stripped != base or self.docs[path] != base:
+                    raise ValueError(f"{path} 与人工稿存在差异，请核对文件后重新分析")
+            self.docs[path] = deepcopy(original)
+        owner = self.docs.setdefault(path, deepcopy(original))
+        (concept,) = [c for c in owner["ontology"] if c["annotations"]["semantica"]["ref"] == ref]
+        if (
+            r.statement_type != "definition"
+            or concept["description"].strip() != r.assertion.strip()
+            or concept["type"] != "ValueType"
+            or concept.get("extends") != ["String"]
+        ):
+            raise ValueError("业务分歧 · 人工稿与跨篇定义不一致，请核对原文后重新分析")
+        if r.business_domain in self.topics:
+            refs = concept["annotations"]["semantica"].setdefault("knowledge_refs", [])
+            for link in self.topics[r.business_domain]:
+                if link not in refs:
+                    refs.append(deepcopy(link))
+        self.augmented.add(path)
+        return owner, ref
 
     def business(self, claim):
         r = claim.statement
@@ -258,6 +314,9 @@ class NativePlan:
         concepts = self.matches(r, {"concept"})
         if len(concepts) > 1:
             return claim.conflict(concepts)
+        draft = self._draft_definition(r, concepts)
+        if draft:
+            owner, concept_ref = draft
         if concepts:
             concept_ref = concepts[0].ref
         entry = dict(
@@ -305,20 +364,23 @@ class NativePlan:
         if not any(c["annotations"]["semantica"]["ref"] == concept_ref for c in owner["ontology"]):
             if r.statement_type != "definition":
                 raise ValueError("业务例外不能仅写入专题，须核对概念与执行口径")
-            data = dict(schema_version=1, ref=concept_ref, display_name=r.target)
+            concept = native_concept("C" + key, concept_ref, r.target, r.assertion)
             if domain in self.topics:
-                data["knowledge_refs"] = deepcopy(self.topics[domain])
-            owner["ontology"].append(
-                dict(
-                    concept="C" + key,
-                    type="ValueType",
-                    extends=["String"],
-                    description=r.assertion,
-                    annotations=dict(semantica=data),
+                concept["annotations"]["semantica"]["knowledge_refs"] = deepcopy(
+                    self.topics[domain]
                 )
-            )
+            owner["ontology"].append(concept)
             self.mapping(r, owner, owner["ontology"][-1])
-        _extension(owner).setdefault("rules", []).append(entry)
+        rules = _extension(owner).setdefault("rules", [])
+        if draft:
+            matching = [
+                rule for rule in rules if rule["display_name"].casefold() == r.target.casefold()
+            ]
+            if matching:
+                if len(matching) != 1 or rule_identity(matching[0]) != rule_identity(entry):
+                    raise ValueError("业务分歧 · 人工稿规则与跨篇口径不一致，请核对原文")
+                return claim.route("rule", matching[0]["ref"], "沿用同一草稿的概念和规则")
+        rules.append(entry)
         claim.route("rule", entry["ref"], "本体概念与结构化业务规则，保留条件及例外")
 
     def dependencies(self, rule, metrics):

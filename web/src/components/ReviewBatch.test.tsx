@@ -17,12 +17,49 @@ function reply(data:unknown,status=200){
   return new Response(JSON.stringify({code:status===200?'OK':'ERROR',data,message:'test',request_id:'r'}),{status});
 }
 function start(handler:(path:string,body:unknown)=>Response|Promise<Response>,channel='review',props={}){
-  vi.stubGlobal('fetch',vi.fn(async(path:string,init?:RequestInit)=>handler(path.slice(root.length),init?.body?JSON.parse(String(init.body)):null)));
+  vi.stubGlobal('fetch',vi.fn(async(path:string,init?:RequestInit)=>handler(path.startsWith(root)?path.slice(root.length):path,init?.body?JSON.parse(String(init.body)):null)));
   const view=(subView:string)=><DistillationReviewPanel project={project} subView={subView} canRetryFeedback {...props}/>;
   const app=render(view(channel));
   return {user:userEvent.setup(),visit:(subView:string)=>app.rerender(view(subView))};
 }
 afterEach(()=>{vi.unstubAllGlobals();});
+
+it.each(['correction','gaps','conversation','coldstart','b_zone_alignment','migration'])('从 %s 的审校稿按修订读取预算、分流与续扫进度',async source=>{
+  const row=proposal('linked',source,2);
+  const {user}=start(path=>{
+    if(path.startsWith('items?')) return reply({items:[row],total:1});
+    if(path==='items/linked') return reply(row);
+    if(path==='synthesis-reviews/linked?expected_revision=2&page=1') return reply({version:2,page:1,total:1,total_pages:1,
+      runs:[{project_id:'dw',source,proposal_id:'linked',revision:2,release_id:'r1',version:4,synthesis_run_id:'run1',target:'订单',phase:'blocked',blocker:'第七批待续扫',
+        coverage:{denominator:7,merged:0,verified:6,required_statements:7,routed_statements:1,by_status:{PENDING:1}},
+        usage:{batches:6,input_tokens:120,input_limit:500,output_tokens:50,output_limit:200}}],
+      items:[{fingerprint:'f',anchor:{doc_id:'流程',version_id:'v1',start_line:1,end_line:2},status:'MERGED',rules:[{fingerprint:'s',destination:'skip',reason:'签名页无业务内容'}]}]});
+    return reply(null);
+  },'review',{canAlign:true});
+  await user.click(await screen.findByRole('button',{name:'核对迁移去向与出处'}));
+  expect(await screen.findByText('签名页无业务内容')).toBeVisible();
+  expect(screen.getByText(/已用 6 批.*120\/500/)).toBeVisible();
+  expect(screen.getByText(/技术阻断.*第七批待续扫/)).toBeVisible();
+  expect(screen.getByText(/核实 6.*未读 1/)).toBeVisible();
+});
+
+it('获批后只展示当前发布中对应提案及修订的证据',async()=>{
+  const row={...proposal('linked','gaps',3),status:'approved'};
+  const {user}=start(path=>{
+    if(path.startsWith('items?')) return reply({items:[row],total:1});
+    if(path==='items/linked') return reply(row);
+    if(path==='/api/v1/knowledge/dw/zone-c/published') return reply({release_id:'release42',evidence_sha256:'digest',evidence_manifest:[
+      {proposal_id:'linked',revision:3,entity_ref:'metric:air__gmv'},
+      {proposal_id:'linked',revision:2,entity_ref:'旧修订'},
+      {proposal_id:'other',revision:3,entity_ref:'其他提案'},
+    ]});
+    return reply(null);
+  },'review',{canAlign:true});
+  await user.click(await screen.findByText('核对当前发布与获批修订'));
+  expect(await screen.findByText(/发布 release42/)).toBeVisible();
+  expect(screen.getByText(/metric:air__gmv.*linked rev 3/)).toBeVisible();
+  expect(screen.queryByText(/旧修订|其他提案/)).toBeNull();
+});
 
 it('batch approves reviewed snapshots across pages, retaining the conflicting revision and comment',async()=>{
   const writes:unknown[]=[];
@@ -329,7 +366,8 @@ it('reads the frozen file in both modes for a historical revision with the same 
 });
 
 it.each(['correction','conversation','coldstart','gaps','b_zone_alignment'])('跨篇归并沿用 %s 的人工稿修订，预览不落稿',async source=>{
-  const item=proposal('a',source,3);
+  const item={...proposal('a',source,3),pending_items:[{item_id:'pending',description:'确认范围',status:'UNRESOLVED'}],
+    conflicts:[{conflict_id:'c',status:'open',side_a:{source_ref:'a',claim:'包含'},side_b:{source_ref:'b',claim:'排除'}}]};
   const writes:unknown[]=[];
   const {user}=start((path,body)=>{
     if(path.startsWith('items?')) return reply({items:[item],total:1});
@@ -351,6 +389,7 @@ it.each(['correction','conversation','coldstart','gaps','b_zone_alignment'])('�
   await user.keyboard('{Escape}');
   expect(await screen.findByText('name: 归并结果')).toBeVisible();
   expect(screen.getByText(/doc2.*v2.*2–4/)).toBeVisible();
+  expect(screen.getByText('冲突 1 · 待核实 1')).toBeVisible();
   expect(screen.getByTestId('detail-current-revision')).toHaveTextContent('rev 3');
 });
 it('跨篇依据未完成时，单条和批量批准均不可用',async()=>{

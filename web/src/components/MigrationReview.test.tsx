@@ -18,6 +18,27 @@ it.each([['topic','专题段落'],['rule','业务规则'],['metric','正式指�
   expect(screen.getByText('逐项核实')).toBeVisible();
 });
 
+it.each([
+  ['ontology/air.ontology.yaml 与人工稿存在差异，请核对文件后重新分析','先核对人工稿与候选文件的差异'],
+  ['业务分歧 · 双方口径不一致','先核对双方出处和适用范围'],
+  ['已达到本次六批额度，仍有证据待续扫','核对剩余出处和可用额度后继续原任务'],
+])('按阻断原因给出操作并直接进入该执行 %s',async(blocker,hint)=>{
+  const user=userEvent.setup();
+  const run={project_id:'dw',proposal_id:'p',revision:3,target:'订单',phase:'blocked',blocker,
+    synthesis_run_id:'run-42',version:5,available_actions:['resume','reanalyze'],usage:{},
+    coverage:{denominator:2,by_status:{PENDING:1}}};
+  const fetch=vi.fn(async(path:string)=>new Response(JSON.stringify({code:'OK',request_id:'test',message:'',
+    data:path.endsWith('runs/run-42')?run:{items:[],page:1,total:0,total_pages:0,version:3,runs:[run]}})));
+  vi.stubGlobal('fetch',fetch);
+  render(<MigrationReview access={{projectId:'dw',onDenied:vi.fn()}} proposal="p" revision={3}/>);
+  await user.click(screen.getByRole('button',{name:'核对迁移去向与出处'}));
+  expect(await screen.findByText(new RegExp(hint))).toBeVisible();
+  if(!blocker.includes('续扫')) expect(screen.queryByText(/核对剩余出处和可用额度/)).toBeNull();
+  await user.click(screen.getByRole('button',{name:'查看订单的执行详情'}));
+  expect(await screen.findByRole('button',{name:'刷新执行'})).toBeVisible();
+  expect(fetch).toHaveBeenCalledWith(expect.stringContaining('/dw/synthesis-runs/run-42'),expect.anything());
+});
+
 it('按修订读取两处原文与已发布口径，切换后清除上一修订',async()=>{
   const user=userEvent.setup();
   const items=['指标字典','结算政策'].map((doc,i)=>{

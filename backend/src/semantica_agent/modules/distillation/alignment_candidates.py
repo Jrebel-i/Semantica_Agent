@@ -9,7 +9,12 @@ from dataclasses import dataclass
 from sqlalchemy import select
 
 from semantica_agent.modules.semantics.dependencies import impact_refs, index_dependencies
-from semantica_agent.modules.semantics.ledger import _current_files, _review_baselines, remap_field
+from semantica_agent.modules.semantics.ledger import (
+    _current_files,
+    _review_baselines,
+    bind_concept,
+    remap_field,
+)
 from semantica_agent.modules.semantics.mapping_types import build_assets
 from semantica_agent.modules.semantics.physical import _TYPES
 from semantica_agent.modules.semantics.validator import load_zone_c
@@ -42,7 +47,7 @@ class MappingEdit:
     def materialize(self):
         doc = deepcopy(self.document)
         if self.binding:
-            doc.setdefault("concept_mappings", []).append(self.binding)
+            bind_concept(doc, self.binding, f"{self.dataset.split('.', 1)[1]}.{self.field}")
         else:
             remap_field(doc, self.dataset, self.field, self.replacement)
         return FileChangeInput(file_path=self.path, structured_doc=doc)
@@ -280,24 +285,24 @@ def _terms(view, docs, assets, columns):
             key = matches[0]
             field = fields[key][0]
             kind = columns[key]["data_type"].lower().split("(")[0].strip()
+            model = field.dataset.split(".", 1)[0]
+            mappings = [
+                (path, doc)
+                for path, doc in docs.items()
+                if path.startswith("mappings/")
+                and doc["ontology_ref"]["name"] == concept.payload["ontology"]
+                and doc["semantic_model_ref"]["name"] == model
+            ]
             if (
-                concept.payload["concept_type"] == "ValueType"
-                and kind in _TYPES.get(concept.payload.get("extends"), set())
+                len(mappings) == 1
+                and concept.payload["type"] == "ValueType"
+                and kind in _TYPES.get(concept.payload["extends"][0], set())
                 and view["evidence"].get(field.ref, {}).get("sql_eligible")
                 and view["evidence"].get("dataset:" + field.dataset, {}).get("sql_eligible")
             ):
-                binding = dict(
-                    ref="binding:review__b" + digest(field.dataset, concept.ref)[:20],
-                    concept_ref=concept.ref,
-                    dataset=field.dataset,
-                    field=field.field,
-                )
+                path, document = mappings[0]
                 patch = MappingEdit(
-                    field.file_path,
-                    docs[field.file_path],
-                    field.dataset,
-                    field.field,
-                    binding=binding,
+                    path, document, field.dataset, field.field, binding=concept.payload
                 )
                 pair = FieldPairInput(
                     old_field=concept.ref,

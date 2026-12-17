@@ -345,12 +345,12 @@ def gap(db, context, args):
     )
 
 
-def check_scan_sources(db, row):
+def check_scan_sources(db, row, *, require_current=True):
     if row.channel not in {"conversation", "coldstart"}:
         return
     from semantica_agent.modules.builds.usecases import current_id
 
-    if current_id(db, row.project_id) != row.release_id:
+    if require_current and current_id(db, row.project_id) != row.release_id:
         raise invalid()
     if row.channel == "conversation":
         from .conversations import still_valid
@@ -359,7 +359,14 @@ def check_scan_sources(db, row):
             select(Mention.user_id, Mention.source_ref).where(Mention.item_id == row.item_id)
         ).all()
         if not refs or not all(
-            still_valid(db, uid=uid, pid=row.project_id, release_id=row.release_id, source_ref=ref)
+            still_valid(
+                db,
+                uid=uid,
+                pid=row.project_id,
+                release_id=row.release_id,
+                source_ref=ref,
+                require_current=require_current,
+            )
             for uid, ref in refs
         ):
             raise invalid()

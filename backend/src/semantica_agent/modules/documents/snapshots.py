@@ -268,6 +268,32 @@ def _stale():
     )
 
 
+def preload_evidence(session, project_id, doc_ids):
+    """Read immutable bytes before acquiring any row locks. Never reuse across transactions."""
+    active = _active(session, project_id) if doc_ids else []
+    cache = {}
+    try:
+        for doc, version, digest in active:
+            if doc in doc_ids:
+                cache[doc, version, digest] = verified_payload(
+                    session, project_id, doc, version, digest
+                )
+    except AppError as exc:
+        raise _stale() from exc
+    session.info["review_payloads"] = (session.get_transaction(), project_id, cache)
+
+
+def prepared_payload(session, project_id, doc_id, version_id, digest):
+    proof = session.info.get("review_payloads")
+    if proof and proof[0] is session.get_transaction() and proof[1] == project_id:
+        try:
+            return proof[2][doc_id, version_id, digest]
+        except KeyError:
+            # A new delivery or a different citation must be checked outside the locks.
+            raise _stale() from None
+    return verified_payload(session, project_id, doc_id, version_id, digest)
+
+
 def require_current_evidence(
     session: Session, project_id: str, snapshot_ref: str | None, doc_ids: set[str]
 ) -> dict[str, str]:
@@ -283,11 +309,13 @@ def require_current_evidence(
     active = [tuple(row) for row in _active(session, project_id) if row.doc_id in doc_ids]
     try:
         for doc_id, version_id, digest in active:
-            verified_payload(session, project_id, doc_id, version_id, digest)
+            prepared_payload(session, project_id, doc_id, version_id, digest)
     except AppError as exc:
         raise _stale() from exc
-    # Shared storage I/O finishes before serializing with confirmation and withdrawal.
-    session.get(Project, project_id, with_for_update=True)
+    # Prepared callers already serialize on the project. Avoid a lock upgrade after a run lock.
+    proof = session.info.get("review_payloads")
+    if not proof or proof[:2] != (session.get_transaction(), project_id):
+        session.get(Project, project_id, with_for_update=True)
     changed = session.scalar(
         select(ZoneASnapshotEvent.event_id)
         .where(

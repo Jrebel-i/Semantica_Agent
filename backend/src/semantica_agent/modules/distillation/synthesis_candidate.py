@@ -30,7 +30,8 @@ def validate_candidate(
     expected_version, project_id = run.version, run.project_id
     # Production sessions disable autoflush. Refreshing first could erase a pending blocker.
     db.flush()
-    live = db.get(Run, run.run_id, with_for_update=True, populate_existing=True)
+    locked = db.info.get("synthesis_locked") == (db.get_transaction(), run.run_id)
+    live = db.get(Run, run.run_id, with_for_update=not locked, populate_existing=True)
     if (
         not live
         or live.version != expected_version

@@ -125,7 +125,7 @@ S17.5 的证据事件与固定发布回读见下文。
 
 - S04 生成和核验按 `statement_type` 区分 `process`、`definition`、`formula`、`exception` / `boundary`、`reference`、`skip`，明确的场景成员关系用 `scenario`。S16 对说明类只核对原文、范围和类别。否定、条件、公式不能借跳过或仅引用消失。确认跳过须有已确认来源和两阶段一致结果，无需生成资产。
 - `GET /distillation/{project_id}/synthesis-runs/{synthesis_run_id}` 和任务执行列表的 `coverage` 新增 `required_statements`、`routed_statements` 与 `destinations`。原分母和核实率按出处统计。一处多条陈述分别计数，同一条陈述在不同原文出现时保留每处依据。
-- 原 `GET .../synthesis-runs/{synthesis_run_id}/evidence` 和新增 `GET /distillation/{project_id}/synthesis-reviews/{proposal_id}?expected_revision=1&page=1&page_size=20` 均返回 `SynthesisEvidencePage`。前者按执行版本读取，后者只查当前迁移修订，`version` 为修订号，过期返回 409。需要当前项目 `distill:manage`、`knowledge:assets`、`ask:chat` 和冻结来源授权，响应 `no-store`。未成稿的分歧在执行证据中核对。
+- 原 `GET .../synthesis-runs/{synthesis_run_id}/evidence` 和新增 `GET /distillation/{project_id}/synthesis-reviews/{proposal_id}?expected_revision=1&page=1&page_size=20` 均返回 `SynthesisEvidencePage`。前者按执行版本读取，后者只查当前审校修订，`version` 为修订号，过期返回 409。需要当前项目 `distill:manage`、`knowledge:assets`、`ask:chat` 和冻结来源授权，响应 `no-store`。未成稿的分歧在执行证据中核对。
 - `rules[]` 保留指纹、状态和理由，增加 `destination`、`target_ref`、`paragraph`、`proposal_id`、`scope`、`effective_from`、`effective_to`、`conflict_quote` 与 `alternatives[]`。仅业务分歧返回冲突陈述，双方按 `anchor` 追溯。已发布对照项含 `ref`、`path`、`definition`。缺证、格式、调用或预算失败不作为双方口径。`process`、`metric_candidate` 为归并中间状态。终态包括 `topic`、`rule`、`concept`、`scenario`、`metric`、`pending_metrics`、`unassigned`、`reuse`、`reference`、`skip`，`conflict` 需审校。待归属提案单独保存，沿用 S17.3，待绑定标明不能取数。
 - `coverage.recovery` 为可空的恢复提示。历史迁移 `MERGED` 链接缺少去向、应有的目标标识或结构化语义摘要时，`blocked=true`，执行详情 `blocker` 同步提示。审批返回 HTTP 409 和 `SYNTHESIS_REANALYSIS_REQUIRED`。按执行版本调用 `reanalyze` 后，需在原提案显式采纳新预览。原生候选无法恢复或其他目标的冻结发布已变时，重新发起完整迁移。旧记录不自动补造去向。
 - 同一术语、同一物理位置的陈述按规范化摘要及出现次数核对，顺序不影响结果。否定、条件、例外和生效限定不可归为背景或跳过。有效期按闭区间比较，不交叠的同名口径可分别登记。匹配规则和场景时采用业务内容及成员集合，复用人工标识。正式指标核对表达式、单位、适用范围、过滤及变体，不能证明绑定的 SQL 公式留在执行阻断项，不写进待绑定条目。
@@ -340,7 +340,7 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 | GET | `/distillation/{project_id}/synthesis-tasks/{task_id}/references` | 同上，仅执行 ID 和版本 |
 | POST | `/distillation/{project_id}/synthesis-runs/{synthesis_run_id}/evidence/{fingerprint}/exclude` | 同上，版本、单条理由与幂等键必填 |
 | GET | `/distillation/{project_id}/synthesis-runs/{synthesis_run_id}/evidence` | 同上 |
-| GET | `/distillation/{project_id}/synthesis-reviews/{proposal_id}` | 同上，必填 `expected_revision`，按页核对当前迁移修订的陈述去向 |
+| GET | `/distillation/{project_id}/synthesis-reviews/{proposal_id}` | 同上，必填 `expected_revision`，按页核对当前审校修订的陈述去向和执行预算 |
 | POST | `/distillation/{project_id}/synthesis-runs/{synthesis_run_id}/{pause,resume,reanalyze,cancel}` | 同上，执行版本与幂等键必填 |
 | GET | `/distillation/{project_id}/{channel}/items` | `distill:manage` |
 | GET | `/distillation/{project_id}/{channel}/items/{item_id}` | `distill:manage` |
@@ -369,6 +369,16 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 [跨文件取证与多文件审校](../../init/cross_file_knowledge_and_distillation_design.md)由 S04 提供原文锚点，S11 维护不可变修订与裁决，S06 做整批校验和 Git 写入，S07 固定发布内的依赖，S08 按发布检索。#77、#62 同步核对保存和批准的并发字段、证据与冲突详情、前端类型和错误响应。内部工具与提及索引不改变 §3 的 MCP 输入输出。
 
 #106 保留审批时的 `base_c_commit`，提交记录中的 `parent_commit_sha` 表示实际父提交。项目 HEAD 前移时，仅在逐路径基准、依赖及反向影响、必要证据与物理快照均可复核且未变时允许提交。发生冲突返回 409，保留原修订。旧版未提交的审批缺少依赖摘要，需保存新修订并重新审校。旧版已经写入 Git 的中断提交仍可在原父提交、签审摘要与完整文件树一致时补记。
+
+### S17.12 治理入口跨篇审校 · #131
+
+纠错、知识缺口、对话演化、脱敏历史 SQL 冷启动和 B-C 对齐沿用原入口创建待审稿。审校人在「跨篇归并」提交 `mode=selected`、`target`、`proposal_id` 和 `expected_revision`，先预览范围，再携带 `preview_digest` 和 `idempotency_key` 发起。服务端按初始反馈或对齐扫描记录核对来源、当前修订和冻结发布。重复请求返回原任务，已关联提案换键重复发起返回 409。继续原任务沿用检查点和额度，重新分析创建独立执行。
+
+- `SynthesisEvidencePage.runs[]` 返回本页出处所属的 `SynthesisRunDetail`，包括来源、冻结发布、执行版本、覆盖、用量、阻断和可用操作。没有出处的执行仍可核对其阻断。按执行读取 `/evidence` 时该数组为空。按提案读取 `synthesis-reviews` 时，未关联的治理稿返回空页。手工稿、修订不符或来源失效拒绝读取。执行和审校详情都要求当前项目三项权限与冻结来源授权。
+- 五个入口共用主动迁移的双阶段取证和原生候选规划。原稿与新候选的同文件差异阻止自动拼接。通过 `GET /items/{proposal_id}/re-reason` 查看预览，显式 `PATCH /items/{proposal_id}/draft` 传 `preview_id` 和 `expected_revision` 才产生新修订。保留未决冲突与待核实项。批准前复核整树、逐条去向和证据，未采纳、缺证或语义不符时拒绝批准。
+- 原生反馈稿的同名概念仅在定义、值类型及归属均可核实时沿用原概念与本体，关联规则引用同一 `ref`。同名异义、归属不唯一或同文件改动冲突时保留人工稿并阻断。保存无关修改后，已完成且未采纳的预览从已核验台账重新生成，旧预览不可采纳。预览未提供冲突或待核实项时继承本次审校稿中的相应列表。
+- `resume` 仍校验原冻结发布。`reanalyze` 校验原提案与反馈或扫描的真实关联、待审状态及当前权限，再冻结并复核最新发布。仅在父执行的项目、提案、目标、来源、冻结发布、输入锚点、模型配置、提示词、Schema、请求摘要和结果校验均一致时复用成功批次。原费用留在父执行。过期预览和旧发布依据仍不能采纳或批准。
+- 获批并发布后从 `GET /knowledge/{project_id}/zone-c/published` 的 `evidence_manifest[]` 按 `proposal_id` 和 `revision` 核对当前可见资产。十项 MCP 工具不变，A/B 只读，后台模型调用仅用平台凭据。
 
 ### [S16](16-scalable-knowledge-synthesis.md) · 主动迁移与续扫
 

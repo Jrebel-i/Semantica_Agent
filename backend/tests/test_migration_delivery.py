@@ -4,6 +4,8 @@ import json
 from datetime import UTC, datetime
 
 import pytest
+from native_adp_helpers import MAPPING, MODEL, ONTOLOGY, commit_adp, native_files
+from native_governance_helpers import prepare_warehouse
 from sqlalchemy import select
 from test_agent_runners_and_probes import (
     DIGEST_PI_V1,
@@ -14,7 +16,6 @@ from test_agent_runners_and_probes import (
 )
 from test_build_diff import ISSUES, _next
 from test_build_incremental import execute
-from test_build_sources import prepare_warehouse
 from test_chat_runs import BODY, Pi, events
 from test_chat_sessions import API, KB, data
 from test_distillation_scans import window
@@ -28,7 +29,7 @@ from test_retrieval import search
 from test_semantic_pipeline import Local
 from test_synthesis_tasks import ok
 from test_zone_b_publication import warehouse as warehouse
-from test_zone_c_git_commit import _air_docs, _git_count
+from test_zone_c_git_commit import _git_count
 
 from semantica_agent.modules.builds.events import drain
 from semantica_agent.modules.distillation.feedback import Feedback
@@ -61,7 +62,7 @@ class DocumentModel(_FakeDualModelClient):
         return result
 
 
-def baseline(warehouse, source):
+def baseline(warehouse, source, *, extra_sources=0):
     client = warehouse[0]
     state = client.app.state
     state.zone_a_migration_client = DocumentModel()
@@ -78,7 +79,7 @@ def baseline(warehouse, source):
             ),
         )
     )
-    for filename in ("sales.md", "orders.md"):
+    for filename in ("sales.md", "orders.md", *(f"other{i}.md" for i in range(extra_sources))):
         confirm(
             client,
             state.settings,
@@ -87,7 +88,7 @@ def baseline(warehouse, source):
             ),
         )
     if source == "migration":
-        from native_adp_helpers import commit_adp, native_files, prepare
+        from native_adp_helpers import prepare
 
         prepare(warehouse)
         commit_adp(client, native_files())
@@ -124,33 +125,51 @@ def blocked(client, path):
     assert not batch["items"][0]["ok"] and batch["items"][0]["code"] == "SYNTHESIS_UNRESOLVED"
 
 
-def changes():
-    docs = _air_docs()
+def changes(client, item):
+    from sqlalchemy.orm import Session
+
+    from semantica_agent.modules.semantics.models import ZoneCFile
+
+    with Session(client.app.state.engine) as db:
+        docs = dict(
+            db.execute(
+                select(ZoneCFile.file_path, ZoneCFile.yaml_content).filter_by(project_id="proj_dw")
+            ).all()
+        )
+    for f in item["files"]:
+        if f["file_path"] == MAPPING:
+            docs[MAPPING] = f["yaml_content"]
     return [
         dict(
-            file_path=path,
+            file_path=MODEL,
             operation="update",
-            yaml_content=text.replace("两位大写字母或数字编码", "两位大写IATA航司代码")
-            .replace("os_type = 'android'", "os_type = 'android' AND net_amount IS NOT NULL")
-            .replace("按票面销售扣减退票金额", "按实收票款扣减退票与税费"),
-        )
-        for path, text in docs.items()
+            yaml_content=docs[MODEL].replace(
+                "汇总符合统计范围的订单支付金额", "汇总已核实的订单支付金额"
+            ),
+        ),
+        dict(
+            file_path=MAPPING,
+            operation="update",
+            yaml_content=docs[MAPPING] + "\ndescription: 已核实订单编号绑定\n",
+        ),
     ]
 
 
-def synthesize(warehouse, prior):
+def synthesize(warehouse, prior, *, adopt=True, original=False):
     client, _, factory, _ = warehouse
     state = client.app.state
     scope = dict(mode="selected", target="有效订单")
     if prior:
         scope.update(proposal_id=prior["proposal_id"], expected_revision=prior["current_revision"])
     preview = ok(client.post(TASKS + "/preview", json=scope))
-    task = ok(
-        client.post(
-            TASKS,
-            json=dict(scope, preview_digest=preview["preview_digest"], idempotency_key="delivery"),
+    request = dict(scope, preview_digest=preview["preview_digest"], idempotency_key="delivery")
+    task = ok(client.post(TASKS, json=request))
+    assert ok(client.post(TASKS, json=request)) == task
+    if prior:
+        duplicate = client.post(TASKS, json=dict(request, idempotency_key="second"))
+        assert (
+            duplicate.status_code == 409 and duplicate.json()["code"] == "SYNTHESIS_ALREADY_LINKED"
         )
-    )
     (run,) = ok(client.get(TASKS + "/" + task["task_id"]))["items"]
     assert run["phase"] == "queued" and run["coverage"]["denominator"] == 2
     if prior:
@@ -166,16 +185,22 @@ def synthesize(warehouse, prior):
         job=claim_job(state.engine, job),
     )
     assert result.phase == "merged", result.blocker
+    assert ok(client.post(TASKS, json=request)) == task
+    with factory() as db:
+        assert db.scalars(select(BackgroundJob.job_id).filter_by(kind="synthesis")).all() == [job]
     path = ROOT + "/items/" + result.proposal_id
     item = ok(client.get(path))
     if prior:
         assert item["files"] == prior["files"]
         blocked(client, path)
         proposal = ok(client.get(path + "/re-reason"))
+        if original:
+            return proposal, run, task
+        assert {f["file_path"] for f in proposal["draft"]["files"]} == {ONTOLOGY, MODEL, MAPPING}
+        if not adopt:
+            return proposal, run, task
         payload = dict(preview_id=proposal["preview_id"])
     else:
-        from native_adp_helpers import native_files
-
         (first,) = item["files"]
         assert first["file_path"].endswith(".ontology.yaml")
         updated = []
@@ -222,7 +247,7 @@ def correction(client):
     )
 
 
-def scanned(warehouse, source, monkeypatch):
+def scanned(warehouse, source, monkeypatch, *, unedited=False):
     client, _, factory, _ = warehouse
     claim = ORDER_CLAIM
     if source in ("conversation", "correction"):
@@ -269,6 +294,8 @@ def scanned(warehouse, source, monkeypatch):
     execute(client, job)
     (entry,) = ok(client.get(ROOT + "/" + source + "/items"))["items"]
     assert entry["proposal_id"], entry
+    if unedited:
+        return ok(client.get(ROOT + "/items/" + entry["proposal_id"]))
     return review_files(client, entry)
 
 
@@ -284,7 +311,7 @@ def review_files(client, entry):
                     dict(p, status="RESOLVED", resolution_note="已核对冻结表列与订单口径")
                     for p in item["pending_items"]
                 ],
-                files=changes(),
+                files=changes(client, item),
             ),
         )
     )
@@ -308,11 +335,32 @@ def test_delivery(warehouse, source, monkeypatch):
     item = synthesize(warehouse, prior)
     assert item["source"] == source and item["file_count"] == 3
     assert not item["synthesis_blocked"]
-    model_dir = "semantic_models" if source == "migration" else "semantic"
-    assert {p.split("/")[0] for p in item["file_paths"]} == {"ontology", "mappings", model_dir}
+    assert set(item["file_paths"]) == {ONTOLOGY, MODEL, MAPPING}
+    assert ok(client.get("/api/v1/builds/proj_dw/jobs"))["current"]["release_id"] == release
+    review_url = ROOT + "/synthesis-reviews/" + item["proposal_id"]
+    response = client.get(review_url, params=dict(expected_revision=item["current_revision"]))
+    page = ok(response)
+    assert response.headers["cache-control"] == "no-store"
+    (execution,) = page["runs"]
+    assert execution["source"] == source and execution["usage"]["batches"] > 0
+    assert (
+        execution["coverage"]["routed_statements"]
+        == execution["coverage"]["required_statements"]
+        > 0
+    )
+    assert execution["revision"] == item["current_revision"]
+    assert len(page["items"]) == 2 and all(
+        link["destination"] == "rule" for e in page["items"] for link in e["rules"]
+    )
+    assert (
+        client.get(
+            review_url, params=dict(expected_revision=item["current_revision"] - 1)
+        ).status_code
+        == 409
+    )
     if prior:
         assert item["proposal_id"] == prior["proposal_id"]
-        assert item["files"] == prior["files"]
+        assert all(f in item["files"] for f in prior["files"])
     assert item["current_revision"] == (prior["current_revision"] + 1 if prior else 2)
     assert len({a["doc_id"] for a in item["evidence_items"] if a.get("doc_id")}) == 2
     path = ROOT + "/items/" + item["proposal_id"]
@@ -322,6 +370,32 @@ def test_delivery(warehouse, source, monkeypatch):
         database_url=settings.database_url,
     )
     before = _git_count(repo)
+    if source in {"conversation", "gaps", "correction"}:
+        assert item["conflicts"] == prior["conflicts"] and item["conflicts"]
+        denied = client.post(path + "/decide", json=decision(item))
+        assert denied.status_code == 409 and denied.json()["code"] == "DISTILL_CONFLICT_UNRESOLVED"
+        assert all(c["side_a"]["doc_id"] and c["side_b"]["doc_id"] for c in item["conflicts"])
+        item = ok(
+            client.patch(
+                path + "/draft",
+                json=dict(
+                    expected_revision=item["current_revision"],
+                    conflicts=[
+                        dict(
+                            c,
+                            status="resolved",
+                            resolution_rationale="已逐行核对，两篇均要求已出票并排除测试单",
+                        )
+                        for c in item["conflicts"]
+                    ],
+                ),
+            )
+        )
+    stale = client.patch(
+        path + "/draft",
+        json=dict(expected_revision=item["current_revision"] - 1, summary="并发编辑"),
+    )
+    assert stale.status_code == 409 and ok(client.get(path))["files"] == item["files"]
     approved = ok(client.post(path + "/decide", json=decision(item)))
     assert approved["commit_status"] == "queued" and _git_count(repo) == before
     result = ok(
@@ -347,10 +421,56 @@ def test_delivery(warehouse, source, monkeypatch):
     retrieved = search(
         client,
         "/api/v1/retrieval/proj_dw/debug-search",
-        query="metric:air__gmv" if source == "migration" else "metric:air__net_sales_amt",
+        query="metric:air__gmv",
         channels=["c_graph", "lexical"],
         zones=["C"],
     )
     assert retrieved["release_id"] == current["release_id"]
-    expected = "汇总已核实的订单支付金额" if source == "migration" else "按实收票款扣减退票与税费"
+    published = ok(
+        client.get(
+            "/api/v1/knowledge/proj_dw/zone-c/published",
+            params=dict(release_id=current["release_id"]),
+        )
+    )
+    assert any(
+        e["proposal_id"] == item["proposal_id"]
+        and e["revision"] == item["current_revision"]
+        and e["entity_ref"] == "metric:air__gmv"
+        for e in published["evidence_manifest"]
+    )
+    same_question = search(
+        client,
+        "/api/v1/retrieval/proj_dw/debug-search",
+        query="有效订单",
+        channels=["c_graph", "lexical"],
+        zones=["C"],
+    )
+    assert same_question["release_id"] == current["release_id"]
+    rule_refs = {link["target_ref"] for e in page["items"] for link in e["rules"]}
+    assert rule_refs and rule_refs <= {hit["ref"] for hit in same_question["hits"]}, same_question[
+        "hits"
+    ][:2]
+    for ref in rule_refs:
+        hit = next(h for h in same_question["hits"] if h["ref"] == ref)
+        assert (
+            hit["kind"] == "rule" and hit["title"] == "有效订单" and ORDER_CLAIM in hit["snippet"]
+        ), hit
+        (proof,) = [e for e in published["evidence_manifest"] if e["entity_ref"] == ref]
+        assert (proof["proposal_id"], proof["revision"]) == (
+            item["proposal_id"],
+            item["current_revision"],
+        )
+        assert (
+            proof["source_evidence_sha256"] and proof["evidence_sha256"] == item["evidence_sha256"]
+        )
+        fields = ("doc_id", "version_id", "start_line", "end_line")
+        expected_spans = {
+            tuple(e["anchor"][k] for k in fields)
+            for e in page["items"]
+            if any(link["target_ref"] == ref for link in e["rules"])
+        }
+        assert expected_spans == {
+            tuple(e[k] for k in fields) for e in item["evidence_items"] if e["target_ref"] == ref
+        }
+    expected = "汇总已核实的订单支付金额"
     assert any(expected in str(h) for h in retrieved["hits"]), str(retrieved["hits"])[:600]

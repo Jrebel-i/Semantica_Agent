@@ -8,8 +8,8 @@ from sqlalchemy import select
 from semantica_agent.core.errors import AppError
 from semantica_agent.modules.documents.snapshots import (
     _active,
+    prepared_payload,
     require_current_evidence,
-    verified_payload,
 )
 from semantica_agent.modules.semantics.models import ZoneCCommit
 from semantica_agent.modules.semantics.topics import parse_topic, sha
@@ -72,7 +72,7 @@ class Originals:
         if key not in self.active:
             raise invalid()
         if key not in self.cache:
-            self.cache[key] = verified_payload(self.db, self.pid, *key, self.active[key])
+            self.cache[key] = prepared_payload(self.db, self.pid, *key, self.active[key])
         data = self.cache[key]
         first, last = span.start_line, span.end_line
         lines = data["lines"][first - 1 : last]

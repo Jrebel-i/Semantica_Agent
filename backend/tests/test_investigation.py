@@ -94,7 +94,7 @@ def test_only_platform_key_and_cited_definition_in_review_queue(worker):
     result = worker.run()
     assert result.status == "RESOLVED"
     assert result.proposal.source == "gaps"
-    assert result.proposal.files[0].structured_doc["concepts"][0]["description"] == CLAIM
+    assert result.proposal.files[0].structured_doc["ontology"][0]["description"] == CLAIM
     assert result.proposal.evidence_items[0].doc_id == "d1"
     assert result.proposal.evidence_items[0].version_id == "v1"
     assert {r["zone"] for r in worker.reads} == {"A", "C"}
@@ -198,11 +198,13 @@ def test_binding_is_only_a_candidate_and_requires_frozen_b1(worker):
     result = worker.run(tables=[table])
     assert result.status == "UNRESOLVED" and result.proposal
     assert any(p.status == "UNRESOLVED" and p.required for p in result.proposal.pending_items)
-    ontology, candidate = result.proposal.files
-    document = candidate.structured_doc
-    assert document["approval_policy"] == "manual_required"
-    assert document["datasets"][0]["table_ref"] == table
-    assert document["datasets"][0]["fields"]["valid"] == {"column": "valid"}
+    ontology, model, candidate = result.proposal.files
+    dataset = model.structured_doc["datasets"][0]
+    assert dataset["source"] == table
+    assert dataset["fields"][1]["expression"] == {"sql": "valid"}
+    assert candidate.structured_doc["concept_mappings"][0]["object_mappings"] == [
+        dict(expression=dataset["name"] + ".valid")
+    ]
     from semantica_agent.modules.semantics.batch_validator import (
         BatchFileChangeInput,
         validate_zone_c_batch_overlay,
@@ -266,17 +268,25 @@ def test_correction_changes_only_published_definition(worker):
     from semantica_agent.modules.semantics.models import ZoneCFile
 
     ref = "concept:air__valid"
-    path = "ontology/orders.yaml"
+    from semantica_agent.modules.semantics.mapping_types import build_assets
+
+    path = "ontology/orders.ontology.yaml"
     old = dict(
-        ref=ref,
-        display_name=TERM,
+        concept="Valid",
+        type="ValueType",
+        extends=["String"],
         description="需出票",
-        origin="manual",
-        concept_type="ValueType",
-        extends="String",
+        annotations=dict(semantica=dict(schema_version=1, ref=ref, display_name=TERM)),
     )
-    peer = {**old, "ref": "concept:air__peer", "display_name": "其他订单"}
-    document = dict(layer="ontology", template_version=3, concepts=[old, peer])
+    peer = {
+        **old,
+        "concept": "Other",
+        "annotations": dict(
+            semantica=dict(schema_version=1, ref="concept:air__peer", display_name="其他订单")
+        ),
+    }
+    document = dict(version="0.3.0.dev0", name="orders", description="订单", ontology=[old, peer])
+    payload = build_assets({path: document})[ref].payload
     raw = json.dumps(document)
     now = _utc_now()
     with Session(worker.web.app.state.engine) as db, db.begin():
@@ -300,7 +310,7 @@ def test_correction_changes_only_published_definition(worker):
             zone="C",
             ref=ref,
             text=json.dumps(old),
-            payload=old,
+            payload=payload,
             name=TERM,
             path=path,
             anchor=dict(source_type="zone_c", target_ref=ref, version_id="v3"),
@@ -309,8 +319,8 @@ def test_correction_changes_only_published_definition(worker):
     result = worker.run(target=ref, source="correction", expected_definition=CLAIM)
     (change,) = result.proposal.files
     assert (change.operation, change.file_path) == ("update", path)
-    assert change.structured_doc["concepts"] == [{**old, "description": CLAIM}, peer]
-    old["description"] = "其他版本"
+    assert change.structured_doc["ontology"] == [{**old, "description": CLAIM}, peer]
+    payload["description"] = "其他版本"
     assert worker.run(target=ref, source="correction").status == "SOURCE_UNAVAILABLE"
 
 

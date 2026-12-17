@@ -165,7 +165,6 @@ def prepare_preview(db, run, *, settings, changes, user_id=None, topic_bindings=
             DistillationRevision.project_id == live.project_id,
             DistillationRevision.revision == live.revision,
         )
-        .with_for_update()
     )
     if not revision:
         raise stale()
@@ -230,6 +229,15 @@ def checked_preview(db, proposal, revision, preview_id, *, user_id, settings, ad
     ):
         raise stale()
     reauthorize(db, user_id=user_id, frozen=run.frozen, settings=settings)
+    if run.source != "migration":
+        from .regeneration_sources import verify_link
+
+        # A new analysis can replace A anchors. It must not silently rebase human B/C edits.
+        if any(
+            getattr(revision, key) != run.frozen[key] for key in ("base_c_commit", "b_snapshot_ref")
+        ):
+            raise stale()
+        verify_link(db, proposal, run.frozen, user_id, provenance_only=bool(run.previous_id))
     if coverage(db, run.run_id)["blocked"]:
         raise stale()
     draft = PatchDraftRequest.model_validate(row.draft)
@@ -244,7 +252,7 @@ def checked_preview(db, proposal, revision, preview_id, *, user_id, settings, ad
     if not anchors or not anchors.issubset(versions.items()):
         raise stale()
     if adopt:
-        db.refresh(proposal, with_for_update=True)
+        db.refresh(proposal)
         if (
             proposal.status != "pending_review"
             or proposal.current_revision != row.revision
@@ -319,15 +327,43 @@ def advance_review(db, proposal, prior_revision):
 
     runs = _linked_runs(db, proposal)
     active = _active_runs(db, proposal, runs)
+    pending = latest_preview(db, proposal) if runs and proposal.source != "manual" else None
+    refresh = runs.get(pending.run_id) if pending and pending.adopted_revision is None else None
+    if refresh and (
+        refresh.phase != "merged"
+        or (refresh.version != pending.run_version and refresh not in active)
+    ):
+        refresh = None
     for run in runs.values():
         if run.revision != prior_revision:
             continue
         if run.phase == "queued":
             cancel(db, run)
             run.phase = "cancelled"
-        elif run not in active:
+        elif run not in active and run is not refresh:
             continue
-        if run in active:
+        if run in active or run is refresh:
             run.revision = prior_revision + 1
         run.version += 1
         run.updated_at = _utc_now()
+    if refresh:
+        db.info["synthesis_locked"] = (db.get_transaction(), refresh.run_id)
+    return refresh
+
+
+def rebase_preview(db, run, settings, user_id):
+    """Replan from verified statements only. A reconciliation failure must not lose an edit."""
+    from semantica_agent.core.errors import AppError
+
+    from .synthesis_draft import materialize
+    from .synthesis_records import verify_run_origin
+
+    try:
+        with db.begin_nested():
+            verify_run_origin(db, run, user_id)
+            preview = materialize(db, run, settings=settings, user_id=user_id)
+            if not preview and not run.blocker:
+                raise stale()
+    except AppError:
+        run.phase = "blocked"
+        run.blocker = "人工稿或来源已变化，请核对依赖和原文后重新分析"

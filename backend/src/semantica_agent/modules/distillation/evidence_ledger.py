@@ -179,16 +179,16 @@ def coverage(db, run_id, *, before_routing=False):
                     destinations[link["destination"]] += 1
         if required and status == "EXCLUDED":
             blocked = True
-    if missing_routes and run and run.source == "migration" and not before_routing:
+    if missing_routes and run and not before_routing:
         from .models import DistillationProposal
 
         # A linked manual preview can use the same extraction ledger without creating assets.
         linked = db.get(DistillationProposal, run.proposal_id) if run.proposal_id else None
-        if not linked or linked.source == "migration":
+        if not linked or linked.source != "manual":
             recovery = "历史迁移缺少去向，请重新分析并采纳预览。旧格式或基准失效时请重建任务"
             blocked = True
     if not before_routing and required_statements != destinations.total():
-        if run and run.source == "migration" and run.frozen.get("project_type") == "warehouse":
+        if run and run.frozen.get("project_type") == "warehouse":
             blocked = True
     total = counts.total()
     n = total - counts["EXCLUDED"]
@@ -336,7 +336,11 @@ def require_reviewed(db, proposal, user_id, settings=None):
     runs = reviewed_runs(db, proposal, lock=True)
     for run in runs:
         reauthorize(db, user_id=user_id, settings=settings, frozen=run.frozen)
-    if proposal.source == "migration":
+        if proposal.source not in ("migration", "manual"):
+            from .regeneration_sources import verify_link
+
+            verify_link(db, proposal, run.frozen, user_id, refreshed=bool(run.previous_id))
+    if runs and proposal.source != "manual":
         from .synthesis_draft import check_routes
 
         check_routes(db, proposal, runs)
@@ -367,8 +371,11 @@ def reviewed_runs(db, proposal, *, lock=False):
             or run.blocker
             or stats["blocked"]
             or (
-                proposal.source == "migration"
-                and stats["routed_statements"] != stats["required_statements"]
+                proposal.source != "manual"
+                and (
+                    run.source != proposal.source
+                    or stats["routed_statements"] != stats["required_statements"]
+                )
             )
         ):
             raise invalid()
@@ -387,7 +394,8 @@ def change(db, run, updates, *, user_id, expected_version, settings=None):
     """Apply a complete extraction or advance known rule links under the owning run lock."""
     from .evidence_sources import reauthorize
 
-    live = db.get(Run, run.run_id, with_for_update=True, populate_existing=True)
+    locked = db.info.get("synthesis_locked") == (db.get_transaction(), run.run_id)
+    live = db.get(Run, run.run_id, with_for_update=not locked, populate_existing=True)
     if (
         not live
         or live.version != expected_version

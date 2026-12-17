@@ -72,6 +72,10 @@ def check_routes(db, proposal, runs):
                 raise invalid()
             if asset_identity(asset) != link.get("asset_identity"):
                 raise invalid()
+            for cref, expected_identity in (link.get("concept_identities") or {}).items():
+                concept = assets.get(cref)
+                if not concept or asset_identity(concept) != expected_identity:
+                    raise invalid()
             if paragraph := link.get("paragraph"):
                 ref = paragraph.partition("#")[0]
                 if (
@@ -141,10 +145,22 @@ def _record_routes(db, runs, claims, user_id, plan):
             for link in row.rules:
                 c = claims[link["fingerprint"]]
                 status = "CONFLICTED" if c.destination == "conflict" else "MERGED"
+                concept_identities = (
+                    {
+                        cref: asset_identity(assets[cref])
+                        for cref in assets[c.ref].payload.get("concept_refs", [])
+                        if cref in assets
+                    }
+                    if c.ref in assets and assets[c.ref].kind == "rule"
+                    else {}
+                )
                 links.append(
                     dict(
                         link,
                         asset_identity=asset_identity(assets[c.ref]) if c.ref in assets else None,
+                        **(
+                            {"concept_identities": concept_identities} if concept_identities else {}
+                        ),
                         topic_binding_required=c.paragraph.partition("#")[0] in bound,
                         destination=c.destination,
                         target_ref=c.ref,
@@ -164,7 +180,7 @@ def _record_routes(db, runs, claims, user_id, plan):
     db.flush()
 
 
-def _preview(db, run, changes, bindings, settings, user_id):
+def _preview(db, run, changes, plan, settings, user_id):
     prior = db.scalar(
         select(DistillationRevision).filter_by(
             project_id=run.project_id, proposal_id=run.proposal_id, revision=run.revision
@@ -178,31 +194,39 @@ def _preview(db, run, changes, bindings, settings, user_id):
         path = f["file_path"]
         if path in paths:
             change = paths[path]
+            if path in plan.augmented:
+                continue
             if (
                 f["structured_doc"] != change.structured_doc
                 and f["yaml_content"] != change.yaml_content
             ):
-                raise invalid()
+                run.phase, run.blocker = "blocked", f"{path} 与人工稿存在差异，请核对文件后重新分析"
+                return None
         else:
             changes.append(
                 BatchFileChangeInput(path, f["operation"], yaml_content=f["yaml_content"])
             )
-    if not run.previous_id and len(changes) == len(reviewed_files(prior)[0]):
+    if (
+        run.source == "migration"
+        and not run.previous_id
+        and len(changes) == len(reviewed_files(prior)[0])
+    ):
         return None
     return prepare_preview(
-        db, run, settings=settings, user_id=user_id, changes=changes, topic_bindings=bindings
+        db, run, settings=settings, user_id=user_id, changes=changes, topic_bindings=plan.bindings
     )
 
 
 def materialize(db, run, *, settings, user_id):
     db.flush()
-    lock_project(db, run.project_id)
-    live = db.get(Run, run.run_id, with_for_update=True, populate_existing=True)
+    if db.info.get("synthesis_locked") != (db.get_transaction(), run.run_id):
+        lock_project(db, run.project_id)
+    live = db.get(Run, run.run_id, populate_existing=True)
     if (
         not live
         or live.version != run.version
         or live.frozen.get("project_id") != live.project_id
-        or live.source != "migration"
+        or (live.source != "migration" and not live.proposal_id)
         or live.phase != "merged"
         or live.blocker
         or coverage(db, live.run_id, before_routing=True)["blocked"]
@@ -218,7 +242,6 @@ def materialize(db, run, *, settings, user_id):
                 select(Run)
                 .filter_by(project_id=live.project_id, task_id=live.task_id, source="migration")
                 .order_by(Run.target)
-                .with_for_update()
             )
         )
         if any(r.phase != "merged" or r.blocker for r in runs):
@@ -233,13 +256,13 @@ def materialize(db, run, *, settings, user_id):
     planning_runs = runs
     if warehouse and live.proposal_id and live.previous_id:
         proposal = db.scalar(
-            select(DistillationProposal)
-            .filter_by(project_id=live.project_id, proposal_id=live.proposal_id)
-            .with_for_update()
+            select(DistillationProposal).filter_by(
+                project_id=live.project_id, proposal_id=live.proposal_id
+            )
         )
         if not proposal or proposal.current_revision != live.revision:
             raise invalid()
-        active = current_runs(db, proposal)
+        active = current_runs(db, proposal, lock=False)
         if not any(
             peer.run_id == live.previous_id and peer.target == live.target for peer in active
         ):
@@ -266,10 +289,22 @@ def materialize(db, run, *, settings, user_id):
         for path, row in _load_baseline_file_records(db, live.project_id).items()
     }
     plan = NativePlan(docs, list(claims.values()), warehouse)
+    if live.proposal_id and live.source not in ("migration", "b_zone_alignment"):
+        revision = db.scalar(
+            select(DistillationRevision).filter_by(
+                project_id=live.project_id, proposal_id=live.proposal_id, revision=live.revision
+            )
+        )
+        if not revision:
+            raise invalid()
+        verify_review_evidence(revision)
+        for file in reviewed_files(revision)[0]:
+            if file["operation"] != "delete" and file["layer"] == "ontology":
+                plan.include_draft(file["file_path"], file["structured_doc"])
     try:
         changes = plan.build()
     except ValueError as exc:
-        if not warehouse:
+        if not warehouse and live.source == "migration":
             raise invalid() from None
         live.phase, live.blocker = (
             "blocked",
@@ -304,11 +339,8 @@ def materialize(db, run, *, settings, user_id):
                     else link
                     for link in row.rules
                 ]
-    if not changes:
+    if not changes and not (live.proposal_id and live.source != "migration"):
         return None
-    if live.proposal_id:
-        return _preview(db, live, changes, plan.bindings, settings, user_id)
-    result = validate_candidate(db, live, user_id=user_id, settings=settings, changes=changes)
     if plan.physical:
         assets = analyze(
             db,
@@ -320,6 +352,9 @@ def materialize(db, run, *, settings, user_id):
         )
         if any(not assets[ref].sql_eligible for ref in plan.physical):
             raise invalid()
+    if live.proposal_id:
+        return _preview(db, live, changes, plan, settings, user_id)
+    result = validate_candidate(db, live, user_id=user_id, settings=settings, changes=changes)
     files = [asdict(f) for f in result.prepared_files]
     freeze_topics(db, live.project_id, files, result.impact_summary, plan.bindings, 1)
     anchors = [

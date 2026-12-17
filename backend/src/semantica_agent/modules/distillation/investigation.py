@@ -24,11 +24,14 @@ from semantica_agent.modules.credentials.usecases import (
 from semantica_agent.modules.documents.migrator import DualModelCallError, _extract_json_object
 from semantica_agent.modules.documents.parser import ParsedLine, scan_sensitive_content
 from semantica_agent.modules.operations.models import PlatformModelConfig
-from semantica_agent.modules.semantics.batch_validator import parse_doc_safely
+from semantica_agent.modules.semantics.ledger import bind_concept
+from semantica_agent.modules.semantics.mapping_types import build_assets
 from semantica_agent.modules.semantics.models import ZoneCFile
+from semantica_agent.modules.semantics.validator import load_zone_c
 from semantica_agent.request_budget import BudgetError, ModelBudget
 
 from . import frozen_sources, paged_tools, synthesis
+from .native_plan import native_concept
 from .usecases import (
     ConflictSide,
     CreateProposalRequest,
@@ -615,19 +618,14 @@ def _review(engine, project_id, finish, source, source_id, data, answer, items, 
     pending.extend("待核实：" + s for s in data["missing"] if s != term)
     stem = "draft_" + sha256(term.encode()).hexdigest()[:16]
     ref = "concept:review__" + stem
-    concept = dict(
-        ref=ref,
-        display_name=term,
-        description=definition,
-        origin="distillation",
-        concept_type="ValueType",
-        extends="String",
-    )
+    concept = native_concept("C" + stem, ref, term, definition)
     changes = [
         FileChangeInput(
-            file_path=f"ontology/{stem}.yaml",
+            file_path=f"ontology/{stem}.ontology.yaml",
             operation="create",
-            structured_doc=dict(layer="ontology", template_version=3, concepts=[concept]),
+            structured_doc=dict(
+                version="0.3.0.dev0", name=stem, description=term, ontology=[concept]
+            ),
         )
     ]
     if symbol:
@@ -638,9 +636,9 @@ def _review(engine, project_id, finish, source, source_id, data, answer, items, 
         and ref.startswith("concept:")
         and (answer.get("mapping") or data["tables"] or source == "gaps")
     ):
-        mapping = _mapping(stem, ref, items, answer.get("mapping"))
+        mapping = _mapping(stem, concept, items, answer.get("mapping")) if not symbol else None
         if mapping:
-            changes.append(mapping)
+            changes.extend(mapping)
             pending.append("候选映射须核对业务含义、粒度及关联证明，取样不能证明绑定")
         else:
             pending.append("缺少关键绑定或粒度证明，请核对冻结表列")
@@ -666,7 +664,7 @@ def _review(engine, project_id, finish, source, source_id, data, answer, items, 
     return finish(status, proposal, pending)
 
 
-def _mapping(stem, ref, items, selection):
+def _mapping(stem, concept, items, selection):
     """B1 proves membership only. Neither a sample nor model output proves a binding."""
     if not isinstance(selection, dict) or set(selection) != {"source", "column"}:
         return None
@@ -683,27 +681,40 @@ def _mapping(stem, ref, items, selection):
         f not in table["columns"] or not re.fullmatch("[a-z][a-z0-9_]*", f) for f in fields
     ):
         return None
-    return FileChangeInput(
-        file_path=f"mappings/{stem}.mapping.yaml",
-        operation="create",
-        structured_doc=dict(
-            layer="mapping",
-            template_version=1,
-            ref="mapping:review__" + stem,
-            approval_policy="manual_required",
-            datasets=[
-                dict(
-                    name=stem,
-                    table_ref=table["table_fqn"],
-                    grain=grain,
-                    fields={name: {"column": name} for name in fields},
-                )
-            ],
-            concept_mappings=[
-                dict(ref="binding:review__" + stem, concept_ref=ref, dataset=stem, field=column)
-            ],
-        ),
+    model = dict(
+        version="0.3.0.dev0",
+        name=stem,
+        datasets=[
+            dict(
+                name=stem,
+                source=table["table_fqn"],
+                fields=[
+                    dict(name=name, expression=dict(sql=name)) for name in dict.fromkeys(fields)
+                ],
+                nonportable_extensions=[
+                    dict(vendor_name="SEMANTICA", data=dict(schema_version=1, grain=grain))
+                ],
+            )
+        ],
     )
+    mapping = dict(
+        version="0.3.0.dev0",
+        name=stem + "_mapping",
+        ontology_ref=dict(name=stem),
+        semantic_model_ref=dict(name=stem),
+        nonportable_extensions=[dict(vendor_name="SEMANTICA", data=dict(schema_version=1))],
+    )
+    bind_concept(mapping, concept, f"{stem}.{column}")
+    return [
+        FileChangeInput(
+            file_path=f"semantic_models/{stem}.semantic_model.yaml",
+            operation="create",
+            structured_doc=model,
+        ),
+        FileChangeInput(
+            file_path=f"mappings/{stem}.mapping.yaml", operation="create", structured_doc=mapping
+        ),
+    ]
 
 
 def _edit(engine, project_id, symbol, definition):
@@ -717,10 +728,20 @@ def _edit(engine, project_id, symbol, definition):
         )
     if not raw:
         raise ValueError
-    doc = parse_doc_safely(raw)
-    group = "concepts" if symbol["ref"].startswith("concept:") else "metrics"
-    (entry,) = [e for e in doc[group] if e["ref"] == symbol["ref"]]
-    if entry != symbol["payload"]:
+    doc = load_zone_c(path, raw)
+    asset = build_assets({path: doc}, include_yaml=False).get(symbol["ref"])
+    if not asset or asset.payload != symbol["payload"]:
+        raise ValueError
+    if asset.kind == "concept":
+        (entry,) = [c for c in doc["ontology"] if c["annotations"]["semantica"]["ref"] == asset.ref]
+    elif asset.kind == "metric":
+        (entry,) = [
+            m
+            for group in [doc, *doc["datasets"]]
+            for m in group.get("metrics", [])
+            if m["nonportable_extensions"][0]["data"]["ref"] == asset.ref
+        ]
+    else:
         raise ValueError
     entry["description"] = definition
     return FileChangeInput(file_path=path, operation="update", structured_doc=doc)

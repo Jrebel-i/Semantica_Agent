@@ -10121,6 +10121,11 @@ export interface components {
             page: number;
             /** Page Size */
             page_size: number;
+            /**
+             * Runs
+             * @default []
+             */
+            runs: components["schemas"]["SynthesisRunDetail"][];
             /** Total */
             total: number;
             /** Total Pages */

@@ -2046,7 +2046,7 @@ def patch_distillation_draft(
                     )
         from .synthesis_preview import advance_review, current_runs
 
-        if proposal.status != "pending_review" and current_runs(session, proposal):
+        if proposal.status != "pending_review" and current_runs(session, proposal, lock=False):
             raise AppError(
                 status_code=409, code="DISTILL_PROPOSAL_NOT_PENDING", message="请先重开审校"
             )
@@ -2064,6 +2064,9 @@ def patch_distillation_draft(
                         status_code=422, code="INVALID_PREVIEW", message="采纳时不能另附改动"
                     )
                 require_permission(actor, "ask:chat", project_id=project_id)
+                from .synthesis_locks import prepare
+
+                prepare(session, project_id, {proposal_id}, preview=True)
                 payload = validate_preview(
                     session,
                     project,
@@ -2249,10 +2252,19 @@ def patch_distillation_draft(
         )
 
         # Validate independent edits concurrently. Claim only the state that was reviewed.
+        from .synthesis_locks import prepare
+
+        if not preview_id and proposal.source != "manual":
+            prepare(
+                session,
+                project_id,
+                {proposal_id},
+                documents={doc for doc, _ in _zone_a_anchors(ev_refs, ev_items, conflicts)},
+            )
         before = (project.git_head, proposal.status, proposal.committed_at)
         actor = lock_revision_actor(session, project_id, actor, "distill:manage")
         session.refresh(project)
-        session.refresh(proposal)
+        session.refresh(proposal, with_for_update=True)
         if (
             (proposal.source == "manual" and payload.files is not None)
             or payload.topic_bindings
@@ -2345,8 +2357,9 @@ def patch_distillation_draft(
             decision_rationale=rationale,
         )
 
+        refresh_run = None
         if not synthesis:
-            advance_review(session, proposal, proposal.current_revision)
+            refresh_run = advance_review(session, proposal, proposal.current_revision)
         next_revision = proposal.current_revision + 1
         affected_metrics = list(impact_summary.get("affected_metrics") or [])
 
@@ -2436,6 +2449,11 @@ def patch_distillation_draft(
             created_at=ts,
         )
         session.add(new_rev)
+        if refresh_run:
+            from .synthesis_preview import rebase_preview
+
+            session.flush()
+            rebase_preview(session, refresh_run, settings, actor.user.user_id)
 
         if proposal.linked_draft_id:
             linked_draft = session.get(ZoneCDraft, proposal.linked_draft_id)
@@ -2507,11 +2525,23 @@ def check_origin(session, project, proposal, actor):
                     code="FEEDBACK_CHANGED",
                     message="无法确认扫描来源，请重新核对",
                 )
+        from semantica_agent.modules.builds.usecases import current_id
+
+        from .synthesis_preview import current_runs
+
+        runs = current_runs(session, proposal, lock=False)
+        reanalyzed = bool(
+            runs
+            and all(
+                r.previous_id and r.frozen.get("release_id") == current_id(session, project_id)
+                for r in runs
+            )
+        )
         for ref in refs:
             if isinstance(ref, str) and ref.startswith(tuple(PREFIXES.values())):
                 source = session.get(Feedback, ref)
                 if source:
-                    check_scan_sources(session, source)
+                    check_scan_sources(session, source, require_current=not reanalyzed)
                 if source and (
                     source.project_id != project_id or source.details["proposal_id"] != proposal_id
                 ):
@@ -2604,10 +2634,17 @@ def decide_distillation_item(
     require_permission(actor, "distill:manage", project_id=project_id)
     ts = _utc_now(now)
     with create_session_factory(engine)() as session:
+        from .synthesis_locks import prepare
+
+        if payload.action == "approve":
+            prepare(session, project_id, {proposal_id})
         actor = lock_revision_actor(session, project_id, actor, "distill:manage")
         project = _require_zone_c_project(session, project_id, require_writable=True)
         proposal = session.scalar(
-            select(DistillationProposal).where(
+            select(DistillationProposal)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+            .where(
                 DistillationProposal.proposal_id == proposal_id,
                 DistillationProposal.project_id == project_id,
             )
@@ -2975,6 +3012,7 @@ def reopen_distillation_item(
     actor: SessionData,
     payload: ReopenProposalRequest,
     request_id: str,
+    settings=None,
     zone_c_git_root: Path | None = None,
     now: datetime | None = None,
 ) -> DistillationProposalDetail:
@@ -2982,10 +3020,16 @@ def reopen_distillation_item(
     require_permission(actor, "distill:manage", project_id=project_id)
     ts = _utc_now(now)
     with create_session_factory(engine)() as session:
+        from .synthesis_locks import prepare
+
+        prepare(session, project_id, {proposal_id})
         actor = lock_revision_actor(session, project_id, actor, "distill:manage")
         project = _require_zone_c_project(session, project_id, require_writable=True)
         proposal = session.scalar(
-            select(DistillationProposal).where(
+            select(DistillationProposal)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+            .where(
                 DistillationProposal.proposal_id == proposal_id,
                 DistillationProposal.project_id == project_id,
             )
@@ -3035,7 +3079,7 @@ def reopen_distillation_item(
         _recheck_dependencies(session, project, proposal, actor, current_rev, reviewed, raw_files)
         from .synthesis_preview import advance_review
 
-        advance_review(session, proposal, proposal.current_revision)
+        refresh_run = advance_review(session, proposal, proposal.current_revision)
         prior_rev_num = proposal.current_revision
         next_revision = prior_rev_num + 1
         proposal.current_revision = next_revision
@@ -3113,6 +3157,11 @@ def reopen_distillation_item(
         )
         session.add(new_rev)
         session.add(decision)
+        if refresh_run:
+            from .synthesis_preview import rebase_preview
+
+            session.flush()
+            rebase_preview(session, refresh_run, settings, actor.user.user_id)
 
         if proposal.linked_draft_id:
             linked_draft = session.get(ZoneCDraft, proposal.linked_draft_id)

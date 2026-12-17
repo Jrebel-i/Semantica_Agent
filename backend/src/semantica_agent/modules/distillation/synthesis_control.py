@@ -89,8 +89,8 @@ def _exhausted():
     )
 
 
-def project_lock(db, pid, uid):
-    project = db.get(Project, pid, with_for_update=True)
+def project_lock(db, pid, uid, *, locked=False):
+    project = db.get(Project, pid, with_for_update=not locked)
     actor = resolve_job_actor(db, user_id=uid, job_id="synthesis_control")
     for permission in ("distill:manage", "knowledge:assets", "ask:chat"):
         require_permission(actor, permission, project_id=pid)
@@ -101,15 +101,20 @@ def project_lock(db, pid, uid):
 
 
 def _check(db, settings, pid, rid, uid, action, body):
+    from .synthesis_locks import lock_run
     from .synthesis_records import Operation
 
-    project_lock(db, pid, uid)
-    run = db.scalar(select(ledger.Run).filter_by(project_id=pid, run_id=rid).with_for_update())
+    run = lock_run(db, rid, pid=pid, preflight=action == "resume")
+    project_lock(db, pid, uid, locked=run is not None)
     if not run or run.frozen.get("project_id") != pid:
         raise AppError(status_code=404, code="SYNTHESIS_RUN_NOT_FOUND", message="未找到该执行")
     receipt = db.scalar(
         select(Operation).filter_by(run_id=rid, user_id=uid, key=body.idempotency_key)
     )
+    if action in ("resume", "reanalyze"):
+        from .synthesis_records import verify_run_origin
+
+        verify_run_origin(db, run, uid, latest=action == "reanalyze")
     if action != "reanalyze":
         reauthorize(db, user_id=uid, settings=settings, frozen=run.frozen)
     if receipt:
@@ -249,6 +254,7 @@ def control(engine, settings, *, project_id, run_id, user_id, action, body):
         if action == "reanalyze":
             from .synthesis_tasks import register_reanalysis
 
+            reauthorize(db, user_id=user_id, settings=settings, frozen=frozen)
             previous = run
             previous.version += 1
             previous.updated_at = _utc_now()

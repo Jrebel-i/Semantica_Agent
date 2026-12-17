@@ -1,5 +1,5 @@
 import {useEffect,useState} from 'react';
-import {phase} from './MigrationProgress';
+import {phase,RunProgress} from './MigrationProgress';
 import {MigrationEvidence} from './MigrationEvidence';
 import {field,primary,useMigration,type Access,type Run,type Schema} from './useMigration';
 
@@ -47,15 +47,8 @@ export function MigrationRun({access,id,onChange}:Props){
     {busy && !run && <p role="status">正在读取执行…</p>}
     {error && <p role="alert">{error}</p>}
     {run && c && <>
-      <div className="space-y-2 rounded-xl bg-[var(--tint)] p-3">
-        <p>发布 {run.release_id} · 执行版本 {run.version}</p>
-        <p>{c.denominator?'已发现的适用出处 '+c.denominator+' 处':'无适用证据'}</p>
-        <p>核实 {c.verified} · 归并 {c.merged} · 未读 {c.by_status.PENDING ?? 0} · 冲突 {c.by_status.CONFLICTED ?? 0}</p>
-        {c.denominator>0 && <p>核实率 {(c.verified*100/c.denominator).toFixed(1)}% · 归并率 {(c.merged*100/c.denominator).toFixed(1)}%</p>}
-        <p>已用 {run.usage.batches} 批 · 输入 {run.usage.input_tokens}/{run.usage.input_limit} · 输出 {run.usage.output_tokens}/{run.usage.output_limit} tokens</p>
-        {c.required_statements>0 && <p>必要陈述 {c.required_statements} 条 · 已确认去向 {c.routed_statements} 条</p>}
-        {run.blocker && <p>{run.blocker.startsWith('业务分歧')?'':'技术阻断 · '}{run.blocker}</p>}
-        {c.blocked && <p>整份修订暂不能批准，请逐条核对依据。</p>}
+      <RunProgress run={run}/>
+      <div>
         {run.proposal_id?<a className="block underline" target="_blank" rel="noopener noreferrer"
           href={'/p/'+encodeURIComponent(access.projectId)+'/distillation/all?proposal='+encodeURIComponent(run.proposal_id)}>
           核对审校提案 {run.proposal_id} · 修订 {run.revision}（新窗口）</a>:<p>{c.destinations?.skip===c.required_statements && c.required_statements>0?'无需生成资产':'尚无提案'}</p>}
@@ -69,7 +62,7 @@ export function MigrationRun({access,id,onChange}:Props){
           <p>请逐笔核对网关请求，重试可能重复计费。</p>
           {run.unconfirmed_request_ids.map(k=><p key={k}>{k}</p>)}
           <label className="block"><input type="checkbox" checked={ack} onChange={e=>setAck(e.target.checked)}/> 已核对以上请求，允许重试</label>
-        </>:<p>{confirm==='cancel'?'将停止本次执行，保留已用额度与检查点。':'将按最新发布版本创建新执行并重新计费，保留原执行记录。'}</p>}
+        </>:<p>{confirm==='cancel'?'将停止本次执行，保留已用额度与检查点。':'将按最新发布创建新执行。可核验且输入与配置一致的成功批次会复用，其他批次会重新计费。'}</p>}
         <button className={primary} disabled={busy || (confirm==='resume' && !ack)} onClick={()=>void act(confirm)}>确认{actions[confirm]}</button>
         <button className={field} disabled={busy} onClick={()=>setConfirm('')}>返回</button>
       </div>}

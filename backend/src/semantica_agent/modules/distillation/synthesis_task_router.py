@@ -109,7 +109,17 @@ def migration_runs(
 ) -> ApiEnvelope[PaginatedData[SynthesisRunDetail]]:
     engine, settings, pid, user = _args(request, project_id)
     with create_session_factory(engine).begin() as db:
-        authorize(db, pid, user)
+        from .synthesis_locks import lock_scope, prepare
+
+        ids = set(
+            db.scalars(
+                select(Run.proposal_id)
+                .filter_by(project_id=pid, task_id=task_id)
+                .where(Run.proposal_id.is_not(None))
+            )
+        )
+        prepare(db, pid, ids)
+        lock_scope(db, pid, ids, read=True)
         task = db.scalar(select(Task).filter_by(project_id=pid, task_id=task_id))
         if not task:
             raise AppError(
@@ -122,7 +132,13 @@ def migration_runs(
             .order_by(Run.target, Run.run_id)
             .with_for_update(read=True)
         )
-        result = _page(db, stmt, page, page_size, lambda run: run_detail(db, run))
+        from .synthesis_records import verify_run_origin
+
+        def detail(run):
+            verify_run_origin(db, run, user)
+            return run_detail(db, run)
+
+        result = _page(db, stmt, page, page_size, detail)
         return _reply(request, response, result)
 
 

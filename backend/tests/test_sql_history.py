@@ -1,14 +1,21 @@
 """S11.3 extracts static, release-backed patterns from authorized history."""
 
 import pytest
-from test_query_grain import LEFT, RIGHT, SQL
-from test_query_grain import published as published
+from native_governance_helpers import prepare_warehouse
+from test_build_sources import compile_project
+from test_native_scoped_metrics import PAIR_SQL, approved_pair
 from test_query_mapping import PERIOD, SALES
-from test_query_mapping import release as release
 from test_zone_b_publication import warehouse as warehouse
 
 from semantica_agent.modules.distillation.feedback import checked
 from semantica_agent.modules.distillation.sql_history import extract
+
+
+@pytest.fixture
+def release(warehouse):
+    prepare_warehouse(warehouse)
+    return compile_project(warehouse[0], "proj_dw")
+
 
 QUERY = f"SELECT SUM(net_sales_amt) AS total FROM {SALES} WHERE {PERIOD} AND os_type='example_os'"
 
@@ -37,7 +44,7 @@ def test_history_requires_an_explicit_field_with_current_mapping_even_in_ctes(re
     for projection in ("*", "1", "COUNT(*)", "unpublished"):
         with pytest.raises(ValueError):
             extract(f"SELECT {projection} FROM {SALES}", "Doris", release)
-    release["quarantine"]["field:sales.net_amount"] = ["已隔离"]
+    release["quarantine"]["field:air_order.orders.pay_amount"] = ["已隔离"]
     with pytest.raises(ValueError):
         extract(query, "Doris", release)
 
@@ -62,21 +69,26 @@ def test_sensitive_unsafe_or_ambiguous_input_is_rejected_without_echo(release, c
         assert "13800000000" not in str(failure.value) + caplog.text
 
 
-def test_history_requires_reviewed_join_keys_and_unambiguous_field_origins(published):
-    hint = extract(SQL, "Presto", published)
-    assert hint.tables == sorted([LEFT, RIGHT])
-    assert "COUNT" in hint.summary and "ticket_no" in hint.terms
+def test_history_requires_reviewed_join_keys_and_unambiguous_field_origins(warehouse):
+    read, _, _ = approved_pair(warehouse)
+    published = read().manifest
+    left, right = "hive.air_dw.eligible_orders", "hive.air_dw.other_orders"
+    sql = PAIR_SQL
+    hint = extract(sql, "Presto", published)
+    assert hint.tables == sorted([left, right])
+    assert "SUM" in hint.summary and "order_no" in hint.terms
     for unsafe in [
-        SQL.replace(" AND t.day_num = d.day_num", ""),
-        SQL.replace("t.ticket_no", "day_num"),
+        sql.replace("a.order_no=b.order_no", "a.v=b.v"),
+        sql.replace("a.order_no=b.order_no", "order_no=b.order_no"),
+        sql.replace(" GROUP BY order_no", "", 1),
     ]:
         with pytest.raises(ValueError):
             extract(unsafe, "Presto", published)
 
 
 def test_two_competing_approved_mappings_cannot_mint_one_candidate(release):
-    original = "field:sales.net_amount"
-    other = "field:sales.alternate_amount"
+    original = "field:air_order.orders.pay_amount"
+    other = "field:air_order.orders.alternate_amount"
     release["evidence"][other] = dict(release["evidence"][original])
     old = next(node for node in release["graph"] if node["id"] == original)
     release["graph"].append({**old, "id": other})

@@ -80,7 +80,7 @@ def _draft(db, job, project, feedback, rev, result):
 
 
 def _leased(db, job):
-    lease = db.get(BackgroundJob, job.job_id, with_for_update=True)
+    lease = db.get(BackgroundJob, job.job_id, populate_existing=True)
     return bool(
         lease
         and lease.state == "running"
@@ -130,11 +130,17 @@ def run(engine, settings, job):
         row = db.get(Regeneration, sequence)
         try:
             project, feedback, rev = _load(db, job, row)
+            db.get(BackgroundJob, job.job_id, with_for_update=True, populate_existing=True)
+            if not _leased(db, job):
+                return lost
             if not result or not result.proposal:
                 raise stale()
             row.draft = _draft(db, job, project, feedback, rev, result)
             row.draft_digest = digest(row.source_digest, preview_id, row.draft)
         except (ValueError, AppError):
+            db.get(BackgroundJob, job.job_id, with_for_update=True, populate_existing=True)
+            if not _leased(db, job):
+                return lost
             row.error_code = "REGENERATION_FAILED"
             return JobExecutionOutcome(status="failed", error_code=row.error_code)
         db.flush()

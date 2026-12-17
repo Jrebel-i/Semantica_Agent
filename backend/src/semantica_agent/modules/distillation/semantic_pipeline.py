@@ -133,10 +133,9 @@ def _links(rules, status, reason):
 def _save(engine, settings, run, calls, rules, issues, blocker, job):
     with create_session_factory(engine).begin() as db:
         # Publication and task controls also acquire the project before the run.
-        from semantica_agent.modules.warehouse.publication import lock_project
+        from .synthesis_locks import lock_run
 
-        lock_project(db, run.project_id)
-        live = db.get(ledger.Run, run.run_id, with_for_update=True)
+        live = lock_run(db, run.run_id, completing=True)
         if not live or live.version != run.version or live.phase != run.phase:
             raise ledger.invalid()
         user_id = records.authorize(db, live, settings, job)
@@ -192,16 +191,11 @@ def _save(engine, settings, run, calls, rules, issues, blocker, job):
         if job:
             from .synthesis_worker import finish
 
-            if live.phase == "merged" and live.source == "migration":
+            if live.phase == "merged":
                 from .synthesis_draft import materialize
 
                 db.flush()
                 materialize(db, live, settings=settings, user_id=user_id)
-            elif live.phase == "merged" and live.proposal_id:
-                from .synthesis_preview import refresh_evidence
-
-                db.flush()
-                refresh_evidence(db, live, settings=settings, user_id=user_id)
 
             finish(db, job, live)
     return live
@@ -210,7 +204,9 @@ def _save(engine, settings, run, calls, rules, issues, blocker, job):
 def analyze(engine, settings, run_id, *, client=None, job=None):
     """Process at most six new Map batches. Keep verified results across job leases."""
     with create_session_factory(engine).begin() as db:
-        run = db.get(ledger.Run, run_id, with_for_update=True)
+        from .synthesis_locks import lock_run
+
+        run = lock_run(db, run_id)
         if not run or run.phase != ("queued" if job else "discovered"):
             raise ledger.invalid()
         user_id = records.authorize(db, run, settings, job)
