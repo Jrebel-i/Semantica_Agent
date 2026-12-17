@@ -1101,3 +1101,44 @@ def test_invalid_json_retry_is_bounded_and_reuses_prior_stage(kb, phase, persist
         assert task["error_code"] == "MIGRATION_MODEL_INVALID_JSON"
     else:
         assert task["stage"] == "staged_candidate"
+
+
+@pytest.mark.parametrize("timeout_second", [True, False])
+def test_invalid_json_allowance_is_shared_across_http_stages(kb, monkeypatch, timeout_second):
+    import io
+    import json
+    import urllib.error
+
+    from semantica_agent.modules.documents.migrator import HttpPlatformDualModelClient
+
+    client, _ = kb
+    gateway = client.app.state.zone_a_migration_client
+    ids = []
+
+    def complete(request, **_):
+        ids.append(request.get_header("X-request-id"))
+        content = "{"
+        if len(ids) == 2:
+            if timeout_second:
+                raise urllib.error.HTTPError(request.full_url, 504, "Gateway Timeout", {}, None)
+            data = json.loads(json.loads(request.data)["messages"][1]["content"])
+            content = json.dumps(gateway.generate_structured_candidates(**data))
+        return io.BytesIO(
+            json.dumps(
+                dict(choices=[dict(message=dict(content=content), finish_reason="stop")])
+            ).encode()
+        )
+
+    monkeypatch.setattr("urllib.request.urlopen", complete)
+    client.app.state.zone_a_migration_client = HttpPlatformDualModelClient()
+    task = stage(client)
+    assert all(ids) and len(set(ids)) == len(ids)
+    if timeout_second:
+        assert len(ids) == 2
+        assert task["error_code"] == "MODEL_RESULT_UNKNOWN"
+        assert task["outstanding_call_id"] == ids[-1]
+        assert client.post(f"{ZONE}/migration-tasks/{task['task_id']}/retry").status_code == 409
+    else:
+        assert len(ids) == 3
+        assert task["error_code"] == "MIGRATION_MODEL_INVALID_JSON"
+        assert not task["outstanding_call_id"]
