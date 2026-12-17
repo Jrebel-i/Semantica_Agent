@@ -10,7 +10,7 @@ from test_document_snapshots import publish_version, stage
 from test_zone_c_git_commit import _seed_user_headers
 
 from semantica_agent.modules.semantics.usecases import commit_zone_c_file_baseline
-from semantica_agent.modules.semantics.validator import load_assets_schema, validate_zone_c_document
+from semantica_agent.modules.semantics.validator import validate_zone_c_document
 
 C_ZONE = Path(__file__).resolve().parents[2] / "init" / "c_zone"
 ADP = """layer: scenario
@@ -39,9 +39,14 @@ PATH = "scenarios/air/adp.yaml"
     "schema",
     [
         yaml.safe_load((C_ZONE / "templates/assets.schema.yaml").read_text()),
-        load_assets_schema(),
+        yaml.safe_load(
+            (
+                Path(__file__).parents[1]
+                / "src/semantica_agent/modules/semantics/assets.schema.yaml"
+            ).read_text()
+        ),
     ],
-    ids=["design", "runtime"],
+    ids=["design", "archived"],
 )
 def test_adp_closed_schema_and_original_layers(schema):
     validator = Draft202012Validator(schema)

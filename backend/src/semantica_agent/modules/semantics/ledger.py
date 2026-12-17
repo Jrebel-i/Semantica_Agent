@@ -1,6 +1,5 @@
 """Read fixed Zone C and B1 versions together and prepare review-only edits."""
 
-import hashlib
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -49,7 +48,7 @@ def _review_baselines(
     *,
     current_tree: bool,
 ) -> dict[str, ZoneBTableSnapshot]:
-    """Use the mapping revision's frozen B1. Imported files have only first-seen evidence.
+    """Use the semantic model revision's frozen B1. Imported files have only first-seen evidence.
 
     This comparison is for S06 review. S07 separately owns the active release pointer.
     """
@@ -74,13 +73,17 @@ def _review_baselines(
                     & (revision.project_id == ZoneCCommit.project_id)
                     & (revision.revision == ZoneCCommit.revision),
                 )
-                .where(ZoneCFile.project_id == project_id, ZoneCFile.layer == "mapping")
+                .where(ZoneCFile.project_id == project_id, ZoneCFile.layer == "semantic")
             ).all()
         )
+    # The same physical table can have independent approvals in different models.
     baselines = {
-        a.table_ref: frozen.get(a.file_path) for a in items.values() if a.kind == "dataset"
+        ds.ref: (ds.table_ref, frozen.get(ds.file_path))
+        for ds in items.values()
+        if ds.kind == "dataset" and ds.table_ref in tables
     }
-    imported = [fqn for fqn in tables if baselines.get(fqn) in (None, "b_snap_empty")]
+    imported = {name for name, batch in baselines.values() if batch in (None, "b_snap_empty")}
+    approved = {key for key in baselines.values() if key[1] not in (None, "b_snap_empty")}
     first = (
         select(
             table.snapshot_table_id,
@@ -100,21 +103,23 @@ def _review_baselines(
         )
         .subquery()
     )
-    rows = session.scalars(
-        select(table).where(
+    # Mark first-seen rows explicitly: one table may need both a frozen and an
+    # imported baseline. Never let a missing frozen row inherit another approval.
+    rows = session.execute(
+        select(table, first.c.position)
+        .outerjoin(first, first.c.snapshot_table_id == table.snapshot_table_id)
+        .where(
             table.project_id == project_id,
-            table.table_fqn.in_(tables.keys()),
-            (
-                tuple_(table.table_fqn, table.batch_id).in_(
-                    [(f, b) for f, b in baselines.items() if b and f not in imported]
-                )
-            )
-            | table.snapshot_table_id.in_(
-                select(first.c.snapshot_table_id).where(first.c.position == 1)
-            ),
+            tuple_(table.table_fqn, table.batch_id).in_(approved) | (first.c.position == 1),
         )
     )
-    return {row.table_fqn: row for row in rows}
+    snapshots = {}
+    for row, position in rows:
+        snapshots[row.table_fqn, row.batch_id] = row
+        if position == 1:
+            snapshots[row.table_fqn, None] = row
+            snapshots[row.table_fqn, "b_snap_empty"] = row
+    return {ref: snapshots[key] for ref, key in baselines.items() if key in snapshots}
 
 
 def analyze(
@@ -274,31 +279,10 @@ def preview_change(
                 or change.column == field.column
             ):
                 raise _invalid("请从来源表的 B1 列中选择不同的物理列")
-            ds = next(ds for ds in doc["datasets"] if ds["name"] == change.dataset)
-            ds["fields"][change.field]["column"] = change.column
+            remap_field(doc, change.field, change.column)
             ref = field.ref
         else:
-            concept = assets.get(change.concept_ref or "")
-            if not concept or concept.kind != "concept":
-                raise _invalid("请选择当前版本中的概念")
-            key_input = f"{change.dataset}:{concept.ref}"
-            if change.role_alias and change.role_alias != "default":
-                key_input += f":{change.role_alias}"
-            key = hashlib.sha256(key_input.encode()).hexdigest()[:20]
-            ref = f"binding:manual__b{key}"
-            binding = {
-                "ref": ref,
-                "concept_ref": concept.ref,
-                "dataset": change.dataset,
-                "field": change.field,
-            }
-            if change.role_alias:
-                binding["role_alias"] = change.role_alias
-            if concept.payload["concept_type"] == "EntityType":
-                binding["composite_keys"] = change.composite_keys or [change.field]
-            if change.filter_predicate and change.filter_predicate.strip():
-                binding["filter_predicate"] = change.filter_predicate.strip()
-            doc.setdefault("concept_mappings", []).append(binding)
+            raise _invalid("请通过原生 Mapping 文档编辑绑定")
         validation = validate_zone_c_document(
             file_path=path, structured_doc=doc, project_type=project.project_type, peer_docs=docs
         )
@@ -335,6 +319,12 @@ def validate_mapping_delta(
             raise _invalid(f"{item.name} · {'、'.join(item.issues)}")
 
 
+def remap_field(doc, field, column):
+    ds = doc["datasets"][0]
+    target = next(f for f in ds["fields"] if f["name"] == field)
+    target["expression"]["sql"] = column
+
+
 def validate_ledger_draft(
     session: Session, project: Project, batch_id: str, path: str, doc: dict[str, Any]
 ) -> None:
@@ -343,7 +333,7 @@ def validate_ledger_draft(
         k: load_strict_yaml(v.yaml_content)
         for k, v in _current_files(session, project.project_id).items()
     }
-    if path not in docs or doc.get("layer") != "mapping":
+    if path not in docs or not path.startswith("semantic_models/"):
         raise _invalid("映射台账仅支持修改现有映射文件")
     before = analyze(session, project, docs, batch_id, include_yaml=False)
     after = analyze(session, project, {**docs, path: doc}, batch_id, include_yaml=False)
@@ -357,11 +347,8 @@ def validate_ledger_draft(
         raise _invalid("请逐项预览映射变更")
     target = changes[0]
     expected = deepcopy(docs[path])
-    if target.kind == "binding" and target.ref not in before:
-        expected.setdefault("concept_mappings", []).append(target.payload)
-    elif target.kind == "field" and target.ref in before:
-        ds = next(d for d in expected["datasets"] if d["name"] == target.dataset)
-        ds["fields"][target.field]["column"] = target.column
+    if target.kind == "field" and target.ref in before:
+        remap_field(expected, target.field, target.column)
     if doc != expected:
         raise _invalid("草稿包含额外变更，请重新预览")
     validate_mapping_delta(before, after, target.ref)

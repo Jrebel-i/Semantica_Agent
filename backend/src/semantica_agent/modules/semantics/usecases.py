@@ -44,8 +44,7 @@ from semantica_agent.modules.semantics.git_repo import (
     ZoneCGitAdapter,
     resolve_project_git_repo,
 )
-from semantica_agent.modules.semantics.legacy_importer import build_legacy_import_plan
-from semantica_agent.modules.semantics.lifecycle import definition_digest, effective_tree, entries
+from semantica_agent.modules.semantics.lifecycle import definition_digest
 from semantica_agent.modules.semantics.models import (
     ZoneCCommit,
     ZoneCCommitRun,
@@ -59,6 +58,9 @@ from semantica_agent.modules.semantics.validator import (
     validate_zone_c_document,
     validate_zone_c_path,
 )
+
+from .mapping_types import build_assets
+from .validator import load_strict_yaml
 
 EntityKind = Literal["concept", "metric", "mapping", "dataset", "binding", "join"]
 DraftOperation = Literal["create", "update", "delete"]
@@ -482,6 +484,8 @@ class BatchFileSummaryModel(BaseModel):
     base_commit: str | None
     content_sha256: str
     diff_text: str
+    structured_doc: dict[str, Any]
+    normalized_yaml: str
 
 
 class ValidateZoneCBatchData(BaseModel):
@@ -525,17 +529,7 @@ def _require_zone_c_project(session, project_id: str, *, require_writable: bool)
 
 def _load_peer_docs(session, project_id: str) -> dict[str, dict[str, Any]]:  # type: ignore[no-untyped-def]
     rows = session.scalars(select(ZoneCFile).where(ZoneCFile.project_id == project_id)).all()
-    out: dict[str, dict[str, Any]] = {}
-    for row in rows:
-        res = validate_zone_c_document(
-            file_path=row.file_path,
-            yaml_content=row.yaml_content,
-            project_type="warehouse",  # only parsing YAML structure here
-            peer_docs={},
-        )
-        if res.structured_doc is not None:
-            out[row.file_path] = res.structured_doc
-    return out
+    return {row.file_path: load_strict_yaml(row.yaml_content) for row in rows}
 
 
 def _build_folder_tree(files: list[ZoneCFile]) -> list[ZoneCFolderNode]:
@@ -596,86 +590,36 @@ def _draft_to_summary(row: ZoneCDraft) -> ZoneCDraftSummary:
 def _extract_mapping_artifacts(
     files: list[ZoneCFile],
 ) -> tuple[list[ZoneCDatasetView], list[ZoneCBindingView], list[ZoneCJoinView], set[str]]:
-    datasets: list[ZoneCDatasetView] = []
-    ds_table_map: dict[str, str] = {}
-    ds_fields_map: dict[str, dict[str, Any]] = {}
-    raw_bindings: list[tuple[str, dict[str, Any]]] = []
-    joins: list[ZoneCJoinView] = []
-
-    mapping_docs = effective_tree(
-        {
-            row.file_path: parse_doc_safely(row.yaml_content)
-            for row in files
-            if row.layer == "mapping"
-        }
+    assets = build_assets(
+        {f.file_path: load_strict_yaml(f.yaml_content) for f in files}, include_yaml=False
     )
-    for row in files:
-        if row.layer != "mapping":
-            continue
-        doc = mapping_docs[row.file_path]
-        for ds in doc.get("datasets") or []:
-            if isinstance(ds, dict) and isinstance(ds.get("name"), str):
-                name = ds["name"]
-                tbl = str(ds.get("table_ref") or "")
-                fields = dict(ds.get("fields") or {})
-                ds_table_map[name] = tbl
-                ds_fields_map[name] = fields
-                datasets.append(
-                    ZoneCDatasetView(
-                        name=name,
-                        table_ref=tbl,
-                        grain=[str(g) for g in (ds.get("grain") or [])],
-                        fields=fields,
-                        file_path=row.file_path,
-                    )
+    datasets = []
+    bindings = []
+    for item in assets.values():
+        if item.kind == "dataset":
+            datasets.append(
+                ZoneCDatasetView(
+                    name=item.dataset,
+                    table_ref=item.table_ref,
+                    grain=item.payload["grain"],
+                    fields=item.payload["fields"],
+                    file_path=item.file_path,
                 )
-        for b in doc.get("concept_mappings") or []:
-            if isinstance(b, dict):
-                raw_bindings.append((row.file_path, b))
-        for j in doc.get("joins") or []:
-            if isinstance(j, dict) and isinstance(j.get("ref"), str):
-                joins.append(
-                    ZoneCJoinView(
-                        ref=j["ref"],
-                        from_dataset=str(j.get("from") or ""),
-                        to_dataset=str(j.get("to") or ""),
-                        join_keys=[
-                            {"from": str(k.get("from")), "to": str(k.get("to"))}
-                            for k in (j.get("join_keys") or [])
-                            if isinstance(k, dict)
-                        ],
-                        partition_alignment=j.get("partition_alignment"),
-                        cardinality=str(j.get("cardinality") or "ManyToOne"),
-                        is_default_join=bool(j.get("is_default_join", False)),
-                        verification_status="unverified",
-                        file_path=row.file_path,
-                    )
-                )
-
-    bindings: list[ZoneCBindingView] = []
-    bound_concept_refs: set[str] = set()
-    for fpath, b in raw_bindings:
-        c_ref = str(b.get("concept_ref") or "")
-        ds_name = str(b.get("dataset") or "")
-        fld_name = str(b.get("field") or "")
-        col_meta = ds_fields_map.get(ds_name, {}).get(fld_name)
-        col_name = str(col_meta.get("column")) if isinstance(col_meta, dict) else fld_name
-        bound_concept_refs.add(c_ref)
-        bindings.append(
-            ZoneCBindingView(
-                binding_ref=str(b.get("ref") or ""),
-                role_alias=b.get("role_alias"),
-                concept_ref=c_ref,
-                dataset=ds_name,
-                table_ref=ds_table_map.get(ds_name, ""),
-                field=fld_name,
-                column=col_name,
-                filter_predicate=b.get("filter_predicate"),
-                composite_keys=[str(k) for k in (b.get("composite_keys") or [])],
-                file_path=fpath,
             )
-        )
-    return datasets, bindings, joins, bound_concept_refs
+        elif item.kind == "binding":
+            field = assets[f"field:{item.dataset}.{item.field}"]
+            bindings.append(
+                ZoneCBindingView(
+                    binding_ref=item.ref,
+                    concept_ref=item.payload["concept_ref"],
+                    dataset=item.dataset,
+                    table_ref=field.table_ref,
+                    field=item.field,
+                    column=field.column,
+                    file_path=item.file_path,
+                )
+            )
+    return datasets, bindings, [], {b.concept_ref for b in bindings}
 
 
 def _reindex_project_entities(
@@ -692,33 +636,11 @@ def _reindex_project_entities(
         .order_by(ZoneCFile.file_path.asc())
     ).all()
 
-    datasets, _bindings, _joins, bound_concept_refs = (
-        _extract_mapping_artifacts(list(files))
-        if project_type == "warehouse"
-        else ([], [], [], set())
+    by_path = {row.file_path: row for row in files}
+    assets = build_assets(
+        {f.file_path: load_strict_yaml(f.yaml_content) for f in files}, include_yaml=False
     )
-    dataset_names = {d.name for d in datasets}
-
-    # Build metric dataset map for derived binding resolution
-    metric_dataset_map: dict[str, str] = {}
-    parsed_files: list[tuple[ZoneCFile, dict[str, Any]]] = []
-    for row in files:
-        res = validate_zone_c_document(
-            file_path=row.file_path,
-            yaml_content=row.yaml_content,
-            project_type="warehouse",
-            peer_docs={},
-        )
-        doc = res.structured_doc
-        if isinstance(doc, dict):
-            parsed_files.append((row, doc))
-            if doc.get("layer") == "semantic":
-                for m in doc.get("metrics") or []:
-                    if isinstance(m, dict) and isinstance(m.get("ref"), str):
-                        if m.get("scope") == "dataset" and isinstance(m.get("dataset"), str):
-                            metric_dataset_map[m["ref"]] = m["dataset"]
-
-    effective = effective_tree({row.file_path: doc for row, doc in parsed_files})
+    bound = {item.payload["concept_ref"] for item in assets.values() if item.kind == "binding"}
     # Delete existing entities and insert cleanly
     old_entities = session.scalars(
         select(ZoneCEntity).where(ZoneCEntity.project_id == project_id)
@@ -727,178 +649,30 @@ def _reindex_project_entities(
         session.delete(ent)
     session.flush()
 
-    for row, _ in parsed_files:
-        doc = effective[row.file_path]
-        layer = row.layer
-        for key, kind in (("rules", "rule"), ("segments", "segment")):
-            for item in doc.get(key, []):
-                session.add(
-                    ZoneCEntity(
-                        entity_id=f"ent_{uuid4().hex[:14]}",
-                        project_id=project_id,
-                        entity_ref=item["ref"],
-                        entity_kind=kind,
-                        sub_type="业务规则" if kind == "rule" else "筛选切片",
-                        display_name=item["display_name"],
-                        description=item.get("description", ""),
-                        file_path=row.file_path,
-                        layer=layer,
-                        origin="override" if item.get("overrides") else "manual",
-                        binding_status="not_applicable" if kind == "rule" else "unverified",
-                        payload_json=json.dumps(item, ensure_ascii=False),
-                        commit_sha=row.commit_sha,
-                        updated_at=ts,
-                    )
-                )
-        if layer == "ontology":
-            for c in doc.get("concepts") or []:
-                if not isinstance(c, dict) or not isinstance(c.get("ref"), str):
-                    continue
-                c_ref = c["ref"]
-                if project_type == "knowledge_only":
-                    b_status = "not_applicable"
-                elif c_ref in bound_concept_refs:
-                    b_status = "bound"
-                else:
-                    b_status = "unbound"
-                session.add(
-                    ZoneCEntity(
-                        entity_id=f"ent_{uuid4().hex[:14]}",
-                        project_id=project_id,
-                        entity_ref=c_ref,
-                        entity_kind="concept",
-                        sub_type=str(c.get("concept_type") or ""),
-                        display_name=str(c.get("display_name") or c_ref),
-                        description=str(c.get("description") or ""),
-                        file_path=row.file_path,
-                        layer=layer,
-                        origin=str(c.get("origin") or "manual"),
-                        binding_status=b_status,
-                        payload_json=json.dumps(c, ensure_ascii=False),
-                        commit_sha=row.commit_sha,
-                        updated_at=ts,
-                    )
-                )
-        elif layer == "semantic":
-            for m in doc.get("metrics") or []:
-                if not isinstance(m, dict) or not isinstance(m.get("ref"), str):
-                    continue
-                m_ref = m["ref"]
-                scope = str(m.get("scope") or "dataset")
-                if project_type == "knowledge_only":
-                    b_status = "not_applicable"
-                elif scope == "dataset":
-                    b_status = "bound" if m.get("dataset") in dataset_names else "unbound"
-                else:
-                    deps = m.get("depends_on_metrics") or []
-                    all_deps_bound = bool(deps) and all(
-                        metric_dataset_map.get(d) in dataset_names for d in deps
-                    )
-                    b_status = "bound" if all_deps_bound else "unbound"
-                session.add(
-                    ZoneCEntity(
-                        entity_id=f"ent_{uuid4().hex[:14]}",
-                        project_id=project_id,
-                        entity_ref=m_ref,
-                        entity_kind="metric",
-                        sub_type=scope,
-                        display_name=str(m.get("display_name") or m_ref),
-                        description=str(m.get("description") or ""),
-                        file_path=row.file_path,
-                        layer=layer,
-                        origin=str(m.get("origin") or "manual"),
-                        binding_status=b_status,
-                        payload_json=json.dumps(m, ensure_ascii=False),
-                        commit_sha=row.commit_sha,
-                        updated_at=ts,
-                    )
-                )
-        elif layer == "mapping" and project_type == "warehouse":
-            m_ref = str(doc.get("ref") or f"mapping:{row.file_path}")
-            session.add(
-                ZoneCEntity(
-                    entity_id=f"ent_{uuid4().hex[:14]}",
-                    project_id=project_id,
-                    entity_ref=m_ref,
-                    entity_kind="mapping",
-                    sub_type="mapping",
-                    display_name=m_ref,
-                    description=(
-                        "Mapping document for "
-                        + ", ".join(d.get("name", "") for d in doc.get("datasets") or [])
-                    ),
-                    file_path=row.file_path,
-                    layer=layer,
-                    origin="manual",
-                    binding_status="unverified",
-                    payload_json=json.dumps(doc, ensure_ascii=False),
-                    commit_sha=row.commit_sha,
-                    updated_at=ts,
-                )
+    for item in assets.values():
+        if item.kind == "field":
+            continue
+        row = by_path[item.file_path]
+        payload = item.payload
+        status = "bound" if item.kind != "concept" or item.ref in bound else "unbound"
+        session.add(
+            ZoneCEntity(
+                entity_id=f"ent_{uuid4().hex[:14]}",
+                project_id=project_id,
+                entity_ref=item.ref,
+                entity_kind=item.kind,
+                sub_type=payload.get("type") or payload.get("scope"),
+                display_name=item.name,
+                description=payload.get("description", ""),
+                file_path=row.file_path,
+                layer=row.layer,
+                origin="manual",
+                binding_status=status if project_type == "warehouse" else "not_applicable",
+                payload_json=json.dumps(payload, ensure_ascii=False),
+                commit_sha=row.commit_sha,
+                updated_at=ts,
             )
-            for ds in doc.get("datasets") or []:
-                if isinstance(ds, dict) and isinstance(ds.get("name"), str):
-                    ds_name = ds["name"]
-                    session.add(
-                        ZoneCEntity(
-                            entity_id=f"ent_{uuid4().hex[:14]}",
-                            project_id=project_id,
-                            entity_ref=f"dataset:{ds_name}",
-                            entity_kind="dataset",
-                            sub_type="dataset",
-                            display_name=ds_name,
-                            description=str(ds.get("table_ref") or ""),
-                            file_path=row.file_path,
-                            layer=layer,
-                            origin="manual",
-                            binding_status="bound",
-                            payload_json=json.dumps(ds, ensure_ascii=False),
-                            commit_sha=row.commit_sha,
-                            updated_at=ts,
-                        )
-                    )
-            for b in doc.get("concept_mappings") or []:
-                if isinstance(b, dict) and isinstance(b.get("ref"), str):
-                    session.add(
-                        ZoneCEntity(
-                            entity_id=f"ent_{uuid4().hex[:14]}",
-                            project_id=project_id,
-                            entity_ref=b["ref"],
-                            entity_kind="binding",
-                            sub_type="binding",
-                            display_name=(
-                                f"{b.get('concept_ref')} -> {b.get('dataset')}.{b.get('field')}"
-                            ),
-                            description=str(b.get("filter_predicate") or ""),
-                            file_path=row.file_path,
-                            layer=layer,
-                            origin="manual",
-                            binding_status="bound",
-                            payload_json=json.dumps(b, ensure_ascii=False),
-                            commit_sha=row.commit_sha,
-                            updated_at=ts,
-                        )
-                    )
-            for j in doc.get("joins") or []:
-                if isinstance(j, dict) and isinstance(j.get("ref"), str):
-                    session.add(
-                        ZoneCEntity(
-                            entity_id=f"ent_{uuid4().hex[:14]}",
-                            project_id=project_id,
-                            entity_ref=j["ref"],
-                            entity_kind="join",
-                            sub_type=str(j.get("cardinality") or ""),
-                            display_name=f"{j.get('from')} -> {j.get('to')}",
-                            description=f"join {j.get('from')} -> {j.get('to')}",
-                            file_path=row.file_path,
-                            layer=layer,
-                            origin="manual",
-                            binding_status="unverified",
-                            payload_json=json.dumps(j, ensure_ascii=False),
-                            commit_sha=row.commit_sha,
-                            updated_at=ts,
-                        )
-                    )
+        )
 
 
 class _ScenarioDocuments:
@@ -974,81 +748,51 @@ def validate_zone_c_batch(
         project = _require_zone_c_project(session, project_id, require_writable=False)
         project_type = project.project_type
 
+        file_rows = session.scalars(
+            select(ZoneCFile).where(ZoneCFile.project_id == project_id)
+        ).all()
+        baseline_map = {
+            row.file_path: BaselineFileRecord(
+                file_path=row.file_path,
+                yaml_content=row.yaml_content,
+                commit_sha=row.commit_sha,
+                structured_doc=parse_doc_safely(row.yaml_content),
+            )
+            for row in file_rows
+        }
         if payload.baseline_files is not None:
-            baseline_map = {
-                validate_zone_c_path(entry.file_path): BaselineFileRecord(
-                    file_path=validate_zone_c_path(entry.file_path),
-                    yaml_content=entry.yaml_content,
-                    commit_sha=entry.commit_sha,
-                    structured_doc=parse_doc_safely(entry.yaml_content),
+            actual = {p: (row.commit_sha, row.yaml_content) for p, row in baseline_map.items()}
+            supplied = {f.file_path: (f.commit_sha, f.yaml_content) for f in payload.baseline_files}
+            if supplied != actual or len(supplied) != len(payload.baseline_files):
+                return ValidateZoneCBatchData(
+                    valid=False,
+                    issues=[
+                        BatchIssueModel(
+                            file_path="",
+                            path="baseline_files",
+                            code="SEMANTIC_BASE_COMMIT_CONFLICT",
+                            message="文件基准与当前项目的完整目录不一致，请刷新后重试",
+                        )
+                    ],
                 )
-                for entry in payload.baseline_files
-            }
-            # A caller-supplied historical tree is not proof of project membership.
-            if any(
-                item.file_path.strip().startswith("scenarios/")
-                for item in [*payload.files, *payload.baseline_files]
-            ):
-                actual = {
-                    row.file_path: (row.commit_sha, row.yaml_content)
-                    for row in session.scalars(
-                        select(ZoneCFile).where(ZoneCFile.project_id == project_id)
-                    )
-                }
-                supplied = {p: (f.commit_sha, f.yaml_content) for p, f in baseline_map.items()}
-                if supplied != actual or len(supplied) != len(payload.baseline_files):
-                    return ValidateZoneCBatchData(
-                        valid=False,
-                        issues=[
-                            BatchIssueModel(
-                                file_path="",
-                                path="baseline_files",
-                                code="SEMANTIC_BASE_COMMIT_CONFLICT",
-                                message="无法核对本项目的场景校验基准",
-                            )
-                        ],
-                    )
-            base_c_commit: str | None = (
-                hashlib.sha256(
-                    json.dumps(
-                        sorted((k, v.commit_sha or "") for k, v in baseline_map.items()),
-                        separators=(",", ":"),
-                    ).encode("utf-8")
-                ).hexdigest()[:16]
-                if baseline_map
-                else "empty_tree"
-            )
+        latest_commit = session.scalar(
+            select(ZoneCCommit)
+            .where(ZoneCCommit.project_id == project_id)
+            .order_by(ZoneCCommit.created_at.desc(), ZoneCCommit.commit_id.desc())
+        )
+        if project.git_head:
+            base_c_commit = project.git_head
+        elif latest_commit is not None:
+            base_c_commit = latest_commit.commit_sha
+        elif baseline_map:
+            base_c_commit = hashlib.sha256(
+                json.dumps(
+                    sorted((k, v.commit_sha or "") for k, v in baseline_map.items()),
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            ).hexdigest()[:16]
         else:
-            file_rows = session.scalars(
-                select(ZoneCFile).where(ZoneCFile.project_id == project_id)
-            ).all()
-            baseline_map = {
-                row.file_path: BaselineFileRecord(
-                    file_path=row.file_path,
-                    yaml_content=row.yaml_content,
-                    commit_sha=row.commit_sha,
-                    structured_doc=parse_doc_safely(row.yaml_content),
-                )
-                for row in file_rows
-            }
-            latest_commit = session.scalar(
-                select(ZoneCCommit)
-                .where(ZoneCCommit.project_id == project_id)
-                .order_by(ZoneCCommit.created_at.desc(), ZoneCCommit.commit_id.desc())
-            )
-            if project.git_head:
-                base_c_commit = project.git_head
-            elif latest_commit is not None:
-                base_c_commit = latest_commit.commit_sha
-            elif baseline_map:
-                base_c_commit = hashlib.sha256(
-                    json.dumps(
-                        sorted((k, v.commit_sha or "") for k, v in baseline_map.items()),
-                        separators=(",", ":"),
-                    ).encode("utf-8")
-                ).hexdigest()[:16]
-            else:
-                base_c_commit = "empty_tree"
+            base_c_commit = "empty_tree"
 
         documents = _ScenarioDocuments(session, project_id, payload.a_snapshot_ref)
         res = validate_zone_c_batch_overlay(
@@ -1084,6 +828,8 @@ def validate_zone_c_batch(
                 base_commit=f.base_commit,
                 content_sha256=f.content_sha256,
                 diff_text=f.diff_text,
+                structured_doc=f.structured_doc,
+                normalized_yaml=f.yaml_content,
             )
             for f in res.prepared_files
         ],
@@ -1314,21 +1060,6 @@ def get_zone_c_entities(
             src_file = file_by_path.get(ent.file_path)
             ent_yaml = render_canonical_yaml(payload)
             override_source = override_diff = None
-            if "overrides" in payload:
-                docs = {p: load_strict_yaml(f.yaml_content) for p, f in file_by_path.items()}
-                for path, _, _, base in entries(docs):
-                    if base["ref"] == entity_ref and "overrides" not in base:
-                        override_source = path
-                        override_diff = "".join(
-                            difflib.unified_diff(
-                                render_canonical_yaml(base).splitlines(keepends=True),
-                                ent_yaml.splitlines(keepends=True),
-                                fromfile=path,
-                                tofile=ent.file_path,
-                            )
-                        )
-                        break
-
             ent_bindings: list[ZoneCBindingView] = []
             if project.project_type == "warehouse" and ent.entity_kind == "concept":
                 ent_bindings = [b for b in binding_views if b.concept_ref == ent.entity_ref]
@@ -2785,103 +2516,12 @@ def import_zone_c_legacy(
     request_id: str,
     now: datetime | None = None,
 ) -> ImportLegacyData:
-    """Import legacy dual templates into idempotent diff-only pending-review drafts."""
     require_permission(actor, "knowledge:assets", project_id=project_id)
-    ts = _utc_now(now)
-    with create_session_factory(engine)() as session:
-        project = _require_zone_c_project(session, project_id, require_writable=True)
-        existing_rows = session.scalars(
-            select(ZoneCFile).where(ZoneCFile.project_id == project_id)
-        ).all()
-        existing_map = {r.file_path: r.yaml_content for r in existing_rows}
-
-        plan = build_legacy_import_plan(
-            domain=payload.domain,
-            project_type=project.project_type,
-            legacy_concepts_yaml=payload.legacy_concepts_yaml,
-            legacy_metrics_yaml=payload.legacy_metrics_yaml,
-            existing_files=existing_map,
-        )
-
-        created: list[ZoneCDraftSummary] = []
-        skipped_dup: list[str] = []
-        review_json = json.dumps(
-            [
-                {"target_ref": r.target_ref, "category": r.category, "reason": r.reason}
-                for r in plan.review_items
-            ],
-            ensure_ascii=False,
-        )
-        stripped_json = json.dumps(plan.stripped_legacy_states, ensure_ascii=False)
-        batch_prop_id = f"prop_mig_{uuid4().hex[:8]}"
-
-        for cand in plan.drafts:
-            existing_draft = session.scalar(
-                select(ZoneCDraft).where(
-                    ZoneCDraft.project_id == project_id,
-                    ZoneCDraft.file_path == cand.file_path,
-                    ZoneCDraft.content_sha256 == cand.content_sha256,
-                    ZoneCDraft.status == "pending_review",
-                )
-            )
-            if existing_draft is not None:
-                skipped_dup.append(cand.file_path)
-                continue
-
-            base_file = next((r for r in existing_rows if r.file_path == cand.file_path), None)
-            draft = ZoneCDraft(
-                draft_id=f"drf_{uuid4().hex[:14]}",
-                proposal_id=f"{batch_prop_id}_{len(created) + 1}",
-                revision=1,
-                project_id=project_id,
-                file_path=cand.file_path,
-                operation=cand.operation,
-                layer=cand.layer,
-                template_version=cand.template_version,
-                base_commit=base_file.commit_sha if base_file else None,
-                yaml_content=cand.yaml_content,
-                content_sha256=cand.content_sha256,
-                diff_text=cand.diff_text,
-                status="pending_review",
-                source="legacy_migration",
-                batch_manifest_sha256=plan.batch_manifest_sha256,
-                review_items_json=review_json,
-                stripped_states_json=stripped_json,
-                commit_message=None,
-                created_by=actor.user.user_id,
-                created_at=ts,
-                updated_at=ts,
-            )
-            session.add(draft)
-            session.flush()
-            created.append(_draft_to_summary(draft))
-
-        _record_audit(
-            session,
-            action="zone_c_legacy_imported",
-            outcome="success",
-            request_id=request_id,
-            now=ts,
-            actor_user_id=actor.user.user_id,
-            actor_username=actor.user.username,
-            session_id=actor.session_id,
-            reason_code=f"{project_id}:{len(created)}_drafts",
-        )
-        session.commit()
-
-        return ImportLegacyData(
-            project_id=project_id,
-            project_type=project.project_type,
-            created_drafts=created,
-            skipped_unchanged_paths=plan.unchanged_paths,
-            skipped_duplicate_paths=skipped_dup,
-            review_items=[
-                ZoneCReviewItemModel(target_ref=r.target_ref, category=r.category, reason=r.reason)
-                for r in plan.review_items
-            ],
-            stripped_legacy_states=plan.stripped_legacy_states,
-            batch_manifest_sha256=plan.batch_manifest_sha256,
-        )
+    raise AppError(
+        status_code=422,
+        code="SEMANTIC_INVALID_PATH",
+        message="已停止旧模板导入，请提交原生 Ossie 文档",
+    )
 
 
 def commit_zone_c_file_baseline(

@@ -3,6 +3,7 @@
 from typing import Annotated
 
 from fastapi import APIRouter, Query, Request, Response
+from pydantic import BaseModel
 
 from semantica_agent.core.envelope import ApiEnvelope, make_envelope
 from semantica_agent.core.request_context import (
@@ -89,6 +90,52 @@ def get_knowledge_zone_c_files(
         request_id=get_request_id(request),
         trace_id=get_trace_id(request),
         data=data,
+    )
+
+
+class PublishedAsset(BaseModel):
+    entity_ref: str
+    file_path: str
+    display_name: str
+    definition: dict[str, object]
+
+
+class PublishedCatalog(BaseModel):
+    release_id: str
+    commit_sha: str
+    items: list[PublishedAsset]
+
+
+@router.get("/api/v1/knowledge/{project_id}/zone-c/published")
+def published_catalog(
+    request: Request,
+    project_id: str,
+    release_id: Annotated[str | None, Query(min_length=1, max_length=64)] = None,
+) -> ApiEnvelope[PublishedCatalog]:
+    """Read the verified active catalog, optionally pinned to the expected release."""
+    actor = _require_actor(request)
+    state = request.app.state
+    view = current_for_export(
+        state.engine, state.settings, project_id, user_id=actor.user.user_id, expected=release_id
+    )
+    items = [
+        PublishedAsset(
+            entity_ref=node["id"],
+            file_path=node["file_path"],
+            display_name=node["name"],
+            definition=node["payload"],
+        )
+        for node in view.manifest["graph"]
+        if node["zone"] == "C" and node["kind"] in {"concept", "metric", "binding"}
+    ]
+    return make_envelope(
+        code="OK",
+        message="success",
+        request_id=get_request_id(request),
+        trace_id=get_trace_id(request),
+        data=PublishedCatalog(
+            release_id=view.release_id, commit_sha=view.manifest["c_commit"], items=items
+        ),
     )
 
 

@@ -32,6 +32,24 @@ S01 运维入口沿用工作台平台管理权限。系统事件和任务的列�
 
 同一票交付对应的 OpenAPI、生成类型、MCP 样例、错误及权限反例。用 [L16](acceptance.md#l16) 验证新消费者，禁止双发旧字段。
 
+### S17.1 数仓候选 · #120
+
+[固定修订和三份摘要](../../backend/src/semantica_agent/_vendor/ossie/README.md)与[项目闭合模型](../../backend/src/semantica_agent/modules/semantics/native.py)共同定义准入。三种文档的 `version` 均为字符串 `0.3.0.dev0`。数据库的 layer、template_version 仅作索引元数据。文件内不接受旧模板或覆盖。示例见 [ADP 三文件](../../web/src/components/adp)，[正反例与故障注入](../../backend/tests/test_native_adp.py)使用同一批输入。
+
+| 所在对象 | 唯一可用的扩展容器 | v1 数据中除必填整数 schema_version=1 外的键 |
+| --- | --- | --- |
+| 本体根、概念 | annotations.semantica | 根可省略且无附加键。String 值类型概念须有 ref、display_name |
+| 语义模型根、数据集指标 | nonportable_extensions 中唯一 vendor_name=SEMANTICA 的 data | 根可省略且无附加键。指标须有 ref |
+| 独立 Mapping 根 | 同上 | bindings，每项仅含 ref、concept_ref、fields。按本体概念和单个 dataset.field 核对标准映射 |
+
+仅接收 `ontology/*.ontology.yaml`、`semantic_models/*.semantic_model.yaml`、`mappings/*.mapping.yaml` 各一层。先拦截内嵌映射、两处文档 iri 和非 JSON 标量，再按 Schema 与整树名称验证。首票每模型单数据集，物理列与 SUM(逻辑字段) 均需 expression.sql。数据集内部标识为 model.dataset，字段再加 .field。不得由指标 ref 推断公式名称。未支持的角色、切片、场景、专题、派生公式和方言补充均拒绝。
+
+单文件 validate 和批量 validate-batch 使用相同校验。批量 files_summary 回传 structured_doc、normalized_yaml 与 diff_text。传入 baseline_files 时必须与本项目当前完整基线的路径、提交及 YAML 逐一一致，重复、缺漏或内容变化均返回 valid=false 和 SEMANTIC_BASE_COMMIT_CONFLICT。手工 proposals 核验 knowledge:assets，可带 preview_manifest_sha256，重新校验不一致返回 409。其他来源、审校队列和裁决核验 distill:manage。在审校队列中改动手工稿文件还要核验 knowledge:assets。批准绑定 project_id、proposal_id、revision、base_c_commit、base_commits、manifest_sha256、evidence_sha256 和审批人。Git 完成后才由提交事件交付 commit_sha。构建复查批准记录和每个文件的摘要。GET `/api/v1/knowledge/{project_id}/zone-c/published` 要求 knowledge:assets，返回 release_id、commit_sha 和 items 中的 entity_ref、file_path、display_name、definition。省略 release_id 读取当前发布，指定时必须命中该发布。未发布不从 Git 或提案补读。共享发布读取与回滚目标须具有匹配的 ossie_revision，缺失或不匹配返回 409 OSSIE_REVISION_MISMATCH。
+
+指标 ai_context 只接受 synonyms、examples、instructions。所有公开字符串（含对象名、说明、展示名及上下文）均不接收 A 区路径、文档标识或原文链接。首票拒绝这些位置的 HTTP(S) 和 file 链接，所有键值禁止 NUL。概念名保留锁定版 BUILT_IN_CONCEPTS 以及项目额外保留的 Timestamp、Double、Binary、Time。数据集和字段归语义模型。以 dataset:<模型名>.<数据集名> 区分各自获批的 B1 快照。即使引用同一物理表，也分别按所属语义模型文件的审批修订核对。
+
+后续契约沿用 0003 对 ADR 0002 第 5 条的唯一输出调整。数仓 c_zone_hits 仅使用 source_path、anchor、start_line、end_line，切换由 S17.8 同步所有消费者。S17.5 纯证据事件绑定 project_id、proposal_id、revision、base_c_commit、evidence_sha256。发布去重须包含构建契约版本、已审证据清单、A/B 快照、Git 和配置。S17.9–10 计划目的区分业务指标、本人明确的独立物理核查和待澄清。服务端固定身份、项目、会话、SA、发布、目标引用、依赖摘要、SQL 摘要、方言和计划版本。待澄清不能执行，目的声明与执行确认分开，变化、过期或撤权使确认失效。
+
 ## MCP 工具与 SSE 事件
 
 S08 持有项目 MCP 传输及工具注册，以下模块提供用例。工具参数、样例和项目类型以契约 §3 为准。

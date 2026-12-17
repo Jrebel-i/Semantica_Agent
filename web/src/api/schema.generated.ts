@@ -2207,6 +2207,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/knowledge/{project_id}/zone-c/published": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Published Catalog
+         * @description Read the verified active catalog, optionally pinned to the expected release.
+         */
+        get: operations["published_catalog_api_v1_knowledge__project_id__zone_c_published_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/knowledge/{project_id}/zone-c/scenario-editor": {
         parameters: {
             query?: never;
@@ -4000,6 +4020,18 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[PublishedCatalog] */
+        ApiEnvelope_PublishedCatalog_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["PublishedCatalog"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[Queries] */
         ApiEnvelope_Queries_: {
             /** Code */
@@ -4718,8 +4750,14 @@ export interface components {
             file_path: string;
             /** Layer */
             layer: string;
+            /** Normalized Yaml */
+            normalized_yaml: string;
             /** Operation */
             operation: string;
+            /** Structured Doc */
+            structured_doc: {
+                [key: string]: unknown;
+            };
             /** Template Version */
             template_version: number;
         };
@@ -5447,6 +5485,8 @@ export interface components {
             files: components["schemas"]["FileChangeInput"][];
             /** Pending Items */
             pending_items?: components["schemas"]["PendingVerificationItemInput"][];
+            /** Preview Manifest Sha256 */
+            preview_manifest_sha256?: string | null;
             /**
              * Source
              * @default manual
@@ -8321,6 +8361,28 @@ export interface components {
              * @enum {string}
              */
             postgresql: "pending" | "done" | "failed";
+        };
+        /** PublishedAsset */
+        PublishedAsset: {
+            /** Definition */
+            definition: {
+                [key: string]: unknown;
+            };
+            /** Display Name */
+            display_name: string;
+            /** Entity Ref */
+            entity_ref: string;
+            /** File Path */
+            file_path: string;
+        };
+        /** PublishedCatalog */
+        PublishedCatalog: {
+            /** Commit Sha */
+            commit_sha: string;
+            /** Items */
+            items: components["schemas"]["PublishedAsset"][];
+            /** Release Id */
+            release_id: string;
         };
         /**
          * PutPersonalEnvVarsInput
@@ -16159,6 +16221,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_MappingPreview_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    published_catalog_api_v1_knowledge__project_id__zone_c_published_get: {
+        parameters: {
+            query?: {
+                release_id?: string | null;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_PublishedCatalog_"];
                 };
             };
             /** @description Validation Error */

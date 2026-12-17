@@ -8,8 +8,8 @@ from .validator import logical_fields
 
 _LAYER_KINDS = {
     "ontology": {"concept", "rule"},
-    "mapping": {"mapping", "segment", "dataset", "field", "binding", "join"},
-    "semantic": {"metric"},
+    "mapping": {"mapping", "segment", "binding", "join"},
+    "semantic": {"dataset", "field", "metric"},
 }
 
 

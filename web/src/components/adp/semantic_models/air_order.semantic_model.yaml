@@ -1,0 +1,33 @@
+version: 0.3.0.dev0
+name: air_order
+datasets:
+- name: orders
+  source: demo.air.eligible_orders
+  fields:
+  - name: order_code
+    expression:
+      sql: order_no
+  - name: pay_amount
+    expression:
+      sql: paid_cny
+  - name: os_type
+    expression:
+      sql: client_os
+  metrics:
+  - name: gmv
+    display_name: 机票成交金额
+    description: 汇总符合统计范围的订单支付金额，单位为元。
+    expression:
+      sql: SUM(pay_amount)
+    ai_context:
+      synonyms:
+      - GMV
+      - 成交额
+      examples:
+      - 昨天机票成交额是多少
+      instructions: 回答时区分成交额与利润。
+    nonportable_extensions:
+    - vendor_name: SEMANTICA
+      data:
+        schema_version: 1
+        ref: metric:air__gmv

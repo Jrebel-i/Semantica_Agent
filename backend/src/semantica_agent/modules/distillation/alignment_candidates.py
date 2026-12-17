@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from sqlalchemy import select
 
 from semantica_agent.modules.semantics.dependencies import impact_refs, index_dependencies
-from semantica_agent.modules.semantics.ledger import _current_files, _review_baselines
+from semantica_agent.modules.semantics.ledger import _current_files, _review_baselines, remap_field
 from semantica_agent.modules.semantics.mapping_types import build_assets
 from semantica_agent.modules.semantics.physical import _TYPES
 from semantica_agent.modules.semantics.validator import load_strict_yaml
@@ -44,8 +44,7 @@ class MappingEdit:
         if self.binding:
             doc.setdefault("concept_mappings", []).append(self.binding)
         else:
-            ds = next(d for d in doc["datasets"] if d["name"] == self.dataset)
-            ds["fields"][self.field]["column"] = self.replacement
+            remap_field(doc, self.field, self.replacement)
         return FileChangeInput(file_path=self.path, structured_doc=doc)
 
 
@@ -104,8 +103,8 @@ def repairs(docs, assets, tables, previous, lineage):
         for name, t in tables.items()
     }
     by_old = {
-        name: {c["column_name"]: c for c in json.loads(t.columns_json)}
-        for name, t in previous.items()
+        ref: {c["column_name"]: c for c in json.loads(t.columns_json)}
+        for ref, t in previous.items()
     }
     for item in assets.values():
         if item.kind != "field" or item.table_ref not in tables:
@@ -114,8 +113,9 @@ def repairs(docs, assets, tables, previous, lineage):
         current = by_table[item.table_ref]
         if item.column in current:
             continue
-        before = previous.get(item.table_ref)
-        original = by_old.get(item.table_ref, {})
+        dataset_ref = f"dataset:{item.dataset}"
+        before = previous.get(dataset_ref)
+        original = by_old.get(dataset_ref, {})
         prior = original.get(item.column)
         matches = []
         if (
@@ -334,7 +334,7 @@ def candidates(db, view, tables):
             )
         )
     )
-    previous = {name: t for name, t in previous.items() if t.batch_id in allowed}
+    previous = {ref: t for ref, t in previous.items() if t.batch_id in allowed}
     columns = {
         (name, c["column_name"]): c
         for name, t in tables.items()

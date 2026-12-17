@@ -54,8 +54,10 @@ def test_rollback_pins_readers_rechecks_stores_and_keeps_newer_work(kb, monkeypa
 
 
 def test_rollback_retains_newer_disables_and_pauses_pending(warehouse):
-    from test_build_diff import REFUND, _next
-    from test_build_sources import prepare_warehouse
+    from native_adp_helpers import commit_adp, native_files, prepare
+    from test_build_diff import _next
+
+    metric = "metric:air__gmv"
 
     from semantica_agent.modules.builds.events import drain
     from semantica_agent.modules.builds.views import read_release
@@ -64,7 +66,8 @@ def test_rollback_retains_newer_disables_and_pauses_pending(warehouse):
     client, gateway, factory, _ = warehouse
     state = client.app.state
     url = URL.replace("proj_kb", "proj_dw")
-    prepare_warehouse(warehouse)
+    prepare(warehouse)
+    commit_adp(client, native_files())
     job = submit(client, "full", url)
     execute(client, job)
     old = current(client, url)
@@ -77,9 +80,9 @@ def test_rollback_retains_newer_disables_and_pauses_pending(warehouse):
         )
 
     base = read()
-    next(r for r in gateway.tables_rows if r["column_name"] == "refund_ticket_cnt")[
-        "column_name"
-    ] = "refund_new"
+    next(r for r in gateway.tables_rows if r["column_name"] == "paid_cny")["column_name"] = (
+        "paid_new"
+    )
     _next(warehouse)
     execute(client, submit(client, url=url))
     new = read()
@@ -87,7 +90,7 @@ def test_rollback_retains_newer_disables_and_pauses_pending(warehouse):
     _next(warehouse)
     path = url.removesuffix("/jobs") + f"/snapshots/{old}/rollback"
     preview = client.get(path).json()["data"]
-    assert REFUND in preview["disabled"] and REFUND in preview["dependencies"]
+    assert metric in preview["disabled"] and metric in preview["dependencies"]
     assert preview["target"]["mapping_sha256"] == base.manifest["mapping_sha256"]
     assert client.post(path, json=dict(expected_release_id=new.release_id)).is_success
     drain(state.engine, state.settings)
@@ -98,7 +101,7 @@ def test_rollback_retains_newer_disables_and_pauses_pending(warehouse):
     assert (
         restored.release_id == old and restored.manifest["b_version"] == base.manifest["b_version"]
     )
-    assert not restored.manifest["evidence"][REFUND]["sql_eligible"]
+    assert not restored.manifest["evidence"][metric]["sql_eligible"]
     latest = submit(client, url=url)
     assert (
         client.get(url, params={"job_id": latest}).json()["data"]["report"]["base_release_id"]

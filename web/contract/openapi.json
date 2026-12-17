@@ -3647,6 +3647,50 @@
         "title": "ApiEnvelope[ProjectMembersData]",
         "type": "object"
       },
+      "ApiEnvelope_PublishedCatalog_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PublishedCatalog"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[PublishedCatalog]",
+        "type": "object"
+      },
       "ApiEnvelope_Queries_": {
         "properties": {
           "code": {
@@ -6205,9 +6249,18 @@
             "title": "Layer",
             "type": "string"
           },
+          "normalized_yaml": {
+            "title": "Normalized Yaml",
+            "type": "string"
+          },
           "operation": {
             "title": "Operation",
             "type": "string"
+          },
+          "structured_doc": {
+            "additionalProperties": true,
+            "title": "Structured Doc",
+            "type": "object"
           },
           "template_version": {
             "title": "Template Version",
@@ -6221,7 +6274,9 @@
           "template_version",
           "base_commit",
           "content_sha256",
-          "diff_text"
+          "diff_text",
+          "structured_doc",
+          "normalized_yaml"
         ],
         "title": "BatchFileSummaryModel",
         "type": "object"
@@ -8267,6 +8322,19 @@
             },
             "title": "Pending Items",
             "type": "array"
+          },
+          "preview_manifest_sha256": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Preview Manifest Sha256"
           },
           "source": {
             "default": "manual",
@@ -16109,6 +16177,61 @@
           }
         },
         "title": "ProvisionStepState",
+        "type": "object"
+      },
+      "PublishedAsset": {
+        "properties": {
+          "definition": {
+            "additionalProperties": true,
+            "title": "Definition",
+            "type": "object"
+          },
+          "display_name": {
+            "title": "Display Name",
+            "type": "string"
+          },
+          "entity_ref": {
+            "title": "Entity Ref",
+            "type": "string"
+          },
+          "file_path": {
+            "title": "File Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "entity_ref",
+          "file_path",
+          "display_name",
+          "definition"
+        ],
+        "title": "PublishedAsset",
+        "type": "object"
+      },
+      "PublishedCatalog": {
+        "properties": {
+          "commit_sha": {
+            "title": "Commit Sha",
+            "type": "string"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/PublishedAsset"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "release_id": {
+            "title": "Release Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "release_id",
+          "commit_sha",
+          "items"
+        ],
+        "title": "PublishedCatalog",
         "type": "object"
       },
       "PutPersonalEnvVarsInput": {
@@ -33261,6 +33384,67 @@
           }
         },
         "summary": "Preview Mapping Change",
+        "tags": [
+          "zone-c-semantics"
+        ]
+      }
+    },
+    "/api/v1/knowledge/{project_id}/zone-c/published": {
+      "get": {
+        "description": "Read the verified active catalog, optionally pinned to the expected release.",
+        "operationId": "published_catalog_api_v1_knowledge__project_id__zone_c_published_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "release_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Release Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_PublishedCatalog_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Published Catalog",
         "tags": [
           "zone-c-semantics"
         ]

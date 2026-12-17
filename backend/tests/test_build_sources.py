@@ -4,6 +4,7 @@ import json
 
 import pytest
 import yaml
+from native_adp_helpers import ZONE, commit_adp, native_files, prepare
 from sqlalchemy import select
 from test_document_migration import _FakeDualModelClient
 from test_document_snapshots import confirm, publish_version, stage
@@ -41,9 +42,11 @@ def test_only_selected_versions_and_reviewed_targets_link_both_ways(kb):
     client.app.state.zone_a_migration_client = Hotel()
     confirm(client, settings, stage(client, "酒店", filename="hotel.md"))
     stage(client, "未发布")
-    target = "concept:air__carrier_code"
+    target = "concept:air__order_code"
     draft = proposal(
-        client, evidence_items=[dict(anchor(first), target_ref=target, start_line=2, end_line=3)]
+        client,
+        files=[native_files()[0]],
+        evidence_items=[dict(anchor(first), target_ref=target, start_line=2, end_line=3)],
     )
     before = compile_project(client)
     assert before["c_commit"] == "empty_tree" and before["b_version"] is None
@@ -136,16 +139,34 @@ def prepare_warehouse(warehouse):
 
 def test_physical_proofs_are_bound_to_delivery_and_unverified_join_is_absent(warehouse):
     client, _, _, root = warehouse
-    batch = prepare_warehouse(warehouse)
+    batch = prepare(warehouse)
+    files = native_files()
+    # A document cannot grant itself JOIN eligibility in this subset.
+    model = yaml.safe_load(files[1]["yaml_content"])
+    model["relationships"] = [{"name": "ticket_terminal", "verified": True}]
+    invalid = client.post(
+        ZONE + "/validate-batch",
+        json={
+            "files": [
+                files[0],
+                {
+                    "file_path": files[1]["file_path"],
+                    "operation": "create",
+                    "structured_doc": model,
+                },
+                files[2],
+            ]
+        },
+    ).json()["data"]
+    assert not invalid["valid"] and invalid["issues"][0]["path"] == "relationships"
+    commit_adp(client, files)
     view = compile_project(client, "proj_dw")
     assert view["b_version"] == batch["batch_id"]
-    assert view["templates"] == {"ontology": 3, "mapping": 1, "semantic": 2}
+    assert view["templates"] == {"ontology": 1, "mapping": 1, "semantic": 1}
     assert view["scope_hash"] and view["mapping_sha256"]
-    join = "join:air__ticket_terminal"
-    assert join in view["quarantine"] and not view["evidence"][join]["sql_eligible"]
-    assert join not in str(view["graph"] + view["chunks"])
-    assert view["evidence"]["binding:air__sales_android"]["sql_eligible"]
-    assert any(g["id"] == "metric:air__net_sales_amt" for g in view["graph"])
+    assert "ticket_terminal" not in str(view["graph"] + view["chunks"])
+    assert view["evidence"]["binding:air__order_code"]["sql_eligible"]
+    assert any(g["id"] == "metric:air__gmv" for g in view["graph"])
     root.rename(root.with_name("offline-b"))
     with pytest.raises((AppError, ValueError)):
         compile_project(client, "proj_dw")
@@ -171,7 +192,7 @@ def test_unrecorded_git_commit_cannot_be_treated_as_empty_tree(kb):
     adapter.ensure_repo()
     assert compile_project(client)["c_commit"] == "empty_tree"
     adapter.commit_files_atomically(
-        files=[("ontology/air.yaml", _air_docs()["ontology/air.yaml"])],
+        files=[(native_files()[0]["file_path"], native_files()[0]["yaml_content"])],
         commit_message="模拟 Git 完成后中断",
         trailers={},
     )
@@ -217,25 +238,21 @@ def test_releases_pin_selected_document_until_new_build(kb):
         assert "待审核" not in str(release.manifest)
 
 
-def test_only_projects_with_scenario_files_pin_the_optional_template(kb):
-    client, settings = kb
-    assert "scenario" not in compile_project(client)["templates"]
-    with create_session_factory(client.app.state.engine)() as session:
-        uid = session.get(Project, "proj_kb").created_by
-    commit_zone_c_file_baseline(
-        client.app.state.engine,
-        "proj_kb",
-        file_path="scenarios/air.yaml",
-        yaml_content="""layer: scenario
-template_version: 1
-scenarios:
-  - ref: scenario:air__adp
-    display_name: 机票 ADP
-    description: 场景组织清单
-""",
-        actor_user_id=uid,
-        zone_c_git_root=settings.resolved_zone_c_git_root,
+def test_standalone_scenarios_rejected_before_commit(kb):
+    client, _ = kb
+    before = compile_project(client)
+    response = client.post(
+        "/api/v1/knowledge/proj_kb/zone-c/validate-batch",
+        json={
+            "files": [
+                {
+                    "file_path": "scenarios/air.yaml",
+                    "operation": "create",
+                    "yaml_content": "layer: scenario\ntemplate_version: 1\nscenarios: []",
+                }
+            ]
+        },
     )
-    view = compile_project(client)
-    assert view["templates"]["scenario"] == 1
-    assert "scenario:air__adp" not in str(view["graph"] + view["chunks"])
+    invalid = response.json()["data"]
+    assert not invalid["valid"] and invalid["issues"][0]["code"] == "SEMANTIC_INVALID_PATH"
+    assert compile_project(client) == before and "scenario" not in before["templates"]

@@ -63,7 +63,7 @@ def build_assets(
     docs: dict[str, dict[str, Any]], *, include_yaml: bool = True
 ) -> dict[str, MappingAsset]:
     """Index one fixed tree by stable ref, including individual logical fields."""
-    from .lifecycle import effective_tree
+    from .native import LAYERS
     from .validator import render_canonical_yaml
 
     items = {}
@@ -81,44 +81,83 @@ def build_assets(
             **context,
         )
 
-    for path, doc in sorted(effective_tree(docs).items()):
-        for scenario in doc.get("scenarios", []):
-            add(path, "scenario", scenario["ref"], scenario)
-        for rule in doc.get("rules", []):
-            add(path, "rule", rule["ref"], rule)
-        for segment in doc.get("segments", []):
-            add(path, "segment", segment["ref"], segment, dataset=segment["dataset"])
-        for concept in doc.get("concepts", []):
-            add(path, "concept", concept.get("ref"), concept)
-        for metric in doc.get("metrics", []):
-            add(path, "metric", metric.get("ref"), metric, dataset=metric.get("dataset"))
-        if doc.get("layer") != "mapping":
-            continue
-        add(path, "mapping", doc.get("ref"), doc)
-        for ds in doc.get("datasets", []):
-            name = ds["name"]
-            table = ds["table_ref"]
-            add(path, "dataset", f"dataset:{name}", ds, dataset=name, table_ref=table)
-            for key, body in ds["fields"].items():
+    for path, doc in sorted(docs.items()):
+        layer = LAYERS[path.split("/")[0]]
+        if layer == "ontology":
+            for c in doc["ontology"]:
+                data = c["annotations"]["semantica"]
+                add(path, "concept", data["ref"], {**c, **data, "ontology": doc["name"]})
+        elif layer == "semantic":
+            for ds in doc["datasets"]:
+                name = doc["name"] + "." + ds["name"]
+                table = ds["source"]
+                fields = {
+                    f["name"]: {**f, "column": f["expression"]["sql"].strip()} for f in ds["fields"]
+                }
                 add(
                     path,
-                    "field",
-                    f"field:{name}.{key}",
-                    body,
+                    "dataset",
+                    "dataset:" + name,
+                    {
+                        "model": doc["name"],
+                        "name": ds["name"],
+                        "source": table,
+                        "fields": fields,
+                        "grain": [],
+                    },
                     dataset=name,
                     table_ref=table,
-                    field=key,
-                    column=body["column"],
                 )
-        for binding in doc.get("concept_mappings", []):
+                for key, field in fields.items():
+                    add(
+                        path,
+                        "field",
+                        f"field:{name}.{key}",
+                        field,
+                        dataset=name,
+                        field=key,
+                        table_ref=table,
+                        column=field["column"],
+                    )
+                for metric in ds["metrics"]:
+                    ref = metric["nonportable_extensions"][0]["data"]["ref"]
+                    add(
+                        path,
+                        "metric",
+                        ref,
+                        {
+                            **metric,
+                            "ref": ref,
+                            "model": doc["name"],
+                            "dataset": name,
+                            "scope": "dataset",
+                        },
+                        dataset=name,
+                    )
+        else:
+            model = doc["semantic_model_ref"]["name"]
+            ontology = doc["ontology_ref"]["name"]
             add(
                 path,
-                "binding",
-                binding["ref"],
-                binding,
-                dataset=binding["dataset"],
-                field=binding["field"],
+                "mapping",
+                f"mapping:{ontology}.{model}",
+                {key: doc[key] for key in ("name", "ontology_ref", "semantic_model_ref")},
             )
-        for join in doc.get("joins", []):
-            add(path, "join", join["ref"], join)
+            for binding in doc["nonportable_extensions"][0]["data"]["bindings"]:
+                ds, key = binding["fields"][0].split(".")
+                name = f"{model}.{ds}"
+                add(
+                    path,
+                    "binding",
+                    binding["ref"],
+                    {
+                        **binding,
+                        "dataset": name,
+                        "field": key,
+                        "ontology": ontology,
+                        "model": model,
+                    },
+                    dataset=name,
+                    field=key,
+                )
     return items

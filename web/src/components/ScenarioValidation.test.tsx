@@ -7,14 +7,26 @@ import { ZoneCSemanticsPanel } from './ZoneCSemanticsPanel';
 
 const project: ProjectItem = {
   storage_backend: 'postgresql',
-  project_id: 'proj_dw', name: '航线数仓', type: 'warehouse', status: 'active',
-  description: '', dtb_pull_configured: true, b_table_count: 3, members_version: 1,
+  project_id: 'proj_dw',
+  name: '航线数仓',
+  type: 'warehouse',
+  status: 'active',
+  description: '',
+  dtb_pull_configured: true,
+  b_table_count: 3,
+  members_version: 1,
   git_repo_url: '',
-  created_at_utc: '', updated_at_utc: '', provision_state: { postgresql: 'done' },
+  created_at_utc: '',
+  updated_at_utc: '',
+  provision_state: { postgresql: 'done' },
 };
 
 function panel(overrides: Partial<ProjectItem> = {}) {
-  return <MemoryRouter><ZoneCSemanticsPanel project={{ ...project, ...overrides }} /></MemoryRouter>;
+  return (
+    <MemoryRouter>
+      <ZoneCSemanticsPanel project={{ ...project, ...overrides }} />
+    </MemoryRouter>
+  );
 }
 
 afterEach(() => {
@@ -37,51 +49,40 @@ scenarios:
       - name: 盈利能力
         metrics: [metric:air__adp_profit]
 `;
-const issue = {
-  path: 'scenarios[0].metric_groups[1].metrics[0]',
-  code: 'SEMANTIC_UNRESOLVED_REF',
-  message: '当前项目和版本中无法解析该引用',
-};
-
-it('retains ADP source and reports the precise error, then shows confirmed versions only in that project', async () => {
+it('keeps rejected scenario YAML in the editor and clears it on project change', async () => {
   const user = userEvent.setup();
   const requests: unknown[] = [];
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
-    if (!url.endsWith('/zone-c/validate')) {
+    if (!url.endsWith('/zone-c/validate-batch')) {
       return Response.json({ code: 'OK', data: { items: { items: [] }, folders: [] } });
     }
-    const body = JSON.parse(String(init.body));
-    requests.push(body);
-    const valid = body.yaml_content === yaml;
+    requests.push(JSON.parse(String(init.body)));
     return Response.json({
       code: 'OK',
       data: {
-        layer: 'scenario', template_version: 1, valid,
-        issues: valid ? [] : [issue],
-        document_versions: valid ? { air_adp_guide: 'v_adp_1' } : {},
-        normalized_yaml: 'normalized',
+        valid: false,
+        issues: [
+          {
+            file_path: path,
+            path: 'files[0].file_path',
+            code: 'SEMANTIC_INVALID_PATH',
+            message: '只支持原生本体、语义模型或独立映射路径',
+          },
+        ],
       },
     });
   });
   const { rerender } = render(panel());
   await user.click(screen.getByTestId('btn-open-zone-c-editor'));
-  const source = screen.getByTestId('textarea-draft-yaml');
-  const invalid = yaml.replace('adp_profit', 'missing');
-  fireEvent.change(screen.getByLabelText('目标路径'), { target: { value: path } });
-  fireEvent.change(source, { target: { value: invalid } });
-  screen.getByTestId('btn-validate-draft').focus();
-  await user.keyboard('{Enter}');
-  expect(await screen.findByRole('alert')).toHaveTextContent(issue.path);
-  expect(source).toHaveValue(invalid);
-  expect(requests).toEqual([expect.objectContaining({ file_path: path, yaml_content: invalid })]);
+  fireEvent.change(screen.getByLabelText('文件路径 1'), { target: { value: path } });
+  const source = screen.getByLabelText(path);
   fireEvent.change(source, { target: { value: yaml } });
-  expect(screen.queryByRole('alert')).toBeNull();
-  await user.click(screen.getByTestId('btn-validate-draft'));
-  expect(await screen.findByText(/v_adp_1/)).toHaveTextContent('air_adp_guide');
+  screen.getByText('预览校验').focus();
+  await user.keyboard('{Enter}');
+  expect(await screen.findByText(/files\[0\].file_path/)).toHaveTextContent(path);
   expect(source).toHaveValue(yaml);
-  expect(screen.getByTestId('btn-mode-form')).toBeDisabled();
-  expect(screen.getByTestId('btn-save-draft')).toBeDisabled();
+  expect(requests).toMatchObject([{ files: [{ file_path: path, yaml_content: yaml }, {}, {}] }]);
+  expect(screen.getByText('保存草稿并送审')).toBeDisabled();
   rerender(panel({ project_id: 'proj_other' }));
-  expect(screen.queryByText(/v_adp_1/)).toBeNull();
   expect(screen.queryByRole('dialog')).toBeNull();
 });

@@ -167,7 +167,7 @@ def _check_binding(
         _block(binding, "dangling", "缺少绑定目标")
         return
     keys = data.get("composite_keys", [])
-    if concept.payload["concept_type"] == "EntityType":
+    if concept.payload["type"] == "EntityType":
         ordered = identifier_fields(
             concept.payload, ds.payload, bound_fields, data.get("role_alias", "default")
         )
@@ -197,7 +197,7 @@ def _check_binding(
             base = physical.split("(")[0].strip()
             if base == "timestamp" and not re.fullmatch(r"timestamp(?:\s*\([0-9]+\))?", physical):
                 base = physical
-            if base not in _TYPES.get(value.payload.get("extends"), set()):
+            if base not in _TYPES.get(value.payload["extends"][0], set()):
                 _block(binding, "incompatible", f"{key} 的 B1 类型与概念值类型不匹配")
     binding.sql_eligible = binding.status == "valid"
 
@@ -278,9 +278,7 @@ def check_physical(
     defaults = Counter()
     for item in items.values():
         if item.kind == "dataset":
-            schema = _check_dataset(
-                item, items, tables.get(item.table_ref), previous.get(item.table_ref)
-            )
+            schema = _check_dataset(item, items, tables.get(item.table_ref), previous.get(item.ref))
             if schema:
                 schemas[item.dataset] = schema
                 for key, field in item.payload["fields"].items():

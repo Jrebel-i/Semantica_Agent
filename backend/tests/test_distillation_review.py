@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import yaml
 from fastapi.testclient import TestClient
+from native_adp_helpers import native_files
 from sqlalchemy import func, select
 
 from semantica_agent.app import create_app
@@ -121,15 +124,9 @@ def test_distillation_review_queue_lifecycle_guards_and_alignment(
 
         # 2. Pure knowledge project forbids `b_zone_alignment` proposals (422)
         kb_ont_yaml = (
-            "layer: ontology\n"
-            "template_version: 3\n"
-            "concepts:\n"
-            "  - ref: concept:kb__term\n"
-            "    concept_type: ValueType\n"
-            "    display_name: 知识术语\n"
-            "    description: 纯知识术语\n"
-            "    extends: String\n"
-            "    origin: manual\n"
+            native_files()[0]["yaml_content"]
+            .replace("name: air", "name: kb")
+            .replace("air__", "kb__")
         )
         r_kb_align = client.post(
             "/api/v1/distillation/proj_kb/proposals",
@@ -139,7 +136,7 @@ def test_distillation_review_queue_lifecycle_guards_and_alignment(
                 "title": "Illegal KB alignment",
                 "files": [
                     {
-                        "file_path": "ontology/kb.yaml",
+                        "file_path": "ontology/kb.ontology.yaml",
                         "operation": "create",
                         "yaml_content": kb_ont_yaml,
                     }
@@ -150,25 +147,12 @@ def test_distillation_review_queue_lifecycle_guards_and_alignment(
         assert r_kb_align.json()["code"] == "PROJECT_NO_WAREHOUSE_ZONE"
 
         # 3. Hook S06 ZoneCDraft -> auto-registers S11 manual proposal in same transaction
-        s06_doc = {
-            "layer": "ontology",
-            "template_version": 3,
-            "concepts": [
-                {
-                    "ref": "concept:air__route_kind",
-                    "concept_type": "ValueType",
-                    "display_name": "航线类型",
-                    "description": "国内/国际航线属性",
-                    "extends": "String",
-                    "origin": "manual",
-                }
-            ],
-        }
+        s06_doc = yaml.safe_load(kb_ont_yaml)
         r_s06_draft = client.post(
             "/api/v1/knowledge/proj_dw/zone-c/drafts",
             headers=admin_h,
             json={
-                "file_path": "ontology/route_kind.yaml",
+                "file_path": "ontology/route_kind.ontology.yaml",
                 "operation": "create",
                 "structured_doc": s06_doc,
                 "commit_message": "新增航线类型概念",
@@ -205,7 +189,7 @@ def test_distillation_review_queue_lifecycle_guards_and_alignment(
                 "title": "Form vs YAML Parity",
                 "files": [
                     {
-                        "file_path": "ontology/parity.yaml",
+                        "file_path": "ontology/parity.ontology.yaml",
                         "operation": "create",
                         "structured_doc": s06_doc,
                     }
@@ -223,69 +207,9 @@ def test_distillation_review_queue_lifecycle_guards_and_alignment(
         )
 
         # 5. Atomic cross-file validation (ontology + mapping + semantic) + failed batch atomicity
-        ont_doc = {
-            "layer": "ontology",
-            "template_version": 3,
-            "concepts": [
-                {
-                    "ref": "concept:shop__region",
-                    "concept_type": "ValueType",
-                    "display_name": "销售大区",
-                    "description": "区域划分",
-                    "extends": "String",
-                    "origin": "manual",
-                }
-            ],
-        }
-        map_doc = {
-            "layer": "mapping",
-            "template_version": 1,
-            "ref": "mapping:shop__orders",
-            "approval_policy": "manual_required",
-            "datasets": [
-                {
-                    "name": "orders",
-                    "table_ref": "hive.shop_dw.dws_orders_1d",
-                    "grain": ["day_num", "region_code"],
-                    "fields": {
-                        "day_num": {"column": "day_num"},
-                        "region_code": {"column": "region_code"},
-                        "net_amt": {"column": "raw_net_sales_amt"},
-                    },
-                }
-            ],
-            "concept_mappings": [
-                {
-                    "ref": "binding:shop__orders_region",
-                    "concept_ref": "concept:shop__region",
-                    "dataset": "orders",
-                    "field": "region_code",
-                }
-            ],
-        }
-        sem_doc = {
-            "layer": "semantic",
-            "template_version": 2,
-            "metrics": [
-                {
-                    "ref": "metric:shop__net_gmv",
-                    "display_name": "净成交额",
-                    "description": "按净成交汇总",
-                    "origin": "manual",
-                    "approval_policy": "manual_required",
-                    "scope": "dataset",
-                    "dataset": "orders",
-                    "expression": {"sql": "SUM(net_amt)"},
-                    "supported_dimensions": ["concept:shop__region"],
-                }
-            ],
-        }
-
-        # Invalid cross-file batch (bare physical column from peer mapping) must reject atomically
-        bad_sem_doc = {
-            **sem_doc,
-            "metrics": [{**sem_doc["metrics"][0], "expression": {"sql": "SUM(raw_net_sales_amt)"}}],
-        }
+        ont_doc, sem_doc, map_doc = [yaml.safe_load(f["yaml_content"]) for f in native_files()]
+        bad_sem_doc = deepcopy(sem_doc)
+        bad_sem_doc["datasets"][0]["metrics"][0]["expression"]["sql"] = "SUM(paid_cny)"
         r_bad_batch = client.post(
             "/api/v1/distillation/proj_dw/proposals",
             headers=admin_h,
@@ -294,7 +218,7 @@ def test_distillation_review_queue_lifecycle_guards_and_alignment(
                 "title": "Broken Cross-File",
                 "files": [
                     {
-                        "file_path": "ontology/shop.yaml",
+                        "file_path": "ontology/shop.ontology.yaml",
                         "operation": "create",
                         "structured_doc": ont_doc,
                     },
@@ -304,7 +228,7 @@ def test_distillation_review_queue_lifecycle_guards_and_alignment(
                         "structured_doc": map_doc,
                     },
                     {
-                        "file_path": "semantic/shop.yaml",
+                        "file_path": "semantic_models/shop.semantic_model.yaml",
                         "operation": "create",
                         "structured_doc": bad_sem_doc,
                     },
@@ -322,7 +246,7 @@ def test_distillation_review_queue_lifecycle_guards_and_alignment(
                 "title": "Shop 3-Layer Batch",
                 "files": [
                     {
-                        "file_path": "ontology/shop.yaml",
+                        "file_path": "ontology/shop.ontology.yaml",
                         "operation": "create",
                         "structured_doc": ont_doc,
                     },
@@ -332,7 +256,7 @@ def test_distillation_review_queue_lifecycle_guards_and_alignment(
                         "structured_doc": map_doc,
                     },
                     {
-                        "file_path": "semantic/shop.yaml",
+                        "file_path": "semantic_models/shop.semantic_model.yaml",
                         "operation": "create",
                         "structured_doc": sem_doc,
                     },
@@ -343,7 +267,7 @@ def test_distillation_review_queue_lifecycle_guards_and_alignment(
         cross_data = r_cross.json()["data"]
         cross_id = cross_data["proposal_id"]
         assert cross_data["file_count"] == 3
-        assert cross_data["affected_metrics"] == ["metric:shop__net_gmv"]
+        assert cross_data["affected_metrics"] == ["metric:air__gmv"]
         rev1_manifest = cross_data["manifest_sha256"]
 
         # 6. Revision conflict + manifest mismatch + approve + re-edit invalidating prior approval
@@ -406,10 +330,8 @@ def test_distillation_review_queue_lifecycle_guards_and_alignment(
             engine.dispose()
 
         # Modifying via PATCH /draft bumps to rev 2 and invalidates prior approval
-        ont_doc_v2 = {
-            **ont_doc,
-            "concepts": [{**ont_doc["concepts"][0], "display_name": "销售大区(修订)"}],
-        }
+        ont_doc_v2 = deepcopy(ont_doc)
+        ont_doc_v2["ontology"][0]["annotations"]["semantica"]["display_name"] = "订单编号(修订)"
         r_patch2 = client.patch(
             f"/api/v1/distillation/proj_dw/items/{cross_id}/draft",
             headers=admin_h,
@@ -418,7 +340,7 @@ def test_distillation_review_queue_lifecycle_guards_and_alignment(
                 "summary_note": "Adjust display name",
                 "files": [
                     {
-                        "file_path": "ontology/shop.yaml",
+                        "file_path": "ontology/shop.ontology.yaml",
                         "operation": "create",
                         "structured_doc": ont_doc_v2,
                     },
@@ -428,7 +350,7 @@ def test_distillation_review_queue_lifecycle_guards_and_alignment(
                         "structured_doc": map_doc,
                     },
                     {
-                        "file_path": "semantic/shop.yaml",
+                        "file_path": "semantic_models/shop.semantic_model.yaml",
                         "operation": "create",
                         "structured_doc": sem_doc,
                     },
@@ -465,7 +387,7 @@ def test_distillation_review_queue_lifecycle_guards_and_alignment(
                 "title": "Duplicate Rejected Evidence",
                 "files": [
                     {
-                        "file_path": "ontology/shop.yaml",
+                        "file_path": "ontology/shop.ontology.yaml",
                         "operation": "create",
                         "structured_doc": ont_doc_v2,
                     },
@@ -475,7 +397,7 @@ def test_distillation_review_queue_lifecycle_guards_and_alignment(
                         "structured_doc": map_doc,
                     },
                     {
-                        "file_path": "semantic/shop.yaml",
+                        "file_path": "semantic_models/shop.semantic_model.yaml",
                         "operation": "create",
                         "structured_doc": sem_doc,
                     },
@@ -502,18 +424,8 @@ def test_distillation_review_queue_lifecycle_guards_and_alignment(
             commit_zone_c_file_baseline(
                 engine,
                 "proj_dw",
-                file_path="ontology/shop.yaml",
-                yaml_content=(
-                    "layer: ontology\n"
-                    "template_version: 3\n"
-                    "concepts:\n"
-                    "  - ref: concept:shop__region\n"
-                    "    concept_type: ValueType\n"
-                    "    display_name: 基线V1\n"
-                    "    description: 基线\n"
-                    "    extends: String\n"
-                    "    origin: manual\n"
-                ),
+                file_path="ontology/shop.ontology.yaml",
+                yaml_content=yaml.safe_dump(ont_doc),
                 actor_user_id=admin_res.user_id,
             )
         finally:
@@ -540,7 +452,7 @@ def test_distillation_review_queue_lifecycle_guards_and_alignment(
                 "title": "Align orders amount column",
                 "files": [
                     {
-                        "file_path": "ontology/align_col.yaml",
+                        "file_path": "ontology/align_col.ontology.yaml",
                         "operation": "create",
                         "yaml_content": kb_ont_yaml,
                     }

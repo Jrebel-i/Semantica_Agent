@@ -1,0 +1,373 @@
+/// <reference types="vite/client" />
+import { useEffect, useRef, useState } from 'react';
+import { RequestGenerationGuard } from '../lib/apiClient';
+import { createDistillationProposal } from '../lib/distillationApi';
+import {
+  previewRevision,
+  readPublishedModels,
+  type BatchChange,
+  type BatchPreview,
+  type PublishedCatalog,
+  type ZoneCEntityDetail,
+} from '../lib/semanticsApi';
+import { AccessibleModal } from './AccessibleModal';
+import ontology from './adp/ontology/air.ontology.yaml?raw';
+import model from './adp/semantic_models/air_order.semantic_model.yaml?raw';
+import mapping from './adp/mappings/air_order.mapping.yaml?raw';
+
+const sample: BatchChange[] = [
+  { operation: 'create', file_path: 'ontology/air.ontology.yaml', yaml_content: ontology },
+  {
+    operation: 'create',
+    file_path: 'semantic_models/air_order.semantic_model.yaml',
+    yaml_content: model,
+  },
+  { operation: 'create', file_path: 'mappings/air_order.mapping.yaml', yaml_content: mapping },
+];
+const control =
+  'rounded-lg border border-[var(--line)] bg-[var(--sheet)] px-3 py-2 text-sm disabled:opacity-50';
+const input = control + ' w-full min-w-0';
+
+type Props = {
+  projectId: string;
+  onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
+};
+
+function useGuard() {
+  const guard = useRef(new RequestGenerationGuard()).current;
+  useEffect(() => () => guard.abort(), [guard]);
+  return guard;
+}
+
+export function PublishedModels({ projectId, onUnauthorized }: Props) {
+  const guard = useGuard();
+  const [release, setRelease] = useState('');
+  const [result, setResult] = useState<PublishedCatalog | null>(null);
+  const [message, setMessage] = useState('');
+  async function read() {
+    const { generation, signal } = guard.next();
+    setMessage('正在核对发布…');
+    setResult(null);
+    const res = await readPublishedModels(projectId, release.trim(), signal);
+    if (!guard.isCurrent(generation)) return;
+    if (res.kind === 'unauthorized') onUnauthorized?.(res);
+    setMessage(res.ok ? '' : res.message);
+    setResult(res.ok ? res.data : null);
+  }
+  return (
+    <section className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-4">
+      <form
+        className="flex flex-wrap items-center gap-2"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void read();
+        }}
+      >
+        <strong className="text-sm">生效版本</strong>
+        <input
+          aria-label="发布号"
+          className={control}
+          placeholder="留空读取当前发布"
+          value={release}
+          onChange={(e) => {
+            guard.abort();
+            setRelease(e.target.value);
+            setResult(null);
+            setMessage('');
+          }}
+        />
+        <button className={control}>读取发布</button>
+        <span role="status" className="text-xs">
+          {message}
+        </span>
+      </form>
+      {result && (
+        <>
+          <p className="break-all font-mono text-xs">
+            {result.release_id} · {result.commit_sha}
+          </p>
+          {result.items.map((asset) => (
+            <details key={asset.entity_ref}>
+              <summary className="cursor-pointer break-all text-sm">
+                {asset.display_name} · {asset.entity_ref}
+              </summary>
+              <pre className="overflow-auto p-2 text-xs">
+                {JSON.stringify(asset.definition, null, 2)}
+              </pre>
+            </details>
+          ))}
+        </>
+      )}
+    </section>
+  );
+}
+
+// Only edit leaves of server-validated documents. Preserve sibling entries and value types.
+function Fields({
+  value,
+  path,
+  change,
+}: {
+  value: unknown;
+  path: string;
+  change: (next: unknown) => void;
+}) {
+  if (Array.isArray(value))
+    return (
+      <>
+        {value.map((v, i) => (
+          <Fields
+            key={i}
+            value={v}
+            path={path + '[' + i + ']'}
+            change={(next) => change(value.map((x, j) => (i === j ? next : x)))}
+          />
+        ))}
+      </>
+    );
+  if (value && typeof value === 'object')
+    return (
+      <>
+        {Object.entries(value).map(([key, v]) => (
+          <Fields
+            key={key}
+            value={v}
+            path={path ? path + '.' + key : key}
+            change={(next) => change({ ...value, [key]: next })}
+          />
+        ))}
+      </>
+    );
+  if (typeof value !== 'string')
+    return (
+      <p className="break-all text-xs">
+        {path} · {String(value)}
+      </p>
+    );
+  return (
+    <label className="block min-w-0 break-all text-xs">
+      {path}
+      <textarea
+        className={input}
+        rows={value.includes('\n') ? 4 : 1}
+        value={value}
+        onChange={(e) => change(e.target.value)}
+      />
+    </label>
+  );
+}
+
+export function NativeEditor({
+  projectId,
+  detail,
+  knowledgeOnly,
+  close,
+  onUnauthorized,
+}: Props & {
+  detail: ZoneCEntityDetail | null;
+  knowledgeOnly: boolean;
+  close: () => void;
+}) {
+  const guard = useGuard();
+  const [files, setFiles] = useState<BatchChange[]>(() =>
+    detail
+      ? [
+          {
+            file_path: detail.file_path,
+            operation: 'update',
+            yaml_content: detail.source_file_yaml,
+          },
+        ]
+      : sample.slice(0, knowledgeOnly ? 1 : 3),
+  );
+  const [form, setForm] = useState(false);
+  const [preview, setPreview] = useState<BatchPreview | null>(null);
+  const [message, setMessage] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [sent, setSent] = useState(false);
+  function update(i: number, patch: Partial<BatchChange>) {
+    setFiles(files.map((f, j) => (i === j ? { ...f, ...patch } : f)));
+    setPreview(null);
+    setMessage('');
+  }
+  function importYaml(index: number, file: File) {
+    const { generation } = guard.next();
+    setBusy(true);
+    setPreview(null);
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      if (!guard.isCurrent(generation)) return;
+      setBusy(false);
+      if (reader.error || typeof reader.result !== 'string') {
+        setMessage('文件读取失败，原输入已保留');
+        return;
+      }
+      update(index, { yaml_content: reader.result });
+    };
+    reader.readAsText(file);
+  }
+  async function validate(next = form) {
+    const { generation, signal } = guard.next();
+    setBusy(true);
+    setMessage('');
+    setPreview(null);
+    const res = await previewRevision(projectId, files, null, signal);
+    if (!guard.isCurrent(generation)) return;
+    setBusy(false);
+    if (res.kind === 'unauthorized') onUnauthorized?.(res);
+    const data = res.data;
+    if (!res.ok || !data) return setMessage(res.message);
+    if (!data.valid)
+      return setMessage(
+        data.issues?.map((i) => [i.file_path, i.path, i.message].join(' · ')).join('\n') || '校验失败',
+      );
+    if (detail && data.base_commits?.[detail.file_path] !== detail.commit_sha)
+      return setMessage('文件已更新，当前输入已保留。请重新加载并核对差异。');
+    if (next !== form) {
+      const summaries = data.files_summary ?? [];
+      if (
+        !files.every((file) =>
+          summaries.some((f) => f.file_path === file.file_path && f.structured_doc && f.normalized_yaml),
+        )
+      )
+        return setMessage('缺少完整文档，无法切换编辑模式。');
+      setFiles(
+        files.map(({ file_path, operation }) => {
+          const f = summaries.find((item) => item.file_path === file_path)!;
+          return {
+            file_path,
+            operation,
+            ...(next ? { structured_doc: f.structured_doc } : { yaml_content: f.normalized_yaml }),
+          };
+        }),
+      );
+      setForm(next);
+    }
+    setPreview(data);
+  }
+  async function submit() {
+    if (!preview?.manifest_sha256 || busy || sent) return;
+    const { generation, signal } = guard.next();
+    setBusy(true);
+    const res = await createDistillationProposal(
+      projectId,
+      {
+        title: detail ? ('修订 ' + detail.display_name).slice(0, 256) : '导入 Ossie 原生模型',
+        source: 'manual',
+        summary: '',
+        decision_rationale: '',
+        files,
+        preview_manifest_sha256: preview.manifest_sha256,
+      },
+      signal,
+    );
+    if (!guard.isCurrent(generation)) return;
+    setBusy(false);
+    if (res.kind === 'unauthorized') onUnauthorized?.(res);
+    if (!res.ok || !res.data) {
+      setPreview(null);
+      setMessage(res.message);
+      return;
+    }
+    setSent(true);
+    setMessage('草稿已送审 · ' + res.data.proposal_id + ' · 尚未发布');
+  }
+  return (
+    <AccessibleModal
+      open
+      maxWidthClass="max-w-4xl"
+      title="编辑原生模型"
+      description={
+        detail
+          ? '修改完整源文件，核对差异后再送审。'
+          : '已载入示例，可粘贴 YAML 替换。请核对三段表名和物理列。'
+      }
+      onClose={() => {
+        if (!busy) close();
+      }}
+    >
+      <div className="space-y-3">
+        <div className="flex flex-wrap gap-2">
+          <button
+            className={control}
+            disabled={busy || sent || form}
+            onClick={() => void validate(true)}
+          >
+            表单
+          </button>
+          <button
+            className={control}
+            disabled={busy || sent || !form}
+            onClick={() => void validate(false)}
+          >
+            YAML
+          </button>
+          <button className={control} disabled={busy || sent} onClick={() => void validate()}>
+            预览校验
+          </button>
+        </div>
+        <fieldset disabled={busy || sent} className="space-y-3">
+          {files.map((file, i) => (
+            <section key={i} className="space-y-2 rounded-xl border border-[var(--line)] p-3">
+              <input
+                className={input}
+                aria-label={'文件路径 ' + (i + 1)}
+                readOnly={!!detail}
+                value={file.file_path}
+                onChange={(e) => update(i, { file_path: e.target.value })}
+              />
+              {!form && (
+                <label className="block text-xs">
+                  导入 YAML · {i + 1}
+                  <input
+                    type="file"
+                    className="ml-2 max-w-full"
+                    accept=".yaml"
+                    onChange={(e) => {
+                      const selected = e.target.files?.[0];
+                      if (selected) importYaml(i, selected);
+                      e.target.value = '';
+                    }}
+                  />
+                </label>
+              )}
+              {form ? (
+                <div className="grid gap-2 md:grid-cols-2">
+                  <Fields
+                    value={file.structured_doc}
+                    path=""
+                    change={(v) => update(i, { structured_doc: v as Record<string, unknown> })}
+                  />
+                </div>
+              ) : (
+                <textarea
+                  className={input + ' font-mono'}
+                  aria-label={file.file_path}
+                  rows={10}
+                  value={file.yaml_content ?? ''}
+                  onChange={(e) => update(i, { yaml_content: e.target.value })}
+                />
+              )}
+            </section>
+          ))}
+        </fieldset>
+        {preview?.files_summary?.map((f) => (
+          <details key={f.file_path}>
+            <summary className="cursor-pointer break-all text-sm">核对差异 · {f.file_path}</summary>
+            <pre className="overflow-auto text-xs">{f.diff_text}</pre>
+          </details>
+        ))}
+        <p role="status" className="whitespace-pre-wrap break-all text-sm">
+          {busy ? '处理中…' : message}
+        </p>
+        <button
+          className={control}
+          disabled={!preview?.manifest_sha256 || sent || busy}
+          onClick={() => void submit()}
+        >
+          保存草稿并送审
+        </button>
+      </div>
+    </AccessibleModal>
+  );
+}

@@ -285,3 +285,13 @@ export function previewRevision(projectId: string, files: BatchChange[], snapsho
     method: 'POST', body: { files, a_snapshot_ref: snapshot }, signal,
   });
 }
+
+export type PublishedCatalog = components['schemas']['PublishedCatalog'];
+
+export function readPublishedModels(projectId: string, release: string, signal: AbortSignal) {
+  const query = release ? '?' + new URLSearchParams({release_id: release}) : '';
+  return apiRequest<PublishedCatalog>(
+    `/api/v1/knowledge/${encodeURIComponent(projectId)}/zone-c/published${query}`,
+    { signal },
+  );
+}

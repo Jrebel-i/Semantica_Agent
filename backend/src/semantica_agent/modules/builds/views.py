@@ -31,6 +31,18 @@ class ReleaseView:
     withdrawn_sections: frozenset[str] = frozenset()
 
 
+def require_native_release(project: Project, manifest: dict) -> None:
+    """Only warehouse releases are tied to the pinned native model contract."""
+    from ..semantics.native import REVISION
+
+    if project.project_type == "warehouse" and manifest.get("ossie_revision") != REVISION:
+        raise AppError(
+            status_code=409,
+            code="OSSIE_REVISION_MISMATCH",
+            message="发布的 Ossie 修订缺失或不匹配，请重新构建",
+        )
+
+
 def read_release(
     engine: Engine, settings: Settings, pid: str, *, user_id: str, release_id: str | None = None
 ) -> ReleaseView:
@@ -103,6 +115,7 @@ def _read(
         if digest(build.manifest) != build.published_digest:
             raise AppError(status_code=503, code="RELEASE_INVALID", message="发布清单无法核验")
         inputs = json.loads(build.manifest)
+        require_native_release(project, inputs)
         # Preserve the pinned content while enforcing a subsequent archive transition.
         a_recall_enabled = (
             inputs.get("a_policy", {"online_recall": True}).get("online_recall") is True

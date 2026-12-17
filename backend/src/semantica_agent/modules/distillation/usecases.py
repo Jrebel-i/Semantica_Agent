@@ -41,7 +41,6 @@ from semantica_agent.modules.semantics.batch_validator import (
     parse_doc_safely,
     validate_zone_c_batch_overlay,
 )
-from semantica_agent.modules.semantics.legacy_importer import build_legacy_import_plan
 from semantica_agent.modules.semantics.models import (
     ZoneCCommit,
     ZoneCCommitRun,
@@ -164,6 +163,7 @@ class CreateProposalRequest(BaseModel):
     ] = "manual"
     title: str = Field(min_length=1, max_length=256)
     summary: str = ""
+    preview_manifest_sha256: str | None = Field(default=None, min_length=64, max_length=64)
     files: list[FileChangeInput] = Field(min_length=1)
     evidence_refs: list[str] = Field(default_factory=list)
     evidence_items: list[EvidenceAnchorInput] = Field(default_factory=list)
@@ -1516,7 +1516,8 @@ def create_distillation_proposal(
     now: datetime | None = None,
 ) -> DistillationProposalDetail:
     """Create a multi-file review proposal with frozen snapshots and evidence."""
-    require_permission(actor, "distill:manage", project_id=project_id)
+    permission = "knowledge:assets" if payload.source == "manual" else "distill:manage"
+    require_permission(actor, permission, project_id=project_id)
     ts = _utc_now(now)
     with create_session_factory(engine).begin() as session:
         project = _require_zone_c_project(session, project_id, require_writable=True)
@@ -1539,6 +1540,15 @@ def _register_draft(session, project, actor, payload, request_id, ts):
         actor=actor,
         file_inputs=payload.files,
     )
+    if (
+        payload.preview_manifest_sha256 is not None
+        and payload.preview_manifest_sha256 != manifest_sha256
+    ):
+        raise AppError(
+            status_code=409,
+            code="SEMANTIC_BASE_COMMIT_CONFLICT",
+            message="预览基准已变化，请核对后重新预览",
+        )
     field_pairs = [fp.model_dump() for fp in payload.field_pairs]
     ambiguities, clarifications, _unresolved = _normalize_ambiguities_and_clarifications(
         raw_ambiguities=list(payload.ambiguous_candidates),
@@ -1577,80 +1587,12 @@ def convert_legacy_import_to_proposal(
     request_id: str,
     now: datetime | None = None,
 ) -> DistillationProposalDetail:
-    """Convert legacy dual templates into a fresh S11 multi-file proposal with S11 manifest."""
     require_permission(actor, "distill:manage", project_id=project_id)
-    ts = _utc_now(now)
-    with create_session_factory(engine).begin() as session:
-        project = _require_project(session, project_id)
-        existing_rows = list(
-            session.scalars(select(ZoneCFile).where(ZoneCFile.project_id == project_id)).all()
-        )
-        existing_map = {r.file_path: r.yaml_content for r in existing_rows}
-        plan = build_legacy_import_plan(
-            domain=payload.domain,
-            project_type=project.project_type,
-            legacy_concepts_yaml=payload.legacy_concepts_yaml,
-            legacy_metrics_yaml=payload.legacy_metrics_yaml,
-            existing_files=existing_map,
-        )
-        if not plan.drafts:
-            raise AppError(
-                status_code=422,
-                code="DISTILL_EMPTY_FILES",
-                message=(
-                    "Legacy import contains no effective changes after filtering unchanged files"
-                ),
-            )
-
-        file_inputs = [
-            FileChangeInput(
-                file_path=d.file_path,
-                operation="update" if d.operation == "update" else "create",
-                yaml_content=d.yaml_content,
-            )
-            for d in plan.drafts
-        ]
-        prepared_files, base_commits, manifest_sha256, impact_summary = _validate_and_prepare_files(
-            session=session,
-            project=project,
-            file_inputs=file_inputs,
-            actor=actor,
-        )
-        pending_items = [
-            {
-                "item_id": f"leg_{idx + 1}",
-                "target_ref": item.target_ref,
-                "description": f"[{item.category}] {item.reason}",
-                "required": True,
-                "status": "UNRESOLVED",
-                "resolution_note": "",
-            }
-            for idx, item in enumerate(plan.review_items)
-        ]
-        return _create_frozen_proposal_record(
-            session,
-            project=project,
-            actor=actor,
-            request_id=request_id,
-            ts=ts,
-            source="manual",
-            title=payload.title,
-            summary=payload.summary or f"Converted from legacy import ({payload.domain})",
-            prepared_files=prepared_files,
-            base_commits=base_commits,
-            manifest_sha256=manifest_sha256,
-            impact_summary=impact_summary,
-            evidence_refs=list(payload.evidence_refs),
-            evidence_items=[ev.model_dump() for ev in payload.evidence_items],
-            pending_items=pending_items,
-            conflicts=[],
-            field_pairs=[],
-            ambiguities=[],
-            clarifications={},
-            decision_rationale="",
-            legacy_source_manifest_sha256=plan.batch_manifest_sha256,
-            summary_note="Converted legacy import plan to verified S11 manifest v1",
-        )
+    raise AppError(
+        status_code=422,
+        code="SEMANTIC_INVALID_PATH",
+        message="已停止旧模板转换，请提交原生 Ossie 文档",
+    )
 
 
 def _require_reconciled(engine, project, proposal, git_root):
@@ -1791,6 +1733,8 @@ def patch_distillation_draft(
                 payload = initial_draft(session, proposal, current_rev)
 
         if payload.files is not None:
+            if proposal.source == "manual":
+                require_permission(actor, "knowledge:assets", project_id=project_id)
             if not payload.files:
                 raise AppError(
                     status_code=422,
@@ -1892,7 +1836,7 @@ def patch_distillation_draft(
         actor = lock_revision_actor(session, project_id, actor, "distill:manage")
         session.refresh(project)
         session.refresh(proposal)
-        if proposal.source == "manual" and any(f["layer"] == "scenario" for f in prepared_files):
+        if proposal.source == "manual" and payload.files is not None:
             require_permission(actor, "knowledge:assets", project_id=project_id)
         _require_zone_c_project(session, project_id, require_writable=True)
         if proposal.current_revision != payload.expected_revision or before != (

@@ -1,0 +1,142 @@
+{
+  "valid": true,
+  "manifest_sha256": "7a8e6c34bc92e8a02f3b94c7cfb4e906ea16e7c11eae6c0b41fad914e2e6215b",
+  "files_summary": [
+    {
+      "file_path": "mappings/air_order.mapping.yaml",
+      "operation": "create",
+      "structured_doc": {
+        "version": "0.3.0.dev0",
+        "name": "air_order_mapping",
+        "ontology_ref": {
+          "name": "air"
+        },
+        "semantic_model_ref": {
+          "name": "air_order"
+        },
+        "concept_mappings": [
+          {
+            "concept": "OrderCode",
+            "object_mappings": [
+              {
+                "expression": "orders.order_code"
+              }
+            ]
+          }
+        ],
+        "nonportable_extensions": [
+          {
+            "vendor_name": "SEMANTICA",
+            "data": {
+              "schema_version": 1,
+              "bindings": [
+                {
+                  "ref": "binding:air__order_code",
+                  "concept_ref": "concept:air__order_code",
+                  "fields": [
+                    "orders.order_code"
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "normalized_yaml": "version: 0.3.0.dev0\nname: air_order_mapping\nontology_ref:\n  name: air\nsemantic_model_ref:\n  name: air_order\nconcept_mappings:\n- concept: OrderCode\n  object_mappings:\n  - expression: orders.order_code\nnonportable_extensions:\n- vendor_name: SEMANTICA\n  data:\n    schema_version: 1\n    bindings:\n    - ref: binding:air__order_code\n      concept_ref: concept:air__order_code\n      fields:\n      - orders.order_code\n",
+      "diff_text": "--- a/mappings/air_order.mapping.yaml\n+++ b/mappings/air_order.mapping.yaml\n@@ -0,0 +1,19 @@\n+version: 0.3.0.dev0\n+name: air_order_mapping\n+ontology_ref:\n+  name: air\n+semantic_model_ref:\n+  name: air_order\n+concept_mappings:\n+- concept: OrderCode\n+  object_mappings:\n+  - expression: orders.order_code\n+nonportable_extensions:\n+- vendor_name: SEMANTICA\n+  data:\n+    schema_version: 1\n+    bindings:\n+    - ref: binding:air__order_code\n+      concept_ref: concept:air__order_code\n+      fields:\n+      - orders.order_code\n"
+    },
+    {
+      "file_path": "ontology/air.ontology.yaml",
+      "operation": "create",
+      "structured_doc": {
+        "version": "0.3.0.dev0",
+        "name": "air",
+        "description": "机票业务",
+        "ontology": [
+          {
+            "concept": "OrderCode",
+            "type": "ValueType",
+            "extends": [
+              "String"
+            ],
+            "description": "订单编号",
+            "annotations": {
+              "semantica": {
+                "schema_version": 1,
+                "ref": "concept:air__order_code",
+                "display_name": "订单编号"
+              }
+            }
+          }
+        ]
+      },
+      "normalized_yaml": "version: 0.3.0.dev0\nname: air\ndescription: 机票业务\nontology:\n- concept: OrderCode\n  type: ValueType\n  extends:\n  - String\n  description: 订单编号\n  annotations:\n    semantica:\n      schema_version: 1\n      ref: concept:air__order_code\n      display_name: 订单编号\n",
+      "diff_text": "--- a/ontology/air.ontology.yaml\n+++ b/ontology/air.ontology.yaml\n@@ -0,0 +1,14 @@\n+version: 0.3.0.dev0\n+name: air\n+description: 机票业务\n+ontology:\n+- concept: OrderCode\n+  type: ValueType\n+  extends:\n+  - String\n+  description: 订单编号\n+  annotations:\n+    semantica:\n+      schema_version: 1\n+      ref: concept:air__order_code\n+      display_name: 订单编号\n"
+    },
+    {
+      "file_path": "semantic_models/air_order.semantic_model.yaml",
+      "operation": "create",
+      "structured_doc": {
+        "version": "0.3.0.dev0",
+        "name": "air_order",
+        "datasets": [
+          {
+            "name": "orders",
+            "source": "demo.air.eligible_orders",
+            "fields": [
+              {
+                "name": "order_code",
+                "expression": {
+                  "sql": "order_no"
+                }
+              },
+              {
+                "name": "pay_amount",
+                "expression": {
+                  "sql": "paid_cny"
+                }
+              },
+              {
+                "name": "os_type",
+                "expression": {
+                  "sql": "client_os"
+                }
+              }
+            ],
+            "metrics": [
+              {
+                "name": "gmv",
+                "display_name": "机票成交金额",
+                "description": "汇总符合统计范围的订单支付金额，单位为元。",
+                "expression": {
+                  "sql": "SUM(pay_amount)"
+                },
+                "ai_context": {
+                  "synonyms": [
+                    "GMV",
+                    "成交额"
+                  ],
+                  "examples": [
+                    "昨天机票成交额是多少"
+                  ],
+                  "instructions": "回答时区分成交额与利润。"
+                },
+                "nonportable_extensions": [
+                  {
+                    "vendor_name": "SEMANTICA",
+                    "data": {
+                      "schema_version": 1,
+                      "ref": "metric:air__gmv"
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "normalized_yaml": "version: 0.3.0.dev0\nname: air_order\ndatasets:\n- name: orders\n  source: demo.air.eligible_orders\n  fields:\n  - name: order_code\n    expression:\n      sql: order_no\n  - name: pay_amount\n    expression:\n      sql: paid_cny\n  - name: os_type\n    expression:\n      sql: client_os\n  metrics:\n  - name: gmv\n    display_name: 机票成交金额\n    description: 汇总符合统计范围的订单支付金额，单位为元。\n    expression:\n      sql: SUM(pay_amount)\n    ai_context:\n      synonyms:\n      - GMV\n      - 成交额\n      examples:\n      - 昨天机票成交额是多少\n      instructions: 回答时区分成交额与利润。\n    nonportable_extensions:\n    - vendor_name: SEMANTICA\n      data:\n        schema_version: 1\n        ref: metric:air__gmv\n",
+      "diff_text": "--- a/semantic_models/air_order.semantic_model.yaml\n+++ b/semantic_models/air_order.semantic_model.yaml\n@@ -0,0 +1,33 @@\n+version: 0.3.0.dev0\n+name: air_order\n+datasets:\n+- name: orders\n+  source: demo.air.eligible_orders\n+  fields:\n+  - name: order_code\n+    expression:\n+      sql: order_no\n+  - name: pay_amount\n+    expression:\n+      sql: paid_cny\n+  - name: os_type\n+    expression:\n+      sql: client_os\n+  metrics:\n+  - name: gmv\n+    display_name: 机票成交金额\n+    description: 汇总符合统计范围的订单支付金额，单位为元。\n+    expression:\n+      sql: SUM(pay_amount)\n+    ai_context:\n+      synonyms:\n+      - GMV\n+      - 成交额\n+      examples:\n+      - 昨天机票成交额是多少\n+      instructions: 回答时区分成交额与利润。\n+    nonportable_extensions:\n+    - vendor_name: SEMANTICA\n+      data:\n+        schema_version: 1\n+        ref: metric:air__gmv\n"
+    }
+  ]
+}

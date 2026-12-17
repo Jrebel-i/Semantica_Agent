@@ -1,0 +1,19 @@
+version: 0.3.0.dev0
+name: air_order_mapping
+ontology_ref:
+  name: air
+semantic_model_ref:
+  name: air_order
+concept_mappings:
+- concept: OrderCode
+  object_mappings:
+  - expression: orders.order_code
+nonportable_extensions:
+- vendor_name: SEMANTICA
+  data:
+    schema_version: 1
+    bindings:
+    - ref: binding:air__order_code
+      concept_ref: concept:air__order_code
+      fields:
+      - orders.order_code

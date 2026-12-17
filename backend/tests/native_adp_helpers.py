@@ -1,0 +1,89 @@
+"""Shared native files and local warehouse workflow, through the same APIs as the UI."""
+
+import json
+from pathlib import Path
+
+from sqlalchemy import select
+from test_zone_b_publication import BASE
+
+from semantica_agent.modules.jobs.usecases import run_claimed_job
+from semantica_agent.modules.warehouse.models import DtbPullBatch, ZoneBTableSnapshot
+from semantica_agent.modules.warehouse.snapshot_store import publish
+
+ROOT = Path(__file__).resolve().parents[2] / "web/src/components/adp"
+ONTOLOGY = "ontology/air.ontology.yaml"
+MODEL = "semantic_models/air_order.semantic_model.yaml"
+MAPPING = "mappings/air_order.mapping.yaml"
+
+
+ZONE = "/api/v1/knowledge/proj_dw/zone-c"
+REVIEW = "/api/v1/distillation/proj_dw"
+JOBS = "/api/v1/builds/proj_dw/jobs"
+
+
+def data(response):
+    assert response.is_success, response.text
+    return response.json()["data"]
+
+
+def prepare(warehouse, amount_type="BIGINT", *, project="proj_dw"):
+    client, gateway, factory, root = warehouse
+    gateway.tables_rows = [
+        {
+            **gateway.tables_rows[0],
+            "table_name": "eligible_orders",
+            "column_name": column,
+            "data_type": amount_type if i == 2 else "STRING",
+            "seq_no": i,
+        }
+        for i, column in enumerate(("order_no", "paid_cny", "client_os"), 1)
+    ]
+    base = BASE.replace("proj_dw", project)
+    batch = data(client.post(base + "/trigger"))
+    with factory() as session:
+        row = session.get(DtbPullBatch, batch["batch_id"])
+        tables = list(
+            session.scalars(
+                select(ZoneBTableSnapshot).where(ZoneBTableSnapshot.batch_id == row.batch_id)
+            )
+        )
+        publish(root, json.loads(row.manifest_json), tables)
+    data(client.post(base + "/batches/" + batch["batch_id"] + "/confirm-import"))
+    return batch
+
+
+def native_files():
+    return [
+        dict(
+            operation="create",
+            file_path=path,
+            yaml_content=(ROOT / path).read_text().replace("demo.air.", "hive.air_dw."),
+        )
+        for path in (ONTOLOGY, MODEL, MAPPING)
+    ]
+
+
+def commit_adp(client, files, *, project="proj_dw"):
+    review = REVIEW.replace("proj_dw", project)
+    zone = ZONE.replace("proj_dw", project)
+    proposal = data(client.post(review + "/proposals", json={"title": "机票交易", "files": files}))
+    pid = proposal["proposal_id"]
+    data(
+        client.post(
+            f"{review}/items/{pid}/decide",
+            json={
+                "action": "approve",
+                "expected_revision": 1,
+                "expected_manifest_sha256": proposal["manifest_sha256"],
+            },
+        )
+    )
+    return data(client.post(zone + "/commits", json={"proposal_id": pid, "revision": 1}))
+
+
+def build_release(client, *, project="proj_dw"):
+    jobs = JOBS.replace("proj_dw", project)
+    state = client.app.state
+    job = data(client.post(jobs, json={"mode": "full", "trigger_reason": "发布核对"}))["job_id"]
+    assert run_claimed_job(state.engine, job, settings=state.settings) == "succeeded"
+    return data(client.get(jobs))["current"]["release_id"]

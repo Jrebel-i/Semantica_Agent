@@ -9,8 +9,12 @@ from sqlalchemy.orm import Session
 
 from semantica_agent.config import Settings
 from semantica_agent.core.errors import AppError
-from semantica_agent.modules.distillation.models import DistillationRevision
-from semantica_agent.modules.distillation.usecases import _zone_a_anchors, verify_review_evidence
+from semantica_agent.modules.distillation.models import DistillationDecision, DistillationRevision
+from semantica_agent.modules.distillation.usecases import (
+    _zone_a_anchors,
+    reviewed_files,
+    verify_review_evidence,
+)
 from semantica_agent.modules.documents import snapshots
 from semantica_agent.modules.documents.models import ZoneADocument, ZoneASnapshotEvent
 from semantica_agent.modules.documents.parser import PARSER_VERSION
@@ -18,12 +22,13 @@ from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.semantics.batch_validator import _own_payload
 from semantica_agent.modules.semantics.ledger import _current_files, analyze
 from semantica_agent.modules.semantics.models import ZoneCCommit
+from semantica_agent.modules.semantics.native import REVISION, validate_tree
 from semantica_agent.modules.semantics.usecases import _resolve_git_adapter
 from semantica_agent.modules.semantics.validator import (
     LAYER_VERSION_MAP,
     StrictYamlError,
     load_strict_yaml,
-    validate_zone_c_document,
+    validate_zone_c_path,
 )
 from semantica_agent.modules.warehouse.models import DtbPullConfig, ZoneBTableSnapshot
 from semantica_agent.modules.warehouse.parser import b1_column
@@ -242,29 +247,20 @@ def _tree(session, settings, project, view):
     ):
         raise ValueError("Unreconciled Git files")
     docs = {k: load_strict_yaml(v) for k, v in raw.items()}
+
+    for path in docs:
+        validate_zone_c_path(path)
+    if next(validate_tree(docs, project.project_type), None):
+        raise ValueError("Invalid native Ossie tree")
     mappings = {}
-    for path, doc in docs.items():
+    for path in docs:
         row = files[path]
-        validation = validate_zone_c_document(
-            file_path=path,
-            structured_doc=doc,
-            project_type=project.project_type,
-            peer_docs=docs,
-            resolve_documents=lambda ids: {
-                doc_id: view["documents"][doc_id]["version_id"]
-                for doc_id in ids
-                if doc_id in view["documents"]
-            },
-        )
         if (
-            not validation.valid
-            or raw[path] != row.yaml_content
+            raw[path] != row.yaml_content
             or hashlib.sha256(raw[path].encode()).hexdigest() != row.content_sha256
         ):
             raise ValueError("Invalid committed semantics")
-        if doc["layer"] == "scenario":
-            view["templates"]["scenario"] = LAYER_VERSION_MAP["scenario"]
-        if doc["layer"] == "mapping":
+        if path.startswith("mappings/"):
             mappings[path] = row.content_sha256
     view["mapping_sha256"] = hashlib.sha256(
         json.dumps(mappings, sort_keys=True).encode()
@@ -292,7 +288,24 @@ def _reviewed_links(session, project_id, view, assets, allow_stale):
             ZoneCCommit.commit_sha.in_({f.commit_sha for f in files.values()}),
         )
         .order_by(ZoneCCommit.file_path)
+    ).all()
+    approved = set(
+        session.execute(
+            select(
+                DistillationDecision.proposal_id,
+                DistillationDecision.revision,
+                DistillationDecision.manifest_sha256,
+                DistillationDecision.evidence_sha256,
+            ).where(
+                DistillationDecision.project_id == project_id,
+                DistillationDecision.action == "approve",
+                DistillationDecision.proposal_id.in_(
+                    {commit.proposal_id for commit, _ in revisions}
+                ),
+            )
+        )
     )
+    reviewed = {}
     seen = set()
     for commit, rev in revisions:
         path = commit.file_path
@@ -301,10 +314,20 @@ def _reviewed_links(session, project_id, view, assets, allow_stale):
         if files[path].content_sha256 != commit.content_sha256:
             raise ValueError("Commit mismatch")
         seen.add(path)
-        if not rev and commit.proposal_id.startswith("seed_"):
-            continue
         if not rev or rev.manifest_sha256 != commit.manifest_sha256:
             raise ValueError("Missing review")
+        if (
+            commit.proposal_id,
+            commit.revision,
+            rev.manifest_sha256,
+            rev.evidence_sha256,
+        ) not in approved:
+            raise ValueError("Missing approval")
+        if rev.revision_id not in reviewed:
+            frozen, _ = reviewed_files(rev)
+            reviewed[rev.revision_id] = {f["file_path"]: f["content_sha256"] for f in frozen}
+        if reviewed[rev.revision_id].get(path) != commit.content_sha256:
+            raise ValueError("File not covered by approval")
         items = json.loads(rev.evidence_items_json)
         refs, conflicts = json.loads(rev.evidence_refs_json), json.loads(rev.conflicts_json)
         try:
@@ -314,6 +337,9 @@ def _reviewed_links(session, project_id, view, assets, allow_stale):
         anchors = _zone_a_anchors(refs, items, conflicts)
         view["reviews"][path] = dict(
             commit=commit.commit_sha,
+            proposal_id=commit.proposal_id,
+            revision=commit.revision,
+            manifest_sha256=rev.manifest_sha256,
             b_snapshot=rev.b_snapshot_ref,
             evidence_sha256=rev.evidence_sha256,
             anchors=[list(pair) for pair in sorted(anchors)],
@@ -429,7 +455,8 @@ def compile_sources(
         a_version=None,
         b_version=None,
         c_commit=project.git_head or "empty_tree",
-        templates={k: v for k, v in LAYER_VERSION_MAP.items() if k != "scenario"},
+        templates=dict(LAYER_VERSION_MAP),
+        ossie_revision=REVISION,
         mapping_sha256=None,
         scope_hash=None,
         manifest_sha256=None,

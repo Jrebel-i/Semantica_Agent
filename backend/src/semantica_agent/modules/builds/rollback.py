@@ -22,7 +22,7 @@ from .models import Build, CurrentRelease, Rollback
 from .policy import baseline
 from .schemas import ReleaseSummary, RollbackPreview
 from .usecases import _available, check_scope, current_id, project_for
-from .views import _runtime_blocks
+from .views import _runtime_blocks, require_native_release
 
 
 def _summary(session, version, inputs):
@@ -81,6 +81,7 @@ def rollback(
             _changed()
         before = baseline(session, pid, current)
         after = baseline(session, pid, target)
+        require_native_release(project, after)
         if after["b_version"]:
             check_scope(session, settings, pid, after)
             blocked = _runtime_blocks(session, settings, project, after)

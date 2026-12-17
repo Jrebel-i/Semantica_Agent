@@ -328,17 +328,19 @@ def test_mapping_role_alias_reaches_preview_and_keeps_default_compatible(ledger)
 def test_extension_templates_and_schema_match():
     from jsonschema import Draft202012Validator
 
-    from semantica_agent.modules.semantics.validator import load_assets_schema
-
     design = yaml.safe_load((ROOT / "templates/assets.schema.yaml").read_text())
-    assert design == load_assets_schema()
+    archived = (
+        Path(__file__).parents[1] / "src/semantica_agent/modules/semantics/assets.schema.yaml"
+    )
+    assert design == yaml.safe_load(archived.read_text())
     docs = {}
     for path in (ONT, MAP, SEM):
         doc = yaml.safe_load((ROOT / "templates/roles" / path).read_text())
         Draft202012Validator(design).validate(doc)
         docs[path] = doc
     result = validate(docs)
-    assert result.valid, result.issues
+    assert not result.valid
+    assert any(issue.code == "SEMANTIC_INVALID_PATH" for issue in result.issues)
 
 
 def test_derived_grouping_resolves_single_roles_across_datasets():

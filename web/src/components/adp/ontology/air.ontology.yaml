@@ -1,0 +1,14 @@
+version: 0.3.0.dev0
+name: air
+description: 机票业务
+ontology:
+- concept: OrderCode
+  type: ValueType
+  extends:
+  - String
+  description: 订单编号
+  annotations:
+    semantica:
+      schema_version: 1
+      ref: concept:air__order_code
+      display_name: 订单编号
