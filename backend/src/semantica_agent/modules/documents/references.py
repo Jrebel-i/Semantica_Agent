@@ -149,3 +149,30 @@ def reconcile(piece, gen, verified, facts):
         return n in answers and item == dict(reason=known[n], proof=n)
 
     return dict(gen, pending_verification_items=[i for i in pending if not resolved(i)])
+
+
+def schema_context(lines, facts, whole):
+    """Pass only same-document schema hints, without transferable proof numbers."""
+    elsewhere = [f for f in facts if f["reason"] == "column_exists" and f["line"] not in whole]
+    if not elsewhere:
+        return []
+    wanted = {f["column"] for f in elsewhere}
+    found = {}
+    for row in lines:
+        if row["line_no"] not in whole:
+            continue
+        for word in re.finditer(r"\b[A-Za-z_]\w*\b", row["text"]):
+            if word[0] in wanted:
+                found.setdefault(word[0], row["line_no"])
+        if len(found) == len(wanted):
+            break
+    return [
+        dict(
+            table=f["table"],
+            column=f["column"],
+            table_line=f["line"],
+            mention_line=found[f["column"]],
+        )
+        for f in elsewhere
+        if f["column"] in found
+    ]

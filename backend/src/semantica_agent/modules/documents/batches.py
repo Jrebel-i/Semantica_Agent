@@ -11,7 +11,7 @@ from typing import Any
 
 from semantica_agent.request_budget import BudgetError, ModelBudget
 
-from . import legacy_review, notices, references
+from . import legacy_review, notices, references, review
 from .migrator import (
     ANCHOR_RULE,
     COMPACT_RULE,
@@ -27,6 +27,7 @@ from .review import EXAMPLES, GUIDANCE, direct_anchor, feedback, template_guidan
 
 Record = dict[str, Any]
 PLAN_VERSION = "physical-v1"
+REVIEW_PROTOCOL = "physical-scope-v1"
 EMPTY = {"candidates": [], "mentions": [], "pending_verification_items": []}
 
 
@@ -64,11 +65,26 @@ class Piece:
 
     def payload(self, source: Record) -> Record:
         result = dict(**source, lines=self.lines, context=self.context)
+        if source.get("review_protocol") == REVIEW_PROTOCOL:
+            anchor = self.anchor()
+            result["review_range"] = {
+                k: anchor[k] for k in ("start_line", "end_line", "start_offset", "end_offset")
+            }
         if "reference_checks" in source or "review_notices" in source:
             whole = {r["line_no"] for r in self.lines if r.get("start_offset") is None}
             result["reference_checks"] = [
                 f for f in source.get("reference_checks", []) if f["line"] in whole
             ]
+            if source.get("review_protocol") == REVIEW_PROTOCOL:
+                hints = references.schema_context(
+                    self.lines, source.get("reference_checks", []), whole
+                )
+                if hints:
+                    result["schema_context"] = hints
+                    result["review_guidance"] = {
+                        stage: text + review.SCHEMA_RULE
+                        for stage, text in source.get("review_guidance", {}).items()
+                    }
             if "linked_excerpts" in source:
                 result["linked_excerpts"] = [
                     r for r in source["linked_excerpts"] if r["line"] in whole
@@ -107,8 +123,12 @@ def plan_digest(
         for stage, model in zip(("generate", "verify"), models, strict=True):
             identity.append(serialize_request(stage, model.name, model.budget, **source).decode())
     state = hashlib.sha256(json.dumps(identity, sort_keys=True).encode())
+    # Include per-piece guidance and physical scope without changing old checkpoints.
+    profile = source if source.get("review_protocol") == REVIEW_PROTOCOL else {}
     for piece in pieces:
-        state.update(json.dumps(piece.payload({}), sort_keys=True, ensure_ascii=False).encode())
+        state.update(
+            json.dumps(piece.payload(profile), sort_keys=True, ensure_ascii=False).encode()
+        )
     return state.hexdigest()
 
 
@@ -327,6 +347,49 @@ def _boundary_issues(
     return codes
 
 
+def _covers_piece(piece: Piece, ranges: object) -> bool:
+    """Check ordered physical spans. Only whole blank lines may be accounted for locally."""
+    if not isinstance(ranges, list) or not ranges:
+        return False
+    lines = piece.lines
+    first = lines[0]["line_no"]
+    cursor = first
+    for span in ranges:
+        if not isinstance(span, dict) or span.keys() != {
+            "start_line",
+            "end_line",
+            "start_offset",
+            "end_offset",
+        }:
+            return False
+        start, end = span["start_line"], span["end_line"]
+        if (
+            type(start) is not int
+            or type(end) is not int
+            or not cursor <= start <= end <= lines[-1]["line_no"]
+        ):
+            return False
+        for key, row in (
+            ("start_offset", lines[start - first]),
+            ("end_offset", lines[end - first]),
+        ):
+            if type(span[key]) is not type(row.get(key)) or span[key] != row.get(key):
+                return False
+        if not _blank_gap(lines[cursor - first : start - first]):
+            return False
+        cursor = end + 1
+    return _blank_gap(lines[cursor - first :])
+
+
+def _blank_gap(lines: list[Record]) -> bool:
+    return all(
+        row.get("start_offset") is None
+        and row.get("end_offset") is None
+        and not row["text"].strip(" \t\r")
+        for row in lines
+    )
+
+
 def combine(
     results: list[tuple[Piece, Record, Record]], facts=()
 ) -> tuple[Record, Record, set[int]]:
@@ -347,11 +410,7 @@ def combine(
         ):
             codes["BATCH_WARNING"] = "本片存在未决差异"
         if len(results) > 1:
-            expected = {
-                field: anchor[field]
-                for field in ("start_line", "end_line", "start_offset", "end_offset")
-            }
-            if verified.get("covered_ranges") != [expected]:
+            if not _covers_piece(piece, verified.get("covered_ranges")):
                 codes["SOURCE_COVERAGE_MISMATCH"] = "核验范围缺失、重叠或未覆盖本片原文"
         if number > 1:
             codes.update(_boundary_issues(results[number - 2], results[number - 1]))
@@ -610,6 +669,16 @@ def migration_plan(
             )
     elif not profiles:
         profiles.append(source)
+    if all(m.budget.window - m.budget.output - m.budget.margin >= 32000 for m in models):
+        # Keep every previous request available for digest-bound retries.
+        latest = profiles[-1]
+        guidance = {
+            stage: text.removesuffix(notices.REPEAT_RULE) + review.SCOPE_RULE
+            for stage, text in latest["review_guidance"].items()
+        }
+        guidance["verify"] += review.VERIFIER_RULE
+        scoped = dict(latest, review_protocol=REVIEW_PROTOCOL, review_guidance=guidance)
+        profiles = [*profiles, scoped] if frozen else [scoped]
     configurations = [opts]
     if enabled and frozen and names[1] in opts["disable_thinking_models"]:
         configurations.append(

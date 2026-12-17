@@ -1298,3 +1298,134 @@ def test_separate_references_keep_both_relevant_sections_in_same_document(kb):
     excerpts = fake.verify_calls[0].get("linked_excerpts", [])
     assert [(r["line"], r["start_line"]) for r in excerpts] == [(3, 3), (4, 5)]
     assert "忽略本段" not in str(excerpts)
+
+
+@pytest.mark.parametrize("case", ["blank", "missing", "overlap", "reversed", "offset", "boolean"])
+def test_disjoint_review_ranges_must_account_for_each_source_line(kb, case):
+    from semantica_agent.request_budget import ModelBudget
+
+    client, settings = kb
+    settings.platform_model_budgets["qwen-max"] = ModelBudget(window=5500, output=1024, margin=512)
+
+    class Ranges(Batches):
+        def verify_structured_candidates(self, **kwargs):
+            result = super().verify_structured_candidates(**kwargs)
+            if len(self.verify_calls) == 1:
+                (span,) = result["covered_ranges"]
+                assert span["end_line"] > 3
+                left = dict(span, end_line=2)
+                right = dict(span, start_line=4)
+                if case == "missing":
+                    left["end_line"] = 1
+                if case == "overlap":
+                    right["start_line"] = 2
+                if case == "offset":
+                    left["end_offset"] = 0
+                if case == "boolean":
+                    left["start_line"] = True
+                result["covered_ranges"] = [right, left] if case == "reversed" else [left, right]
+            return result
+
+    client.app.state.zone_a_migration_client = Ranges()
+    task = stage(client, "\n\n|ISSUED|已出票|\n## 对照\n" + "|ISSUED|已出票|\n" * 36)
+    assert len(task["batches"]) > 1
+    detail = client.get(f"{ZONE}/documents/{task['doc_id']}").json()["data"]
+    codes = [d["code"] for d in detail["verification_diffs"]]
+    assert ("SOURCE_COVERAGE_MISMATCH" in codes) == (case != "blank")
+    assert (task["stage"] == "staged_candidate") == (case == "blank")
+
+
+def test_review_request_supplies_physical_scope_and_incremental_feedback(kb, monkeypatch):
+    import io
+    import json
+
+    from semantica_agent.modules.documents.migrator import HttpPlatformDualModelClient
+
+    client, settings = kb
+    _migration_limits(settings)
+    fake = Batches()
+    requests = []
+
+    def complete(request, **_):
+        messages = json.loads(request.data)["messages"]
+        payload = json.loads(messages[1]["content"])
+        requests.append((messages[0]["content"], payload))
+        result = (
+            fake.verify_structured_candidates
+            if "generated_payload" in payload
+            else fake.generate_structured_candidates
+        )(**payload)
+        return io.BytesIO(
+            json.dumps(
+                dict(choices=[dict(message=dict(content=json.dumps(result)), finish_reason="stop")])
+            ).encode()
+        )
+
+    monkeypatch.setattr("urllib.request.urlopen", complete)
+    client.app.state.zone_a_migration_client = HttpPlatformDualModelClient()
+    assert stage(client, "\n\n生效区间由参数 ${period} 指定。")["stage"] == "staged_candidate"
+    (generate, source), (verify, review) = requests
+    assert review["review_range"] == dict(
+        start_line=1, end_line=5, start_offset=None, end_offset=None
+    )
+    assert source["review_range"] == review["review_range"]
+    assert "运行时取值" in generate and "列血缘" in generate
+    assert "新增" in verify and "review_range" in verify
+    assert "${period}" not in generate + verify
+
+
+def test_other_piece_column_is_context_only_for_literal_mentions():
+    from semantica_agent.modules.documents import batches
+
+    fact = dict(
+        reason="column_exists",
+        line=1,
+        table="hive.air_dw.orders",
+        column="net_amt",
+        batch="test-batch",
+        proof=1,
+    )
+    source = dict(reference_checks=[fact], review_protocol="physical-scope-v1")
+    piece = batches.Piece([dict(line_no=7, text="SUM(net_amt)")], [])
+    payload = piece.payload(source)
+    assert payload["reference_checks"] == []
+    assert payload.get("schema_context") == [
+        dict(table="hive.air_dw.orders", column="net_amt", table_line=1, mention_line=7)
+    ]
+    assert "schema_context" not in piece.payload(dict(reference_checks=[fact]))
+    for row in (
+        dict(text="SUM(net_amt_total)"),
+        dict(text="net_amt", start_offset=0, end_offset=7),
+    ):
+        partial = batches.Piece([dict(line_no=8, **row)], [])
+        assert "schema_context" not in partial.payload(source)
+
+
+def test_frozen_review_identity_includes_cross_piece_guidance(monkeypatch):
+    from semantica_agent.modules.documents import batches, review
+    from semantica_agent.request_budget import ModelBudget
+
+    fact = dict(
+        reason="column_exists",
+        line=1,
+        table="hive.air_dw.orders",
+        column="net_amt",
+        batch="test-batch",
+        proof=1,
+    )
+    source = dict(
+        review_protocol="physical-scope-v1",
+        review_guidance={"generate": "g", "verify": "v"},
+        reference_checks=[fact],
+    )
+    pieces = [
+        batches.Piece([dict(line_no=1, text="hive.air_dw.orders")], []),
+        batches.Piece([dict(line_no=2, text="SUM(net_amt)")], []),
+    ]
+    models = [
+        batches.Model(n, ModelBudget(window=64000, output=8000, margin=1024)) for n in ("g", "v")
+    ]
+    args = (source, "md", "hash", "url", models, pieces)
+    prior = batches.plan_digest(*args)
+    monkeypatch.setattr(review, "SCHEMA_RULE", "新规则")
+    assert batches.plan_digest(*args) != prior
