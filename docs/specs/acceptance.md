@@ -77,6 +77,51 @@
 4. **归档与修订**　甲持续治理，丙保留 A。模拟缺少例外条款、冻结中并发上传、旧队列写回、同路径多版本、失效锚点、撤权、回滚与解除冻结。未承接的重要问答不得静默消失。不同域可并发前移，同文件或依赖变化必须重审。重启后只有一笔 Git 和一次有效构建请求。
 5. **发布与回退**　候选故障保留原指针。恢复后旧会话固定、新会话读新发布，实时禁用不解除。复验空库与已有 PostgreSQL 项目升级、兼容制品回退、监控、清理和 Web/CLI 一致性。旧集群不在清理范围内。阈值未定或缺实测时不能宣称验收完成。
 
+<a id="l16"></a>
+
+### L16 数仓原生模型与专题 · [S17](17-ossie-native-models.md)
+
+**待执行。** 按 [0003](../../init/0003_ossie_native_models_and_document_references.md) 的 24 个场景验收。[#132](https://github.com/Jrebel-i/Semantica_Agent/issues/132) 先做集成回归，[#133](https://github.com/Jrebel-i/Semantica_Agent/issues/133) 用同一完整候选收集集群证据。验证入口列出场景涉及的实现票，不额外增加阻塞依赖。每例记录编号、输入、预期、实测、状态、证据和责任人。
+
+| 编号 | 验证入口 | 用例 | 预期结果 |
+| --- | --- | --- | --- |
+| L16-01 | [#123](https://github.com/Jrebel-i/Semantica_Agent/issues/123)、[#125](https://github.com/Jrebel-i/Semantica_Agent/issues/125)、[#131](https://github.com/Jrebel-i/Semantica_Agent/issues/131) | ADP 流程、指标字典和结算说明分散在三篇来源 | 合成一篇可独立阅读的专题。审校能逐段定位来源。ADP 与机票大盘共用一个 GMV，场景和指标共用同一专题 |
+| L16-02 | [#123](https://github.com/Jrebel-i/Semantica_Agent/issues/123)、[#125](https://github.com/Jrebel-i/Semantica_Agent/issues/125)、[#131](https://github.com/Jrebel-i/Semantica_Agent/issues/131) | 文档只有可复用的业务流程 | 只生成 Markdown 专题，无虚构概念、指标或表。可独立检索，重复处理无新增副本 |
+| L16-03 | [#122](https://github.com/Jrebel-i/Semantica_Agent/issues/122) | 编辑同一本体下的两个场景 | 场景入口独立，Git 只改所属本体。并发提交不覆盖他人修改，不出现 `scenarios/*.yaml` |
+| L16-04 | [#127](https://github.com/Jrebel-i/Semantica_Agent/issues/127) | 关闭 A 区搜索并冻结，询问 ADP 结算差异 | Web 和 CLI 只读取本轮授权的 C 区专题。核对工具记录，沿引用读取 A 区原文的次数为零 |
+| L16-05 | [#126](https://github.com/Jrebel-i/Semantica_Agent/issues/126)、[#127](https://github.com/Jrebel-i/Semantica_Agent/issues/127)、[#130](https://github.com/Jrebel-i/Semantica_Agent/issues/130) | 专题跨发布改版、撤回来源、回滚 | 固定会话不串版。撤权后正文、片段、引用和导出实时收紧。恢复旧发布不能恢复已撤销的授权 |
+| L16-06 | [#125](https://github.com/Jrebel-i/Semantica_Agent/issues/125)、[#126](https://github.com/Jrebel-i/Semantica_Agent/issues/126)、[#128](https://github.com/Jrebel-i/Semantica_Agent/issues/128)、[#131](https://github.com/Jrebel-i/Semantica_Agent/issues/131) | 退款例外只写入专题，未在执行路径落实 | 可以给出获准解释，受影响的口径禁止取数。确认业务规则、绑定和证据后重新审校发布 |
+| L16-07 | [#122](https://github.com/Jrebel-i/Semantica_Agent/issues/122)、[#124](https://github.com/Jrebel-i/Semantica_Agent/issues/124)、[#131](https://github.com/Jrebel-i/Semantica_Agent/issues/131) | 两个场景引用同一指标，只有一个场景改名 | 保留指标和未变概念的证据与资格。同文件并发时后提交者收到 409，人工输入可恢复 |
+| L16-08 | [#122](https://github.com/Jrebel-i/Semantica_Agent/issues/122)、[#125](https://github.com/Jrebel-i/Semantica_Agent/issues/125) | 空项目首篇文档只有已确认的利润率公式，缺少物理绑定和归属本体 | 重跑后仍只有一条“待归属本体”提案，无占位概念、空 YAML 或可检索指标。补齐真实本体后可按原标识送审，获批发布后才可解释 |
+| L16-09 | [#122](https://github.com/Jrebel-i/Semantica_Agent/issues/122)、[#125](https://github.com/Jrebel-i/Semantica_Agent/issues/125) | 已有合法本体，先发布待绑定指标，之后补齐物理来源 | 首次发布可解释不可执行。转正保留同一标识，场景无需修改。重复定义、缺少物理证明和未批准的转正均被拒绝 |
+| L16-10 | [#120](https://github.com/Jrebel-i/Semantica_Agent/issues/120) | 分别提交内嵌映射、带路径或 URL 的 Mapping 文档引用、只有方言表达式的指标及未知自有扩展键 | 逐项拒绝并定位错误，未访问引用路径或网络。省略 `iri` 后，合法样例通过，引用不存在的逻辑字段仍被拒绝 |
+| L16-11 | [#121](https://github.com/Jrebel-i/Semantica_Agent/issues/121) | Mapping 数组重排、同名字段或扩展错挂 | 重排后绑定不变。指向错误模型、悬空或歧义引用、逐条挂载扩展均拒绝 |
+| L16-12 | [#121](https://github.com/Jrebel-i/Semantica_Agent/issues/121) | 两个数据集均定义 `gmv`，其中一个指标的 `ref` 短名为 `other_gmv` | 两个 `AGG(dataset.gmv)` 分别解析到正确的指标和绑定。用 `other_gmv` 代替实际指标名时拒绝 |
+| L16-13 | [#121](https://github.com/Jrebel-i/Semantica_Agent/issues/121)、[#130](https://github.com/Jrebel-i/Semantica_Agent/issues/130) | 独立切片与角色绑定使用相同谓词 | 分别选择并核对适用对象。选择切片不自动选定角色，缺少必选过滤仍拒绝。剥离扩展导致角色丢失或范围扩大时，独立 Mapping 导出排除受影响项并报告损失 |
+| L16-14 | [#121](https://github.com/Jrebel-i/Semantica_Agent/issues/121)、[#122](https://github.com/Jrebel-i/Semantica_Agent/issues/122)、[#125](https://github.com/Jrebel-i/Semantica_Agent/issues/125)、[#128](https://github.com/Jrebel-i/Semantica_Agent/issues/128) | 利润待绑定，利润率和利润率同比依次依赖它 | 三者均不可执行，语义模型中无提前生成的派生项。利润转正后下游逐项复核，不能证明无损展开的候选留在 S11 |
+| L16-15 | [#122](https://github.com/Jrebel-i/Semantica_Agent/issues/122)、[#127](https://github.com/Jrebel-i/Semantica_Agent/issues/127)、[#128](https://github.com/Jrebel-i/Semantica_Agent/issues/128) | ADP 场景同时包含已绑定 GMV 和待绑定利润率 | 场景可浏览，概览标明利润率待绑定且未取数。可独立查询 GMV，单独查询利润率只提供获准解释 |
+| L16-16 | [#123](https://github.com/Jrebel-i/Semantica_Agent/issues/123)、[#124](https://github.com/Jrebel-i/Semantica_Agent/issues/124)、[#125](https://github.com/Jrebel-i/Semantica_Agent/issues/125)、[#131](https://github.com/Jrebel-i/Semantica_Agent/issues/131) | 专题新增前言，随后改写带证据的段落 | 原段落唯一匹配后更新行号。改写段落必须重新核对证据。无实质变化时不新增专题或重复生成向量 |
+| L16-17 | [#124](https://github.com/Jrebel-i/Semantica_Agent/issues/124)、[#131](https://github.com/Jrebel-i/Semantica_Agent/issues/131) | 同一 Git 提交下仅更新 GMV 证据，在前一构建过程中审批并重复投递新事件 | 旧构建不能吞掉新修订。新修订只发布一次，前后发布可分别核对各自证据。模型与向量输入未变时不重复嵌入，旧发布仍受实时撤回约束 |
+| L16-18 | [#128](https://github.com/Jrebel-i/Semantica_Agent/issues/128)、[#129](https://github.com/Jrebel-i/Semantica_Agent/issues/129) | Web 和 CLI 查询被停用的 GMV，分别尝试清空引用、改写为支付金额求和、复用停用前的确认 | 均无 DTB 提交记录。另起有权的表列核查可按物理查询执行，确认页和结果不得标为 GMV |
+| L16-19 | [#128](https://github.com/Jrebel-i/Semantica_Agent/issues/128)、[#129](https://github.com/Jrebel-i/Semantica_Agent/issues/129) | 业务指标有同名歧义，或 CLI 只提供 SQL 且无法确认请求类型 | 先澄清，未确定前无可确认计划。完成选择后按所选指标重新核验，缺失必选过滤仍拒绝 |
+| L16-20 | [#129](https://github.com/Jrebel-i/Semantica_Agent/issues/129) | CLI 首次请求独立物理核查 | 无计划时仍可在工作台澄清目的。仅声明目的不提交 DTB，校验通过并由本人确认实际 SQL 后才可执行。修改 SQL 或换会话不能复用任一确认 |
+| L16-21 | [#126](https://github.com/Jrebel-i/Semantica_Agent/issues/126)、[#128](https://github.com/Jrebel-i/Semantica_Agent/issues/128) | 同一指标同时有物理失效和退款规则冲突 | 仅修复物理项、无关构建、回滚和复用已有确认均不能取数。全部原因按依据解除后，仅正确版本可执行 |
+| L16-22 | [#126](https://github.com/Jrebel-i/Semantica_Agent/issues/126)、[#127](https://github.com/Jrebel-i/Semantica_Agent/issues/127)、[#130](https://github.com/Jrebel-i/Semantica_Agent/issues/130) | 项目成员被移除，随后项目撤回专题 | 第一步只限制该成员。第二步对整个项目隐藏专题及其检索片段、历史引用和导出。无关的已核准指标仍可使用 |
+| L16-23 | [#127](https://github.com/Jrebel-i/Semantica_Agent/issues/127) | 一个 YAML 含 200 个指标，其中一个被撤回 | 精读另一独立有效指标只返回该资产的获准视图。撤回项、未知厂商扩展和无关指标均不返回。猜测锚点、跨文件替换锚点或改用行号均被拒绝 |
+| L16-24 | [#127](https://github.com/Jrebel-i/Semantica_Agent/issues/127) | Web 与 CLI 精读同一专题 | 两端使用同版 `source_path`，章节范围一致。整篇超预算时提示分段。猜测路径、跨项目或越界请求被拒绝 |
+
+#### 三组保留的验收要求
+
+数仓新候选统一按 L16 收集以下证据。旧格式专项复验退出新版本范围，保留有效业务断言。以下是交接基线，原 Issue 状态与既有记录不变。同一候选的同一运行允许跨项引用，不重复计为多个样本。
+
+| 原任务与已有依据 | 新版仍需完成 | 通过条件 |
+| --- | --- | --- |
+| [#69](https://github.com/Jrebel-i/Semantica_Agent/issues/69) · [真实文档构建记录](../../deploy/verification/69-real-documents.md) | L11、L15 同源独立全量与增量、5 千和 3 万资产、并发、漂移、故障、真实 PG 隔离及检索质量 | 核对实体、证据、权限与隔离集一致，记录冷暖缓存、首帧和检索延迟、资源、GC、事务影响、恢复耗时和外部调用。不得用同一清单重读代替独立构建 |
+| [#70](https://github.com/Jrebel-i/Semantica_Agent/issues/70) · [候选与恢复记录](../../deploy/verification/70-readiness.md) | L01–L12、L13 适用行为、L15。真实成员、授权 Gov、两端问数、人工审批和跨文件中断补记。以 1366 × 800 与 390 × 844 验证浅深色、焦点及溢出 | 同版核对应用、网页资源与数据。两份目标格式发布之间演练回滚，独立恢复兼容的新版制品、数据库、Git 和快照。恢复后重跑 L02、L03、L05，保留草稿和实时撤权 |
+| [#85](https://github.com/Jrebel-i/Semantica_Agent/issues/85) · [语料与中断演练](../../deploy/verification/85-corpus.md)、[模型对照](../../deploy/verification/85-model-comparison.md) | L14 的 1,000 篇、跨 300 篇高频概念、人工金标、六类入口、真实模型与多次续扫。按目标格式验证三模型和专题可同批审批 | 验证超窗、第三批检查点前后中断和恢复。分别报告独立规则召回、误合并、例外遗漏、已发现证据覆盖、人工审校量、调用、Token、成本和峰值。零业务提问不能证明正确 |
+
+仅通过授权 SSH 在远端构建，在隔离 K8s 用独立数据、服务和测试凭据验证。验收前冻结金标、阈值、候选及恢复目标。未运行、替身验证、旧版本结果和真实通过分开记录。24 项及三组要求任一缺证不得宣称通过。
+
 ## 验收记录及退出条件
 
 每次执行复制以下记录到测试交接资料，禁止在 spec 内预填通过。涉及并发或故障恢复时同时记录发生故障的阶段、外部请求次数和重试后的最终状态。

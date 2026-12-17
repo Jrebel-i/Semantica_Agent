@@ -1,6 +1,6 @@
 # Semantica_Agent 模块设计与开发任务
 
-本目录共 16 份模块 spec，供开发、联调和测试使用。先看[路由归属表](contracts.md)确定入口，再读对应模块和[业务验收清单](acceptance.md)。编号表示责任范围，实际按下面的业务链路交付。完成标准是用户在隔离 K8s 测试环境完成操作并能核对证据。
+本目录共 17 份模块 spec，供开发、联调和测试使用。先看[路由归属表](contracts.md)确定入口，再读对应模块和[业务验收清单](acceptance.md)。编号表示责任范围，实际按下面的业务链路交付。完成标准是用户在隔离 K8s 测试环境完成操作并能核对证据。
 
 **前端设计以当前[松绿版工作台](../../init/semantica_dataagent.html)为准。** 开发与评审共用[前端设计指引](../frontend-design.md)，[个人设置](../../init/semantica_dataagent.html#settings)的交互细节见 [S03](03-workspace.md)。
 
@@ -30,6 +30,7 @@
 | [S14 集群交付](14-release.md) | 测试部署、验证、升级及恢复 | S01 起步，按候选版本复验 |
 | [S15 业务场景与语义资产组织](15-business-scenarios.md) | Step 1 场景浏览、编辑、审校与集群验收 | S06 和 S07 首批七项合入 master，复用 S11 手工稿 |
 | [S16 大规模知识聚合](16-scalable-knowledge-synthesis.md) | 预算、证据覆盖、分批归并、续扫与主动迁移 | [S04.4](04-documents.md) 和 S04、S06、S07、S08、S11 指定前置，独立 L14 |
+| [S17 数仓项目 Ossie 原生模型、C 区专题与问数验收](17-ossie-native-models.md) | 数仓原生三模型、专题、跨篇审校、同版精读与取数 | [#120](https://github.com/Jrebel-i/Semantica_Agent/issues/120) 开始，按 S17 的直接前置执行 |
 
 ## 一个应用的协作方式
 
@@ -58,6 +59,8 @@
 **大规模知识聚合**　[S16](16-scalable-knowledge-synthesis.md) 从 #79 分六张子任务交付，独立执行 L14。[超长文档 #78](04-documents.md) 可在 #34 后先行。S16.1 开工前验证指定的 15 项实现已合入 master。S15 与 S16 互不阻塞。
 
 **检索存储**　[ADR 0002](../adr/0002-pg-hybrid-retrieval.md) 在现有模块增补 #100–#109。#100 → #101 → #102 提供 #48 所需接口，语义和治理改造并行。#108 取消，#109 在流程测试前统一为 PostgreSQL 和 pgvector。#70 汇总 L01–L12 及 L15。S15、S16 按原前置清单执行。
+
+**数仓知识模型替换**　[S17 数仓项目 Ossie 原生模型、C 区专题与问数验收](17-ossie-native-models.md) 从 [#119](https://github.com/Jrebel-i/Semantica_Agent/issues/119) 拆为 14 张子票。[0003 设计与 ADP 样例](../../init/0003_ossie_native_models_and_document_references.md) 定义目标契约。此前涉及独立场景文件、覆盖目录、旧式转换与 MCP 返回字段的描述只作基线对照。新候选统一按 [L16](acceptance.md#l16) 验收，包含原规模、恢复和千篇迁移门槛。
 
 ## 主审结论与待定事项
 
