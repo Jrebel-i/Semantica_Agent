@@ -4991,6 +4991,26 @@ export interface components {
             /** Total Pages */
             total_pages: number;
         };
+        /** BusinessQuestion */
+        BusinessQuestion: {
+            /** End Line */
+            end_line: number;
+            /** First */
+            first: string;
+            /** Impact */
+            impact: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "scope" | "definition" | "calculation" | "condition" | "exception";
+            /** Question */
+            question: string;
+            /** Second */
+            second: string;
+            /** Start Line */
+            start_line: number;
+        };
         /** CaseItem */
         CaseItem: {
             /** Case Id */
@@ -10290,6 +10310,8 @@ export interface components {
          */
         ZoneADocumentDetailData: {
             active_version: components["schemas"]["DocumentVersionSummary"];
+            /** Business Questions */
+            business_questions?: components["schemas"]["BusinessQuestion"][] | null;
             /** Candidate Manifest Sha256 */
             candidate_manifest_sha256?: string | null;
             /** Doc Id */

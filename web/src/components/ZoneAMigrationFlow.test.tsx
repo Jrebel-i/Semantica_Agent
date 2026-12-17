@@ -167,7 +167,11 @@ describe('ZoneAMigrationFlow', () => {
                 },
               ]
             : [],
-        pending_verification_items: [],
+        pending_verification_items: [{ reason: '上游列血缘未解析', start_line: 3 }],
+        business_questions: taskStatus === 'verify_warning' ? [{
+          kind: 'scope', question: '有效订单是否计入测试单？', impact: '会改变有效订单数量',
+          start_line: 2, end_line: 3, first: '有效订单必须已出票', second: '测试单除外',
+        }] : [],
         review_notices: [{ code: 'NAVIGATION_PREVIEW', start_line: 2, message: '已定位详情文档' }],
         mentions: [
           {
@@ -299,6 +303,12 @@ describe('ZoneAMigrationFlow', () => {
         await waitFor(() => expect(screen.getByTestId('doc-line-1')).toHaveAttribute('data-highlighted', 'true'));
         await user.click(screen.getByTestId('tab-doc-candidates'));
         expect(screen.getByText('已定位详情文档')).toBeVisible();
+        expect(screen.getByText('有效订单是否计入测试单？')).toBeVisible();
+        expect(screen.getByText('会改变有效订单数量')).toBeVisible();
+        expect(screen.getByText('上游列血缘未解析').closest('details')).not.toHaveAttribute('open');
+        await user.click(screen.getByRole('button', { name: /L3.*测试单除外/ }));
+        await waitFor(() => expect(screen.getByTestId('doc-line-3')).toHaveAttribute('data-highlighted','true'));
+        await user.click(screen.getByTestId('tab-doc-candidates'));
         await user.click(screen.getByTestId('btn-jump-mention-men_1'));
         await waitFor(() => expect(screen.getByTestId('doc-line-3').querySelector('mark')).toHaveTextContent('测试单'));
         // Toggle `已废弃` independently from `verify_warning`

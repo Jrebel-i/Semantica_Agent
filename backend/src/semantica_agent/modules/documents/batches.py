@@ -70,6 +70,18 @@ class Piece:
             result["review_range"] = {
                 k: anchor[k] for k in ("start_line", "end_line", "start_offset", "end_offset")
             }
+        if "formula_context" in source:
+            result.pop("formula_context")
+            for fact in source["formula_context"]:
+                if any(
+                    row["line_no"] == fact["shorthand_line"] and row.get("start_offset") is None
+                    for row in self.lines
+                ):
+                    result["formula_context"] = [fact]
+                    result["review_guidance"] = {
+                        stage: text + review.FORMULA_RULE
+                        for stage, text in result["review_guidance"].items()
+                    }
         if "reference_checks" in source or "review_notices" in source:
             whole = {r["line_no"] for r in self.lines if r.get("start_offset") is None}
             result["reference_checks"] = [
@@ -83,7 +95,7 @@ class Piece:
                     result["schema_context"] = hints
                     result["review_guidance"] = {
                         stage: text + review.SCHEMA_RULE
-                        for stage, text in source.get("review_guidance", {}).items()
+                        for stage, text in result.get("review_guidance", {}).items()
                     }
             if "linked_excerpts" in source:
                 result["linked_excerpts"] = [
@@ -678,7 +690,17 @@ def migration_plan(
         }
         guidance["verify"] += review.VERIFIER_RULE
         scoped = dict(latest, review_protocol=REVIEW_PROTOCOL, review_guidance=guidance)
-        profiles = [*profiles, scoped] if frozen else [scoped]
+        decisions = dict(
+            scoped,
+            decision_protocol="evidence-v1",
+            review_guidance={
+                "generate": guidance["generate"] + review.DECISION_RULE + review.PROPOSE_RULE,
+                "verify": guidance["verify"] + review.DECISION_RULE + review.CONFIRM_RULE,
+            },
+        )
+        if formulas := review.formula_context(lines):
+            decisions["formula_context"] = formulas
+        profiles = [*profiles, scoped, decisions] if frozen else [decisions]
     configurations = [opts]
     if enabled and frozen and names[1] in opts["disable_thinking_models"]:
         configurations.append(

@@ -1106,6 +1106,11 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
                     }`}
                   >
                     结构化候选与提及 ({(docDetail.mentions ?? []).length})
+                    {!!docDetail.business_questions?.length && (
+                      <span className="ml-2 font-medium text-amber-800 dark:text-amber-200">
+                        业务问题 {docDetail.business_questions.length}
+                      </span>
+                    )}
                   </button>
                   <button
                     type="button"
@@ -1126,9 +1131,35 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
                     data-testid="zone-a-candidates-panel"
                     className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3 text-[12px]"
                   >
-                    <div className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1.5 text-[11px]">
-                      双模型一致仍须人工审校，候选与提及只作证据，不直接写入 C 区。
-                    </div>
+                    {!!docDetail.business_questions?.length && (
+                      <section className="space-y-3 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3">
+                        <h4 className="font-semibold">需要业务判断的口径</h4>
+                        {docDetail.business_questions.map((item, index) => (
+                          <div key={index} className="space-y-1.5 [overflow-wrap:anywhere]">
+                            <p className="font-semibold">{item.question}</p>
+                            <p>{item.impact}</p>
+                            {([ [item.start_line, item.first], [item.end_line, item.second] ] as const).map(([line, excerpt]) => (
+                              <button
+                                key={line}
+                                type="button"
+                                className="block w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] p-2 text-left hover:bg-[var(--hover)]"
+                                onClick={() => handleJumpToLines(line, line)}
+                              >
+                                <span className="mr-2 font-mono text-[var(--accent)]">L{line}</span>
+                                {excerpt}
+                              </button>
+                            ))}
+                          </div>
+                        ))}
+                      </section>
+                    )}
+                    <p className="text-[var(--muted)]">
+                      {docDetail.latest_task?.stage === 'verify_warning' &&
+                        (docDetail.business_questions == null
+                          ? '本次核验未区分业务问题和技术问题。'
+                          : '仍有未解决的核验问题，暂不导入。')}
+                      核验记录无需逐条确认。写入正式语义资产前仍需维护者审批。
+                    </p>
                     {(docDetail.review_notices ?? []).length > 0 && (
                       <section className="space-y-2 rounded-lg border border-[var(--line)] p-2.5">
                         <h4 className="font-semibold">核验提示（不阻断候选提取）</h4>
@@ -1149,10 +1180,10 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
                       </section>
                     )}
                     {(docDetail.pending_verification_items ?? []).length > 0 && (
-                      <div className="space-y-1 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5">
-                        <div className="font-semibold text-amber-900 dark:text-amber-200">
-                          待核对项（禁止虚构物理映射）
-                        </div>
+                      <details className="space-y-2 rounded-lg border border-[var(--line)] p-2.5">
+                        <summary className="cursor-pointer font-semibold">
+                          完整核验记录 ({docDetail.pending_verification_items?.length})
+                        </summary>
                         {(docDetail.pending_verification_items ?? []).map((pend, idx) => (
                           <div key={idx} className="flex items-center justify-between gap-2">
                             <span>{String(pend.reason ?? '')}</span>
@@ -1173,7 +1204,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
                             )}
                           </div>
                         ))}
-                      </div>
+                      </details>
                     )}
                     {(docDetail.mentions ?? []).length === 0 ? (
                       <div className="text-[var(--muted)]">尚无双模型提取的概念/规则提及。</div>

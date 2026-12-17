@@ -1429,3 +1429,112 @@ def test_frozen_review_identity_includes_cross_piece_guidance(monkeypatch):
     prior = batches.plan_digest(*args)
     monkeypatch.setattr(review, "SCHEMA_RULE", "新规则")
     assert batches.plan_digest(*args) != prior
+
+
+@pytest.mark.parametrize(
+    "case", ["confirmed", "single", "invalid", "technical", "wrong_line", "unverified", "malformed"]
+)
+def test_reader_only_asks_about_corroborated_business_choices(kb, case):
+    client, settings = kb
+    _migration_limits(settings)
+    conflict = dict(
+        reason="是否计入测试单会改变有效订单数量",
+        start_line=2,
+        end_line=3,
+        decision=dict(
+            kind="scope",
+            question="有效订单是否计入测试单？",
+            first="有效订单需已出票且非测试单",
+            second="有效订单包含测试单",
+        ),
+    )
+    if case == "invalid":
+        conflict["decision"]["first"] = "不存在的证据"
+    if case == "wrong_line":
+        conflict["start_line"] = 1
+    if case == "technical":
+        conflict["decision"]["kind"] = "schema"
+
+    class Conflict(Batches):
+        def generate_structured_candidates(self, **kwargs):
+            result = super().generate_structured_candidates(**kwargs)
+            result["pending_verification_items"] = [conflict, dict(reason="上游列血缘未解析")]
+            return result
+
+        def verify_structured_candidates(self, **kwargs):
+            result = super().verify_structured_candidates(**kwargs)
+            result["status"] = "warning"
+            if case != "single":
+                result["confirmed_decisions"] = [True] if case == "malformed" else [1]
+            if case == "unverified":
+                result["verified_mentions"] = []
+            result["business_questions"] = [conflict]
+            return result
+
+    client.app.state.zone_a_migration_client = Conflict()
+    task = stage(client, "\n有效订单包含测试单。")
+    assert task["stage"] == "verify_warning" and not task["candidate_manifest_sha256"]
+    detail = client.get(f"{ZONE}/documents/{task['doc_id']}").json()["data"]
+    assert len(detail["pending_verification_items"]) == 2
+    assert task["requires_human_review"] is (case == "confirmed")
+    assert detail["requires_human_review"] is (case == "confirmed")
+    assert detail.get("business_questions") == (
+        [dict(**conflict["decision"], start_line=2, end_line=3, impact=conflict["reason"])]
+        if case == "confirmed"
+        else []
+    )
+
+
+def test_explicit_calculation_accompanies_aggregate_shorthand_without_inferring_fields(kb):
+    client, settings = kb
+    _migration_limits(settings)
+    gateway = client.app.state.zone_a_migration_client = Batches()
+    text = (
+        "\n## 计算表达式\n```sql\nSUM(net_amt)\n```\n## 聚合方式\n- 类型: `sum`\n- 聚合: `SUM(...)`"
+    )
+    task = stage(client, text)
+    assert task["stage"] == "staged_candidate"
+    assert not task["requires_human_review"]
+    detail = client.get(f"{ZONE}/documents/{task['doc_id']}").json()["data"]
+    assert detail["published_version_id"] is None and detail["business_questions"] == []
+    for call in [*gateway.generate_calls, *gateway.verify_calls]:
+        assert call.get("formula_context") == [
+            dict(
+                function="SUM",
+                field="net_amt",
+                expression="SUM(net_amt)",
+                expression_line=5,
+                shorthand_line=9,
+                heading_line=1,
+            )
+        ]
+    for ambiguous in (
+        text + "\n## 计算表达式\n```sql\nSUM(other_amt)\n```",
+        text.replace("## 聚合方式", "# 另一个指标"),
+        text.replace("SUM(...)", "AVG(...)"),
+        text.replace("SUM(net_amt)", "SUM(net_amt + rebate)"),
+    ):
+        stage(client, ambiguous)
+        assert "formula_context" not in gateway.verify_calls[-1]
+
+
+def test_storage_key_guarantees_do_not_require_a_business_choice():
+    from semantica_agent.modules.documents import batches, review
+
+    first = "只是排序列/分桶列，不保证唯一。"
+    second = "是订单级别唯一标识，也是本表最核心的关联/去重字段。"
+    piece = batches.Piece([dict(line_no=10, text=first), dict(line_no=20, text=second)], [])
+    item = dict(
+        start_line=10,
+        end_line=20,
+        reason="影响去重及订单计数结果",
+        decision=dict(
+            kind="definition", question="是否保证唯一，能否作为去重键？", first=first, second=second
+        ),
+    )
+    result = (
+        piece,
+        dict(pending_verification_items=[item]),
+        dict(status="warning", confirmed_decisions=[1], verified_mentions=[dict(start_line=10)]),
+    )
+    assert review.business_questions([result]) == []

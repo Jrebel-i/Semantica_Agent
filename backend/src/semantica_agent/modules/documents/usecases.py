@@ -267,6 +267,16 @@ class ZoneAMigrationTaskItem(BaseModel):
     updated_at_utc: str
 
 
+class BusinessQuestion(BaseModel):
+    kind: Literal["scope", "definition", "calculation", "condition", "exception"]
+    question: str
+    impact: str
+    start_line: int
+    end_line: int
+    first: str
+    second: str
+
+
 class ZoneADocumentDetailData(BaseModel):
     """Response payload for GET /api/v1/knowledge/{project_id}/zone-a/documents/{doc_id}."""
 
@@ -290,6 +300,7 @@ class ZoneADocumentDetailData(BaseModel):
     latest_task: ZoneAMigrationTaskItem | None = None
     structured_candidates: list[dict[str, Any]] = Field(default_factory=list)
     verification_diffs: list[dict[str, Any]] = Field(default_factory=list)
+    business_questions: list[BusinessQuestion] | None = None
     review_notices: list[dict[str, Any]] = Field(default_factory=list)
     pending_verification_items: list[dict[str, Any]] = Field(default_factory=list)
     mentions: list[ZoneAConceptMentionItem] = Field(default_factory=list)
@@ -1098,6 +1109,7 @@ def get_zone_a_document_detail(
         parser_warnings=parser_warnings if isinstance(parser_warnings, list) else [],
         latest_task=_serialize_task(version_task) if version_task is not None else None,
         structured_candidates=candidates_list if isinstance(candidates_list, list) else [],
+        business_questions=ver_payload.get("business_questions"),
         review_notices=ver_payload.get("review_notices", []),
         verification_diffs=review.feedback(diffs_list),
         pending_verification_items=review.feedback(pending_list, pending=True)
@@ -1820,6 +1832,11 @@ def execute_zone_a_migration_task(
         generated_payload=generated_payload,
         verification_payload=raw_verify,
     )
+    if source.get("decision_protocol") == "evidence-v1":
+        # This flag routes A-zone questions only. Snapshot delivery and C-zone
+        # approval have their own version, permission and manifest checks.
+        audited["business_questions"] = review.business_questions(results)
+        audited["requires_human_review"] = bool(audited["business_questions"])
     if source.get("linked_excerpts"):
         audited["linked_ranges"] = [
             {k: v for k, v in i.items() if k != "text"} for i in source["linked_excerpts"]
@@ -1893,7 +1910,7 @@ def execute_zone_a_migration_task(
         t_row.completed_stages_json = json.dumps(completed_stages)
         t_row.verification_payload_json = json.dumps(audited, ensure_ascii=False)
         t_row.candidate_manifest_sha256 = None
-        t_row.requires_human_review = True
+        t_row.requires_human_review = audited["requires_human_review"]
         t_row.status = final_status
         t_row.updated_at = end_ts
         v_row.migration_status = final_status

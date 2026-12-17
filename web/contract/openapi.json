@@ -7046,6 +7046,56 @@
         "title": "BuildPage",
         "type": "object"
       },
+      "BusinessQuestion": {
+        "properties": {
+          "end_line": {
+            "title": "End Line",
+            "type": "integer"
+          },
+          "first": {
+            "title": "First",
+            "type": "string"
+          },
+          "impact": {
+            "title": "Impact",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "scope",
+              "definition",
+              "calculation",
+              "condition",
+              "exception"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "question": {
+            "title": "Question",
+            "type": "string"
+          },
+          "second": {
+            "title": "Second",
+            "type": "string"
+          },
+          "start_line": {
+            "title": "Start Line",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "kind",
+          "question",
+          "impact",
+          "start_line",
+          "end_line",
+          "first",
+          "second"
+        ],
+        "title": "BusinessQuestion",
+        "type": "object"
+      },
       "CaseItem": {
         "properties": {
           "case_id": {
@@ -21362,6 +21412,20 @@
         "properties": {
           "active_version": {
             "$ref": "#/components/schemas/DocumentVersionSummary"
+          },
+          "business_questions": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/BusinessQuestion"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Business Questions"
           },
           "candidate_manifest_sha256": {
             "anyOf": [
