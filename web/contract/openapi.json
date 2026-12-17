@@ -8335,6 +8335,18 @@
             "title": "Decision Rationale",
             "type": "string"
           },
+          "evidence_base_sha256": {
+            "anyOf": [
+              {
+                "pattern": "^[a-f0-9]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evidence Base Sha256"
+          },
           "evidence_items": {
             "items": {
               "$ref": "#/components/schemas/EvidenceAnchorInput"
@@ -8348,6 +8360,19 @@
             },
             "title": "Evidence Refs",
             "type": "array"
+          },
+          "evidence_release_id": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evidence Release Id"
           },
           "field_pairs": {
             "items": {
@@ -16414,8 +16439,34 @@
       },
       "PublishedCatalog": {
         "properties": {
+          "build_contract_version": {
+            "title": "Build Contract Version",
+            "type": "string"
+          },
           "commit_sha": {
             "title": "Commit Sha",
+            "type": "string"
+          },
+          "evidence_base_sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evidence Base Sha256"
+          },
+          "evidence_manifest": {
+            "items": {
+              "$ref": "#/components/schemas/PublishedEvidence"
+            },
+            "title": "Evidence Manifest",
+            "type": "array"
+          },
+          "evidence_sha256": {
+            "title": "Evidence Sha256",
             "type": "string"
           },
           "items": {
@@ -16431,11 +16482,65 @@
           }
         },
         "required": [
+          "build_contract_version",
+          "evidence_sha256",
+          "evidence_base_sha256",
+          "evidence_manifest",
           "release_id",
           "commit_sha",
           "items"
         ],
         "title": "PublishedCatalog",
+        "type": "object"
+      },
+      "PublishedEvidence": {
+        "properties": {
+          "definition_sha256": {
+            "title": "Definition Sha256",
+            "type": "string"
+          },
+          "entity_ref": {
+            "title": "Entity Ref",
+            "type": "string"
+          },
+          "evidence_sha256": {
+            "title": "Evidence Sha256",
+            "type": "string"
+          },
+          "proposal_id": {
+            "title": "Proposal Id",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "section_anchor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Section Anchor"
+          },
+          "source_evidence_sha256": {
+            "title": "Source Evidence Sha256",
+            "type": "string"
+          }
+        },
+        "required": [
+          "entity_ref",
+          "section_anchor",
+          "definition_sha256",
+          "proposal_id",
+          "revision",
+          "source_evidence_sha256",
+          "evidence_sha256"
+        ],
+        "title": "PublishedEvidence",
         "type": "object"
       },
       "PutPersonalEnvVarsInput": {
@@ -17236,6 +17341,17 @@
               }
             ],
             "title": "Job Id"
+          },
+          "published_release": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Published Release"
           },
           "stage": {
             "anyOf": [
@@ -33904,7 +34020,7 @@
     },
     "/api/v1/knowledge/{project_id}/zone-c/published": {
       "get": {
-        "description": "Read the verified active catalog, optionally pinned to the expected release.",
+        "description": "Read a fixed verified catalog, applying live access and withdrawal checks.",
         "operationId": "published_catalog_api_v1_knowledge__project_id__zone_c_published_get",
         "parameters": [
           {

@@ -2233,7 +2233,7 @@ export interface paths {
         };
         /**
          * Published Catalog
-         * @description Read the verified active catalog, optionally pinned to the expected release.
+         * @description Read a fixed verified catalog, applying live access and withdrawal checks.
          */
         get: operations["published_catalog_api_v1_knowledge__project_id__zone_c_published_get"];
         put?: never;
@@ -5505,10 +5505,14 @@ export interface components {
              * @default
              */
             decision_rationale: string;
+            /** Evidence Base Sha256 */
+            evidence_base_sha256?: string | null;
             /** Evidence Items */
             evidence_items?: components["schemas"]["EvidenceAnchorInput"][];
             /** Evidence Refs */
             evidence_refs?: string[];
+            /** Evidence Release Id */
+            evidence_release_id?: string | null;
             /** Field Pairs */
             field_pairs?: components["schemas"]["FieldPairInput"][];
             /** Files */
@@ -8448,12 +8452,37 @@ export interface components {
         };
         /** PublishedCatalog */
         PublishedCatalog: {
+            /** Build Contract Version */
+            build_contract_version: string;
             /** Commit Sha */
             commit_sha: string;
+            /** Evidence Base Sha256 */
+            evidence_base_sha256: string | null;
+            /** Evidence Manifest */
+            evidence_manifest: components["schemas"]["PublishedEvidence"][];
+            /** Evidence Sha256 */
+            evidence_sha256: string;
             /** Items */
             items: components["schemas"]["PublishedAsset"][];
             /** Release Id */
             release_id: string;
+        };
+        /** PublishedEvidence */
+        PublishedEvidence: {
+            /** Definition Sha256 */
+            definition_sha256: string;
+            /** Entity Ref */
+            entity_ref: string;
+            /** Evidence Sha256 */
+            evidence_sha256: string;
+            /** Proposal Id */
+            proposal_id: string;
+            /** Revision */
+            revision: number;
+            /** Section Anchor */
+            section_anchor: string | null;
+            /** Source Evidence Sha256 */
+            source_evidence_sha256: string;
         };
         /**
          * PutPersonalEnvVarsInput
@@ -8756,6 +8785,8 @@ export interface components {
             failure?: string | null;
             /** Job Id */
             job_id?: string | null;
+            /** Published Release */
+            published_release?: string | null;
             /** Stage */
             stage?: string | null;
             /** State */

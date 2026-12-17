@@ -19,6 +19,7 @@ class RevisionDelivery(BaseModel):
     stage: str | None = None
     failure: str | None = None
     build_commit: str | None = None
+    published_release: str | None = None
 
 
 def revision_delivery(session, pid, event_id, commit, *, b_version, affected):
@@ -36,7 +37,34 @@ def revision_delivery(session, pid, event_id, commit, *, b_version, affected):
     event = session.get(BackgroundJob, event_id)
     if not event or event.project_id != pid or event.kind != "s07_build":
         return result
+    payload = json.loads(event.payload_json)
     merged = json.loads(event.result_json or "{}").get("merged_into")
+    if "base_commit_sha" in payload:
+        from .events import covered
+
+        target = merged or json.loads(event.result_json or "{}").get("attempt_job_id")
+        result.job_id = event_id
+        result.state = event.state
+        result.failure = event.error_code
+        if (
+            target
+            and (build := session.get(Build, target))
+            and build.project_id == pid
+            and covered(payload, json.loads(build.manifest))
+        ):
+            attempt = session.get(BackgroundJob, target)
+            result.job_id = target
+            result.state = attempt.state
+            result.failure = attempt.error_code
+            result.stage = build.stage
+            result.build_commit = build.c_commit
+            result.published_release = build.release_id
+        result.effective = bool(
+            current
+            and event.state == "succeeded"
+            and covered(payload, json.loads(current.manifest))
+        )
+        return result
     # A coalesced build can include later revisions. Its retries use the actual Git head.
     target = merged or event_id
     built_commit = session.scalar(

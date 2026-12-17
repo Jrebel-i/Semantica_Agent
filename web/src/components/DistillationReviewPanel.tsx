@@ -1,3 +1,4 @@
+import { EvidenceChanges } from './EvidenceRelease';
 import {AlignmentReview} from './AlignmentReview';
 import {ReviewRegenerate} from './ReviewRegenerate';
 import {ReviewWorkspace,ReviewChoice,useReview,field,type Draft} from './ReviewBatch';
@@ -885,7 +886,7 @@ function ProposalReviewPanel({
                                 : 'bg-[var(--tint)] text-[var(--accent)]'
                           }`}
                         >
-                          {item.commit_status}
+                          {item.commit_status === 'evidence_only' ? '仅证据' : item.commit_status}
                         </span>
                       )}
                       {blockers > 0 && (
@@ -1003,6 +1004,7 @@ function ProposalReviewPanel({
                 {!isHistoricalView && !!detail.impact_summary?.unassigned_metric && <AssignOntology
                   key={detail.proposal_id+detail.current_revision} detail={detail} busy={dirty || submitting || !!older}
                   onDenied={denyReview} refresh={()=>void loadDetail(detail.proposal_id)} />}
+                <EvidenceChanges impact={activeView.impact_summary ?? {}} />
                 {!isHistoricalView && <ScenarioDelivery detail={detail} refresh={()=>void loadDetail(detail.proposal_id)} />}
                 {!isHistoricalView && detail.status!=='pending_review' && dirty && <p role="status">存在未保存修改，请核对后再重开。</p>}
                 {older && <div role="alert">
@@ -1186,7 +1188,7 @@ function ProposalReviewPanel({
                   <ImpactHistoryTab detail={detail} activeView={activeView} />
                 )}
 
-                {!isHistoricalView && project.status==='active' && (
+                {!isHistoricalView && project.status==='active' && detail.commit_status !== 'evidence_only' && (
                   <div className="space-y-2 border-t border-[var(--line)] pt-3">
                     <div className="flex flex-wrap items-center gap-2">
                       <input

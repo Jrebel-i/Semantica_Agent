@@ -100,7 +100,21 @@ class PublishedAsset(BaseModel):
     definition: dict[str, object]
 
 
+class PublishedEvidence(BaseModel):
+    entity_ref: str
+    section_anchor: str | None
+    definition_sha256: str
+    proposal_id: str
+    revision: int
+    source_evidence_sha256: str
+    evidence_sha256: str
+
+
 class PublishedCatalog(BaseModel):
+    build_contract_version: str
+    evidence_sha256: str
+    evidence_base_sha256: str | None
+    evidence_manifest: list[PublishedEvidence]
     release_id: str
     commit_sha: str
     items: list[PublishedAsset]
@@ -112,12 +126,28 @@ def published_catalog(
     project_id: str,
     release_id: Annotated[str | None, Query(min_length=1, max_length=64)] = None,
 ) -> ApiEnvelope[PublishedCatalog]:
-    """Read the verified active catalog, optionally pinned to the expected release."""
+    """Read a fixed verified catalog, applying live access and withdrawal checks."""
     actor = _require_actor(request)
     state = request.app.state
     view = current_for_export(
-        state.engine, state.settings, project_id, user_id=actor.user.user_id, expected=release_id
+        state.engine,
+        state.settings,
+        project_id,
+        user_id=actor.user.user_id,
+        expected=release_id,
+        catalog=True,
     )
+    from semantica_agent.core.errors import AppError
+
+    if not all(
+        key in view.manifest
+        for key in ("build_contract_version", "evidence_sha256", "evidence_manifest")
+    ):
+        raise AppError(
+            status_code=409,
+            code="EVIDENCE_MANIFEST_MISSING",
+            message="此发布缺少已审证据清单，请重新构建",
+        )
     items = [
         PublishedAsset(
             entity_ref=node["id"],
@@ -130,13 +160,35 @@ def published_catalog(
         and node["kind"]
         in {"concept", "metric", "binding", "scenario", "pending_metric", "knowledge"}
     ]
+    from semantica_agent.db.engine import create_session_factory
+    from semantica_agent.modules.distillation.approved_evidence import evidence_base
+    from semantica_agent.modules.iam.authz import get_project_effective_permissions
+
+    token = None
+    if (
+        "admin:platform" in actor.user.permissions
+        or "distill:manage" in get_project_effective_permissions(actor, project_id)
+    ):
+        with create_session_factory(state.engine)() as db:
+            token = evidence_base(db, project_id, view.release_id, view.manifest["c_commit"])
+    visible = {n["id"] for n in view.manifest["graph"] if n["zone"] == "C"}
     return make_envelope(
         code="OK",
         message="success",
         request_id=get_request_id(request),
         trace_id=get_trace_id(request),
         data=PublishedCatalog(
-            release_id=view.release_id, commit_sha=view.manifest["c_commit"], items=items
+            build_contract_version=view.manifest["build_contract_version"],
+            evidence_sha256=view.manifest["evidence_sha256"],
+            evidence_base_sha256=token,
+            evidence_manifest=[
+                PublishedEvidence.model_validate(r)
+                for r in view.manifest["evidence_manifest"]
+                if r["entity_ref"] in visible
+            ],
+            release_id=view.release_id,
+            commit_sha=view.manifest["c_commit"],
+            items=items,
         ),
     )
 

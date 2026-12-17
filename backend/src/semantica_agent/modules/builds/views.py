@@ -51,10 +51,18 @@ def read_release(
 
 
 def current_for_export(
-    engine: Engine, settings: Settings, pid: str, *, user_id: str, expected: str | None
+    engine: Engine,
+    settings: Settings,
+    pid: str,
+    *,
+    user_id: str,
+    expected: str | None,
+    catalog: bool = False,
 ) -> ReleaseView:
-    """An expected release guards a preview, never selects history."""
-    return _read(engine, settings, pid, user_id, expected, permission="knowledge:assets")
+    """Exports guard the current version. The read-only catalog can pin history."""
+    return _read(
+        engine, settings, pid, user_id, expected, permission="knowledge:assets", catalog=catalog
+    )
 
 
 def read_for_search(engine, settings, pid, user_id, release_id, *, permission):
@@ -81,13 +89,18 @@ def _read(
     permission,
     search=False,
     source_only=False,
+    catalog=False,
 ) -> ReleaseView:
     export = permission == "knowledge:assets"
     with create_session_factory(engine)() as session:
         actor = resolve_job_actor(session, user_id=user_id, job_id="release_read")
         require_permission(actor, permission, project_id=pid)
         project = session.get(Project, pid)
-        version = current_id(session, pid) if export or release_id is None else release_id
+        version = (
+            current_id(session, pid)
+            if (export and not catalog) or release_id is None
+            else release_id
+        )
         if export:
             if project and project.status != "active":
                 raise AppError(status_code=409, code="PROJECT_INACTIVE", message="归档项目暂停导出")
@@ -110,6 +123,8 @@ def _read(
             if version
             else None
         )
+        if catalog and release_id and not build:
+            raise AppError(status_code=409, code="RELEASE_CHANGED", message="指定发布不可用")
         if not project or project.status != "active" or not build:
             raise AppError(status_code=404, code="RELEASE_NOT_FOUND", message="没有可读的发布版本")
         if digest(build.manifest) != build.published_digest:
@@ -154,11 +169,23 @@ def _read(
             status_code=503, code="RELEASE_UNAVAILABLE", message="发布索引无法核验"
         ) from exc
     withdrawn = frozenset()
-    if inputs["b_version"] or (search and inputs.get("documents")):
+    if inputs["b_version"] or (
+        (search or inputs.get("evidence_manifest")) and inputs.get("documents")
+    ):
         with create_session_factory(engine)() as session:
             if inputs["b_version"]:
                 check_scope(session, settings, pid, inputs)
                 restrict(inputs, _runtime_blocks(session, settings, project, inputs))
+            if inputs.get("evidence_manifest"):
+                blocked = _withdrawn_documents(session, pid, inputs["documents"])
+                restrict(
+                    inputs,
+                    {
+                        r["entity_ref"]: ["审核来源已撤回"]
+                        for r in inputs["evidence_manifest"]
+                        if any(doc in blocked for doc, _ in r["anchors"])
+                    },
+                )
             if search and inputs.get("documents"):
                 withdrawn = _exclude_withdrawn(session, pid, inputs)
     if vectors is not None:

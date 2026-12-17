@@ -16,7 +16,7 @@ from semantica_agent.modules.jobs.models import BackgroundJob
 from semantica_agent.modules.jobs.usecases import ClaimedJob, JobExecutionOutcome, job_heartbeat
 from semantica_agent.modules.warehouse.publication import latest_success, lock_project
 
-from .events import complete_covered
+from .events import check_approvals, complete_covered
 from .indexes import open_embedder, open_indexes
 from .models import Build, CurrentRelease
 from .policy import baseline, clear_repaired
@@ -86,6 +86,7 @@ def _publish(engine: Engine, job: ClaimedJob, version: str, inputs: dict, settin
                 raise AppError(
                     status_code=409, code="JOIN_REPORT_INVALID", message="关联证明失效，请重新构建"
                 )
+        check_approvals(session, pid, inputs)
         transition = _transition(session, project, build, job, actor)
         policy = inputs.get("a_policy", {})
         if (build.document_mode, build.online_recall) != (
@@ -169,6 +170,7 @@ def _check_inputs(session, settings, engine, project, job):
         transition,
         job.user_id,
     )
+    check_approvals(session, job.project_id, json.loads(manifest))
     if (
         (delta and delta["gate"] == "blocked")
         or digest(manifest) != job.input_version

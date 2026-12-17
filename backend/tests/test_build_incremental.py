@@ -102,10 +102,7 @@ def test_authenticated_delivery_events_coalesce_behind_active_job(warehouse):
     assert scan()["total"] == 3
     with factory() as session:
         merged = session.get(BackgroundJob, second["build_job_id"])
-        assert (
-            merged.state == "succeeded"
-            and json.loads(merged.result_json)["merged_into"] == last["build_job_id"]
-        )
+        assert merged.state == "pending_dispatch" and not merged.result_json
 
 
 def test_import_fences_before_dispatch_strict_blocks_then_isolated_release(warehouse, tmp_path):

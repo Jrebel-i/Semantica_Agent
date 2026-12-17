@@ -161,7 +161,11 @@ def test_flow_only(warehouse, sources):
         == "failed"
     )
     assert data(client.get(JOBS))["current"]["release_id"] == rid
-    assert data(client.get(ZONE + "/published", params={"release_id": rid})) == published
+    assert published["evidence_base_sha256"]
+    assert data(client.get(ZONE + "/published", params={"release_id": rid})) == {
+        **published,
+        "evidence_base_sha256": None,
+    }
 
 
 def test_markdown_lines_and_source_boundaries(monkeypatch):

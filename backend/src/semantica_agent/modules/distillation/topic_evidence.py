@@ -101,7 +101,9 @@ def previous_revision(db, pid, file):
     if not file.get("base_commit"):
         return None
     r, c, d = DistillationRevision, ZoneCCommit, DistillationDecision
-    return db.scalar(
+    from .approved_evidence import latest
+
+    rev = db.scalar(
         select(r)
         .join(c, (c.proposal_id == r.proposal_id) & (c.revision == r.revision))
         .join(d, (d.proposal_id == r.proposal_id) & (d.revision == r.revision))
@@ -116,6 +118,7 @@ def previous_revision(db, pid, file):
             d.manifest_sha256 == r.manifest_sha256,
         )
     )
+    return latest(db, pid, file, rev)
 
 
 def signature(section):

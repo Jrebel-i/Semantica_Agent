@@ -33,8 +33,9 @@ export function ScenarioDelivery({detail, refresh}: {detail:Pick<DistillationPro
   const kinds=new Set(Array.isArray(changes) ? changes.map(change=>change.kind) : []);
   const row = detail.delivery;
   if (!row) return null;
-  const active=row.effective===true && detail.committed_sha && row.current_release && row.state==='succeeded' &&
-    row.current_commit===(row.build_commit || detail.committed_sha);
+  const evidenceOnly = detail.commit_status === 'evidence_only';
+  const active=row.effective===true && row.current_release && row.state==='succeeded' &&
+    (evidenceOnly || (detail.committed_sha && row.current_commit===(row.build_commit || detail.committed_sha)));
   const progress=active?'已生效':row.state==='failed'?'构建失败':
     row.state==='running'?'构建中':detail.committed_sha?'已提交':
     detail.status==='approved'?'已批准':detail.status==='rejected'?'已驳回':'待审校';
@@ -42,8 +43,9 @@ export function ScenarioDelivery({detail, refresh}: {detail:Pick<DistillationPro
     <h4 className="font-semibold">交付进度 · {progress}</h4>
     <div className="grid gap-2 sm:grid-cols-2">
       <p>审批 · {detail.status === 'approved' ? '已批准' : detail.status === 'rejected' ? '已驳回' : '待审校'} {detail.approved_by_username}</p>
-      <p>提交 · {detail.committed_sha || detail.commit_status || '未提交'}</p>
+      <p>提交 · {evidenceOnly ? '沿用原提交' : detail.committed_sha || detail.commit_status || '未提交'}</p>
       <p>构建 · {row.state || '未登记'} {row.stage} {row.job_id} {row.failure}</p>
+      {evidenceOnly && row.published_release && <p>本次发布 · {row.published_release}</p>}
       <p>当前发布 · {row.current_release || '暂无'} {row.current_commit}</p>
     </div>
     {row.build_commit && row.build_commit !== detail.committed_sha && <p>合并构建的提交 {row.build_commit}</p>}

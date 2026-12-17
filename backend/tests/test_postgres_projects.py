@@ -9,7 +9,8 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, text
+from sqlalchemy import column, create_engine, select, text, update
+from sqlalchemy import table as sql_table
 from sqlalchemy.exc import DBAPIError
 from test_project_pg import BASE, PAYLOAD
 from test_projects import _setup_admin_and_member
@@ -144,9 +145,31 @@ def _sandbox(tmp_path_factory):
         ),
         (
             "distillation_decisions",
-            {"decision_id", "project_id", "action", "evidence_sha256"},
+            {
+                "decision_id",
+                "project_id",
+                "action",
+                "evidence_sha256",
+                "proposal_id",
+                "revision",
+                "reviewer_user_id",
+                "manifest_sha256",
+                "base_c_commit",
+            },
             "SELECT decision_id FROM public.distillation_decisions "
             "WHERE project_id = 'probe' AND action = 'revoke_join' AND evidence_sha256 = 'probe'",
+        ),
+        (
+            "distillation_revisions",
+            {
+                "project_id",
+                "proposal_id",
+                "revision",
+                "evidence_sha256",
+                "manifest_sha256",
+                "base_c_commit",
+            },
+            "SELECT evidence_sha256 FROM public.distillation_revisions LIMIT 0",
         ),
     ],
 )
@@ -161,6 +184,10 @@ def test_builder_can_check_publication_blockers_but_not_read_or_change_other_dat
                 from semantica_agent.modules.builds.document_policy import pending_migrations
 
                 assert pending_migrations(db, "probe") == 0
+            else:
+                from semantica_agent.modules.distillation.approved_evidence import approvals
+
+                assert approvals(db, "probe") == []
             db.exec_driver_sql(statement).all()
             privileges = db.execute(
                 text("""
@@ -172,13 +199,14 @@ def test_builder_can_check_publication_blockers_but_not_read_or_change_other_dat
                 {"table": table},
             )
             assert set(privileges) == {(column, "SELECT") for column in columns}
-            with pytest.raises(DBAPIError) as exc:
-                db.exec_driver_sql(
-                    "SELECT * FROM public.zone_a_migration_tasks LIMIT 0"
-                    if table == "zone_a_migration_tasks"
-                    else "SELECT * FROM public.distillation_decisions LIMIT 0"
-                )
-            assert exc.value.orig.sqlstate == "42501"
+            target = sql_table(table, column("project_id"), schema="public")
+            for forbidden in (
+                select(text("*")).select_from(target).limit(0),
+                update(target).values(project_id="probe").where(False),
+            ):
+                with pytest.raises(DBAPIError) as exc, db.begin_nested():
+                    db.execute(forbidden)
+                assert exc.value.orig.sqlstate == "42501"
     finally:
         builder.dispose()
 

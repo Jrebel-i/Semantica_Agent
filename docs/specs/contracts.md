@@ -48,7 +48,7 @@ S01 运维入口沿用工作台平台管理权限。系统事件和任务的列�
 
 指标 ai_context 只接受 synonyms、examples、instructions。所有公开字符串（含对象名、说明、展示名及上下文）均不接收 A 区路径、文档标识或原文链接。首票拒绝这些位置的 HTTP(S) 和 file 链接，所有键值禁止 NUL。概念名保留锁定版 BUILT_IN_CONCEPTS 以及项目额外保留的 Timestamp、Double、Binary、Time。数据集和字段归语义模型。以 dataset:<模型名>.<数据集名> 区分各自获批的 B1 快照。即使引用同一物理表，也分别按所属语义模型文件的审批修订核对。
 
-后续契约沿用 0003 对 ADR 0002 第 5 条的唯一输出调整。数仓 c_zone_hits 仅使用 source_path、anchor、start_line、end_line，切换由 S17.8 同步所有消费者。S17.5 纯证据事件绑定 project_id、proposal_id、revision、base_c_commit、evidence_sha256。发布去重须包含构建契约版本、已审证据清单、A/B 快照、Git 和配置。S17.9–10 计划目的区分业务指标、本人明确的独立物理核查和待澄清。服务端固定身份、项目、会话、SA、发布、目标引用、依赖摘要、SQL 摘要、方言和计划版本。待澄清不能执行，目的声明与执行确认分开，变化、过期或撤权使确认失效。
+后续契约沿用 0003 对 ADR 0002 第 5 条的唯一输出调整。数仓 c_zone_hits 仅使用 source_path、anchor、start_line、end_line，切换由 S17.8 同步所有消费者。S17.5 的证据事件与固定发布回读见下文。S17.9–10 计划目的区分业务指标、本人明确的独立物理核查和待澄清。服务端固定身份、项目、会话、SA、发布、目标引用、依赖摘要、SQL 摘要、方言和计划版本。待澄清不能执行，目的声明与执行确认分开，变化、过期或撤权使确认失效。
 
 ### S17.2 作用域和执行证据 · #121
 
@@ -88,7 +88,18 @@ S01 运维入口沿用工作台平台管理权限。系统事件和任务的列�
 - 数仓项目在同一文件入口接收 `knowledge/<domain>/<topic_key>.md`。域和主题键各自匹配 `^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$`，按 `knowledge:<domain>__<topic_key>` 定位。首个 `#` 标题供展示。沿用 `yaml_content` 传递 Markdown 原文，`normalized_yaml` 原样返回，`structured_doc` 只作服务端派生的预览。删除旧路径用 `operation=delete`，同批新增新路径并更新全部引用。
 - 概念的 `annotations.semantica`、场景、待绑定指标及正式指标的 SEMANTICA 扩展支持 `knowledge_refs[]`。仅允许 `ref` 和 `purpose`（`background` 或 `explanation`）。整树核对存在性及条目内唯一性。`entities` 支持 `entity_kind=knowledge`，详情列出反向引用。场景列表支持按专题 `target_ref` 过滤。阅读引用不授予 SQL 执行资格。
 - S11 创建提案和修订草稿可传 `topic_bindings[]`。每项传 `knowledge_ref`、`section_anchor`、`content_sha256`，以及非空 `source_evidence_refs[]`，每处填写 `doc_id`、`version_id`、`start_line`、`end_line`。服务端从项目已确认快照核对版本、解析器、章节、原文行和摘要。行号从 1 开始，含首尾。`impact_summary.topic_evidence` 按修订保存证据。仅原有证据与标题路径、段落摘要唯一对应时自动迁移。缺证或有歧义的段落标记 `needs_rebind`，须重绑后送审。
-- 绑定与 `GET /api/v1/distillation/{project_id}/items/{proposal_id}/revisions/{revision}/topic-sources` 需要当前项目 `distill:manage` 与 `knowledge:assets`，原文对照仅返回该版引用的行。含专题的 `decide` 批准须传 `disclosure=confirmed`，缺失或 `cannot_redact` 返回 409。Git 与 S07 复验获批摘要。发布清单 `topics` 固定路径、提交、正文摘要、章节范围和获批提案修订，`zone-c/published?release_id=...` 仅返回固定发布中的公开专题定义。仅专题项目可以没有 B 区快照。证据单独发布和 MCP 章节精读分别由 #124、#127 交付。
+- 绑定与 `GET /api/v1/distillation/{project_id}/items/{proposal_id}/revisions/{revision}/topic-sources` 需要当前项目 `distill:manage` 与 `knowledge:assets`，原文对照仅返回该版引用的行。含专题的 `decide` 批准须传 `disclosure=confirmed`，缺失或 `cannot_redact` 返回 409。Git 与 S07 复验获批摘要。发布清单 `topics` 固定路径、提交、正文摘要、章节范围和获批提案修订，`zone-c/published?release_id=...` 仅返回固定发布中的公开专题定义。仅专题项目可以没有 B 区快照。MCP 章节精读由 #127 交付。
+
+### S17.5 同一 Git 提交的证据发布 · #124
+
+- 数仓项目沿用 `POST /api/v1/distillation/{project_id}/proposals`。工作台手工换证传 `title`、`evidence_release_id`、`evidence_base_sha256` 与非空 `evidence_items` 或 `topic_bindings`，省略 `files`。也允许传逐字相同的 `update` 文件与替换依据，此时省略发布号和基准摘要。两种换证入口都需要 `knowledge:assets` 和 `distill:manage`。按目标提交替换后的完整证据集合，未指定目标保留仍有效的审批。结构化条目须有 `target_ref` 和 `source_type=zone_a`，来源按 `doc_id`、`version_id`、`start_line`、`end_line` 核验。专题沿用 S17.4 段落绑定。
+- 发布目录另返回可空的 `evidence_base_sha256`。仅当前发布、Git HEAD 与发布提交一致且具备换证权限时提供。该摘要绑定项目、发布号、当前提交与按提案排序的最新获批换证记录，包括正在等待构建的审批。固定发布的 `evidence_manifest` 和 `evidence_sha256` 保持原值。前一构建尚未结束时可按最新基准继续换证。发布号路径缺少基准或基准过期返回 409 `EVIDENCE_BASE_CHANGED`。工作台保留输入，刷新当前目录并复核目标标识、锚点与定义摘要后才允许人工重试。
+- 文件修订与纯证据修订在 `impact_summary.evidence_parents` 按已有文件路径冻结所继承的审批修订 ID。创建与 PATCH 在项目锁内重验换证权限和父修订。批准和首次写 Git 前再次核对，冲突返回 409 并保留原修订。Git 已写入的中断恢复沿用原提交核验。重复送审同一证据时按指定资产或段落实际归属返回原审批提案。目标分属多份审批时返回 409 `EVIDENCE_MULTIPLE_OWNERS`，需分别核对。
+- 文档治理预览的 `pending_reviews` 计入待审校提案、尚待提交的文件修订和当前发布未覆盖的获批纯证据修订。当前发布清单已完整覆盖该提案及修订号时，不再因其没有 Git 提交而阻塞关闭在线召回或冻结归档。
+- 详情 `impact_summary.evidence_only=true` 时，`evidence_changes[]` 按 `entity_ref`、可空 `section_anchor` 展示 `definition_sha256`、`previous_proposal_id`、`previous_revision`、`added` 和 `removed`。批准须核对 `expected_revision`、`expected_manifest_sha256`、`expected_evidence_sha256`，专题仍须确认披露。已批准的纯证据提案保持不可变，后续换证重新送审。`commit_status=evidence_only`，不创建 Git 提交任务。`build_job_id` 为待构建事件，`delivery` 另列执行任务、失败、`published_release`、`current_release` 和 `effective`。
+- 审批和 `s07_build` 的 `pending_dispatch` 事件同事务写入。载荷为 `project_id`、`proposal_id`、`revision`、`base_commit_sha`（修订的 `base_c_commit`）、`manifest_sha256`、`evidence_sha256`（审批证据摘要）。文件变更仍只由成功的 `ZoneCCommitRun` 产生提交事件。首次发布沿用全量构建。增量消费与发布切换复核基准、事件归属和当前权限，待发布换证还须有 `builds:manage`。发布事务仅确认实际覆盖的批次、提交或完整修订。失败保留原指针和待处理换证事件，已被后续修订替换的事件保留待处理记录。
+- S07 以确定性完整清单去重，包含项目、A 快照、B 批次、C 提交、索引配置、`build_contract_version` 和 `evidence_sha256`（按稳定标识、段落排序的获批清单摘要）。`GET /api/v1/knowledge/{project_id}/zone-c/published?release_id=...` 可固定读取本项目已发布历史版本。仍需当前 `knowledge:assets`，撤回即时过滤。未指定版本读当前。未命中、跨项目发布或缺少本版清单返回 409。导出仍校验当前版本。
+- 发布目录新增 `build_contract_version`、`evidence_sha256` 与 `evidence_manifest[]`。可见条目包含 `entity_ref`、可空 `section_anchor`、`definition_sha256`（段落为正文摘要）、`proposal_id`、`revision`、`source_evidence_sha256` 和该修订的 `evidence_sha256`。原文定位留在受限审校侧。MCP 十项工具与输入输出不变。
 
 ## MCP 工具与 SSE 事件
 

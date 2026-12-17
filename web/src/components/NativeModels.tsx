@@ -12,6 +12,7 @@ import {
   type ZoneCEntityDetail,
 } from '../lib/semanticsApi';
 import { AccessibleModal } from './AccessibleModal';
+import { EvidenceList, ReplaceEvidence } from './EvidenceRelease';
 import { TopicPreview } from './KnowledgeTopics';
 import ontology from './adp/ontology/air.ontology.yaml?raw';
 import model from './adp/semantic_models/air_order.semantic_model.yaml?raw';
@@ -44,13 +45,24 @@ function useGuard() {
 export function PublishedModels({ projectId, onUnauthorized }: Props) {
   const guard = useGuard();
   const [release, setRelease] = useState('');
+  const [compare, setCompare] = useState('');
+  const [other, setOther] = useState<PublishedCatalog | null>(null);
   const [result, setResult] = useState<PublishedCatalog | null>(null);
   const [message, setMessage] = useState('');
   async function read() {
     const { generation, signal } = guard.next();
     setMessage('正在核对发布…');
     setResult(null);
+    setOther(null);
     const res = await readPublishedModels(projectId, release.trim(), signal);
+    if (!guard.isCurrent(generation)) return;
+    if (res.ok && compare.trim()) {
+      const previous = await readPublishedModels(projectId, compare.trim(), signal);
+      if (!guard.isCurrent(generation)) return;
+      if (previous.kind === 'unauthorized') onUnauthorized?.(previous);
+      if (!previous.ok) return setMessage(previous.message);
+      setOther(previous.data);
+    }
     if (!guard.isCurrent(generation)) return;
     if (res.kind === 'unauthorized') onUnauthorized?.(res);
     setMessage(res.ok ? '' : res.message);
@@ -78,6 +90,8 @@ export function PublishedModels({ projectId, onUnauthorized }: Props) {
             setMessage('');
           }}
         />
+        <input aria-label="对比发布号" placeholder="可选，核对另一份证据清单" className={control}
+          value={compare} onChange={e => { guard.abort(); setCompare(e.target.value); setResult(null); setMessage(''); }} />
         <button className={control}>读取发布</button>
         <span role="status" className="text-xs">
           {message}
@@ -88,11 +102,17 @@ export function PublishedModels({ projectId, onUnauthorized }: Props) {
           <p className="break-all font-mono text-xs">
             {result.release_id} · {result.commit_sha}
           </p>
+          <div className="grid gap-3 md:grid-cols-2">
+            <EvidenceList catalog={result} />
+            {other && <EvidenceList catalog={other} />}
+          </div>
           {result.items.map((asset) => (
             <details key={asset.entity_ref}>
               <summary className="cursor-pointer break-all text-sm">
                 {asset.display_name} · {asset.entity_ref}
               </summary>
+              {result.evidence_base_sha256 && result.evidence_manifest.filter(r => r.entity_ref === asset.entity_ref).map(row =>
+                <ReplaceEvidence key={row.entity_ref + row.section_anchor} projectId={projectId} release={result.release_id} row={row} base={result.evidence_base_sha256!} />)}
               {typeof asset.definition.markdown === 'string' ? <TopicPreview text={asset.definition.markdown} /> :
                 <pre className="overflow-auto p-2 text-xs">{JSON.stringify(asset.definition, null, 2)}</pre>}
             </details>

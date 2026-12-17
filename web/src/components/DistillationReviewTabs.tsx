@@ -287,7 +287,7 @@ export function OverviewTab({
         </div>
       )}
 
-      {!isHistorical &&
+      {!isHistorical && detail.commit_status !== 'evidence_only' &&
         (detail.status === 'approved' ||
           Boolean(detail.commit_status) ||
           Boolean(detail.committed_sha)) && (

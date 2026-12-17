@@ -205,7 +205,11 @@ def test_native_publication(warehouse, adp):
     ).is_success
     assert data(client.get(JOBS))["current"]["release_id"] == rid
     root.with_name("offline").rename(root)
-    assert data(client.get(ZONE + "/published", params={"release_id": rid})) == response
+    assert response["evidence_base_sha256"]
+    assert data(client.get(ZONE + "/published", params={"release_id": rid})) == {
+        **response,
+        "evidence_base_sha256": None,
+    }
 
 
 @pytest.mark.parametrize("ref", ["ontology_ref", "semantic_model_ref"])
@@ -888,7 +892,7 @@ def test_revision_gate_and_superseded_release(warehouse):
     new = build_release(client)
     assert new != old
     stale = client.get(url, params={"release_id": old})
-    assert stale.status_code == 409 and "air__gmv" not in stale.text
+    assert stale.is_success and "新版金额" not in stale.text and "air__gmv" in stale.text
     assert "新版金额" in client.get(url, params={"release_id": new}).text
     rollback = JOBS.removesuffix("/jobs") + f"/snapshots/{old}/rollback"
     payload = {"expected_release_id": new}

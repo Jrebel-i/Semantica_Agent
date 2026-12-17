@@ -63,7 +63,8 @@ from semantica_agent.modules.semantics.usecases import (
 from semantica_agent.modules.semantics.validator import load_zone_c, require_writable_zone_c_path
 from semantica_agent.modules.warehouse.usecases import _resolve_target_succeeded_batch
 
-from .topic_evidence import TopicBinding, freeze_topics, previous_revision, verify_topics
+from . import approved_evidence
+from .topic_evidence import TopicBinding, freeze_topics, verify_topics
 
 ALLOWED_PROPOSAL_SOURCES = frozenset(
     {"conversation", "coldstart", "correction", "gaps", "manual", "b_zone_alignment", "migration"}
@@ -176,6 +177,8 @@ class CreateProposalRequest(BaseModel):
     preview_manifest_sha256: str | None = Field(default=None, min_length=64, max_length=64)
     topic_bindings: list[TopicBinding] = Field(default_factory=list)
     files: list[FileChangeInput] = Field(default_factory=list)
+    evidence_release_id: str | None = Field(default=None, min_length=1, max_length=64)
+    evidence_base_sha256: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
     unassigned_metric: PendingMetric | None = None
     evidence_refs: list[str] = Field(default_factory=list)
     evidence_items: list[EvidenceAnchorInput] = Field(default_factory=list)
@@ -1008,7 +1011,9 @@ def _build_proposal_detail(
             session,
             proposal.project_id,
             proposal.build_job_id,
-            proposal.committed_sha,
+            latest.base_c_commit
+            if proposal.commit_status == "evidence_only"
+            else proposal.committed_sha,
             b_version=latest.b_snapshot_ref
             if generated
             or needs_b_snapshot(impact)
@@ -1152,6 +1157,10 @@ def register_manual_zone_c_draft_proposal(
             message=f"{issue.file_path} · {issue.path} · {issue.message}",
         )
     impact_summary = overlay_res.impact_summary if overlay_res.valid else {}
+    if project.project_type == "warehouse":
+        impact_summary["evidence_parents"] = approved_evidence.parents(
+            session, project, [file_entry]
+        )
     if file_path.endswith(".md"):
         freeze_topics(session, project.project_id, [file_entry], impact_summary, [], 1)
     affected_metrics = list(impact_summary.get("affected_metrics") or [])
@@ -1431,6 +1440,14 @@ def _create_frozen_proposal_record(
     summary_note: str = "Initial proposal revision",
     previous: DistillationProposal | None = None,
 ) -> DistillationProposalDetail:
+    if (
+        project.project_type == "warehouse"
+        and prepared_files
+        and "evidence_parents" not in impact_summary
+    ):
+        impact_summary["evidence_parents"] = approved_evidence.parents(
+            session, project, prepared_files
+        )
     ctx = _resolve_frozen_project_context(session, project)
     evidence_sha256 = _compute_evidence_sha256(
         impact_summary=impact_summary,
@@ -1564,7 +1581,11 @@ def create_distillation_proposal(
             require_permission(actor, "distill:manage", project_id=project_id)
             if engine.dialect.name == "sqlite":
                 session.execute(text("BEGIN IMMEDIATE"))
+        if payload.evidence_base_sha256 and not payload.evidence_release_id:
+            raise approved_evidence.stale()
         project = _require_zone_c_project(session, project_id, require_writable=True)
+        if payload.evidence_release_id:
+            payload.files = approved_evidence.release_files(session, project, actor, payload)
         if payload.unassigned_metric:
             session.refresh(project, with_for_update=True)
             return _unassigned(session, project, actor, payload, request_id, ts)
@@ -1802,26 +1823,42 @@ def _register_draft(session, project, actor, payload, request_id, ts):
         actor=actor,
         file_inputs=payload.files,
     )
+    if project.project_type == "warehouse":
+        impact_summary["evidence_parents"] = approved_evidence.parents(
+            session, project, prepared_files
+        )
+        if payload.source == "manual" or not impact_summary["changed_keys"]:
+            head = project.git_head
+            actor = lock_revision_actor(session, project.project_id, actor, "knowledge:assets")
+            require_permission(actor, "knowledge:assets", project_id=project.project_id)
+            session.refresh(project)
+            _require_zone_c_project(session, project.project_id, require_writable=True)
+            if project.git_head != head:
+                raise approved_evidence.stale()
+            if payload.evidence_release_id:
+                approved_evidence.check_release(session, project, payload)
+            if payload.topic_bindings or payload.evidence_release_id:
+                require_permission(actor, "distill:manage", project_id=project.project_id)
+            approved_evidence.check_parents(session, project, prepared_files, impact_summary)
     freeze_topics(
         session, project.project_id, prepared_files, impact_summary, payload.topic_bindings, 1
     )
-    if (
-        impact_summary.get("topic_evidence")
-        and all(f["layer"] == "knowledge" and f["operation"] == "update" for f in prepared_files)
-        and not impact_summary["changed_keys"]
-    ):
-        old = previous_revision(session, project.project_id, prepared_files[0])
-        if old:
-            prior = verify_review_evidence(old)
-            verify_topics(session, old, reviewed_files(old)[0], prior, fresh=True)
-            if [
-                dict(row, review_revision=1) for row in prior.get("topic_evidence", [])
-            ] == impact_summary["topic_evidence"]:
-                require_permission(actor, "distill:manage", project_id=project.project_id)
-                return _build_proposal_detail(
-                    session, session.get(DistillationProposal, old.proposal_id)
-                )
-        raise AppError(status_code=409, code="TOPIC_NO_CHANGE", message="正文没有变化，无需提交")
+    items = [ev.model_dump() for ev in payload.evidence_items]
+    duplicate = approved_evidence.freeze(
+        session,
+        project,
+        actor,
+        prepared_files,
+        impact_summary,
+        items,
+        payload.evidence_refs,
+        payload.conflicts,
+        payload.topic_bindings,
+    )
+    if duplicate:
+        return _build_proposal_detail(session, duplicate)
+    if payload.evidence_release_id and not impact_summary.get("evidence_only"):
+        raise approved_evidence.stale()
     _check_active_metric_conflicts(session, project.project_id, impact_summary)
     if (
         payload.preview_manifest_sha256 is not None
@@ -1851,7 +1888,7 @@ def _register_draft(session, project, actor, payload, request_id, ts):
         manifest_sha256=manifest_sha256,
         impact_summary=impact_summary,
         evidence_refs=list(payload.evidence_refs),
-        evidence_items=[ev.model_dump() for ev in payload.evidence_items],
+        evidence_items=items,
         pending_items=[pi.model_dump() for pi in payload.pending_items]
         + list(_expansion_requirements(impact_summary)),
         conflicts=[cf.model_dump() for cf in payload.conflicts],
@@ -1880,6 +1917,8 @@ def convert_legacy_import_to_proposal(
 
 
 def _require_reconciled(engine, project, proposal, git_root):
+    if proposal.commit_status == "evidence_only":
+        raise approved_evidence.stale()
     if proposal.status != "approved" or proposal.committed_at:
         return
     repo = _resolve_git_adapter(engine, project, zone_c_git_root=git_root)
@@ -2136,6 +2175,10 @@ def patch_distillation_draft(
                 target["scenario_ref"] = scenario_ref
         if payload.topic_bindings:
             require_permission(actor, "knowledge:assets", project_id=project_id)
+        if project.project_type == "warehouse":
+            impact_summary["evidence_parents"] = approved_evidence.parents(
+                session, project, prepared_files
+            )
         freeze_topics(
             session,
             project_id,
@@ -2210,8 +2253,31 @@ def patch_distillation_draft(
         actor = lock_revision_actor(session, project_id, actor, "distill:manage")
         session.refresh(project)
         session.refresh(proposal)
-        if (proposal.source == "manual" and payload.files is not None) or payload.topic_bindings:
+        if (
+            (proposal.source == "manual" and payload.files is not None)
+            or payload.topic_bindings
+            or payload.evidence_items is not None
+            or current_impact.get("evidence_only")
+        ):
             require_permission(actor, "knowledge:assets", project_id=project_id)
+        if current_impact.get("evidence_only"):
+            orig_bases = {f["file_path"]: f.get("base_commit") for f in originals}
+            live_bases = {
+                f.file_path: f.commit_sha
+                for f in session.scalars(
+                    select(ZoneCFile).where(
+                        ZoneCFile.project_id == project_id,
+                        ZoneCFile.file_path.in_(orig_bases),
+                    )
+                )
+            }
+            if (
+                live_bases != orig_bases
+                or {f["file_path"]: f.get("base_commit") for f in prepared_files} != orig_bases
+            ):
+                raise approved_evidence.stale()
+        approved_evidence.check_parents(session, project, originals, current_impact)
+        approved_evidence.check_parents(session, project, prepared_files, impact_summary)
         _require_zone_c_project(session, project_id, require_writable=True)
         if proposal.current_revision != payload.expected_revision or before != (
             project.git_head,
@@ -2221,6 +2287,24 @@ def patch_distillation_draft(
             raise AppError(
                 status_code=409, code="REVISION_CONFLICT", message="审校状态已变化，请刷新修订"
             )
+        if approved_evidence.freeze(
+            session,
+            project,
+            actor,
+            prepared_files,
+            impact_summary,
+            ev_items,
+            ev_refs,
+            conflicts,
+            payload.topic_bindings,
+        ):
+            raise approved_evidence.stale()
+        if (
+            current_impact.get("evidence_only")
+            and payload.files is None
+            and not impact_summary.get("evidence_only")
+        ):
+            raise approved_evidence.stale()
         if preview_id:
             require_permission(actor, "ask:chat", project_id=project_id)
             if payload != validate_preview(
@@ -2484,6 +2568,14 @@ def _recheck_dependencies(session, project, proposal, actor, current_rev, review
         ],
     )
 
+    approved_evidence.check_parents(session, project, raw_files, reviewed)
+    if reviewed.get("evidence_only"):
+        approved_evidence.check_base(project, actor, current_rev, reviewed)
+        reviewed = {
+            k: v
+            for k, v in reviewed.items()
+            if k not in {"evidence_only", "evidence_changes", "evidence_parents"}
+        }
     if manifest != current_rev.manifest_sha256 or not matches_review(reviewed, live_impact):
         raise AppError(
             status_code=409,
@@ -2603,7 +2695,7 @@ def decide_distillation_item(
                         message="须确认专题可向项目知识读者披露，无法脱敏时请驳回",
                     )
                 verify_topics(session, current_rev, raw_files, reviewed, fresh=True)
-                if not reviewed.get("changed_keys"):
+                if not reviewed.get("changed_keys") and not reviewed.get("evidence_only"):
                     raise AppError(
                         status_code=409, code="TOPIC_NO_CHANGE", message="无正文变更，无需提交"
                     )
@@ -2705,6 +2797,12 @@ def decide_distillation_item(
             proposal.approved_by_username = actor.user.username
             proposal.approved_at = ts
 
+        if payload.action == "approve" and reviewed.get("evidence_only"):
+            if not payload.expected_evidence_sha256:
+                raise approved_evidence.stale()
+            approved_evidence.enqueue(session, proposal, current_rev, ts)
+            audit_action = "distillation_proposal_approved"
+        elif payload.action == "approve":
             commit_dedupe = f"zone_c_commit:{proposal_id}:rev{proposal.current_revision}"
             existing_job = session.scalar(
                 select(BackgroundJob).where(

@@ -183,7 +183,7 @@ def matches_review(frozen, current):
         return {
             k: v
             for k, v in summary.items()
-            if k not in {"unedited_checked_files", "topic_evidence"}
+            if k not in {"unedited_checked_files", "topic_evidence", "evidence_parents"}
         }
 
     return bool(frozen.get("review_dependencies")) and scope(frozen) == scope(current)

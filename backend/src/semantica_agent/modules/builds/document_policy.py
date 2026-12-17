@@ -165,9 +165,16 @@ def preview(session, project):
     tasks = pending_migrations(session, pid)
     if tasks:
         blockers.append("请先完成在途文档迁移")
-    proposals = list(
-        session.scalars(
-            select(DistillationProposal.proposal_id)
+    coverage = view.get("evidence_coverage", {})
+    proposals = [
+        row.proposal_id
+        for row in session.execute(
+            select(
+                DistillationProposal.proposal_id,
+                DistillationProposal.status,
+                DistillationProposal.commit_status,
+                DistillationProposal.approved_revision,
+            )
             .where(
                 DistillationProposal.project_id == pid,
                 (DistillationProposal.status == "pending_review")
@@ -178,7 +185,13 @@ def preview(session, project):
             )
             .order_by(DistillationProposal.proposal_id)
         )
-    )
+        if not (
+            row.status == "approved"
+            and row.commit_status == "evidence_only"
+            and row.approved_revision is not None
+            and coverage.get(row.proposal_id, {}).get("revision") == row.approved_revision
+        )
+    ]
     if proposals:
         blockers.append("仍有待审校或待提交的修订")
     from collections import defaultdict

@@ -22,7 +22,7 @@ from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.semantics.batch_validator import _own_payload
 from semantica_agent.modules.semantics.ledger import _current_files, analyze
 from semantica_agent.modules.semantics.mapping_types import build_assets
-from semantica_agent.modules.semantics.models import ZoneCCommit
+from semantica_agent.modules.semantics.models import ZoneCCommit, ZoneCCommitRun
 from semantica_agent.modules.semantics.native import REVISION, validate_tree
 from semantica_agent.modules.semantics.scoped import metric_index
 from semantica_agent.modules.semantics.usecases import _resolve_git_adapter
@@ -237,6 +237,20 @@ def _tree(session, settings, project, view):
         return {}
     if not project.git_head or adapter.get_head_sha() != project.git_head:
         raise ValueError("Unreconciled Git head")
+    run = ZoneCCommitRun
+    review = (
+        session.execute(
+            select(run.proposal_id, run.revision, run.manifest_sha256, run.evidence_sha256).where(
+                run.project_id == project.project_id,
+                run.commit_sha == project.git_head,
+                run.status == "committed",
+            )
+        )
+        .mappings()
+        .one_or_none()
+    )
+    if review:
+        view["commit_review"] = dict(review)
     raw = adapter.read_tree(project.git_head)
     if raw.keys() != files.keys() or (
         not raw
@@ -340,7 +354,7 @@ def _reviewed_links(session, project_id, view, assets, allow_stale):
             continue
         if files[path].content_sha256 != commit.content_sha256:
             raise ValueError("Commit mismatch")
-        if path.startswith("ontology/"):
+        if path.startswith("ontology/") and view["policy"]["project_type"] != "warehouse":
             history.extend(_ontology_history(session, project_id, commit, rev, assets))
         else:
             history.append((commit, rev, None))
@@ -384,7 +398,7 @@ def _reviewed_links(session, project_id, view, assets, allow_stale):
                 and f["file_path"] in files
                 and files[f["file_path"]].commit_sha == commit.commit_sha
             ]
-            if current_topics:
+            if current_topics and view["policy"]["project_type"] != "warehouse":
                 from semantica_agent.modules.distillation.topic_evidence import verify_topics
 
                 try:
@@ -401,6 +415,16 @@ def _reviewed_links(session, project_id, view, assets, allow_stale):
             reviewed[rev.revision_id] = {f["file_path"]: f["content_sha256"] for f in frozen}
         if reviewed[rev.revision_id].get(path) != commit.content_sha256:
             raise ValueError("File not covered by approval")
+        if view["policy"]["project_type"] == "warehouse":
+            view["reviews"][path] = dict(
+                commit=commit.commit_sha,
+                proposal_id=rev.proposal_id,
+                revision=rev.revision,
+                manifest_sha256=rev.manifest_sha256,
+                b_snapshot=rev.b_snapshot_ref,
+                evidence_sha256=rev.evidence_sha256,
+            )
+            continue
         items = json.loads(rev.evidence_items_json)
         refs, conflicts = json.loads(rev.evidence_refs_json), json.loads(rev.conflicts_json)
         try:
@@ -506,6 +530,10 @@ def _reviewed_links(session, project_id, view, assets, allow_stale):
                     links[ref].add(mention["mention_id"])
     if seen != files.keys():
         raise ValueError("Unknown committed files")
+    if view["policy"]["project_type"] == "warehouse":
+        from .review_manifest import project_reviews
+
+        return project_reviews(session, project_id, files, assets, view, allow_stale)
     return links
 
 
@@ -514,6 +542,15 @@ def _semantics(session, settings, project, view, nodes, allow_stale):
     assets = analyze(session, project, docs, view["b_version"], include_yaml=False)
     view["metric_index"] = metric_index(assets)
     links = _reviewed_links(session, project.project_id, view, assets, allow_stale)
+    paragraph_reviews = defaultdict(list)
+    for row in view.get("evidence_manifest", []):
+        if row["section_anchor"]:
+            paragraph_reviews[row["entity_ref"]].append(
+                {
+                    k: row[k]
+                    for k in ("section_anchor", "proposal_id", "revision", "source_evidence_sha256")
+                }
+            )
     for ref, asset in sorted(assets.items()):
         if "deprecated" in asset.payload:
             view["quarantine"][ref] = ["已废弃：" + asset.payload["deprecated"]["reason"]]
@@ -526,6 +563,7 @@ def _semantics(session, settings, project, view, nodes, allow_stale):
                 file_path=asset.file_path,
                 content_sha256=asset.payload["content_sha256"],
                 sections=asset.payload["sections"],
+                paragraph_reviews=paragraph_reviews[ref],
                 review_revision=review["revision"],
                 proposal_id=review["proposal_id"],
                 commit=review["commit"],
@@ -590,6 +628,7 @@ def compile_sources(
         a_version=None,
         b_version=None,
         c_commit=project.git_head or "empty_tree",
+        build_contract_version="s17.5",
         templates=dict(LAYER_VERSION_MAP),
         ossie_revision=REVISION,
         mapping_sha256=None,

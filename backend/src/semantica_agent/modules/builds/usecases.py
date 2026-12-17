@@ -303,15 +303,25 @@ def submit_build(
                 code="RELEASE_ALREADY_BUILT",
                 message=f"来源已有完整版本，请对比并回滚至 {existing[0].release_id}",
             )
+        from .events import check_approvals
+
+        check_approvals(session, pid, inputs)
+        job = None
         if event_ids:
             from .events import bind
 
             job = bind(
-                session, pid, event_ids, actor, existing[0] if existing else None, fingerprint
+                session,
+                pid,
+                event_ids,
+                actor,
+                existing[0] if existing else None,
+                fingerprint,
+                inputs,
             )
         if existing:
             return _item(*existing)
-        if not event_ids:
+        if job is None:
             job = submit_job_in_session(
                 session,
                 SubmitJobInput(
@@ -323,6 +333,12 @@ def submit_build(
                 user_id=actor.user.user_id,
                 now=now,
             )
+        for approval in inputs.get("evidence_approvals", []):
+            if approval["proposal_id"] in inputs["evidence_coverage"]:
+                event = session.get(BackgroundJob, approval["build_job_id"])
+                if event.state == "pending_dispatch":
+                    event.result_json = json.dumps({"attempt_job_id": job.job_id})
+                    event.updated_at = now
         build = Build(
             document_mode=inputs.get("a_policy", {}).get("mode", "bootstrap"),
             online_recall=inputs.get("a_policy", {}).get("online_recall", True),

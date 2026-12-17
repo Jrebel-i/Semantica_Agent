@@ -1928,6 +1928,10 @@ def _execute_reconcile_or_commit(
                     message=f"Revision {revision} not found on proposal '{proposal_id}'",
                 )
 
+            if proposal.commit_status == "evidence_only":
+                raise AppError(
+                    status_code=409, code="EVIDENCE_ONLY", message="仅证据修订无需 Git 提交"
+                )
             raw_files, recorded_base_commits = reviewed_files(rev)
             if single_file is not None:
                 if len(raw_files) > 1:
@@ -2085,8 +2089,10 @@ def _execute_reconcile_or_commit(
             # A completed write reconciles against the versions reviewed before withdrawal.
             versions = frozen.get("scenario_document_versions", {})
             if not recovering:
+                from semantica_agent.modules.distillation.approved_evidence import check_parents
                 from semantica_agent.modules.distillation.topic_evidence import verify_topics
 
+                check_parents(session, project, raw_files, frozen)
                 verify_topics(session, rev, raw_files, frozen, fresh=True)
                 from semantica_agent.modules.distillation.usecases import check_origin
 
