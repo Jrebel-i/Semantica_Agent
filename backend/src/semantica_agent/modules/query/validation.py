@@ -8,7 +8,7 @@ from .syntax import analyze, parse_readonly
 from .targets import dependencies, refusal
 
 
-def validate(view, sql, dialect, selected_refs, *, physical_scope=None):
+def validate(view, sql, dialect, selected_refs, *, physical_scope=None, collect_scope=False):
     from .mapping import check_mapping
 
     syntax = dict(passed=False, detail="尚未校验")
@@ -40,13 +40,19 @@ def validate(view, sql, dialect, selected_refs, *, physical_scope=None):
         catalog["tables_verified"] = sorted(analysis.tables)
         partition.update(passed=not analysis.partition_errors, partitions_pruned=analysis.pruned)
         errors.extend(analysis.partition_errors)
-        if physical_scope and (
-            analysis.tables != {physical_scope["table"]}
-            or set(analysis.columns.values())
-            != {(physical_scope["table"], c) for c in physical_scope["columns"]}
-            or tree.find(exp.Alias) is not None
-        ):
-            raise ValueError("请仅核查本人指定的物理表列，不得另命名结果")
+        if physical_scope is not None or collect_scope:
+            columns = {table: set() for table in analysis.tables}
+            for table, column in analysis.columns.values():
+                columns[table].add(column)
+            scope = [dict(table=t, columns=sorted(columns[t])) for t in sorted(columns)]
+            if tree.find(exp.Alias) is not None or not scope:
+                scope = None
+            if physical_scope is not None:
+                expected = physical_scope if isinstance(physical_scope, list) else [physical_scope]
+                if scope != expected:
+                    raise ValueError("请仅核查本人指定的物理表列，不得另命名结果")
+            elif scope:
+                result["verified_scope"] = scope
         if reason := refusal(view, selected_refs):
             raise ValueError(reason)
         models = {view["evidence"][r]["payload"]["model"] for r in selected_refs}

@@ -18,7 +18,7 @@ class PlanSummary(BaseModel):
     target_names: list[str]
     dependency_digest: str
     origin_digest: str
-    physical_scope: PhysicalScope | None
+    physical_scope: PhysicalScope | list[PhysicalScope] | None
     version: str
     sha256: str
     dialect: Literal["Doris", "Presto"]

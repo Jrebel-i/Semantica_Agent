@@ -13,7 +13,8 @@ from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.builds.models import Rollback
 from semantica_agent.modules.builds.policy import digest
 from semantica_agent.modules.iam.authz import require_permission
-from semantica_agent.modules.iam.usecases import _record_audit, _utc_now
+from semantica_agent.modules.iam.models import AuthSession
+from semantica_agent.modules.iam.usecases import _as_utc, _record_audit, _utc_now
 from semantica_agent.modules.mcp.models import McpSession
 from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.workspace.models import McpServiceAccount
@@ -26,6 +27,7 @@ router = APIRouter(prefix="/api/v1/chat", tags=["chat"])
 
 class CliPlan(BaseModel):
     plan_id: str
+    physical_request_id: str | None = None
     project_id: str
     sa_id: str
     sa_name: str
@@ -59,16 +61,23 @@ def eligible(db, plan):
         or sa.scope != "knowledge_and_query"
         or not meta
         or not v
-        or v.get("request_type") != "business_metric"
-        or not v.get("target_refs")
         or not v.get("dependency_digest")
-        or not ctx.active_clarification
         or meta["sa_id"] != ctx.sa_id
         or meta["version"] != v["version"]
         or plan.slot != digest("mcp:" + ctx.session_hash)
         or meta["rollback"] != rollback_marker(db, plan.project_id)
         or v["expires_at"] <= _utc_now().timestamp()
         or v["sha256"] != digest(v["sql"])
+    ):
+        raise plans.stale()
+    if v.get("request_type") == "physical_check":
+        intent = plans.targets.purpose(db, plan)
+        if not intent or any(v.get(k) != value for k, value in intent.items()):
+            raise plans.stale()
+    elif (
+        v.get("request_type") != "business_metric"
+        or not v.get("target_refs")
+        or not ctx.active_clarification
     ):
         raise plans.stale()
     return sa
@@ -122,6 +131,7 @@ def _view(plan, sa):
     meta = plan.cli_request
     return CliPlan(
         plan_id=meta["version"],
+        physical_request_id=meta.get("request_id"),
         project_id=plan.project_id,
         sa_id=sa.sa_id,
         sa_name=sa.name_suffix,
@@ -139,7 +149,38 @@ def _owner(request, pid):
     if resolve_project_scope(request, pid) != pid:
         raise plans.stale()
     require_permission(actor, "ask:chat", project_id=pid)
-    return actor.user.user_id
+    return actor
+
+
+def require_login(db, session_id, uid, *, lock=False):
+    login = db.get(AuthSession, session_id, with_for_update=lock)
+    if (
+        not login
+        or login.user_id != uid
+        or login.revoked_at
+        or _as_utc(login.expires_at) <= _utc_now()
+    ):
+        raise plans.stale()
+
+
+def lock_owner(db, actor, plan):
+    if db.get_bind().dialect.name == "sqlite":
+        db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    db.get(Project, plan.project_id, with_for_update=True)
+    require_login(db, actor.session_id, actor.user.user_id, lock=True)
+    ctx = db.get(McpSession, plan.mcp_session, with_for_update=True)
+    if not ctx or not db.get(McpServiceAccount, ctx.sa_id, with_for_update=True):
+        raise plans.stale()
+    live = db.get(plans.QueryPlan, plan.slot, with_for_update=True)
+    if (
+        not live
+        or live.revision != plan.revision
+        or live.user_id != actor.user.user_id
+        or live.project_id != plan.project_id
+        or live.mcp_session != ctx.session_hash
+    ):
+        raise plans.stale()
+    return live
 
 
 def _owned(db, uid, pid):
@@ -159,7 +200,8 @@ def _owned(db, uid, pid):
 def listing(request: Request, project_id: str) -> ApiEnvelope[CliPlans]:
     from semantica_agent.modules.chat.router import _reply
 
-    uid = _owner(request, project_id)
+    actor = _owner(request, project_id)
+    uid = actor.user.user_id
     items = []
     state = request.app.state
     scopes = {}
@@ -167,6 +209,8 @@ def listing(request: Request, project_id: str) -> ApiEnvelope[CliPlans]:
     with create_session_factory(state.engine)() as db:
         for plan in _owned(db, uid, project_id):
             try:
+                if plan.cli_request.get("login_id", actor.session_id) != actor.session_id:
+                    continue
                 sa = eligible(db, plan)
                 if plan.cli_request.get("approval"):
                     if not marker:
@@ -188,7 +232,8 @@ def confirm(
 ) -> ApiEnvelope[CliPlan]:
     from semantica_agent.modules.chat.router import _reply
 
-    uid = _owner(request, project_id)
+    actor = _owner(request, project_id)
+    uid = actor.user.user_id
     state = request.app.state
     factory = create_session_factory(state.engine)
     with factory() as db:
@@ -205,11 +250,8 @@ def confirm(
     plans.recheck(state, plan)
     _, marker = execution.personal(state.engine, state.settings, uid)
     with factory.begin() as db:
-        if db.get_bind().dialect.name == "sqlite":
-            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
-        db.get(Project, project_id, with_for_update=True)
-        live = db.get(plans.QueryPlan, plan.slot, with_for_update=True)
-        if not live or live.revision != plan.revision:
+        live = lock_owner(db, actor, plan)
+        if live.cli_request.get("login_id", actor.session_id) != actor.session_id:
             raise plans.stale()
         sa = eligible(db, live)
         plans.verify_submission(db, state.settings, live)

@@ -3383,6 +3383,50 @@
         "title": "ApiEnvelope[PersonalSkillsListData]",
         "type": "object"
       },
+      "ApiEnvelope_PhysicalRequests_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PhysicalRequests"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[PhysicalRequests]",
+        "type": "object"
+      },
       "ApiEnvelope_PlatformSkConfigData_": {
         "properties": {
           "code": {
@@ -4877,6 +4921,50 @@
           "request_id"
         ],
         "title": "ApiEnvelope[TicketReceipt]",
+        "type": "object"
+      },
+      "ApiEnvelope_Union_CliPlan__NoneType__": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CliPlan"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[Union[CliPlan, NoneType]]",
         "type": "object"
       },
       "ApiEnvelope_Union_Preview__NoneType__": {
@@ -7723,6 +7811,17 @@
             "format": "date-time",
             "title": "Created At",
             "type": "string"
+          },
+          "physical_request_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Physical Request Id"
           },
           "plan_id": {
             "title": "Plan Id",
@@ -15780,6 +15879,87 @@
         "title": "PersonalSkillsListData",
         "type": "object"
       },
+      "PhysicalRequest": {
+        "properties": {
+          "dialect": {
+            "enum": [
+              "Doris",
+              "Presto"
+            ],
+            "title": "Dialect",
+            "type": "string"
+          },
+          "expires_at": {
+            "title": "Expires At",
+            "type": "integer"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          },
+          "release_id": {
+            "title": "Release Id",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "sa_id": {
+            "title": "Sa Id",
+            "type": "string"
+          },
+          "sa_name": {
+            "title": "Sa Name",
+            "type": "string"
+          },
+          "scope": {
+            "items": {
+              "$ref": "#/components/schemas/PhysicalScope"
+            },
+            "title": "Scope",
+            "type": "array"
+          },
+          "sql": {
+            "title": "Sql",
+            "type": "string"
+          },
+          "sql_sha256": {
+            "title": "Sql Sha256",
+            "type": "string"
+          }
+        },
+        "required": [
+          "request_id",
+          "project_id",
+          "sa_id",
+          "sa_name",
+          "release_id",
+          "sql",
+          "sql_sha256",
+          "dialect",
+          "scope",
+          "expires_at"
+        ],
+        "title": "PhysicalRequest",
+        "type": "object"
+      },
+      "PhysicalRequests": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/PhysicalRequest"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "PhysicalRequests",
+        "type": "object"
+      },
       "PhysicalScope": {
         "additionalProperties": false,
         "properties": {
@@ -15867,9 +16047,16 @@
                 "$ref": "#/components/schemas/PhysicalScope"
               },
               {
+                "items": {
+                  "$ref": "#/components/schemas/PhysicalScope"
+                },
+                "type": "array"
+              },
+              {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Physical Scope"
           },
           "preview_limit": {
             "const": 20,
@@ -17031,6 +17218,21 @@
           "evidence_sha256"
         ],
         "title": "PublishedEvidence",
+        "type": "object"
+      },
+      "PurposeDecision": {
+        "additionalProperties": false,
+        "properties": {
+          "sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Sha256",
+            "type": "string"
+          }
+        },
+        "required": [
+          "sha256"
+        ],
+        "title": "PurposeDecision",
         "type": "object"
       },
       "PutPersonalEnvVarsInput": {
@@ -28009,6 +28211,122 @@
           }
         },
         "summary": "Resolve",
+        "tags": [
+          "chat"
+        ]
+      }
+    },
+    "/api/v1/chat/physical-requests": {
+      "get": {
+        "operationId": "pending_api_v1_chat_physical_requests_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_PhysicalRequests_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Pending",
+        "tags": [
+          "chat"
+        ]
+      }
+    },
+    "/api/v1/chat/physical-requests/{request_id}/{action}": {
+      "post": {
+        "operationId": "resolve_purpose_api_v1_chat_physical_requests__request_id___action__post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "request_id",
+            "required": true,
+            "schema": {
+              "title": "Request Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "action",
+            "required": true,
+            "schema": {
+              "enum": [
+                "declare",
+                "cancel"
+              ],
+              "title": "Action",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PurposeDecision"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_Union_CliPlan__NoneType__"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Resolve Purpose",
         "tags": [
           "chat"
         ]

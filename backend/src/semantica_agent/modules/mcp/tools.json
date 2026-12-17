@@ -247,7 +247,7 @@
   },
   {
     "name": "validate_sql",
-    "description": "校验只读语法、同版表列映射与关联粒度、分区过滤。返回 request_type、target_refs 与错误或澄清原因。valid 仅表示检查通过，无 plan_summary 不可确认或执行",
+    "description": "校验只读语法、同版表列映射与关联粒度、分区过滤。valid 仅表示静态检查通过。无可信目的时返回 unknown，可澄清时另有 physical_request_id，请本人在工作台声明独立物理核查目的，再单独确认实际计划。已知业务请求不能改选",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -270,7 +270,7 @@
   },
   {
     "name": "execute_query",
-    "description": "本人工作台确认后，在原会话执行同一只读 SQL 并核验完整结果，返回 request_type 和 target_refs",
+    "description": "本人在工作台确认实际计划后，仅原会话可执行相同只读 SQL 和方言。返回 request_type、target_refs，独立物理核查另有未核验业务口径的 notice。仅声明目的不能执行",
     "inputSchema": {
       "type": "object",
       "required": [

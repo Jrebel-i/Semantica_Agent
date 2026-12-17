@@ -196,6 +196,7 @@ def evaluate(state, plan, sql, dialect, context=None):
         dialect,
         set(plan.selected_refs),
         physical_scope=intent and intent["physical_scope"],
+        collect_scope=bool(plan.mcp_session and not plan.selected_refs and not intent),
     )
     plan.validation = None
     result.update(
@@ -264,6 +265,7 @@ def invalidate_cli(db, ctx):
     plan = db.get(QueryPlan, digest("mcp:" + ctx.session_hash), with_for_update=True)
     if plan:
         plan.validation = None
+        plan.cli_request = None
         plan.revision += 1
 
 
@@ -310,6 +312,7 @@ def cli_validation(state, context, args):
             ):
                 raise stale()
             plan.validation = None
+            plan.cli_request = None
             plan.revision += 1
         else:
             plan = QueryPlan(
@@ -328,18 +331,22 @@ def cli_validation(state, context, args):
         raise stale()
     plan.selected_refs = refs
     result = evaluate(state, plan, args["sql"], args["dialect"], context)
-    plan.cli_request = None
-    if plan.validation:
-        from .cli_plans import rollback_marker
+    from .cli_physical import issue
+    from .cli_plans import rollback_marker
 
+    scope = result.pop("verified_scope", None)
+    if plan.validation or (scope and result["valid"]):
         with Session(state.engine) as db:
-            plan.cli_request = dict(
-                version=plan.validation["version"],
+            meta = dict(
                 sa_id=context.sa_id,
                 rollback=rollback_marker(db, plan.project_id),
                 created_at=_utc_now().isoformat(),
                 input_digest=digest(args["sql"]),
             )
+            if plan.validation:
+                plan.cli_request = dict(meta, version=plan.validation["version"])
+            else:
+                issue(db, context, plan, result, scope, meta)
     return result, plan
 
 

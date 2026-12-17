@@ -109,14 +109,25 @@ def _bounded(client, seconds):
 
 
 def _lock_grants(db, row):
-    """Serialize IAM and credential writers alongside active_plan's project/plan locks."""
+    """Serialize IAM, login, SA and credential writers in the same order as lock_owner."""
     from semantica_agent.modules.builds.models import CurrentRelease
     from semantica_agent.modules.credentials.models import Credential
     from semantica_agent.modules.credentials.usecases import PURPOSE_USER_DTB_DEV_KEY
-    from semantica_agent.modules.iam.models import IamRole, IamUser
+    from semantica_agent.modules.iam.models import AuthSession, IamRole, IamUser
+    from semantica_agent.modules.mcp.models import McpSession
     from semantica_agent.modules.projects.models import Project, ProjectMember
+    from semantica_agent.modules.workspace.models import McpServiceAccount
 
     db.get(Project, row.project_id, with_for_update=True)
+    plan = db.get(plans.QueryPlan, row.slot)
+    if plan and plan.mcp_session:
+        login_id = (plan.cli_request or {}).get("login_id")
+        if login_id:
+            db.get(AuthSession, login_id, with_for_update=True)
+        ctx = db.get(McpSession, plan.mcp_session, with_for_update=True)
+        if ctx:
+            db.get(McpServiceAccount, ctx.sa_id, with_for_update=True)
+        db.get(plans.QueryPlan, row.slot, with_for_update=True)
     db.get(CurrentRelease, row.project_id, with_for_update=True)
     user = db.get(IamUser, row.user_id, with_for_update=True)
     if not user:

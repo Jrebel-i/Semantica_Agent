@@ -35,7 +35,7 @@ async function open(query:(path:string,body:unknown)=>Response|Promise<Response>
   const events=[frame(1,'session.ready',{release_id:'rel1'}),frame(2,'sql.validated',{sql,dialect:'Presto',ready_to_execute:true,
     checks:{syntax_readonly:pass,catalog_schema:pass,partition_filter:pass},plan_summary:summary}),frame(3,'run.completed')];
   vi.stubGlobal('fetch',vi.fn(async(path:string,init?:RequestInit)=>{
-    if(path.startsWith('/api/v1/chat/plans')) return query(path,init?.body?JSON.parse(String(init.body)):null);
+    if(path.startsWith('/api/v1/chat/plans') || path.startsWith(purposePath)) return query(path,init?.body?JSON.parse(String(init.body)):null);
     if(path.startsWith('/api/v1/chat/queries/')) return query(path,init);
     if(path.startsWith(msg)) return query(path.slice(msg.length),init?.body?JSON.parse(String(init.body)):null);
     if(path.endsWith('/auth/session')) return response({session_id:'login',user:{user_id:'u',display_name:'成员',status:'active',permissions},
@@ -404,12 +404,14 @@ it.each(['project','session'] as const)('limits historical export when the %s is
   }else expect(screen.getByText('下载 CSV')).toBeEnabled();
 });
 
+const purposePath='/api/v1/chat/physical-requests';
 const cliPath='/api/v1/chat/plans';
 const cliPlan={plan_id:'v1',sa_id:'sa_a',sa_name:'分析助手',project_id:'proj_dw',created_at:'2026-01-01T12:00:00Z',sql,
   plan_summary:summary,confirmed:false};
 const otherPlan={...cliPlan,plan_id:'v2',sa_id:'sa_b',plan_summary:{...summary,version:'v2',dialect:'Doris'}};
 async function cli(request:(path:string,body:unknown)=>Response|Promise<Response>,bound=true){
-  const user=await open((path,body)=>path.startsWith(cliPath)?request(path,body):response({plan,executions:[]}),bound);
+  const user=await open((path,body)=>path.startsWith(cliPath)?request(path,body):
+    path.startsWith(purposePath)?response({items:[]}):response({plan,executions:[]}),bound);
   await user.click(screen.getByRole('button',{name:'确认 CLI 取数'}));
   return {user,dialog:within(await screen.findByRole('dialog'))};
 }
@@ -499,6 +501,88 @@ it('dismisses late CLI confirmations after closing and reopening the list',async
   await act(async()=>finish(response({...cliPlan,confirmed:true})));
   expect(screen.getByText(/sa_b/)).toBeVisible();
   expect(screen.queryByText(/已授权/)).toBeNull();
+});
+
+const purpose={request_id:'e'.repeat(64),sa_id:cliPlan.sa_id,sa_name:cliPlan.sa_name,project_id:project.project_id,
+  release_id:summary.release_id,sql,sql_sha256:summary.sha256,dialect:'Presto',expires_at:summary.expires_at,
+  scope:[{table:'dw.sales.orders',columns:['dt','id','os']}]};
+const physical={...cliPlan,physical_request_id:purpose.request_id,plan_summary:{...summary,request_type:'physical_check',target_refs:[],target_names:[],
+  selected_refs:[],physical_scope:purpose.scope}};
+const declare='独立物理核查（未核验业务口径）';
+const execute='确认执行此计划一次';
+
+it('restores a standalone CLI request and a separately confirmable plan after interruptions',async()=>{
+  const writes:unknown[]=[];
+  const user=await open((path,body)=>{
+    if(path.startsWith(purposePath)){
+      if(!body) return response({items:writes.length?[]:[purpose]});
+      writes.push([path,body]);
+      return response(physical);
+    }
+    if(path.startsWith(cliPath)){
+      if(!body) return response({items:writes.length?[physical]:[]});
+      writes.push([path,body]);
+      return response({...physical,confirmed:true});
+    }
+    return response({plan,executions:[]});
+  });
+  const show=async()=>{
+    await user.click(screen.getByRole('button',{name:'确认 CLI 取数'}));
+    return within(await screen.findByRole('dialog'));
+  };
+  let dialog=await show();
+  expect(await dialog.findByText(declare)).toBeVisible();
+  expect(dialog.queryByText(execute)).toBeNull();
+  expect(dialog.getByText(purpose.request_id)).toBeVisible();
+  expect(dialog.getByText(/分析助手 · sa_a · Presto/)).toBeVisible();
+  expect(dialog.getByText(/proj_dw/)).toBeVisible();
+  expect(dialog.getByText(sql)).toBeVisible();
+  expect(dialog.getByText('dw.sales.orders · dt、id、os')).toBeVisible();
+  await user.keyboard('{Escape}');
+  dialog=await show();
+  (await dialog.findByText(declare)).focus();
+  await user.keyboard('{Enter}');
+  expect(await dialog.findByText(execute)).toBeVisible();
+  expect(writes).toEqual([[`${purposePath}/${purpose.request_id}/declare?project_id=proj_dw`,{sha256:summary.sha256}]]);
+  await user.keyboard('{Escape}');
+  dialog=await show();
+  await user.click(await dialog.findByText(/sa_a/));
+  expect(dialog.queryByText(declare)).toBeNull();
+  expect(dialog.getByText('仅核对物理数据，未核验业务口径')).toBeVisible();
+  expect(dialog.getByText('dw.sales.orders · dt、id、os')).toBeVisible();
+  expect(dialog.getByText(/v1 ·/)).toBeVisible();
+  expect(dialog.getByText(sql)).toBeVisible();
+  await user.click(dialog.getByText(execute));
+  expect(await dialog.findByText(/已授权，请返回原 CLI 会话/)).toBeVisible();
+  expect(writes.slice(1)).toEqual([[cliPath+'/v1/confirm?project_id=proj_dw',{version:'v1',sha256:summary.sha256}]]);
+});
+
+it.each(['cancel','expired','conflict','changed','wrong request','other project','bad scope'])('blocks unverified execution on %s',async mode=>{
+  const card={...purpose,...(mode==='expired'?{expires_at:1}:mode==='other project'?{project_id:'other'}:mode==='bad scope'?{scope:[]}: {})};
+  const writes:string[]=[];
+  const user=await open((path,body)=>{
+    if(path.startsWith(purposePath)){
+      if(!body) return response({items:[card]});
+      writes.push(path);
+      if(mode==='cancel') return response(null);
+      if(mode==='wrong request') return response({...physical,physical_request_id:'f'.repeat(64)});
+      if(mode==='changed') return response({...physical,sql:'SELECT 1'});
+      return response(null,409,'QUERY_PLAN_STALE');
+    }
+    return path.startsWith(cliPath)?response({items:[]}):response({plan,executions:[]});
+  });
+  await user.click(screen.getByRole('button',{name:'确认 CLI 取数'}));
+  const dialog=within(await screen.findByRole('dialog'));
+  if(mode==='expired') expect(await dialog.findByText(/请求已过期/)).toBeVisible();
+  else if(mode==='other project'||mode==='bad scope') expect(await dialog.findByRole('alert')).toHaveTextContent('信息异常');
+  else {
+    await user.click(await dialog.findByText(mode==='cancel'?'取消请求':declare));
+    if(mode==='cancel') expect(await dialog.findByText(/已取消请求/)).toBeVisible();
+    else expect(await dialog.findByRole('alert')).toHaveTextContent(mode==='conflict'?'状态已变化':'信息异常');
+    expect(writes).toEqual([`${purposePath}/${purpose.request_id}/${mode==='cancel'?'cancel':'declare'}?project_id=proj_dw`]);
+  }
+  expect(dialog.queryByText(declare)).toBeNull();
+  expect(dialog.queryByText(execute)).toBeNull();
 });
 
 const total={

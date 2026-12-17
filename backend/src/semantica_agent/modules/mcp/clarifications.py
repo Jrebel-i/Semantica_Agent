@@ -110,6 +110,14 @@ def remember(state, ctx, result, kind, query):
         key=lambda row: (row["anchor"], row["line_range"]),
     )
     current = dict(
+        # A later table search cannot turn a known business request into a physical one.
+        business_context=bool(
+            previous.get("business_context")
+            or previous.get("selected_refs")
+            or previous.get("options")
+            or previous.get("blocked")
+        )
+        or bool(decision.selected_refs or decision.options or decision.reason),
         query_hash=digest(query.strip()),
         anchors=anchors,
         options=decision.options,

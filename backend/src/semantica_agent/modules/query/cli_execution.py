@@ -37,7 +37,7 @@ def _session(request, pid):
     return actor, hashlib.sha256(headers["mcp-session-id"].encode()).hexdigest()
 
 
-def _match(db, identity, *, lock=False):
+def _match(db, identity, *, lock=False, allow_pending=False):
     actor, sid = identity
     p = plans.QueryPlan
     stmt = select(p).where(
@@ -52,7 +52,11 @@ def _match(db, identity, *, lock=False):
     if len(matches) != 1:
         raise missing()
     plan = matches[0]
-    if not plan.validation or not plan.cli_request or plan.cli_request["sa_id"] != actor.sa_id:
+    if (
+        not plan.cli_request
+        or plan.cli_request["sa_id"] != actor.sa_id
+        or (not plan.validation and not (allow_pending and plan.cli_request.get("physical")))
+    ):
         raise missing()
     return plan
 
@@ -94,17 +98,19 @@ def execute(request, pid, args):
     factory = create_session_factory(state.engine)
     identity = _session(request, pid)
     with factory.begin() as db:
-        plan = _match(db, identity, lock=True)
-        check_grant(db, plan)
-        v = plan.validation
+        plan = _match(db, identity, lock=True, allow_pending=True)
+        v = plan.validation or plan.cli_request["physical"]
         changed = args["dialect"] != v["dialect"] or digest(args["sql"]) not in {
             plan.cli_request["input_digest"],
-            v["sha256"],
+            digest(v["sql"]),
         }
         if changed:
             plan.validation = None
             plan.cli_request = None
         else:
+            if not plan.validation:
+                raise missing()
+            check_grant(db, plan)
             db.expunge(plan)
     if changed:
         raise plans.stale()
@@ -162,6 +168,11 @@ def execute(request, pid, args):
         m = row.result_manifest
         return dict(
             status="succeeded",
+            **(
+                {"notice": "仅核对物理数据，未核验业务口径"}
+                if v["request_type"] == "physical_check"
+                else {}
+            ),
             request_type=v["request_type"],
             target_refs=v["target_refs"],
             query_exec_id=key,

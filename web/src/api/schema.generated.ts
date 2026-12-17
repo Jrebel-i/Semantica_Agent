@@ -622,6 +622,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/chat/physical-requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Pending */
+        get: operations["pending_api_v1_chat_physical_requests_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/chat/physical-requests/{request_id}/{action}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Resolve Purpose */
+        post: operations["resolve_purpose_api_v1_chat_physical_requests__request_id___action__post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/chat/plans": {
         parameters: {
             query?: never;
@@ -4016,6 +4050,18 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[PhysicalRequests] */
+        ApiEnvelope_PhysicalRequests_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["PhysicalRequests"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[PlatformSkConfigData] */
         ApiEnvelope_PlatformSkConfigData_: {
             /** Code */
@@ -4417,6 +4463,18 @@ export interface components {
             /** Code */
             code: string;
             data?: components["schemas"]["TicketReceipt"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
+        /** ApiEnvelope[Union[CliPlan, NoneType]] */
+        ApiEnvelope_Union_CliPlan__NoneType__: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["CliPlan"] | null;
             /** Message */
             message: string;
             /** Request Id */
@@ -5319,6 +5377,8 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
+            /** Physical Request Id */
+            physical_request_id?: string | null;
             /** Plan Id */
             plan_id: string;
             plan_summary: components["schemas"]["PlanSummary"];
@@ -8203,6 +8263,37 @@ export interface components {
             /** Total */
             total: number;
         };
+        /** PhysicalRequest */
+        PhysicalRequest: {
+            /**
+             * Dialect
+             * @enum {string}
+             */
+            dialect: "Doris" | "Presto";
+            /** Expires At */
+            expires_at: number;
+            /** Project Id */
+            project_id: string;
+            /** Release Id */
+            release_id: string;
+            /** Request Id */
+            request_id: string;
+            /** Sa Id */
+            sa_id: string;
+            /** Sa Name */
+            sa_name: string;
+            /** Scope */
+            scope: components["schemas"]["PhysicalScope"][];
+            /** Sql */
+            sql: string;
+            /** Sql Sha256 */
+            sql_sha256: string;
+        };
+        /** PhysicalRequests */
+        PhysicalRequests: {
+            /** Items */
+            items: components["schemas"]["PhysicalRequest"][];
+        };
         /** PhysicalScope */
         PhysicalScope: {
             /** Columns */
@@ -8231,7 +8322,8 @@ export interface components {
             origin_digest: string;
             /** Partitions */
             partitions: string[];
-            physical_scope: components["schemas"]["PhysicalScope"] | null;
+            /** Physical Scope */
+            physical_scope: components["schemas"]["PhysicalScope"] | components["schemas"]["PhysicalScope"][] | null;
             /**
              * Preview Limit
              * @constant
@@ -8691,6 +8783,11 @@ export interface components {
             section_anchor: string | null;
             /** Source Evidence Sha256 */
             source_evidence_sha256: string;
+        };
+        /** PurposeDecision */
+        PurposeDecision: {
+            /** Sha256 */
+            sha256: string;
         };
         /**
          * PutPersonalEnvVarsInput
@@ -13254,6 +13351,75 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_CliCard_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    pending_api_v1_chat_physical_requests_get: {
+        parameters: {
+            query: {
+                project_id: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_PhysicalRequests_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    resolve_purpose_api_v1_chat_physical_requests__request_id___action__post: {
+        parameters: {
+            query: {
+                project_id: string;
+            };
+            header?: never;
+            path: {
+                request_id: string;
+                action: "declare" | "cancel";
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PurposeDecision"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_Union_CliPlan__NoneType__"];
                 };
             };
             /** @description Validation Error */

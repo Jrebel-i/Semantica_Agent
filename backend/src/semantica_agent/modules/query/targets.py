@@ -32,9 +32,16 @@ def purpose(db, plan):
         ctx = db.get(McpSession, plan.mcp_session)
         # Search words on an SA connection are not the owner's original question.
         # Only the workbench can resolve an issued business clarification.
-        if not ctx or not ctx.active_clarification:
+        if not ctx:
             return None
-        origin = [ctx.sa_id, ctx.active_clarification, (ctx.decision or {}).get("turn_id")]
+        if ctx.active_clarification:
+            origin = [ctx.sa_id, ctx.active_clarification, (ctx.decision or {}).get("turn_id")]
+        else:
+            from .cli_physical import declared
+
+            if targets or not (physical := declared(db, ctx, plan)):
+                return None
+            scope, origin = physical
     else:
         run = db.scalar(
             select(ChatRun).where(

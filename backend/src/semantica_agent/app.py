@@ -54,6 +54,7 @@ from semantica_agent.modules.operations.router import router as operations_route
 from semantica_agent.modules.operations.traces import TraceQueue
 from semantica_agent.modules.projects.router import router as projects_router
 from semantica_agent.modules.query.cli_execution import router as cli_plan_router
+from semantica_agent.modules.query.cli_physical import router as cli_physical_router
 from semantica_agent.modules.query.result_export import router as result_router
 from semantica_agent.modules.retrieval.router import router as retrieval_router
 from semantica_agent.modules.semantics.router import router as semantics_router
@@ -235,6 +236,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(analysis_router)
     app.include_router(share_router)
     app.include_router(cli_plan_router)
+    app.include_router(cli_physical_router)
     app.include_router(result_router)
     app.include_router(grant_router)
     app.include_router(warehouse_router)
