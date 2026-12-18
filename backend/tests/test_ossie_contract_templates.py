@@ -88,15 +88,17 @@ def test_pending_metric_keeps_scenario_reference_on_promotion(tree):
     dataset["fields"].extend(
         {"name": field, "expression": {"sql": field}} for field in ("profit", "income")
     )
-    dataset["metrics"] = [{
-        "name": "margin",
-        "display_name": pending["display_name"],
-        "description": pending["business_formula"],
-        "expression": {"sql": "SUM(profit) / SUM(income)"},
-        "nonportable_extensions": [
-            {"vendor_name": "SEMANTICA", "data": {"schema_version": 1, "ref": ref}}
-        ],
-    }]
+    dataset["metrics"] = [
+        {
+            "name": "margin",
+            "display_name": pending["display_name"],
+            "description": pending["business_formula"],
+            "expression": {"sql": "SUM(profit) / SUM(income)"},
+            "nonportable_extensions": [
+                {"vendor_name": "SEMANTICA", "data": {"schema_version": 1, "ref": ref}}
+            ],
+        }
+    ]
     assert not list(native.validate_tree(tree, "warehouse"))
 
 

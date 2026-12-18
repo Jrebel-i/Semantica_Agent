@@ -77,7 +77,9 @@ def test_archived_answer_pins_release_until_deletion(
             )
 
             def send(draft=draft):
-                body = dict(BODY, content="安卓端", attachments=[draft["attachment_id"]])
+                body = dict(
+                    BODY, content="安卓端口径是什么？", attachments=[draft["attachment_id"]]
+                )
                 return events(client.post(path + "/messages", json=body))
 
             with ThreadPoolExecutor(2) as pool:
@@ -94,10 +96,15 @@ def test_archived_answer_pins_release_until_deletion(
             if scan:
                 _concurrent_scan(client, path)
                 return
+            preview = data(
+                client.post(
+                    path + "/share-preview",
+                    json={"message_id": frames[0]["message_id"]},
+                )
+            )
             snapshot = dict(
                 message_id=frames[0]["message_id"],
-                question_summary="客户端口径",
-                answer_summary="按终端区分",
+                preview_digest=preview["preview_digest"],
                 expires_days=1,
             )
             item = data(client.patch(path, json={"share": snapshot}))["shares"][0]

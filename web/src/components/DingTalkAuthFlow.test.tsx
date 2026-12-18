@@ -340,8 +340,11 @@ describe('DingTalk OAuth login, pending isolation, and admin approval UI', () =>
     });
     expect(screen.getByText('钉钉登录')).toBeInTheDocument();
     expect(window.localStorage.getItem(AUTH_TOKEN_STORAGE_KEY)).toBe('dt_jwt_active_alice');
+    await waitFor(() => {
+      expect(screen.getByTestId('header-project-context')).toHaveTextContent('数仓甲');
+    });
     await user.click(screen.getByTestId('header-project-context'));
-    expect(screen.getByTestId('project-option-proj_alpha')).toBeInTheDocument();
+    expect(await screen.findByTestId('project-option-proj_alpha')).toBeInTheDocument();
     expect(screen.queryByTestId('project-option-proj_beta')).not.toBeInTheDocument();
   });
 
