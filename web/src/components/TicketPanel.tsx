@@ -1,4 +1,9 @@
 import { AccessibleModal } from './AccessibleModal';
+import { ArrowRight, Inbox } from 'lucide-react';
+import { Link, useInRouterContext } from 'react-router-dom';
+import { buildWorkbenchPath } from '../lib/routes';
+import { EmptyState } from './ui/EmptyState';
+import { StatusBadge } from './ui/StatusBadge';
 import { PageHeader } from './ui/PageHeader';
 import {Fragment,useEffect,useRef,useState} from 'react';
 import type {components} from '../api/schema.generated';
@@ -10,6 +15,7 @@ type Action='remove'|'approve'|'promote-to-eval'|'send-to-evolution';
 type Props={
   project:components['schemas']['ProjectItem'];
   canEvolve:boolean;
+  canEvaluate?:boolean;
   onUnauthorized?:ApiRequestOptions['onUnauthorized'];
 };
 
@@ -18,7 +24,8 @@ const filters={pending:'待审定',approved:'已审定',removed:'已移除',pend
 const control='rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 disabled:opacity-50';
 const primary='rounded-lg bg-[var(--primary)] px-3 py-2 text-white disabled:opacity-50';
 
-export function TicketPanel({project,canEvolve,onUnauthorized}:Props){
+export function TicketPanel({project,canEvolve,canEvaluate=false,onUnauthorized}:Props){
+  const inRouter = useInRouterContext();
   const root='/api/v1/tickets/'+encodeURIComponent(project.project_id);
   const [keyword,setKeyword]=useState('');
   const [query,setQuery]=useState({page:'1',page_size:'20',keyword:'',status:''});
@@ -100,7 +107,14 @@ export function TicketPanel({project,canEvolve,onUnauthorized}:Props){
   return <section className="space-y-4 text-[14px] [overflow-wrap:anywhere]" onKeyDown={e=>{
     if(e.key==='Escape' && selected && !writing && !removing){active.current?.focus();setSelected('');}
   }}>
-    <PageHeader title="历史工单" subtitle={project.name} />
+    <PageHeader title="历史工单" subtitle={project.name} actions={
+      canEvaluate && inRouter ? (
+        <Link className="inline-flex items-center gap-1 py-1.5 font-medium text-[var(--accent)] hover:underline"
+          to={buildWorkbenchPath({ projectId: project.project_id, view: 'evaluation' })}>
+          效果评估 <ArrowRight size={16} aria-hidden />
+        </Link>
+      ) : undefined
+    } />
     <form onSubmit={e=>{
       e.preventDefault();
       setQuery({...query,page:'1',keyword:keyword.trim()});
@@ -120,7 +134,10 @@ export function TicketPanel({project,canEvolve,onUnauthorized}:Props){
     {loading && <p role="status">正在加载工单…</p>}
     {error && <p role="alert">{error}{trace}</p>}
     {page && <>
-      {!page.items.length && <p role="status">没有符合条件的工单。</p>}
+      {!page.items.length && <div role="status">
+        <EmptyState icon={<Inbox size={24} />} title="没有符合条件的工单。"
+          description={query.keyword || query.status ? '请尝试其他关键词或清除筛选条件。' : '在问数空间为已完成且有依据的回答点赞，即可收录工单。'} />
+      </div>}
       {page.items.map((row,index)=>{
         const day=row.created_at.slice(0,10);
         const open=selected===row.ticket_id;
@@ -135,7 +152,12 @@ export function TicketPanel({project,canEvolve,onUnauthorized}:Props){
                 <span className="text-xs text-[var(--muted)]">{row.created_at.slice(11,16)} · {row.ticket_id} · {row.voter} 点赞</span>
                 <strong className="mt-1 block text-[15px]">{row.question}</strong>
               </span>
-              <span className="text-xs text-[var(--accent)]">{labels[row.status]} · {row.case_id?'已转题':'未转题'} {open?'▴':'▾'}</span>
+              <span className="flex flex-wrap items-center gap-2 text-xs text-[var(--muted)]">
+                <StatusBadge tone={row.status === 'approved' ? 'green' : row.status === 'pending' ? 'amber' : 'neutral'}>
+                  {labels[row.status]}
+                </StatusBadge>
+                {row.case_id?'已转题':'未转题'} {open?'▴':'▾'}
+              </span>
             </button>
             {open && <section className="space-y-3 border-t border-[var(--line)] p-4">
               <p>澄清口径 · <span>{row.clarification || '未记录'}</span></p>

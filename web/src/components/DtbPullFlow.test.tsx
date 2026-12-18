@@ -384,6 +384,7 @@ describe('DtbPullFlow integration', () => {
     Object.assign(batches[0], { failure_category: 'truncated_or_count_mismatch', error_message: config.gateway_base_url });
     const panel = await screen.findByTestId('dtb-pull-panel');
     expect(panel).not.toHaveTextContent(/internal.invalid|metadata_tables_v1/);
+    expect(screen.getByText('拉取完整性').parentElement).toHaveTextContent('截断或总数不一致');
     expect(panel).toHaveTextContent(/截断.*禁止推断删表/);
     expect(screen.getByTestId('btn-trigger-dtb-pull')).toBeDisabled();
   });
@@ -571,9 +572,12 @@ describe('DtbPullFlow integration', () => {
       // Trigger pull -> stops in polling -> resume completes
       await user.click(screen.getByTestId('btn-trigger-dtb-pull'));
       expect(await screen.findByTestId('dtb-batch-status-dtb_poll_01')).toHaveTextContent('轮询中');
+      expect(screen.getByText('最近批次').parentElement).toHaveTextContent('dtb_poll_01');
+      expect(screen.getByText('拉取完整性').parentElement).toHaveTextContent('未知');
       await user.click(screen.getByTestId('btn-resume-dtb-batch-dtb_poll_01'));
       await waitFor(() => {
         expect(screen.getByTestId('dtb-batch-status-dtb_poll_01')).toHaveTextContent('拉取完成');
+        expect(screen.getByText('完整')).toBeVisible();
       });
 
       // Switch to knowledge_only project -> redirects off warehouse-only subview & disables dtb-pull

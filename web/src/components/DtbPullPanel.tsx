@@ -1,8 +1,6 @@
 import {
   AlertTriangle,
   CheckCircle2,
-  Clock,
-  Database,
   KeyRound,
   Play,
   RefreshCw,
@@ -27,6 +25,8 @@ import {
   type DtbPullOverviewData,
 } from '../lib/warehouseApi';
 import { AccessibleModal } from './AccessibleModal';
+import { PageHeader } from './ui/PageHeader';
+import { StatusBadge } from './ui/StatusBadge';
 import { RequestStateView } from './RequestStateView';
 
 function matchesConfig(saved: DtbPullConfigItem, input: UpdateDtbPullConfigInput) {
@@ -354,11 +354,13 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
     await loadOverview();
   };
 
+  const header = <PageHeader title="DTB 定时拉取" subtitle={project.name} />;
   if (loading && !overview) {
     return (
-      <RequestStateView
-        state={{ kind: 'loading', label: `正在加载 ${project.project_id} 的 DTB 拉取配置与批次…` }}
-      />
+      <div className="space-y-5">
+        {header}
+        <RequestStateView state={{ kind: 'loading', label: `正在加载 ${project.project_id} 的 DTB 拉取配置与批次…` }} />
+      </div>
     );
   }
 
@@ -373,9 +375,17 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
       }}
     />
   );
-  if (loadError && (!overview || loadError.isForbidden)) return errorNotice;
+  if (loadError && (!overview || loadError.isForbidden)) return <div className="space-y-5">
+    {header}
+    {errorNotice}
+  </div>;
 
   const batches = overview?.items ?? [];
+  const latest = overview?.page === 1 ? batches[0] : undefined;
+  const checks = latest?.integrity_checks;
+  const truncated = latest?.failure_category === 'truncated_or_count_mismatch';
+  const complete = latest?.status === 'succeeded' && checks?.attachment_complete &&
+    checks.pagination_contiguous && checks.total_count_matched;
   const total = overview?.total ?? 0;
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const approvedSources = config?.approved_dim_index_sources ?? [];
@@ -398,15 +408,35 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
 
   return (
     <div data-testid="dtb-pull-panel" className="min-w-0 space-y-5 [overflow-wrap:anywhere]">
-      {/* Header Summary Card */}
-      <section className="rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-5">
+      {header}
+      <dl className="grid gap-4 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-4 min-[721px]:grid-cols-3 [&_dt]:mb-1 [&_dt]:text-[13px] [&_dt]:text-[var(--muted)]">
+        <div>
+          <dt>拉取计划</dt>
+          <dd className="font-medium">{config?.cron_expr || '未知'} · {config?.timezone || '未知'}</dd>
+          <dd className="mt-1 text-xs text-[var(--sub)]">
+            {archived ? '归档项目已暂停调度'
+              : config?.scope_approval_required ? '等待范围核准'
+              : config?.enabled === false ? '定时未开启'
+              : config?.next_trigger_at_utc ? `下次计划：${config.next_trigger_at_utc}`
+              : '下次计划待确认'}
+          </dd>
+        </div>
+        <div>
+          <dt>最近批次</dt>
+          <dd className="font-mono text-sm">{latest?.batch_id ?? '未知'}</dd>
+          {latest && <dd className="mt-1 text-xs text-[var(--sub)]">{STATUS_META[latest.status]?.label ?? '未知'}</dd>}
+        </div>
+        <div>
+          <dt>拉取完整性</dt>
+          <dd><StatusBadge tone={truncated ? 'danger' : complete ? 'green' : 'neutral'}>
+            {truncated ? '截断或总数不一致' : complete ? '完整' : '未知'}
+          </StatusBadge></dd>
+        </div>
+      </dl>
+      <section className="border-b border-[var(--line)] pb-4">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0 space-y-1">
             <div className="flex flex-wrap items-center gap-2">
-              <Database className="h-4 w-4 shrink-0 text-[var(--accent)]" />
-              <h2 className="text-[16px] font-semibold">
-                Zone B DTB 元数据安全拉取 · {project.name}
-              </h2>
               <span
                 data-testid="dtb-pull-key-status"
                 className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
@@ -428,19 +458,6 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
               定时和手动拉取仅使用项目凭据同步元数据。个人取样需单独授权。
               维值索引 · {config?.sync_dim_index ? '同步已批准的枚举' : '未开启同步'}
             </p>
-            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px] text-[var(--muted)]">
-              <span className="inline-flex items-center gap-1">
-                <Clock className="h-3.5 w-3.5" />
-                <span>
-                  {config?.cron_expr} · {config?.timezone} ·{' '}
-                  {archived ? '归档项目已暂停调度'
-                    : config?.scope_approval_required ? '等待范围核准'
-                    : !config?.enabled ? '定时未开启'
-                    : config.next_trigger_at_utc ? `下次计划：${config.next_trigger_at_utc}`
-                    : '下次计划待确认'}
-                </span>
-              </span>
-            </div>
             <p className="break-all text-[12px] text-[var(--muted)]">
               授权范围：{config?.catalog_whitelist?.join('、')} · 删除候选上限：{config?.max_deletions}
             </p>
@@ -826,12 +843,12 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
                   <div className="flex flex-wrap gap-1.5 text-[11px]">
                     {(
                       [
-                        ['业务状态', checks.business_status_ok],
-                        ['附件完整', checks.attachment_complete],
-                        ['分页连续', checks.pagination_contiguous],
-                        ['总数一致', checks.total_count_matched],
-                        ['范围授权', checks.scope_authorized],
-                        ['只读暂存', checks.snapshot_immutable_staged],
+                        ['业务状态', checks?.business_status_ok],
+                        ['附件完整', checks?.attachment_complete],
+                        ['分页连续', checks?.pagination_contiguous],
+                        ['总数一致', checks?.total_count_matched],
+                        ['范围授权', checks?.scope_authorized],
+                        ['只读暂存', checks?.snapshot_immutable_staged],
                       ] as const
                     ).map(([label, ok]) => (
                       <span
@@ -847,7 +864,7 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
                         ) : (
                           <ShieldCheck className="h-3 w-3 opacity-60" />
                         )}
-                        <span>{label} · {ok ? '通过' : '未核验通过'}</span>
+                        <span>{label} · {ok == null ? '未知' : ok ? '通过' : '未核验通过'}</span>
                       </span>
                     ))}
                   </div>

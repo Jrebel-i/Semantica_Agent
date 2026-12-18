@@ -14,6 +14,7 @@ import {
 } from '../lib/projectsApi';
 import { buildWorkbenchPath } from '../lib/routes';
 import { AccessibleModal } from './AccessibleModal';
+import { StatusBadge } from './ui/StatusBadge';
 import { RequestStateView } from './RequestStateView';
 
 interface ProjectsPanelProps {
@@ -216,7 +217,7 @@ export function ProjectsPanel({
   return (
     <section data-testid="projects-panel" className="space-y-4 [overflow-wrap:anywhere]">
       {exit.confirmation}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-4">
+      <div className="flex flex-wrap items-center justify-between gap-3 py-2">
         <div>
           <h2 className="text-[16px] font-semibold">隔离项目空间管理</h2>
           <p className="mt-1 text-[13px] text-[var(--muted)]">
@@ -297,7 +298,7 @@ export function ProjectsPanel({
           }}
         />
       ) : (
-        <div className="space-y-3" data-testid="projects-list">
+        <div className="divide-y divide-[var(--line)] border-y border-[var(--line)]" data-testid="projects-list">
           {projects.map((proj) => {
             const pgStep = proj.provision_state.postgresql;
             const busy = !!actionBusyId;
@@ -305,7 +306,7 @@ export function ProjectsPanel({
               <article
                 key={proj.project_id}
                 data-testid={`project-card-${proj.project_id}`}
-                className="rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-4"
+                className="min-w-0 py-5"
               >
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="min-w-0">
@@ -323,17 +324,11 @@ export function ProjectsPanel({
                       >
                         {TYPE_LABEL[proj.type]}
                       </span>
-                      <span
-                        data-testid={`project-status-${proj.project_id}`}
-                        className={`rounded-full px-2.5 py-0.5 text-[12px] font-medium ${
-                          proj.status === 'active'
-                            ? 'bg-emerald-500/15 text-emerald-800 dark:text-emerald-200'
-                            : proj.status === 'init_failed'
-                              ? 'bg-red-500/15 text-red-800 dark:text-red-200'
-                              : 'bg-amber-500/15 text-amber-800 dark:text-amber-200'
-                        }`}
-                      >
-                        {STATUS_LABEL[proj.status]}
+                      <span data-testid={`project-status-${proj.project_id}`}>
+                        <StatusBadge tone={proj.status === 'active' ? 'green' : proj.status === 'init_failed' ? 'danger'
+                          : proj.status === 'archived' ? 'neutral' : 'amber'}>
+                          {STATUS_LABEL[proj.status]}
+                        </StatusBadge>
                       </span>
                     </div>
                     {proj.description && (

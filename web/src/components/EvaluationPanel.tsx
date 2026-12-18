@@ -4,6 +4,7 @@ import type {ProjectItem} from '../lib/projectsApi';
 import {resolvePersonalModel,type PersonalModels} from './usePersonalModels';
 import {modelLabel} from './operationLabels';
 import {WorkbenchTabs} from './WorkbenchTabs';
+import {Notice} from './ui/Notice';
 import {PageHeader} from './ui/PageHeader';
 import type {components} from '../api/schema.generated';
 import {CasePanel} from './CasePanel';
@@ -189,7 +190,7 @@ export function EvaluationPanel({project,models,ask,workspace,bound,hasKey,onUna
   }
 
   if(denied) return <p role="alert">无权访问当前项目的评测记录，请刷新权限。{requestId && ' request_id: '+requestId}</p>;
-  return <section className="space-y-4 text-sm [overflow-wrap:anywhere]">
+  return <section className="space-y-5 text-sm [overflow-wrap:anywhere]">
     <PageHeader title="效果评估" subtitle={project.name} />
     <WorkbenchTabs label="效果评估" tabs={{cases:'题库管理',reports:'评测报告'}} active={history?'reports':'cases'}
       select={id=>showHistory(id==='reports')} disabled={busy || preparing}>
@@ -210,7 +211,7 @@ export function EvaluationPanel({project,models,ask,workspace,bound,hasKey,onUna
       </>}
     </>:<>
       {uncertain && canRun && <button className={control} disabled={busy} onClick={()=>void load('',false,uncertain)}>重试原请求</button>}
-      {canRun?<fieldset disabled={busy || !!models.pending || !!uncertain} className="flex min-w-0 flex-wrap gap-2 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-3">
+      {canRun?<fieldset disabled={busy || !!models.pending || !!uncertain} className="flex min-w-0 flex-wrap items-center gap-3 rounded-[13px] border border-[var(--line)] bg-[var(--sheet)] p-4 sm:p-5 [&_select]:max-w-full">
         <p className="w-full text-[13px] text-[var(--muted)]">使用本人模型，固定当前发布和题目修订。一次最多 100 题，未勾选时运行全项目已启用题。数仓取数另需确认。</p>
         <select className={control} aria-label="评测运行器" value={runner?.agent_id ?? ''} onChange={e=>choose({agent:e.target.value})}>
           {runners.map(r=><option key={r.agent_id} value={r.agent_id}>{r.display_name}</option>)}
@@ -222,7 +223,7 @@ export function EvaluationPanel({project,models,ask,workspace,bound,hasKey,onUna
         <button className={primary} aria-disabled={preparing} disabled={!model || !eligible} onClick={start}>{ids.length?'运行已选 '+ids.length+' 题':'运行全部已启用题'}</button>
         {!model && !models.pending && <p>{models.error || '暂无可用模型，请检查个人模型偏好。'}</p>}
         {models.retry && <button className={control} onClick={models.retry}>重读模型</button>}
-      </fieldset>:<p>启动评测需活动项目、问数权限、个人空间和已绑定的个人模型凭据。</p>}
+      </fieldset>:<Notice tone="warning">启动评测需活动项目、问数权限、个人空间和已绑定的个人模型凭据。</Notice>}
       {confirmStart && canRun && eligible && <RunConfirmation project={project.name} agent={runner?.display_name}
         {...confirmStart} disabled={busy || !confirmStart.payload.expected_release_id?.trim() || runner?.agent_id!==confirmStart.payload.agent_runner || model?.model_id!==confirmStart.payload.model_id}
         close={()=>setConfirmStart(null)} confirm={()=>{setConfirmStart(null);void load('',false,confirmStart.payload);}}/>}

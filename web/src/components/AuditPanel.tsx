@@ -1,5 +1,6 @@
 import {useEffect,useRef,useState} from 'react';
 import {apiRequest,requestAuditCsv,RequestGenerationGuard,type ApiRequestOptions,type ApiResult} from '../lib/apiClient';
+import {StatusBadge} from './ui/StatusBadge';
 import {validAuditPage,type AuditPage} from '../lib/audit';
 
 const root='/api/v1/admin/audit-logs';
@@ -11,7 +12,7 @@ function Records({data,trace,disabled}:{data:AuditPage;trace:(id:string)=>void;d
     <ol className="divide-y divide-[var(--line)]">
       {data.items.map(row=><li key={row.audit_id} className="space-y-2 py-4 [overflow-wrap:anywhere]">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="rounded-md bg-[var(--tint)] px-2 py-1 text-[var(--accent)]">{row.category==='iam'?'权限':'取数'}</span>
+          <StatusBadge tone="neutral">{row.category==='iam'?'权限':'取数'}</StatusBadge>
           <strong>{row.action}</strong>
           <span>{row.outcome}</span>
           <time className="text-xs tabular-nums text-[var(--muted)] sm:ml-auto" dateTime={row.created_at}>
@@ -122,12 +123,12 @@ export function AuditPanel({onUnauthorized}:Pick<ApiRequestOptions,'onUnauthoriz
   }
 
   if(denied) return <p role="alert">{problem}{requestId && ' request_id: '+requestId}</p>;
-  return <section className="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-4 text-[13px]">
+  return <section className="min-w-0 space-y-4 text-[13px]">
     <h2 className="text-base font-semibold">取数与权限审计</h2>
     <form onSubmit={e=>{e.preventDefault();if(!saving) setApplied({filters:draft,page:1});}}>
-      <fieldset disabled={saving} className="min-w-0 space-y-3">
+      <fieldset disabled={saving} className="min-w-0 space-y-3 border-b border-[var(--line)] pb-4">
         <legend className="text-xs text-[var(--muted)]">关键词模糊匹配编号、动作和结果，其他条件精确匹配。点击请求号可清空其他条件，追溯同一请求。导出包含所有匹配记录，最多 10,000 条。</legend>
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        <div className="grid gap-2 sm:grid-cols-2 min-[921px]:grid-cols-4 [&_input]:min-w-0">
           {Object.entries(fields).map(([key,label])=><label key={key} className="grid gap-1">{label}
             <input ref={key==='request_id'?request:undefined} autoComplete="off" className={control+' bg-[var(--sheet)]'} maxLength={64} value={draft[key as keyof typeof fields]}
               onChange={e=>setDraft({...draft,[key]:e.target.value})}/>

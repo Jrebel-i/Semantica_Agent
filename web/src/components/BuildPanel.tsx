@@ -3,7 +3,9 @@ import { Link } from 'react-router-dom';
 import { buildWorkbenchPath } from '../lib/routes';
 import { AssetImpacts } from './AssetImpacts';
 import { BuildImpact } from './BuildDiffPanel';
-import { ArrowRight } from 'lucide-react';
+import { ArrowRight, Files, Layers, Send } from 'lucide-react';
+import { PageHeader } from './ui/PageHeader';
+import { StatusBadge } from './ui/StatusBadge';
 import { useEffect, useRef, useState } from 'react';
 import { RequestGenerationGuard, type ApiRequestOptions, type ApiResult } from '../lib/apiClient';
 import {
@@ -40,22 +42,30 @@ function ReleaseChecks({ release }: { release: BuildItem | RollbackPreview['targ
 }
 
 function BuildDiagram({ job, warehouse }: { job: BuildItem; warehouse: boolean }) {
+  const card = 'min-w-0 space-y-1 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3 text-[var(--sub)]';
+  const heading = 'mb-2 flex items-center gap-2 text-sm font-semibold text-[var(--ink)]';
+  const arrow = 'size-4 place-self-center rotate-90 text-[var(--muted)] min-[721px]:rotate-0';
   return (
-    <div className="grid items-center gap-3 rounded-xl bg-[var(--rail)] p-3 md:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)_auto_minmax(0,1fr)]">
-      <div className="space-y-1">
+    <div className="grid gap-2 min-[721px]:grid-cols-[1fr_auto_1fr_auto_1fr]">
+      <div className={card}>
+        <p className={heading}><Files size={16} aria-hidden />来源快照</p>
         <p>A 区文档 · {job.a_version ?? '无快照'}</p>
         {warehouse && <p>B 区 · {job.b_version ? `已拉取 ${job.b_version}` : '无快照'}</p>}
         <p>C 区 · {job.c_commit ? `已提交 ${job.c_commit}` : '无提交'}</p>
       </div>
-      <ArrowRight aria-hidden className="h-4 w-4 rotate-90 text-[var(--muted)] md:rotate-0" />
-      <div className="space-y-1 tabular-nums">
+      <ArrowRight aria-hidden className={arrow} />
+      <div className={`${card} tabular-nums`}>
+        <p className={heading}><Layers size={16} aria-hidden />索引构建</p>
         <p>图索引 {job.graph_count} / {job.graph_total}</p>
         <p>向量索引 {job.chunk_count} / {job.chunk_total}</p>
         <p>维值索引 · 随构建状态未单独上报</p>
+      </div>
+      <ArrowRight aria-hidden className={arrow} />
+      <div className={card}>
+        <p className={heading}><Send size={16} aria-hidden />生效发布</p>
+        <p>发布版本 · {job.release_id ?? '尚未发布'}</p>
         <ReleaseChecks release={job} />
       </div>
-      <ArrowRight aria-hidden className="h-4 w-4 rotate-90 text-[var(--muted)] md:rotate-0" />
-      <p>发布版本 · {job.release_id ?? '尚未发布'}</p>
     </div>
   );
 }
@@ -266,13 +276,15 @@ export function BuildPanel({ project, canGovernDocuments, canDebug, onUnauthoriz
     setReason(initial);
   }
 
-  if (!history) return <RequestStateView state={problem ?? { kind: 'loading', label: '正在读取构建记录…' }} />;
+  if (!history) return <section className="space-y-4">
+    <PageHeader title="双轨构建" />
+    <RequestStateView state={problem ?? { kind: 'loading', label: '正在读取构建记录…' }} />
+  </section>;
 
   return (
     <section className="space-y-4 text-[13px] [overflow-wrap:anywhere]">
-      <header className="flex flex-wrap items-center justify-between gap-3">
-        <h2 className="text-[17px] font-semibold">双轨构建</h2>
-        <div className="flex flex-wrap gap-2">
+      <PageHeader title="双轨构建" actions={
+        <>
           {canGovernDocuments && history.current && project.status === 'active' && (
             <DocumentPolicy projectId={project.project_id} locked={locked} accessDenied={result => accessDenied(result, true)}
               onSubmitted={jobId => {
@@ -288,8 +300,8 @@ export function BuildPanel({ project, canGovernDocuments, canDebug, onUnauthoriz
           <button className={secondary} disabled={locked} onClick={() => openConfirmation('full')}>全量构建</button>
           <button className={primary} disabled={locked || !history.current}
             onClick={() => openConfirmation('incremental')}>增量构建</button>
-        </div>
-      </header>
+        </>
+      } />
       <p className="text-[var(--muted)]">仅证据修订可沿用同一提交。请按发布号核对生效内容，候选失败不会替换原发布。</p>
       {history.active_job_id && <p>构建中 · {history.active_job_id} · 候选校验通过后切换</p>}
       {!rollbackCheck.current && <AssetImpacts items={history.impacts} verified={history.impacts_verified} />}
@@ -320,10 +332,10 @@ export function BuildPanel({ project, canGovernDocuments, canDebug, onUnauthoriz
           className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-4 focus:outline-[var(--accent)]">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h4 className="font-semibold">{job.mode === 'full' ? '全量' : '增量'} · {job.job_id}</h4>
-            <span className="text-[var(--accent)]">
+            <StatusBadge tone={job.status === 'failed' || job.stage === 'missing_index' ? 'danger' : job.status === 'succeeded' ? 'green' : 'amber'}>
               {job.status !== 'succeeded' && '候选 · '}
               {job.status === 'pending_dispatch' ? '等待调度' : stages[job.stage] ?? '等待状态更新'}
-            </span>
+            </StatusBadge>
           </div>
           <p className="text-[var(--muted)]">{new Date(job.created_at).toLocaleString()} · {job.trigger_reason}</p>
           <BuildDiagram job={job} warehouse={warehouse} />

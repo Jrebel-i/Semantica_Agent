@@ -58,6 +58,8 @@ it('requires project debug permission and searches knowledge sources without B',
   expect(screen.queryByLabelText(/B 区/)).toBeNull();
   const user = userEvent.setup();
   expect(screen.getByRole('button', { name: '检索' })).toBeDisabled();
+  expect(screen.getByText(/各通道召回得分和重排状态/)).toBeVisible();
+  expect(fetch).not.toHaveBeenCalled();
   await user.type(screen.getByLabelText('检索内容'), ' 销售额 ');
   await user.click(screen.getByLabelText('重排'));
   await user.click(screen.getByLabelText('语义向量'));
@@ -66,6 +68,7 @@ it('requires project debug permission and searches knowledge sources without B',
   await user.type(screen.getByLabelText('结果上限'), '2');
   await user.click(screen.getByRole('button', { name: '检索' }));
   expect(await screen.findByText(/未命中/)).toBeVisible();
+  expect(screen.queryByText(/各通道召回得分和重排状态/)).toBeNull();
   expect(fetch).toHaveBeenCalledTimes(1);
   expect(fetch.mock.calls[0][0]).toBe('/api/v1/retrieval/kb/debug-search');
   expect(fetch.mock.calls[0][1].method).toBe('POST');

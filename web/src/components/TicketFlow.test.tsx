@@ -1,4 +1,4 @@
-import {act,cleanup,render,screen} from '@testing-library/react';
+import {act,cleanup,render,screen,within} from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import {afterEach,expect,it,vi} from 'vitest';
 import * as sessions from './ChatSessions';
@@ -130,6 +130,8 @@ it('confirms removal and clears stale details when the filtered page is empty',a
   },'proj_dw',['eval:manage']);
   await user.click(await screen.findByText(ticket.question));
   expect(screen.queryByText('转入演化')).toBeNull();
+  const panel=screen.getByRole('heading',{level:1,name:'历史工单'}).closest('section')!;
+  expect(within(panel).getByRole('link',{name:'效果评估'})).toHaveAttribute('href','/p/proj_dw/evaluation');
   const remove=screen.getByText('移除工单');
   await user.click(remove);
   await user.keyboard('{Escape}');
@@ -245,4 +247,17 @@ it.each([true,false])('loads only the case bank for an authorized evaluator %s',
   if(allowed) expect(await screen.findByText('没有符合条件的题目。')).toBeVisible();
   else expect(await screen.findByTestId('state-forbidden')).toHaveTextContent('IAM_PERMISSION_DENIED');
   expect(paths).toEqual(allowed?['/api/v1/eval/proj_dw/cases?page=1&page_size=20&keyword=']:[]);
+});
+
+it('renders safely outside router context and hides evaluation link without eval permission', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => page([])));
+  const { TicketPanel } = await import('./TicketPanel');
+  render(<TicketPanel project={{
+    project_id: 'proj_dw', name: '销售数仓', type: 'warehouse', status: 'active',
+    description: '', dtb_pull_configured: true, b_table_count: 1, members_version: 1,
+    git_repo_url: '', created_at_utc: '', updated_at_utc: '',
+    storage_backend: 'postgresql', provision_state: { postgresql: 'done' },
+  }} canEvolve={false} canEvaluate={true} />);
+  expect(await screen.findByText('没有符合条件的工单。')).toBeVisible();
+  expect(screen.queryByRole('link', { name: /效果评估/ })).toBeNull();
 });

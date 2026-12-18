@@ -111,7 +111,7 @@ function Panel(props: Props) {
   switch (view) {
     case 'ask': return <ChatPanel {...{ project, session, models }} />;
     case 'evaluation': return <EvaluationPanel {...shared} {...{ models, ask, workspace, hasKey }} bound={!!session.credential_status?.dtb_dev_key_bound} />;
-    case 'tickets': return <TicketPanel {...shared} canEvolve={canAccessView(session, 'distillation', projectId)} />;
+    case 'tickets': return <TicketPanel {...shared} canEvolve={canAccessView(session, 'distillation', projectId)} canEvaluate={canAccessView(session, 'evaluation', projectId)} />;
     case 'retrieval': return <RetrievalPanel key={`${project.type}:${knowledge}`} {...shared} canReadAssets={knowledge} />;
     case 'distillation': return <DistillationReviewPanel {...shared} alignmentSearch={subView === 'alignment' ? search : undefined}
       canReadBuilds={canAccessView(session, 'builds', projectId)} platformAdmin={isPlatformAdmin(session)} subView={subView} canAlign={knowledge} canRetryFeedback={ask} />;

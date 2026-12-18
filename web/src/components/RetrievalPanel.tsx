@@ -2,6 +2,8 @@ import { useSearchParams } from 'react-router-dom';
 import { readPublishedModels } from '../lib/semanticsApi';
 import { fetchZoneADocumentDetail } from '../lib/documentsApi';
 import { EvidenceLocation } from './EvidenceLocation';
+import { PageHeader } from './ui/PageHeader';
+import { EmptyState } from './ui/EmptyState';
 import { Search } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { components } from '../api/schema.generated';
@@ -159,7 +161,7 @@ export function RetrievalPanel({ project, canReadAssets, onUnauthorized }: {
 
   return (
     <section className="space-y-5 text-sm [overflow-wrap:anywhere]">
-      <h2 className="text-xl font-semibold">检索调试</h2>
+      <PageHeader title="检索调试" />
       <form className="min-w-0 space-y-4 border-y border-[var(--line)] py-4"
         onSubmit={event => {
           event.preventDefault();
@@ -207,6 +209,10 @@ export function RetrievalPanel({ project, canReadAssets, onUnauthorized }: {
             </button>
           )}
         </div>
+      )}
+      {!results && !loading && !error && (
+        <EmptyState icon={<Search size={24} />} title="输入关键词或问题，查看检索结果"
+          description="检索后可核对当前或指定的固定发布 ID、各通道召回得分和重排状态，并定位有权查看的证据。" />
       )}
       {results && (
         <div className="space-y-3">

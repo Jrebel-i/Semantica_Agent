@@ -361,8 +361,8 @@ function JobScope({ projectId, onUnauthorized }: SystemJobsPanelProps) {
         </div>
       )}
 
-      <div className="grid gap-5 lg:grid-cols-12">
-        <div className={`space-y-3 lg:col-span-6 ${isReadingDetail ? 'hidden lg:block' : 'block'}`}>
+      <div className="grid gap-5 min-[721px]:grid-cols-2">
+        <div className={`min-w-0 space-y-3 ${isReadingDetail ? 'hidden min-[721px]:block' : 'block'}`}>
           <div className="flex flex-wrap items-center gap-2">
             <form onSubmit={handleLookupSubmit} className="flex min-w-0 flex-1 items-center gap-2">
               <div className="relative min-w-0 flex-1">
@@ -494,7 +494,7 @@ function JobScope({ projectId, onUnauthorized }: SystemJobsPanelProps) {
           )}
         </div>
 
-        <div className={`lg:col-span-6 ${isReadingDetail ? 'block' : 'hidden lg:block'}`}>
+        <div className={`min-w-0 ${isReadingDetail ? 'block' : 'hidden min-[721px]:block'}`}>
           {isReadingDetail && (
             <button
               type="button"
@@ -504,7 +504,7 @@ function JobScope({ projectId, onUnauthorized }: SystemJobsPanelProps) {
                 setSelectedJobId(null);
                 setDetailState({ kind: 'idle' });
               }}
-              className="mb-3 inline-flex items-center gap-1.5 text-[13px] font-medium text-[var(--accent)] hover:underline lg:hidden"
+              className="mb-3 inline-flex items-center gap-1.5 text-[13px] font-medium text-[var(--accent)] hover:underline min-[721px]:hidden"
             >
               <ArrowLeft className="h-3.5 w-3.5" />
               <span>返回任务列表</span>

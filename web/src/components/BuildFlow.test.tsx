@@ -88,6 +88,8 @@ it('keeps the build reason and keyboard focus after cancelling a backdrop dismis
   vi.stubGlobal('fetch', fetch);
   const user = userEvent.setup();
   render(view());
+  expect(screen.getByRole('heading', { level: 1, name: '双轨构建' })).toBeVisible();
+  expect(screen.getByText('正在读取构建记录…')).toBeVisible();
   const trigger = await screen.findByRole('button', { name: '全量构建' });
   await user.click(trigger);
   const input = screen.getByLabelText('触发原因');

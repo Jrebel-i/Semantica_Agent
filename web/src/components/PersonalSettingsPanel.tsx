@@ -1,4 +1,5 @@
-import { ArrowLeft, Moon, Sun } from 'lucide-react';
+import { ArrowLeft, Check } from 'lucide-react';
+import { StatusBadge } from './ui/StatusBadge';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { RequestGenerationGuard } from '../lib/apiClient';
@@ -64,8 +65,8 @@ export function PersonalSettingsPanel(props: Props) {
         {tabs.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
       </select>
     </div>
-    <div className="flex items-center justify-between gap-3 border-b border-[var(--line)]">
-      <div role="tablist" aria-label="个人设置栏目" className="flex min-w-0 gap-4 overflow-x-auto whitespace-nowrap">
+    <div className="hidden items-center justify-between gap-3 border-b border-[var(--line)] min-[721px]:flex">
+      <div role="tablist" aria-label="个人设置栏目" className="flex min-w-0 gap-4 overflow-x-auto whitespace-nowrap max-[720px]:hidden">
         {tabs.map(([id, label], index) => <button key={id} id={`settings-${id}`} role="tab"
           data-testid={`settings-tab-${id}`} aria-controls="personal-section" aria-selected={section === id}
           tabIndex={section === id ? 0 : -1} onClick={() => switchSection(id)}
@@ -112,11 +113,18 @@ function Account({ session, onLogout }: { session: SessionData; onLogout: Props[
     </section>
     <section data-testid="settings-appearance-section" className="space-y-3 py-6">
       <h2 className="text-lg font-semibold">工作台外观</h2>
-      <div role="group" aria-label="显示模式" className="flex gap-3">
+      <div role="group" aria-label="显示模式" className="appearance flex gap-[18px] max-[720px]:gap-2.5">
         {(['light', 'dark'] as const).map(mode => <button key={mode} onClick={() => setTheme(mode)}
-          className={control + ' flex w-36 items-center gap-2 aria-pressed:border-[var(--accent)] aria-pressed:bg-[var(--tint)] aria-pressed:font-semibold'}
+          className="min-w-0 w-[180px] rounded-[11px] border border-[var(--line)] p-1.5 pb-px text-sm aria-pressed:border-[var(--accent)] aria-pressed:bg-[var(--tint)] aria-pressed:font-semibold aria-pressed:text-[var(--accent)]"
           aria-pressed={theme === mode} data-testid={`settings-theme-${mode}`}>
-          {mode === 'light' ? <><Sun size={17}/>浅色</> : <><Moon size={17}/>深色</>}
+          <span aria-hidden="true" className={mode === 'dark' ? 'swatch night' : 'swatch'}>
+            <span><i/><i/><i/></span>
+            <span><i/><i/><i/></span>
+          </span>
+          <span className="flex items-center justify-between p-[7px]">
+            {mode === 'light' ? '浅色' : '深色'}
+            {theme === mode && <Check aria-hidden="true" size={17}/>}
+          </span>
         </button>)}
       </div>
     </section>
@@ -204,7 +212,9 @@ function Credentials({ activeProject, models, onRefreshSession, onUnauthorized }
             <h3 className="font-semibold">{labels[id]}</h3>
             <p className="mt-1 text-[var(--muted)]">{id === 'litellm' ? '使用本人获批的模型网关。' : activeProject?.type === 'knowledge_only' ? '当前为纯知识项目，无需取数凭据。' : '仅按本人权限取样和执行只读查询。'}</p>
           </div>
-          <span data-testid={`status-${suffix}`}>{bound[id] ? '已绑定' : '未绑定'}</span>
+          <span data-testid={`status-${suffix}`}>
+            <StatusBadge tone={bound[id] ? 'green' : 'amber'}>{bound[id] ? '已绑定' : '未绑定'}</StatusBadge>
+          </span>
           <button data-testid={`btn-manage-${suffix}`} className={bound[id] ? control : primary}
             onClick={() => { setKind(id); setGateway(initial); setNotice(''); }}>{bound[id] ? '管理' : '绑定'}</button>
         </div>;

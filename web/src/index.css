@@ -172,6 +172,28 @@ button:disabled {
 @layer components {
   .wb-brand-mark { display: grid; width: 30px; height: 30px; place-items: center; flex: none; border-radius: 9px; background: var(--primary); color: white; }
   .wb-chip { display: inline-flex; align-items: center; gap: 4px; border-radius: 5px; background: var(--tint); color: var(--accent); padding: 2px 8px; font-size: 12px; line-height: 1.6; white-space: nowrap; }
+  /* Theme previews stay independent of the active workbench theme. */
+  .appearance .swatch {
+    display: flex;
+    height: 84px;
+    overflow: hidden;
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    background: #fffefa;
+    color: #c2c8be;
+  }
+  .swatch > span { flex: 1; padding: 12px 7px; }
+  .swatch > span:first-child { flex: 0 0 27%; background: #efefe8; }
+  .swatch i { display: block; height: 4px; margin-bottom: 6px; border-radius: 3px; background: currentColor; }
+  .swatch i:first-child { height: 7px; }
+  .swatch > span:first-child i:first-child { background: #24533f; }
+  .swatch > span:last-child i:first-child { width: 56%; }
+  .swatch > span:last-child i:last-child { height: 19px; margin-top: 19px; background: #e5efe5; }
+  .appearance .swatch.night { background: #222923; color: #68786a; }
+  .swatch.night > span:first-child { background: #171d18; }
+  .swatch.night > span:first-child i:first-child,
+  .swatch.night > span:last-child i:last-child { background: #466c50; }
+
   .wb-chip-amber { background: var(--warm); color: var(--warning); }
   .wb-chip-bad { background: var(--rose); color: var(--danger); }
   .wb-chip-gray { background: var(--rail); color: var(--sub); }

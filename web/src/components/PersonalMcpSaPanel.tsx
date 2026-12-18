@@ -598,13 +598,13 @@ function ServiceAccounts({
       {!loading && data && !activeTemplateProject && <p role="status">暂无可接入的授权项目，请核对项目状态和问数权限。</p>}
       {activeTemplateProject && <section
         data-testid="mcp-cli-template-card"
-        className="min-w-0 space-y-3 border-b border-[var(--line)] pb-5"
+        className="min-w-0 space-y-4 rounded-[13px] border border-[var(--line)] bg-[var(--sheet)] p-3.5 sm:p-5"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h3 className="text-[17px] font-semibold">项目 MCP · Streamable HTTP</h3>
             <p className="mt-0.5 text-[12px] text-[var(--muted)]">
-              项目地址 · <code>{cliEndpointPath}</code>
+              项目地址 · <code className="select-all text-sm text-[var(--accent)] [overflow-wrap:anywhere]">{cliEndpointPath}</code>
             </p>
           </div>
           {issuableProjects.length > 0 && (
@@ -631,9 +631,13 @@ function ServiceAccounts({
         </pre>
 
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="text-[12px] text-[var(--muted)]">
-            在支持变量替换的客户端设置 SEMANTICA_MCP_TOKEN。验证账号后连接该地址，依次调用 initialize、notifications/initialized 和 tools/list 检查连接。
-          </span>
+          <div className="min-w-0 flex-1 basis-64 text-[13px] text-[var(--muted)]">
+            <h4 className="mb-1 font-medium text-[var(--ink)]">验证连接</h4>
+            <ol className="list-decimal space-y-1 pl-5 [overflow-wrap:anywhere]">
+              <li>在支持变量替换的客户端设置 <code>SEMANTICA_MCP_TOKEN</code>。</li>
+              <li>验证账号后连接该地址，依次调用 initialize、notifications/initialized 和 tools/list 检查连接。</li>
+            </ol>
+          </div>
           <button
             type="button"
             data-testid="btn-copy-cli-template"

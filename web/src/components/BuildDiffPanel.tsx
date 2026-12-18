@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { buildWorkbenchPath, sanitizeWorkbenchSearch } from '../lib/routes';
+import { PageHeader } from './ui/PageHeader';
 import { AssetImpacts } from './AssetImpacts';
 import { RequestGenerationGuard, type ApiRequestOptions } from '../lib/apiClient';
 import { readBuildDiff, type BuildDiff, type BuildPage } from '../lib/buildsApi';
@@ -126,7 +127,7 @@ function Comparison({ projectId, jobId, canAlign, onUnauthorized }: Props & { jo
     return () => requests.abort();
   }, [projectId, query]);
 
-  if (!page) return <RequestStateView state={state} />;
+  if (!page) return <div className="space-y-4"><PageHeader title="快照差异" /><RequestStateView state={state} /></div>;
   const report = page.report;
   const job = query.jobId ? page.items.find(item => item.job_id === query.jobId) : page.items[0];
   const next = report?.next_cursor;
@@ -143,10 +144,9 @@ function Comparison({ projectId, jobId, canAlign, onUnauthorized }: Props & { jo
   }
   return (
     <section className="space-y-4 text-[13px] [overflow-wrap:anywhere]">
-      <header className="flex flex-wrap items-center justify-between gap-2">
-        <h2 className="text-[17px] font-semibold">快照差异</h2>
+      <PageHeader title="快照差异" actions={
         <button className={button} onClick={() => setQuery({ jobId, risk: '', cursors: [0] })}>刷新快照差异</button>
-      </header>
+      } />
       <section aria-label="当前生效发布影响" className={card}>
         <h3 className="font-semibold">当前生效发布影响</h3>
         <p>当前生效 B · {page.current?.b_version ?? '暂无快照'} · 发布号 {page.current?.release_id ?? '未发布'}</p>

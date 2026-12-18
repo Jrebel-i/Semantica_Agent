@@ -5,7 +5,6 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
-  Database,
   FileCode2,
   FolderTree,
   GitBranch,
@@ -24,6 +23,7 @@ import {
   type ZoneBTableDetailData,
 } from '../lib/warehouseApi';
 import { RequestStateView, type RequestViewState } from './RequestStateView';
+import { PageHeader } from './ui/PageHeader';
 import { ZoneBSamplePanel } from './ZoneBSamplePanel';
 import { ZoneBLineagePanel, type LineageControls } from './ZoneBLineagePanel';
 
@@ -353,19 +353,7 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
       data-testid="zone-b-warehouse-panel"
       className="min-w-0 space-y-4 [overflow-wrap:anywhere]"
     >
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <div className="flex items-center gap-2">
-            <Database className="h-4 w-4 text-[var(--accent)]" />
-            <h2 className="text-[16px] font-semibold">
-              数仓与血缘 · {project.name}
-            </h2>
-          </div>
-          <p className="mt-1 text-[12px] text-[var(--muted)]">
-            按 Catalog → Database → Table 查看字段和上下游。个人取样单独核验问数权限。
-          </p>
-        </div>
-
+      <PageHeader title="数仓与血缘" subtitle={`${project.name} · Catalog → Database → Table · 个人取样单独核验问数权限`} actions={
         <button
           type="button"
           data-testid="btn-refresh-zone-b"
@@ -375,7 +363,7 @@ function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelPr
           <RefreshCw className="h-3.5 w-3.5" />
           <span>刷新目录</span>
         </button>
-      </div>
+      } />
 
       <div className="flex flex-wrap items-center gap-2 border-y border-[var(--line)] py-2.5 text-[12px]">
         <div className="relative min-w-[220px] flex-1">
