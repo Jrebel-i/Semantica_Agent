@@ -120,6 +120,45 @@ def _read_for_answer(state, ctx, result, decision, trace, authorize):
     return ""
 
 
+_LIMITATION_PATTERNS = (
+    (
+        re.compile(
+            r"分母\s*(?:等于|为|=)\s*(?:零|0)\s*(?:时\s*)?"
+            r"(?:留空|为空|返回空|不返回数值|不返回|不计算|返回\s*(?:null|NULL))"
+        ),
+        "分母为零时不返回数值",
+    ),
+    (re.compile(r"分母\s*(?:等于|为|=)\s*(?:零|0)(?!\s*时)"), "分母为零"),
+    (re.compile(r"(?:暂不可取数|不可取数|不能取数)"), "暂不可取数"),
+    (re.compile(r"证据不足"), "证据不足"),
+    (re.compile(r"待绑定"), "待绑定"),
+    (re.compile(r"依赖失效"), "依赖失效"),
+    (re.compile(r"口径受损"), "口径受损"),
+)
+_UNRECOGNIZED_RESTRICTION = re.compile(
+    r"分母|不返回|不可|不能|不允许|仅允许|仅限|禁止|不得|暂不|受限|限制|约束|禁忌|留空|为空|返回空|填充|审批|保密|敏感"
+)
+
+
+def _extract_limitations(hit):
+    explicit = hit.get("limitations")
+    if isinstance(explicit, list):
+        return list(explicit)
+    desc = hit.get("description")
+    if not isinstance(desc, str):
+        return None
+    limitations = []
+    remaining = desc
+    for pattern, label in _LIMITATION_PATTERNS:
+        if pattern.search(remaining):
+            if label not in limitations:
+                limitations.append(label)
+            remaining = pattern.sub("", remaining)
+    if _UNRECOGNIZED_RESTRICTION.search(remaining):
+        return None
+    return limitations
+
+
 def citations(state, ctx, data):
     anchors = {
         (e["doc_id"], e["line_range"]): e["version_id"]
@@ -149,11 +188,16 @@ def citations(state, ctx, data):
             version_id=anchors[chunk["doc_id"], chunk["line_range"]],
         )
     for hit in data["c_zone_hits"]:
+        # Persist structured policy flags with the approved C-zone hit.
+        # If unrecognized restriction wording remains, set limitations=None so sharing fails closed.
+        limitations = _extract_limitations(hit)
         yield dict(
+            limitations=limitations,
             detail=hit.get("detail")
             or hit["display_name"] + " · " + hit["entity_kind"] + " · " + hit["entity_ref"],
             zone="C",
             ref=hit["entity_ref"],
+            display_name=hit["display_name"],
             excerpt=hit["description"],
             detail_refs=getattr(ctx, "detail_refs", {}).get((hit["entity_ref"], hit["anchor"]), []),
             source_path=hit["source_path"],
@@ -350,7 +394,7 @@ def produce(state, req, kind, trace=None):
                     if not length:
                         for hit in result["c_zone_hits"]:
                             emit("message.delta", delta=hit["description"])
-                    emit("run.completed")
+                    emit("run.completed", execution_restricted=True)
                     return
                 elif (
                     frame["type"] == "sql"
@@ -391,7 +435,7 @@ def produce(state, req, kind, trace=None):
                                     + " · "
                                     + "；".join(checked["errors"]),
                                 )
-                                emit("run.completed")
+                                emit("run.completed", execution_restricted=True)
                                 return
                             raise ValueError
                     with factory.begin() as db:
@@ -419,7 +463,8 @@ def produce(state, req, kind, trace=None):
                         run = authorized(db)
                         if card:
                             run.resolved_clarification = clarifications.selected(card)["title"]
-                        append(db, run, "run.completed")
+                        flags = {"execution_restricted": True} if decision.execution_notice else {}
+                        append(db, run, "run.completed", **flags)
                     return
                 else:
                     raise ValueError

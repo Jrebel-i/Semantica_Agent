@@ -1,9 +1,11 @@
+import {SessionRow} from './SessionRow';
 import { useLocation, useNavigationType } from 'react-router-dom';
 import { useUnsavedChanges } from './UnsavedChanges';
 import {useAttachments} from './useAttachments';
 import {useChatRuns} from './useChatRuns';
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import type { components } from '../api/schema.generated';
+import { chatShareId } from '../lib/routes';
 import { apiRequest, RequestGenerationGuard, type ApiRequestOptions } from '../lib/apiClient';
 
 type Schema = components['schemas'];
@@ -13,6 +15,8 @@ type Change = Schema['UpdateChatSession'];
 type Create = Schema['CreateChatSession'];
 type Props = {
   projectId: string | null;
+  projectName?: string;
+  writable: boolean;
   scope: string;
   shareId: string|null;
   listEnabled: boolean;
@@ -32,7 +36,7 @@ type WriteCheck = {
   verified: boolean;
 };
 
-function useSessions({projectId, scope, listEnabled, activeEnabled, onUnauthorized, shareId}: Props) {
+function useSessions({projectId, projectName, writable, scope, listEnabled, activeEnabled, onUnauthorized, shareId}: Props) {
   const location = useLocation();
   const navigationType = useNavigationType();
   const [writeCheck, setWriteCheck] = useState<WriteCheck | null>(null);
@@ -53,7 +57,21 @@ function useSessions({projectId, scope, listEnabled, activeEnabled, onUnauthoriz
   const [error, setError] = useState('');
   const [historyError, setHistoryError] = useState('');
   const listing = useRef(new RequestGenerationGuard());
+  const mutation = useRef(new RequestGenerationGuard());
+  const [rowTarget,setRowTarget] = useState<string|null>(null);
+  const rowPending = rowTarget!==null;
+  const [rowError,setRowError] = useState('');
+  const selected = useRef(current);
+  selected.current = current;
+  useLayoutEffect(()=>{
+    const guard = mutation.current;
+    return ()=>guard.abort();
+  },[listEnabled,projectId,writable]);
   const selection = useRef(new RequestGenerationGuard());
+  const reading = useRef<string|null>(null);
+  const deleted = useRef(new Set<string>());
+  // An interrupted revoke must not expose the cached address on the next dialog open.
+  const unverifiedShares = useRef(new Set<string>());
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const savedConfigs = useRef<Record<string, Pick<Draft, 'agent' | 'model' | 'level' | 'dialect'>>>({});
   const unresolvedWrite = useRef<WriteCheck | null>(null);
@@ -124,9 +142,10 @@ function useSessions({projectId, scope, listEnabled, activeEnabled, onUnauthoriz
     const returning = !wasActive.current;
     wasActive.current = activeEnabled;
     if (!activeEnabled || !projectId) {
+      reading.current = null;
       selection.current.abort();
       setPending(false);
-      resume.current = runs.busy || attachments.busy;
+      resume.current ||= runs.busy || attachments.busy;
       runs.pause();
       attachments.pause();
       return;
@@ -156,7 +175,7 @@ function useSessions({projectId, scope, listEnabled, activeEnabled, onUnauthoriz
     if (saved) void request('GET', saved);
   }, [activeEnabled, projectId, storageKey, location.key]);
 
-  function newSession(clearWrite = false) {
+  function newSession(clearWrite = false, keepRead = false) {
     if (clearWrite) {
       setWriteCheck(null);
       setError('');
@@ -164,15 +183,18 @@ function useSessions({projectId, scope, listEnabled, activeEnabled, onUnauthoriz
       setError('');
     }
     remember();
-    selection.current.abort();
+    if (!keepRead) {
+      reading.current = null;
+      selection.current.abort();
+      setPending(false);
+    }
     runs.load('',[]);
     attachments.clear();
     setCurrent(null);
-    setPending(false);
     setFilter({lifecycle:'active', search:'', page:1});
   }
 
-  function clearDeletedSession(sessionId: string) {
+  function forgetSession(sessionId: string) {
     runs.forget(sessionId);
     delete savedConfigs.current[sessionId];
     setDrafts(prev => {
@@ -180,7 +202,21 @@ function useSessions({projectId, scope, listEnabled, activeEnabled, onUnauthoriz
       delete copy[sessionId];
       return copy;
     });
-    newSession(true);
+  }
+
+  function clearDeletedSession(sessionId: string) {
+    deleted.current.add(sessionId);
+    if (reading.current===sessionId) {
+      reading.current = null;
+      selection.current.abort();
+      setPending(false);
+    }
+    forgetSession(sessionId);
+    if (selected.current?.session_id===sessionId) {
+      newSession(true,reading.current!==null);
+    } else {
+      try { if (sessionStorage.getItem(storageKey)===sessionId) remember(); } catch { /* optional storage */ }
+    }
   }
 
   async function reconcile(check: WriteCheck) {
@@ -220,15 +256,9 @@ function useSessions({projectId, scope, listEnabled, activeEnabled, onUnauthoriz
         message = `已回读会话「${row.title}」${row.lifecycle === 'active' ? '活跃' : '已归档'}，请核实操作结果。`;
       } else if (check.method === 'DELETE' && detail.httpStatus === 404 && detail.code === 'CHAT_SESSION_NOT_FOUND') {
         runningWrite.current = null;
-        if (current?.session_id === check.sessionId) {
-          clearDeletedSession(check.sessionId);
-        } else {
-          runs.forget(check.sessionId);
-          delete savedConfigs.current[check.sessionId];
-          setDrafts(prev => { const copy = { ...prev }; delete copy[check.sessionId]; return copy; });
-          setWriteCheck(null);
-          setPending(false);
-        }
+        clearDeletedSession(check.sessionId);
+        setWriteCheck(null);
+        setPending(false);
         setError('已回读核实，原会话已不存在，无需重复删除。' + requestId);
         return;
       } else {
@@ -244,7 +274,8 @@ function useSessions({projectId, scope, listEnabled, activeEnabled, onUnauthoriz
   }
 
   async function request(method: 'POST'|'GET'|'PATCH'|'DELETE', sessionId: string, body?: Create | Change) {
-    if (!projectId || !activeEnabled || runningWrite.current || (method !== 'GET' && writeCheck)) return false;
+    if (!projectId || !wasActive.current || deleted.current.has(sessionId) || (rowTarget===sessionId && method!=='GET') || runningWrite.current || (method !== 'GET' && writeCheck)) return false;
+    reading.current = method==='GET'?sessionId:null;
     if (method !== 'GET') runningWrite.current = { method, sessionId, requestId: null, verified: false };
     const {generation, signal} = selection.current.next();
     const path = sessionId ? root + '/' + encodeURIComponent(sessionId) + '?' + new URLSearchParams({project_id:projectId}) : root;
@@ -252,6 +283,11 @@ function useSessions({projectId, scope, listEnabled, activeEnabled, onUnauthoriz
     if (method !== 'GET' || !unresolvedWrite.current) setError('');
     const result = await apiRequest<Item>(path, {method, signal, body, cache:'no-store'});
     if (!selection.current.isCurrent(generation) || result.aborted) return false;
+    reading.current = null;
+    if (deleted.current.has(sessionId)) {
+      setPending(false);
+      return false;
+    }
     const row = result.data;
     const valid = result.ok && row?.session_id && row.project_id === projectId && (!sessionId || row.session_id === sessionId);
     if (!valid && method !== 'GET' && (result.httpStatus >= 500 || result.httpStatus === 408 || result.httpStatus < 300)) {
@@ -304,27 +340,82 @@ function useSessions({projectId, scope, listEnabled, activeEnabled, onUnauthoriz
     if (method !== 'GET' || row.lifecycle !== filter.lifecycle) setFilter({lifecycle:row.lifecycle, search:'', page:1});
     return row;
   }
-  async function revokeShare(shareId:string) {
-    if (!current || !projectId || pending) return;
-    const {signal} = selection.current.next();
-    setPending(true);
-    setError('');
-    const result = await apiRequest<Schema['ShareItem']>(sharePath(projectId,shareId),{
-      method:'DELETE',signal,cache:'no-store',onUnauthorized,
-    });
+  // Row actions have their own request lifetime. They never select the target or load its files.
+  async function mutateFor(sessionId:string, body?:Change) {
+    const target = current?.session_id===sessionId ? current : history?.items.find(r=>r.session_id===sessionId);
+    if (!sessionId || !listEnabled || !writable || !projectId || target?.project_id!==projectId ||
+        pending || rowPending || runningWrite.current || writeCheck || runs.blocked) return;
+    const {signal} = mutation.current.next();
+    setRowTarget(sessionId);
+    setRowError('');
+    const path = root+'/'+encodeURIComponent(sessionId)+'?'+new URLSearchParams({project_id:projectId});
+    const options = {signal,cache:'no-store' as const,onUnauthorized};
+    const result = await apiRequest<Item>(path,{...options,method:body?'PATCH':'DELETE',body});
     if (signal.aborted) return;
-    setPending(false);
-    if (result.ok && result.data?.project_id===projectId && result.data.share_id===shareId) {
-      setCurrent({...current,shares:current.shares?.filter(s=>s.share_id!==shareId)});
+    const matches = (row?:Item|null):row is Item => {
+      if (row?.project_id!==projectId || row.session_id!==sessionId) return false;
+      if (body?.share) {
+        if (row.lifecycle!=='active' || !Array.isArray(row.shares)) return false;
+        if (row.shares.some(s=>!s || s.project_id!==projectId || !s.share_id || chatShareId('?'+new URLSearchParams({share:s.share_id}))!==s.share_id || !Number.isFinite(Date.parse(s.expires_at)))) return false;
+      }
       return true;
-    } else {
-      if (result.httpStatus===403) runs.revoke();
-      setError('未能确认撤销，请重新打开会话核对。');
+    };
+    let row = result.ok && matches(result.data) ? result.data : null;
+    const uncertain = !row && (result.httpStatus<300 || result.httpStatus===408 || result.httpStatus>=500);
+    let forbidden = result.kind==='forbidden' || result.httpStatus===403 || result.httpStatus===401;
+    if (uncertain) {
+      const detail = await apiRequest<Item>(path,options);
+      if (signal.aborted) return;
+      forbidden ||= detail.kind==='forbidden' || detail.httpStatus===403 || detail.httpStatus===401;
+      if (body && detail.ok && matches(detail.data)) row = detail.data;
+      if (!body && detail.httpStatus===404 && detail.code==='CHAT_SESSION_NOT_FOUND') row = target;
     }
+    setRowTarget(null);
+    if (!row) {
+      if (forbidden) runs.revoke();
+      if (!body?.share) setRowError(uncertain?'无法核实变更，请重新读取列表。':'会话操作失败，请刷新后重试。');
+      return {row:null,applied:false,code:result.code,uncertain,forbidden};
+    }
+    const applied = body?.share ? !uncertain :
+      (!body || ((body.title==null || row.title===body.title) &&
+        (body.pinned==null || row.pinned===body.pinned) &&
+        (body.lifecycle==null || row.lifecycle===body.lifecycle)));
+    if (!applied && !body?.share) {
+      // Keep the row mounted so a rename can be retried with the original input.
+      setRowError('未确认变更，回读的会话与提交内容不一致，请核对后重试。');
+      return {row,applied,code:result.code,uncertain,forbidden:false};
+    }
+    if (!body) {
+      clearDeletedSession(sessionId);
+    } else if (selected.current?.session_id===sessionId) {
+      setCurrent({...row,runs:[]});
+      if (body.lifecycle) {
+        if (row.lifecycle==='archived') {
+          attachments.clear();
+          runs.settle();
+        }
+        if (wasActive.current && (!reading.current || reading.current===sessionId)) void request('GET',sessionId);
+        else resume.current=true;
+      }
+    } else if (body.lifecycle && wasActive.current && reading.current===sessionId) {
+      void request('GET',sessionId);
+    }
+    if (!body?.share) {
+      setRevision(n=>n+1);
+      if (uncertain) setRowError('已回读并确认变更。');
+    }
+    return {row,applied,code:result.code,uncertain,forbidden:false};
   }
 
-  return { shareId, remember, revokeShare, attachments, runs, onUnauthorized, current, draft, setDraft, history, filter, setFilter, historyError, pending, error,
-    retry: () => setRevision(n => n+1), writeCheck,
+  function syncShares(sessionId:string,shares:Schema['ShareItem'][]) {
+    setCurrent(prev=>prev?.session_id===sessionId && prev.project_id===projectId ? {...prev,shares} : prev);
+  }
+
+  return { projectName,writable, rowError,rowPending,rowTarget,syncShares,unverifiedShares,
+    changeFor:(sessionId:string,body:Change)=>mutateFor(sessionId,body),
+    removeFor:(sessionId:string)=>mutateFor(sessionId),
+    shareId, remember, attachments, runs, onUnauthorized, current, draft, setDraft, history, filter, setFilter, historyError, pending, error,
+    retry: () => {setRowError('');setRevision(n => n+1);}, writeCheck,
     verifyWrite: () => {
       if (!writeCheck) return;
       if (!writeCheck.verified) return void reconcile(writeCheck);
@@ -361,7 +452,7 @@ export function useChatSessions() {
 }
 
 export function SessionHistory({open}: {open: (id: string) => void}) {
-  const {history, historyError, filter, setFilter, retry, current, pending} = useChatSessions();
+  const {history, historyError, filter, setFilter, retry,rowError} = useChatSessions();
   return <div className="mt-2 space-y-2 text-[13px]">
     <div className="flex gap-1">
       {['active','archived'].map(value => <button key={value} type="button"
@@ -373,13 +464,11 @@ export function SessionHistory({open}: {open: (id: string) => void}) {
     <input type="search" maxLength={128} aria-label="搜索会话" placeholder="搜索会话" value={filter.search}
       className="w-full rounded-lg border border-[var(--line)] bg-[var(--sheet)] px-2 py-1.5"
       onChange={event=>setFilter({...filter,page:1,search:event.target.value})}/>
+    {rowError && <p role="alert">{rowError} <button onClick={retry}>刷新列表</button></p>}
     {historyError ? <p>{historyError} <button className="underline" onClick={retry}>重试列表</button></p>
       : !history ? <p>正在读取会话…</p> : !history.items.length ?
         <p className="px-2 text-[var(--muted)]">{filter.search ? '没有匹配的会话' : filter.lifecycle==='active' ? '暂无活跃会话' : '暂无归档会话'}</p>
-      : history.items.map(row => <button key={row.session_id} type="button" title={row.title}
-          aria-pressed={current?.session_id===row.session_id} disabled={pending}
-          className="block w-full truncate rounded-lg px-2 py-1.5 text-left hover:bg-[var(--hover)] aria-pressed:bg-[var(--tint)]"
-          onClick={()=>open(row.session_id)}>{row.title}</button>)}
+      : history.items.map(row => <SessionRow key={row.session_id} row={row} open={open}/>)}
     {history && (history.total_pages>1 || filter.page>1) && <div className="flex justify-between">
       <button disabled={filter.page===1} onClick={()=>setFilter({...filter,page:filter.page-1})}>上一页</button>
       <span>{filter.page} / {history.total_pages}</span>

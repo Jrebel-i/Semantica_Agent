@@ -49,6 +49,8 @@ from .models import (
     RunItem,
     SendMessage,
     ShareItem,
+    SharePreview,
+    SharePreviewInput,
     StopMessage,
     UpdateChatSession,
 )
@@ -87,17 +89,22 @@ def _reply(request: Request, data):
     )
 
 
+def _require_active_project(project: Project):
+    if project.status == "archived":
+        raise AppError(
+            status_code=409, code="PROJECT_ARCHIVED", message="已归档项目仅可查看历史会话"
+        )
+    if project.status != "active":
+        raise AppError(status_code=409, code="PROJECT_NOT_READY", message="项目尚未就绪")
+
+
 def _project(db: Session, actor: SessionData, pid: str, *, write=False):
     require_permission(actor, "ask:chat", project_id=pid)
     project = db.get(Project, pid, with_for_update=write)
     if project is None:
         raise AppError(status_code=404, code="PROJECT_NOT_FOUND", message="项目不存在")
-    if project.status == "archived" and write:
-        raise AppError(
-            status_code=409, code="PROJECT_ARCHIVED", message="已归档项目仅可查看历史会话"
-        )
-    if project.status not in ("active", "archived"):
-        raise AppError(status_code=409, code="PROJECT_NOT_READY", message="项目尚未就绪")
+    if write or project.status != "archived":
+        _require_active_project(project)
     return project
 
 
@@ -178,6 +185,7 @@ def create_chat_session(
         )
         _build(db, state.settings, payload.agent_runner)
         db.add(row)
+        db.flush()
         _audit(db, actor, request, "chat_created", row)
         return _reply(request, ChatSessionItem.model_validate(row))
 
@@ -216,7 +224,11 @@ def list_chat_sessions(
             query = query.where(ChatSession.title.ilike(f"%{literal}%", escape="/"))
         total = db.scalar(select(func.count()).select_from(query.subquery())) or 0
         rows = db.scalars(
-            query.order_by(ChatSession.updated_at.desc(), ChatSession.session_id.desc())
+            query.order_by(
+                ChatSession.pinned.desc(),
+                ChatSession.updated_at.desc(),
+                ChatSession.session_id.desc(),
+            )
             .offset((page - 1) * page_size)
             .limit(page_size)
         )
@@ -230,6 +242,19 @@ def list_chat_sessions(
                 total_pages=ceil(total / page_size),
             ),
         )
+
+
+@router.post("/{session_id}/share-preview")
+def preview_chat_share(
+    request: Request, session_id: str, payload: SharePreviewInput, project_id: str | None = None
+) -> ApiEnvelope[SharePreview]:
+    state = request.app.state
+    actor = _actor(request)
+    pid = resolve_project_scope(request, project_id)
+    with create_session_factory(state.engine)() as db:
+        row, project = _owned(db, actor, session_id, pid, write=False)
+        _require_active_project(project)
+        return _reply(request, shares.preview(db, row, payload.message_id, state.settings))
 
 
 @router.patch("/{session_id}")
@@ -253,8 +278,13 @@ def update_chat_session(
         row, project = _owned(db, actor, session_id, project_id, write=True)
         if len(payload.model_fields_set) != 1:
             raise AppError(status_code=422, code="VALIDATION_ERROR", message="请指定一项会话变更")
-        if payload.share:
-            shares.create(db, row, payload.share)
+        if payload.pinned is not None:
+            if row.lifecycle != "active":
+                raise AppError(status_code=409, code="CHAT_ARCHIVED", message="请先恢复会话")
+            row.pinned = payload.pinned
+            action = "chat_pinned" if row.pinned else "chat_unpinned"
+        elif payload.share:
+            shares.create(db, row, payload.share, state.settings)
             action = "chat_shared"
         elif payload.lifecycle:
             if payload.lifecycle == "archived":
@@ -278,7 +308,8 @@ def update_chat_session(
             action = "chat_configured"
         else:
             raise AppError(status_code=422, code="VALIDATION_ERROR", message="会话变更不能为空")
-        row.updated_at = _utc_now(None)
+        if payload.pinned is None:
+            row.updated_at = _utc_now(None)
         _audit(db, actor, request, action, row)
         result = ChatSessionItem.model_validate(row)
         result.shares = shares.owned(db, row)
@@ -616,6 +647,7 @@ def clone_share(
             **config,
         )
         db.add(row)
+        db.flush()
         _audit(db, actor, request, "chat_cloned", row)
         return _reply(request, ChatSessionItem.model_validate(row))
 

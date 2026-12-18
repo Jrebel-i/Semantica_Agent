@@ -14,6 +14,7 @@ import { compareBuildIdentity, type ReadinessData, type SystemResult, type Versi
 import { navigation, type Destination } from '../lib/workbenchNavigation';
 import { AccessibleModal } from './AccessibleModal';
 import { SessionHistory, useChatSessions } from './ChatSessions';
+import { ShareMessage } from './ChatShares';
 import { RequestStateView } from './RequestStateView';
 import { useTheme } from './ThemeProvider';
 import { WorkbenchTasks } from './WorkbenchTasks';
@@ -202,6 +203,7 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
           </button>
           <span className="workbench-crumb truncate text-sm text-[var(--muted)]" data-testid="header-session-pill">/　{crumb}</span>
         </div>
+        {route.view === 'ask' && canList && chat.current && <ShareMessage key={chat.current.session_id} />}
         <button data-testid="btn-version-status" aria-label="查看版本与就绪状态" onClick={() => setDialog('status')}><Activity size={17} /></button>
         <button aria-label="浅色" aria-pressed={theme === 'light'} onClick={() => setTheme('light')}><Sun size={17} /></button>
         <button aria-label="深色" aria-pressed={theme === 'dark'} onClick={() => setTheme('dark')}><Moon size={17} /></button>

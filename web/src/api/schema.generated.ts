@@ -966,6 +966,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/chat/sessions/{session_id}/share-preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Preview Chat Share */
+        post: operations["preview_chat_share_api_v1_chat_sessions__session_id__share_preview_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/chat/sessions/{session_id}/stop": {
         parameters: {
             query?: never;
@@ -4322,6 +4339,18 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[SharePreview] */
+        ApiEnvelope_SharePreview_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["SharePreview"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[SnapshotHistory] */
         ApiEnvelope_SnapshotHistory_: {
             /** Code */
@@ -5268,6 +5297,11 @@ export interface components {
             lifecycle: "active" | "archived";
             /** Model Id */
             model_id: string;
+            /**
+             * Pinned
+             * @default false
+             */
+            pinned: boolean;
             /** Project Id */
             project_id: string;
             /** Runs */
@@ -9622,8 +9656,6 @@ export interface components {
         };
         /** ShareInput */
         ShareInput: {
-            /** Answer Summary */
-            answer_summary: string;
             /**
              * Expires Days
              * @enum {integer}
@@ -9631,8 +9663,8 @@ export interface components {
             expires_days: 1 | 7 | 30;
             /** Message Id */
             message_id: string;
-            /** Question Summary */
-            question_summary: string;
+            /** Preview Digest */
+            preview_digest: string;
         };
         /** ShareItem */
         ShareItem: {
@@ -9656,6 +9688,22 @@ export interface components {
             release_id: string;
             /** Share Id */
             share_id: string;
+        };
+        /** SharePreview */
+        SharePreview: {
+            /** Answer Summary */
+            answer_summary: string;
+            /** Preview Digest */
+            preview_digest: string;
+            /** Question Summary */
+            question_summary: string;
+            /** Release Id */
+            release_id: string;
+        };
+        /** SharePreviewInput */
+        SharePreviewInput: {
+            /** Message Id */
+            message_id: string;
         };
         /** SharedSummary */
         SharedSummary: {
@@ -10257,6 +10305,8 @@ export interface components {
             configuration?: components["schemas"]["ChatConfiguration"] | null;
             /** Lifecycle */
             lifecycle?: ("active" | "archived") | null;
+            /** Pinned */
+            pinned?: boolean | null;
             share?: components["schemas"]["ShareInput"] | null;
             /** Title */
             title?: string | null;
@@ -14057,6 +14107,43 @@ export interface operations {
                 };
                 content: {
                     "text/event-stream": string;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    preview_chat_share_api_v1_chat_sessions__session_id__share_preview_post: {
+        parameters: {
+            query?: {
+                project_id?: string | null;
+            };
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SharePreviewInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_SharePreview_"];
                 };
             };
             /** @description Validation Error */

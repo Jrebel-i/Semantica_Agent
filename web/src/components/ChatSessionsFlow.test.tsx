@@ -1,5 +1,5 @@
 import {draftPng, pngItem} from './chatFixtures';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
@@ -864,33 +864,367 @@ const shared = {
 const sharedPath = '/api/v1/chat/shares/share-1';
 const completed = {...active,status:'completed',events:[...evidence,frame(5,'run.completed')]};
 
-it('requires handwritten summaries and preview before sharing a completed message',async ()=>{
+const previewData = {question_summary:shared.question_summary,answer_summary:shared.answer_summary,release_id:shared.release_id,preview_digest:'verified'};
+
+it('previews a server summary and submits only the bound turn, digest and expiry',async ()=>{
   const writes:unknown[] = [];
+  const previews:unknown[] = [];
   const user = start((url,method,body)=>{
     if (url.pathname===root) return ok(page);
+    if (url.pathname.endsWith('/share-preview')) {
+      previews.push([url.search,method,body]);
+      return ok(previewData);
+    }
     if (method==='PATCH') writes.push(body);
     return ok({...item,runs:[completed],shares:writes.length?[shared]:[]});
   });
   await user.click(await screen.findByRole('button',{name:'口径'}));
   await user.click(await screen.findByRole('button',{name:'分享本轮摘要'}));
-  const question = screen.getByLabelText('问题摘要');
-  const answer = screen.getByLabelText('回答摘要');
-  expect(question).toHaveValue('');
-  expect(answer).toHaveValue('');
-  expect(screen.getByRole('button',{name:'预览分享'})).toBeDisabled();
-  await user.type(question,shared.question_summary);
-  await user.type(answer,shared.answer_summary);
+  expect(screen.queryByLabelText('问题摘要')).toBeNull();
+  expect(screen.queryByLabelText('回答摘要')).toBeNull();
+  expect(await screen.findByLabelText('分享有效期')).toHaveValue('7');
+  expect(previews).toEqual([['?project_id=kb_gamma','POST',{message_id:'m1'}]]);
   await user.selectOptions(screen.getByLabelText('分享有效期'),'1');
-  await user.click(screen.getByRole('button',{name:'预览分享'}));
   expect(writes).toEqual([]);
   const preview = screen.getByRole('dialog');
   expect(preview).toHaveTextContent(shared.answer_summary);
   expect(preview).not.toHaveTextContent(active.content);
   expect(preview).not.toHaveTextContent('第十五行原文');
-  await user.click(screen.getByRole('button',{name:'确认分享'}));
-  expect(writes).toEqual([{share:{message_id:'m1',expires_days:1,question_summary:shared.question_summary,
-    answer_summary:shared.answer_summary}}]);
+  await user.click(screen.getByRole('button',{name:'生成并复制链接'}));
+  expect(writes).toEqual([{share:{message_id:'m1',expires_days:1,preview_digest:'verified'}}]);
+  expect(await screen.findByText('分享链接已复制')).toBeVisible();
+  expect(await navigator.clipboard.readText()).toBe(window.location.origin+'/p/kb_gamma?share=share-1');
   expect(await screen.findByRole('button',{name:'复制分享链接'})).toBeVisible();
+});
+
+it.each(['','/governance'])('pins another row without selecting it on %s',async route=>{
+  const other = {...item,session_id:'s2',title:'另一会话',pinned:false};
+  const writes:unknown[] = [];
+  let details = 0;
+  const user = start((url,method,body)=>{
+    if (url.pathname===root) return ok({...page,items:[item,other]});
+    if (method==='PATCH') {
+      writes.push([url.pathname,url.search,body]);
+      return ok(Object.assign(other,body));
+    }
+    details++;
+    return ok(item);
+  },undefined,true,route);
+  if (!route) {
+    await user.click(await screen.findByRole('button',{name:'口径'}));
+    await screen.findByRole('heading',{name:'口径'});
+    await user.type(screen.getByLabelText('问数草稿'),'保留草稿');
+  }
+  for (const label of ['置顶','取消置顶']) {
+    await user.click(await screen.findByRole('button',{name:'另一会话的会话操作'}));
+    await user.click(screen.getByRole('button',{name:label}));
+  }
+  expect(writes).toEqual([true,false].map(pinned=>[root+'/s2','?project_id=kb_gamma',{pinned}]));
+  expect(details).toBe(route?0:1);
+  if (!route) expect(screen.getByLabelText('问数草稿')).toHaveValue('保留草稿');
+});
+
+it('reads another session for sharing and archives it without interrupting my SSE',async ()=>{
+  const other = {...item,session_id:'s2',title:'另一会话'};
+  let archived = false;
+  const user = start((url,method)=>{
+    if (url.pathname===root) return ok({...page,items:archived?[item]:[item,other]});
+    if (url.pathname.endsWith('/events')) return stream([],true);
+    if (url.pathname===root+'/s2/share-preview') return ok(previewData);
+    if (url.pathname===root+'/s2') {
+      if (method==='PATCH') archived=true;
+      return ok({...other,lifecycle:archived?'archived':'active',runs:[{...completed,events:completed.events.map(frame=>({...frame,data:{...frame.data,session_id:'s2'}}))}]});
+    }
+    return ok({...item,runs:[active]});
+  });
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await screen.findByText('根据审定指标');
+  const signal = vi.mocked(fetch).mock.calls.find(([path])=>String(path).includes('/events?'))?.[1]?.signal;
+  await user.click(screen.getByRole('button',{name:'另一会话的会话操作'}));
+  await user.click(screen.getAllByRole('button',{name:'分享'})[0]);
+  await screen.findByText(shared.answer_summary);
+  await user.keyboard('{Escape}');
+  await user.click(screen.getByRole('button',{name:'另一会话的会话操作'}));
+  await user.click(screen.getAllByRole('button',{name:'归档'})[0]);
+  expect(archived).toBe(true);
+  expect(signal?.aborted).toBe(false);
+  expect(screen.getByRole('heading',{name:'口径'})).toBeVisible();
+  expect(vi.mocked(fetch).mock.calls.some(([path])=>String(path).includes('s2/attachments'))).toBe(false);
+});
+
+it.each(['s1','s2'])('cross-page deletion only cancels the matching late selection of %s',async saved=>{
+  const key='chat-selection:'+JSON.stringify(['u1','login','kb_gamma',true]);
+  sessionStorage.setItem(key,saved);
+  const other={...item,session_id:'s2',title:'保留会话'};
+  let finishDelete!:(response:Response)=>void;
+  let finishRead!:(response:Response)=>void;
+  const deletion=new Promise<Response>(resolve=>{finishDelete=resolve;});
+  const read=new Promise<Response>(resolve=>{finishRead=resolve;});
+  let deleted=false;
+  const user=start((url,method)=>{
+    if(url.pathname===root) return ok({...page,items:deleted?[other]:[item,other]});
+    if(method==='DELETE') return deletion;
+    return read;
+  },undefined,true,'/settings');
+  await user.click(await screen.findByRole('button',{name:'口径的会话操作'}));
+  await user.click(screen.getByText('删除'));
+  await user.click(screen.getByText('确认永久删除'));
+  await user.click(screen.getByRole('link',{name:'返回问数'}));
+  await screen.findByText('正在处理会话…');
+  deleted=true;
+  await act(async()=>finishDelete(ok(item)));
+  await act(async()=>finishRead(ok(saved==='s1'?{...item,runs:[completed]}:other)));
+  if(saved==='s1') {
+    expect(sessionStorage.getItem(key)).toBeNull();
+    expect(screen.getByLabelText('会话名称')).toBeVisible();
+    expect(screen.queryByText('根据审定指标')).toBeNull();
+    expect(vi.mocked(fetch).mock.calls.some(([url])=>String(url).includes('/s1/attachments'))).toBe(false);
+  } else {
+    expect(await screen.findByRole('heading',{name:'保留会话'})).toBeVisible();
+    expect(sessionStorage.getItem(key)).toBe('s2');
+  }
+});
+
+it.each([true,false])('cross-page archive reconciles a paused run when return happens first=%s',async returnFirst=>{
+  let finish!:(response:Response)=>void;
+  const patch=new Promise<Response>(resolve=>{finish=resolve;});
+  const archived={...item,lifecycle:'archived',runs:[]};
+  let done=false;
+  const user=start((url,method)=>{
+    if(url.pathname===root) return ok(page);
+    if(url.pathname.endsWith('/events')) return stream([],true);
+    if(method==='PATCH') return patch;
+    return ok(done?archived:{...item,runs:[active]});
+  });
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await screen.findByText('停止生成');
+  await user.click(screen.getByRole('link',{name:'问数设置'}));
+  await user.click(await screen.findByRole('button',{name:'口径的会话操作'}));
+  await user.click(screen.getByText('归档'));
+  const back=()=>user.click(screen.getByRole('link',{name:'返回问数'}));
+  if(returnFirst) {
+    await back();
+    await screen.findByText('停止生成');
+  }
+  done=true;
+  await act(async()=>finish(ok(archived)));
+  if(!returnFirst) await back();
+  await waitFor(()=>expect(screen.getByRole('button',{name:'恢复会话'})).toBeEnabled());
+  expect(screen.queryByText('停止生成')).toBeNull();
+});
+
+it.each(['置顶','取消置顶','归档'])('rejects unchanged row readback after an uncertain %s',async action=>{
+  const unchanged={...item,pinned:action==='取消置顶'};
+  let reads=0;
+  const user=start((url,method)=>{
+    if(url.pathname===root) return ok({...page,items:[unchanged]});
+    if(method==='PATCH') return new Response('',{status:408});
+    reads++;
+    return ok(unchanged);
+  },undefined,true,'/governance');
+  await user.click(await screen.findByRole('button',{name:'口径的会话操作'}));
+  await user.click(screen.getByRole('button',{name:action}));
+  expect(await screen.findByText(/未确认变更/)).toBeVisible();
+  expect(reads).toBe(1);
+  await user.click(screen.getByRole('button',{name:'口径的会话操作'}));
+  expect(screen.getByRole('button',{name:action})).toBeEnabled();
+});
+
+it('keeps an uncertain rename editable until readback confirms the requested title',async()=>{
+  let writes=0;
+  const user=start((url,method)=>{
+    if(url.pathname===root) return ok(page);
+    if(method==='PATCH') {writes++;return new Response('',{status:504});}
+    return ok(writes===1?item:{...item,title:'口径乙'});
+  });
+  await user.click(await screen.findByRole('button',{name:'口径的会话操作'}));
+  await user.click(screen.getByText('改名'));
+  await user.type(screen.getByLabelText('新名称'),'乙');
+  await user.click(screen.getByText('保存名称'));
+  expect(screen.getByLabelText('新名称')).toHaveValue('口径乙');
+  expect(within(screen.getByRole('dialog')).getByRole('alert')).toHaveTextContent('未确认');
+  await user.click(screen.getByText('保存名称'));
+  expect(screen.queryByLabelText('新名称')).toBeNull();
+  expect(writes).toBe(2);
+});
+
+it('shows desktop evidence alongside the chat, switching to a trapped drawer at 1120px',async ()=>{
+  vi.stubGlobal('innerWidth',1121);
+  const user = start(url=>ok(url.pathname===root?page:{...item,runs:[completed]}));
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  const trigger = await screen.findByRole('button',{name:/查看引用/});
+  await user.click(trigger);
+  expect(screen.getByRole('complementary',{name:'本轮引用'})).toHaveTextContent('release-old');
+  expect(screen.queryByRole('dialog')).toBeNull();
+  vi.stubGlobal('innerWidth',1120);
+  fireEvent(window,new Event('resize'));
+  expect(screen.getByRole('dialog')).toHaveTextContent('第十五行原文');
+  await user.tab({shift:true});
+  expect(screen.getByText('查看原文详情')).toHaveFocus();
+  await user.keyboard('{Escape}');
+  expect(trigger).toHaveFocus();
+});
+
+it('focuses desktop evidence, respects the top modal and restores focus on window Escape',async()=>{
+  vi.stubGlobal('innerWidth',1440);
+  const user=start(url=>ok(url.pathname===root?page:{...item,runs:[completed]}));
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  const trigger=await screen.findByRole('button',{name:/查看引用/});
+  await user.click(trigger);
+  const heading=screen.getByRole('heading',{name:'本轮引用'});
+  expect(heading).toHaveFocus();
+  await user.click(screen.getByRole('button',{name:'改名'}));
+  await user.keyboard('{Escape}');
+  expect(heading).toBeVisible();
+  await user.click(screen.getByLabelText('问数草稿'));
+  await user.keyboard('{Escape}');
+  expect(heading).not.toBeInTheDocument();
+  expect(trigger).toHaveFocus();
+});
+
+it('renders the historical citation display name alongside its immutable ref and location',async()=>{
+  const history={...completed,events:completed.events.map(e=>e.event!=='tool.result'?e:{...e,data:{...e.data,citations:[
+    {id:'ok',zone:'C',release_id:'release-old',ref:'metric:old',display_name:'历史指标名',excerpt:'旧定义',source_path:'old.yaml',anchor:'old'},
+    {id:'bad',zone:'C',release_id:'release-old',ref:'metric:bad',display_name:{},excerpt:'非法引用'},
+  ]}})};
+  const user=start(url=>ok(url.pathname===root?page:{...item,runs:[history]}));
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await screen.findByRole('button',{name:/查看引用/}));
+  const drawer=screen.getByRole('dialog');
+  for(const text of ['历史指标名','metric:old','old.yaml · old']) expect(drawer).toHaveTextContent(text);
+  expect(drawer).not.toHaveTextContent('非法引用');
+});
+
+it('defaults to the newest turn and discards its delayed preview after switching',async ()=>{
+  const latest = {...completed,message_id:'m2',run_id:'r2',events:completed.events.map(e=>({...e,data:{...e.data,message_id:'m2',run_id:'r2'}}))};
+  const seen:string[] = [];
+  let finish!:(response:Response)=>void;
+  const delayed = new Promise<Response>(resolve=>{finish=resolve;});
+  const user = start((url,_,body)=>{
+    if (url.pathname===root) return ok(page);
+    if (url.pathname.endsWith('/share-preview')) {
+      const mid = (body as {message_id:string}).message_id;
+      seen.push(mid);
+      return mid==='m2'?delayed:ok(previewData);
+    }
+    return ok({...item,runs:[completed,latest]});
+  });
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await screen.findByRole('button',{name:'分享'}));
+  expect(await screen.findByLabelText('选择分享轮次')).toHaveValue('m2');
+  expect(screen.queryByText('生成并复制链接')).toBeNull();
+  await user.selectOptions(screen.getByLabelText('选择分享轮次'),'m1');
+  await screen.findByText(shared.answer_summary);
+  await act(async()=>finish(ok({...previewData,answer_summary:'迟到的摘要'})));
+  expect(screen.queryByText('迟到的摘要')).toBeNull();
+  expect(seen).toEqual(['m2','m1']);
+  await user.keyboard('{Escape}');
+  await user.click(screen.getAllByText('分享本轮摘要')[0]);
+  expect(await screen.findByLabelText('选择分享轮次')).toHaveValue('m1');
+});
+
+it('renames, archives, restores and deletes an inactive row without replacing the open draft',async ()=>{
+  let other:typeof item|null = {...item,session_id:'s2',title:'另一会话'};
+  const user = start((url,method,body)=>{
+    if (url.pathname===root) return ok({...page,items:[item,other].filter(r=>r?.lifecycle===url.searchParams.get('lifecycle'))});
+    if (url.pathname===root+'/s1') return ok(item);
+    if (method==='DELETE') { const removed = other;other=null;return ok(removed); }
+    return ok(other={...other!,...body as object});
+  });
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await screen.findByRole('heading',{name:'口径'});
+  await user.type(screen.getByLabelText('问数草稿'),'继续编辑');
+  async function menu(name:string,action:string) {
+    await user.click(await screen.findByRole('button',{name:name+'的会话操作'}));
+    await user.click(within(screen.getByRole('group',{name:'会话操作'})).getByRole('button',{name:action}));
+  }
+  await menu('另一会话','改名');
+  await user.type(screen.getByLabelText('新名称'),'乙');
+  await user.click(screen.getByText('保存名称'));
+  await menu('另一会话乙','归档');
+  await user.click(screen.getByRole('button',{name:'已归档'}));
+  await menu('另一会话乙','恢复');
+  await user.click(screen.getByRole('button',{name:'活跃'}));
+  await menu('另一会话乙','删除');
+  expect(other).not.toBeNull();
+  await user.click(screen.getByText('确认永久删除'));
+  expect(other).toBeNull();
+  expect(screen.getByLabelText('问数草稿')).toHaveValue('继续编辑');
+});
+
+it('archives the selected row into read-only history and returns to new chat on deletion',async ()=>{
+  let current={...item};
+  let removed=false;
+  const user=start((url,method,body)=>{
+    if(url.pathname===root) return ok({...page,items:!removed && current.lifecycle===url.searchParams.get('lifecycle')?[current]:[]});
+    if(method==='PATCH') current={...current,...body as object};
+    if(method==='DELETE') removed=true;
+    return ok(current);
+  });
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await screen.findByRole('heading',{name:'口径'});
+  await user.click(screen.getByRole('button',{name:'口径的会话操作'}));
+  await user.click(within(screen.getByRole('group',{name:'会话操作'})).getByText('归档'));
+  expect(await screen.findByText(/已归档，只能查看/)).toBeVisible();
+  expect(screen.getByLabelText('问数草稿')).toBeDisabled();
+  await user.click(await screen.findByRole('button',{name:'口径的会话操作'}));
+  const menu = within(screen.getByRole('group',{name:'会话操作'}));
+  expect(menu.queryByText('分享')).toBeNull();
+  expect(menu.getByText('恢复')).toBeVisible();
+  await user.click(menu.getByText('删除'));
+  await user.click(screen.getByText('确认永久删除'));
+  expect(await screen.findByLabelText('会话名称')).toBeVisible();
+});
+
+it('keeps unsafe turns out of the share form and never substitutes private text',async ()=>{
+  const user=start((url,method)=>{
+    if (method==='POST') return new Response(JSON.stringify({code:'CHAT_SHARE_UNSAFE'}),{status:422});
+    return ok(url.pathname===root?page:{...item,runs:[completed]});
+  });
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await screen.findByRole('button',{name:'分享本轮摘要'}));
+  await screen.findByText(/本轮没有可安全分享/);
+  const modal=screen.getByRole('dialog');
+  expect(modal).not.toHaveTextContent(active.content);
+  expect(modal).not.toHaveTextContent('根据审定指标');
+  expect(within(modal).queryByRole('textbox')).toBeNull();
+  expect(within(modal).queryByText('生成并复制链接')).toBeNull();
+});
+
+it.each(['concurrent','uncertain','stale','clipboard'])('handles %s during link creation',async mode=>{
+  let previews = 0;
+  let writes = 0;
+  const user = start((url,method)=>{
+    if (url.pathname===root) return ok(page);
+    if (url.pathname.endsWith('/share-preview')) return ok({...previewData,preview_digest:String(++previews)});
+    if (method==='PATCH') {
+      writes++;
+      if (mode==='uncertain') return new Response('',{status:504});
+      if (mode==='stale') return new Response(JSON.stringify({code:'CHAT_SHARE_PREVIEW_STALE'}),{status:409});
+    }
+    return ok({...item,runs:[completed],shares:!writes?[]:mode==='concurrent'?[shared,{...shared,share_id:'other'}]:[shared]});
+  });
+  const copy = vi.spyOn(navigator.clipboard,'writeText').mockRejectedValue(new Error('denied'));
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await screen.findByRole('button',{name:'分享'}));
+  await user.click(await screen.findByRole('button',{name:'生成并复制链接'}));
+  if (mode==='stale') {
+    await screen.findByText(/预览已变化/);
+    expect(previews).toBe(2);
+  } else if (mode==='clipboard') {
+    await screen.findByText(/请手动复制/);
+    expect(screen.getByLabelText('分享链接')).toHaveFocus();
+  } else if (mode==='concurrent') {
+    expect(await screen.findAllByLabelText('分享链接')).toHaveLength(2);
+    expect(screen.getByText(/无法唯一确定/)).toBeVisible();
+  } else {
+    expect(await screen.findByText(/已回读链接/)).toBeVisible();
+    expect(screen.getByLabelText('分享链接')).toBeVisible();
+  }
+  expect(writes).toBe(1);
+  expect(copy).toHaveBeenCalledTimes(mode==='clipboard'?1:0);
+  expect(screen.queryByText(/已复制/)).toBeNull();
+  copy.mockRestore();
 });
 
 it('copies only a scoped workbench URL and revokes the selected share',async ()=>{
@@ -905,6 +1239,7 @@ it('copies only a scoped workbench URL and revokes the selected share',async ()=
     return ok({...item,shares:[shared,stale,{...shared,project_id:'dw_alpha',question_summary:'别的项目'}]});
   },undefined,true,'?project_id=dw_alpha&other=no');
   await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await screen.findByRole('button',{name:'管理链接'}));
   await user.click(await screen.findByRole('button',{name:'复制分享链接'}));
   expect(await navigator.clipboard.readText()).toBe(window.location.origin+'/p/kb_gamma?share=share-1');
   expect(screen.queryByText(/别的项目|已过期/)).toBeNull();
@@ -912,7 +1247,7 @@ it('copies only a scoped workbench URL and revokes the selected share',async ()=
   expect(deletes).toHaveLength(0);
   await user.click(screen.getByRole('button',{name:'确认撤销'}));
   expect(deletes.map(url=>url.pathname+url.search)).toEqual([sharedPath+'?project_id=kb_gamma']);
-  expect(screen.getByRole('button',{name:'改名'})).toHaveFocus();
+  expect(screen.getByRole('button',{name:'分享其他轮次'})).toHaveFocus();
   expect(screen.queryByRole('button',{name:'复制分享链接'})).toBeNull();
 });
 
@@ -1051,6 +1386,70 @@ it('bounds the display time during a stalled authorization refresh and ignores i
   }
 });
 
+it.each(['row','header'])('manages archived links without preview or creation from %s',async entry=>{
+  const archived={...item,lifecycle:'archived',shares:[shared]};
+  const methods:string[]=[];
+  const user=start((url,method)=>{
+    if(url.pathname===root) return ok({...page,items:url.searchParams.get('lifecycle')==='archived'?[archived]:[]});
+    methods.push(method);
+    return ok(method==='DELETE'?shared:archived);
+  });
+  await user.click(await screen.findByRole('button',{name:'已归档'}));
+  await user.click(await screen.findByRole('button',{name:entry==='row'?'口径的会话操作':'口径'}));
+  await user.click(await screen.findByRole('button',{name:'管理链接'}));
+  await user.click(await screen.findByText('复制分享链接'));
+  expect(await navigator.clipboard.readText()).toContain('?share=share-1');
+  expect(screen.queryByText('分享其他轮次')).toBeNull();
+  expect(screen.queryByText('生成并复制链接')).toBeNull();
+  await user.click(screen.getByText('撤销分享'));
+  await user.click(screen.getByText('确认撤销'));
+  expect(screen.queryByLabelText('分享链接')).toBeNull();
+  expect(methods).toEqual(['GET','DELETE']);
+});
+
+it.each(['lost','wrong-scope','offline','malformed','network'])('rechecks uncertain revocation and prevents stale copies on %s',async mode=>{
+  let reads=0;
+  const user=start((url,method)=>{
+    if(url.pathname===root) return ok(page);
+    if(method==='DELETE') {
+      if (mode==='malformed') return ok({...shared,share_id:'other'});
+      if (mode==='network') throw new Error('network');
+      return new Response('',{status:504});
+    }
+    reads++;
+    if(reads===1) return ok({...item,shares:[shared]});
+    if(reads===2 && mode==='wrong-scope') return ok({...item,session_id:'other',shares:[]});
+    if(reads===2 && ['offline','malformed','network'].includes(mode)) throw new Error('offline');
+    return ok({...item,shares:[]});
+  });
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await screen.findByRole('button',{name:'管理链接'}));
+  await user.click(await screen.findByText('撤销分享'));
+  await user.click(screen.getByText('确认撤销'));
+  if(mode!=='lost') {
+    expect(screen.getByText('复制分享链接')).toBeDisabled();
+    expect(screen.queryByLabelText('分享链接')).toBeNull();
+    await user.click(screen.getByText('重新核对链接'));
+  }
+  expect(await screen.findByText('暂无有效链接。')).toBeVisible();
+  expect(screen.queryByText('复制分享链接')).toBeNull();
+  expect(reads).toBe(mode==='lost'?2:3);
+});
+
+it('retries a failed turn preview in compose even with existing links',async()=>{
+  let previews=0;
+  const user=start(url=>{
+    if(url.pathname===root) return ok(page);
+    if(url.pathname.endsWith('/share-preview')) return ++previews===1?new Response('',{status:503}):ok(previewData);
+    return ok({...item,shares:[shared],runs:[completed]});
+  });
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(await screen.findByText('分享本轮摘要'));
+  await user.click(await screen.findByText('重新读取'));
+  expect(await screen.findByText('生成并复制链接')).toBeEnabled();
+  expect(previews).toBe(2);
+});
+
 it.each([200,404])('moves focus after confirmed revocation and reports uncertainty on HTTP %i',async status=>{
   const user = start((url,method)=>{
     if (method==='DELETE') return status===200?ok(shared):new Response('',{status});
@@ -1058,6 +1457,7 @@ it.each([200,404])('moves focus after confirmed revocation and reports uncertain
   });
   await user.click(await screen.findByRole('button',{name:'口径'}));
   await screen.findByRole('heading',{name:'口径'});
+  await user.click(await screen.findByRole('button',{name:'管理链接'}));
   await user.click(screen.getAllByRole('button',{name:'撤销分享'})[0]);
   await user.click(screen.getByRole('button',{name:'确认撤销'}));
   if (status===200) {
@@ -1625,4 +2025,135 @@ it('retains inactive session configuration draft protection when switching proje
   expect(await screen.findByText('有未保存的更改')).toBeVisible();
   await user.click(screen.getByRole('button',{name:'取消留在当前页'}));
   expect(screen.getByTestId('header-project-context')).toHaveTextContent('知识丙');
+});
+
+it('settles busy state when archive reconciliation GET fails so archived session stays restorable',async()=>{
+  let archived=false;
+  const user=start((url,method)=>{
+    if(url.pathname===root) return ok({items:[{...item,lifecycle:archived?'archived':'active'}],total:1,total_pages:1});
+    if(method==='PATCH'){ archived=true; return ok({...item,lifecycle:'archived'}); }
+    if(archived) return new Response('',{status:500});
+    if(url.pathname.endsWith('/events')) return new Promise<Response>(()=>{});
+    return ok({...item,runs:[active]});
+  });
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await screen.findByRole('button',{name:'停止生成'});
+  await user.click(screen.getByRole('button',{name:'口径的会话操作'}));
+  await user.click(within(screen.getByRole('group',{name:'会话操作'})).getByRole('button',{name:'归档'}));
+  const restore = await screen.findByRole('button',{name:'恢复会话'});
+  expect(restore).toBeEnabled();
+});
+
+it('blocks duplicate share creation across dialog reopen after uncertain failure until readback succeeds',async()=>{
+  let reads=0;
+  let patches=0;
+  const user=start((url,method)=>{
+    if(url.pathname===root) return ok(page);
+    if(url.pathname.endsWith('/share-preview')) return ok(previewData);
+    if(method==='PATCH'){ patches++; return new Response('',{status:504}); }
+    reads++;
+    if(reads===1) return ok({...item,runs:[completed]});
+    if(reads===2) return new Response('',{status:503});
+    return ok({...item,runs:[completed],shares:[shared]});
+  });
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  const header = document.querySelector('header')!;
+  await user.click(within(header).getByRole('button',{name:'分享'}));
+  await user.click(await screen.findByRole('button',{name:'生成并复制链接'}));
+  expect(await screen.findByText(/无法核实生成结果/)).toBeVisible();
+  expect(patches).toBe(1);
+  // Close and reopen: must force scoped readback rather than allowing duplicate creation.
+  await user.keyboard('{Escape}');
+  await user.click(within(header).getByRole('button',{name:'分享'}));
+  expect(await screen.findByLabelText('分享链接')).toBeVisible();
+  expect(reads).toBe(3);
+  expect(patches).toBe(1);
+});
+
+it.each(['resolve','reject'] as const)('preserves delayed clipboard %s feedback after switching to manage view',async outcome=>{
+  let settle!:()=>void;
+  let fail!:(err:Error)=>void;
+  const writeSpy = vi.spyOn(navigator.clipboard,'writeText').mockImplementation(()=>new Promise<void>((res,rej)=>{
+    settle=()=>res(); fail=rej;
+  }));
+  try {
+    const user=start((url,method)=>{
+      if(url.pathname===root) return ok(page);
+      if(url.pathname.endsWith('/share-preview')) return ok(previewData);
+      if(method==='PATCH') return ok({...item,shares:[shared]});
+      return ok({...item,runs:[completed]});
+    });
+    await user.click(await screen.findByRole('button',{name:'口径'}));
+    await user.click(within(document.querySelector('header')!).getByRole('button',{name:'分享'}));
+    await user.click(await screen.findByRole('button',{name:'生成并复制链接'}));
+    await screen.findByLabelText('分享链接');
+    if(outcome==='resolve') {
+      await act(async ()=>{ settle(); });
+      expect(await screen.findByText('分享链接已复制')).toBeVisible();
+    } else {
+      await act(async ()=>{ fail(new Error('denied')); });
+      expect(await screen.findByText(/复制失败/)).toBeVisible();
+      expect(screen.getByLabelText('分享链接')).toHaveFocus();
+    }
+  } finally {
+    writeSpy.mockRestore();
+  }
+});
+
+it('clears cached share links immediately when revocation readback is forbidden',async()=>{
+  let reads=0;
+  const user=start((url,method)=>{
+    if(url.pathname===root) return ok(page);
+    if(method==='DELETE') return new Response('',{status:504});
+    reads++;
+    if(reads===1) return ok({...item,shares:[shared,{...shared,share_id:'share-2'}]});
+    return new Response(JSON.stringify({code:'FORBIDDEN',message:'无权访问'}),{status:403,headers:{'Content-Type':'application/json'}});
+  });
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  await user.click(within(document.querySelector('header')!).getByRole('button',{name:'管理链接'}));
+  await user.click(screen.getAllByRole('button',{name:'撤销分享'})[0]);
+  await user.click(screen.getByRole('button',{name:'确认撤销'}));
+  await waitFor(()=>{
+    expect(screen.queryByLabelText('分享链接')).toBeNull();
+    expect(screen.queryByRole('button',{name:'复制分享链接'})).toBeNull();
+    expect(screen.queryByText(shared.answer_summary)).toBeNull();
+  });
+});
+
+it('retains duplicate protection when uncertain creation readback omits shares and clears sidebar dialog on forbidden creation',async()=>{
+  let reads=0;
+  let mode:'incomplete'|'forbidden'='incomplete';
+  const user=start((url,method)=>{
+    if(url.pathname===root) return ok(page);
+    if(url.pathname.endsWith('/share-preview')) return ok(previewData);
+    if(method==='PATCH') return new Response('',{status:504});
+    reads++;
+    if(reads===1) return ok({...item,runs:[completed],shares:[shared]});
+    if(mode==='incomplete' && reads===2) {
+      const {shares:_omitted,...withoutShares} = item as typeof item & {shares?:unknown};
+      void _omitted;
+      return ok({...withoutShares,runs:[completed]});
+    }
+    if(mode==='forbidden') return new Response(JSON.stringify({code:'FORBIDDEN',message:'无权'}),{status:403,headers:{'Content-Type':'application/json'}});
+    return ok({...item,runs:[completed],shares:[shared]});
+  });
+  await user.click(await screen.findByRole('button',{name:'口径的会话操作'}));
+  await user.click(within(screen.getByRole('group',{name:'会话操作'})).getByRole('button',{name:'分享'}));
+  await user.click(await screen.findByRole('button',{name:'分享其他轮次'}));
+  await user.click(await screen.findByRole('button',{name:'生成并复制链接'}));
+  expect(await screen.findByText(/无法核实生成结果/)).toBeVisible();
+  // Reopen: readback without shares must NOT have cleared unverifiedShares -> forces read #3.
+  await user.keyboard('{Escape}');
+  await user.click(screen.getByRole('button',{name:'口径的会话操作'}));
+  await user.click(within(screen.getByRole('group',{name:'会话操作'})).getByRole('button',{name:'分享'}));
+  expect(await screen.findByLabelText('分享链接')).toBeVisible();
+  expect(reads).toBe(3);
+
+  // Forbidden creation reconciliation must immediately clear cached links in sidebar-mounted dialog.
+  mode='forbidden';
+  await user.click(screen.getByRole('button',{name:'分享其他轮次'}));
+  await user.click(await screen.findByRole('button',{name:'生成并复制链接'}));
+  expect(await screen.findByText('无权访问该会话的分享链接。')).toBeVisible();
+  expect(screen.queryByLabelText('分享链接')).toBeNull();
+  expect(screen.queryByText(shared.answer_summary)).toBeNull();
 });

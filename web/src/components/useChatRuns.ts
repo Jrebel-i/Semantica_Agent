@@ -268,6 +268,13 @@ export function useChatRuns(projectId:string|null, onUnauthorized:ApiRequestOpti
 
   const forget = (id:string)=>unacknowledged.current.delete(id);
   const pendingQuestion = (id:string)=>unacknowledged.current.get(id)?.question;
+  function settle() {
+    guard.current.abort();
+    setBusy(false);
+    setStopping(false);
+    setTurns(prev => prev.map(t => (t.status==='running' || isPaused(t))
+      ? {...t, status:'cancelled', awaitingClarification:false} : t));
+  }
   const active = turns.find(t=>t.status==='running' || isPaused(t));
-  return {pause: () => guard.current.abort(), turns,clarify,clarifying:busy && !!active && isPaused(active),skillRevision,load,send,retry,forget,pendingQuestion,stop,revoke,blocked,busy:blocked || busy || !!active,problem,active,stopping};
+  return {pause: () => guard.current.abort(), settle, turns,clarify,clarifying:busy && !!active && isPaused(active),skillRevision,load,send,retry,forget,pendingQuestion,stop,revoke,blocked,busy:blocked || busy || !!active,problem,active,stopping};
 }

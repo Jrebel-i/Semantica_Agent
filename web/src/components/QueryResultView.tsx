@@ -139,6 +139,8 @@ function Result({row,data,projectId,archived,invalidate,children}:Props & {child
       <button className={control} aria-pressed={!chart} onClick={()=>setChart(false)}>数据表</button>
       <button className={control} aria-pressed={chart} disabled={!numeric.length} onClick={()=>setChart(true)}>预览图</button>
     </div>
+    {row.row_count!==null && data.preview.length<row.row_count && <p>仅展示部分结果，完整数据请查看下载文件。</p>}
+    {!!numeric.length && <p className="text-xs text-[var(--muted)]">数值按原单位展示。列名未标注单位时，请核对指标定义。</p>}
     {chart && numeric.length?<PreviewChart data={data} numeric={numeric}/>:<PreviewTable data={data}/>}
     {!row.row_count?<p>没有匹配行，已保留列名。</p>:!numeric.length && <p>预览中没有可绘图的数值列。</p>}
     <p className="text-xs text-[var(--muted)]">执行 {id} · 完整文件于 {new Date(end).toLocaleString()} 到期</p>

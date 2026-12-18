@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
-from sqlalchemy import JSON, DateTime, ForeignKey, Index, String, UniqueConstraint
+from sqlalchemy import JSON, DateTime, ForeignKey, Index, String, UniqueConstraint, false
 from sqlalchemy.orm import Mapped, mapped_column
 
 from semantica_agent.db.base import Base
@@ -22,6 +22,7 @@ class ChatSession(Base):
             "owner_user_id",
             "project_id",
             "lifecycle",
+            "pinned",
             "updated_at",
             "session_id",
         ),
@@ -36,6 +37,7 @@ class ChatSession(Base):
     dialect: Mapped[str | None] = mapped_column(String(16))
     thinking_level: Mapped[str | None] = mapped_column(String(32))
     shared_summary: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    pinned: Mapped[bool] = mapped_column(default=False, server_default=false())
     lifecycle: Mapped[str] = mapped_column(String(16))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
@@ -82,18 +84,32 @@ class RunItem(BaseModel):
     events: list[RunEvent]
 
 
-class ShareInput(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+class SharePreviewInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
     message_id: str = Field(min_length=1, max_length=32)
-    question_summary: str = Field(min_length=1, max_length=160)
-    answer_summary: str = Field(min_length=1, max_length=400)
+
+
+class ShareInput(SharePreviewInput):
+    preview_digest: str
     expires_days: Literal[1, 7, 30]
+
+    @field_validator("expires_days", mode="before")
+    @classmethod
+    def whole_days(cls, value):
+        # Literal[1] alone accepts true and 1.0 through Python equality.
+        if type(value) is not int:
+            raise ValueError("请选择整数天数")
+        return value
 
 
 class SharedSummary(BaseModel):
     question_summary: str
     answer_summary: str
     release_id: str
+
+
+class SharePreview(SharedSummary):
+    preview_digest: str
 
 
 class ShareItem(SharedSummary):
@@ -104,6 +120,7 @@ class ShareItem(SharedSummary):
 
 
 class ChatSessionItem(CreateChatSession):
+    pinned: bool = False
     shared_summary: SharedSummary | None = None
     shares: list[ShareItem] = Field(default_factory=list)
     model_config = ConfigDict(from_attributes=True)
@@ -120,6 +137,7 @@ class ChatSessionItem(CreateChatSession):
 
 class UpdateChatSession(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    pinned: bool | None = Field(default=None, strict=True)
     title: Title | None = None
     lifecycle: Lifecycle | None = None
     configuration: ChatConfiguration | None = None

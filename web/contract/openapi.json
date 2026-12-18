@@ -4527,6 +4527,50 @@
         "title": "ApiEnvelope[ShareItem]",
         "type": "object"
       },
+      "ApiEnvelope_SharePreview_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SharePreview"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[SharePreview]",
+        "type": "object"
+      },
       "ApiEnvelope_SnapshotHistory_": {
         "properties": {
           "code": {
@@ -7603,6 +7647,11 @@
             "minLength": 1,
             "title": "Model Id",
             "type": "string"
+          },
+          "pinned": {
+            "default": false,
+            "title": "Pinned",
+            "type": "boolean"
           },
           "project_id": {
             "maxLength": 48,
@@ -19534,12 +19583,6 @@
       "ShareInput": {
         "additionalProperties": false,
         "properties": {
-          "answer_summary": {
-            "maxLength": 400,
-            "minLength": 1,
-            "title": "Answer Summary",
-            "type": "string"
-          },
           "expires_days": {
             "enum": [
               1,
@@ -19555,17 +19598,14 @@
             "title": "Message Id",
             "type": "string"
           },
-          "question_summary": {
-            "maxLength": 160,
-            "minLength": 1,
-            "title": "Question Summary",
+          "preview_digest": {
+            "title": "Preview Digest",
             "type": "string"
           }
         },
         "required": [
           "message_id",
-          "question_summary",
-          "answer_summary",
+          "preview_digest",
           "expires_days"
         ],
         "title": "ShareInput",
@@ -19614,6 +19654,50 @@
           "expires_at"
         ],
         "title": "ShareItem",
+        "type": "object"
+      },
+      "SharePreview": {
+        "properties": {
+          "answer_summary": {
+            "title": "Answer Summary",
+            "type": "string"
+          },
+          "preview_digest": {
+            "title": "Preview Digest",
+            "type": "string"
+          },
+          "question_summary": {
+            "title": "Question Summary",
+            "type": "string"
+          },
+          "release_id": {
+            "title": "Release Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "question_summary",
+          "answer_summary",
+          "release_id",
+          "preview_digest"
+        ],
+        "title": "SharePreview",
+        "type": "object"
+      },
+      "SharePreviewInput": {
+        "additionalProperties": false,
+        "properties": {
+          "message_id": {
+            "maxLength": 32,
+            "minLength": 1,
+            "title": "Message Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "message_id"
+        ],
+        "title": "SharePreviewInput",
         "type": "object"
       },
       "SharedSummary": {
@@ -21306,6 +21390,17 @@
               }
             ],
             "title": "Lifecycle"
+          },
+          "pinned": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pinned"
           },
           "share": {
             "anyOf": [
@@ -29457,6 +29552,74 @@
           }
         },
         "summary": "Replay",
+        "tags": [
+          "chat"
+        ]
+      }
+    },
+    "/api/v1/chat/sessions/{session_id}/share-preview": {
+      "post": {
+        "operationId": "preview_chat_share_api_v1_chat_sessions__session_id__share_preview_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SharePreviewInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_SharePreview_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Preview Chat Share",
         "tags": [
           "chat"
         ]

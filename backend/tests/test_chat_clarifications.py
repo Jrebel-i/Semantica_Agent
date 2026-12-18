@@ -119,6 +119,7 @@ def test_published_choices_limit_sql_and_quarantine_wins(warehouse):
     from native_query_helpers import GMV, OTHER, QUESTION, ambiguous, chat_path, sql
     from test_build_diff import _next
 
+    from semantica_agent.modules.chat.models import ChatEvent
     from semantica_agent.modules.query.plans import QueryPlan
 
     client, gateway, factory, _ = warehouse
@@ -177,14 +178,39 @@ def test_published_choices_limit_sql_and_quarantine_wins(warehouse):
     with factory() as db:
         plans = db.scalars(select(QueryPlan)).all()
         assert len(plans) == 2 and plans[0].selected_refs != plans[1].selected_refs
+    # The same two candidates are visible before selection. Only the second carries a limit.
+    with factory.begin() as db:
+        for event in db.scalars(select(ChatEvent).where(ChatEvent.event == "tool.result")):
+            event.payload = dict(
+                event.payload,
+                citations=[
+                    dict(c, limitations=["分母为零"]) if c["ref"] == OTHER else c
+                    for c in event.payload.get("citations", [])
+                ],
+            )
     rows = data(client.get(path))["runs"]
     assert (
         "出票" in rows[0]["resolved_clarification"] and "主飞" in rows[1]["resolved_clarification"]
     )
+    previews = []
+    for row, label in zip(rows, ("出票", "主飞"), strict=True):
+        preview = data(client.post(path + "/share-preview", json={"message_id": row["message_id"]}))
+        assert label in preview["answer_summary"] and "SELECT" not in preview["answer_summary"]
+        assert ("分母为零" in preview["answer_summary"]) == (label == "主飞")
+        previews.append(
+            dict(
+                message_id=row["message_id"],
+                preview_digest=preview["preview_digest"],
+                expires_days=7,
+            )
+        )
     next(row for row in gateway.tables_rows if row["column_name"] == "paid_cny")["column_name"] = (
         "refund_new"
     )
     _next(warehouse)
+    stale = client.patch(path, json={"share": previews[0]})
+    assert stale.status_code == 409 and stale.json()["code"] == "CHAT_SHARE_PREVIEW_STALE"
+    assert not data(client.get(path))["shares"]
     response = client.post(
         path + "/messages",
         json=dict(BODY, client_request_id="isolation", content=QUESTION, dialect="Doris"),

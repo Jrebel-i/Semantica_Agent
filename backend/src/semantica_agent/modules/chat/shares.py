@@ -1,7 +1,6 @@
 """Only a deliberate, separate summary is shared. No projection of private event bodies."""
 
-import re
-import unicodedata
+import hmac
 from datetime import datetime, timedelta
 from typing import Literal
 from uuid import uuid4
@@ -11,12 +10,12 @@ from sqlalchemy.orm import Mapped, load_only, mapped_column
 
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.base import Base
-from semantica_agent.modules.documents.parser import ParsedLine, scan_sensitive_content
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import _as_utc, _utc_now, resolve_job_actor
 from semantica_agent.modules.projects.models import Project
 
-from .models import ChatEvent, ChatRun, ChatSession, SharedSummary, ShareItem
+from . import share_preview
+from .models import ChatRun, ChatSession, SharedSummary, ShareItem
 
 
 class ChatShare(Base):
@@ -35,59 +34,49 @@ def unavailable():
     return AppError(status_code=404, code="CHAT_SHARE_UNAVAILABLE", message="分享不存在或已失效")
 
 
-def _safe(value, originals):
-    text = unicodedata.normalize("NFKC", value)
-    if (
-        not text.isprintable()
-        or text in originals
-        or text.count(":") >= 2
-        or re.search(r"(姓名|工号|客户编号|身份证|手机号|账号)\s*:", text)
-        or scan_sensitive_content([ParsedLine(1, text, "summary")])
-        or re.search(r"[^,]+,[^,]+,\s*\d", text)
-        or re.search(
-            r"(?i)https?:|www\.|[\\/@`|=<>\[\]{}]|[a-z0-9_-]{20,}|\d{7,}|"
-            r"bearer\s|sk-|token|secret|密钥|口令|密码|凭据|"
-            r"(?<![a-z])(?:select|insert|update|delete|drop|alter|create|merge|truncate)(?![a-z])|"
-            r"\.(?:csv|png|md|txt|xlsx|zip|parquet|pdf|json)(?![a-z])",
-            text,
-        )
-    ):
-        raise AppError(
-            status_code=422,
-            code="CHAT_SHARE_UNSAFE",
-            message="请改写为简短摘要，去除链接、明细、SQL 和敏感信息",
-        )
-    return value
-
-
-def create(db, chat, payload):
-    source = db.execute(
-        select(ChatRun.run_id, ChatRun.content).where(
-            ChatRun.message_id == payload.message_id,
+def _source(db, chat, message_id):
+    source = db.scalar(
+        select(ChatRun).where(
+            ChatRun.message_id == message_id,
             ChatRun.session_id == chat.session_id,
             ChatRun.user_id == chat.owner_user_id,
             ChatRun.project_id == chat.project_id,
             ChatRun.status == "completed",
             ChatRun.is_evaluation.is_(False),
         )
-    ).first()
+    )
     if not source or chat.lifecycle != "active":
         raise unavailable()
-    run_id, question = source
-    deltas = db.scalars(
-        select(ChatEvent.payload)
-        .where(ChatEvent.run_id == run_id, ChatEvent.event == "message.delta")
-        .order_by(ChatEvent.seq)
-    )
-    answer = "".join(part["delta"] for part in deltas)
-    originals = {unicodedata.normalize("NFKC", raw.strip()) for raw in (question, answer)}
+    return source
+
+
+def preview(db, chat, message_id, settings):
+    return share_preview.generate(db, _source(db, chat, message_id), settings)
+
+
+def create(db, chat, payload, settings):
+    run = _source(db, chat, payload.message_id)
+    try:
+        item = share_preview.generate(db, run, settings)
+    except AppError as error:
+        if error.code != "CHAT_SHARE_UNSAFE":
+            raise
+        item = None
+    if not item or not hmac.compare_digest(
+        item.preview_digest.encode(), payload.preview_digest.encode()
+    ):
+        raise AppError(
+            status_code=409,
+            code="CHAT_SHARE_PREVIEW_STALE",
+            message="分享内容已变化，请重新核对预览",
+        )
     now = _utc_now()
     db.add(
         ChatShare(
             share_id=uuid4().hex,
-            run_id=run_id,
-            question_summary=_safe(payload.question_summary, originals),
-            answer_summary=_safe(payload.answer_summary, originals),
+            run_id=run.run_id,
+            question_summary=item.question_summary,
+            answer_summary=item.answer_summary,
             created_at=now,
             expires_at=now + timedelta(days=payload.expires_days),
         )

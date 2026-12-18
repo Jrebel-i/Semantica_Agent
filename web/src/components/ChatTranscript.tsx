@@ -4,7 +4,7 @@ import {ClarificationCard} from './ClarificationCard';
 import {TicketVote} from './TicketVote';
 import {ChatCorrection} from './ChatCorrection';
 import {ShareMessage} from './ChatShares';
-import { useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { Turn } from '../lib/chatRun';
 import { AccessibleModal } from './AccessibleModal';
 
@@ -16,13 +16,12 @@ const failures = new Map([
   ['RUN_INTERRUPTED','本轮已中断，请重新提问。'],
 ]);
 
-type QueryAccess={warehouse:boolean; readOnly:boolean; bound:boolean; archived:boolean};
+type QueryAccess={showEvidence:(id:string,trigger:HTMLButtonElement)=>void; warehouse:boolean; readOnly:boolean; bound:boolean; archived:boolean};
 export function ChatTranscript({turns,...access}: {turns: Turn[]} & QueryAccess) {
   return turns.map(turn=><ChatTurn key={turn.run_id} turn={turn} {...access} />);
 }
 
-function ChatTurn({turn,warehouse,readOnly,bound,archived}: {turn:Turn} & QueryAccess) {
-  const [open,setOpen] = useState(false);
+function ChatTurn({turn,warehouse,readOnly,bound,archived,showEvidence}: {turn:Turn} & QueryAccess) {
   return <article className="space-y-3 border-t border-[var(--line)] pt-4 [overflow-wrap:anywhere]">
     <p className="ml-auto w-fit max-w-[90%] whitespace-pre-wrap rounded-2xl bg-[var(--tint)] px-4 py-2 text-[15px]">{turn.content}</p>
     <ClarificationCard turn={turn}/>
@@ -47,16 +46,42 @@ function ChatTurn({turn,warehouse,readOnly,bound,archived}: {turn:Turn} & QueryA
     {turn.status==='running' && <p role="status">正在生成…</p>}
     {turn.status==='failed' && <p role="alert">{failures.get(turn.code ?? '') ?? '本轮生成失败，请稍后重试。'}</p>}
     {turn.status==='cancelled' && <p role="status">已停止生成</p>}
-    {!!turn.citations.length && <button type="button" className="font-medium text-[var(--accent)] underline" onClick={()=>setOpen(true)}>
+    {(!!turn.citations.length || turn.status==='completed') && <button type="button" title="查看依据" className="font-medium text-[var(--accent)] underline" onClick={e=>showEvidence(turn.run_id,e.currentTarget)}>
       查看引用（{turn.citations.length}）
     </button>}
-    {turn.status==='completed' && <TicketVote turn={turn}/>}
-    {turn.status==='completed' && <ChatCorrection turn={turn}/>}
-    {turn.status==='completed' && <ShareMessage messageId={turn.message_id} release={turn.release}/>}
-    <AccessibleModal open={open} title="本轮引用" onClose={()=>setOpen(false)} maxWidthClass="ml-auto max-w-lg">
+    {turn.status==='completed' && !archived && <TicketVote turn={turn}/>}
+    {turn.status==='completed' && !archived && <ChatCorrection turn={turn}/>}
+    {!readOnly && turn.status==='completed' && !turn.is_evaluation && turn.release && turn.sql?.original?.request_type!=='physical_check' && !turn.content.trim().startsWith('独立物理核查') && <ShareMessage messageId={turn.message_id}/>}
+  </article>;
+}
+
+export function EvidenceDrawer({turn,close}:{turn:Turn;close:()=>void}) {
+  const [overlay,setOverlay] = useState(()=>window.innerWidth<=1120);
+  useEffect(()=>{
+    const resize = ()=>setOverlay(window.innerWidth<=1120);
+    window.addEventListener('resize',resize);
+    return ()=>window.removeEventListener('resize',resize);
+  },[]);
+  const heading = useRef<HTMLHeadingElement>(null);
+  useLayoutEffect(()=>{
+    if (!overlay) heading.current?.focus({preventScroll:true});
+  },[overlay,turn.run_id]);
+  useEffect(()=>{
+    if (overlay) return;
+    function dismiss(event:KeyboardEvent) {
+      if (event.key!=='Escape' || event.defaultPrevented || document.querySelector('[aria-modal="true"]')) return;
+      event.preventDefault();
+      close();
+    }
+    window.addEventListener('keydown',dismiss);
+    return ()=>window.removeEventListener('keydown',dismiss);
+  },[overlay,close]);
+  const content = <div className="text-sm leading-6 [overflow-wrap:anywhere]">
       <p className="font-medium">{turn.content}</p>
-      <p className="mt-1 text-[var(--muted)]">发布版本 {turn.release}</p>
+      <p className="mt-1 text-[var(--muted)]">发布版本 {turn.release ?? '不可用'}</p>
+      {(!turn.citations.length || turn.hiddenCitations) && <p className="mt-3">部分或全部历史依据不可用，可能已撤回、被隔离或不属于本轮发布。仅显示当前获准的引用。</p>}
       {turn.citations.map((citation,i)=><section key={i} className="mt-4 border-t border-[var(--line)] pt-4">
+        {citation.display_name && <h3 className="font-semibold">{citation.display_name}</h3>}
         <p className="text-[var(--accent)]">{citation.zone} 区 · <code>{citation.ref}</code></p>
         {typeof citation.doc_id==='string' && <p>文档 {citation.doc_id}</p>}
         {typeof citation.version_id==='string' && <p>原文版本 {citation.version_id}</p>}
@@ -70,6 +95,13 @@ function ChatTurn({turn,warehouse,readOnly,bound,archived}: {turn:Turn} & QueryA
           <pre className="mt-2 whitespace-pre-wrap">{citation.detail}</pre>
         </details>}
       </section>)}
-    </AccessibleModal>
-  </article>;
+    </div>;
+  if (overlay) return <AccessibleModal open title="本轮引用" onClose={close} maxWidthClass="ask-evidence-overlay">{content}</AccessibleModal>;
+  return <aside aria-label="本轮引用" className="ask-evidence">
+    <div className="mb-4 flex justify-between border-b border-[var(--line)] pb-3">
+      <h2 ref={heading} tabIndex={-1} className="font-semibold">本轮引用</h2>
+      <button type="button" className="text-sm text-[var(--accent)]" onClick={close}>关闭依据</button>
+    </div>
+    {content}
+  </aside>;
 }

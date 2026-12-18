@@ -4,131 +4,27 @@ import type {ProjectItem} from '../lib/projectsApi';
 import {apiRequest, RequestGenerationGuard} from '../lib/apiClient';
 import {useEffect, useState, useRef} from 'react';
 import type {components} from '../api/schema.generated';
-import {AccessibleModal} from './AccessibleModal';
+import {ShareDialog,SummaryText} from './ShareDialog';
+export {ShareDialog,SummaryText};
 import {sharePath,useChatSessions} from './ChatSessions';
 import {buildWorkbenchPath} from '../lib/routes';
 
 type Share = components['schemas']['ShareItem'];
-type Summary = components['schemas']['SharedSummary'];
-
-const control = 'max-w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 disabled:opacity-50';
 const action = 'rounded-lg bg-[var(--primary)] px-3 py-2 text-white disabled:opacity-50';
+const control = 'max-w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 disabled:opacity-50';
 
-export function SummaryText({summary}:{summary:Summary}) {
-  return <div className="space-y-2 rounded-xl bg-[var(--tint)] p-4 [overflow-wrap:anywhere]">
-    <p className="whitespace-pre-wrap font-semibold">{summary.question_summary}</p>
-    <p className="whitespace-pre-wrap leading-6">{summary.answer_summary}</p>
-    <p className="text-[var(--muted)]">发布版本 {summary.release_id}</p>
-  </div>;
-}
-
-export function ShareMessage({messageId,release}:{messageId:string; release?:string}) {
+export function ShareMessage({messageId}:{messageId?:string}) {
   const chat = useChatSessions();
   const [open,setOpen] = useState(false);
-  if (!chat.current || chat.current.lifecycle!=='active' || !release) return null;
+  const target = chat.current;
+  if (!target || !chat.writable || chat.runs.blocked) return null;
+  const manage = !messageId && target.shares?.some(s=>s.project_id===target.project_id && Date.parse(s.expires_at)>Date.now());
+  if (target.lifecycle==='archived' && (messageId || (!manage && !open))) return null;
   return <>
-    <button type="button" className="ml-2 text-[var(--accent)] underline" disabled={chat.pending || chat.runs.busy}
-      onClick={()=>setOpen(true)}>分享本轮摘要</button>
-    {open && <ShareEditor messageId={messageId} release={release} close={()=>setOpen(false)}/>}
+    <button type="button" className={messageId?'ml-2 text-[var(--accent)] underline':control} disabled={chat.pending || chat.rowPending}
+      onClick={()=>setOpen(true)}>{messageId?'分享本轮摘要':manage || target.lifecycle==='archived'?'管理链接':'分享'}</button>
+    {open && <ShareDialog target={target} turns={chat.runs.turns} messageId={messageId} close={()=>setOpen(false)}/>}
   </>;
-}
-
-function ShareEditor({messageId,release,close}:{messageId:string;release:string;close:()=>void}) {
-  const {change,pending,error} = useChatSessions();
-  const [question,setQuestion] = useState('');
-  const [answer,setAnswer] = useState('');
-  const [days,setDays] = useState<1|7|30>(7);
-  const [preview,setPreview] = useState(false);
-  const summary = {question_summary:question.trim(),answer_summary:answer.trim()};
-  const valid = summary.question_summary && summary.answer_summary &&
-    Array.from(question).length<=160 && Array.from(answer).length<=400;
-  return <AccessibleModal open title={preview?'确认分享内容':'分享本轮摘要'} onClose={()=>{if (!pending) close();}}>
-    <form className="space-y-4" onSubmit={async event=>{
-      event.preventDefault();
-      if (!valid || pending) return;
-      if (!preview) return setPreview(true);
-      if (await change({share:{message_id:messageId,...summary,expires_days:days}})) close();
-    }}>
-      <p>仅当前项目获准成员可查看。请手写可分享的摘要，勿包含明细、链接、附件、凭据、SQL 或敏感信息。</p>
-      {preview ? <>
-        <SummaryText summary={{...summary,release_id:release}}/>
-        <p>有效期 {days} 天。分享内容固定，后续消息不会追加。成员可将摘要克隆到自己的会话。</p>
-        {error && <p role="alert">{error}</p>}
-      </> : <>
-        <label className="block">问题摘要
-          <textarea className={control+' mt-1 w-full'} rows={2} maxLength={160} value={question} placeholder="最多 160 字"
-            onChange={e=>setQuestion(e.target.value)}/>
-        </label>
-        <label className="block">回答摘要
-          <textarea className={control+' mt-1 w-full'} rows={4} maxLength={400} value={answer} placeholder="最多 400 字"
-            onChange={e=>setAnswer(e.target.value)}/>
-        </label>
-        <label>分享有效期
-          <select aria-label="分享有效期" className={control+' ml-2'} value={days} onChange={e=>setDays(Number(e.target.value) as 1|7|30)}>
-            {[1,7,30].map(value=><option key={value} value={value}>{value} 天</option>)}
-          </select>
-        </label>
-      </>}
-      <div className="flex flex-wrap justify-end gap-2">
-        <button type="button" className={control} disabled={pending} onClick={()=>preview?setPreview(false):close()}>
-          {preview?'返回编辑':'取消'}
-        </button>
-        <button className={action} disabled={!valid || pending}>{preview?'确认分享':'预览分享'}</button>
-      </div>
-    </form>
-  </AccessibleModal>;
-}
-
-export function OwnerShares({focusSession}:{focusSession:()=>void}) {
-  const {current,runs} = useChatSessions();
-  const list = useRef<HTMLDivElement>(null);
-  const [focusIndex,setFocusIndex] = useState<number|null>(null);
-  useEffect(()=>{
-    if (focusIndex===null) return;
-    const links = list.current?.querySelectorAll<HTMLButtonElement>('[data-share-copy]');
-    if (links?.length) links[Math.min(focusIndex,links.length-1)].focus();
-    else focusSession();
-    setFocusIndex(null);
-  },[focusIndex,focusSession]);
-  if (!current || runs.blocked) return null;
-  const shares = current.shares?.filter(share=>share.project_id===current.project_id &&
-    Date.parse(share.expires_at)>Date.now());
-  if (!shares?.length) return null;
-  return <div ref={list} className="space-y-2">
-    {shares.map((share,index)=><ShareLink key={share.share_id} share={share} onRemoved={()=>setFocusIndex(index)}/>)}
-  </div>;
-}
-
-function ShareLink({share,onRemoved}:{share:Share;onRemoved:()=>void}) {
-  const {pending,revokeShare} = useChatSessions();
-  const [confirm,setConfirm] = useState(false);
-  const [expired,setExpired] = useState(false);
-  useEffect(()=>expireAt(share.expires_at,()=>setExpired(true)),[share.expires_at]);
-  const [status,setStatus] = useState('');
-  if (expired) return null;
-  const url = new URL(buildWorkbenchPath({projectId:share.project_id,view:'ask'}),window.location.origin);
-  url.searchParams.set('share',share.share_id);
-  return <section className="space-y-2 rounded-xl border border-[var(--line)] p-3 [overflow-wrap:anywhere]">
-    <p>已分享 · {share.question_summary}</p>
-    <p className="text-[var(--muted)]">{new Date(share.expires_at).toLocaleString()} 到期</p>
-    <button type="button" data-share-copy className={control} onClick={async ()=>{
-      try {
-        await navigator.clipboard.writeText(url.href);
-        setStatus('分享链接已复制');
-      } catch {
-        setStatus(url.href);
-      }
-    }}>复制分享链接</button>
-    <button type="button" className={control+' ml-2'} disabled={pending} onClick={()=>setConfirm(true)}>撤销分享</button>
-    <AccessibleModal open={confirm} title="撤销分享？" onClose={()=>{if (!pending) setConfirm(false);}}>
-      <p>链接将立即失效，已克隆的独立会话不受影响。</p>
-      <button className={control+' mt-3'} disabled={pending} onClick={async ()=>{
-        if (await revokeShare(share.share_id)) onRemoved();
-        setConfirm(false);
-      }}>确认撤销</button>
-    </AccessibleModal>
-    {status && <p role="status">{status}</p>}
-  </section>;
 }
 
 // Long shares can outlive a browser's maximum timer delay.
@@ -210,6 +106,7 @@ export function SharedConversation({id,project,models}:CloneProps & {id:string})
   </div>;
   return <section className="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-4 text-[14px]">
     <h2 className="text-[17px] font-semibold">只读分享快照</h2>
+    <p>{project.name}</p>
     <SummaryText summary={share}/>
     <p className="text-[var(--muted)]">{new Date(share.expires_at).toLocaleString()} 到期</p>
     <CloneForm share={share} project={project} models={models} invalidate={()=>setShare('unavailable')}/>

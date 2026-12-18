@@ -251,6 +251,8 @@ it('keeps the preview and chart tied to a specific execution and preserves exact
   ]}));
   const current=within(await screen.findByRole('region',{name:'查询结果 exec_a'}));
   expect(current.getByText(/完整结果 123 行.*预览 3 行/)).toBeVisible();
+  expect(current.getByText(/仅展示部分结果/)).toBeVisible();
+  expect(current.getByText(/数值按原单位展示/)).toBeVisible();
   expect(current.getByRole('cell',{name:'9007199254740993.1200'})).toBeVisible();
   expect(current.getByRole('cell',{name:'NULL'})).toBeVisible();
   await user.click(current.getByRole('button',{name:'预览图'}));

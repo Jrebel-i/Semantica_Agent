@@ -3,7 +3,7 @@ import type { components } from '../api/schema.generated';
 
 type RunEvent = components['schemas']['RunEvent'];
 export type StoredRun = components['schemas']['RunItem'];
-type Citation = {id:string; zone:string; ref:string; release_id:string; excerpt:string; anchor?:string|null; source_path?:string|null; start_line?:number|null; end_line?:number|null; doc_id?:unknown; version_id?:unknown; detail?:unknown};
+type Citation = {id:string; zone:string; ref:string; display_name?:string; release_id:string; excerpt:string; anchor?:string|null; source_path?:string|null; start_line?:number|null; end_line?:number|null; doc_id?:unknown; version_id?:unknown; detail?:unknown};
 type Tool = {name:string; summary?:string; elapsed?:number};
 export type Clarification = Omit<components['schemas']['CliCard'],'selected_option_key'> & {
   selected_option_key?:string|null;
@@ -15,6 +15,7 @@ export type Turn = Omit<StoredRun, 'events'> & {
   backend?:string;
   mounted?:string[];
   tools:Map<string, Tool>;
+  hiddenCitations?:boolean;
   citations:Citation[];
   code?:string;
   gapId?:string;
@@ -28,6 +29,7 @@ export type Turn = Omit<StoredRun, 'events'> & {
 export function isCitation(value:unknown, release?:string): value is Citation {
   if (!value || typeof value !== 'object' || !release) return false;
   const row = value as Record<string, unknown>;
+  if (row.display_name!==undefined && (typeof row.display_name!=='string' || !row.display_name.trim())) return false;
   if (['anchor','source_path'].some(key=>row[key]!=null && typeof row[key]!=='string')) return false;
   if (['start_line','end_line'].some(key=>row[key]!=null && !Number.isSafeInteger(row[key]))) return false;
   return row.release_id === release && typeof row.zone==='string' && ['A','B','C'].includes(row.zone) &&
@@ -95,7 +97,9 @@ export function append(turn:Turn, sessionId:string, {event,data}:RunEvent):Turn 
       if (typeof data.summary==='string') tool.summary = data.summary;
       if (typeof data.elapsed_ms==='number') tool.elapsed = data.elapsed_ms;
       if (Array.isArray(data.citations)) {
-        next.citations = turn.citations.concat(data.citations.filter(c=>isCitation(c,turn.release)));
+        const visible = data.citations.filter(c=>isCitation(c,turn.release));
+        next.hiddenCitations ||= visible.length!==data.citations.length || data.citations_hidden===true;
+        next.citations = turn.citations.concat(visible);
       }
     }
     next.tools = new Map(turn.tools).set(call_id,tool);

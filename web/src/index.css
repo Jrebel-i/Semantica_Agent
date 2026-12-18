@@ -70,6 +70,28 @@ button:disabled {
 }
 
 .workbench-rail { width: 242px; }
+.ask-layout { display: grid; grid-template-columns: minmax(0, 1fr); align-items: start; }
+.ask-evidence {
+  position: sticky;
+  top: 0;
+  max-height: calc(100dvh - 112px);
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--sheet);
+  padding: 20px;
+}
+@media (width > 1120px) {
+  .workbench-page > div:has(.ask-evidence) { max-width: 1172px; }
+  .ask-layout:has(.ask-evidence) { grid-template-columns: minmax(0, 1fr) 360px; gap: 24px; }
+}
+.workbench-page .ask-evidence-overlay {
+  position: fixed;
+  inset: 0 0 0 auto;
+  width: min(92vw, 378px);
+  max-height: 100dvh;
+  border-radius: 0;
+}
 .workbench-top { height: 63px; padding-inline: 24px; gap: 12px; }
 .workbench-page { padding: 24px 32px 48px; }
 .workbench-mobile { display: none; }

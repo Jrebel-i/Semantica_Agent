@@ -29,6 +29,129 @@ def data(response):
     return response.json()["data"]
 
 
+def test_personal_pin_before_pagination_and_after_restore(chat):
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+
+    from semantica_agent.modules.iam.models import AuthAuditLog
+
+    client, settings = chat
+    first, second, third = [data(client.post(API, json=dict(KB, title=str(i)))) for i in range(3)]
+    path = API + "/" + first["session_id"]
+    peer = _seed_user(settings, user_id="peer", username="peer", role_id="admin")
+    assert client.patch(path, json={"pinned": True}, headers=peer).status_code == 404
+    assert client.patch(path + "?project_id=dw_alpha", json={"pinned": True}).status_code == 404
+    assert client.patch(path, json={"pinned": True, "title": "mixed"}).status_code == 422
+
+    def page(n):
+        return data(client.get(API, params=dict(project_id="kb_gamma", page=n, page_size=1)))[
+            "items"
+        ]
+
+    pinned = data(client.patch(path, json={"pinned": True}))
+    assert pinned == dict(first, pinned=True) == data(client.get(path))
+    assert page(1) == [pinned] and page(2) == [third]
+    assert data(client.patch(path, json={"pinned": False})) == first
+    assert page(3) == [first]
+    with Session(client.app.state.engine) as db:
+        actions = db.scalars(
+            select(AuthAuditLog.action).where(AuthAuditLog.session_id == first["session_id"])
+        ).all()
+        assert actions.count("chat_pinned") == 1 and actions.count("chat_unpinned") == 1
+    data(client.patch(API + "/" + second["session_id"], json={"pinned": True}))
+    data(client.patch(path, json={"pinned": True}))
+    assert page(2) == [pinned]
+    assert data(client.patch(path, json={"lifecycle": "archived"}))["pinned"]
+    assert page(2) == [third]
+    refused = client.patch(path, json={"pinned": False})
+    assert refused.status_code == 409 and refused.json()["code"] == "CHAT_ARCHIVED"
+    assert data(client.patch(path, json={"lifecycle": "active"}))["pinned"]
+
+
+def test_pin_migration_round_trip(chat):
+    from pathlib import Path
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from alembic.script import ScriptDirectory
+    from sqlalchemy import MetaData, Table, inspect, select
+    from sqlalchemy.orm import Session
+    from test_chat_context import upload
+    from test_chat_shares import prepare, publish
+
+    from semantica_agent.modules.chat.models import ChatRun, ChatSession
+    from semantica_agent.modules.query.plans import message_plan
+
+    client, path, share = prepare(chat)
+    publish(client, path, share)
+    data(upload(client, path))
+    engine = client.app.state.engine
+    with Session(engine) as db, db.begin():
+        run = db.scalar(select(ChatRun).where(ChatRun.message_id == share["message_id"]))
+        session = db.get(ChatSession, run.session_id)
+        db.add(message_plan(session, run.message_id, run.release_id, set()))
+    scripts = ScriptDirectory(str(Path(__file__).parents[1] / "migrations"))
+    revision = scripts.get_revision("0060_chat_session_pin")
+    assert revision.down_revision == "0059_pg_only"
+    with (
+        client.app.state.engine.begin() as connection,
+        Operations.context(MigrationContext.configure(connection)),
+    ):
+        assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+        tables = [
+            "chat_sessions",
+            "chat_runs",
+            "chat_events",
+            "chat_shares",
+            "chat_attachments",
+            "query_plans",
+        ]
+
+        def snapshot():
+            assert not connection.exec_driver_sql("PRAGMA foreign_key_check").all()
+            metadata = MetaData()
+            result = {}
+            for name in tables:
+                table = Table(name, metadata, autoload_with=connection)
+                fields = [c for c in table.c if c.name != "pinned"]
+                result[name] = connection.execute(
+                    select(*fields).order_by(*table.primary_key)
+                ).all()
+            return result
+
+        original = snapshot()
+        assert all(original.values())
+        for _ in range(2):
+            revision.module.downgrade()
+            assert "pinned" not in {
+                c["name"] for c in inspect(connection).get_columns("chat_sessions")
+            }
+            assert snapshot() == original
+            revision.module.upgrade()
+            assert snapshot() == original
+        # Simulate interrupted upgrade (index dropped after column added) and verify recovery.
+        connection.exec_driver_sql("DROP INDEX ix_chat_sessions_history")
+        revision.module.upgrade()
+        assert snapshot() == original
+        # Simulate interrupted downgrade (index dropped before column dropped) and verify recovery.
+        connection.exec_driver_sql("DROP INDEX ix_chat_sessions_history")
+        revision.module.downgrade()
+        assert "pinned" not in {c["name"] for c in inspect(connection).get_columns("chat_sessions")}
+        assert snapshot() == original
+        revision.module.upgrade()
+        assert snapshot() == original
+        indexes = inspect(connection).get_indexes("chat_sessions")
+        assert [
+            "owner_user_id",
+            "project_id",
+            "lifecycle",
+            "pinned",
+            "updated_at",
+            "session_id",
+        ] in [i["column_names"] for i in indexes]
+    assert data(client.get(path))["pinned"] is False
+
+
 def test_recover_model_and_project_dialect_after_restart(chat):
     client, settings = chat
     payload = dict(KB, project_id="dw_alpha", dialect="Presto", title="转化率")

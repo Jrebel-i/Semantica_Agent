@@ -76,7 +76,7 @@ def cancel(db, sid, rid=None):
     return None
 
 
-def visible_events(db, run, events, cache=None, *, settings):
+def visible_events(db, run, events, cache=None, *, settings, for_share=False):
     from ..builds.policy import baseline
     from ..builds.views import _runtime_blocks, check_scope
     from ..builds.visibility import effective_recall, withdrawals
@@ -116,6 +116,8 @@ def visible_events(db, run, events, cache=None, *, settings):
                     withdrawals(db, run.project_id, view["documents"])
                     if view["policy"]["project_type"] == "warehouse"
                     else {},
+                    view["quarantine"],
+                    set(blocked),
                 )
             except (AppError, KeyError, ValueError):
                 cache[key] = None
@@ -125,18 +127,28 @@ def visible_events(db, run, events, cache=None, *, settings):
             if not allowed or citation.get("doc_id") in allowed[1]:
                 continue
             blocked = allowed[0]
+            if for_share and citation.get("ref") in allowed[3]:
+                continue
             if citation.get("ref") in blocked and not (
                 "source_path" in citation and citation["source_path"] is None
             ):
                 continue
             row = dict(citation)
+            row.pop("share_redacted", None)
+            row.pop("share_detail_refs", None)
+            if for_share and row.get("ref") in allowed[2]:
+                row["quarantine_reasons"] = allowed[2][row["ref"]]
             dependencies = row.pop("detail_refs", None)
+            if for_share and row.get("zone") == "C":
+                row["share_detail_refs"] = sorted(set(dependencies or ()) - blocked)
             if (
                 row.get("zone") == "C"
                 and blocked
                 and (dependencies is None or not blocked.isdisjoint(dependencies))
             ):
                 # Older serialized views cannot prove independence from revoked targets.
+                if for_share:
+                    row["share_redacted"] = True
                 row.pop("detail", None)
                 if row.get("source_path"):
                     row["excerpt"] = row["ref"]
@@ -144,7 +156,10 @@ def visible_events(db, run, events, cache=None, *, settings):
         event.data = dict(event.data, citations=visible)
         if len(visible) != len(citations):
             event.data = dict(
-                event.data, citations=visible, summary=f"当前可见 {len(visible)} 条证据"
+                event.data,
+                citations=visible,
+                citations_hidden=True,
+                summary=f"当前可见 {len(visible)} 条证据",
             )
             event.data.pop("ranked_refs", None)
     return events

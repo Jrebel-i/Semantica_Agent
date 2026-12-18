@@ -1,7 +1,7 @@
 import {CliPlans} from './CliPlans';
 import {CliClarifications} from './CliClarifications';
-import {OwnerShares, SharedConversation, SummaryText} from './ChatShares';
-import {ChatTranscript} from './ChatTranscript';
+import {SharedConversation, SummaryText} from './ChatShares';
+import {ChatTranscript, EvidenceDrawer} from './ChatTranscript';
 import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import type { SessionData } from '../lib/authApi';
@@ -32,17 +32,19 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
   const chat = useChatSessions();
   const composer = useAskDraft(models);
   const {runs, attachments, current, draft, setDraft, error} = chat;
-  const pending = chat.pending || attachments.busy;
+  const pending = chat.pending || chat.rowTarget===current?.session_id || attachments.busy;
   const {runner, model, level, ready} = composer;
   const [notice, setNotice] = useState('');
   const title = useRef<HTMLHeadingElement>(null);
-  const rename = useRef<HTMLButtonElement>(null);
+  const [evidence,setEvidence] = useState<{runId:string; trigger:HTMLButtonElement}|null>(null);
+  const turn = runs.turns.find(t=>t.run_id===evidence?.runId);
   const [dialog, setDialog] = useState<'rename'|'delete'|null>(null);
   const [name, setName] = useState('');
   const lastId = useRef(current?.session_id);
   useEffect(() => {
     if (lastId.current !== current?.session_id) {
       title.current?.focus();
+      setEvidence(null);
       lastId.current = current?.session_id;
       setDialog(null);
       setNotice('');
@@ -109,7 +111,8 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
     if (success) setNotice('会话设置已保存，草稿仍留在本页。');
   }
 
-  return <section data-testid="ask-credential-readiness" className="space-y-4 text-[13px]">
+  return <div className="ask-layout">
+    <section data-testid="ask-credential-readiness" className="min-w-0 space-y-4 text-[13px] [overflow-wrap:anywhere]">
     {!readOnly && (!current || (!runs.turns.length && !runs.busy && !current.shared_summary)) &&
       <Welcome project={project} />}
     <div className="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-4 shadow-[var(--shadow)] sm:p-5">
@@ -121,7 +124,7 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
     </div>
     {current && project.status === 'active' && (
       <div className="flex flex-wrap gap-2">
-        <button ref={rename} className={control} disabled={pending || runs.busy} onClick={()=>{setName(current.title); setDialog('rename');}}>改名</button>
+        <button className={control} disabled={pending || runs.busy || readOnly} onClick={()=>{setName(current.title); setDialog('rename');}}>改名</button>
         <button className={control} disabled={pending || runs.busy || !!chat.writeCheck} onClick={()=>{
           setNotice('');
           void chat.change({lifecycle:readOnly?'active':'archived'});
@@ -138,7 +141,7 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
             {dialog==='rename' ?
               <input className={control+' w-full'} value={name} maxLength={128} aria-label="新名称"
                 onChange={event=>setName(event.target.value)}/> :
-              <p className="break-all">将永久删除“{current.title}”及其未发送草稿，无法恢复。</p>}
+              <p className="break-all">将永久删除“{current.title}”及其未发送草稿，已分享的链接也将失效。此操作无法撤销。</p>}
             {writeFeedback}
             <div className="flex flex-wrap justify-end gap-2">
               <button type="button" disabled={pending} className={control} onClick={()=>setDialog(null)}>取消</button>
@@ -157,8 +160,7 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
       {[current.agent_runner, current.model_id, current.thinking_level, warehouse && current.dialect].filter(Boolean).join(' · ')}
     </p>}
     {current?.shared_summary && !runs.blocked && <div className="space-y-2"><h3>已克隆的问答摘要</h3><SummaryText summary={current.shared_summary}/></div>}
-    <ChatTranscript archived={project.status!=='active'} turns={runs.turns} warehouse={warehouse} readOnly={readOnly} bound={!!session.credential_status?.dtb_dev_key_bound} />
-    <OwnerShares focusSession={()=>{(rename.current ?? title.current)?.focus();}} />
+    <ChatTranscript showEvidence={(runId,trigger)=>setEvidence({runId,trigger})} archived={project.status!=='active'} turns={runs.turns} warehouse={warehouse} readOnly={readOnly} bound={!!session.credential_status?.dtb_dev_key_bound} />
     {runs.busy && !runs.active && !runs.problem && <p role="status">正在发送问题…</p>}
     {current && runs.active && <button type="button" className={control}
       disabled={runs.stopping || chat.pending} onClick={()=>void runs.stop(current.session_id)}>
@@ -207,7 +209,12 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
       <button data-testid="btn-ask-sql-execute" disabled={readOnly || !session.credential_status?.dtb_dev_key_bound} onClick={()=>setNotice('已绑定只读取数凭据。取数需要先生成并确认查询计划。')}>只读取数{session.credential_status?.dtb_dev_key_bound?'已绑定':'未绑定'}</button>
     </div>}
     </div>
-  </section>;
+  </section>
+  {turn && evidence && <EvidenceDrawer key={turn.run_id} turn={turn} close={()=>{
+    setEvidence(null);
+    evidence.trigger.focus({preventScroll:true});
+  }}/>}
+  </div>;
 }
 
 function Welcome({ project }: { project: ProjectItem }) {
