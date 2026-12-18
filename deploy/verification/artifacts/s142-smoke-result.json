@@ -1,0 +1,20 @@
+{
+  "sanitized_summary": true,
+  "status": "passed",
+  "base_url": "<sanitized-loopback-tunnel-to-semantica-agent-test>",
+  "git_sha": "e903cde",
+  "app_version": "0.1.0",
+  "build_id": "0.1.0+e903cde",
+  "migration_head": "0060_chat_session_pin",
+  "bundle_hash": "22a669c88e0a",
+  "build_aligned": true,
+  "verified_assets": 2,
+  "checked_routes": [
+    "/healthz",
+    "/readyz",
+    "/api/v1/system/version",
+    "/build-meta.json",
+    "/",
+    "/p/air-dw/knowledge/semantics"
+  ]
+}
