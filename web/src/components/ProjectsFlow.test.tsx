@@ -290,6 +290,7 @@ describe('Projects lifecycle and pure-knowledge gating UI', () => {
     expect(screen.getByTestId('create-project-error')).toHaveTextContent('按原 ID 续建');
     expect(submittedBackend).toBe('postgresql');
     await user.keyboard('{Escape}');
+    await user.click(await screen.findByText('放弃更改'));
     const failed = screen.getByTestId('project-card-dw_alpha');
     expect(failed).toHaveTextContent(interrupted ? '初始化中' : '初始化失败');
     expect(failed).not.toHaveTextContent('进入工作台');

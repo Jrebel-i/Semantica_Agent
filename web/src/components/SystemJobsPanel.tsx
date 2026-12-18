@@ -7,6 +7,10 @@ import {
   RefreshCw,
   Search,
 } from 'lucide-react';
+import { useDetailFocus } from './useDetailFocus';
+import { useOperationAccess } from './useOperationAccess';
+import { useUnsavedChanges } from './UnsavedChanges';
+import { operationFailure, operationText } from './operationLabels';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { RequestGenerationGuard, type ValidationFieldError } from '../lib/apiClient';
 import {
@@ -52,7 +56,10 @@ function stateBadgeClass(state: JobState): string {
   }
 }
 
-export function SystemJobsPanel({ projectId, onUnauthorized }: SystemJobsPanelProps) {
+export function SystemJobsPanel(props:SystemJobsPanelProps) {
+  return <JobScope key={props.projectId} {...props}/>;
+}
+function JobScope({ projectId, onUnauthorized }: SystemJobsPanelProps) {
   const [stateFilter, setStateFilter] = useState<JobState | ''>('');
   const [lookupJobId, setLookupJobId] = useState('');
   const [listOutcome, setListOutcome] = useState<
@@ -89,6 +96,12 @@ export function SystemJobsPanel({ projectId, onUnauthorized }: SystemJobsPanelPr
     fieldErrors: ValidationFieldError[];
   } | null>(null);
 
+  const {deny,denied}=useOperationAccess(onUnauthorized);
+  const [recoveryError,setRecoveryError]=useState('');
+  const focus=useDetailFocus(selectedJobId);
+  const pendingChecks=useRef(new Map<string,string|null>()).current;
+  useUnsavedChanges(!denied && !!(formDedupeKey || formKind!=='system.noop' || !formIdempotent || formDispatchMode!=='deferred_outbox'));
+  const actionGuard=useRef(new RequestGenerationGuard()).current;
   const listGuardRef = useRef(new RequestGenerationGuard());
   const detailGuardRef = useRef(new RequestGenerationGuard());
   const listScrollRef = useRef<HTMLDivElement | null>(null);
@@ -105,46 +118,27 @@ export function SystemJobsPanel({ projectId, onUnauthorized }: SystemJobsPanelPr
         page: targetPage,
         pageSize: PAGE_SIZE,
         signal,
-        onUnauthorized,
       });
 
       if (!listGuardRef.current.isCurrent(generation) || res.aborted) {
         return;
       }
 
-      if (res.kind === 'ok' && res.data) {
+      if (deny(res)) return;
+      if (res.kind === 'ok' && res.data && Array.isArray(res.data.items) && res.data.items.every(row=>!projectId || row.project_id===projectId)) {
         setListOutcome({ kind: 'ready', payload: res.data, requestId: res.requestId });
         return;
       }
 
       setListOutcome({
         kind: 'view_state',
-        viewState:
-          res.kind === 'unauthorized'
-            ? {
-                kind: 'unauthorized',
-                code: res.code,
-                message: res.message,
-                requestId: res.requestId,
-                onReauth: () => void loadJobs(targetPage, targetState),
-              }
-            : res.kind === 'forbidden'
-              ? {
-                  kind: 'forbidden',
-                  code: res.code,
-                  message: res.message,
-                  requestId: res.requestId,
-                }
-              : {
-                  kind: 'error',
-                  code: res.code,
-                  message: res.message,
-                  requestId: res.requestId,
-                  onRetry: () => void loadJobs(targetPage, targetState),
-                },
+        viewState: {
+          kind:'error',message:'无法核对当前范围的任务。',requestId:res.requestId,
+          onRetry: () => void loadJobs(targetPage, targetState),
+        },
       });
     },
-    [onUnauthorized, projectId],
+    [deny, projectId],
   );
 
   useEffect(() => {
@@ -153,7 +147,10 @@ export function SystemJobsPanel({ projectId, onUnauthorized }: SystemJobsPanelPr
     setDetailState({ kind: 'idle' });
     savedScrollTopRef.current = 0;
     void loadJobs(1, stateFilter);
+    const list=listGuardRef.current, detail=detailGuardRef.current;
+    return ()=>{list.abort();detail.abort();};
   }, [projectId, stateFilter, loadJobs]);
+  useEffect(()=>()=>actionGuard.abort(),[actionGuard,projectId]);
 
   useLayoutEffect(() => {
     if (prevSelectedIdRef.current !== null && selectedJobId === null && listScrollRef.current) {
@@ -169,38 +166,21 @@ export function SystemJobsPanel({ projectId, onUnauthorized }: SystemJobsPanelPr
     setSelectedJobId(jobId);
     const { generation, signal } = detailGuardRef.current.next();
     setDetailState({ kind: 'loading' });
-    const res = await fetchJobDetail(jobId, { projectId, signal, onUnauthorized });
+    const res = await fetchJobDetail(jobId, { projectId, signal });
     if (!detailGuardRef.current.isCurrent(generation) || res.aborted) {
       return;
     }
-    if (res.kind === 'ok' && res.data) {
+    if (deny(res)) return;
+    if (res.kind === 'ok' && res.data?.job_id===jobId && (!projectId || res.data.project_id===projectId)) {
       setDetailState({ kind: 'ready', item: res.data, requestId: res.requestId });
       return;
     }
     setDetailState({
       kind: 'view_state',
-      viewState:
-        res.kind === 'forbidden'
-          ? {
-              kind: 'forbidden',
-              code: res.code,
-              message: res.message,
-              requestId: res.requestId,
-            }
-          : res.kind === 'unauthorized'
-            ? {
-                kind: 'unauthorized',
-                code: res.code,
-                message: res.message,
-                requestId: res.requestId,
-              }
-            : {
-                kind: 'error',
-                code: res.code,
-                message: res.message,
-                requestId: res.requestId,
-                onRetry: () => void openJobDetail(jobId),
-              },
+      viewState: {
+        kind:'error',message:'无法核对当前任务，请重试。',requestId:res.requestId,
+        onRetry: () => void openJobDetail(jobId),
+      },
     });
   };
 
@@ -213,38 +193,96 @@ export function SystemJobsPanel({ projectId, onUnauthorized }: SystemJobsPanelPr
   };
 
   const handleRecover = async () => {
+    if (recovering || formSubmitting) return;
     setRecovering(true);
-    const res = await recoverJobs({ executeInline: true, onUnauthorized });
-    setRecovering(false);
-    if (res.kind === 'ok' && res.data) {
-      setRecoveryNotice({ summary: res.data, requestId: res.requestId });
-      void loadJobs(1, stateFilter);
-      if (selectedJobId) {
-        void openJobDetail(selectedJobId);
+    setRecoveryNotice(null);
+    setRecoveryError('');
+    const {signal}=actionGuard.next();
+    // Recovery is global, independent of the visible project's filters.
+    for(let page=1;;page++) {
+      const check=await fetchJobs({page,pageSize:50,signal});
+      if(signal.aborted || deny(check)) return;
+      if(!check.ok || check.data?.page!==page || !Array.isArray(check.data.items) || !Number.isInteger(check.data.total_pages)) {
+        setRecovering(false);
+        return setRecoveryError('未能核对任务状态，已停止恢复。'+operationFailure(check));
+      }
+      if(check.data.items.some(job=>job.state==='pending_dispatch' ||
+        (job.state==='running' && job.lease_until_utc && Date.parse(job.lease_until_utc)<=Date.now()))) break;
+      if(page>=check.data.total_pages){
+        setRecovering(false);
+        return setRecoveryError('全平台没有待恢复的任务。');
       }
     }
+    const res = await recoverJobs({ executeInline: true, signal });
+    if(signal.aborted || deny(res)) return;
+    setRecovering(false);
+    if(!res.ok || !res.data) return setRecoveryError(operationFailure(res));
+    setRecoveryNotice({ summary: res.data, requestId: res.requestId });
+    void loadJobs(1, stateFilter);
+    if (selectedJobId) void openJobDetail(selectedJobId);
   };
 
   const handleCreateSubmit = async (event: FormEvent) => {
     event.preventDefault();
+    if(formSubmitting || recovering) return;
     setFormSubmitting(true);
     setFormError(null);
+    const {signal}=actionGuard.next();
+    const scope=projectId ?? 'platform';
+    const dedupeKey=formDedupeKey.trim();
+    const inputVersion='v1';
+    const identity=JSON.stringify([scope,formKind,dedupeKey,inputVersion]);
+    const matches=(job:JobDetailItem | PaginatedJobs['items'][number])=>job.project_id===scope && job.kind===formKind &&
+      job.dedupe_key===dedupeKey && job.input_version===inputVersion;
+    if(pendingChecks.has(identity)){
+      // A lost receipt has no id. Find the original key before attempting another write.
+      let id=pendingChecks.get(identity);
+      if(!id){
+        for(let page=1;;page++){
+          const check=await fetchJobs({projectId:scope,page,pageSize:50,signal});
+          if(signal.aborted || deny(check)) return;
+          if(!check.ok || check.data?.page!==page || !Array.isArray(check.data.items) || !Number.isInteger(check.data.total_pages)){
+            setFormSubmitting(false);
+            return setFormError({code:'JOB_STATUS_UNKNOWN',message:'无法确认上次提交结果，请重新核对。',requestId:check.requestId,fieldErrors:[]});
+          }
+          id=check.data.items.find(matches)?.job_id;
+          if(id || page>=check.data.total_pages) break;
+        }
+      }
+      if(id){
+        const check=await fetchJobDetail(id,{projectId:scope,signal});
+        if(signal.aborted || deny(check)) return;
+        const job=check.data;
+        if(!check.ok || job?.job_id!==id || !matches(job) ||
+          job.state!=='failed' || !job.idempotent || job.business_effect_count!==0){
+          setFormSubmitting(false);
+          return setFormError({code:'JOB_STATUS_UNKNOWN',message:'原任务未确认可重试，请按编号核对 '+operationText(id),requestId:check.requestId,fieldErrors:[]});
+        }
+      }
+    }
     const res = await submitJob(
       {
-        project_id: projectId ?? 'platform',
+        project_id: scope,
         kind: formKind,
-        dedupe_key: formDedupeKey,
-        input_version: 'v1',
+        dedupe_key: dedupeKey,
+        input_version: inputVersion,
         idempotent: formIdempotent,
         max_attempts: 3,
         payload: { source: 'workbench' },
         dispatch_mode: formDispatchMode,
       },
-      { onUnauthorized },
+      { signal },
     );
+    if(signal.aborted || deny(res)) return;
     setFormSubmitting(false);
-
-    if (res.kind === 'ok' && res.data) {
+    const conflict=res.data as {existing_job_id?:unknown}|null;
+    const unreadableSuccess=!res.ok && res.httpStatus>=200 && res.httpStatus<300;
+    if(res.httpStatus===409 || !res.httpStatus || res.httpStatus>=500 || unreadableSuccess || res.ok){
+      const id=typeof conflict?.existing_job_id==='string'?conflict.existing_job_id:undefined;
+      pendingChecks.set(identity,id ?? null);
+    }
+    if (res.ok && res.data?.job_id && matches(res.data)) {
+      pendingChecks.delete(identity);
       setCreateOpen(false);
       setFormDedupeKey('');
       setFormError(null);
@@ -254,13 +292,14 @@ export function SystemJobsPanel({ projectId, onUnauthorized }: SystemJobsPanelPr
     }
 
     setFormError({
-      code: res.code,
-      message: res.message,
+      code: operationText(res.code),
+      message: res.httpStatus===409 ? '任务已存在，请先核对原任务状态。' : '创建未确认，请核对任务类型和业务幂等键。',
       requestId: res.requestId,
-      fieldErrors: res.fieldErrors,
+      fieldErrors: [],
     });
   };
 
+  if(denied) return <RequestStateView state={denied}/>;
   const paginated = listOutcome.kind === 'ready' ? listOutcome.payload : null;
   const isReadingDetail = selectedJobId !== null;
 
@@ -270,7 +309,7 @@ export function SystemJobsPanel({ projectId, onUnauthorized }: SystemJobsPanelPr
         <div>
           <h2 className="text-[16px] font-semibold">持久化后台任务与故障恢复</h2>
           <p className="mt-0.5 text-[13px] text-[var(--muted)]">
-            按任务编号查询状态，补投未发送任务与超时租约，未知外部结果停留在待核对状态不自动重发
+            列表范围 · {projectId ?? '全部项目'}。恢复扫描作用于全平台，补投待发送任务、核对超时租约，未知外部结果不自动重发。
           </p>
         </div>
 
@@ -278,7 +317,7 @@ export function SystemJobsPanel({ projectId, onUnauthorized }: SystemJobsPanelPr
           <button
             type="button"
             data-testid="btn-recover-jobs"
-            disabled={recovering}
+            disabled={recovering || formSubmitting}
             onClick={() => void handleRecover()}
             className="inline-flex items-center gap-1.5 rounded-[9px] border border-[var(--line)] bg-[var(--sheet)] px-3 py-2 text-[13px] font-medium hover:bg-[var(--hover)]"
           >
@@ -301,6 +340,7 @@ export function SystemJobsPanel({ projectId, onUnauthorized }: SystemJobsPanelPr
         </div>
       </div>
 
+      {recoveryError && <p role="alert">{recoveryError}</p>}
       {recoveryNotice && (
         <div
           role="status"
@@ -310,7 +350,7 @@ export function SystemJobsPanel({ projectId, onUnauthorized }: SystemJobsPanelPr
           <span>
             恢复扫描完成：补投待发送 {recoveryNotice.summary.dispatched_pending} 项，重投超时租约{' '}
             {recoveryNotice.summary.requeued_expired} 项，标记待核对{' '}
-            {recoveryNotice.summary.marked_needs_reconcile} 项，执行完成{' '}
+            {recoveryNotice.summary.marked_needs_reconcile} 项，标记失败 {recoveryNotice.summary.marked_failed ?? '未知'} 项，内联执行{' '}
             {recoveryNotice.summary.executed_inline} 项。
           </span>
           {recoveryNotice.requestId && (
@@ -329,6 +369,7 @@ export function SystemJobsPanel({ projectId, onUnauthorized }: SystemJobsPanelPr
                 <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
                 <input
                   type="search"
+                  ref={focus.filter}
                   aria-label="按任务编号查询"
                   value={lookupJobId}
                   onChange={(e) => setLookupJobId(e.target.value)}
@@ -346,6 +387,7 @@ export function SystemJobsPanel({ projectId, onUnauthorized }: SystemJobsPanelPr
 
             <select
               aria-label="任务状态筛选"
+              disabled={recovering}
               value={stateFilter}
               onChange={(e) => setStateFilter(e.target.value as JobState | '')}
               className="rounded-[9px] border border-[var(--line)] bg-[var(--sheet)] px-2.5 py-1.5 text-[13px]"
@@ -393,7 +435,8 @@ export function SystemJobsPanel({ projectId, onUnauthorized }: SystemJobsPanelPr
                     <button
                       key={job.job_id}
                       type="button"
-                      onClick={() => void openJobDetail(job.job_id)}
+                      data-row-id={job.job_id}
+                      onClick={e=>{focus.origin.current=e.currentTarget;void openJobDetail(job.job_id);}}
                       aria-current={active ? 'true' : undefined}
                       className={`block w-full px-4 py-3 text-left transition-colors ${
                         active ? 'bg-[var(--tint2)]' : 'hover:bg-[var(--hover)]'
@@ -401,7 +444,7 @@ export function SystemJobsPanel({ projectId, onUnauthorized }: SystemJobsPanelPr
                     >
                       <div className="flex items-center justify-between gap-2">
                         <span className="truncate font-mono text-[13px] font-semibold">
-                          {job.job_id}
+                          {operationText(job.job_id)}
                         </span>
                         <span
                           className={`shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium ${stateBadgeClass(
@@ -412,9 +455,9 @@ export function SystemJobsPanel({ projectId, onUnauthorized }: SystemJobsPanelPr
                         </span>
                       </div>
                       <div className="mt-1 flex flex-wrap items-center gap-2 text-[12px] text-[var(--muted)]">
-                        <span>{job.kind}</span>
+                        <span>{operationText(job.project_id)} · {operationText(job.kind)}</span>
                         <span>·</span>
-                        <span className="font-mono">dedupe={job.dedupe_key}</span>
+                        <span className="font-mono">dedupe={operationText(job.dedupe_key)}</span>
                         <span>·</span>
                         <span>
                           attempt {job.attempt}/{job.max_attempts}
@@ -455,6 +498,7 @@ export function SystemJobsPanel({ projectId, onUnauthorized }: SystemJobsPanelPr
           {isReadingDetail && (
             <button
               type="button"
+              ref={focus.back}
               onClick={() => {
                 detailGuardRef.current.abort();
                 setSelectedJobId(null);
@@ -484,11 +528,11 @@ export function SystemJobsPanel({ projectId, onUnauthorized }: SystemJobsPanelPr
               <div className="flex flex-wrap items-start justify-between gap-2 border-b border-[var(--line)] pb-3">
                 <div className="min-w-0">
                   <h3 className="break-all font-mono text-[16px] font-semibold">
-                    {detailState.item.job_id}
+                    {operationText(detailState.item.job_id)}
                   </h3>
                   <div className="mt-1 text-[12px] text-[var(--muted)]">
-                    {detailState.item.kind} · project={detailState.item.project_id} · dedupe=
-                    {detailState.item.dedupe_key}
+                    {operationText(detailState.item.kind)} · project={operationText(detailState.item.project_id)} · dedupe=
+                    {operationText(detailState.item.dedupe_key)}
                   </div>
                 </div>
                 <span
@@ -529,17 +573,14 @@ export function SystemJobsPanel({ projectId, onUnauthorized }: SystemJobsPanelPr
 
               {detailState.item.error_code && (
                 <div className="mt-4 rounded-xl border border-amber-600/35 bg-amber-500/10 p-3 text-[12px]">
-                  <div className="font-mono font-semibold">{detailState.item.error_code}</div>
-                  <p className="mt-0.5 text-[var(--muted)]">{detailState.item.error_message}</p>
+                  <div className="font-mono font-semibold">{operationText(detailState.item.error_code)}</div>
+                  <p className="mt-0.5 text-[var(--muted)]">请按任务编号核对运行事件。</p>
                 </div>
               )}
 
               {detailState.item.result && (
                 <div className="mt-4">
-                  <div className="text-[12px] font-medium text-[var(--muted)]">执行结果快照</div>
-                  <pre className="mt-1 overflow-x-auto rounded-xl border border-[var(--line)] bg-[var(--rail)] p-3 font-mono text-[12px]">
-                    {JSON.stringify(detailState.item.result, null, 2)}
-                  </pre>
+                  <p className="text-[12px] text-[var(--muted)]">已记录执行结果，详情请在所属业务页面核对。</p>
                 </div>
               )}
             </article>
@@ -551,7 +592,7 @@ export function SystemJobsPanel({ projectId, onUnauthorized }: SystemJobsPanelPr
         open={createOpen}
         title="提交持久化后台任务"
         description={`作用域：${projectId ?? 'platform'}；同项目同类型活跃幂等键冲突将返回 409 并保留输入`}
-        onClose={() => setCreateOpen(false)}
+        onClose={() => !formSubmitting && setCreateOpen(false)}
         testId="submit-job-modal"
       >
         <form onSubmit={(e) => void handleCreateSubmit(e)} noValidate className="space-y-3.5">

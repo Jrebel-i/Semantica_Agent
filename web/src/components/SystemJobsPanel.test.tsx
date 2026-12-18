@@ -159,6 +159,9 @@ describe('SystemJobsPanel', () => {
       expect(screen.getByTestId('submit-job-error')).toHaveTextContent('req_job_409');
     });
     expect(dedupeInput).toHaveValue('dup-key');
+    await user.click(screen.getByRole('button', {name:'创建任务'}));
+    expect(await screen.findByTestId('submit-job-error')).toHaveTextContent('job_abc123');
+    expect(vi.mocked(fetch).mock.calls.filter(([,init])=>init?.method==='POST')).toHaveLength(1);
     await user.keyboard('{Escape}');
 
     // Recover interrupted jobs.
@@ -166,6 +169,91 @@ describe('SystemJobsPanel', () => {
     await waitFor(() => {
       expect(screen.getByTestId('recovery-summary-banner')).toHaveTextContent('补投待发送 1 项');
     });
+  });
+
+  it('retains A after B succeeds and checks the completed A before retrying',async()=>{
+    vi.stubGlobal('innerWidth',390);
+    const user=userEvent.setup();
+    const writes:string[]=[];
+    const reads:string[]=[];
+    const job=(key:string)=>({project_id:'alpha',job_id:'job-'+key,kind:'system.noop',dedupe_key:key,input_version:'v1',state:'succeeded',idempotent:true,business_effect_count:1});
+    const ok=(data:unknown)=>jsonResponse({code:'OK',data});
+    vi.stubGlobal('fetch',vi.fn(async(path:string,init:RequestInit)=>{
+      if(init.method==='POST'){
+        const key=JSON.parse(String(init.body)).dedupe_key;
+        writes.push(key);
+        if(key==='A')return jsonResponse({code:'JOB_ALREADY_ACTIVE',data:{existing_job_id:'job-A'}},409);
+        return ok(job(key));
+      }
+      if(path.includes('/jobs/job-')){
+        const key=path.split('job-')[1][0];reads.push(key);return ok(job(key));
+      }
+      return ok({items:[job('B')],total:1,page:1,total_pages:1});
+    }));
+    render(<SystemJobsPanel projectId="alpha"/>);
+    const row=await screen.findByRole('button',{name:/job-B/});
+    await user.click(row);
+    expect(screen.getByText('返回任务列表').closest('button')).toHaveFocus();
+    await user.click(screen.getByText('返回任务列表'));
+    expect(row).toHaveFocus();
+    async function submit(key:string){
+      const input=screen.getByLabelText('业务幂等键 (dedupe_key)');
+      await user.clear(input);await user.type(input,key);
+      await user.click(screen.getByRole('button',{name:'创建任务'}));
+    }
+    await user.click(screen.getByTestId('btn-open-submit-job'));
+    await submit('A');await screen.findByTestId('submit-job-error');
+    await submit('B');await screen.findByTestId('job-detail-card');
+    await user.click(screen.getByTestId('btn-open-submit-job'));
+    await submit('A');
+    expect(await screen.findByTestId('submit-job-error')).toHaveTextContent('job-A');
+    expect(reads.at(-1)).toBe('A');
+    expect(writes).toEqual(['A','B']);
+  });
+
+  it('records reconciliation on malformed 200 JSON so retry checks existing job before re-posting', async () => {
+    const user = userEvent.setup();
+    const writes: string[] = [];
+    const committed = {
+      project_id: 'alpha',
+      job_id: 'job-trunc',
+      kind: 'system.noop',
+      dedupe_key: 'trunc-key',
+      input_version: 'v1',
+      state: 'succeeded',
+      idempotent: true,
+      business_effect_count: 1,
+    };
+    let created = false;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (path: string, init?: RequestInit) => {
+        if (init?.method === 'POST') {
+          writes.push('POST');
+          created = true;
+          return new Response('{"code":"OK","data":', {
+            status: 200,
+            headers: { 'Content-Type': 'application/json', 'X-Request-Id': 'req-trunc' },
+          });
+        }
+        if (String(path).includes('/jobs/job-trunc')) {
+          return jsonResponse({ code: 'OK', data: committed });
+        }
+        return jsonResponse({
+          code: 'OK',
+          data: { items: created ? [committed] : [], total: created ? 1 : 0, page: 1, total_pages: 1 },
+        });
+      }),
+    );
+    render(<SystemJobsPanel projectId="alpha" />);
+    await user.click(await screen.findByTestId('btn-open-submit-job'));
+    const input = screen.getByLabelText('业务幂等键 (dedupe_key)');
+    await user.type(input, 'trunc-key');
+    await user.click(screen.getByRole('button', { name: '创建任务' }));
+    expect(await screen.findByTestId('submit-job-error')).toHaveTextContent('创建未确认');
+    await user.click(screen.getByRole('button', { name: '创建任务' }));
+    expect(await screen.findByTestId('submit-job-error')).toHaveTextContent('job-trunc');
+    expect(writes).toHaveLength(1);
   });
 
   it('drops late project response when switching projects', async () => {

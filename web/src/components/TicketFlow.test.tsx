@@ -1,6 +1,9 @@
 import {act,cleanup,render,screen} from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import {afterEach,expect,it,vi} from 'vitest';
+import * as sessions from './ChatSessions';
+import {TicketVote} from './TicketVote';
+import {startTurn} from '../lib/chatRun';
 import {App} from '../App';
 import {AUTH_TOKEN_STORAGE_KEY} from '../lib/apiClient';
 
@@ -37,9 +40,49 @@ function start(handler:(path:string,init:RequestInit)=>Response|Promise<Response
 }
 afterEach(()=>{
   cleanup();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   window.localStorage.clear();
   window.sessionStorage.clear();
+});
+
+it('shows the failed vote request number without requesting ticket or case details',async()=>{
+  const user=userEvent.setup();
+  vi.spyOn(sessions,'useChatSessions').mockReturnValue({current:{project_id:'proj_dw',session_id:'s1',lifecycle:'active'},pending:false} as ReturnType<typeof sessions.useChatSessions>);
+  vi.stubGlobal('fetch',vi.fn(async()=>reply(null,422)));
+  render(<TicketVote turn={{...startTurn('待核对'),message_id:'m1',status:'completed'}}/>);
+  await user.click(screen.getByText('点赞收录工单'));
+  expect(await screen.findByRole('alert')).toHaveTextContent('request_id: r');
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(vi.mocked(fetch).mock.calls[0][0]).toContain('/messages/m1/upvote-ticket');
+});
+
+it('propagates request_id to runs.revoke and displays it when voting is forbidden (403)', async () => {
+  const user = userEvent.setup();
+  const { useChatRuns } = await import('./useChatRuns');
+  function Harness() {
+    const runs = useChatRuns('proj_dw', () => {});
+    vi.spyOn(sessions, 'useChatSessions').mockReturnValue({
+      current: { project_id: 'proj_dw', session_id: 's1', lifecycle: 'active' },
+      pending: false,
+      runs,
+    } as ReturnType<typeof sessions.useChatSessions>);
+    return (
+      <div>
+        <TicketVote turn={{ ...startTurn('待核对'), message_id: 'm1', status: 'completed' }} />
+        {runs.problem && <p role="alert">{runs.problem}</p>}
+      </div>
+    );
+  }
+  vi.stubGlobal('fetch', vi.fn(async () => reply(null, 403)));
+  render(<Harness />);
+  await user.click(screen.getByText('点赞收录工单'));
+  expect(await screen.findByRole('alert')).toHaveTextContent('request_id: r');
+});
+
+it('keeps a safe request number when the ticket list fails',async()=>{
+  start(()=>reply(null,503));
+  expect(await screen.findByText(/工单加载失败/)).toHaveTextContent('request_id: r');
 });
 
 it('groups tickets by recorded day and separates approval, pending evaluation and evolution',async()=>{
@@ -56,6 +99,10 @@ it('groups tickets by recorded day and separates approval, pending evaluation an
     return reply(null,404);
   });
   await user.click(await screen.findByText(ticket.question));
+  await user.keyboard('{Escape}');
+  expect(screen.queryByText('剔除退票')).toBeNull();
+  expect(screen.getByText(ticket.question).closest('button')).toHaveFocus();
+  await user.click(screen.getByText(ticket.question));
   expect(screen.getByText('2026-12-15')).toBeVisible();
   expect(screen.getByText('2026-12-14')).toBeVisible();
   for(const value of ['剔除退票','metric:net_amt','dw.sales.orders']) expect(screen.getByText(value)).toBeVisible();
@@ -134,7 +181,7 @@ it.each([403,409])('clears revoked or stale tickets on %s',async status=>{
   const user=start(path=>path===initial?page([ticket]):reply(null,status));
   await user.click(await screen.findByText(ticket.question));
   await user.click(screen.getByText('审定并允许召回'));
-  expect(await screen.findByText(status===403?/无权操作当前项目工单/:/工单状态已变化/)).toBeVisible();
+  expect(await screen.findByText(status===403?/无权操作当前项目工单/:/工单状态已变化/)).toHaveTextContent('request_id: r');
   expect(screen.queryByText('剔除退票')).toBeNull();
   expect(screen.queryByText(ticket.question)).toBeNull();
 });
@@ -196,6 +243,6 @@ it.each([true,false])('loads only the case bank for an authorized evaluator %s',
   const paths:string[]=[];
   start(path=>{paths.push(path);return page([]);},'proj_dw',allowed?['eval:manage']:['distill:manage'],'evaluation');
   if(allowed) expect(await screen.findByText('没有符合条件的题目。')).toBeVisible();
-  else expect(await screen.findByText(/无权访问「效果评估」/)).toBeVisible();
+  else expect(await screen.findByTestId('state-forbidden')).toHaveTextContent('IAM_PERMISSION_DENIED');
   expect(paths).toEqual(allowed?['/api/v1/eval/proj_dw/cases?page=1&page_size=20&keyword=']:[]);
 });

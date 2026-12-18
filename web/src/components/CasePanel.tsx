@@ -1,3 +1,4 @@
+import {useDraftDismissal} from './useDraftDismissal';
 import {CaseImport} from './CaseImport';
 import {GoldForm} from './GoldForm';
 import type {Gold} from '../lib/caseGold';
@@ -7,8 +8,8 @@ import {apiRequest,RequestGenerationGuard,type ApiRequestOptions} from '../lib/a
 import {AccessibleModal} from './AccessibleModal';
 
 type Item=components['schemas']['CaseItem'];
-type Page=components['schemas']['PaginatedData_CaseItem_'];
-type Props={selection?:{ids:string[];change:(ids:string[])=>void};project:components['schemas']['ProjectItem'];onUnauthorized?:ApiRequestOptions['onUnauthorized']};
+type Page=components['schemas']['EvalCasePage'];
+type Props={onRelease?:(id:string|null)=>void;onEligibility?:(eligible:boolean)=>void;onDenied?:(id:string|null)=>void;selection?:{ids:string[];change:(ids:string[],row?:Item)=>void};project:components['schemas']['ProjectItem'];onUnauthorized?:ApiRequestOptions['onUnauthorized']};
 type Action='approve'|'disable'|'enable'|'edit';
 const labels={pending_review:'待审未启用',approved:'已启用',disabled:'已停用'};
 const control='rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 disabled:opacity-50';
@@ -18,7 +19,9 @@ export function CasePanel(props:Props){
   return <CaseList key={props.project.project_id} {...props}/>;
 }
 
-function CaseList({project,onUnauthorized,selection}:Props){
+function CaseList({project,onUnauthorized,selection,onDenied,onEligibility,onRelease}:Props){
+  const [dirty,setDirty]=useState(false);
+  const [denied,setDenied]=useState(false);
   const base='/api/v1/eval/'+encodeURIComponent(project.project_id)+'/cases';
   const writable=project.status==='active';
   const warehouse=project.type==='warehouse';
@@ -31,7 +34,9 @@ function CaseList({project,onUnauthorized,selection}:Props){
   const [creating,setCreating]=useState<'single'|'batch'|null>(null);
   const [notice,setNotice]=useState('');
   const [writing,setWriting]=useState(false);
+  const exit=useDraftDismissal(dirty,writing,close);
   const [loading,setLoading]=useState(true);
+  const [requestId,setRequestId]=useState<string|null>(null);
   const [problem,setProblem]=useState('');
   const [conflict,setConflict]=useState(false);
   const missingGold=!item?.gold.expected_answer.trim() && !item?.gold.references?.length;
@@ -48,7 +53,8 @@ function CaseList({project,onUnauthorized,selection}:Props){
     void apiRequest<Page>(base+'?'+params,{signal,onUnauthorized,cache:'no-store'}).then(res=>{
       if(signal.aborted) return;
       setLoading(false);
-      if([401,403].includes(res.httpStatus)) return setProblem('无权查看当前项目题库。');
+      setRequestId(res.requestId);
+      if([401,403].includes(res.httpStatus)) return deny(res.requestId);
       if(!res.ok || !res.data || !Array.isArray(res.data.items) ||
         res.data.items.some(row=>row.project_id!==project.project_id)){
         return setProblem('题库加载失败，请刷新重试。');
@@ -56,18 +62,39 @@ function CaseList({project,onUnauthorized,selection}:Props){
       if(!res.data.items.length && Number(query.page)>1 && res.data.total_pages<Number(query.page)){
         return setQuery({...query,page:String(Math.max(1,res.data.total_pages))});
       }
+      onRelease?.(res.data.current_release_id ?? null);
       setPage(res.data);
     });
     return ()=>requests.abort();
-  },[query,base,onUnauthorized,project.project_id]);
+  },[query,base,onUnauthorized,project.project_id,onRelease]);
+
+  useEffect(()=>{
+    // A filtered or paginated page cannot establish the absence of enabled cases elsewhere.
+    const complete=!query.keyword && !query.status && page && page.total_pages<=1;
+    const available=!!page && (!complete || page.items.some(row=>row.status==='approved'));
+    onEligibility?.(available);
+    return ()=>onEligibility?.(false);
+  },[page,query,onEligibility]);
 
   useEffect(()=>{
     // The dialog trigger may disappear when a write changes the filtered list.
     if(notice) filter.current?.focus();
   },[notice]);
 
+  function deny(id:string|null){
+    setRequestId(id);
+    guard.current.abort();
+    setDenied(true);
+    setDirty(false);
+    setPage(null);
+    setItem(null);
+    setCreating(null);
+    onDenied?.(id);
+  }
+
   function close(){
     if(writing) return;
+    setDirty(false);
     setItem(null);
     setEditing(false);
     setProblem('');
@@ -89,21 +116,19 @@ function CaseList({project,onUnauthorized,selection}:Props){
     });
     if(signal.aborted) return;
     setWriting(false);
-    if([401,403].includes(result.httpStatus)){
-      setPage(null);
-      setItem(null);
-      setEditing(false);
-      return setProblem('无权操作当前项目题库。');
-    }
+    setRequestId(result.requestId);
+    if([401,403].includes(result.httpStatus)) return deny(result.requestId);
     if([404,409].includes(result.httpStatus)){
       setConflict(true);
       return setProblem('题目版本已变化，请复制需要保留的内容，关闭后重新核对最新修订。');
     }
     if(result.httpStatus===422) return setProblem('请核对金标、引用和项目类型，移除敏感内容后再试。');
     const row=result.data;
-    if(!result.ok || !row || row.project_id!==project.project_id || row.case_id!==item.case_id || row.revision<=item.revision){
+    if(!result.ok || !row || row.project_id!==project.project_id || row.case_id!==item.case_id || row.revision<=item.revision ||
+      row.status!==({edit:'pending_review',approve:'approved',enable:'approved',disable:'disabled'} as const)[action]){
       return setProblem('操作未确认，请刷新题库核对。');
     }
+    setDirty(false);
     selection?.change(selection.ids.filter(id=>id!==row.case_id));
     setEditing(false);
     // A changed question may leave the search, and updated_at determines page order.
@@ -117,6 +142,8 @@ function CaseList({project,onUnauthorized,selection}:Props){
     setPage(current=>current && {...current,items:[row,...current.items.filter(old=>old.case_id!==row.case_id)]});
   }
 
+  const trace=requestId?' request_id: '+requestId:'';
+  if(denied) return <p role="alert">无权操作当前项目题库。{trace}</p>;
   return <section className="space-y-3 text-sm [overflow-wrap:anywhere]">
     <h2 className="text-base font-semibold">题库管理 · {project.name}</h2>
     <p className="text-[var(--muted)]">新题待审、未运行，审定后启用。题库状态不代表评测结果，停用不影响历史报告。</p>
@@ -134,13 +161,15 @@ function CaseList({project,onUnauthorized,selection}:Props){
       </fieldset>
     </form>
     {notice && <p role="status">{notice}</p>}
+    {page && writable && !query.keyword && !query.status && page.total_pages<=1 && !page.items.some(row=>row.status==='approved') &&
+      <p>未运行 · 请先审定并启用题目。</p>}
     {page && writable && <div className="flex flex-wrap gap-2">
       <button className={primary} onClick={()=>{setCreating('single');setNotice('');}}>新增题目</button>
       <button className={control} onClick={()=>{setCreating('batch');setNotice('');}}>批量导入</button>
     </div>}
     {creating && writable && <CaseImport base={base} project={project} batch={creating==='batch'}
       onUnauthorized={onUnauthorized} onClose={()=>setCreating(null)}
-      onDenied={()=>{setPage(null);setCreating(null);setProblem('无权操作当前项目题库。');}}
+      onDenied={deny}
       onSaved={count=>{
         setCreating(null);
         setKeyword('');
@@ -148,14 +177,14 @@ function CaseList({project,onUnauthorized,selection}:Props){
         setQuery({...query,page:'1',keyword:'',status:''});
       }}/>}
     {loading && <p role="status">正在读取题库…</p>}
-    {!item && problem && <p role="alert">{problem}</p>}
+    {!item && problem && <p role="alert">{problem}{trace}</p>}
     {page && <>
       {!page.items.length && <p role="status">没有符合条件的题目。</p>}
       {page.items.map(row=><div key={row.case_id} className="flex items-center gap-3">
         {selection && row.status==='approved' && <input className="size-4 shrink-0 accent-[var(--primary)]" type="checkbox"
           aria-label={'选择 '+row.case_id} checked={selection.ids.includes(row.case_id)}
           disabled={selection.ids.length>=100 && !selection.ids.includes(row.case_id)}
-          onChange={e=>selection.change(e.target.checked?[...selection.ids,row.case_id]:selection.ids.filter(id=>id!==row.case_id))}/>}
+          onChange={e=>selection.change(e.target.checked?[...selection.ids,row.case_id]:selection.ids.filter(id=>id!==row.case_id),row)}/>}
         <button className="flex w-full flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-4 text-left hover:bg-[var(--hover)]"
         onClick={()=>{setItem(row);setNotice('');}}>
         <span className="min-w-0">
@@ -170,8 +199,8 @@ function CaseList({project,onUnauthorized,selection}:Props){
         <button className={control} disabled={page.page>=page.total_pages} onClick={()=>setQuery({...query,page:String(page.page+1)})}>下一页</button>
       </div>
     </>}
-    <AccessibleModal open={!!item} title="核对题目金标" maxWidthClass="max-w-2xl" onClose={close}>
-      {item && <section className="space-y-3 [overflow-wrap:anywhere]">
+    <AccessibleModal open={!!item} title="核对题目金标" maxWidthClass="max-w-2xl" onClose={exit.dismiss}>
+      {item && <section onChange={()=>setDirty(true)} className="space-y-3 [overflow-wrap:anywhere]">
         <p role="status">{item.case_id} · 修订 {item.revision} · {labels[item.status]} · {item.ticket_id?'来源工单 '+item.ticket_id:'人工录入'}</p>
         {editing?<GoldForm gold={item.gold} warehouse={warehouse} disabled={writing || conflict} onSave={gold=>void change('edit',gold)}/>:<>
         <h3 className="font-semibold">{item.gold.question}</h3>
@@ -197,8 +226,9 @@ function CaseList({project,onUnauthorized,selection}:Props){
           {item.status==='disabled' && <button className={primary} onClick={()=>void change('enable')}>重新启用</button>}
         </fieldset>}
         </>}
-        {problem && <p role="alert">{problem}</p>}
+        {problem && <p role="alert">{problem}{trace}</p>}
       </section>}
     </AccessibleModal>
+    {exit.confirmation}
   </section>;
 }

@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
@@ -61,6 +61,50 @@ describe('AgentRunnersModelsFlow integration (S13.2 & S13-A2)', () => {
     vi.unstubAllGlobals();
   });
 
+  it.each(['probe-last','refresh-last','ignored','wrong-gateway'])('keeps capability results on the saved configuration (%s)',async mode=>{
+    const user=userEvent.setup();
+    const delayed=createDeferred<Response>();
+    let version=1;
+    const gateway='https://gateway.internal';
+    const ok=(data:unknown)=>jsonResponse({code:'OK',data,request_id:'trace'});
+    const cap=(v:number)=>({snapshot_id:'cap-'+v,model_id:'qa',gateway_config_version:v,gateway_base_url:gateway,
+      probe_status:'ok',vision_status:'unknown',thinking_status:'unknown',probed_at_utc:'version-'+v});
+    const list=(v:number)=>ok({platform_config_version:v,platform_gateway_base_url:gateway,items:[cap(v)]});
+    const saved:unknown[]=[];
+    vi.stubGlobal('fetch',vi.fn(async(path:string,init:RequestInit)=>{
+      if(path.endsWith('/auth/session'))return adminSessionResponse();
+      if(path.endsWith('/platform-sk')){
+        if(init.method==='PUT'){version++;saved.push(JSON.parse(String(init.body)));}
+        return ok({version,base_url:gateway,approved_base_urls:[gateway],default_distill_model:'',default_verify_model:'qa#private'});
+      }
+      if(path.endsWith('/capabilities'))return version===2 && mode==='refresh-last'?delayed.promise:list(version);
+      if(path.endsWith('/probe'))return delayed.promise;
+      return ok({items:[],total:0});
+    }));
+    render(<App/>);
+    await user.click(await screen.findByTestId('tab-gov-platform'));
+    const input=await screen.findByTestId('input-probe-model-id');
+    await user.type(input,'qa#custom');
+    expect(input).toHaveValue('qa#custom');
+    await user.clear(input);await user.type(input,'qa');
+    await user.click(screen.getByTestId('checkbox-probe-authorized'));
+    if(mode!=='refresh-last')await user.click(screen.getByTestId('btn-probe-model'));
+    const generation=screen.getByTestId('input-platform-distill-model');
+    await user.type(generation,'generation#custom');
+    expect(generation).toHaveValue('generation#custom');
+    expect(screen.getByTestId('platform-admin-panel').innerHTML).not.toContain('qa#private');
+    if(mode==='probe-last' || mode==='refresh-last'){
+      await user.click(screen.getByTestId('btn-save-platform-sk'));
+      expect(saved[0]).toMatchObject({default_distill_model:'generation#custom',default_verify_model:'qa#private'});
+      if(mode==='refresh-last')await user.click(screen.getByTestId('btn-save-platform-sk'));
+      await screen.findByText('version-'+version,{exact:false});
+    }
+    const snapshot={...cap(1),probed_at_utc:'discard-me',gateway_base_url:mode==='wrong-gateway'?'other':gateway};
+    await act(async()=>delayed.resolve(mode==='refresh-last'?list(2):ok({snapshot,stale_ignored:mode==='ignored',probe_status:'ok'})));
+    expect(screen.getByTestId('cap-probed-at-qa')).toHaveTextContent('version-'+version);
+    expect(screen.queryByText(/discard-me/)).toBeNull();
+  });
+
   it('registers only package metadata and distinguishes enabled, verified, and disabled runners',async()=>{
     const user=userEvent.setup();
     const calls:unknown[]=[];
@@ -88,8 +132,9 @@ describe('AgentRunnersModelsFlow integration (S13.2 & S13-A2)', () => {
     }));
     render(<App/>);
     await user.click(await screen.findByTestId('tab-gov-platform'));
-    expect(await screen.findByTestId('runner-card-claude')).toHaveTextContent('anthropic_claude');
-    expect(screen.getByTestId('runner-card-codex')).toHaveTextContent('openai_codex');
+    expect(await screen.findByTestId('runner-card-claude')).toHaveTextContent('Claude Code 协议');
+    expect(screen.getByTestId('runner-card-codex')).toHaveTextContent('Codex 协议');
+    expect(screen.getByTestId('platform-admin-panel').innerHTML).not.toMatch(/#claude|internal\.corp/);
     await user.click(screen.getByTestId('btn-open-verify-claude'));
     await user.click(screen.getByTestId('btn-submit-verify-runner'));
     expect(await screen.findByText(/已通过启动与协议握手，仍处于禁用状态/)).toBeVisible();
@@ -315,6 +360,8 @@ describe('AgentRunnersModelsFlow integration (S13.2 & S13-A2)', () => {
     expect(await screen.findByTestId('agent-runners-section')).toBeInTheDocument();
 
     // Seeded pi starts unverified & unselectable; stale snapshot shows 过期快照
+    expect(screen.getByTestId('agent-runners-section').innerHTML).not.toMatch(/internal\.corp|#claude/);
+    expect(screen.getByTestId('input-probe-model-id')).toHaveValue('');
     expect(screen.getByTestId('runner-selectable-pi')).toHaveTextContent('未就绪不可选');
     expect(screen.getByTestId('cap-stale-legacy-model')).toHaveTextContent('过期快照');
 
@@ -335,7 +382,7 @@ describe('AgentRunnersModelsFlow integration (S13.2 & S13-A2)', () => {
     await user.type(screen.getByTestId('input-verify-runner-digest'), badUpgradeDigest);
     await user.click(screen.getByTestId('btn-submit-verify-runner'));
     await waitFor(() => {
-      expect(screen.getByTestId('runner-diagnostic-pi')).toHaveTextContent('Candidate handshake failed');
+      expect(screen.getByTestId('runner-diagnostic-pi')).toHaveTextContent('核对版本与握手协议');
     });
     expect(screen.getByTestId('runner-active-version-pi')).toHaveTextContent('0.52.3');
 
@@ -347,6 +394,8 @@ describe('AgentRunnersModelsFlow integration (S13.2 & S13-A2)', () => {
     const modelInput = screen.getByTestId('input-probe-model-id') as HTMLInputElement;
     await user.clear(modelInput);
     await user.type(modelInput, 'model-slow');
+    expect(screen.getByTestId('btn-probe-model')).toBeDisabled();
+    await user.click(screen.getByTestId('checkbox-probe-authorized'));
     await user.click(screen.getByTestId('btn-probe-model'));
 
     // Switch user selection while model-slow probe is in flight

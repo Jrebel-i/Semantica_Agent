@@ -8,6 +8,9 @@ import {
   Sliders,
   Sparkles,
 } from 'lucide-react';
+import { modelLabel, operationFailure } from './operationLabels';
+import { useDraftDismissal } from './useDraftDismissal';
+import type { AccessResult } from './useOperationAccess';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   createAgentRunner,
@@ -25,10 +28,13 @@ interface AgentRunnersModelsSectionProps {
   runners: AgentRunnerItem[];
   capabilities: ModelCapabilityItem[];
   platformConfigVersion: number;
+  gateway:string;
+  configGeneration:{readonly current:number};
+  savingConfig:boolean;
   onRunnerSaved: (runner: AgentRunnerItem) => void;
   onCapabilityUpdated: (snapshot: ModelCapabilityItem) => void;
   onBanner: (banner: { kind: 'ok' | 'error'; text: string } | null) => void;
-  onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
+  deny: (response: AccessResult) => boolean;
 }
 
 const READINESS_META: Record<string, { label: string; cls: string }> = {
@@ -51,6 +57,8 @@ const THINKING_BADGE: Record<string, { label: string; cls: string }> = {
   unknown: { label: '思考：未知', cls: 'bg-amber-500/15 text-amber-900 dark:text-amber-200' },
 };
 
+const protocols:Record<ProtocolFamily,string>={pi_rpc:'Pi RPC',anthropic_claude:'Claude Code 协议',openai_codex:'Codex 协议'};
+
 function parseModelsCsv(raw: string): string[] {
   return raw
     .split(/[\n,]/)
@@ -60,18 +68,20 @@ function parseModelsCsv(raw: string): string[] {
 
 function summarizeProtocolCapabilities(caps: Record<string, unknown> | undefined): string {
   if (!caps) return '待握手探测';
-  const entries = Object.entries(caps).map(([k, v]) => `${k}=${String(v)}`);
-  return entries.length > 0 ? entries.join(' · ') : '已通过基础握手';
+  return `已通过基础握手 · ${Object.keys(caps).length} 项能力`;
 }
 
 export function AgentRunnersModelsSection({
   runners,
   capabilities,
   platformConfigVersion,
+  configGeneration,
+  gateway,
+  savingConfig,
   onRunnerSaved,
   onCapabilityUpdated,
   onBanner,
-  onUnauthorized,
+  deny,
 }: AgentRunnersModelsSectionProps) {
   // Register modal state
   const [registerOpen, setRegisterOpen] = useState(false);
@@ -90,7 +100,7 @@ export function AgentRunnersModelsSection({
   const [editName, setEditName] = useState('');
   const [editVersion, setEditVersion] = useState('');
   const [editDigest, setEditDigest] = useState('');
-  const [editModelsCsv, setEditModelsCsv] = useState('');
+  const [editModelsCsv, setEditModelsCsv] = useState<string|null>(null);
   const [editEnabled, setEditEnabled] = useState(true);
   const [editRunnerError, setEditRunnerError] = useState<string | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
@@ -103,8 +113,14 @@ export function AgentRunnersModelsSection({
   const [runningVerify, setRunningVerify] = useState(false);
 
   // Model capability probing state (isolated against late responses)
-  const [selectedModelId, setSelectedModelId] = useState('deepseek-v4.1-flash#claude');
-  const [explicitAuthorized, setExplicitAuthorized] = useState(true);
+  const [probeInput,setProbeInput]=useState('');
+  const [quickSelection,setQuickSelection]=useState<string|null>(null);
+  const selectedModelId=quickSelection ?? probeInput;
+  const [explicitAuthorized, setExplicitAuthorized] = useState(false);
+  const [dirty,setDirty]=useState(false);
+  const exit=useDraftDismissal(dirty && !!(registerOpen || editingRunner || verifyingRunner),savingRegister || savingEdit || runningVerify,()=>{
+    setRegisterOpen(false);setEditingRunner(null);setVerifyingRunner(null);setDirty(false);
+  });
   const [probingModels, setProbingModels] = useState<string[]>([]);
   const probeSeqByModelRef = useRef<Map<string, number>>(new Map());
   const mountedRef = useRef(true);
@@ -115,6 +131,11 @@ export function AgentRunnersModelsSection({
       mountedRef.current = false;
     };
   }, []);
+
+  useEffect(()=>{
+    setProbingModels([]);
+    setQuickSelection(null);
+  },[platformConfigVersion,gateway]);
 
   const quickModels = Array.from(
     new Set([
@@ -132,6 +153,7 @@ export function AgentRunnersModelsSection({
     setRegModelsCsv('');
     setRegDigest('');
     setRegError(null);
+    setDirty(false);
     setRegisterOpen(true);
   };
 
@@ -159,15 +181,9 @@ export function AgentRunnersModelsSection({
     });
     setSavingRegister(false);
 
-    if (res.kind === 'unauthorized') {
-      setRegisterOpen(false);
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-      return;
-    }
+    if (deny(res)) return;
     if (!res.ok || !res.data) {
-      setRegError(
-        `${res.code}: ${res.message}${res.requestId ? ` (request_id: ${res.requestId})` : ''}`,
-      );
+      setRegError(operationFailure(res));
       return;
     }
     onRunnerSaved(res.data);
@@ -179,11 +195,12 @@ export function AgentRunnersModelsSection({
   };
 
   const openEditModal = (runner: AgentRunnerItem) => {
+    setDirty(false);
     setEditingRunner(runner);
     setEditName(runner.display_name);
     setEditVersion(runner.pinned_version);
     setEditDigest(runner.candidate_image_digest ?? runner.active_image_digest ?? '');
-    setEditModelsCsv((runner.default_models ?? []).join(', '));
+    setEditModelsCsv(null);
     setEditEnabled(runner.enabled);
     setEditRunnerError(null);
   };
@@ -191,6 +208,7 @@ export function AgentRunnersModelsSection({
   const handleEditSubmit = async (event: FormEvent) => {
     event.preventDefault();
     if (!editingRunner) return;
+    const original=editingRunner.default_models ?? [];
     setSavingEdit(true);
     setEditRunnerError(null);
     const res = await updateAgentRunner(editingRunner.agent_id, {
@@ -198,20 +216,14 @@ export function AgentRunnersModelsSection({
       display_name: editName.trim(),
       pinned_version: editVersion.trim() || null,
       candidate_image_digest: editDigest.trim() || null,
-      default_models: parseModelsCsv(editModelsCsv),
+      default_models: editModelsCsv===null ? original : parseModelsCsv(editModelsCsv),
       enabled: editEnabled,
     });
     setSavingEdit(false);
 
-    if (res.kind === 'unauthorized') {
-      setEditingRunner(null);
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-      return;
-    }
+    if (deny(res)) return;
     if (!res.ok || !res.data) {
-      setEditRunnerError(
-        `${res.code}: ${res.message}${res.requestId ? ` (request_id: ${res.requestId})` : ''}`,
-      );
+      setEditRunnerError(operationFailure(res));
       return;
     }
     onRunnerSaved(res.data);
@@ -223,6 +235,7 @@ export function AgentRunnersModelsSection({
   };
 
   const openVerifyModal = (runner: AgentRunnerItem) => {
+    setDirty(false);
     setVerifyingRunner(runner);
     setVerifyVersion(runner.candidate_version ?? runner.pinned_version);
     setVerifyDigest(runner.candidate_image_digest ?? runner.active_image_digest ?? '');
@@ -241,15 +254,9 @@ export function AgentRunnersModelsSection({
     });
     setRunningVerify(false);
 
-    if (res.kind === 'unauthorized') {
-      setVerifyingRunner(null);
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-      return;
-    }
+    if (deny(res)) return;
     if (!res.ok || !res.data) {
-      setVerifyError(
-        `${res.code}: ${res.message}${res.requestId ? ` (request_id: ${res.requestId})` : ''}`,
-      );
+      setVerifyError(operationFailure(res));
       return;
     }
     onRunnerSaved(res.data.runner);
@@ -268,12 +275,14 @@ export function AgentRunnersModelsSection({
     const result = verified ? '已通过启动与协议握手' : READINESS_META[verification_status].label;
     onBanner({
       kind: verified ? 'ok' : 'error',
-      text: `运行器 ${runner.display_name} ${result}，${availability}。`,
+      text: `运行器 ${runner.display_name} ${result}，${availability}。${!verified && res.requestId ? ' request_id: '+res.requestId : ''}`,
     });
   };
 
   const handleProbeModel = async (event: FormEvent) => {
     event.preventDefault();
+    if (savingConfig || !explicitAuthorized || probingModels.includes(selectedModelId.trim())) return;
+    const epoch=configGeneration.current;
     const targetModel = selectedModelId.trim();
     if (!targetModel) {
       onBanner({ kind: 'error', text: '请输入要探测的模型标识。' });
@@ -290,32 +299,24 @@ export function AgentRunnersModelsSection({
       expected_config_version: platformConfigVersion,
     });
 
-    if (!mountedRef.current) return;
-    setProbingModels((prev) => prev.filter((item) => item !== targetModel));
-
-    if (res.kind === 'unauthorized') {
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-      return;
-    }
-    // Client-side late response guard: ignore older probe for the same model, NEVER alter selectedModelId
-    if ((probeSeqByModelRef.current.get(targetModel) ?? 0) !== nextSeq) {
-      return;
-    }
+    if (!mountedRef.current || deny(res)) return;
+    if (probeSeqByModelRef.current.get(targetModel)!==nextSeq) return;
+    setProbingModels(prev=>prev.filter(item=>item!==targetModel));
+    if(epoch!==configGeneration.current) return;
     if (!res.ok || !res.data) {
       onBanner({
         kind: 'error',
-        text: `${res.code}: ${res.message}${res.requestId ? ` (request_id: ${res.requestId})` : ''}`,
+        text: operationFailure(res),
       });
       return;
     }
 
-    if (res.data.stale_ignored) {
-      if (res.data.snapshot) {
-        onCapabilityUpdated(res.data.snapshot);
-      }
+    const snapshot=res.data.snapshot;
+    if (res.data.stale_ignored || (snapshot && (snapshot.model_id!==targetModel ||
+        snapshot.gateway_config_version!==platformConfigVersion || snapshot.gateway_base_url!==gateway))) {
       onBanner({
         kind: 'error',
-        text: `模型 ${targetModel} 的迟到探测结果未覆盖新配置（已丢弃过期写入）。`,
+        text: `模型 ${modelLabel(targetModel)} 的迟到探测结果未覆盖新配置（已丢弃过期写入）。`,
       });
       return;
     }
@@ -324,18 +325,20 @@ export function AgentRunnersModelsSection({
       onCapabilityUpdated(res.data.snapshot);
     }
 
+    const diagnostic = res.data.probe_status !== 'ok' && res.requestId ? ` request_id: ${res.requestId}` : '';
     const visionLabel = VISION_BADGE[res.data.vision_status]?.label ?? res.data.vision_status;
     const thinkingLabel =
       THINKING_BADGE[res.data.thinking_status]?.label ?? res.data.thinking_status;
     onBanner({
       kind: res.data.probe_status === 'ok' ? 'ok' : 'error',
-      text: `模型 ${targetModel} 探测完成：${visionLabel}，${thinkingLabel}（测量时间：${res.data.measured_at_utc}）。`,
+      text: `模型 ${modelLabel(targetModel)} 探测完成：${visionLabel}，${thinkingLabel}（测量时间：${res.data.measured_at_utc}）。${diagnostic}`,
     });
   };
 
   return (
     <div className="space-y-6">
       {/* 1. Agent Runners Registry & Startup/Handshake Readiness */}
+      {exit.confirmation}
       <section data-testid="agent-runners-section" className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -367,7 +370,7 @@ export function AgentRunnersModelsSection({
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-[14px] font-semibold">{runner.display_name}</span>
                     <span className="rounded-md bg-[var(--rail)] px-2 py-0.5 font-mono text-[11px] text-[var(--muted)]">
-                      {runner.protocol_family}
+                      {protocols[runner.protocol_family]}
                     </span>
                     <span className="rounded-md bg-[var(--rail)] px-2 py-0.5 text-[11px] text-[var(--muted)]">
                       {runner.builtin ? '内置' : '自定义'}
@@ -467,7 +470,7 @@ export function AgentRunnersModelsSection({
                   <span>
                     默认模型：
                     <span className="font-mono text-[var(--ink)]">
-                      {defaultModels.length > 0 ? defaultModels.join(', ') : '未勾选'}
+                      {defaultModels.length > 0 ? defaultModels.map(modelLabel).join(', ') : '未勾选'}
                     </span>
                   </span>
                   <span>
@@ -492,7 +495,7 @@ export function AgentRunnersModelsSection({
                     ) : (
                       <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                     )}
-                    <span className="break-words">{runner.last_diagnostic}</span>
+                    <span className="break-words">{'未通过验证，请核对版本与握手协议。'}</span>
                   </div>
                 )}
               </article>
@@ -526,9 +529,9 @@ export function AgentRunnersModelsSection({
                 id="probe-model-id"
                 data-testid="input-probe-model-id"
                 type="text"
-                value={selectedModelId}
-                onChange={(e) => setSelectedModelId(e.target.value)}
-                placeholder="例如 deepseek-v4.1-flash#claude"
+                value={probeInput}
+                onChange={e=>{setQuickSelection(null);setProbeInput(e.target.value);}}
+                placeholder={quickSelection?'使用已选模型，输入可替换':'输入模型标识'}
                 className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[12px]"
               />
             </div>
@@ -546,7 +549,7 @@ export function AgentRunnersModelsSection({
             <button
               type="submit"
               data-testid="btn-probe-model"
-              disabled={!selectedModelId.trim() || probingModels.includes(selectedModelId.trim())}
+              disabled={savingConfig || !explicitAuthorized || !selectedModelId.trim() || probingModels.includes(selectedModelId.trim())}
               className="rounded-[9px] bg-[var(--primary)] px-4 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-55"
             >
               {probingModels.includes(selectedModelId.trim()) ? '探测中…' : '立即探测能力'}
@@ -560,15 +563,19 @@ export function AgentRunnersModelsSection({
                 <button
                   key={mid}
                   type="button"
-                  data-testid={`chip-probe-model-${mid}`}
-                  onClick={() => setSelectedModelId(mid)}
+                  data-testid={`chip-probe-model-${modelLabel(mid)}`}
+                  aria-pressed={selectedModelId===mid}
+                  onClick={()=>{
+                    setQuickSelection(mid);
+                    setProbeInput(modelLabel(mid)===mid ? mid : '');
+                  }}
                   className={`rounded-full border px-2.5 py-0.5 font-mono ${
                     selectedModelId === mid
                       ? 'border-[var(--accent)] bg-[var(--tint)] text-[var(--accent)]'
                       : 'border-[var(--line)] bg-[var(--paper)] text-[var(--muted)] hover:bg-[var(--hover)]'
                   }`}
                 >
-                  {mid}
+                  {modelLabel(mid)}
                 </button>
               ))}
             </div>
@@ -588,21 +595,21 @@ export function AgentRunnersModelsSection({
               return (
                 <article
                   key={cap.snapshot_id}
-                  data-testid={`capability-card-${cap.model_id}`}
+                  data-testid={`capability-card-${modelLabel(cap.model_id)}`}
                   className="space-y-1.5 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3.5"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-mono text-[13px] font-semibold">{cap.model_id}</span>
+                      <span className="font-mono text-[13px] font-semibold">{modelLabel(cap.model_id)}</span>
                       <span
-                        data-testid={`cap-vision-${cap.model_id}`}
+                        data-testid={`cap-vision-${modelLabel(cap.model_id)}`}
                         className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${vBadge.cls}`}
                       >
                         <Eye className="h-3 w-3" />
                         <span>{vBadge.label}</span>
                       </span>
                       <span
-                        data-testid={`cap-thinking-${cap.model_id}`}
+                        data-testid={`cap-thinking-${modelLabel(cap.model_id)}`}
                         className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${tBadge.cls}`}
                       >
                         {tBadge.label}
@@ -610,10 +617,10 @@ export function AgentRunnersModelsSection({
                       </span>
                       {cap.snapshot_stale && (
                         <span
-                          data-testid={`cap-stale-${cap.model_id}`}
+                          data-testid={`cap-stale-${modelLabel(cap.model_id)}`}
                           className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-900 dark:text-amber-200"
                         >
-                          过期快照{cap.stale_reason ? ` (${cap.stale_reason})` : ''}
+                          过期快照，请重新探测
                         </span>
                       )}
                     </div>
@@ -623,21 +630,21 @@ export function AgentRunnersModelsSection({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-[var(--muted)]">
-                    <span data-testid={`cap-probed-at-${cap.model_id}`}>
+                    <span data-testid={`cap-probed-at-${modelLabel(cap.model_id)}`}>
                       实测时间：{cap.probed_at_utc}
                     </span>
                     <span>
                       延迟：{cap.latency_ms !== null && cap.latency_ms !== undefined ? `${cap.latency_ms} ms` : '-'}
                     </span>
-                    <span className="break-all">网关：{cap.gateway_base_url}</span>
+
                   </div>
 
                   {cap.diagnostic && (
                     <div
-                      data-testid={`cap-diagnostic-${cap.model_id}`}
+                      data-testid={`cap-diagnostic-${modelLabel(cap.model_id)}`}
                       className="break-words text-[11px] text-red-800 dark:text-red-200"
                     >
-                      诊断：{cap.diagnostic}
+                      探测异常，请核对网关配置与模型授权。
                     </div>
                   )}
                 </article>
@@ -653,9 +660,9 @@ export function AgentRunnersModelsSection({
         title="注册自定义 Agent 运行器"
         description="只接受受控 NPM 包、固定版本与协议族。服务端核验镜像并验证启动与握手后，已启用的版本才可选。"
         testId="register-runner-modal"
-        onClose={() => !savingRegister && setRegisterOpen(false)}
+        onClose={exit.dismiss}
       >
-        <form onSubmit={(e) => void handleRegisterSubmit(e)} className="space-y-3">
+        <form onChange={()=>setDirty(true)} onSubmit={(e) => void handleRegisterSubmit(e)} className="space-y-3">
           <div className="grid gap-3 sm:grid-cols-2">
             <div>
               <label htmlFor="reg-runner-id" className="block text-[12px] font-medium">
@@ -726,9 +733,7 @@ export function AgentRunnersModelsSection({
               onChange={(e) => setRegProtocol(e.target.value as ProtocolFamily)}
               className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-[12px]"
             >
-              <option value="pi_rpc">pi_rpc</option>
-              <option value="anthropic_claude">anthropic_claude</option>
-              <option value="openai_codex">openai_codex</option>
+              {Object.entries(protocols).map(([value,label])=><option key={value} value={value}>{label}</option>)}
             </select>
           </div>
 
@@ -742,7 +747,7 @@ export function AgentRunnersModelsSection({
               type="text"
               value={regModelsCsv}
               onChange={(e) => setRegModelsCsv(e.target.value)}
-              placeholder="例如 deepseek-v4.1-flash#claude, qwen3-coder-plus"
+              placeholder="输入模型标识，用逗号分隔"
               className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[12px]"
             />
           </div>
@@ -775,7 +780,7 @@ export function AgentRunnersModelsSection({
           <div className="flex justify-end gap-2 pt-1">
             <button
               type="button"
-              onClick={() => setRegisterOpen(false)}
+              onClick={exit.dismiss}
               disabled={savingRegister}
               className="rounded-[9px] border border-[var(--line)] px-3.5 py-1.5 text-[12px] hover:bg-[var(--hover)]"
             >
@@ -799,9 +804,9 @@ export function AgentRunnersModelsSection({
         title={editingRunner ? `配置与升级 ${editingRunner.display_name}` : '编辑运行器'}
         description="修改版本或镜像摘要仅暂存候选版本，不会覆盖正在服务的已验证版本。"
         testId="edit-runner-modal"
-        onClose={() => !savingEdit && setEditingRunner(null)}
+        onClose={exit.dismiss}
       >
-        <form onSubmit={(e) => void handleEditSubmit(e)} className="space-y-3">
+        <form onChange={()=>setDirty(true)} onSubmit={(e) => void handleEditSubmit(e)} className="space-y-3">
           <div>
             <label htmlFor="edit-runner-name" className="block text-[12px] font-medium">
               显示名称
@@ -842,6 +847,9 @@ export function AgentRunnersModelsSection({
             />
           </div>
           <div>
+            <p className="text-xs text-[var(--muted)]">当前 · {editingRunner?.default_models?.map(modelLabel).join('、') || '未设置'}{' '}
+              <button type="button" disabled={savingEdit} onClick={()=>{setDirty(true);setEditModelsCsv('');}}>清空模型列表</button>
+            </p>
             <label htmlFor="edit-runner-models" className="block text-[12px] font-medium">
               默认模型列表（逗号分隔）
             </label>
@@ -849,7 +857,8 @@ export function AgentRunnersModelsSection({
               id="edit-runner-models"
               data-testid="input-edit-runner-models"
               type="text"
-              value={editModelsCsv}
+              value={editModelsCsv ?? ''}
+              placeholder={editModelsCsv===null?'保留当前列表，输入后整体替换':'将替换当前列表'}
               onChange={(e) => setEditModelsCsv(e.target.value)}
               className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[12px]"
             />
@@ -877,7 +886,7 @@ export function AgentRunnersModelsSection({
           <div className="flex justify-end gap-2 pt-1">
             <button
               type="button"
-              onClick={() => setEditingRunner(null)}
+              onClick={exit.dismiss}
               disabled={savingEdit}
               className="rounded-[9px] border border-[var(--line)] px-3.5 py-1.5 text-[12px] hover:bg-[var(--hover)]"
             >
@@ -901,9 +910,9 @@ export function AgentRunnersModelsSection({
         title={verifyingRunner ? `验证 ${verifyingRunner.display_name} 启动与握手` : '验证运行器'}
         description="执行启动和协议握手验证。验证成功后切换生效版本，禁用状态保持不变。"
         testId="verify-runner-modal"
-        onClose={() => !runningVerify && setVerifyingRunner(null)}
+        onClose={exit.dismiss}
       >
-        <form onSubmit={(e) => void handleVerifySubmit(e)} className="space-y-3">
+        <form onChange={()=>setDirty(true)} onSubmit={(e) => void handleVerifySubmit(e)} className="space-y-3">
           <div>
             <label htmlFor="verify-runner-ver" className="block text-[12px] font-medium">
               待验证版本 (SemVer)
@@ -945,7 +954,7 @@ export function AgentRunnersModelsSection({
           <div className="flex justify-end gap-2 pt-1">
             <button
               type="button"
-              onClick={() => setVerifyingRunner(null)}
+              onClick={exit.dismiss}
               disabled={runningVerify}
               className="rounded-[9px] border border-[var(--line)] px-3.5 py-1.5 text-[12px] hover:bg-[var(--hover)]"
             >

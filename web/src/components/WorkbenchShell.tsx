@@ -62,6 +62,7 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
   const chat = useChatSessions();
   const unresolved = !!route.projectId && !activeProject;
   const nav = navigation(unresolved ? null : session, activeProject);
+  const settings = unresolved ? navigation(session, null).settings : nav.settings;
   const user = session.user;
   const display = user.display_name || user.username;
   const view = getViewDefinition(route.view);
@@ -175,7 +176,7 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
           <span>{user.auth_method === 'password' ? '账号密码登录' : '钉钉登录'}</span>
           <button data-testid="btn-logout" className="flex items-center gap-1" onClick={onLogout}><LogOut size={13} />退出登录</button>
         </div>
-        {nav.settings ? <Link className="workbench-nav" title="打开个人设置" aria-label="个人设置" to={nav.settings.path} onClick={leaveNav}>{account}</Link>
+        {settings ? <Link className="workbench-nav" title="打开个人设置" aria-label="个人设置" to={settings.path} onClick={leaveNav}>{account}</Link>
           : <div className="workbench-nav">{account}</div>}
       </footer>
     </div>;

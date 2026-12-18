@@ -1563,6 +1563,8 @@ it('upvotes a completed turn once without sending content and restores its ticke
   await user.click(open);
   await user.dblClick(await screen.findByRole('button',{name:'点赞收录工单'}));
   expect(await screen.findByText('已点赞 · T1 · 待审定')).toBeVisible();
+  expect(screen.queryByRole('link',{name:/评测|评估|历史工单/})).toBeNull();
+  expect(vi.mocked(fetch).mock.calls.map(([path])=>String(path)).join(' ')).not.toMatch(/\/api\/v1\/(eval|tickets)\//);
   expect(writes).toEqual([[root+'/s1/messages/m1/upvote-ticket?project_id=kb_gamma',null]]);
   ticket={ticket_id:'T1',status:'approved'};
   await user.click(screen.getByRole('button',{name:'口径'}));

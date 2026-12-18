@@ -51,6 +51,7 @@ export async function listUsers(
   qs.set('page', String(params.page ?? 1));
   qs.set('page_size', String(params.pageSize ?? 50));
   return apiRequest<PaginatedIamUsers>(`/api/v1/iam/users?${qs.toString()}`, {
+    cache: 'no-store',
     method: 'GET',
     signal,
   });
@@ -71,7 +72,7 @@ export async function listProjectMembers(
 ): Promise<ApiResult<ProjectMembersData>> {
   return apiRequest<ProjectMembersData>(
     `/api/v1/projects/${encodeURIComponent(projectId)}/members`,
-    { method: 'GET', signal },
+    { method: 'GET', cache: 'no-store', signal },
   );
 }
 

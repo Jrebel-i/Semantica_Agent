@@ -1911,6 +1911,50 @@
         "title": "ApiEnvelope[DtbPullOverviewData]",
         "type": "object"
       },
+      "ApiEnvelope_EvalCasePage_": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EvalCasePage"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "title": "ApiEnvelope[EvalCasePage]",
+        "type": "object"
+      },
       "ApiEnvelope_EvalReport_": {
         "properties": {
           "code": {
@@ -2657,50 +2701,6 @@
           "request_id"
         ],
         "title": "ApiEnvelope[OssieReport]",
-        "type": "object"
-      },
-      "ApiEnvelope_PaginatedData_CaseItem__": {
-        "properties": {
-          "code": {
-            "title": "Code",
-            "type": "string"
-          },
-          "data": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/PaginatedData_CaseItem_"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "message": {
-            "title": "Message",
-            "type": "string"
-          },
-          "request_id": {
-            "title": "Request Id",
-            "type": "string"
-          },
-          "trace_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Trace Id"
-          }
-        },
-        "required": [
-          "code",
-          "message",
-          "request_id"
-        ],
-        "title": "ApiEnvelope[PaginatedData[CaseItem]]",
         "type": "object"
       },
       "ApiEnvelope_PaginatedData_ChatSessionItem__": {
@@ -11403,6 +11403,54 @@
         "title": "EditSQL",
         "type": "object"
       },
+      "EvalCasePage": {
+        "properties": {
+          "current_release_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Release Id"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/CaseItem"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "page": {
+            "title": "Page",
+            "type": "integer"
+          },
+          "page_size": {
+            "title": "Page Size",
+            "type": "integer"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          },
+          "total_pages": {
+            "title": "Total Pages",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "page",
+          "page_size",
+          "total",
+          "total_pages",
+          "current_release_id"
+        ],
+        "title": "EvalCasePage",
+        "type": "object"
+      },
       "EvalConfirmation": {
         "properties": {
           "candidate_sql": {
@@ -12505,6 +12553,47 @@
             },
             "title": "Authorized Projects",
             "type": "array"
+          },
+          "expected_memberships": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Memberships"
+          },
+          "expected_role_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Role Id"
+          },
+          "expected_status": {
+            "anyOf": [
+              {
+                "enum": [
+                  "active",
+                  "disabled",
+                  "pending"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Status"
           },
           "role_id": {
             "maxLength": 64,
@@ -14439,42 +14528,6 @@
           "message"
         ],
         "title": "Outcome",
-        "type": "object"
-      },
-      "PaginatedData_CaseItem_": {
-        "properties": {
-          "items": {
-            "items": {
-              "$ref": "#/components/schemas/CaseItem"
-            },
-            "title": "Items",
-            "type": "array"
-          },
-          "page": {
-            "title": "Page",
-            "type": "integer"
-          },
-          "page_size": {
-            "title": "Page Size",
-            "type": "integer"
-          },
-          "total": {
-            "title": "Total",
-            "type": "integer"
-          },
-          "total_pages": {
-            "title": "Total Pages",
-            "type": "integer"
-          }
-        },
-        "required": [
-          "items",
-          "page",
-          "page_size",
-          "total",
-          "total_pages"
-        ],
-        "title": "PaginatedData[CaseItem]",
         "type": "object"
       },
       "PaginatedData_ChatSessionItem_": {
@@ -20147,6 +20200,32 @@
             "pattern": "^[A-Za-z0-9_-]{1,64}$",
             "title": "Client Request Id",
             "type": "string"
+          },
+          "expected_case_revisions": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "integer"
+                },
+                "maxProperties": 100,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Case Revisions"
+          },
+          "expected_release_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Release Id"
           },
           "model_id": {
             "maxLength": 256,
@@ -32316,7 +32395,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ApiEnvelope_PaginatedData_CaseItem__"
+                  "$ref": "#/components/schemas/ApiEnvelope_EvalCasePage_"
                 }
               }
             },
@@ -32749,7 +32828,7 @@
     },
     "/api/v1/iam/dingtalk-grants": {
       "post": {
-        "description": "Approve user admission or update platform role and project memberships.",
+        "description": "Replace grants unless the confirmed membership snapshot has changed (409).",
         "operationId": "post_iam_dingtalk_grant_api_v1_iam_dingtalk_grants_post",
         "requestBody": {
           "content": {

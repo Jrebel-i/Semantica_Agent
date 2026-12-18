@@ -1,9 +1,31 @@
 import {useEffect,useState} from 'react';
+import type {components} from '../api/schema.generated';
 import type {Report,Result} from './EvaluationReport';
+import {modelLabel} from './operationLabels';
 import {AccessibleModal} from './AccessibleModal';
 
 type Props={item:Result;report:Report;busy:boolean;close:()=>void;confirm:()=>void};
 const code='max-h-64 overflow-auto whitespace-pre-wrap rounded-lg bg-[var(--paper)] p-3';
+
+export function RunConfirmation({project,agent,payload,cases,disabled,close,confirm}:{
+  project:string;agent?:string;payload:components['schemas']['Start'];cases:components['schemas']['CaseItem'][];
+  disabled:boolean;close:()=>void;confirm:()=>void;
+}){
+  return <AccessibleModal open title="确认运行评测" onClose={close}>
+    <div className="space-y-3 text-sm [overflow-wrap:anywhere]">
+      <p>{project} · Agent {agent} · 模型 {modelLabel(payload.model_id)}</p>
+      <p>发布 {payload.expected_release_id || '缺失'} · 已启用 {cases.length} 题</p>
+      <ul className="max-h-64 overflow-y-auto divide-y divide-[var(--line)]">
+        {cases.map(row=><li key={row.case_id} className="py-2">{row.case_id} · 修订 {row.revision} · {row.gold.question}</li>)}
+      </ul>
+      <p>使用个人模型额度。版本变化时须重新确认，数仓取数另行确认。</p>
+      <div className="flex flex-wrap justify-end gap-2">
+        <button data-initial-focus onClick={close}>取消</button>
+        <button className="rounded-lg bg-[var(--primary)] px-3 py-2 text-white" disabled={disabled || !payload.expected_release_id?.trim()} onClick={confirm}>确认开始评测</button>
+      </div>
+    </div>
+  </AccessibleModal>;
+}
 
 export function EvaluationConfirmation({item,report,busy,close,confirm}:Props){
   const query=item.query!;
@@ -18,9 +40,10 @@ export function EvaluationConfirmation({item,report,busy,close,confirm}:Props){
     check();
     return ()=>window.clearTimeout(timer);
   },[expires]);
-  return <AccessibleModal open title="确认执行两条评测 SQL" maxWidthClass="max-w-3xl" onClose={close}>
+  return <AccessibleModal open title="确认执行两条评测 SQL" maxWidthClass="max-w-3xl" onClose={()=>{if(!busy) close();}}>
     <div className="space-y-3 text-sm [overflow-wrap:anywhere]">
       <p>{item.case_id} · 修订 {item.revision} · {item.question}</p>
+      <p>Agent {report.agent_runner} · 模型 {modelLabel(report.model_id)}</p>
       <p>发布 {report.release_id} · 测试数据版本 {report.data_version} · {query.dialect}</p>
       <p>将使用本人只读凭据执行下列两条 SQL，比较返回结果。请核对测试环境与查询范围。</p>
       <h3 className="font-semibold">候选 SQL</h3>

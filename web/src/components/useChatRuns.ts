@@ -3,6 +3,7 @@ import type {components} from '../api/schema.generated';
 import {apiRequest, requestEventStream, RequestGenerationGuard, type ApiRequestOptions} from '../lib/apiClient';
 import {append, choiceEvidence, isPaused, restoreTurn, startTurn, type Turn, type StoredRun} from '../lib/chatRun';
 import {readSse} from '../lib/sseParser';
+import {operationText} from './operationLabels';
 
 type Question = components['schemas']['SendMessage'];
 
@@ -30,14 +31,15 @@ export function useChatRuns(projectId:string|null, onUnauthorized:ApiRequestOpti
     return ()=>requests.abort();
   },[]);
 
-  function revoke() {
+  function revoke(requestId?: string | null) {
     guard.current.abort();
     unacknowledged.current.clear();
     setTurns([]);
     setBusy(false);
     setStopping(false);
     setBlocked(true);
-    setProblem('已无权访问此会话。');
+    const safeId = requestId ? operationText(requestId) : '';
+    setProblem(safeId ? `已无权访问此会话。(request_id: ${safeId})` : '已无权访问此会话。');
   }
 
   function load(id:string, runs:StoredRun[]) {

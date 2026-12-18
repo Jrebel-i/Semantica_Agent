@@ -24,6 +24,22 @@ describe('SystemEventsPanel', () => {
     vi.unstubAllGlobals();
   });
 
+  it('hides private endpoints in event notes and rejects a mismatched detail',async()=>{
+    const user=userEvent.setup();
+    const row={id:'event-1',project_id:'alpha',category:'note',severity:'info',title:'服务巡检',detail:'https://gateway.internal/v1'};
+    const ok=(data:unknown)=>jsonResponse({code:'OK',data,request_id:'req-event'});
+    vi.stubGlobal('fetch',vi.fn().mockResolvedValueOnce(ok({items:[row],total:1,total_pages:1,page:1,page_size:5}))
+      .mockResolvedValueOnce(ok({...row,project_id:'beta',detail:'其他项目内容'}))
+      .mockResolvedValueOnce(ok(row)));
+    render(<SystemEventsPanel projectId="alpha"/>);
+    await user.click(await screen.findByText('服务巡检'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('req-event');
+    expect(screen.queryByText('其他项目内容')).toBeNull();
+    await user.click(screen.getByText('重试'));
+    expect(await screen.findByTestId('event-detail-card')).toHaveTextContent('已隐藏');
+    expect(screen.queryByText(/gateway\.internal/)).toBeNull();
+  });
+
   it('distinguishes loading, empty, 403 forbidden, 401 unauthorized, and error retry with request_id', async () => {
     const user = userEvent.setup();
     const onUnauthorized = vi.fn();
@@ -356,12 +372,16 @@ describe('SystemEventsPanel', () => {
     const scrollContainer = screen.getByTestId('events-list-scroll');
     scrollContainer.scrollTop = 120;
 
-    await user.click(screen.getByRole('button', { name: /第二页事件/ }));
+    vi.stubGlobal('innerWidth',390);
+    const origin=screen.getByRole('button', { name: /第二页事件/ });
+    await user.click(origin);
+    expect(screen.getByRole('button',{name:'返回列表'})).toHaveFocus();
     await waitFor(() => {
       expect(screen.getByTestId('event-detail-card')).toHaveTextContent('详细正文');
     });
 
     await user.click(screen.getByRole('button', { name: '返回列表' }));
+    expect(origin).toHaveFocus();
     expect(screen.getByLabelText('检索系统事件')).toHaveValue('事件');
     expect(screen.getByText('第 2 / 2 页')).toBeInTheDocument();
     expect(screen.getByTestId('events-list-scroll').scrollTop).toBe(120);

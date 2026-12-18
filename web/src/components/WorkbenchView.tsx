@@ -21,6 +21,7 @@ import { RequestStateView, type RequestViewState } from './RequestStateView';
 import { RetrievalPanel } from './RetrievalPanel';
 import { SystemEventsPanel } from './SystemEventsPanel';
 import { SystemJobsPanel } from './SystemJobsPanel';
+import { WorkbenchTabs } from './WorkbenchTabs';
 import { TicketPanel } from './TicketPanel';
 import { ZoneADocumentsPanel } from './ZoneADocumentsPanel';
 import { ZoneBWarehousePanel } from './ZoneBWarehousePanel';
@@ -122,19 +123,18 @@ function Governance({ session, projects = [], projectsLoading = false, projectsE
   const requested = new URLSearchParams(search).get('tab');
   const tab = admin && requested && Object.hasOwn(tabs, requested) ? requested : admin ? 'projects' : 'rbac';
   const projectId = route.projectId;
-  return <div className="space-y-4">
-    <nav aria-label="权限与运维子模块" className="flex flex-wrap gap-3 border-b border-[var(--line)] text-sm">
-      {Object.entries(tabs).filter(([key]) => admin || key === 'rbac').map(([key, label]) =>
-        <Link key={key} data-testid={`tab-gov-${key}`} to={`?tab=${key}`} aria-current={tab === key ? 'page' : undefined}
-          className="py-2 aria-[current=page]:border-b-2 aria-[current=page]:border-[var(--accent)] aria-[current=page]:font-semibold">{label}</Link>)}
-    </nav>
+  const navigate = useNavigate();
+  return <div className="min-w-0 space-y-4">
+    <WorkbenchTabs label="权限与运维子模块" testPrefix="tab-gov-" active={tab}
+      tabs={admin ? tabs : {rbac: tabs.rbac}} select={key => { if(key !== tab) void navigate(`?tab=${key}`); }}>
     {tab === 'projects' ? <ProjectsPanel projects={projects} isLoading={projectsLoading} errorState={projectsError}
       canManageProjects={admin} onRefresh={onRefreshProjects} onUnauthorized={onUnauthorized} />
       : tab === 'rbac' ? <RbacManagementPanel session={session} projects={projects} initialProjectId={projectId} onUnauthorized={onUnauthorized} />
-      : tab === 'platform' ? <PlatformAdminPanel onUnauthorized={onUnauthorized} />
+      : tab === 'platform' ? <PlatformAdminPanel session={session} onUnauthorized={onUnauthorized} />
       : tab === 'events' ? <SystemEventsPanel projectId={projectId} onUnauthorized={onUnauthorized} />
       : tab === 'jobs' ? <SystemJobsPanel projectId={projectId} onUnauthorized={onUnauthorized} />
       : <AuditPanel onUnauthorized={onUnauthorized} />}
+    </WorkbenchTabs>
   </div>;
 }
 

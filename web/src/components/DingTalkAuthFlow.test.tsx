@@ -494,7 +494,7 @@ describe('DingTalk OAuth login, pending isolation, and admin approval UI', () =>
               code: 'OK',
               message: 'success',
               request_id: 'req_pm',
-              data: { project_id: 'proj_alpha', members_version: 1, items: [] },
+              data: { project_id: 'proj_alpha', members_version: 1, items: aliceProjects.length ? [{user_id:'usr_dt_alice',role_id:'user',display_name:'钉钉艾丽斯'}] : [] },
             }),
           );
         }
@@ -543,6 +543,9 @@ describe('DingTalk OAuth login, pending isolation, and admin approval UI', () =>
     await user.click(project);
     await user.click(project);
     await user.click(screen.getByTestId('btn-approve-user-usr_dt_alice'));
+    expect(grantPayloads).toEqual([]);
+    expect(await screen.findByRole('dialog')).toHaveTextContent(/proj_alpha.*user/);
+    await user.click(screen.getByText('确认批准'));
 
     await waitFor(() => {
       expect(screen.getByTestId('active-user-row-usr_dt_alice')).toBeInTheDocument();
@@ -555,6 +558,8 @@ describe('DingTalk OAuth login, pending isolation, and admin approval UI', () =>
     });
 
     await user.click(screen.getByTestId('btn-revoke-user-usr_dt_alice'));
+    expect(await screen.findByRole('dialog')).toHaveTextContent(/旧会话.*失效/);
+    await user.click(await screen.findByText('确认撤销'));
     await waitFor(() => {
       expect(screen.queryByTestId('active-user-row-usr_dt_alice')).not.toBeInTheDocument();
     });
@@ -565,17 +570,22 @@ describe('DingTalk OAuth login, pending isolation, and admin approval UI', () =>
     });
     const restore = await screen.findByRole('button', { name: '重新批准准入' });
     expect(screen.getByTestId('checkbox-approve-project-usr_dt_alice-proj_alpha')).not.toBeChecked();
-    expect(screen.getByTestId('select-approve-role-usr_dt_alice')).toHaveValue('user');
-    await user.click(restore);
-    expect(await screen.findByText(/暂不可用/)).toBeVisible();
-    expect(grantPayloads[2]).toMatchObject({ authorized_projects: [], status: 'active' });
+    expect(screen.getByTestId('select-approve-role-usr_dt_alice')).toHaveValue('');
+    expect(restore).toBeDisabled();
+    await user.selectOptions(screen.getByTestId('select-approve-role-usr_dt_alice'),'user');
     await user.click(screen.getByTestId('checkbox-approve-project-usr_dt_alice-proj_alpha'));
     await user.click(restore);
+    await user.click(await screen.findByText('确认重新授权'));
+    expect(await screen.findByText(/暂不可用/)).toBeVisible();
+    expect(grantPayloads[2]).toMatchObject({ authorized_projects: ['proj_alpha'], status: 'active' });
+    await user.click(restore);
+    await user.click(await screen.findByText('确认重新授权'));
     expect(await screen.findByTestId('active-user-row-usr_dt_alice')).toBeVisible();
     expect(grantPayloads[3]).toMatchObject({
       user_id: 'usr_dt_alice', role_id: 'user', authorized_projects: ['proj_alpha'], status: 'active',
     });
     await user.click(screen.getByTestId('btn-revoke-user-usr_dt_alice'));
+    await user.click(await screen.findByText('确认撤销'));
     await screen.findByRole('button', { name: '重新批准准入' });
     expect(screen.getByTestId('checkbox-approve-project-usr_dt_alice-proj_alpha')).not.toBeChecked();
   });

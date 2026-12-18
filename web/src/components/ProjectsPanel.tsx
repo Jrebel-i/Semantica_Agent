@@ -1,7 +1,10 @@
 import { Archive, Database, Plus, RefreshCw, RotateCcw, ShieldCheck } from 'lucide-react';
-import { useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useDraftDismissal } from './useDraftDismissal';
+import { RequestGenerationGuard } from '../lib/apiClient';
 import { Link } from 'react-router-dom';
 import {
+  listProjects,
   createProject,
   retryProjectProvisioning,
   updateProject,
@@ -90,8 +93,23 @@ export function ProjectsPanel({
     setFormError(null);
   };
 
+  const guard = useRef(new RequestGenerationGuard()).current;
+  const [denied,setDenied] = useState('');
+  useEffect(() => () => guard.abort(), [guard,canManageProjects]);
+  const dirty = !!(nameInput || projectIdInput || descriptionInput || gitRepoInput || dtbSecretInput || typeInput !== 'warehouse' || dialectInput !== 'Doris');
+  const exit = useDraftDismissal(canManageProjects && !denied && modalOpen && dirty, submitting, () => { resetCreateForm(); setModalOpen(false); });
+  function lostAccess(res: {httpStatus:number;requestId:string|null}) {
+    if (![401,403].includes(res.httpStatus)) return false;
+    resetCreateForm();
+    setDenied(`项目管理权限已失效。request_id: ${res.requestId ?? '未知'}`);
+    if (res.httpStatus === 401) onUnauthorized?.({code:'AUTH_TOKEN_EXPIRED',message:'请重新登录',requestId:res.requestId});
+    return true;
+  }
+
   const handleCreateSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (!canManageProjects || submitting || actionBusyId) return;
+    const {signal} = guard.next();
     setSubmitting(true);
     setFormError(null);
 
@@ -117,17 +135,12 @@ export function ProjectsPanel({
           };
 
     const res = await createProject({ ...payload, storage_backend: 'postgresql' });
-    setSubmitting(false);
-
-    if (res.kind === 'unauthorized') {
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-      return;
-    }
-
+    if (signal.aborted || lostAccess(res)) return;
     // Always refresh list so partially failed (`init_failed`) projects appear for resume.
     await onRefresh();
-
-    if (res.ok && res.data) {
+    if (signal.aborted) return;
+    setSubmitting(false);
+    if (res.ok && res.data?.project_id===projectIdInput) {
       setActionBanner({
         kind: 'ok',
         text: `项目 ${res.data.project_id} 创建完成，PostgreSQL · ${STATUS_LABEL[res.data.status]}`,
@@ -139,22 +152,29 @@ export function ProjectsPanel({
 
     setFormError({
       code: res.code,
-      message: PROVISION_ERRORS[res.code] ?? res.message,
+      message: PROVISION_ERRORS[res.code] ?? '创建未确认，请核对项目标识与配置。',
       requestId: res.requestId,
     });
   };
 
   const handleRetryProvisioning = async (projectId: string) => {
+    if (!canManageProjects || actionBusyId) return;
+    const {signal} = guard.next();
     setActionBusyId(projectId);
     setActionBanner(null);
-    const res = await retryProjectProvisioning(projectId);
-    setActionBusyId(null);
-    if (res.kind === 'unauthorized') {
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
+    const latest = await listProjects(signal);
+    if (signal.aborted || lostAccess(latest)) return;
+    const project = latest.data?.items.find(p => p.project_id === projectId);
+    if (!latest.ok || !project || !['init_failed','provisioning'].includes(project.status)) {
+      setActionBusyId(null);
+      setActionBanner({kind:'error', text:`无法确认仍需续建，未重复提交。请刷新项目。request_id: ${latest.requestId ?? '未知'}`});
       return;
     }
+    const res = await retryProjectProvisioning(projectId);
+    if (signal.aborted || lostAccess(res)) return;
     await onRefresh();
-    if (res.ok && res.data) {
+    setActionBusyId(null);
+    if (res.ok && res.data?.project_id === projectId) {
       setActionBanner({
         kind: 'ok',
         text: `项目 ${res.data.project_id} 续建完成，PostgreSQL · ${STATUS_LABEL[res.data.status]}`,
@@ -162,22 +182,21 @@ export function ProjectsPanel({
     } else {
       setActionBanner({
         kind: 'error',
-        text: `${res.code}: ${PROVISION_ERRORS[res.code] ?? res.message}${res.requestId ? ` (request_id: ${res.requestId})` : ''}`,
+        text: `${res.code}: ${PROVISION_ERRORS[res.code] ?? '续建未确认，请刷新项目。'}${res.requestId ? ` (request_id: ${res.requestId})` : ''}`,
       });
     }
   };
 
   const handleTransitionStatus = async (projectId: string, nextStatus: 'archived' | 'active') => {
+    if (!canManageProjects || actionBusyId) return;
+    const {signal} = guard.next();
     setActionBusyId(projectId);
     setActionBanner(null);
     const res = await updateProject(projectId, { status: nextStatus });
-    setActionBusyId(null);
-    if (res.kind === 'unauthorized') {
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-      return;
-    }
+    if (signal.aborted || lostAccess(res)) return;
     await onRefresh();
-    if (res.ok && res.data) {
+    setActionBusyId(null);
+    if (res.ok && res.data?.project_id === projectId && res.data.status === nextStatus) {
       setActionBanner({
         kind: 'ok',
         text:
@@ -188,13 +207,15 @@ export function ProjectsPanel({
     } else {
       setActionBanner({
         kind: 'error',
-        text: `${res.code}: ${PROVISION_ERRORS[res.code] ?? res.message}${res.requestId ? ` (request_id: ${res.requestId})` : ''}`,
+        text: `${res.code}: ${PROVISION_ERRORS[res.code] ?? '状态变更未确认，请刷新项目。'}${res.requestId ? ` (request_id: ${res.requestId})` : ''}`,
       });
     }
   };
 
+  if (denied) return <p role="alert">{denied}</p>;
   return (
-    <section data-testid="projects-panel" className="space-y-4">
+    <section data-testid="projects-panel" className="space-y-4 [overflow-wrap:anywhere]">
+      {exit.confirmation}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-4">
         <div>
           <h2 className="text-[16px] font-semibold">隔离项目空间管理</h2>
@@ -217,6 +238,7 @@ export function ProjectsPanel({
           {canManageProjects && (
             <button
               type="button"
+              disabled={!!actionBusyId}
               data-testid="btn-open-create-project"
               onClick={() => {
                 setFormError(null);
@@ -278,7 +300,7 @@ export function ProjectsPanel({
         <div className="space-y-3" data-testid="projects-list">
           {projects.map((proj) => {
             const pgStep = proj.provision_state.postgresql;
-            const busy = actionBusyId === proj.project_id;
+            const busy = !!actionBusyId;
             return (
               <article
                 key={proj.project_id}
@@ -413,10 +435,10 @@ export function ProjectsPanel({
       )}
 
       <AccessibleModal
-        open={modalOpen}
+        open={modalOpen && canManageProjects}
         title="新建隔离项目"
         description="使用 PostgreSQL 初始化项目隔离。项目标识不支持自动替换非法字符。"
-        onClose={() => setModalOpen(false)}
+        onClose={exit.dismiss}
       >
         <form onSubmit={(e) => void handleCreateSubmit(e)} className="space-y-3.5">
           {formError && (
@@ -558,7 +580,7 @@ export function ProjectsPanel({
           <div className="flex justify-end gap-2 pt-2">
             <button
               type="button"
-              onClick={() => setModalOpen(false)}
+              onClick={exit.dismiss}
               className="rounded-[9px] border border-[var(--line)] px-3.5 py-2 text-[13px] hover:bg-[var(--hover)]"
             >
               取消

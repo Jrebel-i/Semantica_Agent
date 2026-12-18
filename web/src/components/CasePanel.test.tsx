@@ -89,9 +89,12 @@ it('keeps knowledge edits on revision conflict, blocks stale saves and reloads o
   await user.type(screen.getByLabelText('期望回答'),'且未退款');
   await user.click(screen.getByText('保存新修订'));
   expect(await screen.findByRole('alert')).toHaveTextContent('版本已变化');
+  expect(screen.getByRole('alert')).toHaveTextContent('request_id: case');
   expect(screen.getByLabelText('期望回答')).toHaveValue('已支付且未退款');
   expect(screen.getByText('保存新修订')).toBeDisabled();
   await user.keyboard('{Escape}');
+  expect(await screen.findByRole('dialog',{name:/放弃未保存/})).toBeVisible();
+  await user.click(screen.getByText('放弃更改'));
   expect(await screen.findByText(/修订 2/)).toBeVisible();
   expect(writes).toBe(1);
 });
@@ -212,6 +215,7 @@ it('hides cross-project responses and disallows archived edits',async()=>{
   expect(screen.queryByText('审定并启用')).toBeNull();
   user.view.rerender(<CasePanel project={{...project,project_id:'other'}}/>);
   expect(await screen.findByRole('alert')).toHaveTextContent('题库加载失败');
+  expect(screen.getByRole('alert')).toHaveTextContent('request_id: case');
   expect(screen.queryByText(gold.question)).toBeNull();
   expect(screen.queryByText('新增题目')).toBeNull();
 });

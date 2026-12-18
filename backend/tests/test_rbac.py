@@ -68,6 +68,113 @@ def _create_user_headers(
     return {"Authorization": f"Bearer {jwt_tok}"}
 
 
+def test_grant_conflict_preserves_concurrently_added_project(migrated_settings_factory):
+    import secrets
+
+    settings, _ = migrated_settings_factory()
+    password = secrets.token_urlsafe(24) + "Aa1!"
+    with TestClient(create_app(settings)) as client:
+        bootstrap_admin_user(
+            client.app.state.engine, username="ops-admin", password=password, display_name="管理员"
+        )
+        login = client.post(
+            "/api/v1/auth/admin/login", json={"username": "ops-admin", "password": password}
+        )
+        client.headers.update({"Authorization": "Bearer " + login.json()["data"]["access_token"]})
+        target = _create_user_headers(
+            settings, user_id="usr_dt", username="dt", display_name="成员", role_id="user"
+        )
+        for pid in ("proj_x", "proj_y"):
+            assert (
+                client.post(
+                    "/api/v1/projects", json=dict(id=pid, name=pid, type="warehouse")
+                ).status_code
+                == 201
+            )
+        url = "/api/v1/iam/dingtalk-grants"
+        grant = dict(user_id="usr_dt", role_id="user", authorized_projects=["proj_x"])
+        assert client.post(url, json=dict(grant, expected_memberships={})).status_code == 200
+        # A reviewed X. B adds Y through the independent project editor.
+        members = "/api/v1/projects/proj_y/members"
+        version = client.get(members).json()["data"]["members_version"]
+        assert (
+            client.put(
+                members,
+                json=dict(
+                    expected_version=version,
+                    members=[dict(user_id="usr_dt", role_id="eval_auditor")],
+                ),
+            ).status_code
+            == 200
+        )
+        stale = dict(
+            grant,
+            status="disabled",
+            authorized_projects=[],
+            expected_memberships={"proj_x": "user"},
+        )
+        conflict = client.post(url, json=stale)
+        assert conflict.status_code == 409
+        assert conflict.json()["code"] == "GRANT_CONFLICT"
+        assert client.get("/api/v1/auth/session", headers=target).status_code == 200
+        assert client.get(members).json()["data"]["items"][0]["role_id"] == "eval_auditor"
+        assert (
+            client.post(
+                url, json=dict(grant, expected_memberships={"proj_x": "user", "proj_y": "user"})
+            ).status_code
+            == 409
+        )
+        assert (
+            client.post(
+                url,
+                json=dict(grant, expected_memberships={"proj_x": "user", "proj_y": "eval_auditor"}),
+            ).status_code
+            == 200
+        )
+        # Non-platform project manager scoping: unmanaged proj_y does not trigger false 409.
+        mgr = _create_user_headers(
+            settings,
+            user_id="usr_mgr_x",
+            username="mgr-x",
+            display_name="项目经理",
+            role_id="maintainer",
+        )
+        assert (
+            client.post(
+                url,
+                json=dict(
+                    user_id="usr_mgr_x",
+                    role_id="maintainer",
+                    authorized_projects=["proj_x"],
+                ),
+            ).status_code
+            == 200
+        )
+        assert (
+            client.put(
+                members,
+                json=dict(
+                    expected_version=client.get(members).json()["data"]["members_version"],
+                    members=[dict(user_id="usr_dt", role_id="eval_auditor")],
+                ),
+            ).status_code
+            == 200
+        )
+        mgr_grant = client.post(
+            url,
+            headers=mgr,
+            json=dict(
+                user_id="usr_dt",
+                role_id="user",
+                authorized_projects=["proj_x"],
+                expected_memberships={"proj_x": "user"},
+            ),
+        )
+        assert mgr_grant.status_code == 200
+        assert mgr_grant.json()["data"]["authorized_projects"] == ["proj_x"]
+        assert client.get(members).json()["data"]["items"][0]["role_id"] == "eval_auditor"
+
+
 def test_nine_permissions_matrix_and_role_membership_intersection(
     migrated_settings_factory: Callable[..., tuple[Settings, Path]],
 ) -> None:

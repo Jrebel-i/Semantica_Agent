@@ -93,8 +93,8 @@ describe('PlatformAdminFlow integration', () => {
       render(<App />);
       expect(await screen.findByTestId('tab-gov-rbac')).toBeInTheDocument();
       expect(screen.queryByTestId('tab-gov-platform')).not.toBeInTheDocument();
+      expect(vi.mocked(fetch).mock.calls.map(([url])=>String(url)).join(' ')).not.toMatch(/\/admin\/|\/system\/(jobs|events)|\/audit/);
       cleanup();
-      vi.unstubAllGlobals();
 
       // 2. Platform admin flow
       window.history.pushState({}, '', '/governance');
@@ -261,10 +261,17 @@ describe('PlatformAdminFlow integration', () => {
 
       // Bind Platform SK -> edit distill model with keep -> masked_key remains bound
       await user.selectOptions(screen.getByTestId('select-platform-secret-action'), 'replace');
+      expect(screen.getByTestId('platform-admin-panel').innerHTML).not.toContain('internal.corp');
+      expect(screen.getByTestId('tab-gov-platform')).toHaveAttribute('aria-selected','true');
+      expect(screen.getByRole('tabpanel')).toHaveAccessibleName('平台与基础设施');
       await user.type(screen.getByTestId('input-platform-sk'), 'sk-platform-secret-8888');
       await user.type(screen.getByTestId('input-platform-distill-model'), 'claude-sonnet-4');
+      await user.click(screen.getByTestId('btn-refresh-infra-services'));
+      await waitFor(()=>expect(screen.getByTestId('btn-refresh-infra-services')).toBeEnabled());
+      expect(screen.getByTestId('input-platform-distill-model')).toHaveValue('claude-sonnet-4');
       await user.click(screen.getByTestId('btn-save-platform-sk'));
-      expect(await screen.findByTestId('platform-sk-bound-badge')).toHaveTextContent('sk-••••8888');
+      await waitFor(()=>expect(screen.getByTestId('platform-sk-bound-badge')).toHaveTextContent('已绑定'));
+      expect(screen.queryByTestId('input-platform-sk')).toBeNull();
 
       await user.clear(screen.getByTestId('input-platform-distill-model'));
       await user.type(screen.getByTestId('input-platform-distill-model'), 'claude-sonnet-4-5');
@@ -272,7 +279,8 @@ describe('PlatformAdminFlow integration', () => {
       await waitFor(() => {
         expect(screen.getByTestId('platform-admin-banner')).toHaveTextContent('v3');
       });
-      expect(screen.getByTestId('platform-sk-bound-badge')).toHaveTextContent('sk-••••8888');
+      expect(screen.getByTestId('platform-sk-bound-badge')).toHaveTextContent('已绑定');
+      expect(screen.getByTestId('platform-admin-panel').innerHTML).not.toContain('8888');
 
       const north = screen.getByTestId('search-backend-north');
       expect(north).toHaveTextContent('north-3');
@@ -346,6 +354,37 @@ describe('audit ledger',()=>{
     if(role==='admin') await user.click(screen.getByRole('tab',{name:'审计台账'}));
     return user;
   }
+  it('checks platform recovery status before retry and keeps the request id on failure',async()=>{
+    const calls:string[]=[];
+    const user=userEvent.setup();
+    localStorage.setItem(AUTH_TOKEN_STORAGE_KEY,'valid.jwt');
+    window.history.pushState({},'','/governance?tab=jobs');
+    vi.stubGlobal('fetch',vi.fn(async(path:string,options:RequestInit)=>{
+      if(path.endsWith('/auth/session')) return sessionForRole('admin');
+      if(path.includes('/system/jobs')){
+        calls.push(options.method ?? 'GET');
+        if(path.endsWith('/recover')) return jsonResponse({code:'UNAVAILABLE',message:'hidden-marker',request_id:'req-recovery'},503);
+        return reply({items:[{job_id:'job-1',project_id:'p1',state:calls.includes('POST')?'succeeded':'pending_dispatch'}],page:1,total_pages:1,total:1});
+      }
+      return reply({items:[],total:0});
+    }));
+    render(<App/>);
+    const tab=await screen.findByRole('tab',{name:'后台任务与恢复'});
+    expect(tab.tabIndex).toBe(0);
+    expect(screen.getByRole('tab',{name:'运行事件'}).tabIndex).toBe(-1);
+    await screen.findByText('job-1');
+    expect(screen.getByRole('tabpanel')).toHaveTextContent('全平台');
+    await user.click(screen.getByTestId('btn-recover-jobs'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('req-recovery');
+    expect(screen.queryByText(/hidden-marker/)).toBeNull();
+    await user.click(screen.getByTestId('btn-recover-jobs'));
+    await screen.findByText(/没有待恢复/);
+    expect(calls).toEqual(['GET','GET','POST','GET']);
+    tab.focus();
+    await user.keyboard('{End}');
+    expect(screen.getByRole('tab',{name:'审计台账'})).toHaveFocus();
+    expect(screen.getByRole('tabpanel')).toHaveAccessibleName('审计台账');
+  });
   it('lets a platform administrator inspect UTC metadata without exposing raw event payloads',async()=>{
     const calls:string[]=[];
     await visit((url,options)=>{

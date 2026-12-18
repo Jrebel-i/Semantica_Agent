@@ -1,4 +1,8 @@
 import { ArrowLeft, ChevronLeft, ChevronRight, Plus, Search } from 'lucide-react';
+import { useDetailFocus } from './useDetailFocus';
+import { operationText } from './operationLabels';
+import { useOperationAccess } from './useOperationAccess';
+import { useUnsavedChanges } from './UnsavedChanges';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { RequestGenerationGuard, type ValidationFieldError } from '../lib/apiClient';
 import {
@@ -33,7 +37,10 @@ const SEVERITY_LABELS: Record<EventSeverity, string> = {
   error: '异常',
 };
 
-export function SystemEventsPanel({ projectId, onUnauthorized }: SystemEventsPanelProps) {
+export function SystemEventsPanel(props:SystemEventsPanelProps) {
+  return <EventScope key={props.projectId} {...props}/>;
+}
+function EventScope({ projectId, onUnauthorized }: SystemEventsPanelProps) {
   const [searchInput, setSearchInput] = useState('');
   const [appliedSearch, setAppliedSearch] = useState('');
   const [category, setCategory] = useState<EventCategory | ''>('');
@@ -66,8 +73,11 @@ export function SystemEventsPanel({ projectId, onUnauthorized }: SystemEventsPan
     fieldErrors: ValidationFieldError[];
   } | null>(null);
 
+  const {deny,denied}=useOperationAccess(undefined);
+  useUnsavedChanges(!denied && !!(formTitle || formDetail || formCategory!=='note' || formSeverity!=='info'));
   const listGuardRef = useRef(new RequestGenerationGuard());
   const detailGuardRef = useRef(new RequestGenerationGuard());
+  const focus=useDetailFocus(selectedId);
   const listScrollRef = useRef<HTMLDivElement | null>(null);
   const savedScrollTopRef = useRef(0);
   const prevSelectedIdRef = useRef<string | null>(null);
@@ -90,35 +100,9 @@ export function SystemEventsPanel({ projectId, onUnauthorized }: SystemEventsPan
         return;
       }
 
-      if (res.kind === 'ok' && res.data) {
+      if (deny(res)) return;
+      if (res.kind === 'ok' && res.data && Array.isArray(res.data.items) && res.data.items.every(row=>!projectId || row.project_id===projectId)) {
         setListOutcome({ kind: 'ready', payload: res.data, requestId: res.requestId });
-        return;
-      }
-
-      if (res.kind === 'unauthorized') {
-        setListOutcome({
-          kind: 'view_state',
-          viewState: {
-            kind: 'unauthorized',
-            code: res.code,
-            message: res.message,
-            requestId: res.requestId,
-            onReauth: () => void loadEvents(targetPage, targetSearch, targetCategory),
-          },
-        });
-        return;
-      }
-
-      if (res.kind === 'forbidden') {
-        setListOutcome({
-          kind: 'view_state',
-          viewState: {
-            kind: 'forbidden',
-            code: res.code,
-            message: res.message,
-            requestId: res.requestId,
-          },
-        });
         return;
       }
 
@@ -126,14 +110,13 @@ export function SystemEventsPanel({ projectId, onUnauthorized }: SystemEventsPan
         kind: 'view_state',
         viewState: {
           kind: 'error',
-          code: res.code,
-          message: res.message,
+          message: '无法核对当前范围的运行事件。',
           requestId: res.requestId,
           onRetry: () => void loadEvents(targetPage, targetSearch, targetCategory),
         },
       });
     },
-    [onUnauthorized, projectId],
+    [deny, onUnauthorized, projectId],
   );
 
   // Project switch: reset selection/page/scroll and increment generation guard so stale responses drop.
@@ -144,6 +127,8 @@ export function SystemEventsPanel({ projectId, onUnauthorized }: SystemEventsPan
     setPage(1);
     savedScrollTopRef.current = 0;
     void loadEvents(1, appliedSearch, category);
+    const list=listGuardRef.current,detail=detailGuardRef.current;
+    return ()=>{list.abort();detail.abort();};
   }, [projectId, appliedSearch, category, loadEvents]);
 
   // Restore scrollTop when returning from detail to list view.
@@ -169,34 +154,19 @@ export function SystemEventsPanel({ projectId, onUnauthorized }: SystemEventsPan
     if (!detailGuardRef.current.isCurrent(generation) || res.aborted) {
       return;
     }
-    if (res.kind === 'ok' && res.data) {
+    if (deny(res)) return;
+    if (res.kind === 'ok' && res.data?.id===itemId && (!projectId || res.data.project_id===projectId)) {
       setDetailState({ kind: 'ready', item: res.data, requestId: res.requestId });
       return;
     }
     setDetailState({
       kind: 'view_state',
-      viewState:
-        res.kind === 'forbidden'
-          ? {
-              kind: 'forbidden',
-              code: res.code,
-              message: res.message,
-              requestId: res.requestId,
-            }
-          : res.kind === 'unauthorized'
-            ? {
-                kind: 'unauthorized',
-                code: res.code,
-                message: res.message,
-                requestId: res.requestId,
-              }
-            : {
-                kind: 'error',
-                code: res.code,
-                message: res.message,
-                requestId: res.requestId,
-                onRetry: () => void handleOpenDetail(itemId),
-              },
+      viewState: {
+        kind: 'error',
+        message: '无法核对当前事件，请重试。',
+        requestId: res.requestId,
+        onRetry: () => void handleOpenDetail(itemId),
+      },
     });
   };
 
@@ -231,9 +201,10 @@ export function SystemEventsPanel({ projectId, onUnauthorized }: SystemEventsPan
       },
       { onUnauthorized },
     );
+    if(deny(res)) return;
     setFormSubmitting(false);
 
-    if (res.kind === 'ok') {
+    if (res.kind === 'ok' && res.data?.project_id===(projectId ?? 'platform')) {
       setCreateOpen(false);
       setFormTitle('');
       setFormDetail('');
@@ -247,12 +218,13 @@ export function SystemEventsPanel({ projectId, onUnauthorized }: SystemEventsPan
 
     setFormError({
       code: res.code,
-      message: res.message,
+      message: '请核对事件标题、类别与详细说明。',
       requestId: res.requestId,
-      fieldErrors: res.fieldErrors,
+      fieldErrors: [],
     });
   };
 
+  if(denied) return <RequestStateView state={denied}/>;
   const isReadingDetail = selectedId !== null;
   const paginated = listOutcome.kind === 'ready' ? listOutcome.payload : null;
 
@@ -260,9 +232,9 @@ export function SystemEventsPanel({ projectId, onUnauthorized }: SystemEventsPan
     <section data-testid="system-events-panel" className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-[16px] font-semibold">平台运行事件与分页检查</h2>
+          <h2 className="text-[16px] font-semibold">运行事件</h2>
           <p className="mt-0.5 text-[13px] text-[var(--muted)]">
-            验证服务端分页计数、多状态反馈（加载/空/401/403/失败重试）、列表详情往返与跨项目隔离
+            列表范围 · {projectId ?? '全部项目'}。新事件将记录到 {projectId ?? '平台'}。
           </p>
         </div>
 
@@ -288,6 +260,7 @@ export function SystemEventsPanel({ projectId, onUnauthorized }: SystemEventsPan
               <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
               <input
                 type="search"
+                ref={focus.filter}
                 aria-label="检索系统事件"
                 value={searchInput}
                 onChange={(e) => setSearchInput(e.target.value)}
@@ -356,7 +329,8 @@ export function SystemEventsPanel({ projectId, onUnauthorized }: SystemEventsPan
                     <button
                       key={item.id}
                       type="button"
-                      onClick={() => void handleOpenDetail(item.id)}
+                      data-row-id={item.id}
+                      onClick={e=>{focus.origin.current=e.currentTarget;void handleOpenDetail(item.id);}}
                       aria-current={active ? 'true' : undefined}
                       className={`block w-full px-4 py-3 text-left transition-colors ${
                         active ? 'bg-[var(--tint2)]' : 'hover:bg-[var(--hover)]'
@@ -364,14 +338,14 @@ export function SystemEventsPanel({ projectId, onUnauthorized }: SystemEventsPan
                     >
                       <div className="flex items-center justify-between gap-2">
                         <span className="truncate text-[14px] font-semibold text-[var(--ink)]">
-                          {item.title}
+                          {operationText(item.title)}
                         </span>
                         <span className="shrink-0 rounded-md bg-[var(--tint)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent)]">
                           {CATEGORY_LABELS[item.category]}
                         </span>
                       </div>
                       <div className="mt-1 flex flex-wrap items-center gap-2 text-[12px] text-[var(--muted)]">
-                        <span className="font-mono">{item.project_id}</span>
+                        <span className="font-mono">{operationText(item.project_id)}</span>
                         <span>·</span>
                         <span>{SEVERITY_LABELS[item.severity]}</span>
                         <span>·</span>
@@ -411,6 +385,7 @@ export function SystemEventsPanel({ projectId, onUnauthorized }: SystemEventsPan
           {isReadingDetail && (
             <button
               type="button"
+              ref={focus.back}
               onClick={handleBackToList}
               className="mb-3 inline-flex items-center gap-1.5 text-[13px] font-medium text-[var(--accent)] hover:underline lg:hidden"
             >
@@ -436,9 +411,9 @@ export function SystemEventsPanel({ projectId, onUnauthorized }: SystemEventsPan
             >
               <div className="flex flex-wrap items-start justify-between gap-2 border-b border-[var(--line)] pb-3">
                 <div className="min-w-0">
-                  <h3 className="break-words text-[18px] font-semibold">{detailState.item.title}</h3>
+                  <h3 className="break-words text-[18px] font-semibold">{operationText(detailState.item.title)}</h3>
                   <div className="mt-1 font-mono text-[12px] text-[var(--muted)]">
-                    {detailState.item.id} · project={detailState.item.project_id}
+                    {operationText(detailState.item.id)} · project={operationText(detailState.item.project_id)}
                   </div>
                 </div>
                 <span className="rounded-md bg-[var(--tint)] px-2.5 py-0.5 text-[12px] font-medium text-[var(--accent)]">
@@ -447,7 +422,7 @@ export function SystemEventsPanel({ projectId, onUnauthorized }: SystemEventsPan
               </div>
 
               <p className="mt-4 whitespace-pre-wrap break-words text-[14px] leading-relaxed text-[var(--ink)]">
-                {detailState.item.detail}
+                {operationText(detailState.item.detail)}
               </p>
 
               <dl className="mt-5 grid grid-cols-1 gap-2 border-t border-[var(--line)] pt-3 text-[12px] sm:grid-cols-2">
@@ -457,7 +432,7 @@ export function SystemEventsPanel({ projectId, onUnauthorized }: SystemEventsPan
                 </div>
                 <div>
                   <dt className="text-[var(--muted)]">记录 Request ID</dt>
-                  <dd className="mt-0.5 break-all font-mono">{detailState.item.request_id}</dd>
+                  <dd className="mt-0.5 break-all font-mono">{operationText(detailState.item.request_id)}</dd>
                 </div>
               </dl>
             </article>
@@ -469,7 +444,7 @@ export function SystemEventsPanel({ projectId, onUnauthorized }: SystemEventsPan
         open={createOpen}
         title="记录运维事件"
         description={`写入当前项目作用域（${projectId ?? 'platform'}），提交校验失败将保留已输入内容`}
-        onClose={() => setCreateOpen(false)}
+        onClose={() => !formSubmitting && setCreateOpen(false)}
         testId="create-event-modal"
       >
         <form onSubmit={(e) => void handleCreateSubmit(e)} noValidate className="space-y-3.5">

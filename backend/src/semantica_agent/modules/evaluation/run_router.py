@@ -7,7 +7,9 @@ from fastapi import APIRouter, Query, Request
 from sqlalchemy import func, select
 
 from semantica_agent.core.envelope import ApiEnvelope, PaginatedData
+from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory
+from semantica_agent.modules.builds.models import CurrentRelease
 from semantica_agent.modules.builds.policy import digest
 from semantica_agent.modules.builds.usecases import current_id
 from semantica_agent.modules.builds.views import read_release
@@ -88,13 +90,36 @@ def owned(db, pid, uid, rid):
     return batch
 
 
+def snapshot_changed():
+    return AppError(
+        status_code=409,
+        code="EVAL_SNAPSHOT_CHANGED",
+        message="评测题目修订或发布版本已变化，请刷新确认后再执行",
+    )
+
+
 @router.post("")
 def start(request: Request, project_id: str, payload: Start) -> ApiEnvelope[EvalReport]:
     state = request.app.state
     factory = create_session_factory(state.engine)
     uid = _uid(request, project_id)
     rid = digest(json.dumps([project_id, uid, payload.client_request_id]))[:32]
-    fingerprint = digest(payload.model_dump_json())
+    # Preserve legacy request fingerprints when callers omit both preconditions.
+    omitted = {
+        key
+        for key in ("expected_case_revisions", "expected_release_id")
+        if getattr(payload, key) is None
+    }
+    canonical = (
+        payload.model_copy(
+            update={
+                "expected_case_revisions": dict(sorted(payload.expected_case_revisions.items()))
+            }
+        )
+        if payload.expected_case_revisions is not None
+        else payload
+    )
+    fingerprint = digest(canonical.model_dump_json(exclude=omitted))
     with factory.begin() as db:
         authorize(db, uid, project_id, "eval:manage", write=False)
         old = db.get(Batch, rid)
@@ -104,7 +129,12 @@ def start(request: Request, project_id: str, payload: Start) -> ApiEnvelope[Eval
             return _reply(request, report(db, old, state.settings))
     actor = _actor(request)
     require_permission(actor, "ask:chat", project_id=project_id)
-    view = read_release(state.engine, state.settings, project_id, user_id=uid)
+    try:
+        view = read_release(state.engine, state.settings, project_id, user_id=uid)
+    except AppError as exc:
+        if payload.expected_release_id is not None and exc.code == "RELEASE_NOT_FOUND":
+            raise snapshot_changed() from exc
+        raise
     config = ChatConfiguration(agent_runner=payload.agent_runner, model_id=payload.model_id)
     with factory.begin() as db:
         project, _ = authorize(db, uid, project_id, "eval:manage")
@@ -113,7 +143,28 @@ def start(request: Request, project_id: str, payload: Start) -> ApiEnvelope[Eval
             if batch.fingerprint != fingerprint:
                 raise unavailable()
         else:
-            rows = cases.select_enabled(db, project_id, payload.case_ids)
+            # authorize holds the project lock shared with case imports and edits.
+            # Pin the publication pointer until the batch and its outbox rows commit.
+            pointer = db.get(CurrentRelease, project_id, with_for_update=True)
+            if (
+                not pointer
+                or pointer.release_id != view.release_id
+                or (
+                    payload.expected_release_id is not None
+                    and pointer.release_id != payload.expected_release_id
+                )
+            ):
+                raise snapshot_changed()
+            try:
+                rows = cases.select_enabled(db, project_id, payload.case_ids)
+            except AppError as exc:
+                if payload.expected_case_revisions is not None and exc.code == "INVALID_CASE":
+                    raise snapshot_changed() from exc
+                raise
+            if payload.expected_case_revisions is not None and payload.expected_case_revisions != {
+                row.case_id: row.revision for row in rows
+            }:
+                raise snapshot_changed()
             if not 1 <= len(rows) <= 100:
                 raise cases.invalid()
             batch = Batch(

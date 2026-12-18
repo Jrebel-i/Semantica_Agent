@@ -280,7 +280,7 @@ def post_iam_dingtalk_grant(
     request: Request,
     payload: GrantUserAccessInput,
 ) -> ApiEnvelope[IamUserItem]:
-    """Approve user admission or update platform role and project memberships."""
+    """Replace grants unless the confirmed membership snapshot has changed (409)."""
     actor = _require_actor(request)
     request_id = get_request_id(request)
     data = grant_user_access(

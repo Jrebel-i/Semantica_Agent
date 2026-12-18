@@ -38,6 +38,10 @@ import {
 import type { ProjectItem } from '../lib/projectsApi';
 import { getEffectivePermissions, isPlatformAdmin } from '../lib/rbac';
 import { AccessibleModal } from './AccessibleModal';
+import { operationFailure } from './operationLabels';
+import { GrantConfirmation, type GrantReview } from './GrantConfirmation';
+import { useDraftDismissal } from './useDraftDismissal';
+import { useUnsavedChanges } from './UnsavedChanges';
 import { RequestStateView } from './RequestStateView';
 
 interface RbacManagementPanelProps {
@@ -66,25 +70,22 @@ async function listAllUsers(signal: AbortSignal) {
   return { ...first, data: { ...first.data, items } };
 }
 
-export function RbacManagementPanel({
+export function RbacManagementPanel(props: RbacManagementPanelProps) {
+  const {session, projects} = props;
+  const admin = isPlatformAdmin(session);
+  const scope = projects.filter(p => p.status === 'active' && (admin || getEffectivePermissions(session, p.project_id).includes('iam:grant_users')));
+  if (!admin && (!scope.length || !session?.user.permissions.includes('iam:grant_users'))) return <p>暂无可管理的项目。</p>;
+  return <Directory key={JSON.stringify([session?.user.user_id,session?.session_id,admin,scope.map(p=>p.project_id).sort()])}
+    {...props} projects={scope}/>;
+}
+
+function Directory({
   session,
-  projects,
+  projects: manageableProjects,
   initialProjectId,
   onUnauthorized,
 }: RbacManagementPanelProps) {
   const adminFlag = isPlatformAdmin(session);
-
-  const manageableProjects = useMemo(() => {
-    if (adminFlag) {
-      return projects.filter((p) => p.status === 'active');
-    }
-    return projects.filter((p) => {
-      if (p.status !== 'active') {
-        return false;
-      }
-      return getEffectivePermissions(session, p.project_id).includes('iam:grant_users');
-    });
-  }, [adminFlag, projects, session]);
 
   const [selectedProjectId, setSelectedProjectId] = useState<string>(() => {
     if (initialProjectId && manageableProjects.some((p) => p.project_id === initialProjectId)) {
@@ -92,16 +93,6 @@ export function RbacManagementPanel({
     }
     return manageableProjects[0]?.project_id ?? '';
   });
-
-  useEffect(() => {
-    if (!selectedProjectId || !manageableProjects.some((p) => p.project_id === selectedProjectId)) {
-      const next =
-        initialProjectId && manageableProjects.some((p) => p.project_id === initialProjectId)
-          ? initialProjectId
-          : (manageableProjects[0]?.project_id ?? '');
-      setSelectedProjectId(next);
-    }
-  }, [initialProjectId, manageableProjects, selectedProjectId]);
 
   const [roles, setRoles] = useState<RoleItem[]>([]);
   const [catalog, setCatalog] = useState<PermissionCatalogItem[]>([]);
@@ -111,7 +102,7 @@ export function RbacManagementPanel({
   const [users, setUsers] = useState<IamUserItem[]>([]);
   const [membersVersion, setMembersVersion] = useState<number>(1);
   const [draftMembers, setDraftMembers] = useState<MemberDraftRow[]>([]);
-  const [membersLoading, setMembersLoading] = useState(false);
+  const [membersLoading, setMembersLoading] = useState(!!selectedProjectId);
   const [membersError, setMembersError] = useState<{
     code: string;
     message: string;
@@ -149,32 +140,70 @@ export function RbacManagementPanel({
   const rolesGuardRef = useRef(new RequestGenerationGuard());
   const membersGuardRef = useRef(new RequestGenerationGuard());
 
+  const [review, setReview] = useState<GrantReview | null>(null);
+  const [editingUser, setEditingUser] = useState('');
+  const [savedMembers, setSavedMembers] = useState<MemberDraftRow[]>([]);
+  const [denied, setDenied] = useState('');
+  const alive = useRef(true);
+  const deny = useCallback((res: {httpStatus: number; requestId: string | null}) => {
+    if (!alive.current) return true;
+    if (![401,403].includes(res.httpStatus)) return false;
+    alive.current = false;
+    rolesGuardRef.current.abort();
+    membersGuardRef.current.abort();
+    setDenied(`成员管理权限已失效。${res.requestId ? ' request_id: ' + res.requestId : ''}`);
+    if (res.httpStatus === 401) onUnauthorized?.({code:'AUTH_TOKEN_EXPIRED', message:'请重新登录',requestId:res.requestId});
+    return true;
+  }, [onUnauthorized]);
+  useEffect(() => {
+    alive.current = true;
+    const roles = rolesGuardRef.current, members = membersGuardRef.current;
+    return () => { alive.current = false; roles.abort(); members.abort(); };
+  }, []);
+  const dirty = !denied && (!!addUserId || draftMembers.length !== savedMembers.length || draftMembers.some((row,i) =>
+    row.user_id !== savedMembers[i]?.user_id || row.role_id !== savedMembers[i]?.role_id));
+  const target = useRef('');
+  const memberExit = useDraftDismissal(dirty, savingMembers, () => {
+    setDraftMembers([]);
+    setSavedMembers([]);
+    setMembersLoading(true);
+    if (target.current === selectedProjectId) void loadProjectMembers(selectedProjectId);
+    else setSelectedProjectId(target.current);
+    setAddUserId('');
+  });
+  const roleExit = useDraftDismissal(!denied && roleModalOpen && !!(roleIdInput || roleNameInput || roleDescInput || rolePermsInput.join() !== 'ask:chat,personal:workspace'), false, () => {
+    setRoleModalOpen(false); setRoleIdInput(''); setRoleNameInput(''); setRoleDescInput('');
+    setRolePermsInput(['ask:chat','personal:workspace']);
+  });
+  useUnsavedChanges(!denied && (!!platformSkInput || !!Object.keys(approvalDrafts).length));
+
   const loadRolesAndUsers = useCallback(async () => {
+    if (!alive.current) return;
     const { generation, signal } = rolesGuardRef.current.next();
     setRolesLoading(true);
     setRolesError(null);
-    const [rolesRes, usersRes] = await Promise.all([listRoles(signal), listAllUsers(signal)]);
+    const checked = async <T extends {httpStatus:number;requestId:string|null}>(request:Promise<T>) => {
+      const res = await request;
+      if (!signal.aborted) deny(res);
+      return res;
+    };
+    const [rolesRes, usersRes] = await Promise.all([checked(listRoles(signal)), checked(listAllUsers(signal))]);
     if (!rolesGuardRef.current.isCurrent(generation) || rolesRes.aborted || usersRes.aborted) {
       return;
     }
     setRolesLoading(false);
-    if (rolesRes.kind === 'unauthorized' || usersRes.kind === 'unauthorized') {
-      const src = rolesRes.kind === 'unauthorized' ? rolesRes : usersRes;
-      onUnauthorized?.({ code: src.code, message: src.message, requestId: src.requestId });
-      return;
-    }
     if (rolesRes.ok && rolesRes.data) {
       setRoles(rolesRes.data.items);
       setCatalog(rolesRes.data.permission_catalog);
     } else {
-      setRolesError(`${rolesRes.code}: ${rolesRes.message}`);
+      setRolesError(operationFailure(rolesRes));
     }
     if (usersRes.ok && usersRes.data) {
       setUsers(usersRes.data.items);
     } else {
-      setRolesError(`${usersRes.code}: ${usersRes.message}`);
+      setRolesError(operationFailure(usersRes));
     }
-  }, [onUnauthorized]);
+  }, [deny]);
 
   const loadProjectMembers = useCallback(
     async (projectId: string) => {
@@ -184,6 +213,7 @@ export function RbacManagementPanel({
         setConflictBanner(null);
         return;
       }
+      if (!alive.current) return;
       const { generation, signal } = membersGuardRef.current.next();
       setMembersLoading(true);
       setMembersError(null);
@@ -193,31 +223,28 @@ export function RbacManagementPanel({
       if (!membersGuardRef.current.isCurrent(generation) || res.aborted) {
         return;
       }
+      if (deny(res)) return;
       setMembersLoading(false);
-      if (res.kind === 'unauthorized') {
-        onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-        return;
-      }
-      if (res.ok && res.data) {
+      if (res.ok && res.data?.project_id === projectId && Array.isArray(res.data.items)) {
         setMembersVersion(res.data.members_version);
-        setDraftMembers(
-          res.data.items.map((item: ProjectMemberItem) => ({
+        const rows = res.data.items.map((item: ProjectMemberItem) => ({
             user_id: item.user_id,
             username: item.username,
             display_name: item.display_name,
             role_id: item.role_id,
-          })),
-        );
+          }));
+        setDraftMembers(rows);
+        setSavedMembers(rows);
       } else {
         setMembersError({
           code: res.code,
-          message: res.message,
+          message: '无法核对当前项目成员，请重新加载。',
           requestId: res.requestId,
           isForbidden: res.kind === 'forbidden',
         });
       }
     },
-    [onUnauthorized],
+    [deny],
   );
 
   useEffect(() => {
@@ -231,7 +258,7 @@ export function RbacManagementPanel({
     const controller = new AbortController();
     void fetchPlatformCredential(controller.signal).then((res) => {
       if (
-        !controller.signal.aborted &&
+        !controller.signal.aborted && !deny(res) &&
         res.ok &&
         res.data &&
         typeof res.data.bound === 'boolean'
@@ -240,7 +267,7 @@ export function RbacManagementPanel({
       }
     });
     return () => controller.abort();
-  }, [adminFlag]);
+  }, [adminFlag,deny]);
 
   useEffect(() => {
     void loadProjectMembers(selectedProjectId);
@@ -267,10 +294,7 @@ export function RbacManagementPanel({
       enabled: !role.enabled,
       expected_version: role.version,
     });
-    if (res.kind === 'unauthorized') {
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-      return;
-    }
+    if (deny(res)) return;
     if (res.ok) {
       await loadRolesAndUsers();
       setSaveBanner({
@@ -280,7 +304,7 @@ export function RbacManagementPanel({
     } else {
       setSaveBanner({
         kind: 'error',
-        text: `${res.code}: ${res.message}${res.requestId ? ` (request_id: ${res.requestId})` : ''}`,
+        text: operationFailure(res),
       });
     }
   };
@@ -294,10 +318,7 @@ export function RbacManagementPanel({
       description: roleDescInput,
       permissions: rolePermsInput,
     });
-    if (res.kind === 'unauthorized') {
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-      return;
-    }
+    if (deny(res)) return;
     if (res.ok) {
       setRoleModalOpen(false);
       setRoleIdInput('');
@@ -307,9 +328,7 @@ export function RbacManagementPanel({
       await loadRolesAndUsers();
       return;
     }
-    setRoleModalError(
-      `${res.code}: ${res.message}${res.requestId ? ` (request_id: ${res.requestId})` : ''}`,
-    );
+    setRoleModalError(operationFailure(res));
   };
 
   const handleAddDraftMember = () => {
@@ -317,7 +336,7 @@ export function RbacManagementPanel({
       return;
     }
     const targetUser = users.find((u) => u.user_id === addUserId);
-    if (!targetUser) {
+    if (targetUser?.status !== 'active' || !assignableRoles.some(role=>role.role_id===addRoleId)) {
       return;
     }
     if (draftMembers.some((m) => m.user_id === addUserId)) {
@@ -336,17 +355,16 @@ export function RbacManagementPanel({
   };
 
   const approvalUsers = useMemo(
-    () => users.filter((u) =>
-      u.status === 'pending' || (adminFlag && u.auth_method === 'dingtalk' && u.status === 'disabled'),
-    ),
-    [adminFlag, users],
+    () => users.filter(u => u.auth_method === 'dingtalk' &&
+      (u.status === 'pending' || (adminFlag && (u.status === 'disabled' || u.user_id === editingUser)))),
+    [adminFlag, editingUser, users],
   );
 
   const manageableActiveUsers = useMemo(
     () =>
       users.filter(
         (u) =>
-          u.status === 'active' &&
+          u.status === 'active' && u.auth_method === 'dingtalk' &&
           u.user_id !== session?.user?.user_id &&
           (adminFlag || u.role_id !== 'admin'),
       ),
@@ -358,83 +376,56 @@ export function RbacManagementPanel({
     if (existing && existing.status === u.status && existing.updatedAt === u.updated_at_utc) {
       return existing;
     }
-    const defaultRole = assignableRoles.some((r) => r.role_id === 'user')
-      ? 'user'
-      : u.status === 'disabled' ? '' : (assignableRoles[0]?.role_id ?? 'user');
+    const defaultRole = u.status === 'disabled' ? '' : u.status === 'active' ? u.role_id : 'user';
     return {
       status: u.status,
       updatedAt: u.updated_at_utc,
       roleId: defaultRole,
-      projectIds: u.status === 'pending' && selectedProjectId ? [selectedProjectId] : [],
+      projectIds: u.status === 'active' ? u.authorized_projects.filter(id => manageableProjects.some(p => p.project_id === id)) :
+        u.status === 'pending' && selectedProjectId ? [selectedProjectId] : [],
     };
   };
 
-  const handleApprovePendingUser = async (u: IamUserItem) => {
-    const draft = getApprovalDraft(u);
+  const saveGrant = async (expected:Record<string,string>) => {
+    if (!review || (!adminFlag && review.user.status !== 'pending') || dirty || grantBusyUserId) return;
+    const {user:u, roleId, projectIds, revoke} = review;
     setGrantBusyUserId(u.user_id);
     setSaveBanner(null);
     const res = await grantUserAccess({
       user_id: u.user_id,
-      role_id: draft.roleId,
-      authorized_projects: draft.projectIds,
-      status: 'active',
+      role_id: roleId,
+      authorized_projects: projectIds,
+      expected_memberships: expected,
+      expected_status: u.status==='pending' ? 'pending' : u.status==='disabled' ? 'disabled' : 'active',
+      expected_role_id: u.role_id,
+      status: revoke ? 'disabled' : 'active',
     });
-    setGrantBusyUserId(null);
-    if (res.kind === 'unauthorized') {
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
+    if (deny(res)) return;
+    setReview(null);
+    if(res.httpStatus===409 && res.code==='GRANT_CONFLICT') {
+      await Promise.all([loadRolesAndUsers(),loadProjectMembers(selectedProjectId)]);
+      setGrantBusyUserId(null);
+      setSaveBanner({kind:'error',text:'成员当前授权范围已变化，请刷新后重新确认。'+(res.requestId?' request_id: '+res.requestId:'')});
       return;
     }
-    if (res.ok && res.data) {
+    const result = res.data;
+    if (res.ok && result?.user_id === u.user_id && result.role_id === roleId && result.status === (revoke ? 'disabled' : 'active') &&
+        result.authorized_projects.length === projectIds.length && projectIds.every(id=>result.authorized_projects.includes(id))) {
+      setEditingUser('');
       setApprovalDrafts((prev) => {
         const next = { ...prev };
         delete next[u.user_id];
         return next;
       });
-      setSaveBanner({
-        kind: 'ok',
-        text: `已批准 ${u.display_name} 准入（角色：${res.data.role_name}，项目数：${res.data.authorized_projects.length}）。`,
-      });
-      await Promise.all([
-        loadRolesAndUsers(),
-        selectedProjectId ? loadProjectMembers(selectedProjectId) : Promise.resolve(),
-      ]);
+      setUsers(prev => prev.map(row => row.user_id === u.user_id ? result : row));
+      await Promise.all([loadRolesAndUsers(), loadProjectMembers(selectedProjectId)]);
+      setGrantBusyUserId(null);
+      setSaveBanner({kind:'ok', text:revoke ? `已撤销 ${u.display_name} 的准入，旧会话已失效。` :
+        `${u.display_name} 的授权已更新（${result.role_name}），请重新登录。`});
       return;
     }
-    setSaveBanner({
-      kind: 'error',
-      text: `${res.code}: ${res.message}${res.requestId ? ` (request_id: ${res.requestId})` : ''}`,
-    });
-  };
-
-  const handleRevokeUserAccess = async (u: IamUserItem) => {
-    setGrantBusyUserId(u.user_id);
-    setSaveBanner(null);
-    const res = await grantUserAccess({
-      user_id: u.user_id,
-      role_id: u.role_id,
-      authorized_projects: [],
-      status: 'disabled',
-    });
     setGrantBusyUserId(null);
-    if (res.kind === 'unauthorized') {
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-      return;
-    }
-    if (res.ok) {
-      setSaveBanner({
-        kind: 'ok',
-        text: `已撤销 ${u.display_name} 的平台准入并注销其历史会话。`,
-      });
-      await Promise.all([
-        loadRolesAndUsers(),
-        selectedProjectId ? loadProjectMembers(selectedProjectId) : Promise.resolve(),
-      ]);
-      return;
-    }
-    setSaveBanner({
-      kind: 'error',
-      text: `${res.code}: ${res.message}${res.requestId ? ` (request_id: ${res.requestId})` : ''}`,
-    });
+    setSaveBanner({kind:'error', text:`授权结果暂不可用，请刷新核对。${res.requestId ? ' request_id: '+res.requestId : ''}`});
   };
 
   const handleSavePlatformSk = async (e: FormEvent) => {
@@ -445,28 +436,27 @@ export function RbacManagementPanel({
     setCredAdminBusy(true);
     const res = await bindPlatformCredential({ api_key: platformSkInput });
     setCredAdminBusy(false);
-    if (res.kind === 'unauthorized') {
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-      return;
-    }
+    if (deny(res)) return;
     if (res.ok && res.data) {
       setPlatformSkInput('');
       setPlatformCred(res.data);
       setSaveBanner({
         kind: 'ok',
-        text: `平台级 LLM SK 已更新（${res.data.masked_key ?? '••••'}）。`,
+        text: '平台后台模型密钥已更新。',
       });
       return;
     }
     setSaveBanner({
       kind: 'error',
-      text: `${res.code}: ${res.message}${res.requestId ? ` (request_id: ${res.requestId})` : ''}`,
+      text: `密钥未能保存，请核对输入。request_id: ${res.requestId ?? '未知'}`,
     });
   };
 
   const handleUnbindPlatformSk = async () => {
     setCredAdminBusy(true);
     const res = await unbindPlatformCredential();
+    if (deny(res)) return;
+    if (!res.ok) setSaveBanner({kind:'error',text:`解绑失败。request_id: ${res.requestId ?? '未知'}`});
     setCredAdminBusy(false);
     if (res.ok && res.data) {
       setPlatformCred(res.data);
@@ -478,10 +468,7 @@ export function RbacManagementPanel({
     setCredAdminBusy(true);
     const res = await rotateCredentialsKek({});
     setCredAdminBusy(false);
-    if (res.kind === 'unauthorized') {
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-      return;
-    }
+    if (deny(res)) return;
     if (res.ok && res.data) {
       setRotationResult(res.data);
       setSaveBanner({
@@ -490,10 +477,7 @@ export function RbacManagementPanel({
       });
       return;
     }
-    setSaveBanner({
-      kind: 'error',
-      text: `${res.code}: ${res.message}${res.requestId ? ` (request_id: ${res.requestId})` : ''}`,
-    });
+    setSaveBanner({kind:'error',text:operationFailure(res)});
   };
 
   const handleSaveMembers = async () => {
@@ -503,25 +487,18 @@ export function RbacManagementPanel({
     setSavingMembers(true);
     setConflictBanner(null);
     setSaveBanner(null);
+    const {signal} = membersGuardRef.current.next();
     const res = await updateProjectMembers(selectedProjectId, {
       expected_version: membersVersion,
       members: draftMembers.map((m) => ({ user_id: m.user_id, role_id: m.role_id })),
     });
+    if (signal.aborted || deny(res)) return;
     setSavingMembers(false);
-    if (res.kind === 'unauthorized') {
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-      return;
-    }
-    if (res.ok && res.data) {
+    if (res.ok && res.data?.project_id === selectedProjectId) {
       setMembersVersion(res.data.members_version);
-      setDraftMembers(
-        res.data.items.map((item) => ({
-          user_id: item.user_id,
-          username: item.username,
-          display_name: item.display_name,
-          role_id: item.role_id,
-        })),
-      );
+      setDraftMembers(res.data.items);
+      setSavedMembers(res.data.items);
+      void loadRolesAndUsers();
       setSaveBanner({
         kind: 'ok',
         text: `项目 ${selectedProjectId} 成员已保存（版本 v${res.data.members_version}）`,
@@ -538,14 +515,15 @@ export function RbacManagementPanel({
       });
       return;
     }
-    setSaveBanner({
-      kind: 'error',
-      text: `${res.code}: ${res.message}${res.requestId ? ` (request_id: ${res.requestId})` : ''}`,
-    });
+    setSaveBanner({kind:'error',text:operationFailure(res)});
   };
 
+  if (denied) return <p role="alert">{denied}</p>;
   return (
-    <div data-testid="rbac-management-panel" className="space-y-5">
+    <div data-testid="rbac-management-panel" className="space-y-5 [overflow-wrap:anywhere] [&_select]:max-w-full [&_div]:min-w-0">
+      {memberExit.confirmation}
+      {roleExit.confirmation}
+      {review && <GrantConfirmation review={review} busy={!!grantBusyUserId} close={() => setReview(null)} confirm={saveGrant} deny={deny} />}
       {saveBanner && (
         <div
           data-testid="rbac-action-banner"
@@ -569,9 +547,9 @@ export function RbacManagementPanel({
           <div className="flex items-center gap-2">
             <Users className="h-4 w-4 text-[var(--accent)]" />
             <div>
-              <h2 className="text-[16px] font-semibold">项目成员与准入授权</h2>
+              <h2 className="text-[16px] font-semibold">项目成员</h2>
               <p className="text-[12px] text-[var(--muted)]">
-                仅展示您有权管理的项目；保存时携带乐观锁版本以防止并发覆盖。
+                保存或移出成员仅影响所选项目，其他项目角色与平台准入保持不变。
               </p>
             </div>
           </div>
@@ -584,7 +562,8 @@ export function RbacManagementPanel({
               id="rbac-project-select"
               data-testid="rbac-project-select"
               value={selectedProjectId}
-              onChange={(e) => setSelectedProjectId(e.target.value)}
+              disabled={savingMembers || !!grantBusyUserId}
+              onChange={e => { target.current = e.target.value; memberExit.dismiss(); }}
               className="rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[13px]"
             >
               {manageableProjects.length === 0 ? (
@@ -629,7 +608,7 @@ export function RbacManagementPanel({
             <button
               type="button"
               data-testid="btn-reload-latest-members"
-              onClick={() => void loadProjectMembers(selectedProjectId)}
+              onClick={() => { target.current = selectedProjectId; memberExit.dismiss(); }}
               className="inline-flex items-center gap-1 rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-[12px] font-medium text-[var(--ink)] hover:bg-[var(--hover)]"
             >
               <RefreshCw className="h-3.5 w-3.5" />
@@ -668,7 +647,7 @@ export function RbacManagementPanel({
             }
           />
         ) : (
-          <div className="space-y-3">
+          <fieldset disabled={savingMembers || !!grantBusyUserId} className="min-w-0 space-y-3">
             <div className="flex flex-wrap items-end gap-2 rounded-xl border border-[var(--line)] bg-[var(--rail)] p-3">
               <div className="min-w-[180px] flex-1">
                 <label htmlFor="add-member-user" className="block text-[12px] text-[var(--muted)]">
@@ -685,7 +664,7 @@ export function RbacManagementPanel({
                   {users
                     .filter(
                       (u) =>
-                        u.status !== 'disabled' && !draftMembers.some((d) => d.user_id === u.user_id),
+                        u.status === 'active' && !draftMembers.some((d) => d.user_id === u.user_id),
                     )
                     .map((u) => (
                       <option key={u.user_id} value={u.user_id}>
@@ -730,7 +709,7 @@ export function RbacManagementPanel({
               ) : (
                 draftMembers.map((member) => {
                   const isProtectedHigherRole =
-                    !adminFlag && !assignableRoles.some((r) => r.role_id === member.role_id);
+                    !adminFlag && (member.user_id===session?.user.user_id || !assignableRoles.some((r) => r.role_id === member.role_id));
                   return (
                     <div
                       key={member.user_id}
@@ -802,7 +781,7 @@ export function RbacManagementPanel({
               <button
                 type="button"
                 data-testid="btn-save-project-members"
-                disabled={savingMembers}
+                disabled={savingMembers || !!conflictBanner || rolesLoading || !!rolesError}
                 onClick={() => void handleSaveMembers()}
                 className="inline-flex items-center gap-1.5 rounded-[9px] bg-[var(--primary)] px-4 py-2 text-[13px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-60"
               >
@@ -810,12 +789,11 @@ export function RbacManagementPanel({
                 <span>{savingMembers ? '保存中…' : '保存成员变更'}</span>
               </button>
             </div>
-          </div>
+          </fieldset>
         )}
       </section>
 
-      {/* Section 2: DingTalk Pending Admissions & Revocation */}
-      <section
+      {(adminFlag || approvalUsers.length>0) && <section
         data-testid="pending-admissions-section"
         className="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-5"
       >
@@ -824,13 +802,15 @@ export function RbacManagementPanel({
           <div>
             <h2 className="text-[16px] font-semibold">钉钉准入审批与账号撤权</h2>
             <p className="text-[12px] text-[var(--muted)]">
-              首次钉钉登录成员默认处于待准入状态；批准时指定平台角色与授权项目，撤销准入将即时注销其历史会话。
-              {adminFlag && '重新批准时请重新选择角色和项目，成员须重新登录。'}
+              {adminFlag ? '全局目录' : '可管理项目的待准入用户'} · 钉钉首次登记为普通成员（user），待准入时没有项目访问权。批准后须重新登录。撤销会使旧会话立即失效，重新授权须重选角色和项目并重新登录。
+              {dirty && '请先保存项目成员草稿，再调整平台准入。'}
             </p>
           </div>
         </div>
 
-        {approvalUsers.length === 0 ? (
+        <button type="button" disabled={rolesLoading || !!grantBusyUserId} onClick={()=>void loadRolesAndUsers()}>刷新全局目录</button>
+        {rolesError && <div role="alert">{rolesError} <button onClick={()=>void loadRolesAndUsers()}>刷新目录</button></div>}
+        {rolesLoading ? <p role="status">正在读取全局目录…</p> : rolesError ? null : approvalUsers.length === 0 ? (
           <div
             data-testid="pending-admissions-empty"
             className="rounded-xl border border-dashed border-[var(--line)] px-4 py-4 text-[13px] text-[var(--muted)]"
@@ -862,10 +842,13 @@ export function RbacManagementPanel({
                       )}
                     </div>
                     <span className="rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-200">
-                      {revoked ? '已撤销' : '待准入'}
+                      {revoked ? '已撤销' : u.status === 'active' ? '在用' : '待准入'}
                     </span>
                   </div>
 
+                  {approvalDrafts[u.user_id] && <button className="text-xs underline" onClick={()=>setApprovalDrafts(prev=>{
+                    const next={...prev};delete next[u.user_id];return next;
+                  })}>重置授权草稿</button>}
                   <div className="flex flex-wrap items-center gap-3">
                     <label className="text-[12px]">
                       <span className="text-[var(--muted)]">授予角色：</span>
@@ -921,13 +904,13 @@ export function RbacManagementPanel({
 
                     <button
                       type="button"
-                      disabled={busy || !draft.roleId}
+                      disabled={dirty || !!grantBusyUserId || savingMembers || (!adminFlag && u.authorized_projects.some(id=>!manageableProjects.some(p=>p.project_id===id))) || (u.status !== 'active' && !draft.projectIds.length) || !assignableRoles.some(r => r.role_id === draft.roleId)}
                       data-testid={`btn-approve-user-${u.user_id}`}
-                      onClick={() => void handleApprovePendingUser(u)}
+                      onClick={() => setReview({user:u,...draft,revoke:false})}
                       className="ml-auto inline-flex items-center gap-1.5 rounded-[9px] bg-[var(--primary)] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-60"
                     >
                       <CheckCircle2 className="h-3.5 w-3.5" />
-                      <span>{busy ? '处理中…' : revoked ? '重新批准准入' : '批准准入'}</span>
+                      <span>{busy ? '处理中…' : revoked ? '重新批准准入' : u.status === 'active' ? '核对授权' : '批准准入'}</span>
                     </button>
                   </div>
                 </div>
@@ -936,7 +919,7 @@ export function RbacManagementPanel({
           </div>
         )}
 
-        {manageableActiveUsers.length > 0 && (
+        {adminFlag && !rolesError && !rolesLoading && manageableActiveUsers.length > 0 && (
           <div className="space-y-2 border-t border-[var(--line)] pt-3">
             <div className="text-[12px] font-medium text-[var(--muted)]">已准入活跃账号</div>
             <div className="divide-y divide-[var(--line)] rounded-xl border border-[var(--line)] bg-[var(--paper)]">
@@ -952,11 +935,15 @@ export function RbacManagementPanel({
                       @{u.username} · {u.role_name} · 项目：{u.authorized_projects.join(', ') || '无'}
                     </span>
                   </div>
+                  <button type="button" disabled={!!editingUser && editingUser!==u.user_id} onClick={() => {
+                    setEditingUser(editingUser === u.user_id ? '' : u.user_id);
+                    setApprovalDrafts(prev => { const next = {...prev}; delete next[u.user_id]; return next; });
+                  }}>{editingUser === u.user_id ? '取消修改' : '修改授权'}</button>
                   <button
                     type="button"
-                    disabled={grantBusyUserId === u.user_id}
+                    disabled={dirty || !!grantBusyUserId || savingMembers}
                     data-testid={`btn-revoke-user-${u.user_id}`}
-                    onClick={() => void handleRevokeUserAccess(u)}
+                    onClick={() => setReview({user:u,roleId:u.role_id,projectIds:[],revoke:true})}
                     className="inline-flex items-center gap-1 rounded-[9px] border border-red-500/35 px-2.5 py-1 text-[12px] text-red-700 hover:bg-red-500/10 dark:text-red-300"
                   >
                     <UserX className="h-3.5 w-3.5" />
@@ -967,7 +954,7 @@ export function RbacManagementPanel({
             </div>
           </div>
         )}
-      </section>
+      </section>}
 
       {/* Section 3: Platform Role & 9-Permission Catalog */}
       <section
@@ -1094,7 +1081,7 @@ export function RbacManagementPanel({
               onChange={(e) => setPlatformSkInput(e.target.value)}
               placeholder={
                 platformCred?.bound
-                  ? `已绑定 (${platformCred.masked_key ?? '••••'}) · 输入新密钥替换`
+                  ? '已绑定 · 输入新密钥替换'
                   : '输入平台后台 LLM SK'
               }
               className="min-w-[240px] flex-1 rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[12px]"
@@ -1136,7 +1123,7 @@ export function RbacManagementPanel({
         open={roleModalOpen}
         title="新建自定义角色"
         description="从九项标准权限码中选择该角色可持有的权限范围。"
-        onClose={() => setRoleModalOpen(false)}
+        onClose={roleExit.dismiss}
       >
         <form onSubmit={(e) => void handleCreateRole(e)} className="space-y-3">
           {roleModalError && (
@@ -1205,7 +1192,7 @@ export function RbacManagementPanel({
           <div className="flex justify-end gap-2 pt-2">
             <button
               type="button"
-              onClick={() => setRoleModalOpen(false)}
+              onClick={roleExit.dismiss}
               className="rounded-[9px] border border-[var(--line)] px-3 py-1.5 text-[13px]"
             >
               取消

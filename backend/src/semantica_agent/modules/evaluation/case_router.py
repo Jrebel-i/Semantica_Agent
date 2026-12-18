@@ -11,12 +11,17 @@ from sqlalchemy import func, select
 from semantica_agent.core.envelope import ApiEnvelope, PaginatedData
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory
+from semantica_agent.modules.builds.usecases import current_id
 
 from . import cases
 from .cases import CaseItem, CaseRevision, Change, Status
 from .gold import Gold
 from .router import _reply, _uid
 from .tickets import authorize
+
+
+class EvalCasePage(PaginatedData[CaseItem]):
+    current_release_id: str | None
 
 
 class Batch(BaseModel):
@@ -75,7 +80,7 @@ def list_cases(
     page_size: int = Query(20, ge=1, le=100),
     keyword: str = Query("", max_length=160),
     status: Status | None = None,
-) -> ApiEnvelope[PaginatedData[CaseItem]]:
+) -> ApiEnvelope[EvalCasePage]:
     uid = _uid(request, project_id)
     with create_session_factory(request.app.state.engine)() as db:
         authorize(db, uid, project_id, "eval:manage", write=False)
@@ -95,7 +100,8 @@ def list_cases(
         )
         return _reply(
             request,
-            PaginatedData(
+            EvalCasePage(
+                current_release_id=current_id(db, project_id),
                 items=[CaseItem.model_validate(r) for r in rows],
                 total=total,
                 page=page,

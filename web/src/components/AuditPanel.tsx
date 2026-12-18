@@ -51,7 +51,10 @@ export function AuditPanel({onUnauthorized}:Pick<ApiRequestOptions,'onUnauthoriz
   const [saving,setSaving]=useState(false);
   const dirty=Object.keys(empty).some(key=>draft[key as keyof typeof empty]!==applied.filters[key as keyof typeof empty]);
   const filters=new URLSearchParams(Object.entries(applied.filters).filter(([,value])=>value)).toString();
+  const [requestId,setRequestId]=useState<string|null>(null);
+  const [denied,setDenied]=useState(false);
   function blocked(res:ApiResult<unknown>){
+    setRequestId(res.requestId);
     if(res.httpStatus===409 && res.code==='AUDIT_SNAPSHOT_CHANGED'){
       setData(null);
       setProblem(changed);
@@ -59,6 +62,7 @@ export function AuditPanel({onUnauthorized}:Pick<ApiRequestOptions,'onUnauthoriz
     }
     if(res.httpStatus!==401 && res.httpStatus!==403) return false;
     setData(null);
+    setDenied(true);
     setProblem('当前账号无权查看审计台账。');
     if(res.httpStatus===401) onUnauthorized?.({code:'UNAUTHORIZED',message:'登录已失效，请重新登录。',requestId:null});
     return true;
@@ -117,6 +121,7 @@ export function AuditPanel({onUnauthorized}:Pick<ApiRequestOptions,'onUnauthoriz
     finally{URL.revokeObjectURL(link.href);}
   }
 
+  if(denied) return <p role="alert">{problem}{requestId && ' request_id: '+requestId}</p>;
   return <section className="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-4 text-[13px]">
     <h2 className="text-base font-semibold">取数与权限审计</h2>
     <form onSubmit={e=>{e.preventDefault();if(!saving) setApplied({filters:draft,page:1});}}>
@@ -140,6 +145,8 @@ export function AuditPanel({onUnauthorized}:Pick<ApiRequestOptions,'onUnauthoriz
         </div>
       </fieldset>
     </form>
+    <p>审计与导出范围 · {applied.filters.project_id || '全部项目'} · 已应用筛选条件</p>
+    {(problem || notice) && requestId && <p className="text-xs text-[var(--muted)]">request_id: {requestId}</p>}
     {dirty && <p role="status">筛选条件已修改，请先应用筛选。</p>}
     {problem && <div className="space-y-2">
       <p role="alert" tabIndex={-1} ref={restoreFocus}>{problem}</p>

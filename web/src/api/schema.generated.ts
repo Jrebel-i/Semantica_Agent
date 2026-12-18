@@ -1754,7 +1754,7 @@ export interface paths {
         put?: never;
         /**
          * Post Iam Dingtalk Grant
-         * @description Approve user admission or update platform role and project memberships.
+         * @description Replace grants unless the confirmed membership snapshot has changed (409).
          */
         post: operations["post_iam_dingtalk_grant_api_v1_iam_dingtalk_grants_post"];
         delete?: never;
@@ -3623,6 +3623,18 @@ export interface components {
             /** Trace Id */
             trace_id?: string | null;
         };
+        /** ApiEnvelope[EvalCasePage] */
+        ApiEnvelope_EvalCasePage_: {
+            /** Code */
+            code: string;
+            data?: components["schemas"]["EvalCasePage"] | null;
+            /** Message */
+            message: string;
+            /** Request Id */
+            request_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
+        };
         /** ApiEnvelope[EvalReport] */
         ApiEnvelope_EvalReport_: {
             /** Code */
@@ -3820,18 +3832,6 @@ export interface components {
             /** Code */
             code: string;
             data?: components["schemas"]["OssieReport"] | null;
-            /** Message */
-            message: string;
-            /** Request Id */
-            request_id: string;
-            /** Trace Id */
-            trace_id?: string | null;
-        };
-        /** ApiEnvelope[PaginatedData[CaseItem]] */
-        ApiEnvelope_PaginatedData_CaseItem__: {
-            /** Code */
-            code: string;
-            data?: components["schemas"]["PaginatedData_CaseItem_"] | null;
             /** Message */
             message: string;
             /** Request Id */
@@ -6631,6 +6631,21 @@ export interface components {
             /** Sql */
             sql: string;
         };
+        /** EvalCasePage */
+        EvalCasePage: {
+            /** Current Release Id */
+            current_release_id: string | null;
+            /** Items */
+            items: components["schemas"]["CaseItem"][];
+            /** Page */
+            page: number;
+            /** Page Size */
+            page_size: number;
+            /** Total */
+            total: number;
+            /** Total Pages */
+            total_pages: number;
+        };
         /** EvalConfirmation */
         EvalConfirmation: {
             /** Candidate Sql */
@@ -7039,6 +7054,14 @@ export interface components {
         GrantUserAccessInput: {
             /** Authorized Projects */
             authorized_projects?: string[];
+            /** Expected Memberships */
+            expected_memberships?: {
+                [key: string]: string;
+            } | null;
+            /** Expected Role Id */
+            expected_role_id?: string | null;
+            /** Expected Status */
+            expected_status?: ("active" | "disabled" | "pending") | null;
             /** Role Id */
             role_id: string;
             /**
@@ -7743,19 +7766,6 @@ export interface components {
             ok: boolean;
             /** Proposal Id */
             proposal_id: string;
-        };
-        /** PaginatedData[CaseItem] */
-        PaginatedData_CaseItem_: {
-            /** Items */
-            items: components["schemas"]["CaseItem"][];
-            /** Page */
-            page: number;
-            /** Page Size */
-            page_size: number;
-            /** Total */
-            total: number;
-            /** Total Pages */
-            total_pages: number;
         };
         /** PaginatedData[ChatSessionItem] */
         PaginatedData_ChatSessionItem_: {
@@ -9863,6 +9873,12 @@ export interface components {
             case_ids?: string[] | null;
             /** Client Request Id */
             client_request_id: string;
+            /** Expected Case Revisions */
+            expected_case_revisions?: {
+                [key: string]: number;
+            } | null;
+            /** Expected Release Id */
+            expected_release_id?: string | null;
             /** Model Id */
             model_id: string;
         };
@@ -15592,7 +15608,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ApiEnvelope_PaginatedData_CaseItem__"];
+                    "application/json": components["schemas"]["ApiEnvelope_EvalCasePage_"];
                 };
             };
             /** @description Validation Error */

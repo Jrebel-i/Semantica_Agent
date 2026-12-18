@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictInt
 from sqlalchemy import JSON, DateTime, ForeignKey, Index, String, select
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -47,6 +47,8 @@ class Start(BaseModel):
     agent_runner: str = Field(min_length=1, max_length=64)
     model_id: str = Field(min_length=1, max_length=256)
     case_ids: list[str] | None = Field(default=None, min_length=1, max_length=100)
+    expected_case_revisions: dict[str, StrictInt] | None = Field(default=None, max_length=100)
+    expected_release_id: str | None = None
     client_request_id: str = Field(pattern="^[A-Za-z0-9_-]{1,64}$")
 
 

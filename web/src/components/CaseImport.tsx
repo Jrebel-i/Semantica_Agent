@@ -3,6 +3,7 @@ import type {components} from '../api/schema.generated';
 import {apiRequest,RequestGenerationGuard,type ApiRequestOptions} from '../lib/apiClient';
 import {validateGold,type Gold} from '../lib/caseGold';
 import {AccessibleModal} from './AccessibleModal';
+import {useDraftDismissal} from './useDraftDismissal';
 import {GoldForm} from './GoldForm';
 
 type Props={
@@ -11,7 +12,7 @@ type Props={
   batch:boolean;
   onClose:()=>void;
   onSaved:(count:number)=>void;
-  onDenied:()=>void;
+  onDenied:(id:string|null)=>void;
   onUnauthorized?:ApiRequestOptions['onUnauthorized'];
 };
 type Report=components['schemas']['Report'];
@@ -24,7 +25,10 @@ export function CaseImport({project,base,batch,onClose,onSaved,onDenied,onUnauth
   const reader=useRef<FileReader|null>(null);
   const [text,setText]=useState('');
   const [busy,setBusy]=useState(false);
+  const [dirty,setDirty]=useState(false);
+  const exit=useDraftDismissal(dirty || !!text,busy,onClose);
   const [problem,setProblem]=useState('');
+  const [requestId,setRequestId]=useState<string|null>(null);
   const [errors,setErrors]=useState<Report['errors']>([]);
   const [preview,setPreview]=useState<Gold[]|null>(null);
   useEffect(()=>{
@@ -36,6 +40,7 @@ export function CaseImport({project,base,batch,onClose,onSaved,onDenied,onUnauth
   },[]);
 
   function reset(){
+    setRequestId(null);
     setProblem('');
     setErrors([]);
     setPreview(null);
@@ -82,7 +87,8 @@ export function CaseImport({project,base,batch,onClose,onSaved,onDenied,onUnauth
     const res=await apiRequest<Report>(base,{signal,onUnauthorized,method:'POST',cache:'no-store',body});
     if(signal.aborted) return;
     setBusy(false);
-    if([401,403].includes(res.httpStatus)) return onDenied();
+    setRequestId(res.requestId);
+    if([401,403].includes(res.httpStatus)) return onDenied(res.requestId);
     const data=res.data;
     if(!res.ok || !data || !Array.isArray(data.errors) || !Array.isArray(data.items)){
       return setProblem(previewOnly?'预览失败，请核对输入并重试。':'无法确认是否保存，请关闭并刷新题库核对。');
@@ -96,9 +102,9 @@ export function CaseImport({project,base,batch,onClose,onSaved,onDenied,onUnauth
     else onSaved(data.items.length);
   }
 
-  return <AccessibleModal open title={batch?'批量导入题目':'新增评测题'} maxWidthClass="max-w-2xl"
-    onClose={()=>{if(!busy) onClose();}}>
-    <section className="space-y-3 text-sm [overflow-wrap:anywhere]">
+  return <><AccessibleModal open title={batch?'批量导入题目':'新增评测题'} maxWidthClass="max-w-2xl"
+    onClose={exit.dismiss}>
+    <section onChange={()=>{if(!batch)setDirty(true);}} className="space-y-3 text-sm [overflow-wrap:anywhere]">
       {batch?<fieldset disabled={busy} className="min-w-0 space-y-3">
         <p>上传或粘贴脱敏的 UTF-8 JSON 数组，每次 1–100 题，最多 1 MiB。成功读取文件后会替换输入。任一行有误则整批不写入。</p>
         <details>
@@ -127,11 +133,11 @@ export function CaseImport({project,base,batch,onClose,onSaved,onDenied,onUnauth
         </section>}
       </fieldset>:<GoldForm disabled={busy} warehouse={warehouse} onSave={gold=>void submit([gold])}/>}
       {busy && <p role="status">正在处理…</p>}
-      {problem && <p role="alert">{problem}</p>}
+      {problem && <p role="alert">{problem}{requestId && ' request_id: '+requestId}</p>}
       {!!errors.length && <div role="alert">
-        <p>未写入题库，请修正以下内容。</p>
+        <p>未写入题库，请修正以下内容。{requestId && ' request_id: '+requestId}</p>
         {errors.map((err,i)=><p key={i}>第 {err.row} 行 · {err.message}</p>)}
       </div>}
     </section>
-  </AccessibleModal>;
+  </AccessibleModal>{exit.confirmation}</>;
 }

@@ -32,6 +32,67 @@ def process(client):
     return run_claimed_job(state.engine, job.job_id, settings=state.settings)
 
 
+def test_confirmation_checks_revisions_and_release_before_enqueue(chat):
+    client, pi, _ = setup(chat)
+    gold = dict(question="订单口径", expected_answer="已出票")
+    (row,) = data(client.post(URL, json=dict(preview=False, items=[gold])))["items"]
+    cid = row["case_id"]
+    path = URL + "/" + cid
+
+    def revise(revision, action):
+        payload = dict(expected_revision=revision, action=action)
+        if action == "edit":
+            payload["gold"] = dict(gold, expected_answer=f"已出票 {revision}")
+        return data(client.put(path, json=payload))
+
+    revise(1, "edit")
+    assert revise(2, "approve")["revision"] == 3
+    confirmed = dict(START, case_ids=[cid], expected_case_revisions={cid: 3})
+    revise(3, "edit")
+    assert client.post(ROOT, json=confirmed).status_code == 409
+    assert revise(4, "approve")["revision"] == 5
+    latest = dict(confirmed, expected_case_revisions={cid: 5})
+    for payload in (
+        confirmed,
+        dict(latest, expected_release_id="obsolete"),
+        dict(latest, expected_case_revisions={}),
+    ):
+        response = client.post(ROOT, json=payload)
+        assert response.status_code == 409
+        assert response.json()["code"] == "EVAL_SNAPSHOT_CHANGED"
+    # Omitting case_ids means all enabled cases. A new approval invalidates that set as well.
+    second = approve(client, dict(question="第二题", expected_answer="核对范围"))
+    all_enabled = dict(START, expected_case_revisions={cid: 5})
+    assert client.post(ROOT, json=all_enabled).status_code == 409
+    assert second["case_id"] != cid
+    assert data(client.get(ROOT))["total"] == 0
+    assert not pi.requests
+    with create_session_factory(client.app.state.engine)() as db:
+        assert not db.scalar(select(BackgroundJob).where(BackgroundJob.kind == "evaluation.case"))
+    release = data(client.get(URL))["current_release_id"]
+    assert release
+    latest["expected_release_id"] = release
+    result = data(client.post(ROOT, json=latest))
+    assert result["items"][0]["revision"] == 5
+    revise(5, "disable")
+    assert data(client.post(ROOT, json=latest))["run_id"] == result["run_id"]
+    # Reordered expected_case_revisions map must hash identically for idempotent replay.
+    revise(6, "enable")
+    pair = dict(
+        START,
+        client_request_id="reordered",
+        case_ids=[cid, second["case_id"]],
+        expected_case_revisions={cid: 7, second["case_id"]: second["revision"]},
+        expected_release_id=release,
+    )
+    first_pair = data(client.post(ROOT, json=pair))
+    reordered_pair = dict(
+        pair,
+        expected_case_revisions={second["case_id"]: second["revision"], cid: 7},
+    )
+    assert data(client.post(ROOT, json=reordered_pair))["run_id"] == first_pair["run_id"]
+
+
 def test_freeze_history_and_exclusion(chat, monkeypatch):
     client, pi, _ = setup(chat)
     assert client.post(ROOT, json=START).status_code == 422

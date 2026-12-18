@@ -1,9 +1,10 @@
+import {modelLabel} from './operationLabels';
 import {EvidenceLocation} from './EvidenceLocation';
 import type {components} from '../api/schema.generated';
 
 export type Report=components['schemas']['EvalReport'];
 export type Result=components['schemas']['EvalResult'];
-const statuses={queued:'排队中',running:'评测中',failed:'失败',unauthorized:'未授权',pending_confirmation:'待本人确认',
+const statuses={queued:'排队中',running:'评测中',failed:'执行失败',unauthorized:'未运行 · 未授权',pending_confirmation:'待本人确认',
   querying:'查询中',completed:'已完成'};
 const failures:Record<string,string>={
   EVAL_MAPPING_UNAVAILABLE:"映射不可用，已拦截",EVAL_JOIN_FANOUT:"关联可能重复累加，已拦截",
@@ -11,13 +12,13 @@ const failures:Record<string,string>={
   EVAL_RESULT_UNVERIFIED:'结果未验证',EVAL_QUERY_FAILED:'取数未成功',EVAL_SNAPSHOT_CHANGED:'评测条件已变化',
 };
 const percentage=(value:number|null)=>value===null?'不适用':Number((value*100).toFixed(2))+'%';
-const verdict=(value:boolean|null)=>value===null?'未验证':value?'通过':'未通过';
+const verdict=(value:boolean|null)=>value==null?'未验证':value?'通过':'未通过';
 
 function Metrics({report}:{report:Report}){
   return <section className="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-4">
     <p className="font-semibold">运行 {report.run_id} · {report.created_at}</p>
     <p>固定发布 <code>{report.release_id}</code> · {report.backend} · 数据版本 {report.data_version}</p>
-    <p>{report.agent_runner} / {report.model_id} · 共 {report.total} 题 · 失败 {report.failed} · 未完成 {report.unfinished} · 未授权 {report.unauthorized}</p>
+    <p>Agent {report.agent_runner} / 模型 {modelLabel(report.model_id)} · 共 {report.total} 题 · 失败 {report.failed} · 未完成 {report.unfinished} · 未授权 {report.unauthorized}</p>
     <div className="grid gap-3 sm:grid-cols-3">
       {(['recall','clarification','consistency'] as const).map((key,i)=>{
         const metric=report[key];
@@ -51,6 +52,10 @@ type Props={report:Report;baseline:Report|null;disabled:boolean;canRun:boolean;c
   review:(item:Result)=>void;retry:(item:Result)=>void};
 const action='rounded-lg bg-[var(--primary)] px-3 py-2 text-white disabled:opacity-50';
 export function EvaluationReport({report,baseline,disabled,canRun,confirmable,review,retry}:Props){
+  const failure=(result:Result)=>result.status==='completed' && (
+    [result.answer_ok,result.clarification_ok,result.result_ok].includes(false) ||
+    (result.recall_denominator>0 && (result.recall===0 || result.missing_refs.length>0))
+  );
   const previous=new Map(baseline?.items.map(item=>[item.case_id,item]));
   const aligned=report.items.filter(item=>previous.get(item.case_id)?.revision===item.revision);
   const present=new Set(report.items.map(item=>item.case_id));
@@ -73,16 +78,19 @@ export function EvaluationReport({report,baseline,disabled,canRun,confirmable,re
         <summary className="cursor-pointer">
           <strong>{item.question}</strong>
           <span className="ml-2 text-[var(--accent)]">{statuses[item.status]}</span>
+          {failure(item) &&
+            <span className="ml-2 font-medium text-[var(--danger)]">不通过</span>}
+          {item.status==='queued' && <span className="ml-2">未运行</span>}
           <span className="mt-1 block text-xs text-[var(--muted)]">{item.case_id} · 修订 {item.revision}</span>
           {baseline && !prior && <span>{old?'修订变化 · '+old.revision+' → '+item.revision:'新增题'}</span>}
         </summary>
         <p className="text-xs text-[var(--muted)]">本题分母 · 金标引用 {item.recall_denominator} · 需澄清 {item.clarification_denominator} · 已授权 {item.consistency_denominator}</p>
         <Outcomes item={item} prior={prior}/>
-        {prior && <p className="text-xs text-[var(--muted)]">基准 · {statuses[prior.status]} · 缺失引用 {prior.missing_refs.join('、') || '无'} · 缺失澄清选项 {prior.missing_choices.join('、') || '无'}</p>}
+        {prior && <p className="text-xs text-[var(--muted)]">基准 · {statuses[prior.status]}{failure(prior) && ' · 不通过'} · 缺失引用 {prior.missing_refs.join('、') || '无'} · 缺失澄清选项 {prior.missing_choices.join('、') || '无'}</p>}
         {item.sources?.map(source=><p key={source.ref+'#'+source.anchor}>本版引用 · <EvidenceLocation item={source}/></p>)}
         {!!item.missing_refs.length && <p>缺失引用 · <code>{item.missing_refs.join('、')}</code></p>}
         {!!item.missing_choices.length && <p>缺失澄清选项 · <span>{item.missing_choices.join('、')}</span></p>}
-        {item.error_code && <p>{failures[item.error_code] ?? '未完成'} · 错误码 {item.error_code}</p>}
+        {item.error_code && <p>{failures[item.error_code] ?? '请按运行编号核对失败原因'}</p>}
         {canRun && item.status==='failed' && item.retryable && !item.query_exec_ids.length &&
           <button className={action} disabled={disabled} onClick={()=>retry(item)}>重试此题</button>}
         {item.status==='pending_confirmation' && !item.query_exec_ids.length &&

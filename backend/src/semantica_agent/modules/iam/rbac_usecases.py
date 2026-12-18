@@ -105,6 +105,9 @@ class GrantUserAccessInput(BaseModel):
     user_id: str = Field(min_length=1, max_length=64)
     role_id: str = Field(min_length=1, max_length=64)
     authorized_projects: list[str] = Field(default_factory=list)
+    expected_memberships: dict[str, str] | None = None
+    expected_status: Literal["active", "disabled", "pending"] | None = None
+    expected_role_id: str | None = None
     status: Literal["active", "disabled", "pending"] = "active"
 
 
@@ -491,6 +494,30 @@ def grant_user_access(
                     message=f"Project '{pid}' does not exist",
                 )
 
+        # Both membership editors take lock_membership_writes before reading this set.
+        existing_members = list(
+            session.scalars(select(ProjectMember).where(ProjectMember.user_id == user.user_id))
+        )
+        existing_map = {m.project_id: m for m in existing_members}
+        visible_memberships = {
+            m.project_id: m.role_id
+            for m in existing_members
+            if is_platform_admin or m.project_id in managed_project_ids
+        }
+        if (
+            payload.expected_memberships is not None
+            and payload.expected_memberships != visible_memberships
+            or payload.expected_status is not None
+            and payload.expected_status != user.status
+            or payload.expected_role_id is not None
+            and payload.expected_role_id != user.role_id
+        ):
+            raise AppError(
+                status_code=409,
+                code="GRANT_CONFLICT",
+                message="成员当前授权范围已变化，请刷新后重新确认",
+            )
+
         # Protect the last active platform administrator from being demoted or disabled.
         current_role = session.get(IamRole, user.role_id)
         was_active_admin = (
@@ -523,12 +550,6 @@ def grant_user_access(
         user.status = payload.status
         user.updated_at = ts
 
-        existing_members = list(
-            session.scalars(
-                select(ProjectMember).where(ProjectMember.user_id == user.user_id)
-            ).all()
-        )
-        existing_map = {m.project_id: m for m in existing_members}
         for pid in sorted(set(existing_map) | set(target_projects)):
             if not is_platform_admin and pid not in managed_project_ids:
                 continue
@@ -580,9 +601,11 @@ def grant_user_access(
         session.commit()
 
         final_projects = sorted(
-            session.scalars(
+            pid
+            for pid in session.scalars(
                 select(ProjectMember.project_id).where(ProjectMember.user_id == user.user_id)
             ).all()
+            if is_platform_admin or pid in managed_project_ids
         )
 
     return IamUserItem(

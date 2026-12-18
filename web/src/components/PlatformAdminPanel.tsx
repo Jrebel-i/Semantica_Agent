@@ -10,6 +10,12 @@ import {
   Sliders,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { isPlatformAdmin } from '../lib/rbac';
+import type { SessionData } from '../lib/authApi';
+import { useOperationAccess } from './useOperationAccess';
+import { useUnsavedChanges } from './UnsavedChanges';
+import { useDraftDismissal } from './useDraftDismissal';
+import { modelLabel, operationFailure } from './operationLabels';
 import { RequestGenerationGuard } from '../lib/apiClient';
 import {
   changeAdminPassword,
@@ -33,6 +39,7 @@ import { RequestStateView } from './RequestStateView';
 type SecretAction = 'keep' | 'replace' | 'clear';
 
 interface PlatformAdminPanelProps {
+  session: SessionData;
   onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
   onPasswordChanged?: () => Promise<void> | void;
 }
@@ -60,7 +67,13 @@ const INFRA_STATUS_META: Record<string, { label: string; cls: string }> = {
   },
 };
 
-export function PlatformAdminPanel({
+export function PlatformAdminPanel(props: PlatformAdminPanelProps) {
+  if (!isPlatformAdmin(props.session)) return <p role="alert">无平台管理权限。</p>;
+  return <PlatformConfiguration key={props.session.session_id} {...props} />;
+}
+
+function PlatformConfiguration({
+  session,
   onUnauthorized,
   onPasswordChanged,
 }: PlatformAdminPanelProps) {
@@ -86,8 +99,9 @@ export function PlatformAdminPanel({
 
   // Platform SK form state
   const [baseUrl, setBaseUrl] = useState('');
-  const [distillModel, setDistillModel] = useState('');
-  const [verifyModel, setVerifyModel] = useState('');
+  const [distillModel, setDistillModel] = useState<string|null>(null);
+  const [verifyModel, setVerifyModel] = useState<string|null>(null);
+  const configGeneration=useRef(0);
   const [platformSecretAction, setPlatformSecretAction] = useState<SecretAction>('keep');
   const [platformApiKey, setPlatformApiKey] = useState('');
   const [savingPlatformSk, setSavingPlatformSk] = useState(false);
@@ -104,15 +118,23 @@ export function PlatformAdminPanel({
 
   const guardRef = useRef(new RequestGenerationGuard());
 
+  const {deny,denied}=useOperationAccess(onUnauthorized);
+  useUnsavedChanges(!denied && !!(oldPassword || newPassword || confirmPassword || platformSecretAction!=='keep' ||
+    (platformConfig && (baseUrl!==platformConfig.base_url || distillModel!==null || verifyModel!==null))));
+  const infraExit = useDraftDismissal(!denied && !!editingService && !!(editEndpoint || editParamsJson!=='{}' || editSecretAction!=='keep'),savingInfra,()=>{
+    setEditingService(null);setEditAccessSecret('');setEditEndpoint('');setEditParamsJson('{}');
+  });
+
   const syncPlatformForm = useCallback((cfg: PlatformSkConfigData) => {
     setBaseUrl(cfg.base_url);
-    setDistillModel(cfg.default_distill_model);
-    setVerifyModel(cfg.default_verify_model);
+    setDistillModel(null);
+    setVerifyModel(null);
     setPlatformSecretAction('keep');
     setPlatformApiKey('');
   }, []);
 
   const loadAll = useCallback(async () => {
+    const epoch=++configGeneration.current;
     const { generation, signal } = guardRef.current.next();
     setLoading(true);
     setLoadError(null);
@@ -123,7 +145,7 @@ export function PlatformAdminPanel({
       fetchModelCapabilities(signal),
     ]);
     if (
-      !guardRef.current.isCurrent(generation) ||
+      epoch!==configGeneration.current || !guardRef.current.isCurrent(generation) ||
       platRes.aborted ||
       infraRes.aborted ||
       runnersRes.aborted ||
@@ -134,14 +156,7 @@ export function PlatformAdminPanel({
     setLoading(false);
 
     for (const r of [platRes, infraRes, runnersRes, capsRes]) {
-      if (r.kind === 'unauthorized') {
-        onUnauthorized?.({
-          code: r.code,
-          message: r.message,
-          requestId: r.requestId,
-        });
-        return;
-      }
+      if (deny(r)) return;
     }
     if (!platRes.ok || !platRes.data) {
       setLoadError({
@@ -185,8 +200,11 @@ export function PlatformAdminPanel({
     setProjects(infraRes.data.search_backends ?? []);
     setInfraServices(infraRes.data.items ?? []);
     setAgentRunners(runnersRes.data.items ?? []);
-    setModelCapabilities(capsRes.data.items ?? []);
-  }, [onUnauthorized, syncPlatformForm]);
+    const cfg=platRes.data;
+    const caps=capsRes.data;
+    setModelCapabilities(caps.platform_config_version===cfg.version && caps.platform_gateway_base_url===cfg.base_url ?
+      (caps.items ?? []).filter(row=>row.gateway_config_version===cfg.version && row.gateway_base_url===cfg.base_url) : []);
+  }, [deny, syncPlatformForm]);
 
   useEffect(() => {
     void loadAll();
@@ -196,8 +214,22 @@ export function PlatformAdminPanel({
     };
   }, [loadAll]);
 
+  const [refreshingInfra,setRefreshingInfra]=useState(false);
+  const refreshInfra = async () => {
+    if (refreshingInfra || savingInfra || probingServiceId) return;
+    const {signal}=guardRef.current.next();
+    setRefreshingInfra(true);
+    const res=await fetchInfraServices(signal);
+    if(signal.aborted || deny(res)) return;
+    setRefreshingInfra(false);
+    if(!res.ok || !res.data) return setBanner({kind:'error',text:operationFailure(res)});
+    setProjects(res.data.search_backends ?? []);
+    setInfraServices(res.data.items ?? []);
+  };
+
   const handleChangePassword = async (event: FormEvent) => {
     event.preventDefault();
+    if (session.user.auth_method !== 'password' || savingPassword) return;
     if (!oldPassword || !newPassword) {
       setBanner({ kind: 'error', text: '请输入当前密码与新密码。' });
       return;
@@ -213,16 +245,9 @@ export function PlatformAdminPanel({
       new_password: newPassword,
     });
     setSavingPassword(false);
-
-    if (res.kind === 'unauthorized') {
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-      return;
-    }
+    if (deny(res)) return;
     if (!res.ok || !res.data) {
-      setBanner({
-        kind: 'error',
-        text: `${res.code}: ${res.message}${res.requestId ? ` (request_id: ${res.requestId})` : ''}`,
-      });
+      setBanner({kind:'error',text:operationFailure(res)});
       return;
     }
     setOldPassword('');
@@ -249,45 +274,48 @@ export function PlatformAdminPanel({
       setBanner({ kind: 'error', text: '选择替换密钥时请输入新的 Platform SK。' });
       return;
     }
+    if(savingPlatformSk || !platformConfig) return;
+    const epoch=++configGeneration.current;
     setSavingPlatformSk(true);
     setBanner(null);
     const res = await updatePlatformSkConfig({
       base_url: baseUrl.trim(),
       api_key: platformSecretAction === 'replace' ? platformApiKey.trim() : null,
       secret_action: platformSecretAction,
-      default_distill_model: distillModel.trim(),
-      default_verify_model: verifyModel.trim(),
+      default_distill_model: (distillModel ?? platformConfig.default_distill_model ?? '').trim(),
+      default_verify_model: (verifyModel ?? platformConfig.default_verify_model ?? '').trim(),
       expected_version: platformConfig?.version ?? null,
     });
+    if (deny(res) || epoch!==configGeneration.current) return;
     setSavingPlatformSk(false);
-
-    if (res.kind === 'unauthorized') {
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-      return;
-    }
     if (!res.ok || !res.data) {
-      setBanner({
-        kind: 'error',
-        text: `${res.code}: ${res.message}${res.requestId ? ` (request_id: ${res.requestId})` : ''}`,
-      });
+      setBanner({kind:'error',text:operationFailure(res)});
       return;
     }
-    setPlatformConfig(res.data);
-    syncPlatformForm(res.data);
+    const cfg=res.data;
+    setPlatformConfig(cfg);
+    syncPlatformForm(cfg);
+    setModelCapabilities([]);
     const refreshedCaps = await fetchModelCapabilities();
-    if (refreshedCaps.ok && refreshedCaps.data) {
-      setModelCapabilities(refreshedCaps.data.items ?? []);
+    if (deny(refreshedCaps) || epoch!==configGeneration.current) return;
+    const caps=refreshedCaps.data;
+    if (refreshedCaps.ok && caps?.platform_config_version===cfg.version && caps.platform_gateway_base_url===cfg.base_url) {
+      // Probes completed after this refresh started take precedence for their model.
+      setModelCapabilities(probed=>[...probed,...(caps.items ?? []).filter(row=>row.gateway_config_version===cfg.version &&
+        row.gateway_base_url===cfg.base_url && !probed.some(newer=>newer.model_id===row.model_id))]);
+    } else {
+      return setBanner({kind:'error', text:'平台配置已保存，能力快照刷新失败。'+operationFailure(refreshedCaps)});
     }
     setBanner({
       kind: 'ok',
-      text: `Platform SK 与后台模型配置已保存（v${res.data.version}，密钥状态：${res.data.bound ? res.data.masked_key : '未绑定'}）。`,
+      text: `Platform SK 与后台模型配置已保存（v${res.data.version}，密钥状态：${res.data.bound ? '已绑定' : '未绑定'}）。`,
     });
   };
 
   const openEditInfraModal = (svc: InfraServiceItem) => {
     setEditingService(svc);
-    setEditEndpoint(svc.endpoint);
-    setEditParamsJson(JSON.stringify(svc.params ?? {}, null, 2));
+    setEditEndpoint('');
+    setEditParamsJson('{}');
     setEditSecretAction('keep');
     setEditAccessSecret('');
     setEditError(null);
@@ -317,7 +345,7 @@ export function PlatformAdminPanel({
     setSavingInfra(true);
     setEditError(null);
     const res = await updateInfraService(editingService.service_id, {
-      endpoint: editEndpoint.trim(),
+      endpoint: editEndpoint.trim() || editingService.endpoint,
       params: parsedParams,
       secret_action: editSecretAction,
       access_secret: editSecretAction === 'replace' ? editAccessSecret.trim() : null,
@@ -325,15 +353,9 @@ export function PlatformAdminPanel({
     });
     setSavingInfra(false);
 
-    if (res.kind === 'unauthorized') {
-      setEditingService(null);
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-      return;
-    }
-    if (!res.ok || !res.data) {
-      setEditError(
-        `${res.code}: ${res.message}${res.requestId ? ` (request_id: ${res.requestId})` : ''}`,
-      );
+    if (deny(res)) return;
+    if (!res.ok || !res.data || res.data.service_id!==editingService.service_id) {
+      setEditError(operationFailure(res));
       return;
     }
 
@@ -342,6 +364,7 @@ export function PlatformAdminPanel({
     setEditAccessSecret('');
     if (updated.service_id === 'embedding') {
       const refreshed = await fetchInfraServices();
+      if (deny(refreshed)) return;
       if (refreshed.ok && refreshed.data) setProjects(refreshed.data.search_backends ?? []);
     }
     setInfraServices((prev) =>
@@ -358,16 +381,9 @@ export function PlatformAdminPanel({
     setBanner(null);
     const res = await runInfraServiceHealthcheck(svc.service_id);
     setProbingServiceId(null);
-
-    if (res.kind === 'unauthorized') {
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-      return;
-    }
-    if (!res.ok || !res.data) {
-      setBanner({
-        kind: 'error',
-        text: `${res.code}: ${res.message}${res.requestId ? ` (request_id: ${res.requestId})` : ''}`,
-      });
+    if (deny(res)) return;
+    if (!res.ok || !res.data || res.data.service_id!==svc.service_id) {
+      setBanner({kind:'error',text:operationFailure(res)});
       return;
     }
     const updated = res.data;
@@ -376,10 +392,11 @@ export function PlatformAdminPanel({
     );
     setBanner({
       kind: updated.health_status === 'healthy' || updated.health_status === 'unconfigured' ? 'ok' : 'error',
-      text: `${updated.display_name} 探测完成：状态 ${INFRA_STATUS_META[updated.health_status]?.label ?? updated.health_status}${updated.last_latency_ms !== null && updated.last_latency_ms !== undefined ? `（${updated.last_latency_ms}ms）` : ''}。`,
+      text: `${updated.display_name} 探测完成：状态 ${INFRA_STATUS_META[updated.health_status]?.label ?? '未知'}${updated.last_latency_ms !== null && updated.last_latency_ms !== undefined ? `（${updated.last_latency_ms}ms）` : ''}。${res.requestId ? ' request_id: '+res.requestId : ''}`,
     });
   };
 
+  if (denied) return <RequestStateView state={denied}/>;
   if (loading && !platformConfig) {
     return <RequestStateView state={{ kind: 'loading', label: '正在加载平台与基础设施配置…' }} />;
   }
@@ -390,7 +407,7 @@ export function PlatformAdminPanel({
         state={{
           kind: loadError.isForbidden ? 'forbidden' : 'error',
           code: loadError.code,
-          message: loadError.message,
+          message: '平台配置暂时无法读取，请重试。',
           requestId: loadError.requestId,
           onRetry: () => void loadAll(),
         }}
@@ -401,7 +418,9 @@ export function PlatformAdminPanel({
   const approvedGateways = platformConfig?.approved_base_urls ?? [];
 
   return (
-    <div data-testid="platform-admin-panel" className="space-y-6">
+    <div data-testid="platform-admin-panel" className="space-y-6 [overflow-wrap:anywhere] [&_select]:max-w-full [&_div]:min-w-0">
+      {infraExit.confirmation}
+      <p className="text-sm text-[var(--muted)]">平台默认模型和预算适用于所有项目的后台任务。个人问数与评测使用个人设置中的模型和凭据。</p>
       {banner && (
         <div
           data-testid="platform-admin-banner"
@@ -437,7 +456,7 @@ export function PlatformAdminPanel({
               }`}
             >
               {platformConfig?.bound
-                ? `已绑定 (${platformConfig.masked_key ?? '••••'})`
+                ? '已绑定'
                 : '未绑定 Platform SK'}
             </span>
             <span className="font-mono text-[var(--muted)]">
@@ -454,13 +473,14 @@ export function PlatformAdminPanel({
             <select
               id="plat-base-url"
               data-testid="select-platform-gateway"
-              value={baseUrl}
-              onChange={(e) => setBaseUrl(e.target.value)}
+              value={approvedGateways.indexOf(baseUrl)}
+              onChange={e => setBaseUrl(approvedGateways[Number(e.target.value)])}
               className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[12px]"
             >
-              {approvedGateways.map((gw) => (
-                <option key={gw} value={gw}>
-                  {gw}
+              {!approvedGateways.includes(baseUrl) && <option value={-1} disabled>未选择可用网关</option>}
+              {approvedGateways.map((gw,index) => (
+                <option key={gw} value={index}>
+                  网关 {index+1}{gw===platformConfig?.base_url?'（当前生效）':''}
                 </option>
               ))}
             </select>
@@ -494,11 +514,13 @@ export function PlatformAdminPanel({
               id="plat-distill-model"
               data-testid="input-platform-distill-model"
               type="text"
-              value={distillModel}
+              value={distillModel ?? ''}
+              disabled={savingPlatformSk}
               onChange={(e) => setDistillModel(e.target.value)}
-              placeholder="例如 claude-sonnet-4"
+              placeholder={distillModel===null && platformConfig?.default_distill_model ? '保留当前模型' : '留空使用平台默认值'}
               className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[12px]"
             />
+            {platformConfig?.default_distill_model && <p>当前 · {modelLabel(platformConfig.default_distill_model)} <button type="button" disabled={savingPlatformSk} onClick={()=>setDistillModel('')}>清除生成模型</button></p>}
           </div>
 
           <div>
@@ -509,11 +531,13 @@ export function PlatformAdminPanel({
               id="plat-verify-model"
               data-testid="input-platform-verify-model"
               type="text"
-              value={verifyModel}
+              value={verifyModel ?? ''}
+              disabled={savingPlatformSk}
               onChange={(e) => setVerifyModel(e.target.value)}
-              placeholder="例如 gpt-4.1"
+              placeholder={verifyModel===null && platformConfig?.default_verify_model ? '保留当前模型' : '留空沿用生成模型'}
               className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 font-mono text-[12px]"
             />
+            {platformConfig?.default_verify_model && <p>当前 · {modelLabel(platformConfig.default_verify_model)} <button type="button" disabled={savingPlatformSk} onClick={()=>setVerifyModel('')}>清除校验模型</button></p>}
           </div>
         </div>
 
@@ -557,6 +581,9 @@ export function PlatformAdminPanel({
         runners={agentRunners}
         capabilities={modelCapabilities}
         platformConfigVersion={platformConfig?.version ?? 1}
+        gateway={platformConfig?.base_url ?? ''}
+        configGeneration={configGeneration}
+        savingConfig={savingPlatformSk}
         onRunnerSaved={(updated) => {
           setAgentRunners((prev) => {
             const exists = prev.some((r) => r.agent_id === updated.agent_id);
@@ -566,6 +593,7 @@ export function PlatformAdminPanel({
           });
         }}
         onCapabilityUpdated={(snapshot) => {
+          if(snapshot.gateway_config_version!==platformConfig?.version || snapshot.gateway_base_url!==platformConfig.base_url) return;
           setModelCapabilities((prev) => {
             const exists = prev.some(
               (c) =>
@@ -583,7 +611,7 @@ export function PlatformAdminPanel({
           });
         }}
         onBanner={setBanner}
-        onUnauthorized={onUnauthorized}
+        deny={deny}
       />
 
       {/* 3. Independent Infra Services & Isolated Health Probes */}
@@ -596,7 +624,8 @@ export function PlatformAdminPanel({
           <button
             type="button"
             data-testid="btn-refresh-infra-services"
-            onClick={() => void loadAll()}
+            disabled={refreshingInfra || !!probingServiceId || savingInfra}
+            onClick={() => void refreshInfra()}
             className="inline-flex items-center gap-1.5 rounded-[9px] border border-[var(--line)] bg-[var(--sheet)] px-3 py-1.5 text-[12px] font-medium hover:bg-[var(--hover)]"
           >
             <RefreshCw className="h-3.5 w-3.5" />
@@ -610,8 +639,8 @@ export function PlatformAdminPanel({
             const postgres = svc.service_id === 'postgresql';
             const isProbing = probingServiceId === svc.service_id;
             const statusMeta = isProbing
-              ? { label: '检测中', cls: 'bg-sky-500/15 text-sky-800 dark:text-sky-200' }
-              : (INFRA_STATUS_META[svc.health_status] ?? INFRA_STATUS_META.unconfigured);
+              ? { label: '检测中', cls: 'bg-[var(--tint)] text-[var(--accent)]' }
+              : (INFRA_STATUS_META[svc.health_status] ?? INFRA_STATUS_META.unknown);
             return (
               <article
                 key={svc.service_id}
@@ -650,7 +679,7 @@ export function PlatformAdminPanel({
                     <button
                       type="button"
                       data-testid={`btn-healthcheck-${svc.service_id}`}
-                      disabled={isProbing}
+                      disabled={refreshingInfra || !!probingServiceId}
                       onClick={() => void handleProbeInfra(svc)}
                       className="inline-flex items-center gap-1 rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1 text-[12px] font-medium hover:bg-[var(--hover)] disabled:opacity-55"
                     >
@@ -660,6 +689,7 @@ export function PlatformAdminPanel({
                     {!postgres && (
                       <button
                         type="button"
+                        disabled={refreshingInfra || isProbing}
                         data-testid={`btn-edit-infra-${svc.service_id}`}
                         onClick={() => openEditInfraModal(svc)}
                         className="inline-flex items-center gap-1 rounded-[9px] bg-[var(--primary)] px-3 py-1 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)]"
@@ -676,10 +706,10 @@ export function PlatformAdminPanel({
                 ) : (
                   <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px] text-[var(--muted)]">
                     <span className="break-all">
-                      端点：<span className="font-mono text-[var(--ink)]">{svc.endpoint || '未配置'}</span>
+                      端点：<span className="font-mono text-[var(--ink)]">{svc.endpoint ? '已配置' : '未配置'}</span>
                     </span>
                     <span>
-                      凭据：{svc.secret_bound ? `已加密 (${svc.secret_masked ?? '••••'})` : '未配置'}
+                      凭据：{svc.secret_bound ? '已加密' : '未配置'}
                     </span>
                     <span className="font-mono">v{svc.version}</span>
                   </div>
@@ -696,7 +726,7 @@ export function PlatformAdminPanel({
                     <span className="inline-flex items-center gap-1 font-mono text-[11px]">
                       <CheckCircle2 className="h-3 w-3 text-[var(--accent)]" />
                       <span>
-                        隔离资源 {svc.last_probe_resource}（{svc.last_probe_cleaned ? '已回收' : '待回收'}）
+                        隔离资源（{svc.last_probe_cleaned ? '已回收' : '待回收'}）
                       </span>
                     </span>
                   )}
@@ -708,7 +738,7 @@ export function PlatformAdminPanel({
                     className="flex items-start gap-2 rounded-xl border border-red-500/25 bg-red-500/8 px-3 py-2 text-[12px] text-red-900 dark:text-red-200"
                   >
                     <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                    <span className="break-words">{svc.last_error}</span>
+                    <span className="break-words">{svc.last_error.includes('pg_trgm') ? '请核对 pg_trgm 扩展' : '服务检查未通过，请核对配置和运行事件。'}</span>
                   </div>
                 )}
               </article>
@@ -718,7 +748,7 @@ export function PlatformAdminPanel({
       </section>
 
       {/* 3. Admin Local Password Change (revokes all old sessions) */}
-      <form
+      {session.user.auth_method === 'password' && <form
         data-testid="admin-password-section"
         onSubmit={(e) => void handleChangePassword(e)}
         className="space-y-3.5 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-5"
@@ -786,7 +816,7 @@ export function PlatformAdminPanel({
             {savingPassword ? '修改中…' : '修改密码并撤销旧会话'}
           </button>
         </div>
-      </form>
+      </form>}
 
       {/* Edit Infra Service Modal (Candidate Validation Before Switching) */}
       <AccessibleModal
@@ -794,7 +824,7 @@ export function PlatformAdminPanel({
         title={editingService ? `配置 ${editingService.display_name}` : '编辑基础设施'}
         description="提交后服务端先执行隔离候选验证，验证失败自动回退保留原配置，修改普通字段不清空已加密密钥。"
         testId="infra-edit-modal"
-        onClose={() => !savingInfra && setEditingService(null)}
+        onClose={infraExit.dismiss}
       >
         <form onSubmit={(e) => void handleSaveInfraService(e)} className="space-y-3.5">
           <div>
@@ -807,14 +837,14 @@ export function PlatformAdminPanel({
               type="text"
               value={editEndpoint}
               onChange={(e) => setEditEndpoint(e.target.value)}
-              placeholder="例如 http://service.internal:8080/health"
+              placeholder="留空保留现有端点，输入新地址可替换"
               className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-2 font-mono text-[12px]"
             />
           </div>
 
           <div>
             <label htmlFor="infra-edit-params" className="block text-[12px] font-medium">
-              服务参数摘要 (JSON)
+              服务参数 (JSON) · 空对象保留原配置，填写后整体替换
             </label>
             {editingService?.service_id === 'embedding' && (
               <p className="mb-1 text-[12px] text-[var(--muted)]">
@@ -885,7 +915,7 @@ export function PlatformAdminPanel({
               type="button"
               data-testid="btn-cancel-infra-edit"
               disabled={savingInfra}
-              onClick={() => setEditingService(null)}
+              onClick={infraExit.dismiss}
               className="rounded-[9px] border border-[var(--line)] px-3.5 py-1.5 text-[12px] hover:bg-[var(--hover)]"
             >
               取消

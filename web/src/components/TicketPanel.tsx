@@ -25,8 +25,11 @@ export function TicketPanel({project,canEvolve,onUnauthorized}:Props){
   const [selected,setSelected]=useState('');
   const [loading,setLoading]=useState(false);
   const [writing,setWriting]=useState(false);
+  const [requestId,setRequestId]=useState<string|null>(null);
+  const trace=requestId?' request_id: '+requestId:'';
   const [error,setError]=useState('');
   const [removing,setRemoving]=useState<Ticket|null>(null);
+  const [denied,setDenied]=useState(false);
   const active=useRef<HTMLButtonElement>(null);
   const filter=useRef<HTMLSelectElement>(null);
   const guard=useRef(new RequestGenerationGuard());
@@ -43,8 +46,9 @@ export function TicketPanel({project,canEvolve,onUnauthorized}:Props){
     void apiRequest<Page>(root+'?'+params,{signal,onUnauthorized,cache:'no-store'}).then(res=>{
       if(signal.aborted) return;
       setLoading(false);
-      if([401,403].includes(res.httpStatus)) return setError('无权查看当前项目工单。');
-      if(!res.ok || !res.data || res.data.items.some(row=>row.project_id!==project.project_id)){
+      setRequestId(res.requestId);
+      if([401,403].includes(res.httpStatus)) {setDenied(true);return setError('无权查看当前项目工单。');}
+      if(!res.ok || !Array.isArray(res.data?.items) || res.data.items.some(row=>row.project_id!==project.project_id)){
         return setError('工单加载失败，请刷新重试。');
       }
       setPage(res.data);
@@ -62,9 +66,11 @@ export function TicketPanel({project,canEvolve,onUnauthorized}:Props){
     const res=await apiRequest<Ticket>(path,{method:remove?'DELETE':'POST',signal,cache:'no-store',onUnauthorized});
     if(signal.aborted) return;
     setWriting(false);
+    setRequestId(res.requestId);
     setRemoving(null);
     if([401,403].includes(res.httpStatus)){
       setPage(null);
+      setDenied(true);
       return setError('无权操作当前项目工单。');
     }
     if([404,409].includes(res.httpStatus)){
@@ -73,6 +79,7 @@ export function TicketPanel({project,canEvolve,onUnauthorized}:Props){
     }
     const row=res.data;
     if(!res.ok || !row || row.ticket_id!==ticket.ticket_id || row.project_id!==project.project_id){
+      setPage(null);
       return setError('工单操作未确认，请刷新后重试。');
     }
     if((query.status==='pending_eval' && (row.case_id || row.status==='removed')) ||
@@ -88,7 +95,10 @@ export function TicketPanel({project,canEvolve,onUnauthorized}:Props){
     if(!writing && selected && !removing) (active.current ?? filter.current)?.focus();
   },[writing]);
 
-  return <section className="space-y-4 text-[14px] [overflow-wrap:anywhere]">
+  if(denied) return <p role="alert">{error}{trace}</p>;
+  return <section className="space-y-4 text-[14px] [overflow-wrap:anywhere]" onKeyDown={e=>{
+    if(e.key==='Escape' && selected && !writing && !removing){active.current?.focus();setSelected('');}
+  }}>
     <form onSubmit={e=>{
       e.preventDefault();
       setQuery({...query,page:'1',keyword:keyword.trim()});
@@ -106,7 +116,7 @@ export function TicketPanel({project,canEvolve,onUnauthorized}:Props){
       </fieldset>
     </form>
     {loading && <p role="status">正在加载工单…</p>}
-    {error && <p role="alert">{error}</p>}
+    {error && <p role="alert">{error}{trace}</p>}
     {page && <>
       {!page.items.length && <p role="status">没有符合条件的工单。</p>}
       {page.items.map((row,index)=>{

@@ -72,19 +72,20 @@ describe('RBAC navigation, deep-link enforcement, and concurrent member editing'
             effective_permissions: ['knowledge:assets']}] : [],
         }});
       }
-      if (url.endsWith('/projects')) return jsonResponse({code: 'OK', data: {items: []}});
+      if (url.endsWith('/projects')) return jsonResponse({code: 'OK', data: {items: allowed ? [
+        {project_id:'dw_alpha',name:'仅甲项目',status:'active',type:'warehouse'}] : []}});
       return versionAndReady(url);
     });
     render(<App />);
-    expect(await screen.findByRole('link', {name: '知识资产'})).toBeVisible();
+    expect(await screen.findByRole('link', {name: '语义资产'})).toBeVisible();
     allowed = false;
     if (trigger === 'focus') {
       fireEvent(window, new Event('focus'));
     } else {
       await apiRequest('/api/v1/restricted');
     }
-    expect(await screen.findByTestId('state-forbidden')).toBeVisible();
-    expect(screen.queryByRole('link', {name: '知识资产'})).toBeNull();
+    await waitFor(()=>expect(screen.getByTestId('state-forbidden')).toBeVisible());
+    expect(screen.queryByRole('link', {name: '语义资产'})).toBeNull();
     window.localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
     fireEvent(window, new StorageEvent('storage', { key: AUTH_TOKEN_STORAGE_KEY }));
     expect(await screen.findByTestId('btn-login-submit')).toBeVisible();
@@ -155,8 +156,70 @@ describe('RBAC navigation, deep-link enforcement, and concurrent member editing'
     });
     expect(screen.queryByRole('link', { name: '权限与运维' })).not.toBeInTheDocument();
     expect(screen.queryByRole('link', { name: '知识资产' })).not.toBeInTheDocument();
-    expect(screen.getByRole('link', { name: '问数对话' })).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: '返回问数' })).toBeInTheDocument();
     expect(screen.getByTitle('打开个人设置')).toBeInTheDocument();
+  });
+
+  it('keeps single-project role changes local, previews all replaced memberships and withdraws on denial',async()=>{
+    const user=userEvent.setup();
+    const projects=['proj_alpha','proj_beta'].map(project_id=>({project_id,name:project_id,type:'warehouse',status:'active'}));
+    const account={user_id:'dt',username:'dt',display_name:'跨项目成员',auth_method:'dingtalk',status:'active',
+      role_id:'user',role_name:'普通成员',authorized_projects:projects.map(p=>p.project_id)};
+    const writes:string[]=[];
+    const submitted:Record<string,unknown>[]=[];
+    let added=false;
+    let alphaRole='user';
+    window.history.pushState({},'','/governance?tab=rbac');
+    vi.stubGlobal('fetch',vi.fn(async(path:string,init:RequestInit)=>{
+      const ok=(data:unknown)=>jsonResponse({code:'OK',data});
+      if(path.endsWith('/auth/session'))return ok({session_id:'s1',user:{user_id:'admin',status:'active',permissions:['admin:platform']},authorized_projects:[]});
+      if(path.endsWith('/projects'))return ok({items:projects});
+      if(path.endsWith('/iam/roles'))return ok({items:['user','reviewer'].map(role_id=>({role_id,name:role_id,enabled:true,permissions:[]})),permission_catalog:[]});
+      if(path.includes('/iam/users'))return ok({items:[{...account,authorized_projects:added ? [...account.authorized_projects,'proj_y'] : path.includes('search=') ? account.authorized_projects : ['proj_alpha']}],total_pages:1});
+      if(init.method!=='GET') writes.push(path);
+      if(path.endsWith('/members')){
+        const project_id=path.split('/').at(-2);
+        if(init.method==='PUT')alphaRole=JSON.parse(String(init.body)).members[0].role_id;
+        return ok({project_id,members_version:1,items:[{...account,role_id:project_id==='proj_alpha'?alphaRole:'user'}]});
+      }
+      if(path.endsWith('/dingtalk-grants')){
+        submitted.push(JSON.parse(String(init.body)));
+        if(!added){
+          added=true;
+          return jsonResponse({code:'GRANT_CONFLICT',request_id:'grant-race'},409);
+        }
+        return jsonResponse({code:'FORBIDDEN',message:'hidden-marker',request_id:'denied-grant'},403);
+      }
+      return versionAndReady(path);
+    }));
+    render(<App/>);
+    await user.selectOptions(await screen.findByTestId('member-role-select-dt'),'reviewer');
+    await user.click(screen.getByText('保存成员变更'));
+    await screen.findByText(/成员已保存/);
+    expect(writes).toEqual(['/api/v1/projects/proj_alpha/members']);
+    await user.click(screen.getByText('修改授权'));
+    expect(screen.getByTestId('checkbox-approve-project-dt-proj_beta')).not.toBeChecked();
+    const trigger=screen.getByText('核对授权').closest('button')!;
+    await user.click(trigger);
+    await screen.findByText('proj_alpha · reviewer → user');
+    expect(screen.getByRole('dialog')).toHaveTextContent('proj_beta · user → 移除');
+    await user.keyboard('{Escape}');
+    expect(trigger).toHaveFocus();
+    expect(writes).toHaveLength(1);
+    await user.click(trigger);
+    await user.click(await screen.findByText('确认替换'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('grant-race');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(submitted).toHaveLength(1);
+    expect(submitted[0]).toMatchObject({expected_memberships:{proj_alpha:'reviewer',proj_beta:'user'}});
+    await user.click(screen.getByText('核对授权'));
+    expect(await screen.findByText('proj_y · user → 移除')).toBeVisible();
+    await user.click(await screen.findByText('确认替换'));
+    expect(submitted[1]).toMatchObject({expected_memberships:{proj_alpha:'reviewer',proj_beta:'user',proj_y:'user'}});
+    await waitFor(()=>expect(screen.getByRole('alert')).toHaveTextContent('denied-grant'));
+    expect(screen.queryAllByText('跨项目成员')).toHaveLength(0);
+    expect(screen.queryByText('hidden-marker')).toBeNull();
+    expect(writes).toEqual(['/api/v1/projects/proj_alpha/members','/api/v1/iam/dingtalk-grants','/api/v1/iam/dingtalk-grants']);
   });
 
   it('scopes project manager governance view and preserves draft on 409 member conflict', async () => {
@@ -383,6 +446,8 @@ describe('RBAC navigation, deep-link enforcement, and concurrent member editing'
       expect(screen.getByTestId('member-row-usr_maint')).toBeInTheDocument();
     });
 
+    expect(screen.queryByTestId('pending-admissions-section')).toBeNull();
+    expect(vi.mocked(fetch).mock.calls.map(([url])=>String(url)).join(' ')).not.toMatch(/\/admin\/|\/credentials\/platform|\/system\/(jobs|events)/);
     // Add usr_biz_2 to draft, submit stale expected_version=1 -> 409 CONFLICT preserves draft!
     await user.selectOptions(screen.getByTestId('select-add-member-user'), 'usr_biz_2');
     await user.click(screen.getByTestId('btn-add-member-draft'));
@@ -396,6 +461,11 @@ describe('RBAC navigation, deep-link enforcement, and concurrent member editing'
 
     // Reloading replaces draft with latest server v2 state.
     await user.click(screen.getByTestId('btn-reload-latest-members'));
+    expect(await screen.findByRole('dialog')).toHaveTextContent('放弃未保存');
+    await user.keyboard('{Escape}');
+    expect(screen.getByTestId('member-row-usr_biz_2')).toBeVisible();
+    await user.click(screen.getByTestId('btn-reload-latest-members'));
+    await user.click(screen.getByText('放弃更改'));
     await waitFor(() => {
       expect(screen.getByTestId('members-version-badge')).toHaveTextContent('v2');
     });
@@ -460,7 +530,7 @@ describe('RBAC navigation, deep-link enforcement, and concurrent member editing'
     });
     expect(screen.queryByRole('link', { name: '知识资产' })).not.toBeInTheDocument();
     expect(screen.queryByRole('link', { name: '权限与运维' })).not.toBeInTheDocument();
-    const askLink = screen.getByRole('link', { name: '问数对话' });
+    const askLink = screen.getByRole('link', { name: '返回问数' });
     expect(askLink).toHaveAttribute('href', '/');
     expect(screen.getByTitle('打开个人设置')).toBeInTheDocument();
   });

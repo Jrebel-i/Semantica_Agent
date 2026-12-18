@@ -1,3 +1,4 @@
+import { modelLabel } from './operationLabels';
 import type { PlatformSkConfigData } from '../lib/operationsApi';
 
 export function PlatformModelBudgets({ config }: { config: PlatformSkConfigData }) {
@@ -24,7 +25,7 @@ export function PlatformModelBudgets({ config }: { config: PlatformSkConfigData 
           const roles = [generation === model && '生成', verification === model && '校验'].filter(Boolean);
           return (
             <article key={model} className="min-w-0 space-y-2 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3">
-              <h4 className="font-semibold">{roles.join(' / ') || '其他模型'} · {model}</h4>
+              <h4 className="font-semibold">{roles.join(' / ') || '其他模型'} · {modelLabel(model)}</h4>
               {!row ? (
                 <p>缺少可信预算，已阻止调用。请核对部署配置。</p>
               ) : (
