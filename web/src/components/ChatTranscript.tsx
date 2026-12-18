@@ -1,3 +1,4 @@
+import { BookOpen } from 'lucide-react';
 import {EvidenceLocation} from './EvidenceLocation';
 import {QueryCard} from './QueryCard';
 import {ClarificationCard} from './ClarificationCard';
@@ -23,9 +24,10 @@ export function ChatTranscript({turns,...access}: {turns: Turn[]} & QueryAccess)
 
 function ChatTurn({turn,warehouse,readOnly,bound,archived,showEvidence}: {turn:Turn} & QueryAccess) {
   return <article className="space-y-3 border-t border-[var(--line)] pt-4 [overflow-wrap:anywhere]">
-    <p className="ml-auto w-fit max-w-[90%] whitespace-pre-wrap rounded-2xl bg-[var(--tint)] px-4 py-2 text-[15px]">{turn.content}</p>
+    <p className="ml-auto w-fit max-w-[90%] whitespace-pre-wrap rounded-[16px_16px_3px_16px] bg-[var(--tint)] px-4 py-2.5 text-[15px]">{turn.content}</p>
     <ClarificationCard turn={turn}/>
     {!!turn.mounted?.length && <p className="text-[var(--muted)]">本轮已挂载 · {turn.mounted.join('、')}</p>}
+    <div className="flex items-center gap-2 text-[15px]"><span className="wb-brand-mark grid size-[25px] place-items-center rounded-[7px] bg-[var(--primary)] text-white">S</span><strong>Semantica</strong></div>
     <details className="text-[var(--muted)]">
       <summary className="w-fit cursor-pointer rounded-full border border-[var(--line)] px-3 py-1">
         运行过程 · {turn.tools.size} 次工具调用
@@ -38,7 +40,7 @@ function ChatTurn({turn,warehouse,readOnly,bound,archived,showEvidence}: {turn:T
         </div>)}
       </div>
     </details>
-    <p className="whitespace-pre-wrap text-[15px] leading-7">{turn.answer}</p>
+    <p className="whitespace-pre-wrap text-[15px] leading-[1.85]">{turn.answer}</p>
     {turn.gapId && <p role="status">已登记知识缺口 {turn.gapId}</p>}
     {turn.gapReason && <p role="alert" className="break-words font-medium">{turn.gapReason}</p>}
     {warehouse && turn.status==='completed' && turn.sql && !turn.is_evaluation && !turn.gapId && !turn.awaitingClarification &&
@@ -46,8 +48,8 @@ function ChatTurn({turn,warehouse,readOnly,bound,archived,showEvidence}: {turn:T
     {turn.status==='running' && <p role="status">正在生成…</p>}
     {turn.status==='failed' && <p role="alert">{failures.get(turn.code ?? '') ?? '本轮生成失败，请稍后重试。'}</p>}
     {turn.status==='cancelled' && <p role="status">已停止生成</p>}
-    {(!!turn.citations.length || turn.status==='completed') && <button type="button" title="查看依据" className="font-medium text-[var(--accent)] underline" onClick={e=>showEvidence(turn.run_id,e.currentTarget)}>
-      查看引用（{turn.citations.length}）
+    {(!!turn.citations.length || turn.status==='completed') && <button type="button" title="查看依据" className="flex items-center gap-1 text-[var(--accent)]" onClick={e=>showEvidence(turn.run_id,e.currentTarget)}>
+      <BookOpen size={15}/>查看引用（{turn.citations.length}）
     </button>}
     {turn.status==='completed' && !archived && <TicketVote turn={turn}/>}
     {turn.status==='completed' && !archived && <ChatCorrection turn={turn}/>}
@@ -78,7 +80,7 @@ export function EvidenceDrawer({turn,close}:{turn:Turn;close:()=>void}) {
   },[overlay,close]);
   const content = <div className="text-sm leading-6 [overflow-wrap:anywhere]">
       <p className="font-medium">{turn.content}</p>
-      <p className="mt-1 text-[var(--muted)]">发布版本 {turn.release ?? '不可用'}</p>
+      <p className="mt-2"><span className={turn.release ? 'wb-chip' : 'wb-chip wb-chip-gray'}>发布版本 {turn.release ?? '不可用'}</span></p>
       {(!turn.citations.length || turn.hiddenCitations) && <p className="mt-3">部分或全部历史依据不可用，可能已撤回、被隔离或不属于本轮发布。仅显示当前获准的引用。</p>}
       {turn.citations.map((citation,i)=><section key={i} className="mt-4 border-t border-[var(--line)] pt-4">
         {citation.display_name && <h3 className="font-semibold">{citation.display_name}</h3>}
@@ -87,7 +89,7 @@ export function EvidenceDrawer({turn,close}:{turn:Turn;close:()=>void}) {
         {typeof citation.version_id==='string' && <p>原文版本 {citation.version_id}</p>}
         {citation.zone==='C' ? <EvidenceLocation item={citation}/> :
           citation.anchor && <p className="text-[var(--muted)]">{citation.anchor}</p>}
-        <blockquote className="mt-2 whitespace-pre-wrap">{citation.excerpt}</blockquote>
+        <blockquote className="my-3 whitespace-pre-wrap border-l-[3px] border-[var(--accent)] pl-3 leading-[1.9] text-[var(--sub)]">{citation.excerpt}</blockquote>
         {typeof citation.detail==='string' && citation.detail.trim() && <details className="mt-2">
           <summary tabIndex={0} className="cursor-pointer text-[var(--accent)]">
             {citation.zone==='A'?'查看原文详情':citation.source_path?.endsWith('.md')?'查看专题详情':'查看实体详情'}
@@ -98,10 +100,10 @@ export function EvidenceDrawer({turn,close}:{turn:Turn;close:()=>void}) {
     </div>;
   if (overlay) return <AccessibleModal open title="本轮引用" onClose={close} maxWidthClass="ask-evidence-overlay">{content}</AccessibleModal>;
   return <aside aria-label="本轮引用" className="ask-evidence">
-    <div className="mb-4 flex justify-between border-b border-[var(--line)] pb-3">
+    <div className="sticky top-0 flex h-[63px] items-center justify-between border-b border-[var(--line)] bg-[var(--paper)] px-5">
       <h2 ref={heading} tabIndex={-1} className="font-semibold">本轮引用</h2>
       <button type="button" className="text-sm text-[var(--accent)]" onClick={close}>关闭依据</button>
     </div>
-    {content}
+    <div className="p-5">{content}</div>
   </aside>;
 }

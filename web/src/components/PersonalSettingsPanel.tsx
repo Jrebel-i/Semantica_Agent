@@ -42,7 +42,7 @@ export function PersonalSettingsPanel(props: Props) {
   const { state } = useLocation();
   const initialAgent = state?.modelAgent;
   const [section, setSection] = useState<Section>(
-    typeof initialAgent === 'string' ? 'models' : state?.skills ? 'skills' : 'account',
+    state?.section === 'credentials' ? 'credentials' : typeof initialAgent === 'string' ? 'models' : state?.skills ? 'skills' : 'account',
   );
   const pageDirty = usePageDirty();
   function switchSection(next: Section) {

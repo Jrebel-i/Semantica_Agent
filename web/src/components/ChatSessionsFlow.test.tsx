@@ -19,8 +19,8 @@ function ok(data: unknown) {
 
 type Handler = (url: URL, method: string, body: unknown) => Response | Promise<Response>;
 
-function start(chat:Handler, context?:Handler, bound=true, search='', pool?:unknown[]) {
-  const grants = search === '/governance' ? [...permissions, 'iam:grant_users'] : permissions;
+function start(chat:Handler, context?:Handler, bound=true, search='', pool?:unknown[], workspace=true) {
+  const grants = !workspace ? ['ask:chat'] : search === '/governance' ? [...permissions, 'iam:grant_users'] : permissions;
   let pendingImage = false;
   let selected = ['text', 'vision'];
   window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, 'test.jwt.token');
@@ -67,6 +67,60 @@ afterEach(() => {
   vi.unstubAllGlobals();
   window.localStorage.clear();
   window.sessionStorage.clear();
+});
+
+it('keeps the unbound Ask composer visible and fills a contextual example without sending', async () => {
+  const user = start(url => url.pathname === root ? ok({items: [], total_pages: 1, total: 0}) : ok({ ...item, runs: [] }), undefined, false);
+  expect(await screen.findByLabelText('问数草稿')).toBeVisible();
+  expect(screen.getByRole('button', { name: '查政策' })).toBeVisible();
+  expect(screen.getByRole('button', { name: '看定义' })).toBeVisible();
+  expect(screen.getByRole('button', { name: '核依据' })).toBeVisible();
+  expect(screen.getByRole('link', { name: '前往绑定个人凭据' })).toBeVisible();
+  expect(screen.getByRole('button', { name: '发送问题' })).toBeDisabled();
+  await user.click(screen.getByRole('button', { name: '查政策' }));
+  expect(screen.getByLabelText('问数草稿')).toHaveValue('查找与当前业务相关的政策要求和适用范围');
+  const draft = screen.getByLabelText('问数草稿');
+  expect(draft).toHaveFocus();
+  expect(screen.queryByText(/暂无可用运行器/)).toBeNull();
+  expect(screen.queryByText(/无权访问模型偏好/)).toBeNull();
+  await user.keyboard('{Enter}');
+  expect(screen.getByRole('button', {name:'发送问题'})).toBeDisabled();
+  expect(vi.mocked(fetch).mock.calls.some(([path,init]) => String(path).includes('/events') || init?.method==='POST')).toBe(false);
+  await user.click(screen.getByRole('link',{name:'前往绑定个人凭据'}));
+  expect(await screen.findByRole('tab',{name:'个人凭据'})).toHaveAttribute('aria-selected','true');
+});
+
+it.each([true,false])('disables the composer without workspace permission, bound=%s',async bound=>{
+  start(()=>ok(page),undefined,bound,'',undefined,false);
+  expect(await screen.findByLabelText('问数草稿')).toBeDisabled();
+  expect(screen.getByRole('button',{name:'发送问题'})).toBeDisabled();
+  expect(screen.getByRole('button',{name:'查政策'})).toBeDisabled();
+  expect(screen.getByTestId('btn-ask-send')).toBeDisabled();
+  expect(screen.queryByRole('link',{name:'前往绑定个人凭据'})).toBeNull();
+  expect(vi.mocked(fetch).mock.calls.some(([path])=>String(path).endsWith('/me/skills'))).toBe(false);
+});
+
+it('blocks Enter above 512 characters and protects Shift+Enter and IME composition', async () => {
+  const writes:string[]=[];
+  start((url,method)=>{
+    if(method==='POST') writes.push(url.pathname);
+    return ok(page);
+  });
+  const draft=await screen.findByLabelText('问数草稿');
+  const send=screen.getByRole('button',{name:'发送问题'});
+  const limit='问'.repeat(512);
+  fireEvent.change(draft,{target:{value:limit}});
+  await waitFor(()=>expect(send).toBeEnabled());
+  fireEvent.keyDown(draft,{key:'Enter',isComposing:true});
+  fireEvent.keyDown(draft,{key:'Enter',shiftKey:true});
+  fireEvent.change(draft,{target:{value:limit+'？'}});
+  expect(send).toBeDisabled();
+  fireEvent.keyDown(draft,{key:'Enter'});
+  expect(writes).toEqual([]);
+  expect(draft).toHaveValue(limit+'？');
+  fireEvent.change(draft,{target:{value:limit}});
+  fireEvent.keyDown(draft,{key:'Enter'});
+  await waitFor(()=>expect(writes).toEqual([root]));
 });
 
 it.each(['/settings','/governance'])('reads only history on %s with a saved running session', async path => {
@@ -766,7 +820,7 @@ it('allows removal of an unsent attachment even after unbinding the model creden
   await user.click(await screen.findByRole('button',{name:'移除 note.txt'}));
   expect(removals).toEqual([root+'/s1/attachments/att_note']);
   expect(screen.queryByText('note.txt')).toBeNull();
-  expect(screen.queryByRole('button',{name:'发送问题'})).toBeNull();
+  expect(screen.getByRole('button',{name:'发送问题'})).toBeDisabled();
 });
 
 it('pins the selected skill version and reloads choices on a concurrent update',async ()=>{
@@ -1048,6 +1102,29 @@ it('keeps an uncertain rename editable until readback confirms the requested tit
   expect(writes).toBe(2);
 });
 
+it('opens the latest turn from the header and restores focus to its evidence button', async () => {
+  vi.stubGlobal('innerWidth',1366);
+  const latest = {...completed,content:'最新一轮问题',message_id:'m2',run_id:'r2',
+    events:completed.events.map(e=>({...e,data:{...e.data,message_id:'m2',run_id:'r2'}}))};
+  const user=start(url=>ok(url.pathname===root?page:{...item,runs:[completed,latest]}));
+  await user.click(await screen.findByRole('button',{name:'口径'}));
+  const button=await screen.findByRole('button',{name:'查看依据',pressed:false});
+  expect(screen.queryByRole('button',{name:/查政策|看定义|核依据/})).toBeNull();
+  await user.click(button);
+  const pane=screen.getByRole('complementary',{name:'本轮引用'});
+  expect(pane).toHaveTextContent(latest.content);
+  expect(pane).not.toHaveTextContent(completed.content);
+  expect(button).toHaveAttribute('aria-pressed','true');
+  await user.click(within(pane).getByRole('button',{name:'关闭依据'}));
+  expect(button).toHaveFocus();
+  expect(button).toHaveAttribute('aria-pressed','false');
+  const first=screen.getAllByRole('button',{name:/查看引用/})[0];
+  await user.click(first);
+  await user.click(button);
+  expect(first).toHaveFocus();
+  expect(screen.queryByRole('complementary',{name:'本轮引用'})).toBeNull();
+});
+
 it('shows desktop evidence alongside the chat, switching to a trapped drawer at 1120px',async ()=>{
   vi.stubGlobal('innerWidth',1121);
   const user = start(url=>ok(url.pathname===root?page:{...item,runs:[completed]}));
@@ -1166,6 +1243,7 @@ it('archives the selected row into read-only history and returns to new chat on 
   await user.click(screen.getByRole('button',{name:'口径的会话操作'}));
   await user.click(within(screen.getByRole('group',{name:'会话操作'})).getByText('归档'));
   expect(await screen.findByText(/已归档，只能查看/)).toBeVisible();
+  expect(screen.queryByRole('button',{name:/查政策|看定义|核依据/})).toBeNull();
   expect(screen.getByLabelText('问数草稿')).toBeDisabled();
   await user.click(await screen.findByRole('button',{name:'口径的会话操作'}));
   const menu = within(screen.getByRole('group',{name:'会话操作'}));

@@ -11,7 +11,7 @@ const formats=['xlsx','csv','json'] as const;
 function PreviewTable({data}:{data:QueryResult}){
   return <div tabIndex={0} aria-label="滚动查看预览" className="max-h-80 overflow-auto rounded-lg border border-[var(--line)]">
     <table className="w-full text-left text-xs tabular-nums">
-      <thead className="sticky top-0 bg-[var(--sheet)]">
+      <thead className="sticky top-0 bg-[var(--rail)]">
         <tr>{data.columns.map(c=><th scope="col" className="px-3 py-2" key={c}>{c}</th>)}</tr>
       </thead>
       <tbody>{data.preview.map((row,i)=><tr key={i} className="border-t border-[var(--line)]">
@@ -23,34 +23,74 @@ function PreviewTable({data}:{data:QueryResult}){
   </div>;
 }
 
+function parseNum(raw: unknown) {
+  if (raw == null || typeof raw === 'boolean' || (typeof raw === 'string' && !raw.trim())) return NaN;
+  return Number(raw);
+}
+
 function PreviewChart({data,numeric}:{data:QueryResult;numeric:string[]}){
   const [metric,setMetric]=useState(numeric[0]);
   const [label,setLabel]=useState(data.columns.find(c=>!numeric.includes(c)) ?? '');
-  const max=Math.max(...data.preview.map(row=>Math.abs(Number(row[metric])))) || 1;
+  const activeMetric = numeric.includes(metric) ? metric : numeric[0];
+  const activeLabel = data.columns.includes(label) ? label : '';
+  const points = data.preview.map((row,i) => {
+    const raw = row[activeMetric];
+    const value = parseNum(raw);
+    return {value, raw, label: String(activeLabel ? row[activeLabel] ?? 'NULL' : i+1)};
+  });
+  const canLine = points.length >= 2 && points.every(p => Number.isFinite(p.value) && p.value >= 0);
+  const max = Math.max(...points.map(p => Math.abs(p.value)).filter(Number.isFinite), 0) || 1;
+  const step = Math.max(1, Math.ceil(points.length / 6));
+  const last = points.length - 1;
+  const plotted = canLine ? points.map((p,i) => ({...p, x:60 + i / last * 528, y:210 - p.value / max * 158})) : [];
+  // The mandatory last label can land just one point after a regular tick.
+  const staggerLast = last % step !== 0 && last % step * 528 / last < 76;
   return <figure className="space-y-2 text-xs">
-    <figcaption>仅按预览行绘图，不代表全量统计。条长按绝对值近似缩放，数值保留原文。</figcaption>
+    <figcaption>仅按预览行绘图，不代表全量统计。{canLine?'趋势线按预览行连接。':'数值含负数、NULL 或不足两行，使用横向条形图。'}</figcaption>
     <div className="flex flex-wrap gap-2">
-      <select className={control} aria-label="行标签" value={label} onChange={e=>setLabel(e.target.value)}>
+      <select className={control} aria-label="行标签" value={activeLabel} onChange={e=>setLabel(e.target.value)}>
         <option value="">行号</option>{data.columns.map(c=><option key={c}>{c}</option>)}
       </select>
-      <select className={control} aria-label="绘图数值" value={metric} onChange={e=>setMetric(e.target.value)}>
+      <select className={control} aria-label="绘图数值" value={activeMetric} onChange={e=>setMetric(e.target.value)}>
         {numeric.map(c=><option key={c}>{c}</option>)}
       </select>
     </div>
-    <ol className="space-y-2">
-      {data.preview.map((row,i)=>{
-        const value=Number(row[metric]);
-        return <li key={i} className="grid grid-cols-[1fr_2fr_1fr] items-center gap-2">
-          <span>{label?row[label] ?? 'NULL':i+1}</span>
-          <div className="relative h-4 rounded bg-[var(--paper)]" aria-hidden="true">
-            <span className="absolute inset-y-0 left-1/2 border-l border-[var(--muted)]"/>
-            <span className="absolute inset-y-0.5 rounded-sm bg-[var(--accent)]"
-              style={{width:Math.abs(value)/max*50+'%',[value<0?'right':'left']:'50%'}}/>
-          </div>
-          <span className="text-right tabular-nums">{row[metric] ?? 'NULL'}</span>
-        </li>;
-      })}
-    </ol>
+    {canLine ? <div className="overflow-x-auto rounded-lg bg-[var(--rail)]">
+      <svg viewBox="0 0 640 266" role="img" aria-label={`${activeMetric} 预览趋势图`} className="w-full min-w-[480px] text-[14px]">
+        <path d="M60 42V210H588" fill="none" stroke="var(--line)"/>
+        <text x="50" y="214" textAnchor="end" fill="var(--muted)">0</text>
+        <polyline fill="none" stroke="var(--accent)" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"
+          points={plotted.map(p=>`${p.x},${p.y}`).join(' ')} />
+        {plotted.map(({x,y,label,raw},i)=>{
+          const tick = i % step === 0 || i === last;
+          const offset = staggerLast && i === last ? 20 : 0;
+          const nearPrevious = offset && Math.abs(y - plotted[last - last % step].y) < 18;
+          const chars = Array.from(label);
+          return <g key={i} textAnchor="middle">
+            <title>{`${label}: ${raw}`}</title>
+            <circle cx={x} cy={y} r="4" fill="var(--accent)"/>
+            {(points.length <= 8 || tick) && raw && <text x={x} y={y-12-(nearPrevious ? 30 : 0)} fill="var(--accent)">
+              {raw.length > 8 ? raw.slice(0,7)+'…' : raw}
+            </text>}
+            {tick && <>
+              <path d={`M${x} 210v6`} stroke="var(--muted)"/>
+              <text x={x} y={234+offset} fill="var(--sub)">{chars.length > 5 ? chars.slice(0,4).join('')+'…' : label}</text>
+            </>}
+          </g>;
+        })}
+      </svg>
+    </div> : <ol className="space-y-2">{points.map(({value,label,raw},i)=>{
+      const finite = Number.isFinite(value);
+      return <li key={i} className="grid grid-cols-[1fr_2fr_1fr] items-center gap-2">
+        <span>{label}</span>
+        <div className="relative h-4 rounded bg-[var(--paper)]" aria-hidden="true">
+          <span className="absolute inset-y-0 left-1/2 border-l border-[var(--muted)]"/>
+          <span className="absolute inset-y-0.5 rounded-sm bg-[var(--accent)]"
+            style={{width:finite ? Math.abs(value)/max*50+'%' : '0%', [value<0?'right':'left']:'50%'}}/>
+        </div>
+        <span className="text-right tabular-nums">{finite ? raw : 'NULL'}</span>
+      </li>;
+    })}</ol>}
   </figure>;
 }
 
@@ -135,9 +175,9 @@ function Result({row,data,projectId,archived,invalidate,children}:Props & {child
   const numeric=chartColumns(data);
   return <section aria-label={'查询结果 '+id} className="mt-3 min-w-0 space-y-3 rounded-xl bg-[var(--paper)] p-3">
     <p className="font-medium">完整结果 {row.row_count} 行 · 预览 {data.preview.length} 行 · {data.columns.length} 列</p>
-    <div className="flex flex-wrap gap-2">
-      <button className={control} aria-pressed={!chart} onClick={()=>setChart(false)}>数据表</button>
-      <button className={control} aria-pressed={chart} disabled={!numeric.length} onClick={()=>setChart(true)}>预览图</button>
+    <div className="wb-segment">
+      <button className="wb-segment-btn" aria-pressed={!chart} onClick={()=>setChart(false)}>数据表</button>
+      <button className="wb-segment-btn" aria-pressed={chart} disabled={!numeric.length} onClick={()=>setChart(true)}>预览图</button>
     </div>
     {row.row_count!==null && data.preview.length<row.row_count && <p>仅展示部分结果，完整数据请查看下载文件。</p>}
     {!!numeric.length && <p className="text-xs text-[var(--muted)]">数值按原单位展示。列名未标注单位时，请核对指标定义。</p>}

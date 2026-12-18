@@ -36,10 +36,13 @@ type WriteCheck = {
   verified: boolean;
 };
 
+type EvidenceState = {runId:string; trigger:HTMLButtonElement|null};
+
 function useSessions({projectId, projectName, writable, scope, listEnabled, activeEnabled, onUnauthorized, shareId}: Props) {
   const location = useLocation();
   const navigationType = useNavigationType();
   const [writeCheck, setWriteCheck] = useState<WriteCheck | null>(null);
+  const [evidence, setEvidence] = useState<EvidenceState|null>(null);
   const wasActive = useRef(false);
   const runningWrite = useRef<WriteCheck | null>(null);
   const resume = useRef(false);
@@ -97,6 +100,16 @@ function useSessions({projectId, projectName, writable, scope, listEnabled, acti
     level: current?.thinking_level ?? undefined, dialect: current?.dialect ?? undefined };
   function setDraft(value: Draft, sessionId=id) {
     setDrafts(prev => ({ ...prev, [sessionId]: value }));
+  }
+
+  useLayoutEffect(() => {
+    setEvidence(null);
+  }, [projectId, current?.session_id, shareId, activeEnabled, runs.blocked]);
+
+  function closeEvidence(fallback?: HTMLButtonElement) {
+    const trigger = evidence?.trigger?.isConnected ? evidence.trigger : fallback;
+    setEvidence(null);
+    if (trigger?.isConnected) trigger.focus({preventScroll:true});
   }
 
   async function readHistory(project: string, query: typeof filter, signal: AbortSignal) {
@@ -176,6 +189,7 @@ function useSessions({projectId, projectName, writable, scope, listEnabled, acti
   }, [activeEnabled, projectId, storageKey, location.key]);
 
   function newSession(clearWrite = false, keepRead = false) {
+    setEvidence(null);
     if (clearWrite) {
       setWriteCheck(null);
       setError('');
@@ -415,6 +429,7 @@ function useSessions({projectId, projectName, writable, scope, listEnabled, acti
     changeFor:(sessionId:string,body:Change)=>mutateFor(sessionId,body),
     removeFor:(sessionId:string)=>mutateFor(sessionId),
     shareId, remember, attachments, runs, onUnauthorized, current, draft, setDraft, history, filter, setFilter, historyError, pending, error,
+    evidence, setEvidence, closeEvidence,
     retry: () => {setRowError('');setRevision(n => n+1);}, writeCheck,
     verifyWrite: () => {
       if (!writeCheck) return;

@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { Image, Paperclip } from 'lucide-react';
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { fetchPersonalSkills, type PersonalSkillItem } from '../lib/workspaceApi';
 import { useChatSessions } from './ChatSessions';
 import { Link, useLocation } from 'react-router-dom';
@@ -8,11 +9,12 @@ import { resolvePersonalModel, type PersonalModels } from './usePersonalModels';
 
 const control = 'min-w-0 max-w-full rounded-lg border border-[var(--line)] bg-[var(--sheet)] px-2 py-1.5 disabled:opacity-60';
 
-export function useAskDraft(models: PersonalModels) {
+export function useAskDraft(models: PersonalModels, canConfigure: boolean) {
   const {draft, setDraft, attachments, onUnauthorized, runs} = useChatSessions();
   const [skills,setSkills] = useState<(Pick<PersonalSkillItem,'name'|'skill_id'|'version'|'total_size_bytes'> & {binary:boolean})[]>([]);
   const [skillError,setSkillError] = useState(false);
   useEffect(()=>{
+    if (!canConfigure) return;
     setSkillError(false);
     const controller = new AbortController();
     void fetchPersonalSkills(controller.signal).then(result=>{
@@ -30,7 +32,7 @@ export function useAskDraft(models: PersonalModels) {
         })));
     });
     return ()=>controller.abort();
-  },[onUnauthorized,runs.skillRevision]);
+  },[canConfigure,onUnauthorized,runs.skillRevision]);
   const selected = draft.skills ?? [];
   const staleSkills = selected.some(s=>!skills.some(row=>row.skill_id===s.skill_id && row.version===s.version));
   const { runners, runner, options, model, levels, staleLevel, level } = resolvePersonalModel(models, draft);
@@ -43,13 +45,10 @@ export function useAskDraft(models: PersonalModels) {
   return { skills, selected, staleSkills, incompatibleSkills, skillError, draft, setDraft, runners, runner, options, model, levels, level, staleLevel, ready, blockedImage };
 }
 
-export function AskModelControls({ models, composer, projectId, upload }: {
-  upload: (file:File)=>void;
-  models: PersonalModels;
-  composer: ReturnType<typeof useAskDraft>;
-  projectId: string | null;
-}) {
-  const { skills, selected, staleSkills, skillError, draft, setDraft, runners, runner, options, model, levels, level, staleLevel, blockedImage } = composer;
+type DraftProps = { composer: ReturnType<typeof useAskDraft>; projectId: string };
+
+export function SkillControls({composer, projectId}: DraftProps) {
+  const {skills, selected, staleSkills, skillError, draft, setDraft, model} = composer;
   const {attachments, pending, runs} = useChatSessions();
   const {state, key} = useLocation();
   const imported = useRef<HTMLInputElement>(null);
@@ -64,66 +63,8 @@ export function AskModelControls({ models, composer, projectId, upload }: {
     target?.focus();
     if (target && document.activeElement === target) focused.current = key;
   }, [key, skills, pending, attachments.busy, runs.busy]);
-  return (
-    <div className="mt-4 space-y-3 text-[13px]">
-      <textarea aria-label="问数草稿" placeholder="输入你的问题" rows={2} value={draft.text}
-        className={control + ' w-full resize-y text-[15px]'}
-        onChange={(event) => setDraft({ ...draft, text: event.target.value })} />
-      <ModelFeedback models={models} />
-      {models.pool?.bound && (
-        <div className="flex flex-wrap items-center gap-2">
-          {runners.length ? (
-            <>
-              <select aria-label="问数运行器" className={control} value={runner?.agent_id ?? ''}
-                onChange={(event) => setDraft({ ...draft, agent: event.target.value, model: undefined, level: undefined })}>
-                {!runner && <option value="">运行器已停用，请重选</option>}
-                {runners.map((item) => <option key={item.agent_id} value={item.agent_id}>{item.display_name}</option>)}
-              </select>
-              <select aria-label="问数模型" className={control} disabled={!options.length} value={model?.model_id ?? ''}
-                onChange={(event) => setDraft({ ...draft, model: event.target.value, level: undefined })}>
-                {!model && <option value="">{draft.model ? '模型已不可用，请重选' : '未选模型'}</option>}
-                {options.map(({ model_id }) => <option key={model_id} value={model_id}>{model_id}</option>)}
-              </select>
-              <select aria-label="思考档位" className={control} disabled={!levels.length} value={level ?? ''}
-                onChange={(event) => setDraft({ ...draft, level: event.target.value })}>
-                {staleLevel && <option value="" disabled>原档位已不可用，请重选</option>}
-                {!staleLevel && !levels.length && <option value="">不可调整思考档位</option>}
-                {levels.map((value) => <option key={value} value={value}>{value}</option>)}
-              </select>
-              {staleLevel && !levels.length && (
-                <button type="button" className={control} onClick={() => setDraft({ ...draft, level: undefined })}>
-                  改用标准推理
-                </button>
-              )}
-              {['添加附件','添加图片'].map((label,i)=>(
-                <label key={label} className={control+' cursor-pointer focus-within:ring'}>
-                  {label}
-                  <input className="sr-only" type="file" accept={i?'.png':'.txt,.csv,.md'}
-                    disabled={!composer.ready || attachments.unknown || (i===1 && !model?.vision_supported)}
-                    onChange={event=>{
-                      const file = event.target.files?.[0];
-                      if (file) upload(file);
-                      event.target.value = '';
-                    }}/>
-                </label>
-              ))}
-            </>
-          ) : <span>暂无可用运行器，请联系管理员。</span>}
-          <Link className="font-medium text-[var(--accent)] underline underline-offset-4"
-            to={buildWorkbenchPath({ projectId, view: 'settings' })}
-            state={{ modelAgent: runner?.agent_id ?? '' }}>模型偏好</Link>
-        </div>
-      )}
-      {runner && !model && options.length > 0 && (
-        <p role="status">原模型已不可用，请重新选择问数模型。</p>
-      )}
-      {runner && !model && !options.length && (
-        <p role="status" className="break-all">
-          {runner.display_name}{runner.mode === 'empty' ? ' 已清空选择' : ' 没有可用模型'}，无法发送。请在模型偏好中选择模型或恢复默认。
-        </p>
-      )}
-      <p className="text-[var(--muted)]">支持 UTF-8 文本（TXT、CSV、MD）和 PNG（8 位非隔行，最长边 2048 像素）。单件上限 256 KiB，每轮最多 5 件，共 512 KiB。</p>
-      <details className="rounded-lg border border-[var(--line)] p-2">
+  return <>
+      <details>
         <summary className="cursor-pointer">本轮个人技能 · 已选 {selected.length}/5</summary>
         {skills.map(({skill_id,name,version})=>{
           const pinned = selected.find(s => s.skill_id === skill_id);
@@ -148,18 +89,96 @@ export function AskModelControls({ models, composer, projectId, upload }: {
         {composer.incompatibleSkills && <p role="alert">本轮技能需要完整的 UTF-8 文本，合计不超过 256 KiB。请取消勾选或重新导入。</p>}
         <Link className="underline" state={{skills:true}} to={buildWorkbenchPath({projectId,view:'settings'})}>管理个人技能与版本</Link>
       </div>}
+  </>;
+}
+
+export function AskModelControls({models, composer, projectId, bound, showFeedback = bound, upload, onSend, canSend, canUpload, inputRef, children}: DraftProps & {
+  bound: boolean;
+  showFeedback?: boolean;
+  models: PersonalModels;
+  upload: (file: File) => void;
+  onSend: () => void;
+  canSend: boolean;
+  canUpload: boolean;
+  inputRef: RefObject<HTMLTextAreaElement | null>;
+  children: ReactNode;
+}) {
+  const {draft, setDraft, runners, runner, options, model, levels, level, staleLevel, blockedImage} = composer;
+  const {attachments} = useChatSessions();
+  return <>
+      <textarea ref={inputRef} aria-label="问数草稿" placeholder="输入你想了解的问题…" rows={2} value={draft.text}
+        className="block w-full resize-none border-0 bg-transparent text-[15px] leading-relaxed outline-none"
+        onKeyDown={event => {
+          if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return;
+          event.preventDefault();
+          if (canSend) onSend();
+        }}
+        onChange={event => setDraft({...draft, text:event.target.value})} />
+      <DraftAttachments />
+      <div className="composeBar mt-2 flex flex-wrap items-center gap-1 text-[var(--sub)]">
+        <div className="mr-auto flex">
+          {(['添加附件','添加图片'] as const).map((label,i)=>(
+            <label key={label} title={label} className="wb-icon-btn cursor-pointer focus-within:ring has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-50">
+              {i ? <Image size={17}/> : <Paperclip size={17}/>}
+              <input aria-label={label} className="sr-only" type="file" accept={i?'.png':'.txt,.csv,.md'}
+                disabled={!canUpload || attachments.unknown || (i===1 && !model?.vision_supported)}
+                onChange={event=>{
+                  const file = event.target.files?.[0];
+                  if (file) upload(file);
+                  event.target.value = '';
+                }}/>
+            </label>
+          ))}
+        </div>
+          {models.pool?.bound === true && runners.length ? (
+            <>
+              <select aria-label="问数运行器" className="font-medium text-[var(--accent)]" value={runner?.agent_id ?? ''}
+                onChange={(event) => setDraft({ ...draft, agent: event.target.value, model: undefined, level: undefined })}>
+                {!runner && <option value="">运行器已停用，请重选</option>}
+                {runners.map((item) => <option key={item.agent_id} value={item.agent_id}>{item.display_name}</option>)}
+              </select>
+              <select aria-label="问数模型" disabled={!options.length} value={model?.model_id ?? ''}
+                onChange={(event) => setDraft({ ...draft, model: event.target.value, level: undefined })}>
+                {!model && <option value="">{draft.model ? '模型已不可用，请重选' : '未选模型'}</option>}
+                {options.map(({ model_id }) => <option key={model_id} value={model_id}>{model_id}</option>)}
+              </select>
+              <select aria-label="思考档位" disabled={!levels.length} value={level ?? ''}
+                onChange={(event) => setDraft({ ...draft, level: event.target.value })}>
+                {staleLevel && <option value="" disabled>原档位已不可用，请重选</option>}
+                {!staleLevel && !levels.length && <option value="">不可调整思考档位</option>}
+                {levels.map((value) => <option key={value} value={value}>{value}</option>)}
+              </select>
+              {staleLevel && !levels.length && (
+                <button type="button" className={control} onClick={() => setDraft({ ...draft, level: undefined })}>
+                  改用标准推理
+                </button>
+              )}
+            </>
+          ) : null}
+          {models.pool?.bound === true && runners.length === 0 && <span>暂无可用运行器，请联系管理员。</span>}
+          {!bound && <span className="text-[var(--muted)]">绑定个人密钥后可选模型</span>}
+          {children}
+      </div>
+      {showFeedback && <ModelFeedback models={models} />}
+      {runner && !model && options.length > 0 && (
+        <p role="status">原模型已不可用，请重新选择问数模型。</p>
+      )}
+      {runner && !model && !options.length && (
+        <p role="status" className="break-all">
+          {runner.display_name}{runner.mode === 'empty' ? ' 已清空选择' : ' 没有可用模型'}，无法发送。请在模型偏好中选择模型或恢复默认。
+        </p>
+      )}
       {blockedImage && <div role="alert">当前模型不支持图片，请移除图片或更换模型后再发送。
         {runner && options.some(option => option.vision_supported) ? <button type="button" className={control}
           onClick={() => setDraft({...draft, model: options.find(option => option.vision_supported)?.model_id, level: undefined})}>切换到支持图片的模型</button> :
           <Link className="underline" state={{modelAgent:runner?.agent_id ?? ''}} to={buildWorkbenchPath({projectId,view:'settings'})}>选择支持图片的模型</Link>}
       </div>}
-    </div>
-  );
+  </>;
 }
 
-export function DraftAttachments() {
+function DraftAttachments() {
   const {current,attachments,runs} = useChatSessions();
-  if (runs.blocked) return null;
+  if (runs.blocked || (!attachments.items.length && !attachments.error && !attachments.unknown)) return null;
   return <div className="mt-2 space-y-2">
       {current && attachments.items.map(file=><div key={file.attachment_id} className="flex flex-wrap items-center gap-2">
         <span className="break-all">{file.filename}</span>

@@ -11,7 +11,7 @@ const sqlStyle='whitespace-pre-wrap rounded-lg bg-[var(--paper)] p-3 text-[13px]
 type Props={archived:boolean;source:NonNullable<Turn['sql']>; release?:string; messageId:string; bound:boolean; readOnly:boolean};
 
 export function QueryScope({summary:s}:{summary:PlanSummary}){
-  return <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 [&>dt]:text-[var(--muted)]">
+  return <dl className="grid grid-cols-1 gap-x-6 gap-y-2 sm:grid-cols-2 [&>dt]:text-[var(--muted)]">
     {s.request_type==='physical_check' ? <dd className="col-span-2 font-semibold text-[var(--ink)]">仅核对物理数据，未核验业务口径</dd> : <>
       <dt>业务指标</dt><dd>{s.target_names.join('、')}</dd>
       <dt>选定口径</dt><dd>{s.selected_refs.join('、')}</dd>
@@ -63,7 +63,7 @@ function MessageQuery({source,bound,release,readOnly,path,projectId,archived}:Pr
   const changed=summary && ((release && summary.release_id!==release) || (original &&
     (original.mapping_commit!==summary.mapping_commit || original.batch!==summary.batch ||
     original.refs.join()!==summary.refs.join() || original.selected_refs.join()!==summary.selected_refs.join())));
-  return <section className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--tint)] p-3">
+  return <section className="wb-card space-y-3 rounded-[13px] border border-[var(--line)] bg-[var(--sheet)] p-4 sm:p-5">
     <h3 ref={heading} tabIndex={-1} className="font-medium">只读取数 · {editing?engine:dialect}</h3>
     {changed && <p role="status">发布、映射或引用已变化，请对照原回答（{release}）重新核对。</p>}
     {(!summary || editing) && original && <p className="font-medium">{original.request_type==='physical_check'?'仅核对物理数据，未核验业务口径':'原业务指标 · '+original.target_names.join('、')}</p>}

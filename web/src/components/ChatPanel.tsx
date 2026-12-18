@@ -1,3 +1,4 @@
+import { ArrowUp, BookOpen, FileText, Search, Table2, TrendingUp } from 'lucide-react';
 import {CliPlans} from './CliPlans';
 import {CliClarifications} from './CliClarifications';
 import {SharedConversation, SummaryText} from './ChatShares';
@@ -9,7 +10,7 @@ import type { ProjectItem } from '../lib/projectsApi';
 import { canAccessView } from '../lib/rbac';
 import { buildWorkbenchPath } from '../lib/routes';
 import { AccessibleModal } from './AccessibleModal';
-import { AskModelControls, DraftAttachments, useAskDraft } from './AskModelControls';
+import { AskModelControls, SkillControls, useAskDraft } from './AskModelControls';
 import { useChatSessions } from './ChatSessions';
 import type { PersonalModels } from './usePersonalModels';
 
@@ -30,34 +31,34 @@ export function ChatPanel(props:ChatPanelProps) {
 
 function PrivateChat({project, session, models}: ChatPanelProps) {
   const chat = useChatSessions();
-  const composer = useAskDraft(models);
-  const {runs, attachments, current, draft, setDraft, error} = chat;
+  const projectId = project.project_id;
+  const canConfigure = canAccessView(session, 'settings', projectId);
+  const composer = useAskDraft(models, canConfigure);
+  const {runs, attachments, current, draft, setDraft, error, evidence} = chat;
   const pending = chat.pending || chat.rowTarget===current?.session_id || attachments.busy;
   const {runner, model, level, ready} = composer;
   const [notice, setNotice] = useState('');
+  const inputRef = useRef<HTMLTextAreaElement>(null);
   const title = useRef<HTMLHeadingElement>(null);
-  const [evidence,setEvidence] = useState<{runId:string; trigger:HTMLButtonElement}|null>(null);
   const turn = runs.turns.find(t=>t.run_id===evidence?.runId);
   const [dialog, setDialog] = useState<'rename'|'delete'|null>(null);
   const [name, setName] = useState('');
   const lastId = useRef(current?.session_id);
   useEffect(() => {
     if (lastId.current !== current?.session_id) {
-      title.current?.focus();
-      setEvidence(null);
       lastId.current = current?.session_id;
       setDialog(null);
+      title.current?.focus();
       setNotice('');
     }
   }, [current?.session_id]);
-  const projectId = project.project_id;
   const savedRunner = models.pool?.runners.find(item => item.agent_id === current?.agent_runner);
   const warehouse = project.type === 'warehouse';
   const dialect = draft.dialect ?? project.default_dialect ?? 'Doris';
-  const bound = session.credential_status?.litellm_sk_bound && models.pool?.bound !== false;
-  const canConfigure = canAccessView(session, 'settings', projectId);
+  const bound = !!session.credential_status?.litellm_sk_bound && models.pool?.bound !== false;
   const readOnly = project.status !== 'active' || current?.lifecycle === 'archived';
-  const canSave = bound && ready && !pending && !readOnly && !runs.busy && !chat.writeCheck;
+  const disabled = readOnly || pending || runs.busy || !canConfigure;
+  const canSave = bound && canConfigure && ready && !pending && !readOnly && !runs.busy && !chat.writeCheck;
   const writeFeedback = <>
     {error && <p role="alert">{error}</p>}
     {chat.writeCheck && <button type="button" className={control} onClick={chat.verifyWrite}>
@@ -72,7 +73,9 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
     previous.thinking_level===level && previous.dialect===(warehouse?dialect:undefined) &&
     JSON.stringify(previous.attachments ?? [])===JSON.stringify(attachments.items.map(file=>file.attachment_id));
   const tooLong = Array.from(question).length>512;
+  const canSend = canSave && !!question && !tooLong && !composer.staleSkills && !attachments.unknown;
   async function save(send=false,file?:File) {
+    if (send && !canSend) return;
     if (!canSave || !runner || !model) return;
     if (file && !attachments.validate(file,!!model.vision_supported)) return;
     const configuration = {
@@ -112,20 +115,19 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
     if (success) setNotice('会话设置已保存，草稿仍留在本页。');
   }
 
+  const sendLabel = retrySkills ? '重试上次发送（含原选技能）' : '发送问题';
+  const settings = buildWorkbenchPath({projectId, view:'settings'});
+  const isWelcome = !readOnly && (!current || (!runs.turns.length && !runs.busy && !current.shared_summary));
+
   return <div className="ask-layout">
-    <section data-testid="ask-credential-readiness" className="min-w-0 space-y-4 text-[13px] [overflow-wrap:anywhere]">
-    {!readOnly && (!current || (!runs.turns.length && !runs.busy && !current.shared_summary)) &&
-      <Welcome project={project} />}
-    <div className="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-4 [box-shadow:var(--shadow)] sm:p-5">
-    <div className="flex flex-wrap items-center justify-between gap-2">
-      <h2 ref={title} tabIndex={-1} className="sr-only">{current?.title ?? '新会话'}</h2>
-      {project.status==='active' && <CliClarifications key={projectId} projectId={projectId}/>}
-      {warehouse && project.status==='active' && <CliPlans key={'plans:'+projectId} projectId={projectId} bound={!!session.credential_status?.dtb_dev_key_bound}/>}
-      {warehouse && project.status==='active' && <p className="w-full text-[var(--muted)]">CLI 取数中可声明独立物理核查目的、另行确认执行计划。确认后请返回原 MCP 会话执行。</p>}
-      {canConfigure && <Link className={control} to={buildWorkbenchPath({projectId, view:'settings'})}>问数设置</Link>}
-    </div>
-    {current && project.status === 'active' && (
-      <div className="flex flex-wrap gap-2">
+    <section data-testid="ask-credential-readiness" className="ask-canvas min-w-0 text-[13px] [overflow-wrap:anywhere]">
+    <h2 ref={title} tabIndex={-1} className="sr-only">{current?.title ?? '新会话'}</h2>
+    <div className="ask-thread space-y-4">
+    {current && <div className="ask-session flex items-center gap-3 text-xs text-[var(--sub)]">
+      <p className="flex-1 truncate">
+        {[savedRunner?.display_name, current.model_id, current.thinking_level, warehouse && current.dialect].filter(Boolean).join(' · ')}
+      </p>
+      {project.status === 'active' && <>
         <button className={control} disabled={pending || runs.busy || readOnly} onClick={()=>{setName(current.title); setDialog('rename');}}>改名</button>
         <button className={control} disabled={pending || runs.busy || !!chat.writeCheck} onClick={()=>{
           setNotice('');
@@ -153,45 +155,60 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
             </div>
           </form>
         </AccessibleModal>
-      </div>
-    )}
-    {readOnly ? <p>已归档，只能查看历史配置。</p> : !bound ?
-      <p>请在问数设置中绑定个人模型密钥。</p> : !canConfigure ?
-      <p>请联系管理员开通个人工作空间权限。</p> : null}
-    {current && <p className="break-all text-[var(--muted)]">
-      {[savedRunner?.display_name, current.model_id, current.thinking_level, warehouse && current.dialect].filter(Boolean).join(' · ')}
-    </p>}
+      </>}
+    </div>}
+    {readOnly && <p>已归档，只能查看历史配置。</p>}
     {current?.shared_summary && !runs.blocked && <div className="space-y-2"><h3>已克隆的问答摘要</h3><SummaryText summary={current.shared_summary}/></div>}
-    <ChatTranscript showEvidence={(runId,trigger)=>setEvidence({runId,trigger})} archived={project.status!=='active'} turns={runs.turns} warehouse={warehouse} readOnly={readOnly} bound={!!session.credential_status?.dtb_dev_key_bound} />
+    <ChatTranscript showEvidence={(runId,trigger)=>chat.setEvidence({runId,trigger})} archived={project.status!=='active'} turns={runs.turns} warehouse={warehouse} readOnly={readOnly} bound={!!session.credential_status?.dtb_dev_key_bound} />
     {runs.busy && !runs.active && !runs.problem && <p role="status">正在发送问题…</p>}
     {current && runs.active && <button type="button" className={control}
       disabled={runs.stopping || chat.pending} onClick={()=>void runs.stop(current.session_id)}>
       {runs.stopping?'正在停止…':'停止生成'}
     </button>}
     {runs.problem && <p role="alert">{runs.problem}</p>}
-    <fieldset disabled={readOnly || pending || runs.busy} className="min-w-0" onChange={()=>setNotice('')}>
-      {!current && <input className={control+' w-full'} aria-label="会话名称" placeholder="会话名称（选填）" maxLength={128}
+    </div>
+    <div className={isWelcome ? 'ask-home' : 'ask-dock'}>
+      {isWelcome && <Welcome project={project} />}
+      <fieldset className="wb-composer min-w-0 bg-[var(--sheet)] p-4" disabled={disabled} onChange={()=>setNotice('')}>
+        <AskModelControls inputRef={inputRef} bound={bound} showFeedback={bound && canConfigure && project.status === 'active'} canSend={canSend} canUpload={canSave} onSend={()=>void save(true)}
+          upload={file=>void save(false,file)} models={models} composer={composer} projectId={projectId}>
+          {warehouse && <select aria-label="问数方言" value={dialect}
+            onChange={event=>setDraft({...draft,dialect:event.target.value==='Doris'?'Doris':'Presto'})}>
+            <option>Doris</option><option>Presto</option>
+          </select>}
+          <button type="button" disabled={!canSend} aria-label={sendLabel} title={sendLabel} onClick={()=>void save(true)}
+            className="flex size-9 shrink-0 items-center justify-center rounded-full bg-[var(--primary)] text-[0px] text-white enabled:hover:bg-[var(--primary-hover)]">
+            <ArrowUp size={19} aria-hidden="true"/>{sendLabel}
+          </button>
+        </AskModelControls>
+        {tooLong && <p role="alert">问题最多 512 个字符。</p>}
+      </fieldset>
+      {!readOnly && (!canConfigure ? <p>请联系管理员开通个人工作空间权限。</p> : !bound &&
+        <p role="status" className="ask-credential-notice">尚未绑定个人模型密钥，暂无法发送问题　
+          <Link className="underline" state={{section:'credentials'}} to={settings}>前往绑定个人凭据</Link>
+        </p>)}
+      {isWelcome && <PromptExamples project={project} disabled={disabled} onPrompt={text=>{
+        setNotice('');
+        setDraft({...draft,text});
+        inputRef.current?.focus();
+      }}/>}
+      {chat.pending && <p role="status">正在处理会话…</p>}
+      {attachments.busy && <p role="status">正在处理附件…</p>}
+      {!dialog && writeFeedback}
+      {!error && notice && <p role="status">{notice}</p>}
+      <div className="ask-utility" onChange={()=>setNotice('')}>
+      {!current && <input className="w-36 border-b border-[var(--line)] bg-transparent py-1" disabled={readOnly || pending || runs.busy}
+        aria-label="会话名称" placeholder="会话名称（选填）" maxLength={128}
         value={draft.title ?? ''} onChange={event=>setDraft({...draft,title:event.target.value})} />}
-      {bound && canConfigure && <AskModelControls upload={file=>void save(false,file)} models={models} composer={composer} projectId={projectId} />}
-      {warehouse && bound && canConfigure && <details className="my-2 text-sm">
+      <fieldset disabled={disabled} className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+      {canConfigure && <SkillControls composer={composer} projectId={projectId}/>}
+      {warehouse && <details>
         <summary className="cursor-pointer">另起独立物理核查</summary>
         <p className="my-2 font-medium">仅核对物理数据，未核验业务口径</p>
         <p>清空草稿后，按「独立物理核查 三段表名 列名,列名」填写并发送新问题。请列出全部使用的列。</p>
         <button type="button" className={control} disabled={!!question || !!retrySkills}
           onClick={()=>setDraft({...draft,text:'独立物理核查 '})}>填写物理表列</button>
       </details>}
-      <DraftAttachments />
-      {tooLong && <p role="alert">问题最多 512 个字符。</p>}
-      <div className="mt-4 flex flex-wrap items-center gap-2">
-        {warehouse && <select aria-label="问数方言" value={dialect} className={control}
-          onChange={event=>setDraft({...draft,dialect:event.target.value==='Doris'?'Doris':'Presto'})}>
-          <option>Doris</option><option>Presto</option>
-        </select>}
-        {bound && canConfigure && <button type="button" disabled={!canSave || !question || tooLong || composer.staleSkills || attachments.unknown}
-          className="rounded-lg bg-[var(--primary)] px-3 py-2 text-white disabled:opacity-50"
-          onClick={()=>void save(true)}>
-          {retrySkills?'重试上次发送（含原选技能）':'发送问题'}
-        </button>}
         {current && !!retrySkills && <button type="button" className={control} onClick={()=>{
           runs.forget(current.session_id);
           setDraft({...draft,skills:[]});
@@ -200,27 +217,30 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
           className={control}>
           {!bound ? '需绑定个人密钥 (412)' : current ? '保存会话设置' : '创建会话'}
         </button>
-      </div>
-    </fieldset>
-    {chat.pending && <p role="status">正在处理会话…</p>}
-    {attachments.busy && <p role="status">正在处理附件…</p>}
-    {!dialog && writeFeedback}
-    {!error && notice && <p role="status">{notice}</p>}
-    {warehouse && <div className="flex flex-wrap gap-3 text-[var(--muted)]">
+      </fieldset>
+      {canConfigure && <>
+        <Link to={settings}>问数设置</Link>
+        <Link to={settings} state={{modelAgent:runner?.agent_id ?? ''}}>模型偏好</Link>
+      </>}
+      {warehouse && <>
       <button data-testid="btn-ask-sql-validate" disabled={!canSave} onClick={()=>setNotice('已具备模型凭据，只有通过校验的 SQL 才会在回答中显示。')}>SQL 校验条件</button>
       <button data-testid="btn-ask-sql-execute" disabled={readOnly || !session.credential_status?.dtb_dev_key_bound} onClick={()=>setNotice('已绑定只读取数凭据。取数需要先生成并确认查询计划。')}>只读取数{session.credential_status?.dtb_dev_key_bound?'已绑定':'未绑定'}</button>
-    </div>}
+      </>}
+      {project.status==='active' && <>
+        <CliClarifications key={projectId} projectId={projectId}/>
+        {warehouse && <CliPlans key={'plans:'+projectId} projectId={projectId} bound={!!session.credential_status?.dtb_dev_key_bound}/>}
+        {warehouse && <span>CLI / MCP 协作 · 确认后请返回原 MCP 会话执行</span>}
+      </>}
+      <p className="w-full">支持 UTF-8 文本（TXT、CSV、MD）和 PNG（8 位非隔行，最长边 2048 像素）。单件上限 256 KiB，每轮最多 5 件，共 512 KiB。</p>
+      </div>
     </div>
   </section>
-  {turn && evidence && <EvidenceDrawer key={turn.run_id} turn={turn} close={()=>{
-    setEvidence(null);
-    evidence.trigger.focus({preventScroll:true});
-  }}/>}
+  {turn && <EvidenceDrawer key={turn.run_id} turn={turn} close={()=>chat.closeEvidence()}/>}
   </div>;
 }
 
 function Welcome({ project }: { project: ProjectItem }) {
-  return <div className="pb-3 pt-[clamp(8px,6vh,64px)] text-center">
+  return <div className="ask-welcome pb-6 text-center">
     <svg className="mx-auto mb-3 w-[310px] max-w-full text-[var(--accent)]" viewBox="0 0 320 112" fill="currentColor" aria-hidden="true">
       <circle cx="145" cy="53" r="25" fill="#edb36c" />
       <path d="M18 89Q44 82 69 67T124 69Q153 44 184 65L301 89Z" opacity=".14" />
@@ -241,5 +261,20 @@ function Welcome({ project }: { project: ProjectItem }) {
     </svg>
     <h1 className="text-[clamp(24px,5vw,32px)] font-semibold tracking-tight">今天想了解什么？</h1>
     <p className="mt-2 line-clamp-2 text-[14px] text-[var(--muted)]" title={project.name}>向<span className="inline-block max-w-[45%] truncate align-bottom">{project.name}</span>提问，{project.type === 'warehouse' ? '查数据、看口径，或了解一张表。' : '查找政策和业务知识，了解答案的依据。'}</p>
+  </div>;
+}
+
+function PromptExamples({ project, disabled, onPrompt }: { project: ProjectItem; disabled: boolean; onPrompt: (text:string)=>void }) {
+  const cards = project.type === 'warehouse' ? [
+    ['查数据', '帮我梳理可用的数据指标和时间范围', TrendingUp], ['看口径', '解释一个业务指标的定义、口径和适用范围', BookOpen], ['找数据表', '根据我的问题推荐相关的数据表和字段', Table2],
+  ] as const : [
+    ['查政策', '查找与当前业务相关的政策要求和适用范围', BookOpen], ['看定义', '解释一个业务术语的定义、边界和相关概念', FileText], ['核依据', '查找一个结论对应的原文依据和发布版本', Search],
+  ] as const;
+  return <div className="mt-5 grid gap-3 text-left sm:grid-cols-3">
+    {cards.map(([label,prompt,Icon])=><button type="button" aria-label={label} key={label} disabled={disabled}
+      className="ask-example" onClick={()=>onPrompt(prompt)}>
+      <span className="flex items-center gap-2 font-medium text-[var(--accent)]"><Icon size={17}/>{label}</span>
+      <span className="mt-2 block text-[13px] leading-6 text-[var(--sub)]">{prompt}</span>
+    </button>)}
   </div>;
 }

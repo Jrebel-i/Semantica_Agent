@@ -78,16 +78,15 @@ button:disabled {
 }
 
 .workbench-rail { width: 242px; }
-.ask-layout { display: grid; grid-template-columns: minmax(0, 1fr); align-items: start; }
+.ask-layout { display: grid; flex: 1; grid-template-columns: minmax(0, 1fr); }
 .ask-evidence {
   position: sticky;
   top: 0;
   max-height: calc(100dvh - 112px);
   overflow: auto;
-  border: 1px solid var(--line);
-  border-radius: 16px;
-  background: var(--sheet);
-  padding: 20px;
+  align-self: start;
+  border-left: 1px solid var(--line);
+  background: var(--paper);
 }
 @media (width > 1120px) {
   .workbench-page > div:has(.ask-evidence) { max-width: 1172px; }
@@ -141,13 +140,35 @@ button:disabled {
   .workbench-top > div > button { padding: 7px 5px; }
   .workbench-page { padding: 18px 16px 40px; }
 }
-@media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after {
-    animation: none !important;
-    transition: none !important;
-    scroll-behavior: auto !important;
-  }
+
+.workbench-page:has(.ask-layout) { padding-block: 0; }
+.ask-canvas { display: flex; flex-direction: column; }
+.ask-thread:not(:empty) { padding-block: 18px; }
+.ask-home { margin-block: auto; padding-block: 24px; }
+.ask-dock { position: sticky; bottom: 0; margin-top: auto; padding: 10px 0; background: var(--paper); }
+.ask-dock .wb-composer { padding-block: 10px; }
+.ask-dock .ask-utility { max-height: 14dvh; overflow-y: auto; }
+.ask-home textarea { min-height: 60px; }
+.composeBar select { min-width: 0; max-width: min(35%, 160px); background: transparent; padding: 5px 2px; border-radius: 6px; text-overflow: ellipsis; }
+.composeBar select:hover { background: var(--tint2); }
+.composeBar option { background: var(--sheet); color: var(--ink); }
+.ask-example { display: block; min-height: 108px; border: 1px solid var(--line); border-radius: 13px; background: var(--paper); padding: 15px 16px; text-align: left; }
+.ask-example:enabled:hover { border-color: var(--accent); background: var(--tint2); }
+.ask-utility { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin-top: 12px; color: var(--muted); font-size: 12px; }
+.ask-utility > button, .ask-utility > fieldset > button, .ask-session > button { padding: 4px 0; border: none; background: transparent; }
+.ask-utility :is(button:enabled, summary, a):hover, .ask-session > button:enabled:hover { color: var(--accent); text-decoration: underline; }
+.ask-utility details[open] { width: 100%; padding: 10px; background: var(--tint2); border-radius: 8px; color: var(--sub); }
+.ask-credential-notice { margin-top: 10px; border-radius: 10px; background: var(--warm); padding: 9px 12px; color: var(--warning); }
+@media (max-width: 720px), (max-height: 705px) {
+  .ask-welcome svg { width: 220px; }
+  .ask-example { min-height: 0; padding: 10px 12px; }
+  .composeBar { font-size: 12px; }
 }
+@media (max-height: 540px) { .ask-dock { position: static; } }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+}
+
 @layer components {
   .wb-brand-mark { display: grid; width: 30px; height: 30px; place-items: center; flex: none; border-radius: 9px; background: var(--primary); color: white; }
   .wb-chip { display: inline-flex; align-items: center; gap: 4px; border-radius: 5px; background: var(--tint); color: var(--accent); padding: 2px 8px; font-size: 12px; line-height: 1.6; white-space: nowrap; }

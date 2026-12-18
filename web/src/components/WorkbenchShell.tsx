@@ -1,5 +1,5 @@
 import {
-  Activity, Bell, ChevronDown, ChevronRight, ClipboardCheck, DatabaseZap, Layers3, LogOut,
+  Activity, Bell, BookOpen, ChevronDown, ChevronRight, ClipboardCheck, DatabaseZap, Layers3, LogOut,
   MessageSquare, Moon, Network, PanelLeft, PanelLeftClose, PanelLeftOpen, Plus, ScanSearch,
   Search, Settings2, ShieldCheck, Sun, WandSparkles, X,
 } from 'lucide-react';
@@ -204,6 +204,10 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
           </button>
           <span className="workbench-crumb truncate text-sm text-[var(--muted)]" data-testid="header-session-pill">/　{crumb}</span>
         </div>
+        {route.view === 'ask' && canList && chat.current && chat.runs.turns.length > 0 && <button aria-label="查看依据" aria-pressed={!!chat.evidence} onClick={event=>{
+          if (chat.evidence) chat.closeEvidence(event.currentTarget);
+          else chat.setEvidence({runId:chat.runs.turns[chat.runs.turns.length-1].run_id, trigger:event.currentTarget});
+        }}><BookOpen size={17} /></button>}
         {route.view === 'ask' && canList && chat.current && <ShareMessage key={chat.current.session_id} />}
         <button data-testid="btn-version-status" aria-label="查看版本与就绪状态" onClick={() => setDialog('status')}><Activity size={17} /></button>
         <button aria-label="浅色" aria-pressed={theme === 'light'} onClick={() => setTheme('light')}><Sun size={17} /></button>

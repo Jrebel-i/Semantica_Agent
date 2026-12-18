@@ -244,6 +244,30 @@ it.each([
 
 const result={columns:['城市','净额'],expires_at:'2099-02-01T00:00:00Z',
   preview:[{'城市':'上海','净额':'9007199254740993.1200'},{'城市':'北京','净额':'-13.0000'},{'城市':'广州','净额':null}]};
+it('thins dense zero-value trend labels while keeping every full point title',async()=>{
+  const preview=Array.from({length:20},(_,i)=>({'城市':`完整的行标签 ${i}`,'净额':'0.00'}));
+  const user=await open(()=>response({plan,executions:[{...exec,row_count:20,result:{...result,preview}}]}));
+  const current=within(await screen.findByRole('region',{name:'查询结果 exec_a'}));
+  await user.click(current.getByRole('button',{name:'预览图'}));
+  const chart=current.getByRole('img',{name:'净额 预览趋势图'});
+  expect(chart.querySelectorAll('circle')).toHaveLength(20);
+  expect(chart.querySelectorAll('g text')).toHaveLength(12);
+  expect(chart.querySelectorAll('g title')[19]).toHaveTextContent('完整的行标签 19: 0.00');
+  expect(chart.querySelector('polyline')?.getAttribute('points')).not.toMatch(/NaN|Infinity/);
+});
+
+it('uses bars for a numeric preview with NULL between positive values',async()=>{
+  const preview=[{'城市':'上海','净额':'12'},{'城市':'广州','净额':null},{'城市':'北京','净额':'13'}];
+  const user=await open(()=>response({plan,executions:[{...exec,row_count:3,result:{...result,preview}}]}));
+  const current=within(await screen.findByRole('region',{name:'查询结果 exec_a'}));
+  await user.click(current.getByRole('button',{name:'预览图'}));
+  expect(current.queryByRole('img',{name:/预览趋势图/})).toBeNull();
+  const rows=current.getAllByRole('listitem');
+  expect(rows).toHaveLength(3);
+  expect(rows[1]).toHaveTextContent('广州NULL');
+  expect(rows[1].querySelector('[aria-hidden] span:last-child')).toHaveStyle({width:'0%'});
+});
+
 it('keeps the preview and chart tied to a specific execution and preserves exact decimals',async()=>{
   const user=await open(()=>response({plan,executions:[
     {...exec,row_count:123,result},
