@@ -1,916 +1,634 @@
-import { ScenarioPanel, ScenarioReverse } from './ScenarioPanel';
-import {
-  ArrowLeft,
-  ChevronLeft,
-  ChevronRight,
-  Code2,
-  Database,
-  FileCode2,
-  FolderTree,
-  GitBranch,
-  Plus,
-  Search,
-  ShieldCheck,
-} from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowLeft, BookOpen, Ellipsis, Plus } from 'lucide-react';
+import { useId, useLayoutEffect, useRef, useState } from 'react';
+import { ScenarioEditor } from './ScenarioEditor';
 import { useSearchParams } from 'react-router-dom';
-import { RequestGenerationGuard } from '../lib/apiClient';
 import type { ProjectItem } from '../lib/projectsApi';
-import {
-  fetchZoneCEntities,
-  fetchZoneCFiles,
-  type ZoneCEntitiesData,
-  type ZoneCEntityDetail,
-  type ZoneCFilesData,
-  type ZoneCFolderNode,
-} from '../lib/semanticsApi';
 import { MappingLedgerPanel, mappingStatuses } from './MappingLedgerPanel';
-import { ZoneCOssieExport } from './ZoneCOssieExport';
-import { TopicPreview } from './KnowledgeTopics';
 import { NativeEditor, PublishedModels } from './NativeModels';
-import { RequestStateView } from './RequestStateView';
+import { OssieContractPanel } from './OssieContractPanel';
+import { ScenarioPanel } from './ScenarioPanel';
+import { SemanticFile, action, filename, title } from './SemanticFile';
+import { ZoneCOssieExport } from './ZoneCOssieExport';
+import {
+  allowed,
+  back,
+  descend,
+  fileFolder,
+  groupPaths,
+  initialView,
+  labels,
+  type History,
+  type Tab,
+  type View,
+} from './semanticBrowser';
+import { useSemanticCatalog } from './useSemanticCatalog';
 
-type ZoneCTab = 'knowledge' | 'scenarios' | 'rules' | 'segments' | 'concepts' | 'metrics' | 'mapping' | 'contracts';
-
-interface ZoneCSemanticsPanelProps {
+type Props = {
   project: ProjectItem;
   initialSubView?: string | null;
   onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
+};
+
+export function ZoneCSemanticsPanel(props: Props) {
+  const { project_id, type, status } = props.project;
+  return (
+    <ProjectSemantics key={JSON.stringify([project_id, type, status, props.initialSubView])} {...props} />
+  );
 }
 
-export function ZoneCSemanticsPanel(props: ZoneCSemanticsPanelProps) {
-  return <ProjectSemantics key={JSON.stringify([props.project.project_id, props.initialSubView])} {...props} />;
+function scrollers(element: HTMLElement | null) {
+  const nodes: HTMLElement[] = [];
+  for (let node = element; node; node = node.parentElement) nodes.push(node);
+  return nodes;
 }
 
-function ProjectSemantics({
-  project,
-  initialSubView,
-  onUnauthorized,
-}: ZoneCSemanticsPanelProps) {
+function ProjectSemantics({ project, initialSubView, onUnauthorized }: Props) {
   const projectId = project.project_id;
-  const isKnowledgeOnly = project.type === 'knowledge_only';
-  const isArchived = project.status === 'archived';
-  const [searchParams, setSearchParams] = useSearchParams();
-
-  const initialTab = useMemo<ZoneCTab>(() => {
-    const qp = searchParams.get('tab');
-    if (!isKnowledgeOnly && searchParams.has('commit_sha') && searchParams.has('entity_ref')) return 'mapping';
-    if (qp === 'scenarios' || qp === 'knowledge') return qp;
-    if (qp === 'rules' || (qp === 'segments' && !isKnowledgeOnly) || qp === 'concepts' || qp === 'metrics' || qp === 'contracts') {
-      return qp;
-    }
-    if (qp === 'mapping' && !isKnowledgeOnly) {
-      return 'mapping';
-    }
-    if (initialSubView === 'mapping' && !isKnowledgeOnly) {
-      return 'mapping';
-    }
-    return 'concepts';
-  }, [initialSubView, isKnowledgeOnly, searchParams]);
-
-  const [activeTab, setActiveTab] = useState<ZoneCTab>(initialTab);
-  const [searchInput, setSearchInput] = useState('');
-  const [bindingFilter, setBindingFilter] = useState<string>('');
-  const [page, setPage] = useState<number>(() => {
-    const p = Number(searchParams.get('page') ?? '1');
-    return Number.isFinite(p) && p >= 1 ? Math.floor(p) : 1;
-  });
-  const [selectedEntityRef, setSelectedEntityRef] = useState<string | null>(() =>
-    searchParams.get('entity_ref'),
-  );
-  const [selectedFolder, setSelectedFolder] = useState<string>('');
-  const [selectedFilePath, setSelectedFilePath] = useState<string | null>(() =>
-    searchParams.get('path'),
-  );
-  const [mobileDetailOpen, setMobileDetailOpen] = useState(() => !!selectedEntityRef);
-
-  const [entitiesData, setEntitiesData] = useState<ZoneCEntitiesData | null>(null);
-  const [entitiesLoading, setEntitiesLoading] = useState(false);
-  const [entitiesError, setEntitiesError] = useState<{
-    code: string;
-    message: string;
-    requestId: string | null;
-    isForbidden: boolean;
-  } | null>(null);
-
-  const [filesData, setFilesData] = useState<ZoneCFilesData | null>(null);
-  const [filesLoading, setFilesLoading] = useState(false);
-  const [filesError, setFilesError] = useState<{
-    code: string;
-    message: string;
-    requestId: string | null;
-    isForbidden: boolean;
-  } | null>(null);
-
-  const [editor, setEditor] = useState<{ detail: ZoneCEntityDetail | null } | null>(null);
-  const openEditorFromEntity = (detail: ZoneCEntityDetail | null) => setEditor({ detail });
-  const entitiesGuardRef = useRef(new RequestGenerationGuard());
-  const filesGuardRef = useRef(new RequestGenerationGuard());
-  const listScrollRef = useRef<HTMLDivElement | null>(null);
-  const savedScrollTopRef = useRef(0);
-
-  // Project and route changes remount this view. Browser history can also replace just the query.
-  useEffect(() => {
-    const ref = searchParams.get('entity_ref');
-    const tab = !searchParams.has('tab') && initialTab !== 'mapping' && ref?.startsWith('metric:')
-      ? 'metrics' : initialTab;
-    setActiveTab(tab);
-    setSelectedEntityRef(tab === 'mapping' ? null : ref);
-  }, [searchParams, initialTab]);
-
-  const syncQuery = useCallback(
-    (updates: Record<string, string | null>) => {
-      setSearchParams(
-        (prev) => {
-          const next = new URLSearchParams(prev);
-          for (const [k, v] of Object.entries(updates)) {
-            if (!v) {
-              next.delete(k);
-            } else {
-              next.set(k, v);
-            }
-          }
-          return next;
-        },
-        { replace: true },
-      );
-    },
-    [setSearchParams],
-  );
-
-  const loadEntities = useCallback(async () => {
-    const { generation, signal } = entitiesGuardRef.current.next();
-    setEntitiesLoading(true);
-    setEntitiesError(null);
-
-    const entityKind =
-      activeTab === 'knowledge' ? 'knowledge' : activeTab === 'rules' ? 'rule' : activeTab === 'segments' ? 'segment' : activeTab === 'concepts' ? 'concept' : activeTab === 'metrics' ? 'metric' : undefined;
-    const res = await fetchZoneCEntities(
-      projectId,
-      {
-        entityKind,
-        bindingStatus: !isKnowledgeOnly && bindingFilter ? bindingFilter : undefined,
-        search: searchInput || undefined,
-        entityRef: selectedEntityRef ?? undefined,
-        page,
-        pageSize: 6,
-      },
-      signal,
-    );
-
-    if (!entitiesGuardRef.current.isCurrent(generation)) {
-      return;
-    }
-    setEntitiesLoading(false);
-    if (res.kind === 'unauthorized') {
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-      return;
-    }
-    if (!res.ok || !res.data || !res.data.items || !Array.isArray(res.data.items.items)) {
-      setEntitiesData(null);
-      setEntitiesError({
-        code: res.code || 'SEMANTIC_LOAD_FAILED',
-        message: res.kind === 'forbidden' ? '无权访问语义目录' : res.message || '无法加载 C 区语义目录',
-        requestId: res.requestId,
-        isForbidden: res.kind === 'forbidden',
-      });
-      return;
-    }
-    setEntitiesData(res.data);
-  }, [
-    activeTab,
-    bindingFilter,
-    isKnowledgeOnly,
-    onUnauthorized,
-    page,
+  const knowledgeOnly = project.type === 'knowledge_only';
+  const archived = project.status === 'archived';
+  const [params, setParams] = useSearchParams();
+  const route = params.toString();
+  const lastRoute = useRef(route);
+  const [history, setHistory] = useState<History>(() => ({
+    current: initialView(params, knowledgeOnly, initialSubView),
+    stack: [],
+  }));
+  const [names, setNames] = useState<Record<string, string>>({});
+  const [more, setMore] = useState(false);
+  const [published, setPublished] = useState(false);
+  const [editor, setEditor] = useState<'new' | 'file'>();
+  const panelId = useId();
+  const [scenarioEdit, setScenarioEdit] = useState<{ scenario_ref: string }>();
+  const scenes = useRef<HTMLDivElement>(null);
+  const root = useRef<HTMLDivElement>(null);
+  const index = useRef<HTMLDivElement>(null);
+  const content = useRef<HTMLDivElement>(null);
+  const view = history.current;
+  const { tab, entry, ledger, repository, page } = view;
+  const { files, entities, entity, file, error } = useSemanticCatalog(
     projectId,
-    searchInput,
-    selectedEntityRef,
-  ]);
+    view,
+    knowledgeOnly,
+    onUnauthorized,
+  );
+  const selectedTab = tab === 'scenarios' ? 'ontology' : tab;
+  const scenarioView =
+    tab === 'scenarios' ? view : history.stack.find((frame) => frame.view.tab === 'scenarios')?.view;
+  const detail = !!(view.path || entry);
+  useLayoutEffect(() => {
+    if (files.denied || entities.denied) {
+      setNames({});
+      setScenarioEdit(undefined);
+      setEditor(undefined);
+      setPublished(false);
+    } else if (file?.validation?.valid && file.content_sha256) {
+      setNames((current) => ({ ...current, [file.content_sha256]: title(file) }));
+    }
+  }, [file, files.denied, entities.denied]);
+  const previous = history.stack.at(-1)?.view;
+  const pages = (repository ? entities.data : files.data)?.items.total_pages ?? 1;
+  const loading = files.loading || entities.loading;
+  const common = { projectId, archived, onUnauthorized, onSaved: files.reload };
 
-  const loadFiles = useCallback(async () => {
-    const { generation, signal } = filesGuardRef.current.next();
-    setFilesLoading(true);
-    setFilesError(null);
-    const res = await fetchZoneCFiles(
-      projectId,
-      {
-        folder: selectedFolder || undefined,
-        path: selectedFilePath ?? undefined,
-        page,
-        pageSize: 8,
-      },
-      signal,
+  useLayoutEffect(() => {
+    if (lastRoute.current === route) return;
+    lastRoute.current = route;
+    setScenarioEdit(undefined);
+    setHistory({ current: initialView(params, knowledgeOnly, initialSubView), stack: [] });
+    setEditor(undefined);
+    setMore(false);
+  }, [route, params, knowledgeOnly, initialSubView]);
+
+  function navigate(next: History) {
+    const v = next.current;
+    const query = new URLSearchParams(params);
+    const fields = {
+      tab: v.ledger ? 'mapping' : v.tab,
+      page: String(v.page),
+      path: v.path,
+      entity_ref: v.entry.includes(':') ? v.entry : '',
+      commit_sha: v.commit,
+      batch_id: v.batch,
+      a_snapshot_ref: v.snapshot,
+    };
+    for (const [key, value] of Object.entries(fields)) {
+      if (value) query.set(key, value);
+      else query.delete(key);
+    }
+    lastRoute.current = query.toString();
+    setScenarioEdit(undefined);
+    setHistory(next);
+    setMore(false);
+    if (route !== lastRoute.current) setParams(query, { replace: true });
+  }
+  function switchTab(tab: View['tab']) {
+    navigate({ current: { ...initialView(new URLSearchParams(), knowledgeOnly), tab }, stack: [] });
+    setPublished(false);
+  }
+  function filter(patch: Partial<View>) {
+    navigate({ current: { ...view, page: 1, path: '', entry: '', ...patch }, stack: history.stack });
+  }
+  function visit(patch: Partial<View>, focus = '') {
+    const fromList = !detail || index.current?.contains(document.activeElement);
+    const pane = tab === 'scenarios' ? scenes.current : fromList ? index.current : content.current;
+    const trigger = document.activeElement as HTMLElement | null;
+    const key = focus || trigger?.dataset.location || trigger?.textContent || '';
+    const next = descend(
+      history,
+      { ...view, ...patch },
+      key,
+      scrollers(pane).map((n) => n.scrollTop),
     );
-    if (!filesGuardRef.current.isCurrent(generation)) {
-      return;
+    navigate(next);
+  }
+  function goBack() {
+    if (previous) navigate(back(history));
+    else if (entry && !ledger && file) filter({ path: file.file_path, page });
+    else switchTab(tab);
+  }
+  const restore = history.restore;
+  useLayoutEffect(() => {
+    if (loading || error) return;
+    const pane = tab === 'scenarios' ? scenes.current : detail || ledger ? content.current : index.current;
+    if (restore && pane) {
+      scrollers(pane).forEach((node, i) => {
+        node.scrollTop = restore.offsets[i] ?? 0;
+      });
+      const trigger = Array.from(pane.querySelectorAll<HTMLElement>('button')).find(
+        (el) => el.dataset.location === restore.focus || el.textContent === restore.focus,
+      );
+      (trigger ?? pane).focus({ preventScroll: true });
+    } else if (detail && pane) {
+      pane.scrollTop = 0;
+      pane.focus();
     }
-    setFilesLoading(false);
-    if (res.ok && res.data && Array.isArray(res.data.folders) && Array.isArray(res.data.items?.items)) {
-      setFilesData(res.data);
-      return;
-    }
-    setFilesData(null);
-    if (res.kind === 'unauthorized') {
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-      return;
-    }
-    setFilesError({
-      code: res.ok ? 'INVALID_DIRECTORY' : res.code,
-      message: res.ok ? '目录响应不完整，请重试。' : res.message,
-      requestId: res.requestId,
-      isForbidden: res.kind === 'forbidden',
+  }, [tab, detail, ledger, loading, error, restore, entry, view.path]);
+  const backButton = (
+    <button
+      className={action + ' inline-flex items-center gap-1'}
+      data-testid="btn-zone-c-mobile-back"
+      onClick={goBack}
+    >
+      <ArrowLeft size={16} />
+      {previous?.tab === 'scenarios'
+        ? '返回场景'
+        : previous?.entry
+          ? '返回上一级'
+          : previous?.path || (!previous && entry && !ledger)
+            ? '返回文件内容'
+            : previous?.repository
+              ? '返回搜索结果'
+              : '返回文件列表'}
+    </button>
+  );
+  const openLedger = (ref = '') =>
+    visit({
+      tab: 'mappings',
+      ledger: true,
+      entry: ref,
+      path: '',
+      repository: false,
+      commit: view.commit || (view.batch ? '' : entity?.tree_commit_sha || files.data?.current_head || ''),
+      batch: view.batch || (view.commit ? '' : entity?.batch_id || ''),
     });
-  }, [onUnauthorized, page, projectId, selectedFilePath, selectedFolder]);
-
-  useEffect(() => {
-    const guard = entitiesGuardRef.current;
-    if (activeTab !== 'contracts' && activeTab !== 'mapping' && activeTab !== 'scenarios') void loadEntities();
-    return () => guard.abort();
-  }, [activeTab, loadEntities]);
-
-  useEffect(() => {
-    const guard = filesGuardRef.current;
-    if (activeTab === 'contracts' || activeTab === 'scenarios') void loadFiles();
-    return () => guard.abort();
-  }, [activeTab, loadFiles]);
-
-  const handleSelectEntity = (ref: string) => {
-    if (listScrollRef.current) {
-      savedScrollTopRef.current = listScrollRef.current.scrollTop;
-    }
-    const targetTab: ZoneCTab = ref.startsWith('knowledge:') ? 'knowledge' : ref.startsWith('rule:') ? 'rules' : ref.startsWith('segment:') ? 'segments' : ref.startsWith('metric:')
-      ? 'metrics'
-      : ref.startsWith('concept:')
-        ? 'concepts'
-        : activeTab;
-    setActiveTab(targetTab);
-    setSelectedEntityRef(ref);
-    setMobileDetailOpen(true);
-    syncQuery({ tab: targetTab, entity_ref: ref });
-  };
-
-  const handleMobileBack = () => {
-    setMobileDetailOpen(false);
-    requestAnimationFrame(() => {
-      if (listScrollRef.current) {
-        listScrollRef.current.scrollTop = savedScrollTopRef.current;
-      }
-    });
-  };
-
-  const renderFolderNodes = (nodes: ZoneCFolderNode[], depth = 0) =>
-    nodes.map((node) => (
-      <div key={node.path} style={{ paddingLeft: `${depth * 12}px` }} className="space-y-0.5">
-        <button
-          type="button"
-          data-testid={`zone-c-folder-${node.path}`}
-          onClick={() => {
-            setSelectedFolder(node.path === selectedFolder ? '' : node.path);
-            setPage(1);
-          }}
-          className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-[13px] ${
-            selectedFolder === node.path
-              ? 'bg-[var(--tint)] font-semibold text-[var(--accent)]'
-              : 'hover:bg-[var(--hover)]'
-          }`}
-        >
-          <span className="truncate font-mono">{node.name}/</span>
-          <span className="font-mono text-[11px] text-[var(--muted)]">{node.file_count}</span>
-        </button>
-        {(node.children ?? []).length > 0 && renderFolderNodes(node.children ?? [], depth + 1)}
-      </div>
-    ));
-
-  const entities = entitiesData?.items.items ?? [];
-  const totalPages = entitiesData?.items.total_pages ?? 1;
-  const selectedEntity = entitiesData?.selected_entity?.entity_ref === selectedEntityRef
-    ? entitiesData.selected_entity : null;
-  const commitSha = searchParams.get('commit_sha');
-  const batchId = searchParams.get('batch_id');
-  const mappingRef = searchParams.get('entity_ref');
-  const draftsList = filesData?.drafts ?? [];
-  const openDependency = (ref: string) => {
-    if (ref.startsWith('knowledge:') || selectedEntity?.entity_kind==='knowledge' || isKnowledgeOnly || !selectedEntity?.tree_commit_sha) return handleSelectEntity(ref);
-    syncQuery({
-      tab: 'mapping', entity_ref: ref, commit_sha: selectedEntity.tree_commit_sha,
-      batch_id: selectedEntity.batch_id ?? null,
-    });
-  };
+  const tabs = (Object.keys(labels) as Tab[]).filter((t) => allowed(t, knowledgeOnly));
+  const folderFiles = files.data?.items.items.filter((f) => fileFolder(f.file_path) === tab);
+  const exactModelFiles = view.modelName
+    ? folderFiles?.filter(
+        (f) => filename(f.file_path) === view.filter || names[f.content_sha256] === view.modelName,
+      )
+    : undefined;
+  const modelFallback = Boolean(view.modelName && folderFiles?.length && !exactModelFiles?.length);
+  const directory = view.modelName
+    ? modelFallback
+      ? folderFiles
+      : exactModelFiles
+    : folderFiles?.filter((f) =>
+        filename(f.file_path)?.toLowerCase().includes(view.filter.trim().toLowerCase()),
+      );
+  const denied = files.denied || entities.denied;
 
   return (
-    <div data-testid="zone-c-semantics-panel" className="space-y-4">
-      {/* Header Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-4">
-        <div className="min-w-0">
-          <h2 className="text-[16px] font-semibold">
-            C 区语义目录、映射台账与草稿校验 · {project.name}（
-            <span className="font-mono">{project.project_id}</span>）
-          </h2>
-          <p className="mt-0.5 text-[12px] text-[var(--muted)]">
-            {isKnowledgeOnly
-              ? '纯知识项目仅浏览与维护本体。'
-              : '目录显示已提交定义。请通过发布号核对已生效的版本。'}
-          </p>
-        </div>
-
+    <div
+      ref={root}
+      data-testid="zone-c-semantics-panel"
+      className="min-w-0 space-y-4 text-sm [overflow-wrap:anywhere]"
+    >
+      <header className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-2xl font-semibold">语义资产</h2>
         <div className="flex flex-wrap items-center gap-2">
-          {!isKnowledgeOnly && (
-            <ZoneCOssieExport key={project.status} projectId={projectId} disabled={isArchived} onUnauthorized={onUnauthorized} />
-          )}
-          {activeTab !== 'mapping' && activeTab !== 'scenarios' && (
-            <>
-              <button
-                type="button"
-                disabled={isArchived}
-                data-testid="btn-open-zone-c-editor"
-                onClick={() => openEditorFromEntity(selectedEntity)}
-                className="inline-flex items-center gap-1.5 rounded-[9px] bg-[var(--primary)] px-3.5 py-1.5 text-[13px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-50"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                <span>{selectedEntity ? '编辑实体草稿' : '新建语义草稿'}</span>
-              </button>
-            </>
-          )}
-        </div>
-      </div>
-      {!isKnowledgeOnly && !isArchived && <PublishedModels projectId={projectId} onUnauthorized={onUnauthorized} />}
-
-      {/* 4 Views matching Prototype #6 */}
-      <div
-        role="tablist"
-        aria-label="C 区资产视图"
-        className="flex flex-wrap gap-2 border-b border-[var(--line)] pb-2.5"
-      >
-        {(
-          [
-            { id: 'concepts', label: '概念 (Ontology)' },
-            { id: 'knowledge' as const, label: '知识专题' },
-            { id: 'rules', label: '业务规则' },
-            ...(!isKnowledgeOnly ? [{ id: 'segments' as const, label: '筛选切片' }] : []),
-            { id: 'metrics', label: '指标 (Semantic Model)' },
-            ...(!isKnowledgeOnly
-              ? [{ id: 'mapping' as const, label: '映射台账 (Mapping)' }]
-              : []),
-            { id: 'scenarios', label: '业务场景' },
-            { id: 'contracts', label: '契约与目录树' },
-          ] as Array<{ id: ZoneCTab; label: string }>
-        ).map((tab) => {
-          const active = activeTab === tab.id;
-          return (
+          {tab !== 'contract' && tab !== 'scenarios' && !ledger && !denied && (
             <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              aria-selected={active}
-              data-testid={`tab-zone-c-${tab.id}`}
-              onClick={() => {
-                setActiveTab(tab.id);
-                setPage(1);
-                setSelectedEntityRef(null);
-                setMobileDetailOpen(false);
-                syncQuery({ tab: tab.id, page: '1', a_snapshot_ref: null, entity_ref: null, commit_sha: null, batch_id: null });
-              }}
-              className={`rounded-lg border px-3 py-1.5 text-[13px] transition-colors ${
-                active
-                  ? 'border-[var(--accent)] bg-[var(--tint)] font-semibold text-[var(--accent)]'
-                  : 'border-[var(--line)] bg-[var(--sheet)] text-[var(--muted)] hover:bg-[var(--hover)]'
-              }`}
+              disabled={archived}
+              data-testid="btn-open-zone-c-editor"
+              className="inline-flex items-center gap-1 rounded-lg bg-[var(--primary)] px-3 py-2 font-medium text-white disabled:opacity-50"
+              onClick={() => setEditor('new')}
             >
-              {tab.label}
+              <Plus size={16} />
+              新建草稿
             </button>
-          );
-        })}
-      </div>
-
-      {filesError && (activeTab === 'contracts' || activeTab === 'scenarios') && (
-        <RequestStateView state={{
-          kind: filesError.isForbidden ? 'forbidden' : 'error',
-          code: filesError.code,
-          message: filesError.message,
-          requestId: filesError.requestId,
-          onRetry: () => void loadFiles(),
-        }} />
-      )}
-      {activeTab === 'scenarios' && (
-        <ScenarioPanel drafts={draftsList} archived={isArchived} onSaved={loadFiles}
-          onMetric={handleSelectEntity} projectId={projectId} warehouse={!isKnowledgeOnly} onUnauthorized={onUnauthorized}
-          commit={commitSha ?? undefined} snapshot={searchParams.get('a_snapshot_ref') ?? undefined} />
-      )}
-
-      {/* Mapping Workbench View (Warehouse only) */}
-      {activeTab === 'mapping' && !isKnowledgeOnly && (
-        <MappingLedgerPanel
-          key={JSON.stringify([projectId, commitSha, batchId, mappingRef])}
-          projectId={projectId}
-          commitSha={commitSha}
-          batchId={batchId}
-          entityRef={mappingRef}
-          archived={isArchived}
-          onSaved={loadFiles}
-          onUnauthorized={onUnauthorized}
-        />
-      )}
-
-      {/* Contracts & Directory Tree View */}
-      {activeTab === 'contracts' && !filesError && (
-        <div
-          data-testid="zone-c-contracts-view"
-          className="grid gap-4 lg:grid-cols-12"
-        >
-          <div className="space-y-3 lg:col-span-5">
-            <div
-              data-testid="zone-c-folder-tree"
-              className="rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-4"
+          )}
+          <div
+            className="relative"
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                setMore(false);
+                e.currentTarget.querySelector('button')?.focus();
+              }
+            }}
+          >
+            <button
+              className={action}
+              aria-label="更多操作"
+              aria-expanded={more}
+              onClick={() => setMore(!more)}
             >
-              <div className="mb-2 flex items-center gap-2 text-[13px] font-semibold">
-                <FolderTree className="h-4 w-4 text-[var(--accent)]" />
-                <span>c_zone/ 目录树</span>
-              </div>
-              {filesLoading && !filesData ? (
-                <RequestStateView state={{ kind: 'loading', label: '正在加载目录树…' }} />
-              ) : filesData && filesData.folders.length > 0 ? (
-                <div className="space-y-1">{renderFolderNodes(filesData.folders)}</div>
-              ) : (
-                <div data-testid="zone-c-empty-tree" className="text-[12px] text-[var(--muted)]">
-                  当前项目 C 区目录为空（支持空树浏览），可通过「新建语义草稿」起草资产。
-                </div>
-              )}
-            </div>
-
-            <div className="rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-4">
-              <div className="mb-2 flex items-center justify-between text-[13px] font-semibold">
-                <span>已提交文件（{filesData?.items.total ?? 0}）</span>
-                {filesData?.current_head && (
-                  <span className="font-mono text-[11px] text-[var(--muted)]">
-                    HEAD: {filesData.current_head}
-                  </span>
+              <Ellipsis size={18} />
+            </button>
+            {more && (
+              <div className="absolute right-0 z-10 mt-2 grid w-44 gap-2 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-2 shadow-md">
+                <button className={action} onClick={() => switchTab('scenarios')}>
+                  按场景浏览
+                </button>
+                {!knowledgeOnly && (
+                  <>
+                    <button
+                      className={action}
+                      disabled={archived}
+                      onClick={() => {
+                        setPublished(!published);
+                        setMore(false);
+                      }}
+                    >
+                      核对发布
+                    </button>
+                    <ZoneCOssieExport
+                      projectId={projectId}
+                      disabled={archived}
+                      onUnauthorized={onUnauthorized}
+                    />
+                  </>
                 )}
               </div>
-              {filesData && filesData.items.items.length > 0 ? (
-                <div className="space-y-1.5">
-                  {filesData.items.items.map((f) => (
-                    <button
-                      key={f.file_id}
-                      type="button"
-                      data-testid={`zone-c-file-${f.file_path}`}
-                      onClick={() => {
-                        setSelectedFilePath(f.file_path);
-                        syncQuery({ tab: 'contracts', path: f.file_path });
-                      }}
-                      className={`flex w-full items-center justify-between rounded-lg border px-2.5 py-2 text-left text-[12px] ${
-                        selectedFilePath === f.file_path
-                          ? 'border-[var(--accent)] bg-[var(--tint)]'
-                          : 'border-[var(--line)] bg-[var(--paper)] hover:bg-[var(--hover)]'
-                      }`}
-                    >
-                      <span className="truncate font-mono">{f.file_path}</span>
-                      <span className="shrink-0 font-mono text-[11px] text-[var(--muted)]">
-                        {f.layer}
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              ) : (
-                <p className="text-[12px] text-[var(--muted)]">尚无已提交文件。</p>
-              )}
-            </div>
-          </div>
-
-          <div className="space-y-3 lg:col-span-7">
-            <div className="rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-4">
-              <div className="mb-2 flex items-center gap-2 text-[14px] font-semibold">
-                <ShieldCheck className="h-4 w-4 text-[var(--accent)]" />
-                <span>Ossie 原生模型与待审草稿（{draftsList.length}）</span>
-              </div>
-              <ul className="list-disc space-y-1 pl-5 text-[12px] text-[var(--muted)]">
-                <li>本体定义概念，独立映射按名称关联本体与语义模型。</li>
-                <li>语义模型定义数据集、字段和指标。当前支持单列映射和 SUM 汇总。</li>
-              </ul>
-
-              {draftsList.length > 0 && (
-                <div data-testid="zone-c-drafts-list" className="mt-3 space-y-2 border-t border-[var(--line)] pt-3">
-                  {draftsList.map((d) => (
-                    <div
-                      key={d.draft_id}
-                      data-testid={`zone-c-draft-${d.proposal_id}`}
-                      className="rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3 text-[12px]"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="font-mono font-semibold">
-                          {d.proposal_id} · {d.file_path}
-                        </span>
-                        <span className="rounded bg-[var(--tint2)] px-2 py-0.5 font-mono text-[11px]">
-                          {d.status} · {d.source} · 无 Git 提交
-                        </span>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {filesData?.selected_file && (
-                <pre className="mt-3 max-h-72 overflow-auto rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3 font-mono text-[12px]">
-                  {filesData.selected_file.yaml_content}
-                </pre>
-              )}
-            </div>
+            )}
           </div>
         </div>
+      </header>
+      {published && !knowledgeOnly && !denied && (
+        <PublishedModels projectId={projectId} onUnauthorized={onUnauthorized} />
       )}
-
-      {/* Concepts & Metrics Catalog Split View */}
-      {(activeTab !== 'contracts' && activeTab !== 'mapping' && activeTab !== 'scenarios') && (
-        <div className="grid gap-4 lg:grid-cols-12">
-          {/* Left Index Pane */}
-          <div
-            data-testid="zone-c-index-pane"
-            className={`space-y-3 lg:col-span-5 ${mobileDetailOpen ? 'hidden lg:block' : 'block'}`}
+      <div
+        role="tablist"
+        aria-label="语义资产"
+        className="flex gap-4 overflow-x-auto border-b border-[var(--line)]"
+      >
+        {tabs.map((t) => (
+          <button
+            key={t}
+            role="tab"
+            id={`${panelId}-tab-${t}`}
+            aria-controls={`${panelId}-panel-${t}`}
+            tabIndex={selectedTab === t ? 0 : -1}
+            aria-selected={selectedTab === t}
+            data-testid={`tab-zone-c-${t}`}
+            onClick={() => switchTab(t)}
+            onKeyDown={(e) => {
+              const i = tabs.indexOf(t);
+              const next = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: tabs.length - 1 }[e.key];
+              if (next === undefined) return;
+              e.preventDefault();
+              const target = tabs[(next + tabs.length) % tabs.length];
+              root.current?.querySelector<HTMLElement>(`[data-testid="tab-zone-c-${target}"]`)?.focus();
+              switchTab(target);
+            }}
+            className={
+              'inline-flex shrink-0 items-center gap-1 border-b-2 border-transparent px-1 py-3 text-[var(--muted)] aria-selected:border-[var(--accent)] aria-selected:font-semibold aria-selected:text-[var(--accent)] ' +
+              (t === 'contract' ? 'ml-auto' : '')
+            }
           >
-            <div className="space-y-2.5 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-4">
-              <div className="relative">
-                <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-[var(--muted)]" />
+            {t === 'contract' && <BookOpen size={16} />}
+            {labels[t]}
+          </button>
+        ))}
+      </div>
+      {tabs
+        .filter((t) => t !== selectedTab)
+        .map((t) => (
+          <div
+            key={t}
+            hidden
+            role="tabpanel"
+            id={`${panelId}-panel-${t}`}
+            aria-labelledby={`${panelId}-tab-${t}`}
+          />
+        ))}
+      <div
+        role="tabpanel"
+        id={`${panelId}-panel-${selectedTab}`}
+        aria-labelledby={`${panelId}-tab-${selectedTab}`}
+        className="min-w-0 space-y-4"
+      >
+        {scenarioView && !denied && (
+          <div hidden={tab !== 'scenarios'} ref={scenes} tabIndex={-1} className="space-y-4">
+            <h3 className="text-xl font-semibold">按场景浏览</h3>
+            <ScenarioPanel
+              {...common}
+              scenarioRef={scenarioView.entry || undefined}
+              drafts={tab === 'scenarios' ? files.data?.drafts : undefined}
+              warehouse={!knowledgeOnly}
+              commit={scenarioView.commit || undefined}
+              snapshot={scenarioView.snapshot || undefined}
+              onMetric={(ref) =>
+                visit({ tab: 'ontology', entry: ref, path: '', commit: '', snapshot: '' }, 'edit-scenario')
+              }
+            />
+          </div>
+        )}
+        {tab === 'scenarios' && error && (
+          <div role="alert" className="flex flex-wrap items-center gap-3">
+            <span>{denied ? '无权浏览业务场景' : error.message}</span>
+            {error.requestId && <code>request_id: {error.requestId}</code>}
+            <button className={action} onClick={files.reload}>
+              重试
+            </button>
+          </div>
+        )}
+        {tab === 'contract' ? (
+          <OssieContractPanel />
+        ) : tab === 'scenarios' ? null : ledger ? (
+          <div ref={content} tabIndex={-1} className="space-y-3">
+            {backButton}
+            <MappingLedgerPanel
+              {...common}
+              key={JSON.stringify([view.commit, view.batch, entry])}
+              commitSha={view.commit || null}
+              batchId={view.batch || null}
+              entityRef={entry || null}
+            />
+          </div>
+        ) : (
+          <>
+            {!detail && previous && backButton}
+            {tab === 'mappings' && !denied && (
+              <button className={action} onClick={() => openLedger()}>
+                映射台账 · 绑定、关联证明与影响反查
+              </button>
+            )}
+            {error && (
+              <div role="alert" className="flex flex-wrap items-center gap-3">
+                <span>{error.message}</span>
+                {error.requestId && <code>request_id: {error.requestId}</code>}
+                <button
+                  className={action}
+                  onClick={() => {
+                    files.reload();
+                    entities.reload();
+                  }}
+                >
+                  重试
+                </button>
+              </div>
+            )}
+            <div className="grid min-w-0 gap-5 min-[721px]:grid-cols-[31%_minmax(0,1fr)]">
+              <div
+                ref={index}
+                tabIndex={-1}
+                data-testid="zone-c-index-pane"
+                className={
+                  'max-h-[70vh] min-w-0 space-y-3 overflow-y-auto pr-2 ' +
+                  (detail ? 'max-[720px]:hidden' : '')
+                }
+              >
+                <label className="block">
+                  搜索范围
+                  <select
+                    className={action + ' w-full bg-[var(--sheet)]'}
+                    value={repository ? 'repository' : 'files'}
+                    onChange={(e) =>
+                      filter({
+                        repository: e.target.value === 'repository',
+                        search: '',
+                        binding: '',
+                        modelName: undefined,
+                      })
+                    }
+                  >
+                    <option value="files">已加载文件名筛选</option>
+                    <option value="repository">全库实体检索</option>
+                  </select>
+                </label>
                 <input
                   type="search"
-                  aria-label="搜索概念或指标"
-                  data-testid="zone-c-search-input"
-                  value={searchInput}
-                  onChange={(e) => {
-                    setSearchInput(e.target.value);
-                    setPage(1);
-                  }}
-                  placeholder="搜索 ref、名称、描述或文件路径…"
-                  className="w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] py-1.5 pl-9 pr-3 text-[13px]"
+                  maxLength={120}
+                  className={action + ' w-full bg-[var(--paper)]'}
+                  aria-label={repository ? '全库实体检索' : '已加载文件名筛选'}
+                  placeholder={repository ? '名称、标识、描述或路径' : '筛选本页文件名'}
+                  value={repository ? view.search : view.filter}
+                  onChange={(e) =>
+                    filter(
+                      repository
+                        ? { search: e.target.value }
+                        : { filter: e.target.value, page, modelName: undefined },
+                    )
+                  }
                 />
-              </div>
-
-              {!isKnowledgeOnly && (
-                <div className="flex flex-wrap gap-1.5">
-                  {[
-                    { id: '', label: '全部绑定状态' },
-                    { id: 'bound', label: '已绑定' },
-                    ...(activeTab==='metrics' ? [{id:'pending_binding',label:'待绑定'}] : []),
-                    { id: 'unbound', label: '未绑定' },
-                    { id: 'dangling', label: '悬空' },
-                    { id: 'incompatible', label: '不兼容' },
-                    { id: 'unverified', label: '待核验' },
-                  ].map((opt) => (
+                {repository && !knowledgeOnly && (
+                  <select
+                    className={action + ' w-full bg-[var(--sheet)]'}
+                    aria-label="绑定状态"
+                    value={view.binding}
+                    onChange={(e) => filter({ binding: e.target.value })}
+                  >
+                    <option value="">全部绑定状态</option>
+                    <option value="bound">已绑定</option>
+                    {Object.entries(mappingStatuses).map(([key, label]) => (
+                      <option key={key} value={key}>
+                        {label}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                {repository && (
+                  <button
+                    className={action}
+                    onClick={() => filter({ repository: false, search: '', binding: '', filter: '' })}
+                  >
+                    清空并返回文件列表
+                  </button>
+                )}
+                {!denied && !repository && files.data?.current_head && (
+                  <p className="text-xs text-[var(--muted)]">最新提交 · {files.data.current_head}</p>
+                )}
+                {!repository && view.commit && <p>列表按提交 {view.commit} 筛选，详情始终读取当前文件。</p>}
+                {loading && <p role="status">正在读取…</p>}
+                {!error &&
+                  !repository &&
+                  directory?.map((f) => (
                     <button
-                      key={opt.id || 'all'}
-                      type="button"
-                      onClick={() => {
-                        setBindingFilter(opt.id);
-                        setPage(1);
-                      }}
-                      className={`rounded-md px-2 py-1 text-[11px] font-medium ${
-                        bindingFilter === opt.id
-                          ? 'bg-[var(--tint)] text-[var(--accent)]'
-                          : 'bg-[var(--rail)] text-[var(--muted)]'
-                      }`}
+                      key={f.file_path}
+                      data-location={f.file_path}
+                      data-testid={'zone-c-file-' + f.file_path}
+                      aria-pressed={f.file_path === view.path}
+                      onClick={() => visit({ path: f.file_path, entry: '' }, f.file_path)}
+                      className="block w-full rounded-lg px-3 py-3 text-left hover:bg-[var(--hover)] aria-pressed:bg-[var(--tint)] aria-pressed:font-semibold"
                     >
-                      {opt.label}
+                      {names[f.content_sha256] && names[f.content_sha256] !== filename(f.file_path) && (
+                        <span className="block">{names[f.content_sha256]}</span>
+                      )}
+                      <code>{filename(f.file_path)}</code>
+                      <small className="block text-[var(--muted)]">{f.file_path}</small>
                     </button>
                   ))}
-                </div>
-              )}
-            </div>
-
-            <div
-              ref={listScrollRef}
-              data-testid="zone-c-entity-list"
-              className="max-h-[420px] space-y-2 overflow-y-auto rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-3"
-            >
-              {entitiesLoading && !entitiesData ? (
-                <RequestStateView state={{ kind: 'loading', label: '正在加载语义目录…' }} />
-              ) : entitiesError ? (
-                <RequestStateView
-                  state={{
-                    kind: entitiesError.isForbidden ? 'forbidden' : 'error',
-                    code: entitiesError.code,
-                    message: entitiesError.message,
-                    requestId: entitiesError.requestId,
-                    onRetry: () => void loadEntities(),
-                  }}
-                />
-              ) : entities.length === 0 ? (
-                <RequestStateView
-                  state={{
-                    kind: 'empty',
-                    title: '当前目录下暂无语义实体',
-                    description: '目录为空或筛选无匹配结果，可通过「新建语义草稿」添加。',
-                  }}
-                />
-              ) : (
-                <div className="divide-y divide-[var(--line)]">
-                  {entities.map((ent) => {
-                    const active = selectedEntityRef === ent.entity_ref;
+                {!error &&
+                  repository &&
+                  groupPaths(entities.data?.items.items ?? []).map(([path, hits]) => {
+                    const folder = fileFolder(path);
+                    if (!folder || !allowed(folder, knowledgeOnly)) return null;
                     return (
-                      <button
-                        key={ent.entity_id}
-                        type="button"
-                        data-testid={`entity-row-${ent.entity_ref}`}
-                        onClick={() => handleSelectEntity(ent.entity_ref)}
-                        className={`block w-full rounded-xl px-2.5 py-2.5 text-left transition-colors ${
-                          active ? 'bg-[var(--tint)]' : 'hover:bg-[var(--hover)]'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="truncate text-[13px] font-semibold">
-                            {ent.display_name}
-                          </span>
-                          <span className="shrink-0 rounded bg-[var(--rail)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--muted)]">
-                            {ent.sub_type || ent.entity_kind} · {ent.origin}
-                            {!isKnowledgeOnly && mappingStatuses[ent.binding_status] && ' · ' + mappingStatuses[ent.binding_status]}
-                          </span>
-                        </div>
-                        <div className="mt-0.5 truncate font-mono text-[11px] text-[var(--muted)]">
-                          {ent.entity_ref} · {ent.file_path}
-                        </div>
-                      </button>
+                      <section key={path}>
+                        <code className="text-xs text-[var(--muted)]">{path}</code>
+                        {hits.map((hit) => (
+                          <button
+                            className="block w-full rounded-lg p-2 text-left hover:bg-[var(--hover)]"
+                            key={hit.entity_ref}
+                            data-location={hit.entity_ref}
+                            onClick={() =>
+                              visit({ path, tab: folder, entry: hit.entity_ref }, hit.entity_ref)
+                            }
+                          >
+                            <strong>{hit.display_name}</strong>{' '}
+                            {!knowledgeOnly && mappingStatuses[hit.binding_status]}
+                            <code className="block text-xs">{hit.entity_ref}</code>
+                          </button>
+                        ))}
+                      </section>
                     );
                   })}
-                </div>
-              )}
-
-              {totalPages > 1 && (
-                <div className="flex items-center justify-between border-t border-[var(--line)] pt-2 text-[12px]">
-                  <button
-                    type="button"
-                    disabled={page <= 1}
-                    data-testid="btn-zone-c-prev"
-                    onClick={() => {
-                      const next = Math.max(1, page - 1);
-                      setPage(next);
-                      syncQuery({ page: String(next) });
-                    }}
-                    className="inline-flex items-center gap-1 rounded-md border border-[var(--line)] px-2 py-1 disabled:opacity-40"
-                  >
-                    <ChevronLeft className="h-3.5 w-3.5" />
-                    <span>上一页</span>
-                  </button>
-                  <span data-testid="zone-c-page-indicator" className="font-mono">
-                    {page} / {totalPages}
-                  </span>
-                  <button
-                    type="button"
-                    disabled={page >= totalPages}
-                    data-testid="btn-zone-c-next"
-                    onClick={() => {
-                      const next = page + 1;
-                      setPage(next);
-                      syncQuery({ page: String(next) });
-                    }}
-                    className="inline-flex items-center gap-1 rounded-md border border-[var(--line)] px-2 py-1 disabled:opacity-40"
-                  >
-                    <span>下一页</span>
-                    <ChevronRight className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* Right Entity Detail Pane */}
-          <div
-            data-testid="zone-c-detail-pane"
-            className={`lg:col-span-7 ${mobileDetailOpen ? 'block' : 'hidden lg:block'}`}
-          >
-            <div className="rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-5">
-              {mobileDetailOpen && (
-                <div className="mb-3 border-b border-[var(--line)] pb-2.5 lg:hidden">
-                  <button
-                    type="button"
-                    data-testid="btn-zone-c-mobile-back"
-                    onClick={handleMobileBack}
-                    className="inline-flex items-center gap-1.5 rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-[13px] font-medium"
-                  >
-                    <ArrowLeft className="h-3.5 w-3.5" />
-                    <span>返回目录列表</span>
-                  </button>
-                </div>
-              )}
-
-              {selectedEntity ? (
-                <div className="space-y-4">
-                  <div className="flex flex-wrap items-start justify-between gap-2 border-b border-[var(--line)] pb-3">
-                    <div className="min-w-0">
-                      <h3 className="text-[16px] font-semibold">{selectedEntity.display_name}</h3>
-                      <p className="mt-1 truncate font-mono text-[12px] text-[var(--muted)]">
-                        {selectedEntity.entity_ref} · {selectedEntity.file_path} ·{' '}
-                        {selectedEntity.sub_type}
-                      </p>
-                    </div>
+                {modelFallback && (
+                  <p role="status" className="text-xs text-[var(--muted)]">
+                    未按文件名匹配模型「{view.modelName}」，已列出{labels[tab]}全部文件供选择。
+                  </p>
+                )}
+                {!loading &&
+                  !error &&
+                  !(repository ? entities.data?.items.items.length : directory?.length) && (
+                    <p>暂无匹配结果</p>
+                  )}
+                {pages > 1 && (
+                  <nav aria-label="资产翻页" className="flex flex-wrap items-center justify-between gap-1">
                     <button
-                      type="button"
-                      disabled={isArchived}
-                      data-testid="btn-edit-selected-entity"
-                      onClick={() => openEditorFromEntity(selectedEntity)}
-                      className="inline-flex items-center gap-1.5 rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-[12px] font-medium hover:bg-[var(--hover)]"
+                      className={action}
+                      disabled={page <= 1}
+                      onClick={() => filter({ page: page - 1 })}
                     >
-                      <FileCode2 className="h-3.5 w-3.5" />
-                      <span>在表单 / YAML 中编辑草稿</span>
+                      上一页
                     </button>
-                  </div>
-
-                  {selectedEntity.entity_kind==='knowledge' && <TopicPreview text={selectedEntity.source_file_yaml} />}
-                  <p className="text-[13px] leading-relaxed">{selectedEntity.description}</p>
-                  {selectedEntity.tree_commit_sha && ['concept', 'metric','pending_metric'].includes(selectedEntity.entity_kind) && (
-                    <ScenarioReverse key={selectedEntity.entity_ref} projectId={projectId} warehouse={!isKnowledgeOnly}
-                      commit={selectedEntity.tree_commit_sha} target={selectedEntity.entity_ref} onUnauthorized={onUnauthorized} />
-                  )}
-
-                  {/* Metric SQL / Dependencies / Variants / Filters */}
-                  <section className="space-y-1 break-all rounded-xl bg-[var(--rail)] p-3 text-xs">
-                    <p>定义 · {selectedEntity.file_path} · {selectedEntity.commit_sha}</p>
-                    {selectedEntity.definition_sha256 && <p>基准摘要 · {selectedEntity.definition_sha256}</p>}
-                    <p>影响范围 · {selectedEntity.impact_refs?.join('、') || '无'}</p>
-                  </section>
-                  {selectedEntity.entity_kind === 'pending_metric' && <section>
-                    <p>待绑定，不能取数 · {String(selectedEntity.structured_payload.pending_reason)}</p>
-                    <p>{String(selectedEntity.structured_payload.business_formula)}</p>
-                  </section>}
-                  {selectedEntity.entity_kind === 'metric' && (
-                    <div className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--rail)] p-3 text-[12px]">
-                      <div>
-                        <div className="font-semibold">主表达式（SQL）</div>
-                        <pre
-                          data-testid="detail-metric-sql"
-                          className="mt-1 whitespace-pre-wrap break-words rounded-lg bg-[var(--paper)] p-2 font-mono"
-                        >
-                          {String(
-                            (
-                              selectedEntity.structured_payload.expression as
-                                | Record<string, unknown>
-                                | undefined
-                            )?.sql ?? '',
-                          )}
-                        </pre>
-                      </div>
-
-                      {(selectedEntity.dependency_links ?? []).length > 0 && (
-                        <div data-testid="detail-dependency-links">
-                          <div className="font-semibold">依赖的原子指标（点击跳转）</div>
-                          <div className="mt-1.5 flex flex-wrap gap-2">
-                            {(selectedEntity.dependency_links ?? []).map((dep) => (
-                              <button
-                                key={dep.entity_ref}
-                                type="button"
-                                data-testid={`dep-link-${dep.entity_ref}`}
-                                onClick={() => openDependency(dep.entity_ref)}
-                                className="inline-flex items-center gap-1 rounded-lg border border-[var(--accent)]/40 bg-[var(--tint)] px-2.5 py-1 font-mono text-[12px] font-medium text-[var(--accent)] hover:underline"
-                              >
-                                <GitBranch className="h-3.5 w-3.5" />
-                                <span>
-                                  {dep.display_name} ({dep.entity_ref})
-                                </span>
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-
-                      {Array.isArray(selectedEntity.structured_payload.required_filters) && (
-                        <div>
-                          <span className="font-semibold">必选过滤：</span>
-                          <span className="font-mono">
-                            {(selectedEntity.structured_payload.required_filters as string[]).join(
-                              ' AND ',
-                            )}
-                          </span>
-                        </div>
-                      )}
-
-                      {Array.isArray(selectedEntity.structured_payload.metric_variants) && (
-                        <div>
-                          <div className="font-semibold">口径变体：</div>
-                          <ul className="mt-1 space-y-1 font-mono">
-                            {(
-                              selectedEntity.structured_payload.metric_variants as Array<{
-                                name: string;
-                                sql: string;
-                              }>
-                            ).map((v) => (
-                              <li key={v.name}>
-                                {v.name}: {v.sql}
-                              </li>
-                            ))}
-                          </ul>
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Concept Bindings (Warehouse) or L03 pure-knowledge hint */}
-                  {selectedEntity.entity_kind === 'concept' && (
-                    <div className="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--rail)] p-3 text-[12px]">
-                      {isKnowledgeOnly ? (
-                        <div data-testid="concept-l03-no-binding-note" className="text-[var(--muted)]">
-                          纯知识项目不展示或要求数仓物理绑定（L03）。
-                        </div>
-                      ) : (selectedEntity.bindings ?? []).length > 0 ? (
-                        <div data-testid="concept-bindings-list" className="space-y-1.5">
-                          <div className="flex items-center gap-1.5 font-semibold">
-                            <Database className="h-3.5 w-3.5 text-[var(--accent)]" />
-                            <span>物理概念绑定（{(selectedEntity.bindings ?? []).length}）</span>
-                          </div>
-                          {(selectedEntity.bindings ?? []).map((b) => (
-                            <button
-                              onClick={() => openDependency(b.binding_ref)}
-                              key={b.binding_ref}
-                              data-testid={`concept-binding-${b.dataset}`}
-                              className="block w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1.5 text-left font-mono [overflow-wrap:anywhere] hover:underline"
-                            >
-                              {b.role_alias && <span>角色 {b.role_alias} · </span>}{b.binding_ref}: {b.dataset}.{b.field} → {b.table_ref}.{b.column}
-                              {b.filter_predicate ? ` (${b.filter_predicate})` : ''}
-                            </button>
-                          ))}
-                        </div>
-                      ) : (
-                        <div className="text-[var(--muted)]">尚无物理表列绑定。</div>
-                      )}
-                    </div>
-                  )}
-
-                  {selectedEntity.tree_commit_sha && (
-                    <section data-testid="asset-dependencies"
-                      className="space-y-2 rounded-xl border border-[var(--line)] p-3 text-[13px] [overflow-wrap:anywhere]">
-                      <p className="text-xs text-[var(--muted)]" title={selectedEntity.tree_commit_sha}>
-                        C · {selectedEntity.tree_commit_sha.slice(0, 10)}
-                        {!isKnowledgeOnly && selectedEntity.batch_id && '　B1 · ' + selectedEntity.batch_id}
+                    {page} / {pages}
+                    <button
+                      className={action}
+                      disabled={page >= pages}
+                      onClick={() => filter({ page: page + 1 })}
+                    >
+                      下一页
+                    </button>
+                  </nav>
+                )}
+                {!denied &&
+                  files.data?.drafts
+                    ?.filter((d) => fileFolder(d.file_path) === tab)
+                    .map((d) => (
+                      <p key={d.draft_id || d.proposal_id} className="text-xs">
+                        待审草稿 · {d.file_path} · {d.status} · 未提交
                       </p>
-                      {!isKnowledgeOnly && selectedEntity.entity_kind!=='knowledge' && !selectedEntity.sql_eligible && (
-                        <p>{mappingStatuses[selectedEntity.binding_status]} · 不可用于自动生成 SQL</p>
-                      )}
-                      {selectedEntity.physical_issues?.map((issue, i) => <p key={i}>{issue}</p>)}
-                      <h4 className="font-semibold">来源</h4>
-                      <div className="flex flex-wrap gap-2">
-                        {(selectedEntity.sources ?? []).map(ref => (
-                          <button key={ref} className="text-left text-[var(--accent)] hover:underline"
-                            onClick={() => openDependency(ref)}>{ref} →</button>
-                        ))}
-                        {!selectedEntity.sources?.length && '无'}
-                      </div>
-                      <h4 className="font-semibold">反向依赖</h4>
-                      <div className="flex flex-wrap gap-2">
-                        {selectedEntity.reverse_references?.map(dep => (
-                          <button key={dep.entity_ref} className="text-left text-[var(--accent)] hover:underline"
-                            onClick={() => openDependency(dep.entity_ref)}>{dep.display_name} →</button>
-                        ))}
-                        {!selectedEntity.reverse_references?.length && '无'}
-                      </div>
-                      {!isKnowledgeOnly && (
-                        <button className="font-medium text-[var(--accent)] hover:underline"
-                          onClick={() => openDependency(selectedEntity.entity_ref)}>
-                          查看该版本影响范围（{selectedEntity.impact_refs?.length ?? 0}）→
-                        </button>
-                      )}
-                    </section>
-                  )}
-
-                  {/* Evidence / Boundary Notes / Canonical YAML */}
-                  <div className="space-y-2 text-[12px]">
-                    {Array.isArray(selectedEntity.structured_payload.evidence_refs) && (
-                      <div>
-                        <span className="font-semibold">证据来源：</span>
-                        <span className="font-mono">
-                          {(selectedEntity.structured_payload.evidence_refs as string[]).join(', ')}
-                        </span>
-                      </div>
-                    )}
-                    {Array.isArray(selectedEntity.structured_payload.boundary_notes) && (
-                      <div>
-                        <span className="font-semibold">业务边界：</span>
-                        {(selectedEntity.structured_payload.boundary_notes as string[]).join('；')}
-                      </div>
-                    )}
-                    <div>
-                      <div className="mb-1 flex items-center gap-1.5 font-semibold">
-                        <Code2 className="h-3.5 w-3.5 text-[var(--accent)]" />
-                        <span>{selectedEntity.entity_kind==='knowledge'?'Markdown 原文':'规范化 YAML 原文'}</span>
-                      </div>
-                      <pre className="max-h-56 overflow-auto rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3 font-mono text-[12px]">
-                        {selectedEntity.yaml_content}
-                      </pre>
-                    </div>
-                  </div>
-                </div>
-              ) : (
-                <RequestStateView
-                  state={{
-                    kind: 'empty',
-                    title: '请选择概念或指标查看详情',
-                    description:
-                      '点击左侧任意条目或使用实体深链 ?entity_ref=...，可查看绑定、依赖跳转及表单/YAML 编辑入口。',
-                  }}
-                />
-              )}
+                    ))}
+              </div>
+              <div
+                ref={content}
+                tabIndex={-1}
+                data-testid="zone-c-detail-pane"
+                className={
+                  'max-h-[70vh] min-w-0 space-y-3 overflow-y-auto ' + (!detail ? 'max-[720px]:hidden' : '')
+                }
+              >
+                {detail && backButton}
+                {!detail ? (
+                  <p className="py-8 text-center text-[var(--muted)]">选择文件查看内容</p>
+                ) : loading ? (
+                  <p>正在加载文件内容…</p>
+                ) : (
+                  file &&
+                  !error && (
+                    <SemanticFile
+                      key={JSON.stringify([file.file_path, file.content_sha256, entry])}
+                      {...common}
+                      warehouse={!knowledgeOnly}
+                      file={file}
+                      entity={entity}
+                      entry={entry}
+                      edit={() => setEditor('file')}
+                      ledger={openLedger}
+                      editScenario={() => setScenarioEdit({ scenario_ref: entry })}
+                      modelReference={(folder, name) =>
+                        visit(
+                          {
+                            tab: folder,
+                            repository: false,
+                            path: '',
+                            entry: '',
+                            search: '',
+                            binding: '',
+                            page: 1,
+                            modelName: name,
+                            filter: `${name}.${folder === 'ontology' ? 'ontology' : 'semantic_model'}.yaml`,
+                            commit: '',
+                            batch: '',
+                          },
+                          folder === 'ontology' ? 'ontology_ref' : 'semantic_model_ref',
+                        )
+                      }
+                      open={(key) =>
+                        visit({ entry: key, path: entry ? '' : file.file_path }, entry ? '' : key)
+                      }
+                    />
+                  )
+                )}
+              </div>
             </div>
-          </div>
-        </div>
+          </>
+        )}
+      </div>
+      {scenarioEdit && file && !archived && !denied && (
+        <ScenarioEditor
+          {...common}
+          selection={scenarioEdit}
+          ownerPath={file.file_path}
+          commit={entity?.tree_commit_sha || files.data?.current_head || ''}
+          onClose={() => setScenarioEdit(undefined)}
+          onMetric={(ref) => visit({ entry: ref, path: '' }, '编辑场景')}
+        />
       )}
-
-      {editor && !isArchived && <NativeEditor projectId={projectId} detail={editor.detail} topicOnly={activeTab==='knowledge'}
-        knowledgeOnly={isKnowledgeOnly} onUnauthorized={onUnauthorized} close={() => setEditor(null)} />}
+      {editor && !archived && !denied && (editor === 'new' || file) && (
+        <NativeEditor
+          projectId={projectId}
+          topicOnly={tab === 'knowledge'}
+          initialFolder={tab === 'semantic_models' || tab === 'mappings' ? tab : undefined}
+          knowledgeOnly={knowledgeOnly}
+          pending={editor === 'file' && entity?.entity_kind === 'pending_metric' ? entity : undefined}
+          detail={
+            editor === 'file' && file
+              ? {
+                  file_path: file.file_path,
+                  display_name: entity?.display_name ?? title(file),
+                  structured_doc: file.structured_doc,
+                  source_file_yaml: file.yaml_content,
+                  commit_sha: file.commit_sha,
+                }
+              : null
+          }
+          onUnauthorized={onUnauthorized}
+          close={() => setEditor(undefined)}
+        />
+      )}
     </div>
   );
 }

@@ -3,6 +3,7 @@ import { fireEvent, cleanup, render, screen } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { ProjectItem } from '../lib/projectsApi';
+import { sameScenarioContext, withEntries } from './ScenarioForm';
 import { ZoneCSemanticsPanel } from './ZoneCSemanticsPanel';
 
 const project: ProjectItem = {
@@ -49,6 +50,15 @@ scenarios:
       - name: 盈利能力
         metrics: [metric:air__adp_profit]
 `;
+it('allows only the selected scenario to change in a validated ontology', () => {
+  const entry = {ref:'scenario:air__adp',display_name:'机票',description:'经营'};
+  const sibling = {...entry,ref:'scenario:air__orders'};
+  const base = withEntries({name:'air'},[entry,sibling]);
+  expect(sameScenarioContext(base,withEntries(base,[{...entry,description:'支付'},sibling]),0)).toBe(true);
+  expect(sameScenarioContext(base,withEntries(base,[entry,{...sibling,description:'支付'}]),0)).toBe(false);
+  expect(sameScenarioContext(base,{...base,name:'changed'},0)).toBe(false);
+});
+
 it('keeps rejected scenario YAML in the editor and clears it on project change', async () => {
   const user = userEvent.setup();
   const requests: unknown[] = [];

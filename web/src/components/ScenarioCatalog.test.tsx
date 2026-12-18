@@ -4,7 +4,7 @@ import { entries, withEntries, type Manifest } from './ScenarioForm';
 import userEvent from '@testing-library/user-event';
 import { App } from '../App';
 import { AUTH_TOKEN_STORAGE_KEY } from '../lib/apiClient';
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, within, waitFor } from '@testing-library/react';
 import { createMemoryRouter, Link, MemoryRouter, RouterProvider } from 'react-router-dom';
 import { UnsavedChanges } from './UnsavedChanges';
 import { NativeEditor } from './NativeModels';
@@ -38,7 +38,14 @@ afterEach(() => {
 const metric = { ref: 'metric:air__gmv', name: '成交额', description: '订单金额合计', unit: '元', tables: ['hive.air_dw.sales'] };
 const ontologyPath='ontology/air.ontology.yaml';
 const base={version:'0.3.0.dev0',name:'air',ontology:[{concept:'OrderCode',type:'ValueType',extends:['String'],description:'订单编号',annotations:{semantica:{schema_version:1,display_name:'订单编号',ref:'concept:air__order_code'}}}]};
+async function browseScenarios(user:ReturnType<typeof userEvent.setup>) {
+  expect(screen.queryByRole('tab',{name:'业务场景'})).toBeNull();
+  await user.click(screen.getByLabelText('更多操作'));
+  await user.click(screen.getByRole('button',{name:'按场景浏览'}));
+}
+
 const row = {
+  file_path:ontologyPath,
   ref: 'scenario:air__adp', display_name: '机票 ADP', description: '交易分析', metric_count: 1,
   overview: [metric], concepts: [], knowledge_refs: [{ref:'knowledge:air__guide',purpose:'background'}],
   groups: [{ name: '经营', metrics: [metric] }], questions: ['成交趋势如何？'], unavailable: true,
@@ -71,6 +78,59 @@ it.each(['mapping', 'model', 'topic'])('protects unsaved %s edits and releases t
   fireEvent.click(screen.getByText('离开编辑器'));
   expect(await screen.findByText('已进入设置页')).toBeVisible();
   router.dispose();
+});
+
+it.each(['file','search','catalog'])('opens the scoped scenario from %s and restores context after visiting its metric',async origin=>{
+  const user=userEvent.setup();
+  const doc=withEntries(base,[adp]);
+  const model='semantic_models/air_order.semantic_model.yaml';
+  const requests:URL[]=[];
+  vi.stubGlobal('fetch',async(url:string)=>{
+    const request=new URL(url,location.origin);
+    requests.push(request);
+    const query=request.searchParams;
+    const ok=(data:unknown)=>Response.json({code:'OK',data});
+    if(url.includes('/entities/scenarios')) return response([row],Number(query.get('page')));
+    if(url.includes('/scenario-editor')) return ok({project_id:project.project_id,file_path:ontologyPath,scenario_ref:row.ref,
+      base_commit:'c1',a_snapshot_ref:'a1',operation:'update',revision:0,choices:[metric],structured_doc:doc,yaml_content:''});
+    if(url.includes('/entities?')) {
+      const item={entity_ref:row.ref,entity_kind:'scenario',display_name:row.display_name,file_path:ontologyPath,commit_sha:'c1',tree_commit_sha:'c1',structured_payload:adp};
+      return ok({items:{items:[item]},selected_entity:query.get('entity_ref')===metric.ref?{
+        ...item,entity_ref:metric.ref,entity_kind:'metric',display_name:metric.name,file_path:model,structured_payload:{expression:{sql:'SUM(amount)'}},yaml_content:'metric excerpt',
+      }:item});
+    }
+    const path=query.get('path');
+    return ok({items:{items:[{file_path:ontologyPath}]},current_head:'c1',selected_file:path?{
+      file_path:path,commit_sha:'c1',validation:{valid:true},structured_doc:path===model?{name:'air_order'}:doc,yaml_content:'source',
+    }:null});
+  });
+  render(panel());
+  if(origin==='catalog') {
+    await browseScenarios(user);
+    await user.type(await screen.findByRole('searchbox'),'票务{Enter}');
+    await user.click(await screen.findByText('下一页'));
+    await screen.findByText(/第 2 页/);
+    await user.click(screen.getByRole('button',{name:/机票 ADP/}));
+  } else {
+    if(origin==='file') await user.click(await screen.findByTestId('zone-c-file-'+ontologyPath));
+    else await user.selectOptions(screen.getByLabelText('搜索范围'),'repository');
+    await user.click(await screen.findByRole('button',{name:/机票 ADP/}));
+    expect(await screen.findByText('编辑完整文件草稿')).toBeVisible();
+  }
+  await user.click(await screen.findByText('编辑场景'));
+  expect(await screen.findByLabelText('稳定键')).toHaveValue(row.ref);
+  expect(requests.find(r=>r.pathname.endsWith('/scenario-editor'))?.searchParams.get('scenario_ref')).toBe(row.ref);
+  await user.click(screen.getByText('编辑原指标'));
+  expect(await screen.findByText('metric excerpt')).toBeVisible();
+  await user.click(screen.getByText(origin==='catalog'?'返回场景':'返回上一级'));
+  await waitFor(()=>expect(screen.getByText('编辑场景')).toHaveFocus());
+  if(origin==='catalog') {
+    expect(screen.getByText('成交趋势如何？')).toBeVisible();
+    await user.click(screen.getByText('返回列表'));
+    expect(screen.getByRole('searchbox')).toHaveValue('票务');
+    expect(screen.getByText(/第 2 页/)).toBeVisible();
+    expect(screen.getByRole('button',{name:/机票 ADP/})).toHaveFocus();
+  }
 });
 
 it('protects a dirty scenario and commits chat selection only after leaving', async () => {
@@ -135,7 +195,9 @@ it('pins searches, pagination, topic and metric detail, restoring keyboard focus
     return response([row], Number(u.searchParams.get('page')));
   });
   render(panel());
-  await user.click(screen.getByRole('tab', {name:'业务场景'}));
+  await browseScenarios(user);
+  expect(await screen.findByText('场景搜索 · 全项目')).toBeVisible();
+  expect(screen.getByText(ontologyPath)).toBeVisible();
   await user.type(await screen.findByRole('searchbox'), '票务{Enter}');
   await user.click(await screen.findByRole('button', {name:'下一页'}));
   const listUrl = urls.at(-1)!.searchParams;
@@ -164,7 +226,7 @@ it('drops late replies on project changes and does not expose data on forbidden'
     return response([]);
   });
   const view=render(panel());
-  await user.click(screen.getByRole('tab',{name:'业务场景'}));
+  await browseScenarios(user);
   view.rerender(panel({project_id:'proj_other'}));
   reply(response());
   expect(await screen.findByText('无权浏览业务场景')).toBeVisible();
@@ -179,7 +241,7 @@ it('rechecks access at the pinned revision before revealing a selected scenario'
     return response();
   });
   render(panel());
-  await user.click(screen.getByRole('tab',{name:'业务场景'}));
+  await browseScenarios(user);
   await user.click(await screen.findByRole('button',{name:/机票 ADP/}));
   expect(await screen.findByText('无权浏览业务场景')).toBeVisible();
   expect(screen.queryByText('成交趋势如何？')).toBeNull();
@@ -292,7 +354,7 @@ it('edits one revision by keyboard, preserves invalid YAML and compares a concur
     return response();
   });
   render(panel());
-  await user.click(screen.getByRole('tab',{name:'业务场景'}));
+  await browseScenarios(user);
   await user.click(await screen.findByRole('button',{name:/机票 ADP/}));
   await user.click(await screen.findByRole('button',{name:'编辑场景'}));
   (await screen.findByRole('button',{name:'上移概览第 2 项'})).focus();
@@ -346,7 +408,7 @@ it('creates a scene using visible assets, restoring the saved revision after rem
     return response([]);
   });
   const view=render(panel());
-  await user.click(screen.getByRole('tab',{name:'业务场景'}));
+  await browseScenarios(user);
   await user.click(await screen.findByRole('button',{name:'新建场景'}));
   await user.selectOptions(await screen.findByLabelText('所属本体'),created.file_path);
   await user.type(screen.getByLabelText('稳定键'),row.ref);
@@ -365,7 +427,7 @@ it('creates a scene using visible assets, restoring the saved revision after rem
     concept_refs:['concept:air__adp'],metric_groups:[{name:'经营',metrics:[metric.ref]}],overview_metrics:[metric.ref]}]}}});
   view.unmount();
   render(panel());
-  await user.click(screen.getByRole('tab',{name:'业务场景'}));
+  await browseScenarios(user);
   await user.click(await screen.findByRole('button',{name:/继续草稿/}));
   expect(await screen.findByLabelText('场景名称')).toHaveValue('ADP');
   expect(screen.getByLabelText('稳定键')).toBeDisabled();
@@ -432,7 +494,7 @@ it('keeps invalid YAML on the original ontology and moves the validated entry on
     return response([]);
   });
   render(panel());
-  await user.click(screen.getByRole('tab',{name:'业务场景'}));
+  await browseScenarios(user);
   await user.click(await screen.findByRole('button',{name:'新建场景'}));
   const select=await screen.findByLabelText('所属本体');
   await user.selectOptions(select,ontologyPath);
@@ -462,7 +524,7 @@ it('requires a real ontology before creating a scenario', async () => {
     return response([]);
   });
   render(panel());
-  await user.click(screen.getByRole('tab',{name:'业务场景'}));
+  await browseScenarios(user);
   await user.click(await screen.findByRole('button',{name:'新建场景'}));
   expect(await screen.findByText(/请先选择真实本体/)).toBeVisible();
   expect(screen.queryByRole('button',{name:'保存场景草稿'})).toBeNull();

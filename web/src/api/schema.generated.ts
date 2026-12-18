@@ -15996,6 +15996,7 @@ export interface operations {
                 preview?: boolean;
                 release_id?: string | null;
                 scope?: "bundle" | "ontology" | "semantic" | "mapping";
+                active_only?: boolean;
                 expected_sha256?: string | null;
             };
             header?: never;

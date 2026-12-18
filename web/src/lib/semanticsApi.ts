@@ -223,8 +223,9 @@ export function previewOssie(projectId: string, signal: AbortSignal, scope: Ossi
   return apiRequest<OssieReport>(`${ossiePath(projectId)}?${params}`, { signal, cache: 'no-store' });
 }
 
-export function downloadOssie(projectId: string, releaseId: string, signal: AbortSignal, scope: OssieScope, digest: string) {
+export function downloadOssie(projectId: string, releaseId: string, signal: AbortSignal, scope: OssieScope, digest: string, options?: { activeOnly: boolean }) {
   const params = new URLSearchParams({ release_id: releaseId, scope, expected_sha256: digest });
+  if (options?.activeOnly) params.set('active_only', 'true');
   return requestZip(`${ossiePath(projectId)}?${params}`, signal, digest);
 }
 

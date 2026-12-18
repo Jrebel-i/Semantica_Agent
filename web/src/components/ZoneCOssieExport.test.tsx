@@ -34,11 +34,15 @@ it('offers Ossie export only for warehouse projects and disables it after archiv
     code: 'OK', data: { items: { items: [] }, folders: [] },
   }));
   const { rerender } = render(panel());
-  await screen.findByTestId('tab-zone-c-concepts');
+  const user = userEvent.setup();
+  await screen.findByTestId('tab-zone-c-ontology');
+  await user.click(screen.getByLabelText('更多操作'));
   expect(screen.getByRole('button', { name: '导出 Ossie' })).toBeEnabled();
   rerender(panel({ status: 'archived' }));
+  await user.click(screen.getByLabelText('更多操作'));
   expect(screen.getByRole('button', { name: '导出 Ossie' })).toBeDisabled();
   rerender(panel({ type: 'knowledge_only' }));
+  await user.click(screen.getByLabelText('更多操作'));
   expect(screen.queryByRole('button', { name: '导出 Ossie' })).toBeNull();
 });
 
@@ -51,6 +55,7 @@ async function openExport(reply: (url: string, init: RequestInit) => Response | 
     return Response.json({ code: 'OK', data: { items: { items: [] }, folders: [] } });
   });
   const { rerender } = render(panel());
+  await user.click(screen.getByLabelText('更多操作'));
   await user.click(screen.getByRole('button', { name: '导出 Ossie' }));
   return { user, rerender };
 }
@@ -103,10 +108,28 @@ it('previews the released scope and conversion losses, then downloads exactly th
     expect(dialog).toHaveTextContent(value);
   }
   expect(requests).toEqual([`GET ${endpoint}?preview=true&scope=bundle`]);
+  expect(dialog).toHaveTextContent('不含 C 区知识专题正文');
+  expect(dialog).toHaveTextContent('依赖范围');
   await user.click(download);
-  expect(requests[1]).toBe(`GET ${endpoint}?release_id=${report.release_id}&scope=bundle&expected_sha256=${bundle.digest}`);
+  expect(requests[1]).toBe(`GET ${endpoint}?release_id=${report.release_id}&scope=bundle&expected_sha256=${bundle.digest}&active_only=true`);
   await screen.findByRole('button', { name: '导出 Ossie' });
   expect(downloads).toEqual([`ossie-proj_dw-${report.release_id}-bundle.zip`]);
+});
+
+it('rejects R1 when R2 becomes active between preview and ZIP and refreshes on retry', async () => {
+  const downloads=interceptDownloads();
+  const urls:string[]=[];
+  const {user}=await openExport(url=>{
+    urls.push(url);
+    if (url.includes('preview=true')) return urls.length===1 ? preview() : preview(empty);
+    return Response.json({code:'RELEASE_CHANGED',message:'生效版本已变更'},{status:409});
+  });
+  await user.click(await screen.findByRole('button',{name:'下载 ZIP'}));
+  expect(await screen.findByRole('alert')).toHaveTextContent('请刷新并重新预览');
+  expect(Object.fromEntries(new URL(urls[1],location.origin).searchParams)).toMatchObject({release_id:report.release_id,active_only:'true'});
+  expect(downloads).toEqual([]);
+  await user.click(screen.getByText('重试'));
+  expect(await screen.findByText(empty.report.release_id)).toBeVisible();
 });
 
 it('labels an empty release as report only and requires a new preview after a release change', async () => {
@@ -142,7 +165,7 @@ it('pins the requested history and shows every mapping and metric loss before do
     expect(dialog).toHaveTextContent(issue.reason);
   }
   await user.click(download);
-  expect(urls[2]).toBe(`${endpoint}?release_id=${id}&scope=mapping&expected_sha256=${mapping.digest}`);
+  expect(urls[2]).toBe(`${endpoint}?release_id=${id}&scope=mapping&expected_sha256=${mapping.digest}&active_only=true`);
   expect(downloads).toEqual([`ossie-proj_dw-${id}-mapping.zip`]);
 });
 

@@ -1,4 +1,7 @@
 /// <reference types="vite/client" />
+import { fileFolder } from './semanticBrowser';
+import { checkPending, type Baselines } from './pendingMetrics';
+import { RevisionConflict } from './RevisionConflict';
 import { useUnsavedChanges } from './UnsavedChanges';
 import { useEffect, useRef, useState } from 'react';
 import { RequestGenerationGuard } from '../lib/apiClient';
@@ -57,11 +60,13 @@ export function PublishedModels({ projectId, onUnauthorized }: Props) {
     setOther(null);
     const res = await readPublishedModels(projectId, release.trim(), signal);
     if (!guard.isCurrent(generation)) return;
+    if (res.ok && release.trim() && res.data?.release_id !== release.trim()) return setMessage('返回的发布号不匹配');
     if (res.ok && compare.trim()) {
       const previous = await readPublishedModels(projectId, compare.trim(), signal);
       if (!guard.isCurrent(generation)) return;
       if (previous.kind === 'unauthorized') onUnauthorized?.(previous);
       if (!previous.ok) return setMessage(previous.message);
+      if (previous.data?.release_id !== compare.trim()) return setMessage('对比发布号不匹配');
       setOther(previous.data);
     }
     if (!guard.isCurrent(generation)) return;
@@ -101,7 +106,7 @@ export function PublishedModels({ projectId, onUnauthorized }: Props) {
       {result && (
         <>
           <p className="break-all font-mono text-xs">
-            {result.release_id} · {result.commit_sha}
+            已发布证据 · release_id {result.release_id} · {result.commit_sha}
           </p>
           <div className="grid gap-3 md:grid-cols-2">
             <EvidenceList catalog={result} />
@@ -227,6 +232,8 @@ function ScopePreview({ preview }: { preview: BatchPreview }) {
 }
 
 export function NativeEditor({
+  pending,
+  initialFolder,
   topicOnly,
   projectId,
   detail,
@@ -234,8 +241,10 @@ export function NativeEditor({
   close,
   onUnauthorized,
 }: Props & {
+  pending?: ZoneCEntityDetail;
+  initialFolder?: 'semantic_models' | 'mappings';
   topicOnly?: boolean;
-  detail: ZoneCEntityDetail | null;
+  detail: (Pick<ZoneCEntityDetail,'file_path'|'source_file_yaml'|'display_name'|'commit_sha'> & {structured_doc: Record<string,unknown>}) | null;
   knowledgeOnly: boolean;
   close: () => void;
 }) {
@@ -249,7 +258,9 @@ export function NativeEditor({
             yaml_content: detail.source_file_yaml,
           },
         ]
-      : topicOnly ? [{file_path:'knowledge/air/adp_flow.md',operation:'create',yaml_content:'# '}] : sample.slice(0, knowledgeOnly ? 1 : 3),
+      : topicOnly ? [{file_path:'knowledge/air/adp_flow.md',operation:'create',yaml_content:'# '}]
+      : knowledgeOnly ? [sample[0]]
+      : initialFolder ? sample.filter(f=>fileFolder(f.file_path)===initialFolder) : sample,
   );
   const [form, setForm] = useState(false);
   const [preview, setPreview] = useState<BatchPreview | null>(null);
@@ -259,7 +270,14 @@ export function NativeEditor({
   const [extraPath, setExtraPath] = useState('');
   const [baseline, setBaseline] = useState(files);
   const filesChanged = files !== baseline && JSON.stringify(files) !== JSON.stringify(baseline);
-  useUnsavedChanges(!sent && (!!extraPath || filesChanged));
+  const dirty = !sent && (!!extraPath || filesChanged);
+  useUnsavedChanges(dirty);
+  const [bases,setBases] = useState<Baselines>(() => detail ? {[detail.file_path]:{
+    commit_sha:detail.commit_sha, yaml_content:detail.source_file_yaml, structured_doc:detail.structured_doc,
+  }} : {});
+  const [conflict,setConflict] = useState<BatchPreview>();
+  const promotions = preview ? checkPending(bases,preview,pending).promotions : undefined;
+  const inapplicable = (path:string) => knowledgeOnly && !['ontology','knowledge'].includes(fileFolder(path) ?? '');
   const isMovedTopic = !!detail?.file_path.endsWith('.md') && files.some((f) => f.operation === 'delete' && f.file_path === detail.file_path);
   function moveTopic() {
     if (!detail || !detail.file_path.endsWith('.md') || isMovedTopic) return;
@@ -275,6 +293,7 @@ export function NativeEditor({
   async function attachExistingFile() {
     const target = extraPath.trim();
     if (!target) return;
+    if (inapplicable(target)) return setMessage('纯知识项目仅允许本体和知识专题');
     if (files.some((f) => f.file_path === target)) {
       setMessage('该文件已在当前批次中');
       return;
@@ -282,20 +301,37 @@ export function NativeEditor({
     const { generation, signal } = guard.next();
     setBusy(true);
     setMessage('');
-    const res = await fetchZoneCFiles(projectId, { path: target }, signal);
+    const res = await fetchZoneCFiles(projectId, { folder: fileFolder(target) ?? undefined, path: target }, signal);
     if (!guard.isCurrent(generation)) return;
     setBusy(false);
     if (res.kind === 'unauthorized') onUnauthorized?.(res);
     const content = res.data?.selected_file?.yaml_content;
-    if (!res.ok || typeof content !== 'string') {
+    const selected = res.data?.selected_file;
+    if (!res.ok || selected?.file_path !== target || (selected.project_id && selected.project_id!==projectId) || !selected.commit_sha || typeof content !== 'string') {
       setMessage(res.message || '未找到目标文件');
       return;
     }
     setPreview(null);
     setExtraPath('');
+    setBases({...bases,[target]:selected});
+    setConflict(undefined);
     setFiles([...files, { file_path: target, operation: 'update', yaml_content: content }]);
   }
+  function removeFile(index:number) {
+    const file=files[index];
+    if (!window.confirm(`从本次草稿移除 ${file.file_path} 并放弃该文件的修改？`)) return;
+    setFiles(files.filter((_,i)=>i!==index));
+    if (file.operation==='update') {
+      const next={...bases};
+      delete next[file.file_path];
+      setBases(next);
+    }
+    setPreview(null);
+    setConflict(undefined);
+    setMessage('');
+  }
   function update(i: number, patch: Partial<BatchChange>) {
+    setConflict(undefined);
     setFiles(files.map((f, j) => (i === j ? { ...f, ...patch } : f)));
     setPreview(null);
     setMessage('');
@@ -317,6 +353,8 @@ export function NativeEditor({
     reader.readAsText(file);
   }
   async function validate(next = form) {
+    if (files.some(f=>inapplicable(f.file_path))) return setMessage('纯知识项目仅允许本体和知识专题');
+    setConflict(undefined);
     const { generation, signal } = guard.next();
     setBusy(true);
     setMessage('');
@@ -326,22 +364,31 @@ export function NativeEditor({
     setBusy(false);
     if (res.kind === 'unauthorized') onUnauthorized?.(res);
     const data = res.data;
-    if (!res.ok || !data) return setMessage(res.message);
-    if (!data.valid)
-      return setMessage(
-        data.issues?.map((i) => [i.file_path, i.path, i.message].join(' · ')).join('\n') || '校验失败',
-      );
-    if (detail && data.base_commits?.[detail.file_path] !== detail.commit_sha)
-      return setMessage('文件已更新，当前输入已保留。请重新加载并核对差异。');
+    if (!res.ok || !data) {
+      if (res.httpStatus===409) setConflict({valid:false, manifest_sha256:'', manifest_version:'v1'});
+      return setMessage(res.message);
+    }
+    const paths=Object.keys(bases);
+    const changed=paths.filter(path=>Object.hasOwn(data.base_commits ?? {},path) && data.base_commits?.[path]!==bases[path].commit_sha);
+    const issues=data.valid ? '' : data.issues?.map(i=>[i.file_path,i.path,i.message].join(' · ')).join('\n') || '校验失败';
+    if (changed.length || paths.some(path=>!Object.hasOwn(data.base_commits ?? {},path))) {
+      setConflict(data);
+      return setMessage(`${changed.length ? '基准冲突 · '+changed.join('、') : '需核对基准版本'}。当前输入已保留。\n${issues}`);
+    }
+    if (!data.valid) return setMessage(issues);
+    const preservation=checkPending(bases,data,pending);
+    if (preservation.error) return setMessage(preservation.error);
     if (next !== form) {
       const summaries = data.files_summary ?? [];
       if (
         !files.every((file) =>
+          file.operation==='delete' || file.file_path.endsWith('.md') ||
           summaries.some((f) => f.file_path === file.file_path && f.structured_doc && f.normalized_yaml),
         )
       )
         return setMessage('缺少完整文档，无法切换编辑模式。');
-      const converted = files.map(({ file_path, operation }) => {
+      const converted = files.map(({ file_path, operation },i) => {
+        if (operation==='delete' || file_path.endsWith('.md')) return files[i];
         const f = summaries.find((item) => item.file_path === file_path)!;
         return {
           file_path,
@@ -372,13 +419,17 @@ export function NativeEditor({
       signal,
     );
     if (!guard.isCurrent(generation)) return;
-    setBusy(false);
     if (res.kind === 'unauthorized') onUnauthorized?.(res);
     if (!res.ok || !res.data) {
       setPreview(null);
-      setMessage(res.message);
+      if (res.httpStatus===409) {
+        setConflict({...preview,files_summary:[]});
+        setMessage('基准冲突，当前输入已保留。请核对最新差异。');
+      } else setMessage(res.message);
+      setBusy(false);
       return;
     }
+    setBusy(false);
     setSent(true);
     setMessage('草稿已送审 · ' + res.data.proposal_id + ' · 尚未发布');
   }
@@ -390,17 +441,30 @@ export function NativeEditor({
       description={
         detail
           ? '修改完整源文件，核对差异后再送审。'
-          : '已载入示例，可粘贴 YAML 替换。请核对三段表名和物理列。'
+          : topicOnly ? '填写专题路径、一级标题和正文段落。'
+          : '已载入示例。可移除不需要的文件，替换路径和定义后预览完整候选树。'
       }
       onClose={() => {
-        if (!busy) close();
+        if (!busy && (!dirty || window.confirm('放弃未保存的草稿修改？'))) close();
       }}
     >
       <div className="space-y-3">
+        {pending && <section className="space-y-1 rounded-lg bg-[var(--tint)] p-3 text-sm">
+          <p>待绑定指标 · {pending.display_name} · {pending.entity_ref}</p>
+          <p>业务公式 · {String(pending.structured_payload.business_formula)}</p>
+          {!knowledgeOnly && <p>补齐绑定时，添加语义模型文件，沿用原指标标识和业务依赖，并从本体的 pending_metrics 移除该条目。保留原场景引用。</p>}
+        </section>}
+        {promotions?.map(({ref,formula,metric,references})=><section key={ref} className="space-y-2 rounded-lg bg-[var(--rail)] p-3">
+          <p>已按原标识核对候选树引用 · {ref}</p>
+          <p>原业务公式 · {formula}</p>
+          <p>保留引用 · {references.join('、') || '本批无直接引用'}</p>
+          <p>候选正式指标 · 请人工核对计算口径</p>
+          <pre className="overflow-auto text-xs">{JSON.stringify(metric,null,2)}</pre>
+        </section>)}
         <div className="flex flex-wrap gap-2">
           <button
             className={control}
-            disabled={busy || sent || form || files.some(f => f.file_path.endsWith('.md'))}
+            disabled={busy || sent || form || files.every(f => f.file_path.endsWith('.md'))}
             onClick={() => void validate(true)}
           >
             表单
@@ -412,6 +476,10 @@ export function NativeEditor({
           >
             YAML
           </button>
+          {!form && sample.map((item,i)=> knowledgeOnly && i>0 ? null : <button key={item.file_path} className={control}
+            disabled={busy || sent} onClick={()=>{setPreview(null);setFiles([...files,item]);}}>
+            添加{['本体','语义','映射'][i]}文件
+          </button>)}
           {!form && <button className={control} disabled={busy || sent} onClick={()=>{
             setPreview(null);
             setFiles([...files,{file_path:'knowledge/air/adp_flow.md',operation:'create',yaml_content:'# '}]);
@@ -453,13 +521,16 @@ export function NativeEditor({
                 <input
                   className={input}
                   aria-label={'文件路径 ' + (i + 1)}
-                  readOnly={(!!detail && i===0) || form || file.operation === 'delete'}
+                  readOnly={form || file.operation !== 'create'}
                   value={file.file_path}
                   onChange={(e) => update(i, { file_path: e.target.value })}
                 />
                 <span className="shrink-0 font-mono text-xs text-[var(--muted)]">
                   {file.operation}
                 </span>
+                {!form && files.length>1 && (!detail || i>(isMovedTopic ? 1 : 0)) && (
+                  <button type="button" className={control+' shrink-0'} aria-label={`移除文件 ${i+1}`} onClick={()=>removeFile(i)}>移除</button>
+                )}
               </div>
               {file.operation === 'delete' ? (
                 <p className="text-xs text-[var(--muted)]">将随本批原子删除旧路径</p>
@@ -481,7 +552,7 @@ export function NativeEditor({
                     </label>
                   )}
                   {file.file_path.endsWith('.md') && <TopicPreview text={file.yaml_content ?? ''} />}
-                  {form ? (
+                  {form && !file.file_path.endsWith('.md') ? (
                     <div className="grid gap-2 md:grid-cols-2">
                       <Fields
                         value={file.structured_doc}
@@ -503,8 +574,15 @@ export function NativeEditor({
             </section>
           ))}
         </fieldset>
-        {preview?.files_summary?.map((f) => (
-          <details key={f.file_path}>
+        {conflict && Object.keys(bases).length>0 && <RevisionConflict projectId={projectId} files={files} bases={bases}
+          onUnauthorized={onUnauthorized} autoRead={!conflict.valid} adopt={latest=>{
+            setBases(latest);
+            setConflict(undefined);
+            setPreview(null);
+            setMessage('已采用最新基准，人工输入保持不变，请重新预览校验。');
+          }}/>}
+        {(conflict ?? preview)?.files_summary?.map((f) => (
+          <details key={f.file_path} open={!!conflict || undefined}>
             <summary className="cursor-pointer break-all text-sm">核对差异 · {f.file_path}</summary>
             <pre className="overflow-auto text-xs">{f.diff_text}</pre>
           </details>

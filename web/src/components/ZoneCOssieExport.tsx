@@ -34,21 +34,21 @@ export function ZoneCOssieExport({ disabled, projectId, onUnauthorized }: Export
     if (kind === 'unauthorized') onUnauthorized?.({ code, message, requestId });
     setState(kind === 'forbidden' || kind === 'unauthorized'
       ? { kind, code, requestId }
-      : { kind: 'error', code, message, requestId, onRetry: preview });
+      : { kind: 'error', code, message, requestId, onRetry: () => void preview() });
   }
 
-  async function preview() {
+  async function preview(requested = release.trim()) {
     const { signal, generation } = guard.next();
     setState({ kind: 'loading', label: '正在核对发布文件与权限…' });
-    const result = await previewOssie(projectId, signal, scope, release.trim());
+    const result = await previewOssie(projectId, signal, scope, requested);
     if (!guard.isCurrent(generation)) return;
     if (!result.ok) return fail(result);
     const { data: report, archiveSha256: digest } = result;
-    if (report?.project_id !== projectId || !report.release_id || (release.trim() && report.release_id !== release.trim()) ||
+    if (report?.project_id !== projectId || !report.release_id || (requested && report.release_id !== requested) ||
         report.export_scope !== scope || !digest || !/^[a-f0-9]{64}$/.test(digest) ||
         !Array.isArray(report.scope) || !Array.isArray(report.issues) || !Array.isArray(report.unattached_topics) ||
         !Array.isArray(report.files) || report.compatible !== (report.files.length > 0)) {
-      setState({ kind: 'error', message: '预览与当前项目或发布版本不匹配', onRetry: preview });
+      setState({ kind: 'error', message: '预览与当前项目或发布版本不匹配', onRetry: () => void preview() });
       return;
     }
     setState({ kind: 'ready', report, digest });
@@ -57,11 +57,19 @@ export function ZoneCOssieExport({ disabled, projectId, onUnauthorized }: Export
   async function download({ report, digest }: Preview) {
     const { signal, generation } = guard.next();
     setState({ kind: 'loading', label: '正在下载归档…' });
-    const result = await downloadOssie(projectId, report.release_id, signal, report.export_scope, digest);
+    // The server compares the pinned release with the active pointer inside the ZIP request.
+    const result = await downloadOssie(projectId, report.release_id, signal, report.export_scope, digest, {
+      activeOnly: true,
+    });
     if (!guard.isCurrent(generation)) return;
     if (result.kind === 'unauthorized' || result.kind === 'forbidden') return fail(result);
+    if (result.httpStatus === 409 && result.code === 'RELEASE_CHANGED') {
+      setRelease('');
+      setState({ kind: 'error', message: '生效发布已变更，请刷新并重新预览当前发布', onRetry: () => preview('') });
+      return;
+    }
     if (result.code === 'INVALID_RESPONSE') {
-      setState({ kind: 'error', message: '下载文件与预览不一致，请重新预览', onRetry: preview });
+      setState({ kind: 'error', message: '下载文件与预览不一致，请重新预览', onRetry: () => void preview() });
       return;
     }
     if (!result.ok || !result.data) return fail(result);
@@ -80,12 +88,12 @@ export function ZoneCOssieExport({ disabled, projectId, onUnauthorized }: Export
 
   return (
     <>
-      <button type="button" disabled={disabled} onClick={preview}
+      <button type="button" disabled={disabled} onClick={() => void preview()}
         className="rounded-[9px] border border-[var(--line)] px-3 py-1.5 text-[13px] font-medium hover:bg-[var(--hover)] disabled:opacity-50">
         导出 Ossie
       </button>
       <AccessibleModal open={!!state} onClose={close} title="导出 Ossie" maxWidthClass="max-w-2xl"
-        description="按当前权限核对已发布模型。ZIP 包含校验报告，不含专题正文、来源证据和待审草稿。">
+        description="仅导出指定的当前生效发布。ZIP 包含校验报告，不含 C 区知识专题正文、来源证据和待审草稿。">
         <form className="mb-4 flex flex-wrap items-end gap-2 text-[13px]" onSubmit={event => { event.preventDefault(); void preview(); }}>
           <label className="min-w-0 grow">导出范围
             <select className={control} value={scope} onChange={event => { edit(); setScope(event.target.value as OssieScope); }}>
@@ -108,7 +116,8 @@ export function ZoneCOssieExport({ disabled, projectId, onUnauthorized }: Export
 function Report({ report, download }: { report: OssieReport; download: () => void }) {
   return (
     <div className="space-y-4 break-words text-[13px]">
-      <p>{report.scope_description}</p>
+      <p>依赖范围 · {report.scope_description}</p>
+      <p>映射依赖所引用的本体和语义模型。请对照文件清单和转换损失核查可移植范围。</p>
       <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1.5 [&_dt]:text-[var(--muted)] [&_dd]:break-all">
         <dt>项目</dt><dd>{report.project_id}</dd>
         <dt>固定发布</dt><dd>{report.release_id}</dd>

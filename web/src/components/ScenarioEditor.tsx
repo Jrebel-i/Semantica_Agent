@@ -6,13 +6,14 @@ import {
 import { useUnsavedChanges } from './UnsavedChanges';
 import { RevisionPreview } from './ScenarioReview';
 import { AccessibleModal } from './AccessibleModal';
-import { button, field, entries, withEntries, ScenarioForm, type Entry, type Manifest } from './ScenarioForm';
+import { button, field, entries, sameScenarioContext, withEntries, ScenarioForm, type Entry, type Manifest } from './ScenarioForm';
 
 type Props = {
   projectId: string;
   selection: ScenarioSelection;
   commit: string;
-  snapshot: string;
+  snapshot?: string;
+  ownerPath?: string;
   onSaved: () => void;
   onClose: () => void;
   onMetric?: (ref:string) => void;
@@ -53,7 +54,9 @@ export function ScenarioEditor(props: Props) {
         setError(res.message || '场景加载失败');
         return;
       }
-      if (reload === selection && !reload.proposal_id && (loaded.base_commit !== commit || loaded.a_snapshot_ref !== snapshot)) {
+      if (reload === selection && !reload.proposal_id && ((commit && loaded.base_commit !== commit) ||
+          (snapshot && loaded.a_snapshot_ref !== snapshot) || (props.ownerPath && loaded.file_path!==props.ownerPath) ||
+          (selection.scenario_ref && loaded.scenario_ref!==selection.scenario_ref))) {
         setError('目录基准已变化，请刷新页面后重新打开');
         return;
       }
@@ -69,7 +72,7 @@ export function ScenarioEditor(props: Props) {
       setMessage('');
     });
     return () => controller.abort();
-  },[projectId,commit,snapshot,reload,selection,onUnauthorized]);
+  },[projectId,commit,snapshot,reload,selection,onUnauthorized,props.ownerPath]);
 
   useEffect(() => {
     if (!dirty) return;
@@ -128,8 +131,7 @@ export function ScenarioEditor(props: Props) {
       return;
     }
     const next = parsed.structured_doc as Manifest;
-    if (!entries(next).length || (locked && !entries(next).some(s => s.ref === data.scenario_ref)) ||
-      (!locked && entries(next).length !== scenarios.length)) {
+    if (!sameScenarioContext(doc,next,index) || (locked && entries(next)[index]?.ref !== data.scenario_ref)) {
       setError('scenarios · 请保留原场景稳定键，每次仅编辑一个场景');
       return;
     }
@@ -160,7 +162,7 @@ export function ScenarioEditor(props: Props) {
     if (deleting && !confirmed && !window.confirm('提交删除场景申请？未保存修改将丢弃，引用的指标、概念和文档会保留。')) return;
     const controller = active.current;
     let ref = data.scenario_ref || entry.ref;
-    if (!deleting && source && !locked) {
+    if (!deleting && source && !confirmed) {
       const parsed = await convert();
       if (!parsed || controller?.signal.aborted) return;
       setSource(true);
@@ -181,7 +183,7 @@ export function ScenarioEditor(props: Props) {
       setBusy(false);
       if (checked.kind === 'unauthorized') onUnauthorized?.(checked);
       if (checked.httpStatus === 409 || (checked.ok && checked.data?.base_c_commit !== data.base_commit)) {
-        setConflict({base_commit:checked.data?.base_c_commit});
+        setConflict({base_commit:checked.data?.base_c_commit, yaml_content:checked.data?.files_summary?.find(f=>f.file_path===path)?.diff_text});
         return setError('基准已变化，请重载最新修订并复核输入');
       }
       if (!checked.ok || !checked.data) return setError(checked.message);

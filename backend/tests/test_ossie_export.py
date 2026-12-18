@@ -191,7 +191,17 @@ def test_history_membership_topics_and_source_withdrawal(warehouse, sources):
     assert first["metrics"] == 4
     commit(client, propose(client, [topic(BODY.replace("ADP", "新版"), "update")], bind([a])))
     assert exported(client)[0] == first
+    preview = client.get(URL, params={"preview": True, "release_id": old, "active_only": True})
+    active_zip = {
+        "release_id": old,
+        "expected_sha256": preview.headers["X-Archive-SHA256"],
+        "active_only": True,
+    }
+    assert client.get(URL, params=active_zip).is_success
     latest = build_release(client)
+    rejected = client.get(URL, params=active_zip)
+    assert rejected.status_code == 409 and rejected.json()["code"] == "RELEASE_CHANGED"
+    assert client.get(URL, params={"release_id": latest, "active_only": True}).is_success
     assert (
         latest != old and exported(client)[0]["unattached_topics"][0]["display_name"] == "新版 流程"
     )

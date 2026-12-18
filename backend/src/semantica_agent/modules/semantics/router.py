@@ -489,6 +489,7 @@ def export_ossie(
     preview: bool = False,
     release_id: Annotated[str | None, Query(min_length=1, max_length=64)] = None,
     scope: ossie.Scope = "bundle",
+    active_only: bool = False,
     expected_sha256: Annotated[str | None, Query(pattern="^[0-9a-f]{64}$")] = None,
 ):
     """Preview or download a verified current or historical native release."""
@@ -502,7 +503,7 @@ def export_ossie(
         project_id,
         user_id=actor.user.user_id,
         expected=release_id,
-        catalog=True,
+        catalog=not active_only,
     )
     report, content = ossie.export(state.engine, state.settings, view, scope)
     digest = sha256(content).hexdigest()

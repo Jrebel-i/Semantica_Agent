@@ -36,6 +36,15 @@ function Order<T>({ items, index, label, change }: {
   </div>;
 }
 
+// A scenario editor owns exactly one array element, even when given a whole YAML file.
+export function sameScenarioContext(before: Manifest, after: Manifest, index: number) {
+  const withoutEntry = (doc: Manifest) => withEntries(doc, entries(doc).filter((_, i) => i !== index));
+  const canonical = (doc: Manifest) => JSON.stringify(withoutEntry(doc), (_,value) =>
+    value && typeof value==='object' && !Array.isArray(value)
+      ? Object.fromEntries(Object.entries(value).sort(([a],[b]) => a.localeCompare(b))) : value);
+  return index >= 0 && entries(after).length===entries(before).length && canonical(before)===canonical(after);
+}
+
 function References({ label, choices, selected, change, onMetric }: {
   label: string; choices: Choice[]; selected: string[]; change: (refs:string[]) => void;
   onMetric?: (ref:string) => void;

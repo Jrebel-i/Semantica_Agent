@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   fetchScenarios, type ScenarioCatalog, type ScenarioDetail, type ScenarioTarget,
 } from '../lib/semanticsApi';
+import { groupPaths } from './semanticBrowser';
 import { ScenarioEditor } from './ScenarioEditor';
 import type { ScenarioSelection, ZoneCDraftSummary } from '../lib/semanticsApi';
 import { AccessibleModal } from './AccessibleModal';
@@ -16,6 +17,7 @@ type Props = {
   commit?: string;
   snapshot?: string;
   target?: string;
+  scenarioRef?: string;
   onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
 };
 const button = 'rounded-lg border border-[var(--line)] bg-[var(--sheet)] px-3 py-2 text-[var(--accent)] hover:bg-[var(--tint)] disabled:opacity-40';
@@ -89,7 +91,7 @@ function remember(element: HTMLElement, id: string) {
 
 export function ScenarioPanel(props: Props) {
   const {projectId, commit, snapshot, target} = props;
-  const key = JSON.stringify([projectId, commit, snapshot, target]);
+  const key = JSON.stringify([projectId, commit, snapshot, target, props.scenarioRef]);
   return <PinnedScenarios key={key} {...props} />;
 }
 
@@ -97,7 +99,7 @@ function PinnedScenarios(props: Props) {
   const { projectId, warehouse, target, onUnauthorized } = props;
   const [editing, setEditing] = useState<ScenarioSelection>();
   const [input,setInput] = useState('');
-  const [query,setQuery] = useState<{search:string; page:number; detail?:string}>({search:'',page:1});
+  const [query,setQuery] = useState<{search:string; page:number; detail?:string}>({search:'',page:1,detail:props.scenarioRef});
   const [catalog,setCatalog] = useState<ScenarioCatalog>();
   const [failure,setFailure] = useState('');
   const [row,setRow] = useState<ScenarioDetail>();
@@ -125,16 +127,18 @@ function PinnedScenarios(props: Props) {
       if (request.signal.aborted) return;
       if (res.kind === 'unauthorized') onUnauthorized?.(res);
       const data = res.data;
-      if (res.kind === 'forbidden' || res.kind === 'unauthorized') setFailure('无权浏览业务场景');
-      else if (res.httpStatus === 404) setFailure('指定版本不可用');
+      const suffix = res.requestId ? ` (request_id: ${res.requestId})` : '';
+      if (res.kind === 'forbidden' || res.kind === 'unauthorized') setFailure('无权浏览业务场景' + suffix);
+      else if (res.httpStatus === 404) setFailure('指定版本不可用' + suffix);
       else if (!res.ok || !data || data.project_id !== projectId || !Array.isArray(data.items?.items) ||
         (fixed.commit_sha && data.commit_sha !== fixed.commit_sha) ||
-        (fixed.a_snapshot_ref && data.a_snapshot_ref !== fixed.a_snapshot_ref)) setFailure('业务场景加载失败');
+        (fixed.a_snapshot_ref && data.a_snapshot_ref !== fixed.a_snapshot_ref)) setFailure('业务场景加载失败' + suffix);
       else if (query.detail) {
         const detail = data.items.items.find(item => item.ref === query.detail);
-        if (!detail) setFailure('指定版本不可用');
+        if (!detail) setFailure('指定版本不可用' + suffix);
         else {
-          setCatalog(previous => previous && {...data,items:previous.items});
+          pin.current={commit_sha:data.commit_sha,a_snapshot_ref:data.a_snapshot_ref};
+          setCatalog(previous => previous ? {...data,items:previous.items} : data);
           setRow(detail);
         }
       } else {
@@ -158,7 +162,10 @@ function PinnedScenarios(props: Props) {
       {row && <button type="button" className={button} onClick={() => {
         returning.current=true;
         if (asset) setAsset(undefined);
-        else setRow(undefined);
+        else {
+          if (!history.current.length && props.scenarioRef) setQuery({search:'',page:1});
+          setRow(undefined);
+        }
       }}>{asset ? '返回场景' : '返回列表'}</button>}
       <span className={subtle}>{catalog.is_head ? '当前提交' : '历史提交'} · C {commit_sha} · A {a_snapshot_ref}</span>
       <span className="rounded-lg bg-[var(--tint)] px-2 py-1 text-xs text-[var(--accent)]">
@@ -167,7 +174,7 @@ function PinnedScenarios(props: Props) {
     </div>
     {!target && !asset && catalog.is_head && !props.archived && props.onSaved && (
       <div className="flex flex-wrap items-center gap-2">
-        <button type="button" className={button} onClick={() => setEditing(row ? {scenario_ref: row.ref} : {})}>
+        <button type="button" className={button} data-location="edit-scenario" onClick={() => setEditing(row ? {scenario_ref: row.ref} : {})}>
           {row ? '编辑场景' : '新建场景'}
         </button>
         {props.drafts?.filter(d => d.layer === 'scenario' && d.status === 'pending_review').map(d => (
@@ -193,6 +200,7 @@ function PinnedScenarios(props: Props) {
       history.current.push(remember(scope.current!,id));
       setAsset(destination);
     }}/> : <>
+      <h3 className={heading}>场景搜索 · 全项目</h3>
       <form className="flex flex-wrap gap-2" onSubmit={event => {
         event.preventDefault(); setQuery({search:input.trim(),page:1});
       }}>
@@ -202,8 +210,10 @@ function PinnedScenarios(props: Props) {
         <button className={button}>搜索</button>
       </form>
       {!items.total && <p className={card}>{query.search ? '未找到匹配的业务场景' : target ? '该版本暂无所属场景' : '当前版本暂无业务场景'}</p>}
-      <div className="grid gap-3 md:grid-cols-2">
-        {items.items.map(item => <button key={item.ref} type="button" data-location={item.ref}
+      {groupPaths(items.items).map(([path,hits]) => <section key={path} className="space-y-2">
+        <h4 className="font-mono text-xs">{path}</h4>
+        <div className="grid gap-3 md:grid-cols-2">
+        {hits.map(item => <button key={item.ref} type="button" data-location={item.ref}
           aria-pressed={item.ref===selected} className={card+' text-left hover:border-[var(--accent)] aria-pressed:border-[var(--accent)]'}
           onClick={() => {
             history.current.push(remember(scope.current!,item.ref));
@@ -214,7 +224,8 @@ function PinnedScenarios(props: Props) {
           <span className="block">{item.description}</span>
           <span className={subtle+' block'}>专题 {item.knowledge_refs?.length ?? 0} · 指标 {item.metric_count} · 概念 {item.concepts.length}{item.unavailable && ' · 引用待核对'}</span>
         </button>)}
-      </div>
+        </div>
+      </section>)}
       {items.total_pages>1 && <nav className="flex flex-wrap items-center justify-center gap-3" aria-label="场景翻页">
         <button type="button" className={button} disabled={items.page===1} onClick={()=>setQuery({search:query.search,page:items.page-1})}>上一页</button>
         <span>第 {items.page} 页 · 共 {items.total} 项</span>
