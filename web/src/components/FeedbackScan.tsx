@@ -96,7 +96,7 @@ export function FeedbackScan({project,channel,canScan,onDenied,onUnauthorized,on
   }
 
   return <section className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--rail)] p-3">
-    {sql?<p>仅静态分析已脱敏的历史 SQL，不会执行 SQL。常量必须另有独立证据，成稿仍需审校。</p>:<p>仅扫描本人已完成的澄清、纠错，以及本项目已审定并转交的工单。排除评测、附件、凭据和结果行。澄清偏好仅作线索，成稿仍需审校。</p>}
+    {sql?<p>仅静态分析获准且已脱敏的历史 SQL，不会执行 SQL。常量必须另有独立证据，成稿仍需审校。</p>:<p>仅扫描本人已完成的澄清、纠错，以及本项目已审定并转交的工单。排除评测、附件、凭据和结果行。澄清偏好仅作线索，成稿仍需审校。</p>}
     {project.status==='active' && (canScan?<form onSubmit={e=>{e.preventDefault();void scan(e.currentTarget);}}>
       <fieldset disabled={busy} className="min-w-0 space-y-3">
         <div className="grid gap-3 md:grid-cols-3" onChange={()=>setAuthorized(false)}>

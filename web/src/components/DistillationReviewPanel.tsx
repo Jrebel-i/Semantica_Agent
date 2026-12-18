@@ -2,9 +2,9 @@ import { useUnsavedChanges } from './UnsavedChanges';
 import { EvidenceChanges, PublishedRevision } from './EvidenceRelease';
 import {AlignmentReview} from './AlignmentReview';
 import {ReviewRegenerate} from './ReviewRegenerate';
-import {ReviewWorkspace,ReviewChoice,useReview,field,type Draft} from './ReviewBatch';
+import {ReviewWorkspace,ReviewChoice,missingApprovalPermission,useReview,field,type Draft} from './ReviewBatch';
 import {FeedbackPanel} from './FeedbackPanel';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -73,6 +73,7 @@ function toErrorState(res: ApiResult<unknown>): ErrorBannerState {
 interface DistillationReviewPanelProps {
   project: ProjectItem;
   subView: string | null;
+  platformAdmin?: boolean;
   canRetryFeedback?: boolean;
   canAlign?: boolean;
   onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
@@ -81,11 +82,11 @@ interface DistillationReviewPanelProps {
 const SOURCE_LABELS: Record<string, string> = {
   migration: '知识迁移',
   manual: '手工变更',
-  b_zone_alignment: 'B 区对齐',
-  conversation: '对话沉淀',
+  b_zone_alignment: 'B-C 对齐',
+  conversation: '自主演化',
   coldstart: '冷启动',
-  correction: '纠偏',
-  gaps: '缺口',
+  correction: '用户纠错',
+  gaps: '知识缺口',
 };
 
 const STATUS_LABELS: Record<string, string> = {
@@ -123,6 +124,7 @@ function Channel(props:DistillationReviewPanelProps){
 function ProposalReviewPanel({
   fixedId,
   canRetryFeedback,
+  platformAdmin,
   canAlign,
   onDenied,
   project,
@@ -163,6 +165,7 @@ function ProposalReviewPanel({
       returning.current=false;
     }
   },[mobileShowDetail]);
+  const tabGroup = useId();
   const [activeTab, setActiveTab] = useState<ReviewTabKey>('overview');
   const [detail, setDetail] = useState<DistillationProposalDetail | null>(null);
   const [inspectedRevision, setInspectedRevision] = useState<DistillationRevisionDetail | null>(null);
@@ -187,7 +190,7 @@ function ProposalReviewPanel({
   const [clarificationDraft, setClarificationDraft] = useState<Record<string, string>>({});
 
   const [createOpen, setCreateOpen] = useState<boolean>(false);
-  const [newSource, setNewSource] = useState<'manual' | 'b_zone_alignment' | 'unassigned'>('manual');
+  const [newSource, setNewSource] = useState<'manual' | 'b_zone_alignment' | 'unassigned'>(canAlign ? 'manual' : 'b_zone_alignment');
   const [pendingMetric,setPendingMetric]=useState({ref:'',display_name:'',business_formula:'',pending_reason:'',dependencies:'',evidence:''});
   const [newTitle, setNewTitle] = useState<string>('');
   const [newSummary, setNewSummary] = useState<string>('');
@@ -419,7 +422,8 @@ function ProposalReviewPanel({
   };
 
   const submitPatchDraft = async (includeFileEdits: boolean, joint?:BatchChange[], digest?:string) => {
-    if (!detail) return;
+    if (!detail || !canAlign && (detail.impact_summary?.evidence_only || topicBindings.length || joint ||
+      (includeFileEdits && detail.source==='manual'))) return;
     setSubmitting(true);
     setActionError(null);
     setActionNotice(null);
@@ -487,8 +491,9 @@ function ProposalReviewPanel({
   };
 
   const handleDecide = async (action: 'approve' | 'reject') => {
-    if (!detail) return;
+    if (!detail || (action==='reject' && !reviewComment.trim())) return;
     if (action === 'approve') {
+      if (missingApprovalPermission(detail,!!canAlign)) return;
       const gate = detectBlockingGate(detail);
       if (gate.blocked) {
         setActionError({
@@ -526,7 +531,9 @@ function ProposalReviewPanel({
     setReviewComment('');
     setActionNotice(
       action === 'approve'
-        ? `已在 rev ${res.data.current_revision} 记录批准（不直接写入 Zone C 仓库）。`
+        ? res.data.commit_status==='evidence_only'
+          ? '仅证据修订已批准，沿用原 Git 提交。请核对构建与发布进度。'
+          : `已批准修订 ${res.data.current_revision}，待提交至 Git。`
         : `已在 rev ${res.data.current_revision} 记录驳回并保留全部证据与差异。`,
     );
     await loadQueue(res.data.proposal_id);
@@ -568,7 +575,7 @@ function ProposalReviewPanel({
     setActionNotice(
       res.data.idempotent_replay
         ? `命中幂等提交记录：Git commit ${res.data.commit_sha ?? ''}`
-        : `已原子提交至 Git (${res.data.commit_sha ?? ''})，并登记 S07 构建任务 ${res.data.build_job_id ?? ''}。`,
+        : `已原子提交至 Git (${res.data.commit_sha ?? ''})。${res.data.build_job_id ? '已登记构建任务 '+res.data.build_job_id : '构建状态待核对。'}`,
     );
     await loadQueue(detail.proposal_id);
   };
@@ -603,7 +610,7 @@ function ProposalReviewPanel({
       setDetail(latest.data);
     }
     setActionNotice(
-      `已完成 Git 核验补记 (${res.data.commit_sha ?? ''})，等待 S07 构建发布。`,
+      `已完成 Git 核验补记 (${res.data.commit_sha ?? ''})，等待构建发布。`,
     );
     await loadQueue(detail.proposal_id);
   };
@@ -616,13 +623,18 @@ function ProposalReviewPanel({
     const {signal}=patchGuardRef.current.next();
     const res = await reopenDistillationItem(project.project_id, detail.proposal_id, {
       expected_revision: detail.current_revision,
-      comment: reviewComment.trim() || '重开审校',
+      comment: reviewComment.trim() || (detail.status==='rejected'?'重新提交审校':'重开审校'),
     },signal);
     if(signal.aborted) return;
     setSubmitting(false);
     if (!res.ok || !res.data) {
       if ([401,403].includes(res.httpStatus)) return denyReview(res);
       setActionError(toErrorState(res));
+      return;
+    }
+    if(res.data.project_id!==project.project_id || res.data.proposal_id!==detail.proposal_id ||
+      res.data.source!==detail.source || res.data.current_revision!==detail.current_revision+1 || res.data.status!=='pending_review') {
+      setActionError({kind:'error',code:'REVISION_CONFLICT',message:'返回的修订与预期不符，请刷新核对。',requestId:null});
       return;
     }
     setDetail(res.data);
@@ -633,6 +645,7 @@ function ProposalReviewPanel({
   };
 
   const handleCreateProposal = async () => {
+    if (!canAlign && newSource!=='b_zone_alignment') return;
     setSubmitting(true);
     setActionError(null);
     const fieldPairs =
@@ -701,12 +714,14 @@ function ProposalReviewPanel({
   },[detail,selectedId,older,dirty,drafts,editedYamls,formBuffers,conflictsDraft,pendingDraft,
     rationaleDraft,summaryNote,clarificationDraft,reviewComment,editMode]);
   useUnsavedChanges(dirty || !!reviewComment || [...drafts.keys()].some(id => id !== selectedId));
-  const assetsRequired=detail?.alignment_generated && !canAlign;
+  const assetsRequired=detail ? missingApprovalPermission(detail,!!canAlign) : '';
   const scopedDetail = detail?.project_id === project.project_id ? detail : null;
   const scopedInspected =
     inspectedRevision?.project_id === project.project_id ? inspectedRevision : null;
   const activeView = scopedInspected ?? scopedDetail;
   const isHistoricalView = scopedInspected !== null;
+  const evidenceOnly = !!activeView?.impact_summary?.evidence_only || (!scopedInspected && scopedDetail?.commit_status==='evidence_only');
+  const restrictedDraft = !canAlign && (detail?.source==='manual' || evidenceOnly);
   const hasTopic = activeView?.files.some(f=>f.layer==='knowledge');
   const topicRows = (activeView?.impact_summary?.topic_evidence ?? []) as TopicRow[];
 
@@ -725,14 +740,14 @@ function ProposalReviewPanel({
             </h2>
           </div>
           <p className="mt-1 text-[12px] text-[var(--muted)]">
-            S11 审校按修订冻结整份清单、A/B/C 基线与证据锚点；存在阻塞项时禁止批准，批准不直接写入 Git。
+            每份修订分别保存文件、基准和证据。请先解决阻塞项，再批准并提交。构建发布后才生效。
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            disabled={project.status!=='active'}
+            disabled={project.status!=='active' || (!canAlign && project.type==='knowledge_only')}
             data-testid="btn-open-new-proposal"
             onClick={() => setCreateOpen(true)}
             className="inline-flex items-center gap-1.5 rounded-[9px] bg-[var(--primary)] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)]"
@@ -763,15 +778,9 @@ function ProposalReviewPanel({
             className="rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2 py-1 text-[12px]"
           >
             <option value="">全部渠道</option>
-            <option value="migration">知识迁移</option>
-            <option value="manual">手工变更 (manual)</option>
-            {project.type !== 'knowledge_only' && (
-              <option value="b_zone_alignment">B 区对齐 (b_zone_alignment)</option>
-            )}
-            <option value="conversation">对话沉淀</option>
-            <option value="coldstart">冷启动</option>
-            <option value="correction">纠偏</option>
-            <option value="gaps">缺口</option>
+            {Object.entries(SOURCE_LABELS).map(([value,label]) =>
+              project.type==='knowledge_only' && (value==='b_zone_alignment' || value==='coldstart') ? null :
+                <option key={value} value={value}>{label}</option>)}
           </select>
         </label>
 
@@ -865,7 +874,7 @@ function ProposalReviewPanel({
                     </div>
                     <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--muted)]">
                       <span className="rounded bg-[var(--rail)] px-1.5 py-0.5 font-mono">
-                        {SOURCE_LABELS[item.source] ?? item.source}
+                        {SOURCE_LABELS[item.source] ?? '未知来源'}
                       </span>
                       <span className="font-mono">rev {item.current_revision}</span>
                       <span>{item.file_count} 文件{selected.has(item.proposal_id) && " · 已选"}</span>
@@ -967,7 +976,7 @@ function ProposalReviewPanel({
                     <h3 className="text-[15px] font-semibold">{detail.title}</h3>
                     <p className="mt-1 text-[12px] text-[var(--muted)]">
                       ID: <span className="font-mono">{detail.proposal_id}</span> · 渠道：
-                      <span className="font-mono">{detail.source}</span> · 修订：
+                      <span>{SOURCE_LABELS[detail.source] ?? '未知来源'}</span> · 修订：
                       <span data-testid="detail-current-revision" className="font-mono font-semibold">
                         rev {detail.current_revision}
                       </span>{' '}
@@ -992,7 +1001,7 @@ function ProposalReviewPanel({
                   </div>
                   <div><h4 className="font-semibold">C 区修订差异</h4>
                     {activeView.files.map(f=><div key={f.file_path}>{f.file_path}
-                      <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all">{f.diff_text}</pre>
+                      {!evidenceOnly && <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all">{f.diff_text}</pre>}
                     </div>)}
                   </div>
                 </div>}
@@ -1001,7 +1010,7 @@ function ProposalReviewPanel({
                   onDenied={denyReview} refresh={()=>void loadDetail(detail.proposal_id)} />}
                 <EvidenceChanges impact={activeView.impact_summary ?? {}} />
                 {!isHistoricalView && <ScenarioDelivery detail={detail} refresh={()=>void loadDetail(detail.proposal_id)} />}
-                {!isHistoricalView && canAlign && detail.status==='approved' && detail.source!=='manual' &&
+                {!isHistoricalView && canAlign && detail.status==='approved' && (detail.source!=='manual' || evidenceOnly) &&
                   <PublishedRevision key={[detail.project_id,detail.proposal_id,detail.current_revision,detail.delivery?.current_release].join('/')}
                     projectId={detail.project_id} proposal={detail.proposal_id} revision={detail.current_revision}/>}
                 {!isHistoricalView && detail.status!=='pending_review' && dirty && <p role="status">存在未保存修改，请核对后再重开。</p>}
@@ -1016,15 +1025,16 @@ function ProposalReviewPanel({
                 </div>}
                 {selected.get(detail.proposal_id)?.error && <button className={field} disabled={submitting}
                   onClick={()=>void loadDetail(detail.proposal_id)}>核对最新修订</button>}
-                {assetsRequired && <p>批准自动对齐提案还需要知识资产权限。</p>}
+                {assetsRequired && <p>{assetsRequired}</p>}
+                {restrictedDraft && <p>文件仅供核对。修改手工文件或仅证据修订需要知识资产权限。</p>}
                 {!isHistoricalView && project.status==='active' && !older &&
                   <ReviewChoice detail={detail} dirty={dirty || conflictStale} comment={reviewComment}/>}
                 {dirty && !older && !isHistoricalView && <button className={field} disabled={submitting}
                   onClick={()=>syncDraftBuffers(detail)}>撤销未保存修改</button>}
                 {!isHistoricalView && detail.status==='pending_review' && project.status==='active' &&
-                  <ReviewRegenerate key={detail.proposal_id+':'+detail.current_revision} detail={detail}
+                  <ReviewRegenerate platformAdmin={platformAdmin} key={detail.proposal_id+':'+detail.current_revision} detail={detail}
                     canGenerate={!!canRetryFeedback} canMigrate={!!canRetryFeedback && !!canAlign &&
-                      (detail.source!=='b_zone_alignment' || project.type==='warehouse')} blocked={dirty || !!older} busy={submitting}
+                      (detail.source!=='b_zone_alignment' || project.type==='warehouse')} blocked={restrictedDraft || dirty || !!older} busy={submitting}
                     onDenied={denyReview} onBusy={setSubmitting} onSave={row=>{
                       choose(row.proposal_id);
                       setDetail(row);
@@ -1036,8 +1046,8 @@ function ProposalReviewPanel({
                   <TopicReview key={[project.project_id,detail.proposal_id,activeView.evidence_sha256].join('/')}
                     project={project.project_id} proposal={detail.proposal_id} revision={scopedInspected?.revision ?? detail.current_revision}
                     files={activeView.files} rows={topicRows} bindings={topicBindings} change={setTopicBindings}
-                    disabled={isHistoricalView || submitting || detail.status!=='pending_review' || !!older || fileDirty} />
-                  {!!topicBindings.length && !isHistoricalView && <button className={field} disabled={submitting || fileDirty} onClick={()=>void submitPatchDraft(false)}>保存专题依据并重新审校</button>}
+                    disabled={!canAlign || project.status!=='active' || isHistoricalView || submitting || detail.status!=='pending_review' || !!older || fileDirty} />
+                  {canAlign && !!topicBindings.length && !isHistoricalView && <button className={field} disabled={submitting || fileDirty} onClick={()=>void submitPatchDraft(false)}>保存专题依据并重新审校</button>}
                   {!isHistoricalView && detail.status==='pending_review' && <label className="block text-sm"><input type="checkbox" checked={disclosed} disabled={dirty || submitting} onChange={e=>setDisclosed(e.target.checked)} /> 已核对标题、正文、示例、摘要和引用，确认可向项目知识读者披露。无法脱敏请驳回。</label>}
                 </>}
                 {activeTab==='evidence' && fileDirty && !isHistoricalView &&
@@ -1052,18 +1062,32 @@ function ProposalReviewPanel({
                   {(
                     [
                       ['overview', '概览'],
-                      ['files', `文件差异 (${activeView.files.length})`],
+                      ['files', evidenceOnly?'原文件（无变更）':`文件差异 (${activeView.files.length})`],
                       [
                         'evidence',
                         `证据${(detail.blocking_count ?? 0) > 0 ? ` (${detail.blocking_count} 阻塞)` : ''}`,
                       ],
                       ['impact', '影响范围'],
                     ] as Array<[ReviewTabKey, string]>
-                  ).map(([key, label]) => (
+                  ).map(([key, label], index, tabs) => (
                     <button
                       key={key}
                       type="button"
                       role="tab"
+                      id={`${tabGroup}-${key}`}
+                      aria-controls={`${tabGroup}-panel`}
+                      tabIndex={activeTab===key ? 0 : -1}
+                      onKeyDown={event=>{
+                        const last=tabs.length-1;
+                        const next=event.key==='Home'?0:event.key==='End'?last:
+                          event.key==='ArrowRight'?(index+1)%tabs.length:
+                          event.key==='ArrowLeft'?(index+last)%tabs.length:null;
+                        if(next===null) return;
+                        event.preventDefault();
+                        const target=tabs[next][0];
+                        setActiveTab(target);
+                        document.getElementById(`${tabGroup}-${target}`)?.focus();
+                      }}
                       aria-selected={activeTab === key}
                       data-testid={`tab-review-${key}`}
                       onClick={() => setActiveTab(key)}
@@ -1078,6 +1102,7 @@ function ProposalReviewPanel({
                   ))}
                 </div>
 
+                <div role="tabpanel" id={`${tabGroup}-panel`} aria-labelledby={`${tabGroup}-${activeTab}`} tabIndex={0}>
                 {activeTab === 'overview' ? (
                   <OverviewTab
                     detail={detail}
@@ -1100,6 +1125,7 @@ function ProposalReviewPanel({
                   <>
                   {fileDirty && !isHistoricalView && <p role="status">请保存或撤销文件修改后再切换 YAML 与表单。</p>}
                   <FilesDiffTab
+                    evidenceOnly={evidenceOnly}
                     files={activeView.files}
                     selectedFileIndex={selectedFileIndex}
                     onSelectFileIndex={setSelectedFileIndex}
@@ -1127,9 +1153,9 @@ function ProposalReviewPanel({
                     onSaveDraft={() => void submitPatchDraft(true)}
                     nextRevision={detail.current_revision + 1}
                     submitting={submitting}
-                    readOnly={isHistoricalView || !!older || project.status!=='active'}
+                    readOnly={restrictedDraft || evidenceOnly || isHistoricalView || !!older || project.status!=='active'}
                   />
-                  {!isHistoricalView && !older && project.status==='active' && detail.source==='manual' && editMode==='yaml' &&
+                  {canAlign && !evidenceOnly && !isHistoricalView && !older && project.status==='active' && detail.source==='manual' && editMode==='yaml' &&
                     <JointRevision key={detail.project_id+':'+detail.proposal_id+':'+detail.current_revision} detail={detail}
                       onDenied={denyReview} edits={editedYamls} busy={submitting} submit={(files,digest)=>void submitPatchDraft(true,files,digest)} />}
                   </>
@@ -1180,11 +1206,12 @@ function ProposalReviewPanel({
                     onSaveEvidenceRevision={() => void submitPatchDraft(fileDirty)}
                     nextRevision={detail.current_revision + 1}
                     submitting={submitting}
-                    readOnly={isHistoricalView || !!older || project.status!=='active'}
+                    readOnly={(evidenceOnly && !canAlign) || detail.commit_status==='evidence_only' || isHistoricalView || !!older || project.status!=='active'}
                   />
                 ) : (
                   <ImpactHistoryTab detail={detail} activeView={activeView} />
                 )}
+                </div>
 
                 {!isHistoricalView && project.status==='active' && detail.commit_status !== 'evidence_only' && (
                   <div className="space-y-2 border-t border-[var(--line)] pt-3">
@@ -1194,14 +1221,15 @@ function ProposalReviewPanel({
                         data-testid="distill-review-comment"
                         value={reviewComment}
                         onChange={(e) => setReviewComment(e.target.value)}
-                        placeholder={detail.source==='b_zone_alignment'?'审校意见（驳回对齐提案时必填）':'审校意见 / 驳回理由 / 重开说明'}
+                        aria-label="审校意见（驳回须填写理由）"
+                        placeholder="审校意见（驳回须填写理由）"
                         className="min-w-0 flex-1 rounded-lg border border-[var(--line)] bg-[var(--sheet)] px-2.5 py-1.5 text-[12px]"
                       />
                       {detail.status === 'pending_review' ? (
                         <>
                           <button
                             type="button"
-                            disabled={submitting || dirty || !!older || (hasTopic && (!disclosed || topicRows.some(r=>r.needs_rebind))) || assetsRequired || conflictStale || detail.synthesis_blocked || !detail.files.length}
+                            disabled={submitting || dirty || !!older || (hasTopic && (!disclosed || topicRows.some(r=>r.needs_rebind))) || !!assetsRequired || conflictStale || detectBlockingGate(detail).blocked || (!evidenceOnly && !detail.files.length)}
                             data-testid="btn-distill-approve"
                             onClick={() => void handleDecide('approve')}
                             className="inline-flex items-center gap-1 rounded-[9px] bg-[var(--primary)] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-50"
@@ -1212,7 +1240,7 @@ function ProposalReviewPanel({
                           <button
                             type="button"
                             disabled={submitting || dirty || !!older || conflictStale ||
-                              (detail.source==='b_zone_alignment' && !reviewComment.trim())}
+                              !reviewComment.trim()}
                             data-testid="btn-distill-reject"
                             onClick={() => void handleDecide('reject')}
                             className="inline-flex items-center gap-1 rounded-[9px] border border-red-500/40 bg-red-500/10 px-3 py-1.5 text-[12px] font-medium text-red-700 hover:bg-red-500/20 disabled:opacity-50 dark:text-red-300"
@@ -1230,7 +1258,7 @@ function ProposalReviewPanel({
                           className="inline-flex items-center gap-1 rounded-[9px] border border-[var(--line)] bg-[var(--sheet)] px-3 py-1.5 text-[12px] font-medium hover:bg-[var(--hover)] disabled:opacity-50"
                         >
                           <RotateCcw className="h-3.5 w-3.5" />
-                          <span>重开为 rev {detail.current_revision + 1}</span>
+                          <span>{detail.status==='rejected'?'重新提交':'重开'}为 rev {detail.current_revision + 1}</span>
                         </button>
                       )}
                     </div>
@@ -1259,10 +1287,10 @@ function ProposalReviewPanel({
                 onChange={(e) => setNewSource(e.target.value as typeof newSource)}
                 className="mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1.5"
               >
-                {project.type==='warehouse' && <option value="unassigned">待归属本体</option>}
-                <option value="manual">manual</option>
+                {canAlign && project.type==='warehouse' && <option value="unassigned">待归属本体</option>}
+                {canAlign && <option value="manual">手工变更</option>}
                 {project.type !== 'knowledge_only' && (
-                  <option value="b_zone_alignment">b_zone_alignment</option>
+                  <option value="b_zone_alignment">B-C 对齐</option>
                 )}
               </select>
             </label>

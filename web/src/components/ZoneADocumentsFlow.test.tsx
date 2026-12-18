@@ -2,6 +2,7 @@ import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
+import { ZoneADocumentsPanel } from './ZoneADocumentsPanel';
 import { AUTH_TOKEN_STORAGE_KEY } from '../lib/apiClient';
 import type { ProjectItem } from '../lib/projectsApi';
 
@@ -55,6 +56,39 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
 
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it.each([true,false])('冻结请求迟到时按最新搜索刷新目录，清空搜索=%s',async clear=>{
+    const user=userEvent.setup();
+    const queries:string[]=[];
+    const project={project_id:'kb',name:'业务',status:'active',type:'knowledge_only'} as ProjectItem;
+    const doc={project_id:'kb',doc_id:'d',folder_path:'规则',filename:'订单.md',migration_status:'pending'};
+    const version={version_id:'v',version_number:1,content_sha256:'hash',migration_status:'pending'};
+    let finish!:(value:Response)=>void;
+    const ok=(data:unknown)=>jsonResponse({code:'OK',message:'ok',request_id:'r',data});
+    vi.stubGlobal('fetch',async(url:string)=>{
+      if(url.endsWith('/flags')) return new Promise<Response>(resolve=>{finish=resolve;});
+      if(url.includes('/tree?')){
+        const search=new URL(url,'https://local.test').searchParams.get('search') || '';
+        queries.push(search);
+        return ok({project_id:'kb',folders:[],items:search==='其他'?[]:[doc],status_counts:{all:1},total_pages:1});
+      }
+      return ok({...doc,active_version:version,versions:[version],sections:[],lines:[],mentions:[],verification_diffs:[]});
+    });
+    render(<ZoneADocumentsPanel project={project}/>);
+    const search=screen.getByTestId('zone-a-search-input');
+    if(clear) await user.type(search,'订单');
+    await user.click(await screen.findByTestId('open-doc-d'));
+    await user.click(await screen.findByTestId('btn-toggle-frozen'));
+    await user.click(screen.getByTestId('btn-mobile-back-to-list'));
+    if(clear) await user.click(screen.getByText('清空搜索'));
+    else await user.type(search,'其他');
+    const count=queries.length;
+    finish(ok({...doc,is_frozen:true}));
+    await waitFor(()=>expect(queries.length).toBeGreaterThan(count));
+    expect(queries.at(-1)).toBe(clear?'':'其他');
+    expect(search).toHaveValue(clear?'':'其他');
+    expect(!!screen.queryByTestId('open-doc-d')).toBe(clear);
   });
 
   it('expands search matches and restores folders on clear, uploads under selected folder, locates doc, and clears checkboxes on project switch', async () => {
@@ -201,7 +235,7 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
             baseItems.unshift({
               doc_id: 'doc_new',
               project_id: 'proj_kb',
-              folder_path: 'air/rules',
+              folder_path: 'air/empty',
               filename: 'new_guide.md',
               title: '新导入指南',
               file_format: 'markdown',
@@ -242,10 +276,11 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
                       {
                         path: 'air/rules',
                         name: 'rules',
-                        doc_count: uploadedDocCreated ? 2 : 1,
+                        doc_count: 1,
                         matching_count: filtered.filter((i) => i.folder_path === 'air/rules').length,
                         children: [],
                       },
+                      {path:'air/empty',name:'empty',doc_count:uploadedDocCreated?1:0,matching_count:0,children:[]},
                       {
                         path: 'air/archive',
                         name: 'archive',
@@ -287,6 +322,7 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
           );
         }
         if (url.includes('/api/v1/knowledge/proj_kb/zone-a/documents') && method === 'POST') {
+          expect((init?.body as FormData).get('folder_path')).toBe('air/empty');
           uploadedDocCreated = true;
           return Promise.resolve(
             jsonResponse({
@@ -295,14 +331,14 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
               request_id: 'req_upload_ok',
               data: {
                 project_id: 'proj_kb',
-                folder_path: 'air/rules',
+                folder_path: 'air/empty',
                 accepted_count: 1,
                 duplicate_count: 0,
                 failed_count: 1,
                 items: [
                   {
                     filename: 'new_guide.md',
-                    folder_path: 'air/rules',
+                    folder_path: 'air/empty',
                     outcome: 'accepted',
                     doc_id: 'doc_new',
                     version_id: 'ver_new_2',
@@ -315,7 +351,7 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
                   },
                   {
                     filename: 'scanned.pdf',
-                    folder_path: 'air/rules',
+                    folder_path: 'air/empty',
                     outcome: 'failed',
                     doc_id: null,
                     version_id: null,
@@ -346,7 +382,7 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
               data: {
                 doc_id: 'doc_new',
                 project_id: 'proj_kb',
-                folder_path: 'air/rules',
+                folder_path: 'air/empty',
                 filename: 'new_guide.md',
                 title: isV1 ? '新导入指南 v1' : '新导入指南 v2',
                 file_format: 'markdown',
@@ -409,7 +445,8 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
     await waitFor(() => {
       expect(screen.getByTestId('doc-row-doc_1')).toHaveTextContent('air/rules');
     });
-    expect(screen.getByTestId('doc-row-doc_2')).toHaveTextContent('air/archive');
+    expect(screen.getByRole('checkbox',{name:'勾选 air/rules/spec.md'})).toBeVisible();
+    expect(screen.getByRole('checkbox',{name:'勾选 air/archive/spec.md'})).toBeVisible();
 
     // Initially child folders under `air` are collapsed; searching expands them, clearing collapses again!
     expect(screen.queryByTestId('select-folder-air/rules')).not.toBeInTheDocument();
@@ -422,11 +459,20 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
       expect(screen.queryByTestId('select-folder-air/archive')).not.toBeInTheDocument();
     });
 
-    // 2. Expand `air`, select `air/rules`, open upload modal -> pre-fills `air/rules`.
+    // Search outside an empty directory, then restore it as the upload target.
     await user.click(screen.getByTestId('toggle-folder-air'));
-    await user.click(screen.getByTestId('select-folder-air/rules'));
+    await user.click(screen.getByTestId('select-folder-air/empty'));
     await user.click(screen.getByTestId('btn-open-upload-docs'));
-    expect(screen.getByTestId('input-upload-folder-path')).toHaveValue('air/rules');
+    expect(screen.getByTestId('input-upload-folder-path')).toHaveValue('air/empty');
+    await user.keyboard('{Escape}');
+    await user.type(screen.getByTestId('zone-a-search-input'),'归档');
+    await user.click(await screen.findByRole('checkbox',{name:'勾选 air/archive/spec.md'}));
+    await user.click(screen.getByRole('button',{name:'清空搜索'}));
+    expect(screen.getByTestId('select-folder-air/empty')).toHaveAttribute('aria-pressed','true');
+    expect(screen.getByTestId('zone-a-search-input')).toHaveFocus();
+    await user.click(screen.getByText('清空勾选'));
+    await user.click(screen.getByTestId('btn-open-upload-docs'));
+    expect(screen.getByTestId('input-upload-folder-path')).toHaveValue('air/empty');
 
     const mdFile = new File(['# Guide'], 'new_guide.md', { type: 'text/markdown' });
     const pdfFile = new File(['%PDF-1.4'], 'scanned.pdf', { type: 'application/pdf' });
@@ -468,6 +514,13 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
     expect(screen.queryByTestId('doc-line-1')).toBeNull();
     expect(new URLSearchParams(ranges.at(-1)).get('version_id')).toBe('ver_new_1');
 
+    await user.keyboard('{Escape}');
+    await user.click(screen.getByTestId('btn-mobile-back-to-list'));
+    const open = screen.getByTestId('open-doc-doc_new');
+    await user.click(open);
+    expect(screen.getByTestId('btn-mobile-back-to-list')).toHaveFocus();
+    await user.keyboard('{Enter}');
+    await waitFor(()=>expect(open).toHaveFocus());
     // 3. Check document box then switch project -> selection is cleared cleanly!
     await user.click(screen.getByTestId('checkbox-doc-doc_new'));
     expect(screen.getByTestId('zone-a-selected-bar')).toHaveTextContent('已勾选 1 篇');

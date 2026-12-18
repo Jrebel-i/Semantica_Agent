@@ -26,7 +26,8 @@ export function MigrationEvidence(props:Props){
   }
   useEffect(()=>{void load();},[page,status]);
   return <section className="space-y-3">
-    <label className="flex items-center gap-2">证据状态
+    {!!run.coverage.by_status.PENDING && <p>未读依据须逐条回看原文。阅读本身不会改变核验状态。适用的出处需继续核验，不适用时请逐条说明排除理由。</p>}
+    <label className="flex flex-wrap items-center gap-2">证据状态
       <select className={field} value={status} onChange={e=>{setStatus(e.target.value);setPage(1);}}>
         <option value="">全部出处</option>
         {Object.entries(states).map(([value,name])=><option key={value} value={value}>{name}（{run.coverage.by_status[value] ?? 0}）</option>)}
@@ -63,6 +64,7 @@ function Source({access,item,run,path,refresh}:Props & {item:Evidence}){
     const result=await send<Pick<Run,'version'|'synthesis_run_id'>>(path+'/evidence/'+encodeURIComponent(item.fingerprint)+'/exclude',{
       expected_version:run.version,reason:reason.trim(),idempotency_key:crypto.randomUUID(),
     });
+    if(result && result.synthesis_run_id!==run.synthesis_run_id) return setError('执行已变化，请刷新核对。');
     if(result) refresh();
   }
   const canExclude=item.required && run.phase==='blocked' && ['PENDING','VERIFIED','CONFLICTED','FAILED'].includes(item.status);

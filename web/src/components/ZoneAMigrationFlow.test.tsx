@@ -284,6 +284,8 @@ describe('ZoneAMigrationFlow', () => {
         const confirmCall = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
         vi.stubGlobal('confirm', confirmCall);
         const retry = await screen.findByRole('button', { name: /核对后重试/ });
+        expect(screen.getByText(/失败分片 1 片/)).toBeVisible();
+        expect(screen.getByText(/计划配置.*qwen-plus.*qwen-max.*实际调用 · 未知/)).toBeVisible();
         expect(screen.getByText(/第 2 片.*核验失败/)).toBeVisible();
         await user.click(retry);
         expect(confirmCall).toHaveBeenCalledWith(expect.stringContaining('request_2'));

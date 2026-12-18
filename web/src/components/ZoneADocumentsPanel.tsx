@@ -1,3 +1,5 @@
+import { ModelPolicy, ModelRecord } from './MigrationModels';
+import { migrationIssue } from './useMigration';
 import { KnowledgeMigration } from './KnowledgeMigration';
 import {
   ArrowLeft,
@@ -64,16 +66,24 @@ function collectMatchingFolderPaths(nodes: ZoneAFolderNode[]): Record<string, bo
 }
 
 interface ZoneADocumentsPanelProps {
+  platformAdmin?: boolean;
   canMigrate?: boolean;
   project: ProjectItem;
   onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
 }
 
 export function ZoneADocumentsPanel(props: ZoneADocumentsPanelProps) {
-  return <ProjectDocuments key={props.project.project_id} {...props} />;
+  return <DocumentAccess key={props.project.project_id} {...props} />;
 }
 
-function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocumentsPanelProps) {
+function DocumentAccess(props: ZoneADocumentsPanelProps) {
+  const [denied, setDenied] = useState(false);
+  const revoke = useCallback(() => setDenied(true), []);
+  if (denied) return <p role="alert">文档访问权限已变化，请重新核对项目授权。</p>;
+  return <ProjectDocuments {...props} revoke={revoke} />;
+}
+
+function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, revoke }: ZoneADocumentsPanelProps & { revoke: () => void }) {
   const projectId = project.project_id;
   const isArchived = project.status === 'archived';
 
@@ -84,7 +94,9 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
 
   const [expandedFolders, setExpandedFolders] = useState<Record<string, boolean>>({});
   const preSearchExpandedRef = useRef<Record<string, boolean> | null>(null);
-  const wasSearchingRef = useRef(false);
+  const searchOrigin = useRef<{folder:string;page:number;status:string;doc:string|null;version:string|null;section:string|null;tab:typeof readerTab;range:SourceRange|null} | null>(null);
+  const searchField = useRef<HTMLInputElement>(null);
+  const opener = useRef<HTMLButtonElement | null>(null);
 
   const [treeData, setTreeData] = useState<ZoneATreeData | null>(null);
   const [treeLoading, setTreeLoading] = useState(true);
@@ -95,7 +107,8 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
     isForbidden: boolean;
   } | null>(null);
 
-  const [selectedDocIds, setSelectedDocIds] = useState<string[]>([]);
+  const [documentPaths, setDocumentPaths] = useState<Record<string,string>>({});
+  const selectedDocIds = Object.keys(documentPaths);
   const [activeDocId, setActiveDocId] = useState<string | null>(null);
   const [selectedVersionId, setSelectedVersionId] = useState<string | null>(null);
   const [selectedSectionId, setSelectedSectionId] = useState<string | null>(null);
@@ -152,18 +165,20 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
     (line?.querySelector('mark') ?? line)?.scrollIntoView?.({ block: 'nearest' });
   }, [docDetail?.lines, readerTab]);
 
+  const [treeRevision,setTreeRevision] = useState(0);
+  const refreshTree = () => setTreeRevision(n => n + 1);
   const loadTree = useCallback(
-    async (opts?: { overrideFolder?: string; overridePage?: number }) => {
+    async () => {
       const { generation, signal } = treeGuardRef.current.next();
       setTreeLoading(true);
       setTreeError(null);
       const res = await fetchZoneATree(
         projectId,
         {
-          folderPath: opts?.overrideFolder ?? selectedFolder,
+          folderPath: selectedFolder,
           status: statusFilter,
           search: searchInput,
-          page: opts?.overridePage ?? page,
+          page,
           pageSize: 6,
         },
         signal,
@@ -172,11 +187,12 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
         return;
       }
       setTreeLoading(false);
+      if (res.kind === 'forbidden' || res.kind === 'unauthorized') revoke();
       if (res.kind === 'unauthorized') {
         onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
         return;
       }
-      if (res.ok && res.data && Array.isArray(res.data.folders)) {
+      if (res.ok && res.data && Array.isArray(res.data.folders) && res.data.project_id === projectId) {
         setTreeData(res.data);
         if (searchInput.trim()) {
           const hitExpanded = collectMatchingFolderPaths(res.data.folders);
@@ -193,25 +209,34 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
         });
       }
     },
-    [onUnauthorized, page, projectId, searchInput, selectedFolder, statusFilter],
+    [onUnauthorized, page, projectId, revoke, searchInput, selectedFolder, statusFilter],
   );
 
   useEffect(() => {
     void loadTree();
-  }, [loadTree]);
+  }, [loadTree, treeRevision]);
 
   const handleSearchChange = (value: string) => {
     const trimmed = value.trim();
-    if (trimmed && !wasSearchingRef.current) {
-      // Snapshot pre-search folder expansion state before auto-expanding matches.
-      preSearchExpandedRef.current = { ...expandedFolders };
-      wasSearchingRef.current = true;
-    } else if (!trimmed && wasSearchingRef.current) {
-      wasSearchingRef.current = false;
+    const origin = searchOrigin.current;
+    if (trimmed && !origin) {
+      preSearchExpandedRef.current = expandedFolders;
+      searchOrigin.current = {folder:selectedFolder,page,status:statusFilter,doc:activeDocId,version:selectedVersionId,
+        section:selectedSectionId,tab:readerTab,range:jumpRange};
+      setSelectedFolder('');
+    } else if (!trimmed && origin) {
+      searchOrigin.current = null;
+      setSelectedFolder(origin.folder);
+      setStatusFilter(origin.status);
+      setActiveDocId(origin.doc);
+      setSelectedVersionId(origin.version);
+      setSelectedSectionId(origin.section);
+      setReaderTab(origin.tab);
+      setJumpRange(origin.range);
       setExpandedFolders(preSearchExpandedRef.current ?? {});
       preSearchExpandedRef.current = null;
     }
-    setPage(1);
+    setPage(!trimmed && origin ? origin.page : 1);
     setSearchInput(value);
   };
 
@@ -231,6 +256,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
         return;
       }
       setDocLoading(false);
+      if (res.kind === 'forbidden' || res.kind === 'unauthorized') revoke();
       if (res.kind === 'unauthorized') {
         onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
         return;
@@ -259,7 +285,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
         requestId: res.requestId,
       });
     },
-    [jumpRange, onUnauthorized, projectId],
+    [jumpRange, onUnauthorized, projectId, revoke],
   );
 
   useEffect(() => {
@@ -267,6 +293,8 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
     setTaskActionPending(false);
     setTaskActionError(null);
     if (!activeDocId) {
+      detailGuardRef.current.abort();
+      setDocLoading(false);
       setDocDetail(null);
       setDocError(null);
       return;
@@ -295,6 +323,13 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
     setReaderTab('original');
   };
 
+  // A completed write can affect the active list even after its reader has changed.
+  const currentAction = (generation: number, succeeded: boolean) => {
+    const current = actionGuardRef.current.isCurrent(generation);
+    if (succeeded && !current) refreshTree();
+    return current;
+  };
+
   const handleToggleFlag = async (field: 'is_deprecated' | 'is_frozen') => {
     if (!docDetail || isArchived) return;
     const { generation } = actionGuardRef.current.next();
@@ -304,20 +339,26 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
     const res = await updateZoneADocumentFlags(projectId, docDetail.doc_id, {
       [field]: nextVal,
     });
-    if (!actionGuardRef.current.isCurrent(generation)) return;
+    if (!currentAction(generation, res.ok)) return;
     setTaskActionPending(false);
     if (res.kind === 'unauthorized') {
       onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
       return;
     }
+    if (res.kind === 'forbidden') return revoke();
     if (!res.ok) {
-      setTaskActionError(`${res.code}: ${res.message}`);
+      setTaskActionError('状态更新失败，请刷新后重试。');
       return;
     }
-    await Promise.all([
-      loadTree(),
-      loadDocDetail(docDetail.doc_id, docDetail.active_version.version_id, selectedSectionId),
-    ]);
+    if (field === 'is_deprecated' && nextVal) {
+      setDocumentPaths(prev => {
+        const next = {...prev};
+        delete next[docDetail.doc_id];
+        return next;
+      });
+    }
+    refreshTree();
+    await loadDocDetail(docDetail.doc_id, docDetail.active_version.version_id, selectedSectionId);
   };
 
   const task = docDetail?.latest_task;
@@ -349,7 +390,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
         const result = await fetchZoneAMigrationTasks(projectId, { docId: task.doc_id, page }, signal);
         if (!guard.isCurrent(generation)) return;
         if (result.kind === 'unauthorized' || result.kind === 'forbidden') {
-          setDocDetail(null);
+          revoke();
           setDocError({ code: result.code, message: result.message, requestId: result.requestId });
           if (result.kind === 'unauthorized') onUnauthorized?.(result);
           return;
@@ -377,7 +418,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
       window.clearTimeout(timer);
       guard.abort();
     };
-  }, [task, staged, restaging, taskActionPending, projectId, loadDocDetail, selectedSectionId, onUnauthorized]);
+  }, [task, staged, restaging, taskActionPending, projectId, loadDocDetail, selectedSectionId, onUnauthorized, revoke]);
 
   const handleMigration = async (operation: 'run' | 'confirm') => {
     if (!docDetail || !task || isArchived || taskActionPending) return;
@@ -389,19 +430,18 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
     const res = operation === 'run'
       ? await runZoneAMigrationTask(projectId, task.task_id)
       : await confirmZoneAImport(projectId, task.task_id, manifest!);
-    if (!actionGuardRef.current.isCurrent(generation)) return;
+    if (!currentAction(generation, res.ok)) return;
     setTaskActionPending(false);
     if (res.kind === 'unauthorized') {
       onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
       return;
     }
+    if (res.kind === 'forbidden') return revoke();
     if (!res.ok) {
-      setTaskActionError(`${res.code}: ${res.message}`);
+      setTaskActionError(migrationIssue(res.code) || '单篇核验或导入失败，请核对原文版本与任务进度。');
     }
-    await Promise.all([
-      loadTree(),
-      loadDocDetail(docDetail.doc_id, docDetail.active_version.version_id, selectedSectionId),
-    ]);
+    refreshTree();
+    await loadDocDetail(docDetail.doc_id, docDetail.active_version.version_id, selectedSectionId);
   };
 
   const handleRetryMigration = async () => {
@@ -415,7 +455,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
     const retryRes = await retryZoneAMigrationTask(
       projectId, docDetail.latest_task.task_id, docDetail.latest_task.outstanding_call_id ?? undefined,
     );
-    if (!actionGuardRef.current.isCurrent(generation)) return;
+    if (!currentAction(generation, retryRes.ok)) return;
     if (retryRes.kind === 'unauthorized') {
       setTaskActionPending(false);
       onUnauthorized?.({
@@ -425,27 +465,29 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
       });
       return;
     }
+    if (retryRes.kind === 'forbidden') return revoke();
     if (!retryRes.ok || !retryRes.data) {
       setTaskActionPending(false);
-      setTaskActionError(`${retryRes.code}: ${retryRes.message}`);
+      setTaskActionError(migrationIssue(retryRes.code) || '无法重试，请刷新核对版本与任务状态。');
       return;
     }
     const runRes = await runZoneAMigrationTask(projectId, retryRes.data.task_id);
-    if (!actionGuardRef.current.isCurrent(generation)) return;
+    if (!currentAction(generation, runRes.ok)) return;
     setTaskActionPending(false);
+    if (runRes.kind === 'unauthorized') onUnauthorized?.(runRes);
+    if (runRes.kind === 'unauthorized' || runRes.kind === 'forbidden') return revoke();
     if (!runRes.ok) {
-      setTaskActionError(`${runRes.code}: ${runRes.message}`);
+      setTaskActionError(migrationIssue(runRes.code) || '核验失败，请核对分片进度。');
     }
-    await Promise.all([
-      loadTree(),
-      loadDocDetail(docDetail.doc_id, docDetail.active_version.version_id, selectedSectionId),
-    ]);
+    refreshTree();
+    await loadDocDetail(docDetail.doc_id, docDetail.active_version.version_id, selectedSectionId);
   };
 
   const handleMobileBackToList = () => {
     setMobileReading(false);
     requestAnimationFrame(() => {
       if (listContainerRef.current) {
+        opener.current?.focus({preventScroll:true});
         listContainerRef.current.scrollTop = savedScrollTopRef.current;
       }
     });
@@ -461,6 +503,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
     setFolderModalError(null);
     const res = await createZoneAFolder(projectId, newFolderInput);
     setFolderSubmitting(false);
+    if (res.kind === 'forbidden') return revoke();
     if (res.kind === 'unauthorized') {
       setFolderModalOpen(false);
       onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
@@ -478,7 +521,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
     setSelectedFolder(createdPath);
     setPage(1);
     setExpandedFolders((prev) => ({ ...prev, [createdPath]: true }));
-    await loadTree({ overrideFolder: createdPath, overridePage: 1 });
+    refreshTree();
   };
 
   const handleUploadSubmit = async (e: FormEvent) => {
@@ -491,6 +534,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
     setUploadError(null);
     const res = await uploadZoneADocuments(projectId, pickedFiles, uploadFolderInput);
     setUploadSubmitting(false);
+    if (res.kind === 'forbidden') return revoke();
     if (res.kind === 'unauthorized') {
       setUploadModalOpen(false);
       onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
@@ -508,12 +552,14 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
     if (res.data.folder_path) {
       setExpandedFolders((prev) => ({ ...prev, [res.data!.folder_path]: true }));
     }
-    await loadTree({ overrideFolder: res.data.folder_path, overridePage: 1 });
+    refreshTree();
 
     const firstDoc = res.data.items.find(
       (item) => (item.outcome === 'accepted' || item.outcome === 'duplicate') && item.doc_id,
     );
     if (firstDoc?.doc_id) {
+      opener.current = null;
+      setMobileReading(true);
       setActiveDocId(firstDoc.doc_id);
       setSelectedVersionId(firstDoc.version_id ?? null);
       setJumpRange(null);
@@ -561,6 +607,8 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
 
               <button
                 type="button"
+                aria-pressed={isSelected}
+                aria-label={node.path}
                 data-testid={`select-folder-${node.path}`}
                 onClick={() => {
                   setSelectedFolder(node.path);
@@ -592,7 +640,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
   const totalPages = treeData?.total_pages ?? 0;
 
   return (
-    <div data-testid="zone-a-documents-panel" className="space-y-4">
+    <div data-testid="zone-a-documents-panel" className="min-w-0 space-y-4 [overflow-wrap:anywhere]">
       {/* Top Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-4">
         <div>
@@ -607,8 +655,8 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
 
         <div className="flex flex-wrap items-center gap-2">
           {canMigrate && project.status === 'active' && (
-            <KnowledgeMigration projectId={projectId} documents={selectedDocIds} folder={selectedFolder}
-              onUnauthorized={onUnauthorized} />
+            <KnowledgeMigration platformAdmin={platformAdmin} documentPaths={documentPaths} projectId={projectId} documents={selectedDocIds} folder={selectedFolder}
+              onAccessLost={revoke} onUnauthorized={onUnauthorized} />
           )}
           <button
             type="button"
@@ -656,16 +704,19 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
             <div className="relative">
               <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-[var(--muted)]" />
               <input
+                ref={searchField}
                 type="search"
                 aria-label="搜索文档或目录"
                 data-testid="zone-a-search-input"
                 value={searchInput}
+                onKeyDown={e=>{if(e.key==='Escape' && searchInput){e.preventDefault();handleSearchChange('');}}}
                 onChange={(e) => handleSearchChange(e.target.value)}
                 placeholder="搜索标题、文件名、目录或正文…"
                 className="w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] py-1.5 pl-9 pr-3 text-[13px]"
               />
             </div>
 
+            {searchInput && <button type="button" className="text-xs underline" onClick={()=>{handleSearchChange('');searchField.current?.focus();}}>清空搜索</button>}
             <div className="flex flex-wrap gap-1">
               {STATUS_FILTERS.map((st) => {
                 const active = statusFilter === st.id;
@@ -738,7 +789,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
                 <span>已勾选 {selectedDocIds.length} 篇文档</span>
                 <button
                   type="button"
-                  onClick={() => setSelectedDocIds([])}
+                  onClick={() => setDocumentPaths({})}
                   className="underline hover:text-[var(--accent)]"
                 >
                   清空勾选
@@ -769,6 +820,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
             ) : (
               <div className="divide-y divide-[var(--line)]">
                 {items.map((item) => {
+                  const path = item.folder_path ? `${item.folder_path}/${item.filename}` : item.filename;
                   const checked = selectedDocIds.includes(item.doc_id);
                   const isActive = activeDocId === item.doc_id;
                   return (
@@ -781,27 +833,29 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
                     >
                       <input
                         type="checkbox"
-                        aria-label={`勾选 ${item.filename}`}
+                        aria-label={`勾选 ${path}`}
+                        disabled={item.is_deprecated && !checked}
                         data-testid={`checkbox-doc-${item.doc_id}`}
                         checked={checked}
                         onChange={() =>
-                          setSelectedDocIds((prev) =>
-                            prev.includes(item.doc_id)
-                              ? prev.filter((id) => id !== item.doc_id)
-                              : [...prev, item.doc_id],
-                          )
+                          setDocumentPaths(prev => {
+                            const next = {...prev};
+                            if (checked) delete next[item.doc_id];
+                            else next[item.doc_id] = path;
+                            return next;
+                          })
                         }
                         className="mt-1"
                       />
                       <button
                         type="button"
                         data-testid={`open-doc-${item.doc_id}`}
-                        onClick={() => handleOpenDocument(item.doc_id)}
+                        onClick={event => {opener.current=event.currentTarget;handleOpenDocument(item.doc_id);}}
                         className="min-w-0 flex-1 text-left"
                       >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="truncate text-[13px] font-semibold text-[var(--ink)]">
-                            {item.filename}
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-[13px] font-semibold text-[var(--ink)]">
+                            {path}
                           </span>
                           <div className="flex shrink-0 items-center gap-1">
                             {item.is_deprecated && (
@@ -809,7 +863,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
                                 data-testid={`badge-deprecated-${item.doc_id}`}
                                 className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-200"
                               >
-                                已废弃
+                                已废弃，不能选作迁移目标
                               </span>
                             )}
                             <span
@@ -821,7 +875,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
                           </div>
                         </div>
                         <div className="mt-0.5 truncate font-mono text-[11px] text-[var(--muted)]">
-                          目录：{item.folder_path || '根目录'} · {item.file_format}
+                          {item.is_frozen ? '已冻结' : '未冻结'} · {item.file_format}
                         </div>
                       </button>
                     </div>
@@ -870,6 +924,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
               <div className="mb-3 border-b border-[var(--line)] pb-2.5 lg:hidden">
                 <button
                   type="button"
+                  autoFocus
                   data-testid="btn-mobile-back-to-list"
                   onClick={handleMobileBackToList}
                   className="inline-flex items-center gap-1.5 rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-[13px] font-medium"
@@ -970,6 +1025,10 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
                   data-testid="zone-a-migration-tasks"
                   className="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3 text-[12px]"
                 >
+                  <h3 className="font-semibold">单篇核验 · 仅处理此版本</h3>
+                  <ModelPolicy/>
+                  <ModelRecord generate={task?.generate_model} verify={task?.verify_model}/>
+                  {canMigrate && <p>如需补读其他文档，请勾选此篇后打开「知识迁移」进行跨篇合成。</p>}
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex min-w-0 flex-wrap items-center gap-2 break-all font-mono text-[11px]">
                       <span data-testid="doc-detail-migration-status">
@@ -989,15 +1048,9 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
                       <span>
                         当前生效：{docDetail.effective_version_id ?? '暂无发布信息'}
                       </span>
-                      {docDetail.latest_task && (
-                        <span>
-                          stage={docDetail.latest_task.stage}
-                          {docDetail.latest_task.failure_stage
-                            ? ` · fail=${docDetail.latest_task.failure_stage}`
-                            : ''}
-                          {docDetail.latest_task.stale_ignored ? ' · stale_ignored' : ''}
-                        </span>
-                      )}
+                      {docDetail.latest_task?.stale_ignored && <span>已忽略过期结果</span>}
+                      {docDetail.latest_task?.failure_stage==='platform_sk' && <span>平台凭据或网关不可用，请联系平台管理员。</span>}
+                      {uncertain && <span>存在未确认的模型调用，重试前请先核对。</span>}
                     </div>
 
                     {docDetail.latest_task && (
@@ -1010,7 +1063,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
                             onClick={() => void handleMigration('run')}
                             className="rounded-lg bg-[var(--primary)] px-2.5 py-1 text-[11px] font-medium text-white disabled:opacity-50"
                           >
-                            执行双模型迁移
+                            执行单篇核验
                           </button>
                         )}
                         {(docDetail.latest_task.status === 'failed' ||
@@ -1069,8 +1122,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
 
                   {docDetail.latest_task?.error_code && (
                     <div className="text-[11px] text-red-700 dark:text-red-300">
-                      最近失败：{docDetail.latest_task.error_code} —{' '}
-                      {docDetail.latest_task.error_detail}
+                      最近失败 · {migrationIssue(docDetail.latest_task.error_code) || '请核对分片与原文后重试。'}
                     </div>
                   )}
                 </div>
@@ -1116,7 +1168,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate }: ZoneADocument
                         : 'border-[var(--line)] bg-[var(--paper)] text-[var(--muted)]'
                     }`}
                   >
-                    校验差异与警告 ({(docDetail.verification_diffs ?? []).length})
+                    迁移对照 · 校验差异与警告 ({(docDetail.verification_diffs ?? []).length})
                   </button>
                 </div>
 

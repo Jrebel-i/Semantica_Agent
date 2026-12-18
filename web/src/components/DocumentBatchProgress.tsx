@@ -26,10 +26,12 @@ export function DocumentBatchProgress({
   batches: Batch[];
   onJump: (range: SourceRange) => void;
 }) {
+  const failed = batches.filter(batch => batch.stage === 'generate_failed' || batch.stage === 'verify_failed').length;
   const verified = batches.filter((batch) => batch.stage === 'verified').length;
   return (
     <section aria-label="分片进度" className="space-y-1">
-      <div className="flex items-center gap-3">
+      {failed > 0 && <p>失败分片 {failed} 片 · 点击分片回看原文，重试时从可复用的检查点继续。</p>}
+      <div className="flex flex-wrap items-center gap-3">
         <span role="status">已核验 {verified} / {batches.length} 片</span>
         <progress
           aria-label="已核验分片"

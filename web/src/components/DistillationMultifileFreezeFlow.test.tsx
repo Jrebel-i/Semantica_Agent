@@ -405,10 +405,8 @@ describe('DistillationMultifileFreezeFlow (#77)', () => {
     expect(screen.getByTestId('tab-review-evidence')).toHaveTextContent('(2 阻塞)');
 
     // Client-side blocker prevents approve with open conflict & unresolved pending item
-    await user.click(screen.getByTestId('btn-distill-approve'));
-    await waitFor(() => {
-      expect(screen.getByTestId('distill-action-error')).toHaveTextContent('DISTILL_CONFLICT_UNRESOLVED');
-    });
+    expect(screen.getByTestId('btn-distill-approve')).toBeDisabled();
+    expect(screen.getByTestId('overview-blocking-alert')).toHaveTextContent('证据冲突');
 
     // Files tab preserves independent buffers across file switches + 409 conflict preservation
     await user.click(screen.getByTestId('tab-review-files'));

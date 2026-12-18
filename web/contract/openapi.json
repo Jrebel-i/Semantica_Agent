@@ -17490,6 +17490,32 @@
         "title": "RecoverJobsInput",
         "type": "object"
       },
+      "RecoveryReference": {
+        "properties": {
+          "available_actions": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Available Actions",
+            "type": "array"
+          },
+          "synthesis_run_id": {
+            "title": "Synthesis Run Id",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "synthesis_run_id",
+          "version",
+          "available_actions"
+        ],
+        "title": "RecoveryReference",
+        "type": "object"
+      },
       "RecoverySummary": {
         "description": "Summary returned by scan_and_recover_jobs.",
         "properties": {
@@ -21027,7 +21053,7 @@
         "properties": {
           "items": {
             "items": {
-              "$ref": "#/components/schemas/RunReference"
+              "$ref": "#/components/schemas/RecoveryReference"
             },
             "title": "Items",
             "type": "array"
@@ -31832,7 +31858,7 @@
     },
     "/api/v1/distillation/{project_id}/synthesis-tasks/{task_id}/references": {
       "get": {
-        "description": "Expose opaque IDs only, so an expired release can be replaced explicitly.",
+        "description": "Return opaque recovery handles without disclosing expired source contents.",
         "operationId": "migration_references_api_v1_distillation__project_id__synthesis_tasks__task_id__references_get",
         "parameters": [
           {

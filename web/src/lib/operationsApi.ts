@@ -40,8 +40,10 @@ export async function fetchPlatformSkConfig(
 
 export async function updatePlatformSkConfig(
   payload: UpdatePlatformSkConfigInput,
+  signal?: AbortSignal,
 ): Promise<ApiResult<PlatformSkConfigData>> {
   return apiRequest<PlatformSkConfigData>('/api/v1/admin/platform-sk', {
+    signal,
     method: 'PUT',
     body: payload,
   });

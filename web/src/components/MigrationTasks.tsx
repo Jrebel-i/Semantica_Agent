@@ -1,5 +1,6 @@
 import {useEffect,useRef,useState} from 'react';
-import {field,primary,useMigration,useMigrationPage,type Access,type Run,type Schema} from './useMigration';
+import {ModelRecord} from './MigrationModels';
+import {field,useMigration,useMigrationPage,type Access,type Run,type Schema} from './useMigration';
 import {MigrationRun} from './MigrationRun';
 
 import {Pager,phase} from './MigrationProgress';
@@ -62,6 +63,7 @@ function Concepts({access,task,page,restore,change,open}:ListProps & {task:strin
       <h3>任务 {task} · {data?.total ?? '…'} 个概念</h3>
       <button className={field} disabled={busy} onClick={refresh}>刷新进度</button>
     </div>
+    <ModelRecord/>
     {busy && <p role="status">正在读取概念…</p>}
     {error && <p role="alert">{error}</p>}
     {conflict && <ExpiredRuns task={task} access={access} open={open}/>}
@@ -78,25 +80,29 @@ function Concepts({access,task,page,restore,change,open}:ListProps & {task:strin
 function ExpiredRuns({access,task,open}:Pick<ListProps,'access'|'open'> & {task:string}){
   const {send,busy,error}=useMigration(access);
   const [references,setReferences]=useState<Schema['TaskReferences']>();
-  const [selected,setSelected]=useState('');
+  const [confirmation,setConfirmation]=useState<{id:string;key:string}>();
+  async function recover(ref:Schema['RecoveryReference']){
+    if(busy || confirmation?.id!==ref.synthesis_run_id || !ref.available_actions.includes('reanalyze')) return;
+    const result=await send<Schema['SynthesisControlResult']>('runs/'+encodeURIComponent(confirmation.id)+'/reanalyze',{
+      expected_version:ref.version,idempotency_key:confirmation.key,
+    });
+    if(result?.previous_id===confirmation.id) open(result.synthesis_run_id);
+  }
   useEffect(()=>{
     void send<Schema['TaskReferences']>('tasks/'+encodeURIComponent(task)+'/references').then(setReferences);
   },[task]);
-  async function restart(ref:Schema['RunReference']){
-    const result=await send<Schema['SynthesisControlResult']>('runs/'+encodeURIComponent(ref.synthesis_run_id)+'/reanalyze',{
-      expected_version:ref.version,idempotency_key:crypto.randomUUID(),
-    });
-    if(result?.previous_id===ref.synthesis_run_id) open(result.synthesis_run_id);
-  }
   return <div className="space-y-3">
-    <p>原基准不可用。请按执行编号核对，重新分析会以最新发布版本创建新执行并重新计费。</p>
+    <p>冻结版本已过期，无法读取原执行详情。请核对执行编号。</p>
     {error && <p role="alert">{error}</p>}
     {references?.items.map(ref=><div key={ref.synthesis_run_id} className="flex flex-wrap items-center gap-2">
       执行 {ref.synthesis_run_id}
-      {selected===ref.synthesis_run_id?<><button className={primary} disabled={busy}
-        onClick={()=>void restart(ref)}>确认用最新版重新分析</button>
-        <button className={field} disabled={busy} onClick={()=>setSelected('')}>返回</button></>:
-        <button className={field} disabled={busy} onClick={()=>setSelected(ref.synthesis_run_id)}>用最新版重新分析</button>}
+      {ref.available_actions?.includes('reanalyze') ? confirmation?.id===ref.synthesis_run_id ? <>
+        <p>将使用最新发布创建新执行，可能重新计费。原人工稿会保留。</p>
+        <button className={field} disabled={busy} onClick={()=>void recover(ref)}>确认用最新版重新分析</button>
+        <button className={field} disabled={busy} onClick={()=>setConfirmation(undefined)}>返回</button>
+      </> : <button className={field} disabled={busy || !!confirmation}
+        onClick={()=>setConfirmation({id:ref.synthesis_run_id,key:crypto.randomUUID()})}>用最新版重新分析</button>
+        : <span>当前无可用恢复操作</span>}
     </div>)}
   </div>;
 }

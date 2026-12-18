@@ -9,10 +9,11 @@ import {field,SavedFiles} from './ReviewBatch';
 
 type Preview=components['schemas']['Preview'];
 type Props={
+  platformAdmin?:boolean;
   detail:Detail;canGenerate:boolean;canMigrate?:boolean;blocked:boolean;busy:boolean;
   onSave:(data:Detail)=>void;onBusy:(value:boolean)=>void;onDenied:(result:ApiResult<unknown>)=>void;
 };
-export function ReviewRegenerate({detail:d,canGenerate,canMigrate,blocked,busy,onSave,onBusy,onDenied}:Props){
+export function ReviewRegenerate({detail:d,platformAdmin,canGenerate,canMigrate,blocked,busy,onSave,onBusy,onDenied}:Props){
   const eligible=canGenerate && ['correction','gaps','conversation','coldstart'].includes(d.source);
   const canLink=canMigrate && (eligible || d.source==='b_zone_alignment');
   const canRead=eligible || canLink || (canMigrate && d.source==='migration');
@@ -73,7 +74,7 @@ export function ReviewRegenerate({detail:d,canGenerate,canMigrate,blocked,busy,o
   const draft=preview?.status==='ready'?preview.draft:null;
   return <div className="space-y-2 text-xs">
     <div className="flex flex-wrap items-center gap-2">
-      {canLink && <KnowledgeMigration projectId={d.project_id} proposal={d} disabled={busy || pending || blocked}
+      {canLink && <KnowledgeMigration onAccessLost={onDenied} platformAdmin={platformAdmin} projectId={d.project_id} proposal={d} disabled={busy || pending || blocked}
         onReview={()=>void generate()}/>}
       {canRead && <button className={field} disabled={busy || pending} onClick={()=>void generate()}>刷新预览</button>}
       {eligible && !synthesis && <>
@@ -83,7 +84,7 @@ export function ReviewRegenerate({detail:d,canGenerate,canMigrate,blocked,busy,o
       </>}
       <button className={field} disabled={busy || pending || blocked} onClick={()=>setReset(true)}>恢复初稿</button>
     </div>
-    {canMigrate && (canLink || d.source==='migration') && <MigrationReview access={{projectId:d.project_id,onDenied:()=>setError('无权核对迁移依据，请刷新项目授权。')}} proposal={d.proposal_id} revision={expected_revision}/>}
+    {canMigrate && (canLink || d.source==='migration') && <MigrationReview access={{projectId:d.project_id,onDenied}} proposal={d.proposal_id} revision={expected_revision}/>}
     {error && <p role="alert">{error}</p>}
     {preview?.status==='queued' && <p role="status">正在重生成，已有修订保持不变。</p>}
     {preview?.status==='failed' && <p role="alert">重生成失败 · {preview.error_code}，人工稿未更改。</p>}

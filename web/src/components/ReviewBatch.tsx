@@ -5,6 +5,14 @@ import type {DistillationProposalDetail as Detail} from '../lib/distillationApi'
 import {detectBlockingGate,type ConflictRecord,type FormEditBuffer,type PendingItemRecord} from './DistillationReviewTabs';
 import {AccessibleModal} from './AccessibleModal';
 
+export function missingApprovalPermission(detail:Detail, hasAssets:boolean){
+  if(hasAssets) return '';
+  if(detail.impact_summary?.evidence_only || detail.commit_status==='evidence_only')
+    return '批准仅证据修订需要知识资产权限（knowledge:assets）。';
+  if(detail.alignment_generated) return '批准自动对齐提案需要知识资产权限（knowledge:assets）。';
+  return '';
+}
+
 type Selected={detail:Detail;comment:string;error?:string};
 type Action='approve'|'reject';
 type Result=components['schemas']['BatchResult'];
@@ -51,12 +59,13 @@ export function ReviewWorkspace({projectId,children,onUnauthorized,canAlign}:{
   const reasons=new Map<string,string>();
   for(const {detail} of reviewable){
     const gate=detectBlockingGate(detail);
-    if(detail.files.some(f=>f.layer==='knowledge')) reasons.set(detail.proposal_id,'请单独核对专题披露范围');
-    else if(detail.alignment_generated && !canAlign) reasons.set(detail.proposal_id,'缺少知识资产权限');
-    else if(gate.blocked || detail.blocking_count>0) reasons.set(detail.proposal_id,gate.message || '存在未决事项');
+    const missing=missingApprovalPermission(detail,canAlign);
+    if(missing) reasons.set(detail.proposal_id,missing);
+    else if(detail.files.some(f=>f.layer==='knowledge')) reasons.set(detail.proposal_id,'请单独核对专题披露范围');
+    else if(gate.blocked) reasons.set(detail.proposal_id,gate.message);
   }
   const approvable=reviewable.filter(row=>!reasons.has(row.detail.proposal_id));
-  const rejectable=reviewable.filter(({detail,comment})=>detail.source!=='b_zone_alignment' || comment.trim());
+  const rejectable=reviewable.filter(({comment})=>comment.trim());
   const targets=action==='approve'?approvable:rejectable;
   async function decide(decision:Action){
     if(pending || !targets.length) return;
@@ -94,7 +103,7 @@ export function ReviewWorkspace({projectId,children,onUnauthorized,canAlign}:{
       <p>跨页已选 {list.length} / 50 项 · 仅处理核对过的保存版本</p>
       {list.map(({detail:d,error,comment})=><div key={d.proposal_id}>
         {d.title} · {d.proposal_id} · rev {d.current_revision}
-        {d.source==='b_zone_alignment' && !comment.trim() && <p>驳回对齐提案须填写理由，未填写时跳过。</p>}
+        {!comment.trim() && <p>驳回须填写理由，未填写时跳过。</p>}
         {reasons.has(d.proposal_id) && <p>{d.proposal_id} · {reasons.get(d.proposal_id)}，批量批准时跳过。</p>}
         {error && <p role="alert">{error}。保留原稿，请移出后核对最新修订。</p>}
         <button className="ml-2 underline" disabled={pending} onClick={()=>choose(d.proposal_id)}>移出 {d.proposal_id}</button>
@@ -124,7 +133,7 @@ export function ReviewWorkspace({projectId,children,onUnauthorized,canAlign}:{
 
 export function SavedFiles({detail}:{detail:Detail}){
   return detail.files.map(f=><div key={f.file_path}>
-    <p>{f.operation} · {f.file_path} · 基准 {f.base_commit ?? '新增'}</p>
+    <p>{detail.impact_summary?.evidence_only ? '原文件（无变更）' : f.operation} · {f.file_path} · 基准 {f.base_commit ?? '未知'}</p>
     <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all bg-[var(--sheet)] p-2">{f.operation==='delete'?f.diff_text:f.yaml_content}</pre>
   </div>);
 }
@@ -133,7 +142,7 @@ export function ReviewChoice({detail,dirty,comment}:{detail:Detail;dirty:boolean
   const {selected,choose}=useReview();
   const id=detail.proposal_id;
   const row=selected.get(id);
-  const stale=row && (row.detail.synthesis_blocked!==detail.synthesis_blocked || row.detail.current_revision!==detail.current_revision ||
+  const stale=row && (row.detail.blocking_count!==detail.blocking_count || row.detail.synthesis_blocked!==detail.synthesis_blocked || row.detail.current_revision!==detail.current_revision ||
     row.detail.evidence_sha256!==detail.evidence_sha256 || row.detail.manifest_sha256!==detail.manifest_sha256);
   useEffect(()=>{
     if(dirty || stale || detail.status!=='pending_review') choose(id);

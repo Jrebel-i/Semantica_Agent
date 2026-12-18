@@ -1560,7 +1560,7 @@ export interface paths {
         };
         /**
          * Migration References
-         * @description Expose opaque IDs only, so an expired release can be replaced explicitly.
+         * @description Return opaque recovery handles without disclosing expired source contents.
          */
         get: operations["migration_references_api_v1_distillation__project_id__synthesis_tasks__task_id__references_get"];
         put?: never;
@@ -8876,6 +8876,15 @@ export interface components {
              */
             execute_inline: boolean;
         };
+        /** RecoveryReference */
+        RecoveryReference: {
+            /** Available Actions */
+            available_actions: string[];
+            /** Synthesis Run Id */
+            synthesis_run_id: string;
+            /** Version */
+            version: number;
+        };
         /**
          * RecoverySummary
          * @description Summary returned by scan_and_recover_jobs.
@@ -10190,7 +10199,7 @@ export interface components {
         /** TaskReferences */
         TaskReferences: {
             /** Items */
-            items: components["schemas"]["RunReference"][];
+            items: components["schemas"]["RecoveryReference"][];
         };
         /** TicketItem */
         TicketItem: {

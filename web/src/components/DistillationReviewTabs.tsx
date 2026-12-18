@@ -137,6 +137,9 @@ export function detectBlockingGate(detail: DistillationProposalDetail): {
       message: '自动生成的沉淀提案必须具备可追溯原文或日志证据后方可批准。',
     };
   }
+  if (detail.blocking_count > 0) return {
+    blocked:true, code:'DISTILL_BLOCKING_ITEMS_UNRESOLVED', message:'存在未决事项，请核对本次修订的证据与影响范围。',
+  };
   return { blocked: false, code: '', message: '' };
 }
 
@@ -309,12 +312,12 @@ export function OverviewTab({
                 </div>
                 <p className="mt-0.5 text-[11px] text-[var(--muted)]">
                   {detail.commit_status === 'committed'
-                    ? '已原子提交至项目 Git 仓库并登记 S07 构建请求。'
+                    ? `已提交至 Git。${detail.build_job_id?'已登记构建任务，请核对发布进度。':'构建是否排队尚未确认。'}`
                     : detail.commit_status === 'conflict'
                       ? '基线已在提交前推进，旧批准已作废并完整保留当前人工草稿。'
                       : detail.commit_status === 'needs_reconcile'
                         ? '检测到 Git 与关系库状态不一致，需核验提交历史与摘要后再补记或重审。'
-                        : 'S11 审校已批准并冻结清单，待提交至隔离 Git 仓库。'}
+                        : '已批准并冻结清单，待提交至 Git。'}
                 </p>
               </div>
               <div className="flex flex-wrap gap-2">
@@ -428,6 +431,7 @@ export function OverviewTab({
 }
 
 export function FilesDiffTab({
+  evidenceOnly = false,
   files,
   selectedFileIndex,
   onSelectFileIndex,
@@ -444,6 +448,7 @@ export function FilesDiffTab({
   submitting,
   readOnly,
 }: {
+  evidenceOnly?: boolean;
   files: ProposalFileSnapshot[];
   selectedFileIndex: number;
   onSelectFileIndex: (idx: number) => void;
@@ -516,14 +521,15 @@ export function FilesDiffTab({
         <div className="space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-[var(--muted)]">
             <span>
-              layer={activeFile.layer} · op={activeFile.operation} · base_commit=
-              {activeFile.base_commit ?? 'NEW'}
+              {evidenceOnly ? '仅证据修订 · 文件内容未变' :
+                `层级 ${activeFile.layer} · 操作 ${activeFile.operation} · 基准 ${activeFile.base_commit ?? '新增'}`}
             </span>
             <span>content_sha={activeFile.content_sha256.slice(0, 12)}…</span>
           </div>
 
           {editMode === 'yaml' || !fallbackFields.labels ? (
             <textarea
+              aria-label={`文件内容 ${activeFile.file_path}`}
               data-testid="textarea-distill-yaml"
               rows={9}
               readOnly={readOnly || activeFile.operation === 'delete'}
@@ -560,7 +566,7 @@ export function FilesDiffTab({
             </div>
           )}
 
-          <div className="rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-2.5">
+          {!evidenceOnly && <div className="rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-2.5">
             <div className="mb-1 flex items-center gap-1.5 text-[11px] font-medium text-[var(--muted)]">
               <FileCode2 className="h-3.5 w-3.5" />
               <span>结构化差异预览 (Unified Diff)</span>
@@ -571,7 +577,7 @@ export function FilesDiffTab({
             >
               {activeFile.diff_text}
             </pre>
-          </div>
+          </div>}
         </div>
       )}
 

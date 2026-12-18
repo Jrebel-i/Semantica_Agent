@@ -99,13 +99,13 @@ function Panel(props: Props) {
     case 'evaluation': return <EvaluationPanel {...shared} {...{ models, ask, workspace, hasKey }} bound={!!session.credential_status?.dtb_dev_key_bound} />;
     case 'tickets': return <TicketPanel {...shared} canEvolve={canAccessView(session, 'distillation', projectId)} />;
     case 'retrieval': return <RetrievalPanel {...shared} />;
-    case 'distillation': return <DistillationReviewPanel {...shared} subView={subView} canAlign={knowledge} canRetryFeedback={ask} />;
+    case 'distillation': return <DistillationReviewPanel {...shared} platformAdmin={isPlatformAdmin(session)} subView={subView} canAlign={knowledge} canRetryFeedback={ask} />;
     case 'builds':
       if (subView === 'diff') return <BuildDiffPanel projectId={project.project_id} onUnauthorized={onUnauthorized} />;
       if (subView === 'dtb-pull') return <DtbPullPanel {...shared} />;
       return <BuildPanel {...shared} canGovernDocuments={knowledge && hasAnyPermission(session, ['iam:grant_users'], projectId)} />;
     case 'knowledge':
-      if (subView === 'documents' || !subView) return <ZoneADocumentsPanel {...shared} canMigrate={ask && canAccessView(session, 'distillation', projectId)} />;
+      if (subView === 'documents' || !subView) return <ZoneADocumentsPanel {...shared} platformAdmin={isPlatformAdmin(session)} canMigrate={ask && canAccessView(session, 'distillation', projectId)} />;
       if (subView === 'warehouse') return <ZoneBWarehousePanel {...shared} canSample={ask && project.status === 'active'} />;
       return <><ZoneCSemanticsPanel {...shared} initialSubView={subView} />
         {project.status === 'active' && <StorageDetail {...shared} session={session} />}</>;

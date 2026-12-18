@@ -69,7 +69,7 @@ it.each(['paste','upload'])('sends only the authorized SQL batch via %s, clears 
   }));
   render(<DistillationReviewPanel project={project} canRetryFeedback subView="coldstart"/>);
   const submit=await screen.findByRole('button',{name:'扫描历史 SQL'});
-  expect(screen.getByText(/不会执行/)).toBeVisible();
+  expect(screen.getByText(/仅静态分析获准且已脱敏的历史 SQL，不会执行/)).toBeVisible();
   expect(screen.getByText(/独立证据/)).toBeVisible();
   fields();
   fireEvent.change(screen.getByLabelText('最低模板频次'),{target:{value:'1'}});

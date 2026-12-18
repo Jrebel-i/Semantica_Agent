@@ -43,6 +43,32 @@ it.each(['correction','gaps','conversation','coldstart','b_zone_alignment','migr
   expect(screen.getByText(/核实 6.*未读 1/)).toBeVisible();
 });
 
+it('只变更证据时沿用原提交，排队不等于已生效',async()=>{
+  const row={...proposal('evidence'),status:'approved',commit_status:'evidence_only',
+    impact_summary:{evidence_only:true,evidence_changes:[{entity_ref:'metric:gmv',previous_revision:1,removed:['旧依据'],added:['新依据']}]},
+    delivery:{state:'queued',current_release:'旧发布',effective:false,job_id:'job'}};
+  const {user}=start(path=>reply(path.startsWith('items?')?{items:[row],total:1}:row));
+  expect(await screen.findByText(/交付进度 · 构建已排队/)).toBeVisible();
+  expect(screen.getByText(/新增依据 · 新依据/)).toBeVisible();
+  expect(screen.queryByTestId('btn-commit-approved-revision')).toBeNull();
+  expect(screen.queryByText(/已生效/)).toBeNull();
+  await user.click(screen.getByText('原文件（无变更）'));
+  expect(screen.queryByTestId('distill-file-diff')).toBeNull();
+  expect(screen.getByTestId('textarea-distill-yaml')).toHaveAttribute('readonly');
+  expect(screen.queryByTestId('btn-distill-save-draft')).toBeNull();
+});
+
+it('手工修订有阻塞时禁止批准，单条和批量驳回都需要理由',async()=>{
+  const row={...proposal('manual'),blocking_count:1};
+  const {user}=start(path=>reply(path.startsWith('items?')?{items:[row],total:1}:row));
+  await user.click(await screen.findByLabelText('已审阅整份修订，加入批量'));
+  expect(screen.getByTestId('btn-distill-approve')).toBeDisabled();
+  expect(screen.getByTestId('btn-distill-reject')).toBeDisabled();
+  expect(screen.getByText('批量驳回')).toBeDisabled();
+  await user.type(screen.getByTestId('distill-review-comment'),'依据有误');
+  expect(screen.getByText('批量驳回')).toBeEnabled();
+});
+
 it('获批后只展示当前发布中对应提案及修订的证据',async()=>{
   const row={...proposal('linked','gaps',3),status:'approved'};
   const {user}=start(path=>{
@@ -98,7 +124,7 @@ it('restores unsaved edits and filters across channel changes and blocks stale a
     if(path.startsWith('items?')) return reply({items:[proposal('a')],total:1});
     if(path==='items/a') return reply(proposal('a','manual',rev));
     return reply({items:[],total:0});
-  },'all');
+  },'all',{canAlign:true});
   await screen.findByTestId('tab-review-files');
   await user.selectOptions(screen.getByLabelText('提案层级'),'ontology');
   await user.type(screen.getByLabelText('提案关键词'),'订单{Enter}');
@@ -212,6 +238,22 @@ it('opens a gap under the question and keeps the same draft through wide and com
   await screen.findByRole('button',{name:/如何计算订单/});
   expect(screen.getByLabelText('问题或编号')).toHaveValue('订单');
 });
+it('仅审校权限不能批量批准纯证据修订，但能保留选择并填写驳回理由',async()=>{
+  const item={...proposal('a'),impact_summary:{evidence_only:true}};
+  const writes:unknown[]=[];
+  const {user}=start((path,body)=>{
+    if(body) writes.push(body);
+    return reply(path.startsWith('items?')?{items:[item],total:1}:item);
+  },'all',{canAlign:false,canRetryFeedback:false});
+  await user.click(await screen.findByLabelText('已审阅整份修订，加入批量'));
+  expect(screen.getByText(/a · 批准仅证据修订需要知识资产权限/)).toBeVisible();
+  expect(screen.getByText('批量批准')).toBeDisabled();
+  await user.click(screen.getByText('批量批准'));
+  await user.type(screen.getByTestId('distill-review-comment'),'依据待补充');
+  expect(screen.getByText('批量驳回')).toBeEnabled();
+  expect(writes).toEqual([]);
+});
+
 it('limits automated alignment approval and scans to assets managers',async()=>{
   const item={...proposal('a','b_zone_alignment'),alignment_generated:true};
   const paths:string[]=[];
@@ -314,7 +356,7 @@ it('saves edited YAML and evidence together when saving from evidence',async()=>
       return reply({...item,current_revision:2,files:[{...item.files[0],yaml_content:'name: a1 changed'}]});
     }
     return reply(item);
-  });
+  },'all',{canAlign:true});
   await user.click(await screen.findByTestId('tab-review-files'));
   await user.type(screen.getByTestId('textarea-distill-yaml'),' changed');
   await user.click(screen.getByTestId('tab-review-evidence'));

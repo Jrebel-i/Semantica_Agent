@@ -35,6 +35,34 @@ def test_selected_documents_do_not_hide_other_authorized_evidence(published):
     )
 
 
+def test_stale_references_allow_only_reanalysis_after_pause(published):
+    from sqlalchemy.orm import Session
+
+    from semantica_agent.modules.distillation.evidence_ledger import Run
+    from semantica_agent.modules.distillation.synthesis_tasks import Task
+
+    client, _, args, _ = published
+    scope = {"mode": "full"}
+    digest = ok(client.post(TASKS + "/preview", json=scope))["preview_digest"]
+    task = ok(client.post(TASKS, json=scope | dict(preview_digest=digest, idempotency_key="old")))
+    path = TASKS + "/" + task["task_id"]
+    ref = ok(client.get(path + "/references"))["items"][0]
+    assert ref["available_actions"] == []
+    rid = ref["synthesis_run_id"]
+    paused = ok(client.post(ROOT + rid + "/pause", json=command(ref["version"])))
+    with Session(args["engine"]) as db, db.begin():
+        for row in (db.get(Task, task["task_id"]), db.get(Run, rid)):
+            row.frozen = dict(row.frozen, a_snapshot_ref="expired")
+    for url in (path, ROOT + rid):
+        response = client.get(url)
+        assert response.status_code == 409 and response.json()["code"] == "A_EVIDENCE_STALE"
+    assert ok(client.get(path + "/references"))["items"] == [
+        dict(synthesis_run_id=rid, version=paused["version"], available_actions=["reanalyze"])
+    ]
+    child = ok(client.post(ROOT + rid + "/reanalyze", json=command(paused["version"], "retry")))
+    assert child["previous_id"] == rid
+
+
 def test_scope_is_versioned_and_authorized(published):
     client, docs, _, _ = published
     body = {"mode": "full"}

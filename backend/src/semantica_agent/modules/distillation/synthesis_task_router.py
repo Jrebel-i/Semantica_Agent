@@ -12,6 +12,8 @@ from semantica_agent.db.engine import create_session_factory
 
 from .evidence_ledger import Run
 from .evidence_sources import reauthorize
+from .synthesis_control import actions
+from .synthesis_records import verify_run_origin
 from .synthesis_router import ROOT as RUN_ROOT
 from .synthesis_router import SynthesisRunDetail, _actor, _reply, run_detail
 from .synthesis_tasks import (
@@ -132,7 +134,6 @@ def migration_runs(
             .order_by(Run.target, Run.run_id)
             .with_for_update(read=True)
         )
-        from .synthesis_records import verify_run_origin
 
         def detail(run):
             verify_run_origin(db, run, user)
@@ -147,24 +148,46 @@ class RunReference(BaseModel):
     version: int
 
 
+class RecoveryReference(RunReference):
+    available_actions: list[str]
+
+
 class TaskReferences(BaseModel):
-    items: list[RunReference]
+    items: list[RecoveryReference]
+
+
+def _recovery_actions(db, run, user):
+    # Queued and pausing both forbid reanalysis. No other action can bypass a stale snapshot.
+    if "reanalyze" not in actions(run.phase) or run.frozen.get("project_id") != run.project_id:
+        return []
+    try:
+        verify_run_origin(db, run, user, latest=True)
+    except AppError as exc:
+        if exc.status_code != 409:
+            raise
+        return []
+    return ["reanalyze"]
 
 
 @router.get(ROOT + "/{task_id}/references")
 def migration_references(
     request: Request, response: Response, project_id: str, task_id: str
 ) -> ApiEnvelope[TaskReferences]:
-    """Expose opaque IDs only, so an expired release can be replaced explicitly."""
+    """Return opaque recovery handles without disclosing expired source contents."""
     engine, _, pid, user = _args(request, project_id)
     with create_session_factory(engine).begin() as db:
         authorize(db, pid, user)
-        rows = db.execute(
-            select(Run.run_id, Run.version)
-            .filter_by(project_id=pid, task_id=task_id)
-            .order_by(Run.run_id)
+        rows = db.scalars(
+            select(Run).filter_by(project_id=pid, task_id=task_id).order_by(Run.run_id)
         )
-        refs = [RunReference(synthesis_run_id=k, version=v) for k, v in rows]
+        refs = [
+            RecoveryReference(
+                synthesis_run_id=run.run_id,
+                version=run.version,
+                available_actions=_recovery_actions(db, run, user),
+            )
+            for run in rows
+        ]
         if not refs:
             raise AppError(
                 status_code=404, code="SYNTHESIS_TASK_NOT_FOUND", message="未找到该迁移任务"

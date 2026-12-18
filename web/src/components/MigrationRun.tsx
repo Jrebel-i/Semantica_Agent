@@ -29,7 +29,7 @@ export function MigrationRun({access,id,onChange}:Props){
     return ()=>window.clearTimeout(timer);
   },[run,busy,error,confirm]);
   async function act(action:string){
-    if(!run || busy) return;
+    if(!run || busy || !run.available_actions.includes(action)) return;
     const result=await send<Schema['SynthesisControlResult']>(path+'/'+action,{
       expected_version:run.version,idempotency_key:crypto.randomUUID(),retry_uncertain:action==='resume' && ack,
     });
@@ -54,17 +54,17 @@ export function MigrationRun({access,id,onChange}:Props){
           核对审校提案 {run.proposal_id} · 修订 {run.revision}（新窗口）</a>:<p>{c.destinations?.skip===c.required_statements && c.required_statements>0?'无需生成资产':'尚无提案'}</p>}
       </div>
       <fieldset className="flex flex-wrap gap-2" disabled={busy || !!error}>
-        {run.available_actions.filter(a=>actions[a]).map(a=><button key={a} className={field}
+        {run.available_actions.filter(a=>Object.hasOwn(actions,a)).map(a=><button key={a} className={field}
           onClick={()=>a==='cancel'||a==='reanalyze'||(a==='resume' && (run.uncertain_batches || run.unconfirmed_request_ids?.length))?setConfirm(a):void act(a)}>{actions[a]}</button>)}
       </fieldset>
       {confirm && <div className="space-y-2 rounded-lg border border-[var(--line)] p-3">
         {confirm==='resume'?<>
           <p>请逐笔核对网关请求，重试可能重复计费。</p>
-          {run.unconfirmed_request_ids.map(k=><p key={k}>{k}</p>)}
+          {run.unconfirmed_request_ids?.map(k=><p key={k}>{k}</p>)}
           <label className="block"><input type="checkbox" checked={ack} onChange={e=>setAck(e.target.checked)}/> 已核对以上请求，允许重试</label>
         </>:<p>{confirm==='cancel'?'将停止本次执行，保留已用额度与检查点。':'将按最新发布创建新执行。可核验且输入与配置一致的成功批次会复用，其他批次会重新计费。'}</p>}
         <button className={primary} disabled={busy || (confirm==='resume' && !ack)} onClick={()=>void act(confirm)}>确认{actions[confirm]}</button>
-        <button className={field} disabled={busy} onClick={()=>setConfirm('')}>返回</button>
+        <button className={field} disabled={busy} onClick={()=>{setAck(false);setConfirm('');}}>返回</button>
       </div>}
       {!error && <MigrationEvidence access={access} run={run} path={path} refresh={refresh} key={run.version}/>}
     </>}

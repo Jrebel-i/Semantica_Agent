@@ -37,6 +37,48 @@ describe('DistillationReviewFlow', () => {
     vi.unstubAllGlobals();
   });
 
+  it.each([false,true])('仅审校权限可键盘检查手工文件，不能写入受限修订，纯证据=%s', async evidenceOnly=>{
+    const user=userEvent.setup();
+    const detail={proposal_id:'manual',project_id:'proj_dw',source:'manual',status:'pending_review',current_revision:1,
+      title:'定义',manifest_sha256:'abc',evidence_sha256:'def',base_commits:{},file_count:1,file_paths:['ontology/a.ontology.yaml'],
+      affected_metrics:[],evidence_refs:[],field_pairs:[],ambiguous_candidates:[],revisions:[],decisions:[],
+      impact_summary:{evidence_only:evidenceOnly},files:[{file_path:'ontology/a.ontology.yaml',operation:'update',layer:'ontology',
+        yaml_content:'name: original',content_sha256:'abc',structured_doc:{},diff_text:'定义'}]};
+    const writes:string[]=[];
+    vi.stubGlobal('fetch',async(url:string,init:RequestInit)=>{
+      if(init.method!=='GET') writes.push(url);
+      return jsonResponse({code:'OK',message:'ok',request_id:'r',data:url.includes('items?')?{items:[detail],total:1}:detail});
+    });
+    render(<DistillationReviewPanel project={WAREHOUSE_PROJECT} subView="all" canAlign={false}/>);
+    const overview=await screen.findByTestId('tab-review-overview');
+    const approve=screen.getByTestId('btn-distill-approve');
+    if(evidenceOnly){
+      expect(approve).toBeDisabled();
+      expect(screen.getByText(/批准仅证据修订需要知识资产权限/)).toBeVisible();
+      await user.click(approve);
+    }else expect(approve).toBeEnabled();
+    overview.focus();
+    for(const [key,id] of [['ArrowLeft','impact'],['ArrowRight','overview'],['End','impact'],['Home','overview'],['ArrowRight','files']]){
+      await user.keyboard(`{${key}}`);
+      const tab=screen.getByTestId('tab-review-'+id);
+      const panel=screen.getByRole('tabpanel');
+      expect(tab).toHaveFocus();
+      expect(tab).toHaveAttribute('aria-selected','true');
+      expect(tab).toHaveAttribute('aria-controls',panel.id);
+      expect(panel).toHaveAttribute('aria-labelledby',tab.id);
+      expect(screen.getAllByRole('tab').filter(t=>t.tabIndex===0)).toEqual([tab]);
+    }
+    const yaml=screen.getByTestId('textarea-distill-yaml');
+    expect(yaml).toHaveAttribute('readonly');
+    await user.type(yaml,' changed');
+    expect(yaml).toHaveValue('name: original');
+    expect(screen.queryByTestId('btn-distill-save-draft')).toBeNull();
+    expect(screen.queryByLabelText('关联文件路径')).toBeNull();
+    await user.click(screen.getByTestId('tab-review-evidence'));
+    if(evidenceOnly) expect(screen.queryByTestId('btn-save-evidence-revision')).toBeNull();
+    expect(writes).toEqual([]);
+  });
+
   it('compares original lines only on demand and requires project disclosure before approving a topic', async () => {
     const user = userEvent.setup();
     const path = 'knowledge/air/adp_flow.md';
@@ -55,6 +97,7 @@ describe('DistillationReviewFlow', () => {
     });
     render(<DistillationReviewPanel project={WAREHOUSE_PROJECT} subView={null} />);
     expect(await screen.findByTestId('btn-distill-approve')).toBeDisabled();
+    expect(screen.queryByText('替换本段依据')).toBeNull();
     expect(screen.queryByText('原文仅审校可见')).toBeNull();
     await user.click(screen.getByText('按当前权限对照原文'));
     expect(await screen.findByText('原文仅审校可见')).toBeVisible();
@@ -234,11 +277,7 @@ describe('DistillationReviewFlow', () => {
         expect(screen.getByTestId('distill-field-pairs')).toBeInTheDocument();
       });
 
-      // Attempt approve before clarification -> 409 CLARIFICATION_REQUIRED banner
-      await user.click(screen.getByTestId('btn-distill-approve'));
-      await waitFor(() => {
-        expect(screen.getByTestId('distill-action-error')).toHaveTextContent('CLARIFICATION_REQUIRED');
-      });
+      expect(screen.getByTestId('btn-distill-approve')).toBeDisabled();
 
       // Switch to Evidence tab to clarify ambiguous field, then Files tab Form mode -> save rev 2
       await user.click(screen.getByTestId('tab-review-evidence'));
@@ -273,6 +312,9 @@ describe('DistillationReviewFlow', () => {
       await waitFor(() => {
         expect(screen.getByTestId('detail-status')).toHaveTextContent('rejected');
       });
+      await user.click(screen.getByRole('button',{name:'重新提交为 rev 4'}));
+      await waitFor(()=>expect(screen.getByTestId('detail-current-revision')).toHaveTextContent('rev 4'));
+      expect(screen.getByTestId('detail-status')).toHaveTextContent('pending_review');
     },
     15000,
   );

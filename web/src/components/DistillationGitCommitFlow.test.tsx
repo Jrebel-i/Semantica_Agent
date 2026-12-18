@@ -167,7 +167,7 @@ describe('DistillationGitCommitFlow (#36)', () => {
       if (url.endsWith('/draft')) submitted=body;
       return makeJsonResponse({code:'OK',data:url.endsWith('/items')||url.includes('/items?')?{items:[detail]}:detail});
     });
-    render(<DistillationReviewPanel project={WAREHOUSE_PROJECT} subView="all" />);
+    render(<DistillationReviewPanel canAlign project={WAREHOUSE_PROJECT} subView="all" />);
     await user.click(await screen.findByTestId('tab-review-files'));
     await user.type(screen.getByLabelText('关联文件路径'),path);
     await user.click(screen.getByText('加入现有文件'));
@@ -202,7 +202,7 @@ describe('DistillationGitCommitFlow (#36)', () => {
       return makeJsonResponse({ code: 'OK', data });
     });
     vi.stubGlobal('fetch', fetchMock);
-    const view = render(<DistillationReviewPanel project={WAREHOUSE_PROJECT} subView="all" onUnauthorized={onUnauthorized} />);
+    const view = render(<DistillationReviewPanel canAlign project={WAREHOUSE_PROJECT} subView="all" onUnauthorized={onUnauthorized} />);
     await user.click(await screen.findByTestId('tab-review-files'));
     await user.type(screen.getByLabelText('关联文件路径'), path);
     await user.click(screen.getByText('加入现有文件'));
@@ -247,7 +247,7 @@ describe('DistillationGitCommitFlow (#36)', () => {
     fetchMock.mockImplementationOnce(() => new Promise(done => { resolve = done; }));
     await user.click(screen.getByText('联合送审'));
     fetchMock.mockResolvedValue(makeJsonResponse({ code: 'OK', data: { items: [] } }));
-    view.rerender(<DistillationReviewPanel project={{ ...WAREHOUSE_PROJECT, project_id: 'other' }} subView="all" onUnauthorized={onUnauthorized} />);
+    view.rerender(<DistillationReviewPanel canAlign project={{ ...WAREHOUSE_PROJECT, project_id: 'other' }} subView="all" onUnauthorized={onUnauthorized} />);
     await screen.findByTestId('distill-queue-empty');
     setStoredAccessToken('later-session');
     await act(async () => { resolve(makeJsonResponse({ code: 'DENIED', message: '已失效' }, 401)); });
@@ -403,7 +403,7 @@ describe('DistillationGitCommitFlow (#36)', () => {
 
     vi.stubGlobal('fetch', fetchMock);
     const user = userEvent.setup();
-    render(<DistillationReviewPanel project={WAREHOUSE_PROJECT} subView="all" />);
+    render(<DistillationReviewPanel canAlign project={WAREHOUSE_PROJECT} subView="all" />);
 
     await waitFor(() => {
       expect(screen.getByTestId('commit-status-card')).toBeInTheDocument();
