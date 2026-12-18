@@ -10,7 +10,10 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { RequestGenerationGuard } from '../lib/apiClient';
+import { RequestGenerationGuard, type ApiResult } from '../lib/apiClient';
+import { useDraftDismissal } from './useDraftDismissal';
+import { Link } from 'react-router-dom';
+import { buildWorkbenchPath } from '../lib/routes';
 import type { ProjectItem } from '../lib/projectsApi';
 import {
   confirmDtbPullImport,
@@ -19,10 +22,21 @@ import {
   triggerDtbPull,
   updateDtbPullConfig,
   type DtbPullBatchItem,
+  type DtbPullConfigItem,
+  type UpdateDtbPullConfigInput,
   type DtbPullOverviewData,
 } from '../lib/warehouseApi';
 import { AccessibleModal } from './AccessibleModal';
 import { RequestStateView } from './RequestStateView';
+
+function matchesConfig(saved: DtbPullConfigItem, input: UpdateDtbPullConfigInput) {
+  const scopes = (values: string[]) => JSON.stringify([...new Set(values)].sort());
+  return !!saved.scope_hash && !saved.scope_approval_required && saved.enabled === input.enabled &&
+    saved.cron_expr === input.cron_expr && saved.timezone === input.timezone &&
+    saved.max_deletions === input.max_deletions && saved.include_lineage === input.include_lineage &&
+    saved.sync_dim_index === input.sync_dim_index && (saved.dim_index_source ?? null) === input.dim_index_source &&
+    scopes(saved.catalog_whitelist ?? []) === scopes(input.catalog_whitelist);
+}
 
 interface DtbPullPanelProps {
   project: ProjectItem;
@@ -60,6 +74,7 @@ const STATUS_META: Record<
 };
 
 export function DtbPullPanel(props: DtbPullPanelProps) {
+  if (props.project.type !== 'warehouse') return null;
   return <ProjectPullPanel key={props.project.project_id} {...props} />;
 }
 
@@ -94,6 +109,31 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
   const [pendingBatchId, setPendingBatchId] = useState<string | null>(null);
 
   const guardRef = useRef(new RequestGenerationGuard());
+  const config = overview?.config;
+  const [uncertain, setUncertain] = useState<UpdateDtbPullConfigInput | null>(null);
+  const [superseded, setSuperseded] = useState<string | null>(null);
+  const dirty = editingConfig && !!config && (
+    enabled !== config.enabled || cronExpr !== config.cron_expr || timezone !== config.timezone ||
+    whitelistText !== config.catalog_whitelist?.join(', ') || maxDeletions !== String(config.max_deletions ?? 0) ||
+    includeLineage !== config.include_lineage || syncDimIndex !== config.sync_dim_index ||
+    dimIndexSource !== (config.dim_index_source ?? '') || confirmed
+  );
+
+  const denied = useCallback((res: ApiResult<unknown>) => {
+    if (res.kind !== 'unauthorized' && res.kind !== 'forbidden') return false;
+    setUncertain(null);
+    setSuperseded(null);
+    setWhitelistText('');
+    setDimIndexSource('');
+    setCronExpr('');
+    setTimezone('');
+    setOverview(null);
+    setEditingConfig(false);
+    setBanner(null);
+    setLoadError({ code: res.code, message: '当前身份无权访问拉取计划。', requestId: res.requestId, isForbidden: true });
+    if (res.kind === 'unauthorized') onUnauthorized?.(res);
+    return true;
+  }, [onUnauthorized]);
 
   const syncFormFromOverview = useCallback((next: DtbPullOverviewData) => {
     setEnabled(next.config.enabled);
@@ -108,7 +148,7 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
     setDimIndexSource(next.config.dim_index_source ?? '');
   }, []);
 
-  const loadOverview = useCallback(async () => {
+  const loadOverview = useCallback(async (pending?: UpdateDtbPullConfigInput) => {
     const { generation, signal } = guardRef.current.next();
     setLoading(true);
     setLoadError(null);
@@ -117,24 +157,43 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
       return;
     }
     setLoading(false);
-    if (res.kind === 'unauthorized') {
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-      return;
-    }
+    if (denied(res)) return;
     if (res.ok && res.data) {
+      if (res.data.project_id !== project.project_id || res.data.project_type !== 'warehouse' ||
+          res.data.config?.project_id !== project.project_id || res.data.items?.some(batch => batch.project_id !== project.project_id)) {
+        if (pending) {
+          setBanner({ kind: 'error', text: '未能确认回读配置所属项目，请重新核对保存结果。' });
+          return;
+        }
+        setOverview(null);
+        setLoadError({ code: 'INVALID_RESPONSE', message: '无法核对批次所属项目，请刷新。', requestId: res.requestId, isForbidden: false });
+        return;
+      }
       setOverview(res.data);
+      if (pending) {
+        const saved = res.data.config;
+        if (!saved.scope_hash) return;
+        setUncertain(null);
+        setConfirmed(false);
+        setNeedsApproval(!!saved.scope_approval_required);
+        if (!matchesConfig(saved, pending)) {
+          setBanner({ kind: 'error', text: `回读配置与草稿不一致（范围摘要 ${saved.scope_hash}），请核对后再保存。` });
+          return;
+        }
+        setBanner({ kind: 'ok', text: `回读确认配置已生效（范围摘要 ${saved.scope_hash}）。` });
+        setEditingConfig(false);
+      }
       syncFormFromOverview(res.data);
       return;
-    }
-    if (!res.ok) {
+    } else {
       setLoadError({
         code: res.code,
-        message: res.message,
+        message: '批次暂不可用，请重试。',
         requestId: res.requestId,
         isForbidden: res.kind === 'forbidden',
       });
     }
-  }, [onUnauthorized, page, project.project_id, syncFormFromOverview]);
+  }, [denied, page, project.project_id, syncFormFromOverview]);
 
   useEffect(() => {
     const guard = guardRef.current;
@@ -144,13 +203,15 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
 
   const cancelConfig = () => {
     if (savingConfig) return;
-    if (overview) syncFormFromOverview(overview);
-    setBanner(null);
+    if (overview && !uncertain) syncFormFromOverview(overview);
+    if (!uncertain) setBanner(null);
     setEditingConfig(false);
   };
+  const editor = useDraftDismissal(dirty, savingConfig || (loading && !!uncertain), cancelConfig);
 
   const handleSaveConfig = async (event: FormEvent) => {
     event.preventDefault();
+    if (uncertain || savingConfig || loading || !config || project.status !== 'active') return;
     const whitelist = whitelistText
       .split(/[\n,]+/)
       .map((item) => item.trim())
@@ -165,7 +226,7 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
     setSavingConfig(true);
     setBanner(null);
     const { generation } = guardRef.current.next();
-    const res = await updateDtbPullConfig(project.project_id, {
+    const input: UpdateDtbPullConfigInput = {
       enabled,
       cron_expr: cronExpr.trim(),
       timezone: timezone.trim(),
@@ -175,28 +236,29 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
       include_lineage: includeLineage,
       sync_dim_index: syncDimIndex,
       dim_index_source: syncDimIndex ? dimIndexSource.trim() : null,
-    });
-    setSavingConfig(false);
+    };
+    const res = await updateDtbPullConfig(project.project_id, input);
     if (!guardRef.current.isCurrent(generation)) return;
+    setSavingConfig(false);
     if (!res.ok && res.code === 'SCOPE_CONFIRMATION_REQUIRED') {
       setNeedsApproval(true);
       setConfirmed(false);
     }
 
-    if (res.kind === 'unauthorized') {
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
+    if (denied(res)) return;
+    if (!res.ok && res.httpStatus >= 400 && res.httpStatus < 500 && res.httpStatus !== 408) {
+      setBanner({ kind: 'error', text: `配置未保存，请核对范围、Cron、时区和维值来源。(${res.code})` });
       return;
     }
-    if (!res.ok || !res.data) {
-      setBanner({
-        kind: 'error',
-        text: `${res.code}: ${res.message}${res.requestId ? ` (request_id: ${res.requestId})` : ''}`,
-      });
+    if (!res.ok || res.data?.project_id !== project.project_id || !matchesConfig(res.data, input)) {
+      setUncertain(input);
+      setBanner({ kind: 'error', text: '未能确认保存结果，须回读配置和范围摘要后才能再次保存。' });
+      await loadOverview(input);
       return;
     }
     setBanner({
       kind: 'ok',
-      text: `已保存 DTB 拉取配置与授权范围（scope_hash: ${res.data.scope_hash.slice(0, 12)}）。`,
+      text: `已保存 DTB 拉取配置与授权范围（摘要 ${res.data.scope_hash.slice(0, 12)}）。`,
     });
     const saved = res.data;
     setEditingConfig(false);
@@ -221,19 +283,13 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
     setTriggering(true);
     setBanner(null);
     const { generation } = guardRef.current.next();
-    const res = await triggerDtbPull(project.project_id, 'manual_ui_trigger');
-    setTriggering(false);
+    const res = await triggerDtbPull(project.project_id, '工作台手动拉取');
     if (!guardRef.current.isCurrent(generation)) return;
+    setTriggering(false);
 
-    if (res.kind === 'unauthorized') {
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-      return;
-    }
-    if (!res.ok || !res.data) {
-      setBanner({
-        kind: 'error',
-        text: `${res.code}: ${res.message}${res.requestId ? ` (request_id: ${res.requestId})` : ''}`,
-      });
+    if (denied(res)) return;
+    if (!res.ok || res.data?.project_id !== project.project_id || res.data.scope_hash !== config?.scope_hash) {
+      setBanner({ kind: 'error', text: `未确认拉取结果，请核对批次。(${res.code})` });
       await loadOverview();
       return;
     }
@@ -244,8 +300,8 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
         batch.status === 'succeeded'
           ? `拉取批次 ${batch.batch_id} 已通过全部完整性与范围校验（表字段行数 ${batch.table_row_count}）。`
           : batch.status === 'polling'
-            ? `拉取批次 ${batch.batch_id} 已提交（queryKey: ${batch.table_query_key ?? '-'}），等待继续轮询完成。`
-            : `${batch.error_code ?? batch.status}: ${batch.error_message ?? '拉取未完成'}`,
+            ? `拉取批次 ${batch.batch_id} 已提交，等待继续轮询完成。`
+            : `拉取未完成，请核对批次状态。(${batch.error_code ?? batch.status})`,
     });
     if (page !== 1) setPage(1);
     else await loadOverview();
@@ -261,19 +317,21 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
     const res = reconcileAction === 'confirm_import'
       ? await confirmDtbPullImport(project.project_id, batch.batch_id)
       : await resumeDtbPullBatch(project.project_id, batch.batch_id, reconcileAction);
-    setPendingBatchId(null);
     if (!guardRef.current.isCurrent(generation)) return;
+    setPendingBatchId(null);
 
-    if (res.kind === 'unauthorized') {
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-      return;
-    }
-    if (!res.ok || !res.data) {
-      setBanner({
-        kind: 'error',
-        text: `${res.code}: ${res.message}${res.requestId ? ` (request_id: ${res.requestId})` : ''}`,
-      });
-      if (reconcileAction !== 'confirm_import') await loadOverview();
+    if (denied(res)) return;
+    const preventImport = res.code === 'SNAPSHOT_STALE' || res.httpStatus === 409;
+    if (preventImport || !res.ok || res.data?.project_id !== project.project_id || res.data.batch_id !== batch.batch_id || res.data.scope_hash !== batch.scope_hash) {
+      const stale = res.code === 'SNAPSHOT_STALE';
+      if (stale) setSuperseded(batch.batch_id);
+      setBanner({ kind: 'error', text: stale ? '该候选快照已过期，请核对最新授权范围和批次。'
+        : res.code === 'SNAPSHOT_NOT_DELIVERED' ? '尚未交付，核对最新批次后可重试（SNAPSHOT_NOT_DELIVERED）。'
+        : `未确认批次处理结果，请核对交付状态。(${res.code})` });
+      if (preventImport) {
+        if (page === 1) await loadOverview();
+        else setPage(1);
+      } else if (reconcileAction !== 'confirm_import' || res.httpStatus < 400 || res.httpStatus >= 500) await loadOverview();
       return;
     }
     const updated = res.data;
@@ -290,8 +348,8 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
         updated.status === 'succeeded'
           ? `恢复轮询成功：批次 ${updated.batch_id} 已就绪（表字段行数 ${updated.table_row_count}）。`
           : updated.status === 'polling'
-            ? `批次 ${updated.batch_id} 仍在轮询中（queryKey: ${updated.table_query_key ?? '-'}）。`
-            : `批次 ${updated.batch_id} 状态更新为 ${updated.status}：${updated.error_message ?? ''}`,
+            ? `批次 ${updated.batch_id} 仍在轮询中。`
+            : `批次 ${updated.batch_id} · ${STATUS_META[updated.status]?.label ?? '状态待确认'}`,
     });
     await loadOverview();
   };
@@ -317,7 +375,6 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
   );
   if (loadError && (!overview || loadError.isForbidden)) return errorNotice;
 
-  const config = overview?.config;
   const batches = overview?.items ?? [];
   const total = overview?.total ?? 0;
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
@@ -340,7 +397,7 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
   );
 
   return (
-    <div data-testid="dtb-pull-panel" className="space-y-5">
+    <div data-testid="dtb-pull-panel" className="min-w-0 space-y-5 [overflow-wrap:anywhere]">
       {/* Header Summary Card */}
       <section className="rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-5">
         <div className="flex flex-wrap items-start justify-between gap-3">
@@ -361,20 +418,17 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
                 <KeyRound className="h-3 w-3" />
                 <span>
                   {config?.pull_key_bound
-                    ? `Service Pull Key 已绑定 (${config.pull_key_masked ?? '••••'})`
+                    ? 'Service Pull Key 已绑定'
                     : '未绑定项目 Service Pull Key (412)'}
                 </span>
               </span>
             </div>
 
             <p className="text-[12px] text-[var(--muted)]">
-              仅调用受控元数据模板（<span className="font-mono">metadata_tables_v1</span> /{' '}
-              <span className="font-mono">metadata_tasks_v1</span>），禁止回退个人 Dev Key 与查询业务行。
+              定时和手动拉取仅使用项目凭据同步元数据。个人取样需单独授权。
+              维值索引 · {config?.sync_dim_index ? '同步已批准的枚举' : '未开启同步'}
             </p>
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px] text-[var(--muted)]">
-              <span className="break-all">
-                网关：<span className="font-mono">{config?.gateway_base_url ?? '-'}</span>
-              </span>
               <span className="inline-flex items-center gap-1">
                 <Clock className="h-3.5 w-3.5" />
                 <span>
@@ -397,7 +451,7 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
               type="button"
               data-testid="btn-edit-dtb-config"
               aria-haspopup="dialog"
-              disabled={busy || archived || !overview}
+              disabled={busy || archived || !!loadError || !overview}
               onClick={() => {
                 if (!overview) return;
                 syncFormFromOverview(overview);
@@ -421,7 +475,7 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
             <button
               type="button"
               data-testid="btn-trigger-dtb-pull"
-              disabled={busy || archived || config?.scope_approval_required}
+              disabled={busy || archived || !!loadError || !config?.pull_key_bound || config.scope_approval_required || !!overview?.active_batch_id}
               onClick={() => void handleTriggerPull()}
               className="inline-flex items-center gap-1.5 rounded-[9px] bg-[var(--primary)] px-3.5 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:cursor-not-allowed disabled:opacity-55"
             >
@@ -437,7 +491,7 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
       <AccessibleModal
         open={editingConfig}
         title="定时拉取设置"
-        onClose={cancelConfig}
+        onClose={editor.dismiss}
         maxWidthClass="max-w-3xl"
       >
         <form
@@ -446,11 +500,13 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
           className="space-y-4"
         >
           {notice}
-          <fieldset disabled={archived || busy} className="min-w-0 space-y-4">
+          {uncertain && <button type="button" disabled={loading} className="text-[var(--accent)] underline"
+            onClick={() => void loadOverview(uncertain)}>重新核对保存结果</button>}
+          <fieldset disabled={archived || busy || !!uncertain} className="min-w-0 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-[15px] font-semibold">授权范围与拉取策略</h3>
               <span className="font-mono text-[11px] text-[var(--muted)]">
-                scope_hash: {config?.scope_hash.slice(0, 12) ?? '-'}
+                采集范围摘要 · {config?.scope_hash.slice(0, 12) ?? '-'}
               </span>
             </div>
 
@@ -523,7 +579,7 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
                     setConfirmed(false);
                   }}
                 />
-                <span>采集任务血缘 (`metadata_tasks_v1`)</span>
+                <span>采集任务血缘</span>
               </label>
               <label className="inline-flex items-center gap-2">
                 <input
@@ -592,7 +648,7 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
               </span>
               <button
                 type="button"
-                onClick={cancelConfig}
+                onClick={editor.dismiss}
                 className="ml-auto rounded-[9px] px-3 py-1.5 text-[12px] hover:bg-[var(--hover)]"
               >
                 取消
@@ -609,6 +665,7 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
           </fieldset>
         </form>
       </AccessibleModal>
+      {editor.confirmation}
 
       {/* Batches List */}
       <section className="space-y-3">
@@ -634,7 +691,8 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
                 badgeClass: 'bg-[var(--rail)] text-[var(--muted)]',
               };
               const checks = batch.integrity_checks;
-              const canImport =
+              const truncated = batch.failure_category === 'truncated_or_count_mismatch';
+              const canImport = batch.batch_id !== superseded && !truncated && batch.failure_category !== 'deletion_limit_exceeded' &&
                 batch.status === 'succeeded' &&
                 batch.snapshot_status === 'staged_readonly' &&
                 !!batch.manifest_sha256 &&
@@ -736,12 +794,13 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
                     {batch.build_status === 'queued' ? (
                       <>
                         <p>候选构建已排队 · {batch.build_job_id}</p>
-                        <p>生效版本请查看双轨构建。</p>
+                        <Link className="text-[var(--accent)] underline" to={buildWorkbenchPath({ projectId: project.project_id, view: 'builds', subView: 'pipeline' })}>生效版本请查看双轨构建。</Link>
                       </>
                     ) : <p>候选构建未触发</p>}
                     {batch.manifest_sha256 && (
                       <p className="font-mono text-[11px] text-[var(--muted)]">清单 SHA-256 · {batch.manifest_sha256}</p>
                     )}
+                    {truncated && <p role="alert">来源截断或总数不一致，禁止推断删表和交付。请核对分页与预期总数后重新拉取。</p>}
                     {batch.failure_category === 'deletion_limit_exceeded' && (
                       <p className="text-amber-900 dark:text-amber-200">删除候选表数超过上限，已暂停交付。请核对范围和清单。</p>
                     )}
@@ -759,10 +818,6 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
                   </div>
 
                   <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px] text-[var(--muted)]">
-                    <span>tableQueryKey: {batch.table_query_key ?? '-'}</span>
-                    {batch.include_lineage && (
-                      <span>taskQueryKey: {batch.task_query_key ?? '-'}</span>
-                    )}
                     {batch.table_artifact_sha256 && (
                       <span>sha256: {batch.table_artifact_sha256.slice(0, 12)}…</span>
                     )}
@@ -792,7 +847,7 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
                         ) : (
                           <ShieldCheck className="h-3 w-3 opacity-60" />
                         )}
-                        <span>{label}</span>
+                        <span>{label} · {ok ? '通过' : '未核验通过'}</span>
                       </span>
                     ))}
                   </div>
@@ -812,7 +867,7 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
                           阶段：{batch.failure_stage ?? batch.current_stage} · 分类：
                           {batch.failure_category ?? '-'} · 错误码：{batch.error_code ?? '-'}
                         </span>
-                        {batch.error_message && <div className="mt-0.5">{batch.error_message}</div>}
+                        {batch.failure_category === 'auth_error' && <p>请核对项目拉取凭据和授权范围后重试。</p>}
                       </div>
                     </div>
                   )}

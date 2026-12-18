@@ -41,6 +41,7 @@ class SearchHit(BaseModel):
 
 
 class DebugResults(BaseModel):
+    a_recall_enabled: bool
     storage_backend: Backend
     channels: list[str]
     release_id: str

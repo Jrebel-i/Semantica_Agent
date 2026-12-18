@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { components } from '../api/schema.generated';
@@ -45,7 +45,7 @@ describe('ZoneBLineageFlow', () => {
     vi.unstubAllGlobals();
   });
 
-  it('traces column upstream to redacted B3 SQL, shows cycle & ambiguity warnings, jumps safely, and clears on knowledge_only switch', async () => {
+  function setup() {
     const user = userEvent.setup();
 
     const treePayload = {
@@ -210,10 +210,10 @@ describe('ZoneBLineageFlow', () => {
           data: {
             project_id: 'proj_dw',
             batch_id: 'dtb_b37',
-            root_table_fqn: 'hive.air_dws.sales_summary',
-            root_column: 'total_amt',
-            direction: 'upstream',
-            hops: 2,
+            root_table_fqn: url.includes('.raw_orders/') ? 'hive.air_dws.raw_orders' : 'hive.air_dws.sales_summary',
+            root_column: new URL(url, location.origin).searchParams.get('column_name'),
+            direction: new URL(url, location.origin).searchParams.get('direction'),
+            hops: Number(new URL(url, location.origin).searchParams.get('hops')),
             lineage_collected: true,
             has_cycle: true,
             cycles: [['hive.air_dws.sales_summary', 'hive.air_dws.sales_summary']],
@@ -360,8 +360,79 @@ describe('ZoneBLineageFlow', () => {
     });
     vi.stubGlobal('fetch', fetchMock);
 
-    const { rerender } = render(<ZoneBWarehousePanel project={WAREHOUSE_PROJECT} />);
+    const mounted = render(<ZoneBWarehousePanel project={WAREHOUSE_PROJECT} />);
+    return { ...mounted, user, fetchMock, detailsByFqn, lineageRequests, treePayload };
+  }
 
+  const jump = 'btn-lineage-jump-hive.air_dws.raw_orders';
+  async function pendingJump() {
+    const { user, fetchMock, detailsByFqn } = setup();
+    await user.click(await screen.findByTestId('btn-trace-col-total_amt'));
+    const button = await screen.findByTestId(jump);
+    let finish!: (r: Response) => void;
+    fetchMock.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    await user.click(button);
+    return { user, fetchMock, finish: () => act(async () => finish(jsonResponse({ code: 'OK', data: detailsByFqn['hive.air_dws.raw_orders'] }))) };
+  }
+
+  it('wipes the warehouse on a lineage 403 even while a target detail is in flight', async () => {
+    const { user, fetchMock, finish } = await pendingJump();
+    fetchMock.mockResolvedValueOnce(jsonResponse({ code: 'IAM_PERMISSION_DENIED', message: '已撤权' }, 403));
+    await user.click(screen.getByTestId('btn-refresh-lineage'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('IAM_PERMISSION_DENIED');
+    await finish();
+    expect(screen.queryByTestId('zone-b-catalog-tree')).toBeNull();
+    expect(screen.queryByTestId('zone-b-detail-fqn')).toBeNull();
+    expect(screen.queryByText(/dtb_b37|sales_summary|raw_orders/)).toBeNull();
+  });
+
+  it.each(['direction', 'hops', 'column', 'refresh'])('drops the pending jump after changing %s', async control => {
+    const { user, finish } = await pendingJump();
+    if (control === 'refresh') await user.click(screen.getByTestId('btn-refresh-lineage'));
+    else await user.selectOptions(screen.getByTestId('select-lineage-' + control),
+      control === 'direction' ? 'downstream' : control === 'hops' ? '4' : '');
+    await finish();
+    expect(screen.getByTestId('zone-b-detail-fqn')).toHaveTextContent('sales_summary');
+    expect(screen.queryByText('返回上一步血缘')).toBeNull();
+  });
+
+  it('clears previous lineage hops and selected columns on a new batch', async () => {
+    const { user, treePayload, detailsByFqn } = setup();
+    await user.click(await screen.findByTestId('btn-trace-col-total_amt'));
+    await user.click(await screen.findByTestId(jump));
+    expect(await screen.findByText('返回上一步血缘')).toBeVisible();
+    treePayload.batch_id = 'dtb_b38';
+    detailsByFqn['hive.air_dws.raw_orders'].batch_id = 'dtb_b38';
+    await user.click(screen.getByTestId('btn-refresh-zone-b'));
+    expect(await screen.findByText(/目录批次.*dtb_b38/)).toBeVisible();
+    expect(screen.queryByText('返回上一步血缘')).toBeNull();
+    expect(await screen.findByTestId('btn-trace-col-raw_amt')).not.toHaveFocus();
+  });
+
+  it('returns one hop at a time with the original controls, column and jump focus', async () => {
+    const { user } = setup();
+    await user.click(await screen.findByTestId('btn-trace-col-total_amt'));
+    await user.selectOptions(screen.getByTestId('select-lineage-hops'), '4');
+    await user.selectOptions(screen.getByTestId('select-lineage-direction'), 'both');
+    await user.click(await screen.findByTestId(jump));
+    expect(await screen.findByTestId('btn-trace-col-raw_amt')).toHaveFocus();
+    await user.click(screen.getByTestId('tab-zone-b-lineage'));
+    expect(screen.getByTestId('select-lineage-column')).toHaveValue('raw_amt');
+    const reverse = 'btn-lineage-jump-hive.air_dws.sales_summary';
+    await user.click(await screen.findByTestId(reverse));
+    expect(await screen.findByTestId('btn-trace-col-total_amt')).toHaveFocus();
+    await user.click(screen.getByText('返回上一步血缘'));
+    expect(await screen.findByTestId(reverse)).toHaveFocus();
+    await user.click(screen.getByText('返回上一步血缘'));
+    expect(await screen.findByTestId(jump)).toHaveFocus();
+    expect(screen.getByTestId('select-lineage-direction')).toHaveValue('both');
+    expect(screen.getByTestId('select-lineage-hops')).toHaveValue('4');
+    expect(screen.getByTestId('select-lineage-column')).toHaveValue('total_amt');
+    expect(screen.queryByText('返回上一步血缘')).toBeNull();
+  });
+
+  it('traces column upstream to redacted B3 SQL, shows cycle & ambiguity warnings, jumps safely, and clears on knowledge_only switch', async () => {
+    const { user, rerender, detailsByFqn, lineageRequests } = setup();
     await waitFor(() => {
       expect(screen.getByTestId('zone-b-detail-fqn')).toHaveTextContent('hive.air_dws.sales_summary');
     });
@@ -381,6 +452,14 @@ describe('ZoneBLineageFlow', () => {
     expect(screen.getByTestId('zone-b-lineage-nodes')).toHaveTextContent('保留原引用 · 禁止跳转');
     expect(screen.queryByTestId('btn-lineage-jump-air_dw.orders')).not.toBeInTheDocument();
 
+    expect(screen.getByTestId('zone-b-lineage-disclaimer')).toHaveTextContent(/加工血缘.*表关联证明/);
+    const target = detailsByFqn['hive.air_dws.raw_orders'];
+    const columns = target.columns;
+    target.columns = [];
+    await user.click(screen.getByTestId('btn-lineage-jump-hive.air_dws.raw_orders'));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/字段/);
+    expect(screen.getByTestId('zone-b-detail-fqn')).toHaveTextContent('hive.air_dws.sales_summary');
+    target.columns = columns;
     // Safe resolved upstream FQN jump switches table detail cleanly
     await user.click(screen.getByTestId('btn-lineage-jump-hive.air_dws.raw_orders'));
     await waitFor(() => {

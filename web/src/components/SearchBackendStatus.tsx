@@ -33,12 +33,13 @@ export function SearchBackendStatus({ projects }: { projects: SearchBackends }) 
         >
           <p className="flex flex-wrap items-center gap-2">
             <strong>{project.project_id}</strong>
-            <span className="font-mono">{project.release_id ?? '尚未发布 · 计划配置'}</span>
+            <span className="font-mono">{project.release_id ? `当前生效发布 · ${project.release_id}` : '尚未发布 · 计划配置'}</span>
           </p>
+          <p>存储后端 · {project.backend === 'postgresql' ? 'PostgreSQL' : '未核验'}</p>
           {project.error ? (
-            <p className="text-red-700 dark:text-red-200">{project.error}</p>
+            <p role="alert" className="text-red-700 dark:text-red-200">无法核验检索依赖，请检查发布状态。</p>
           ) : (
-            <p>必需服务　{project.required_services.map((id) => names[id] ?? id).join(' · ')}</p>
+            <p>必需服务　{project.required_services.map((id) => names[id] ?? '未知服务').join(' · ')}</p>
           )}
           {project.release_id && !project.error && (
             <ReleaseModel data={project} />

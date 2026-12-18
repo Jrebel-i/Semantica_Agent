@@ -299,6 +299,53 @@ describe('ZoneBWarehouseFlow', () => {
     15000,
   );
 
+  it('keeps same-name database siblings distinct, rejects stale batches and restores focus', async () => {
+    const tree = structuredClone(treePayload);
+    const catalog = tree.catalogs[0];
+    const other = structuredClone(catalog.databases[0]);
+    const fqn = 'hive.hotel_dw.orders';
+    other.database_name = 'hotel_dw';
+    Object.assign(other.tables[0], { database_name: 'hotel_dw', table_fqn: fqn });
+    catalog.databases.push(other);
+    const detail = { ...detailsByFqn['hive.air_dw.orders'], table_fqn: fqn, database_name: 'hotel_dw' };
+    const fetch = warehouseFetch().mockResolvedValueOnce(jsonResponse({ code: 'OK', data: tree }));
+    vi.stubGlobal('fetch', fetch);
+    render(<ZoneBWarehousePanel project={WAREHOUSE_PROJECT} />);
+    const user = userEvent.setup();
+    await screen.findByTestId('zone-b-detail-fqn');
+    const row = screen.getByRole('button', { name: fqn });
+    fetch.mockResolvedValueOnce(jsonResponse({ code: 'OK', data: { ...detail, batch_id: 'dtb_batch_1' } }));
+    await user.click(row);
+    expect(await screen.findByRole('alert')).toHaveTextContent('批次');
+    expect(screen.queryByTestId('zone-b-detail-fqn')).toBeNull();
+    fetch.mockResolvedValueOnce(jsonResponse({ code: 'OK', data: detail }));
+    await user.click(screen.getByRole('button', { name: '重试' }));
+    expect(await screen.findByTestId('zone-b-detail-fqn')).toHaveTextContent(fqn);
+    expect(fetch.mock.calls.at(-1)?.[0]).toContain('/tables/hive.hotel_dw.orders?batch_id=dtb_batch_2');
+    await user.click(screen.getByRole('button', { name: '返回目录' }));
+    expect(row).toHaveFocus();
+  });
+
+  it('selects the complete name for manual copy when the clipboard rejects access', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(navigator.clipboard, 'writeText').mockRejectedValueOnce(new Error('denied'));
+    vi.stubGlobal('fetch', warehouseFetch());
+    render(<ZoneBWarehousePanel project={WAREHOUSE_PROJECT} />);
+    await user.click(await screen.findByTestId('btn-copy-table-fqn'));
+    expect(await screen.findByText(/手动复制/)).toBeVisible();
+    expect(window.getSelection()?.toString()).toBe('hive.air_dw.orders');
+    expect(screen.queryByText('已复制三段表名')).toBeNull();
+  });
+
+  it('rejects samples exceeding the requested limit and never renders excess rows', async () => {
+    vi.stubGlobal('fetch', warehouseFetch(async () => success({ ...sampleData, rows: Array(21).fill(sampleData.rows[0]) })));
+    render(<ZoneBWarehousePanel project={WAREHOUSE_PROJECT} canSample />);
+    await userEvent.click(await screen.findByTestId('tab-zone-b-sample'));
+    await userEvent.click(screen.getByRole('button', { name: '开始取样' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('行数');
+    expect(screen.queryByRole('table')).toBeNull();
+  });
+
   it('samples only on demand and clears personal rows on table change', async () => {
     const user = userEvent.setup();
     const fetchMock = warehouseFetch(async () => success());

@@ -98,7 +98,7 @@ const VIEW_MAP = new Map<string, ViewDefinition>(WORKBENCH_VIEWS.map((v) => [v.i
 const PROJECT_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 
 const LOCATORS = new Set([
-  'tab', 'search', 'job_id', 'proposal', 'commit_sha', 'batch_id', 'a_snapshot_ref',
+  'tab', 'search', 'job_id', 'b_version', 'proposal', 'commit_sha', 'batch_id', 'a_snapshot_ref',
   'release_id', 'version', 'entity_id', 'tag', 'snapshot_id',
 ]);
 

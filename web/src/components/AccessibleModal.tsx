@@ -76,6 +76,7 @@ export function AccessibleModal({
       <div
         className="fixed inset-0 bg-black/45"
         aria-hidden="true"
+        onMouseDown={event => event.preventDefault()}
         onClick={() => onCloseRef.current()}
       />
       <div

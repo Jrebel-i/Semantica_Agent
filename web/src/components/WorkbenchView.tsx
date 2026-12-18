@@ -76,13 +76,14 @@ export function WorkbenchView(props: Props) {
     {activeProject?.status === 'archived' && <div data-testid="project-archived-banner">
       <RequestStateView state={{ kind: 'archived-readonly', onRetry: onRefreshProjects }} />
     </div>}
-    {canOpen(session, activeProject, view, subView) && <Panel key={JSON.stringify([session.user.user_id, session.session_id, projectId, activeProject?.status])} {...props} />}
+    {canOpen(session, activeProject, view, subView) && <Panel key={JSON.stringify([session.user.user_id, session.session_id, projectId, activeProject?.type, activeProject?.status])} {...props} />}
   </div>;
 }
 
 function Panel(props: Props) {
   const { route, activeProject: project, session, onUnauthorized, onLogout, onRefreshSession } = props;
   const { view, projectId, subView } = route;
+  const { search } = useLocation();
   const workspace = canAccessView(session, 'settings', projectId);
   const ask = canAccessView(session, 'ask', projectId);
   const hasKey = !!session.credential_status?.litellm_sk_bound;
@@ -98,12 +99,14 @@ function Panel(props: Props) {
     case 'ask': return <ChatPanel {...{ project, session, models }} />;
     case 'evaluation': return <EvaluationPanel {...shared} {...{ models, ask, workspace, hasKey }} bound={!!session.credential_status?.dtb_dev_key_bound} />;
     case 'tickets': return <TicketPanel {...shared} canEvolve={canAccessView(session, 'distillation', projectId)} />;
-    case 'retrieval': return <RetrievalPanel {...shared} />;
-    case 'distillation': return <DistillationReviewPanel {...shared} platformAdmin={isPlatformAdmin(session)} subView={subView} canAlign={knowledge} canRetryFeedback={ask} />;
+    case 'retrieval': return <RetrievalPanel key={`${project.type}:${knowledge}`} {...shared} canReadAssets={knowledge} />;
+    case 'distillation': return <DistillationReviewPanel {...shared} alignmentSearch={subView === 'alignment' ? search : undefined}
+      canReadBuilds={canAccessView(session, 'builds', projectId)} platformAdmin={isPlatformAdmin(session)} subView={subView} canAlign={knowledge} canRetryFeedback={ask} />;
     case 'builds':
-      if (subView === 'diff') return <BuildDiffPanel projectId={project.project_id} onUnauthorized={onUnauthorized} />;
+      if (subView === 'diff') return <BuildDiffPanel canAlign={knowledge && canAccessView(session, 'distillation', projectId)} projectId={project.project_id} onUnauthorized={onUnauthorized} />;
       if (subView === 'dtb-pull') return <DtbPullPanel {...shared} />;
-      return <BuildPanel {...shared} canGovernDocuments={knowledge && hasAnyPermission(session, ['iam:grant_users'], projectId)} />;
+      return <BuildPanel {...shared} canDebug={canAccessView(session, 'retrieval', projectId)}
+        canGovernDocuments={knowledge && hasAnyPermission(session, ['iam:grant_users'], projectId)} />;
     case 'knowledge':
       if (subView === 'documents' || !subView) return <ZoneADocumentsPanel {...shared} platformAdmin={isPlatformAdmin(session)} canMigrate={ask && canAccessView(session, 'distillation', projectId)} />;
       if (subView === 'warehouse') return <ZoneBWarehousePanel {...shared} canSample={ask && project.status === 'active'} />;

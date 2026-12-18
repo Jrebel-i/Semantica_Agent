@@ -3219,6 +3219,8 @@ export interface components {
         };
         /** AlignmentReport */
         AlignmentReport: {
+            /** B Version */
+            b_version?: string | null;
             /**
              * Failed
              * @default 0
@@ -3239,6 +3241,8 @@ export interface components {
         };
         /** AlignmentScan */
         AlignmentScan: {
+            /** Expected B Version */
+            expected_b_version?: string | null;
             /**
              * Limit
              * @default 60
@@ -5839,6 +5843,8 @@ export interface components {
         };
         /** DebugResults */
         DebugResults: {
+            /** A Recall Enabled */
+            a_recall_enabled: boolean;
             /** Channels */
             channels: string[];
             /** Degraded */

@@ -30,6 +30,7 @@ export function ZoneBSamplePanel({ detail, onUnauthorized }: Props) {
   }, []);
 
   async function sample() {
+    if (pending || denied || limit > 20 || detail.query_policy !== 'queryable') return;
     const { generation, signal } = guard.current.next();
     setResult(null);
     setPending(true);
@@ -54,13 +55,17 @@ export function ZoneBSamplePanel({ detail, onUnauthorized }: Props) {
       setError(sampleErrors[409]);
       return;
     }
+    if (data.rows.length > limit) {
+      setError('实际返回行数超过取样上限，已丢弃结果。');
+      return;
+    }
     setResult(data);
   }
 
   return (
     <div className="space-y-3">
       <p className="text-[var(--muted)]">
-        使用本人的数仓取数凭据，只读当前发布中已授权的列。样本仅在此处显示，不写入共享快照或索引。
+        使用本人数仓凭据，只读当前发布的授权列，最多 20 行。样本仅本人可见，不写入共享快照或索引。
       </p>
       <fieldset disabled={pending || denied} className="min-w-0 space-y-3">
         <details className="rounded-lg border border-[var(--line)] bg-[var(--sheet)] p-2">
@@ -94,7 +99,7 @@ export function ZoneBSamplePanel({ detail, onUnauthorized }: Props) {
             </select>
           </label>
           <button type="button" onClick={sample}
-            className="rounded-lg bg-[#24533f] px-3 py-2 font-medium text-white disabled:opacity-50">
+            className="rounded-lg bg-[var(--primary)] px-3 py-2 font-medium text-white disabled:opacity-50">
             {pending ? '取样中…' : '开始取样'}
           </button>
         </div>
@@ -102,13 +107,13 @@ export function ZoneBSamplePanel({ detail, onUnauthorized }: Props) {
       {error && <p role="alert">{error}</p>}
       {result && (
         <>
-          <p className="break-all">分区 {Object.entries(result.partitions)
+          <p className="break-all">分区筛选 {Object.entries(result.partitions)
             .map(([key, value]) => `${key}=${value}`).join(' · ') || '无分区'} · 取样时间 {result.sampled_at}</p>
           <p className="break-all text-xs text-[var(--muted)]">
-            发布 {result.release_id} · {result.rows.length} 行 · {result.columns.length} 列
+            发布 {result.release_id} · 实际返回 {result.rows.length} 行 · {result.columns.length} 列
           </p>
           {!result.rows.length && <p role="status">本次取样未返回数据。</p>}
-          <div className="max-h-80 overflow-auto rounded-lg border border-[var(--line)]">
+          <div tabIndex={0} role="region" aria-label="滚动查看取样数据" className="max-h-80 overflow-auto rounded-lg border border-[var(--line)]">
             <table aria-label="个人取样结果" className="w-full whitespace-pre text-left font-mono text-xs">
               <thead className="sticky top-0 bg-[var(--sheet)]">
                 <tr>{result.columns.map(column => <th key={column} scope="col" className="p-2">{column}</th>)}</tr>

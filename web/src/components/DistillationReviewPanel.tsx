@@ -76,6 +76,8 @@ interface DistillationReviewPanelProps {
   platformAdmin?: boolean;
   canRetryFeedback?: boolean;
   canAlign?: boolean;
+  alignmentSearch?: string;
+  canReadBuilds?: boolean;
   onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
 }
 
@@ -111,7 +113,9 @@ function Channel(props:DistillationReviewPanelProps){
   const channel = props.subView;
   if(channel==='alignment'){
     if(props.project.type!=='warehouse') return <p role="alert">纯知识项目不支持 B-C 对齐。</p>;
-    if(props.canAlign) return <AlignmentReview projectId={props.project.project_id} readOnly={props.project.status!=='active'}
+    if(props.canAlign) return <AlignmentReview key={`${props.alignmentSearch}:${props.canReadBuilds}`}
+      search={props.alignmentSearch} canReadBuilds={props.canReadBuilds}
+      projectId={props.project.project_id} readOnly={props.project.status!=='active'}
       onUnauthorized={props.onUnauthorized} render={id=><ProposalReviewPanel {...props} fixedId={id}/>}/>;
   }
   if (channel === 'coldstart' && props.project.type !== 'warehouse') return <p role="alert">纯知识项目不支持历史 SQL 扫描。</p>;

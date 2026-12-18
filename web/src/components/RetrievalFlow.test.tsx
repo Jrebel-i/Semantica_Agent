@@ -5,10 +5,11 @@ import { afterEach, expect, it, vi } from 'vitest';
 import type { components } from '../api/schema.generated';
 import type { ProjectItem } from '../lib/projectsApi';
 import { parseWorkbenchPath } from '../lib/routes';
+import { documentCitation } from './RetrievalPanel';
 import { WorkbenchView } from './WorkbenchView';
 const created = '2026-12-15T02:00:00Z';
 function view(id = 'kb', allowed = true,
-  type: ProjectItem['type'] = 'knowledge_only') {
+  type: ProjectItem['type'] = 'knowledge_only', assets = false) {
   const project: ProjectItem = {
     storage_backend: 'postgresql',
     project_id: id, type, name: id, status: 'active', description: '', b_table_count: 0,
@@ -27,7 +28,7 @@ function view(id = 'kb', allowed = true,
             user_id: 'user', username: 'user', display_name: '维护者', auth_method: 'sso',
             status: 'active', role_id: 'maintainer', role_name: '维护者', permissions: ['retrieval:debug'],
           },
-          authorized_projects: [{ project_id: id, effective_permissions: allowed ? ['retrieval:debug'] : [] }],
+          authorized_projects: [{ project_id: id, effective_permissions: allowed ? ['retrieval:debug', ...(assets ? ['knowledge:assets'] : [])] : [] }],
         }}
         clientBuild={null} versionState={null} readinessState={null}
         isRefreshingStatus={false} onRefreshStatus={() => {}}
@@ -45,7 +46,7 @@ function results(hits: components['schemas']['SearchHit'][] = [], degraded: stri
   release_id = '1234567890abcdef1234567890abcdef',
   channels = ['exact', 'lexical', 'vector', 'c_graph', 'dim_values']) {
   return Response.json({ code: 'OK', message: 'OK', request_id: 'req_search',
-    data: { release_id, hits, degraded, storage_backend: 'postgresql', channels } });
+    data: { release_id, hits, degraded, a_recall_enabled: true, storage_backend: 'postgresql', channels } });
 }
 
 it('requires project debug permission and searches knowledge sources without B', async () => {
@@ -244,6 +245,92 @@ it('reports the actual backend, executed channels and per-channel scores indepen
   expect(screen.getByText('精确术语 · 1 · 第 1 名')).toBeVisible();
   expect(screen.getByText('全文关键词 · 0.7 · 第 3 名')).toBeVisible();
   expect(screen.getByText('语义向量 · 0.86 · 第 2 名')).toBeVisible();
+});
+
+it.each([
+  ['doc_b49c8c4bd79146@ver_5c39bb3e2fb542 · sec_1 · L1–3', { docId: 'doc_b49c8c4bd79146', versionId: 'ver_5c39bb3e2fb542', sectionId: 'sec_1', range: { start_line: 1, end_line: 3 } }],
+  ['doc_1 · sec_1 · L1–3', null],
+  ['doc_1@ver_1 · sec_1 · L4–3', null],
+  ['../doc_1@ver_1 · sec_1 · L1–3', null],
+  ['doc_1@ver_1 · sec_1 · L0–1', null],
+] as const)('accepts only complete versioned document citations %s', (source, expected) => {
+  expect(documentCitation(source)).toEqual(expected);
+});
+
+it('reads an archived document at the cited lines and rejects a different version', async () => {
+  const hit = { ...doc, source: 'doc_b49c8c4bd79146@ver_5c39bb3e2fb542 · sec_1 · L1–1' };
+  const detail = (version_id: string) => Response.json({ code: 'OK', data: {
+    project_id: 'kb', doc_id: 'doc_b49c8c4bd79146', active_version: { version_id }, is_frozen: true,
+    lines: [{ section_id: 'sec_1', line_no: 1, text: '原发布依据' }],
+  }});
+  const fetch = vi.fn().mockResolvedValueOnce(results([hit])).mockResolvedValueOnce(detail('ver_5c39bb3e2fb542'))
+    .mockResolvedValueOnce(detail('ver_new'));
+  vi.stubGlobal('fetch', fetch);
+  render(view('kb', true, 'knowledge_only', true));
+  const user = userEvent.setup();
+  await submit(user);
+  const open = await screen.findByRole('button', { name: '打开同版资产' });
+  await user.click(open);
+  expect(fetch.mock.calls[1][0]).toContain('version_id=ver_5c39bb3e2fb542&section_id=sec_1&start_line=1&end_line=1');
+  expect(await screen.findByText('原发布依据')).toBeVisible();
+  await user.click(open);
+  expect(await screen.findByRole('alert')).toHaveTextContent('同版资产不可用');
+  expect(screen.queryByText('原发布依据')).toBeNull();
+});
+
+it('pins the initial search and distinguishes suppressed recall from no matches', async () => {
+  const release = 'b'.repeat(32);
+  const fetch = vi.fn().mockResolvedValueOnce(Response.json({ code: 'OK', data: {
+    release_id: release, a_recall_enabled: false, storage_backend: 'postgresql', hits: [], degraded: [], channels: ['exact'],
+  }}));
+  vi.stubGlobal('fetch', fetch);
+  render(view());
+  const user = userEvent.setup();
+  await user.type(screen.getByLabelText('指定发布号'), release);
+  await user.click(screen.getByLabelText(/C 区/));
+  await submit(user);
+  expect(JSON.parse(fetch.mock.calls[0][1].body)).toMatchObject({ release_id: release, zones: ['A'] });
+  expect(await screen.findByText(/A 区在线召回已关闭/)).toBeVisible();
+  expect(screen.queryByText(/未命中/)).toBeNull();
+});
+
+it('keeps knowledge-only evidence accessible without offering warehouse publication reads', async () => {
+  const fetch = vi.fn().mockResolvedValueOnce(results([{ ...metric, kind: 'concept', reasons: [], source_path: 'c_zone/ontology/net.ontology.yaml' }]));
+  vi.stubGlobal('fetch', fetch);
+  render(view('kb', true, 'knowledge_only', true));
+  await submit(userEvent.setup());
+  expect(await screen.findByRole('button', { name: /查看来源/ })).toBeVisible();
+  expect(screen.queryByText('打开同版资产')).toBeNull();
+});
+
+it('keeps valid hits after a capability error on the optional published catalog', async () => {
+  const fetch = vi.fn().mockResolvedValueOnce(results([{ ...metric, reasons: [], source_path: 'c_zone/metrics/net.yaml' }]))
+    .mockResolvedValueOnce(Response.json({ code: 'WAREHOUSE_REQUIRED' }, { status: 422 }));
+  vi.stubGlobal('fetch', fetch);
+  render(view('sales', true, 'warehouse', true));
+  const user = userEvent.setup();
+  await submit(user);
+  await user.click(await screen.findByRole('button', { name: '打开同版资产' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('同版资产不可用');
+  expect(screen.getByText('净销售额')).toBeVisible();
+});
+
+it('opens a published definition only with target permission and clears it on revocation', async () => {
+  const release = '1234567890abcdef1234567890abcdef';
+  const hit = { ...metric, reasons: [], source_path: 'c_zone/metrics/net.yaml' };
+  const fetch = vi.fn().mockResolvedValueOnce(results([hit])).mockResolvedValueOnce(Response.json({ code: 'OK', data: {
+    release_id: release, items: [{ entity_ref: hit.ref, file_path: hit.source, definition: { description: '原版口径' } }],
+    evidence_manifest: [{ entity_ref: hit.ref, section_anchor: null, revision: 3, evidence_sha256: 'a'.repeat(64) }],
+  }}));
+  vi.stubGlobal('fetch', fetch);
+  const { rerender } = render(view('sales', true, 'warehouse', true));
+  const user = userEvent.setup();
+  await submit(user);
+  await user.click(await screen.findByRole('button', { name: '打开同版资产' }));
+  expect(fetch.mock.calls[1][0]).toContain('published?release_id=' + release);
+  expect(await screen.findByText(/原版口径/)).toHaveTextContent(/获批修订 3.*证据摘要/);
+  rerender(view('sales', true, 'warehouse'));
+  expect(screen.queryByText(/原版口径|打开同版资产/)).toBeNull();
 });
 
 it('rejects evidence for the wrong release', async () => {

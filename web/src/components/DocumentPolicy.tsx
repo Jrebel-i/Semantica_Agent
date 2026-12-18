@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { RequestGenerationGuard, type ApiResult } from '../lib/apiClient';
 import { changePolicy, previewPolicy, type PolicyChange, type PolicyPreview } from '../lib/buildsApi';
+import { useDraftDismissal } from './useDraftDismissal';
 import { AccessibleModal } from './AccessibleModal';
 
 const labels = { bootstrap: '冷启动', continuous: '持续治理', frozen: '冻结归档' };
@@ -9,38 +10,41 @@ const secondary = 'rounded-lg border border-[var(--line)] px-3 py-1.5 hover:bg-[
 
 export function policyLabel(mode: string | null | undefined, online: boolean | null | undefined) {
   if (!mode || !Object.hasOwn(labels, mode) || online == null) return '策略未记录';
+  if ((mode === 'frozen' && online) || (mode === 'bootstrap' && !online)) return '策略状态冲突，请重新核对';
   return `${labels[mode as PolicyChange['mode']]} · 在线召回${online ? '开启' : '关闭'}`;
 }
 
+type PolicyDraft = {
+  mode: PolicyPreview['mode'];
+  online: boolean;
+  reason: string;
+  regression: string;
+  differences: string;
+  authorize: boolean;
+  reviews: NonNullable<PolicyChange['reviews']>;
+};
+
 interface FormProps {
   preview: PolicyPreview;
+  draft: PolicyDraft;
+  update: (fields: Partial<PolicyDraft>) => void;
+  stale: boolean;
   busy: boolean;
   locked: boolean;
   onSubmit: (change: PolicyChange) => void;
 }
 
-function PolicyForm({ preview, busy, locked, onSubmit }: FormProps) {
-  const [mode, setMode] = useState(preview.mode);
-  const [online, setOnline] = useState(preview.online_recall);
-  const [reason, setReason] = useState('');
-  const [authorize, setAuthorize] = useState(false);
-  const [reviews, setReviews] = useState<NonNullable<PolicyChange['reviews']>>({});
-  const [regression, setRegression] = useState('');
-  const [differences, setDifferences] = useState('');
+function PolicyForm({ preview, draft, update, stale, busy, locked, onSubmit }: FormProps) {
+  const { mode, online, reason, authorize, reviews, regression, differences } = draft;
   const unfreeze = preview.mode === 'frozen' && mode !== 'frozen';
   const changed = mode !== preview.mode || online !== preview.online_recall;
   const reviewed = preview.documents.every(doc => reviews[doc.version_id]) &&
     !preview.blockers.length && !!regression.trim() && differences === '0';
-  const ready = changed && !locked && !busy && !preview.pending_mode && reason.trim() &&
+  const ready = changed && !stale && !locked && !busy && !preview.pending_mode && reason.trim() &&
     (!unfreeze || authorize) && (online || reviewed);
 
   function selectTarget(target: PolicyChange['mode'], recall: boolean) {
-    setMode(target);
-    setOnline(recall);
-    setAuthorize(false);
-    setReviews({});
-    setRegression('');
-    setDifferences('');
+    update({ mode: target, online: recall, authorize: false, reviews: {}, differences: '' });
   }
 
   return (
@@ -77,14 +81,14 @@ function PolicyForm({ preview, busy, locked, onSubmit }: FormProps) {
             </label>
           </div>
         </div>
-        <p className="text-[var(--muted)]">目标写入 · {mode === 'frozen' ? '冻结' : '开放'} · 后台取证按原授权保留</p>
+        <p className="text-[var(--muted)]">候选预览 · 全量构建发布后切换召回策略。目标写入 · {mode === 'frozen' ? '冻结' : '开放'} · 后台取证按原授权保留</p>
         {mode === 'bootstrap' && <p>开放文档写入与召回，优先采用 C 区已审口径。纯知识项目可长期保留 A 区。</p>}
         {mode === 'continuous' && <p>保留上传、迁移和重试。默认关闭在线召回，仍可按授权核验历史依据。</p>}
         {(mode === 'frozen' || unfreeze) && (
           <p>从提交冻结候选起暂停上传、更新、迁移和撤回。冻结不等于撤权，仍可按授权核验历史依据。解除冻结不会恢复已撤权限。</p>
         )}
         {unfreeze && <label className="flex items-center gap-2 font-semibold">
-          <input type="checkbox" checked={authorize} onChange={event => setAuthorize(event.target.checked)} />
+          <input type="checkbox" checked={authorize} onChange={event => update({ authorize: event.target.checked })} />
           我授权解除写入冻结，发布成功后恢复写入
         </label>}
         <section className="space-y-2">
@@ -104,7 +108,7 @@ function PolicyForm({ preview, busy, locked, onSubmit }: FormProps) {
                   const next = { ...reviews };
                   if (choice === 'covered' || choice === 'background') next[doc.version_id] = choice;
                   else delete next[doc.version_id];
-                  setReviews(next);
+                  update({ reviews: next });
                 }}>
                 <option value="">待处理，仍有规则缺口或争议</option>
                 <option value="covered" disabled={!doc.evidence_refs.length}>关键规则已由 C 区承接</option>
@@ -116,16 +120,16 @@ function PolicyForm({ preview, busy, locked, onSubmit }: FormProps) {
         {!online && <div className="grid gap-3 sm:grid-cols-[1fr_9rem]">
           <label>人工金标回归记录
             <textarea className={field} maxLength={500} required placeholder="填写题集、核对范围和结论"
-              value={regression} onChange={event => setRegression(event.target.value)} />
+              value={regression} onChange={event => update({ regression: event.target.value })} />
           </label>
           <label>回归差异数
             <input aria-label="回归差异数" className={field} type="number" min={0} step={1} required value={differences}
-              onChange={event => setDifferences(event.target.value)} />
+              onChange={event => update({ differences: event.target.value })} />
             <span className="text-[var(--muted)]">仅无差异时可提交</span>
           </label>
         </div>}
         <label className="block">变更理由
-          <input className={field} required maxLength={200} value={reason} onChange={event => setReason(event.target.value)} />
+          <input className={field} required maxLength={200} value={reason} onChange={event => update({ reason: event.target.value })} />
         </label>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <p>{changed ? `目标 · ${policyLabel(mode, online)}` : '请选择不同的模式或召回设置'}</p>
@@ -151,6 +155,20 @@ export function DocumentPolicy({ projectId, locked, accessDenied, onSubmitted }:
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const guard = useRef(new RequestGenerationGuard());
+  const [draft, setDraft] = useState<PolicyDraft | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const dirty = !!draft && !!preview && (draft.mode !== preview.mode || draft.online !== preview.online_recall ||
+    !!draft.reason || !!draft.regression || !!draft.differences || draft.authorize || !!Object.keys(draft.reviews).length);
+  function close() {
+    guard.current.abort();
+    setDraft(null);
+    setPreview(null);
+    setOpen(false);
+    setRefreshing(false);
+    setBusy(false);
+    setError('');
+  }
+  const editor = useDraftDismissal(dirty, busy, close);
 
   useEffect(() => {
     const requests = guard.current;
@@ -159,13 +177,36 @@ export function DocumentPolicy({ projectId, locked, accessDenied, onSubmitted }:
 
   async function load() {
     setOpen(true);
-    setPreview(null);
+    setRefreshing(true);
     setError('');
     const { generation, signal } = guard.current.next();
     const result = await previewPolicy(projectId, signal);
-    if (!guard.current.isCurrent(generation) || accessDenied(result)) return;
-    if (result.ok && result.data) setPreview(result.data);
-    else setError(result.message || '预览不可用，请重试。');
+    if (!guard.current.isCurrent(generation)) return;
+    if (accessDenied(result)) return close();
+    setRefreshing(false);
+    const next = result.data;
+    if (!result.ok || !next) {
+      setError('预览未更新，请重新预览后提交。');
+      return;
+    }
+    const priorDocs = new Map((preview?.documents ?? []).map(doc => [doc.version_id, doc]));
+    setDraft(previous => {
+      if (!previous) return { mode: next.mode, online: next.online_recall, reason: '', regression: '',
+        differences: '', reviews: {}, authorize: false };
+      const reviews: PolicyDraft['reviews'] = {};
+      for (const doc of next.documents) {
+        const choice = previous.reviews[doc.version_id];
+        const prior = priorDocs.get(doc.version_id);
+        const sameEvidence = prior &&
+          JSON.stringify(prior.evidence_refs) === JSON.stringify(doc.evidence_refs) &&
+          JSON.stringify(prior.terms) === JSON.stringify(doc.terms);
+        if (sameEvidence && (choice === 'background' || (choice === 'covered' && doc.evidence_refs.length))) {
+          reviews[doc.version_id] = choice;
+        }
+      }
+      return { ...previous, reviews, authorize: false };
+    });
+    setPreview(next);
   }
 
   async function submit(change: PolicyChange) {
@@ -173,14 +214,17 @@ export function DocumentPolicy({ projectId, locked, accessDenied, onSubmitted }:
     setBusy(true);
     const { generation, signal } = guard.current.next();
     const result = await changePolicy(projectId, change, signal);
-    if (!guard.current.isCurrent(generation) || accessDenied(result)) return;
+    if (!guard.current.isCurrent(generation)) return;
+    if (accessDenied(result)) return close();
     setBusy(false);
-    if (result.ok || result.httpStatus === 0 || result.httpStatus >= 500) {
-      setOpen(false);
-      onSubmitted(result.ok ? result.data?.job_id : undefined);
+    if (result.ok) {
+      close();
+      onSubmitted(result.data?.job_id);
+    } else if (result.httpStatus === 0 || result.httpStatus === 408 || result.httpStatus >= 500) {
+      setError('未能确认提交结果，请核对构建记录并重新预览。');
+      onSubmitted();
     } else {
-      setPreview(null);
-      setError(`${result.message}（${result.code}），请重新预览并核对。`);
+      setError(`策略未提交（${result.code}），请重新预览并核对。`);
     }
   }
 
@@ -189,12 +233,15 @@ export function DocumentPolicy({ projectId, locked, accessDenied, onSubmitted }:
       <button className={secondary} onClick={() => void load()}>A 区治理</button>
       <AccessibleModal open={open} title="A 区治理" maxWidthClass="max-w-3xl"
         description="变更将生成新候选。校验通过后整版生效，失败时保留当前版本。"
-        onClose={() => { if (!busy) { guard.current.abort(); setOpen(false); } }}>
+        onClose={editor.dismiss}>
         {error && <p role="alert">{error}</p>}
-        {!preview && !error && <p role="status">正在核对文档与发布版本…</p>}
-        {preview && <PolicyForm preview={preview} busy={busy} locked={locked} onSubmit={submit} />}
-        <button className={`mt-3 ${secondary}`} disabled={busy} onClick={() => void load()}>重新预览</button>
+        {refreshing && <p role="status">正在核对文档与发布版本…</p>}
+        {preview && draft && <PolicyForm preview={preview} draft={draft} stale={!!error || refreshing}
+          update={fields => setDraft({ ...draft, ...fields })} busy={busy} locked={locked} onSubmit={submit} />}
+        <button className={`mt-3 ${secondary}`} disabled={busy || refreshing} onClick={() => void load()}>重新预览</button>
+        <button className={`ml-3 ${secondary}`} disabled={busy} onClick={editor.dismiss}>取消</button>
       </AccessibleModal>
+      {editor.confirmation}
     </>
   );
 }

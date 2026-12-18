@@ -18,6 +18,8 @@ import { RequestStateView, type RequestViewState } from './RequestStateView';
 
 type ErrorBannerState = Extract<RequestViewState, { kind: 'error' | 'forbidden' }>;
 
+export type LineageControls = { direction: 'upstream' | 'downstream' | 'both'; hops: number };
+
 interface ZoneBLineagePanelProps {
   projectId: string;
   tableFqn: string;
@@ -25,8 +27,12 @@ interface ZoneBLineagePanelProps {
   columns: ZoneBColumnDetail[];
   selectedColumn: string | null;
   onSelectColumn: (col: string | null) => void;
-  onJumpToTable: (tableFqn: string) => void;
-  onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
+  controls: LineageControls;
+  onControls: (next: LineageControls) => void;
+  onInvalidate: () => void;
+  onJumpToTable: (tableFqn: string, column: string | null, nodeId: string) => void;
+  onDenied: (res: ApiResult<unknown>) => void;
+  onGraphReady: () => void;
 }
 
 function toErrorState(res: ApiResult<unknown>): ErrorBannerState {
@@ -54,22 +60,21 @@ export function ZoneBLineagePanel({
   selectedColumn,
   onSelectColumn,
   onJumpToTable,
-  onUnauthorized,
+  controls,
+  onControls,
+  onInvalidate,
+  onDenied,
+  onGraphReady,
 }: ZoneBLineagePanelProps) {
   const guardRef = useRef(new RequestGenerationGuard());
-  const [direction, setDirection] = useState<'upstream' | 'downstream' | 'both'>(
-    selectedColumn ? 'upstream' : 'both',
-  );
-  const [hops, setHops] = useState<number>(2);
+  const { direction, hops } = controls;
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<ErrorBannerState | null>(null);
   const [graph, setGraph] = useState<ZoneBLineageGraphData | null>(null);
 
   useEffect(() => {
-    if (selectedColumn) {
-      setDirection('upstream');
-    }
-  }, [selectedColumn]);
+    if (graph && !loading) onGraphReady();
+  }, [graph, loading, onGraphReady]);
 
   const loadGraph = useCallback(
     async (
@@ -80,6 +85,7 @@ export function ZoneBLineagePanel({
       hopCount: number,
       targetBatchId: string,
     ) => {
+      onInvalidate();
       const { generation, signal } = guardRef.current.next();
       setLoading(true);
       setError(null);
@@ -99,16 +105,22 @@ export function ZoneBLineagePanel({
 
       setLoading(false);
       if (!res.ok || !res.data) {
-        if (res.httpStatus === 401 && onUnauthorized) {
-          onUnauthorized({ code: res.code, message: res.message, requestId: res.requestId });
-        }
+        if (res.httpStatus === 401 || res.httpStatus === 403) return onDenied(res);
         setGraph(null);
         setError(toErrorState(res));
         return;
       }
-      setGraph(res.data);
+      const data = res.data;
+      if (data.project_id !== targetProjectId || data.batch_id !== targetBatchId ||
+          data.root_table_fqn !== targetFqn || (data.root_column ?? null) !== colName ||
+          data.direction !== dir || data.hops !== hopCount) {
+        setGraph(null);
+        setError({ kind: 'error', message: '血缘与当前表、字段或批次不符，请重新核对。' });
+        return;
+      }
+      setGraph(data);
     },
-    [onUnauthorized],
+    [onDenied, onInvalidate],
   );
 
   useEffect(() => {
@@ -122,13 +134,13 @@ export function ZoneBLineagePanel({
   return (
     <div data-testid="zone-b-lineage-tab" className="space-y-4">
       <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-3 text-[12px]">
-        <label className="inline-flex items-center gap-1.5">
-          <span className="text-[var(--muted)]">追溯粒度:</span>
+        <label className="inline-flex min-w-0 max-w-full items-center gap-1.5">
+          <span className="shrink-0 text-[var(--muted)]">追溯粒度</span>
           <select
             data-testid="select-lineage-column"
             value={selectedColumn ?? ''}
             onChange={(e) => onSelectColumn(e.target.value || null)}
-            className="rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2 py-1 font-mono text-[12px]"
+            className="min-w-0 rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2 py-1 font-mono text-[12px]"
           >
             <option value="">全表级 ({tableFqn})</option>
             {columns.map((c) => (
@@ -145,7 +157,7 @@ export function ZoneBLineagePanel({
             data-testid="select-lineage-direction"
             value={direction}
             onChange={(e) =>
-              setDirection(e.target.value as 'upstream' | 'downstream' | 'both')
+              onControls({ ...controls, direction: e.target.value as LineageControls['direction'] })
             }
             className="rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2 py-1 text-[12px]"
           >
@@ -160,7 +172,7 @@ export function ZoneBLineagePanel({
           <select
             data-testid="select-lineage-hops"
             value={String(hops)}
-            onChange={(e) => setHops(Number(e.target.value))}
+            onChange={(e) => onControls({ ...controls, hops: Number(e.target.value) })}
             className="rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2 py-1 font-mono text-[12px]"
           >
             {[1, 2, 3, 4, 5].map((h) => (
@@ -204,9 +216,10 @@ export function ZoneBLineagePanel({
         <div className="space-y-4">
           <div
             data-testid="zone-b-lineage-disclaimer"
-            className="rounded-xl border border-sky-500/30 bg-sky-500/10 p-3 text-[12px]"
+            className="rounded-xl bg-[var(--tint)] p-3 text-[13px]"
           >
-            <div className="font-semibold text-[var(--ink)]">{graph.join_proof_disclaimer}</div>
+            <p className="font-semibold">加工血缘只说明数据来源。表关联证明需另行核验关联键、唯一性和有效期。</p>
+            <p>{graph.join_proof_disclaimer}</p>
             <div className="mt-1 flex flex-wrap gap-3 font-mono text-[11px] text-[var(--muted)]">
               <span>lineage_hash={graph.lineage_hash ? `${graph.lineage_hash.slice(0, 12)}…` : '—'}</span>
               <span>etl_ast_hash={graph.etl_ast_hash ? `${graph.etl_ast_hash.slice(0, 12)}…` : 'unknown'}</span>
@@ -252,6 +265,9 @@ export function ZoneBLineagePanel({
             <div className="space-y-2 text-[12px]">
               {(graph.nodes ?? []).map((node, idx) => {
                 const isSelf = node.table_fqn === tableFqn;
+                const expectedId = node.column_name ? `${node.table_fqn}::${node.column_name}` : node.table_fqn;
+                const resolved = node.jump_allowed && node.jump_status === 'resolved' && !node.jump_warning &&
+                  node.node_id === expectedId && node.table_fqn?.split('.').length === 3;
                 return (
                   <div
                     key={node.node_id}
@@ -284,11 +300,13 @@ export function ZoneBLineagePanel({
                       )}
                     </div>
 
-                    {node.jump_allowed && node.table_fqn && !isSelf ? (
+                    {resolved && node.table_fqn && !isSelf ? (
                       <button
                         type="button"
                         data-testid={`btn-lineage-jump-${node.table_fqn}`}
-                        onClick={() => onJumpToTable(node.table_fqn!)}
+                        aria-label={`跳转到 ${node.table_fqn}`}
+                        data-lineage-node={node.node_id}
+                        onClick={() => onJumpToTable(node.table_fqn!, node.column_name ?? null, node.node_id)}
                         className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--accent)] bg-[var(--tint)] px-2.5 py-1 font-mono text-[11px] font-medium text-[var(--accent)] hover:opacity-90"
                       >
                         <ExternalLink className="h-3 w-3" />

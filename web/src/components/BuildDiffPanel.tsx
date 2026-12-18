@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
+import { buildWorkbenchPath, sanitizeWorkbenchSearch } from '../lib/routes';
+import { AssetImpacts } from './AssetImpacts';
 import { RequestGenerationGuard, type ApiRequestOptions } from '../lib/apiClient';
 import { readBuildDiff, type BuildDiff, type BuildPage } from '../lib/buildsApi';
 import { RequestStateView, type RequestViewState } from './RequestStateView';
@@ -81,6 +83,7 @@ function Tables({ report }: { report: BuildDiff }) {
 
 interface Props {
   projectId: string;
+  canAlign: boolean;
   onUnauthorized?: ApiRequestOptions['onUnauthorized'];
 }
 
@@ -90,7 +93,7 @@ export function BuildDiffPanel(props: Props) {
   return <Comparison key={jobId} {...props} jobId={jobId} />;
 }
 
-function Comparison({ projectId, jobId, onUnauthorized }: Props & { jobId: string }) {
+function Comparison({ projectId, jobId, canAlign, onUnauthorized }: Props & { jobId: string }) {
   const [query, setQuery] = useState({ jobId, risk: '', cursors: [0] });
   const [page, setPage] = useState<BuildPage | null>(null);
   const [state, setState] = useState<RequestViewState>({ kind: 'loading' });
@@ -106,6 +109,10 @@ function Comparison({ projectId, jobId, onUnauthorized }: Props & { jobId: strin
     void readBuildDiff(projectId, query.jobId, query.risk, query.cursors.at(-1)!, signal).then(result => {
       if (!requests.isCurrent(generation)) return;
       if (result.ok && result.data) {
+        if (query.jobId && result.data.report && result.data.report.job_id !== query.jobId) {
+          setState({ kind: 'error', message: '报告与所选构建不符，请重新核对。', onRetry: () => setQuery({ ...query }) });
+          return;
+        }
         setPage(result.data);
         return;
       }
@@ -123,12 +130,28 @@ function Comparison({ projectId, jobId, onUnauthorized }: Props & { jobId: strin
   const report = page.report;
   const job = query.jobId ? page.items.find(item => item.job_id === query.jobId) : page.items[0];
   const next = report?.next_cursor;
+  function alignmentLink(entity?: string) {
+    if (!canAlign || !report?.target_snapshot_id) return null;
+    const params = new URLSearchParams({ job_id: report.job_id, b_version: report.target_snapshot_id });
+    if (entity) params.set('entity_ref', entity);
+    const search = sanitizeWorkbenchSearch(params.toString());
+    if (search !== '?' + params.toString()) return null;
+    return <Link className="inline-block font-medium text-[var(--accent)] underline"
+      to={buildWorkbenchPath({ projectId, view: 'distillation', subView: 'alignment' }) + search}>
+      {entity ? `核对 ${entity}` : '进入 B-C 对齐审校'}
+    </Link>;
+  }
   return (
     <section className="space-y-4 text-[13px] [overflow-wrap:anywhere]">
       <header className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="text-[17px] font-semibold">快照差异</h2>
         <button className={button} onClick={() => setQuery({ jobId, risk: '', cursors: [0] })}>刷新快照差异</button>
       </header>
+      <section aria-label="当前生效发布影响" className={card}>
+        <h3 className="font-semibold">当前生效发布影响</h3>
+        <p>当前生效 B · {page.current?.b_version ?? '暂无快照'} · 发布号 {page.current?.release_id ?? '未发布'}</p>
+        <AssetImpacts items={page.impacts} verified={page.impacts_verified} />
+      </section>
       {job?.failure && <p role="alert">{job.failure}</p>}
       {!report ? (
         <RequestStateView state={{ kind: 'empty', title: '暂无可比较的快照',
@@ -136,6 +159,7 @@ function Comparison({ projectId, jobId, onUnauthorized }: Props & { jobId: strin
       ) : (
         <>
           <div className={card}>
+            <h3 className="font-semibold">候选构建对比报告 · {report.job_id} / {report.target_snapshot_id ?? '无 B 批次'}</h3>
             <p>基准发布 · {report.base_release_id}</p>
             <h3 className="text-[15px] font-semibold">
               基准 B · {report.base_snapshot_id ?? '未知'} → 候选 B · {report.target_snapshot_id ?? '未知'}
@@ -155,6 +179,11 @@ function Comparison({ projectId, jobId, onUnauthorized }: Props & { jobId: strin
             </details>
           </div>
           <BuildImpact report={report} />
+          <p>缺少表关联证明、证据已撤回或受损定义未重验时禁止取数。批准和提交后，须重新构建并核对生效发布的恢复依据。</p>
+          {canAlign && report.target_snapshot_id && <nav aria-label="候选对齐审校" className="flex flex-wrap gap-3">
+            {alignmentLink()}
+            {[...new Set([...report.affected, ...Object.keys(report.disabled)])].map(ref => <span key={ref}>{alignmentLink(ref)}</span>)}
+          </nav>}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <label>风险等级
               <select className={`${button} ml-2 bg-[var(--sheet)]`} value={query.risk}

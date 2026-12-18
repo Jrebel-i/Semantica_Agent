@@ -364,11 +364,29 @@ describe('DtbPullFlow integration', () => {
     vi.stubGlobal('fetch', fetchMock);
     render(<App />);
     return {
-      user, config, batches,
+      user, config, batches, fetchMock,
       deliver: () => { delivered = true; },
       failReload: () => { failNextOverview = true; },
     };
   }
+
+  it('refuses an overview from a different project before exposing any batches', async () => {
+    const { config } = openPullPanel();
+    config.project_id = 'proj_kb';
+    expect(await screen.findByRole('alert')).toHaveTextContent(/所属项目/);
+    expect(screen.queryByTestId('btn-trigger-dtb-pull')).toBeNull();
+    expect(screen.queryByText('dtb_fail_old')).toBeNull();
+  });
+
+  it('blocks truncated snapshots and keeps private connection details out of the page', async () => {
+    const { batches, config } = openPullPanel();
+    config.pull_key_bound = false;
+    Object.assign(batches[0], { failure_category: 'truncated_or_count_mismatch', error_message: config.gateway_base_url });
+    const panel = await screen.findByTestId('dtb-pull-panel');
+    expect(panel).not.toHaveTextContent(/internal.invalid|metadata_tables_v1/);
+    expect(panel).toHaveTextContent(/截断.*禁止推断删表/);
+    expect(screen.getByTestId('btn-trigger-dtb-pull')).toBeDisabled();
+  });
 
   it('keeps the plan visible and discards edits on cancel, close and Escape', async () => {
     const { user } = openPullPanel();
@@ -381,10 +399,17 @@ describe('DtbPullFlow integration', () => {
       const cron = screen.getByTestId('input-dtb-cron');
       expect(cron).toHaveValue('0 2 * * *');
       await user.clear(cron);
+      expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(false);
       if (action === 'Escape') await user.keyboard('{Escape}');
       else await user.click(screen.getByRole('button', { name: action }));
+      expect(screen.getByRole('dialog', { name: '放弃未保存的更改？' })).toBeVisible();
+      await user.click(screen.getByRole('button', { name: '继续编辑' }));
+      expect(cron).toHaveValue('');
+      await user.keyboard('{Escape}');
+      await user.click(screen.getByRole('button', { name: '放弃更改' }));
       expect(screen.queryByRole('dialog')).toBeNull();
       expect(edit).toHaveFocus();
+      expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(true);
     }
   });
 
@@ -428,6 +453,53 @@ describe('DtbPullFlow integration', () => {
     expect(screen.queryByRole('checkbox', { name: /重新建立全量基线/ })).toBeNull();
   });
 
+  it('retires a stale snapshot after a conflict and reloads scope before allowing another import', async () => {
+    const { user, batches, fetchMock, config } = openPullPanel();
+    Object.assign(batches[0], { status: 'succeeded', snapshot_status: 'staged_readonly', manifest_sha256: 'f'.repeat(64) });
+    const confirm = await screen.findByRole('button', { name: '核验交付并提交候选构建' });
+    config.scope_hash = 'new_scope';
+    config.catalog_whitelist = ['hive.hotel_dw'];
+    fetchMock.mockResolvedValueOnce(jsonResponse({ code: 'SNAPSHOT_STALE' }, 409));
+    await user.click(confirm);
+    expect(await screen.findByText(/授权范围：hive.hotel_dw/)).toBeVisible();
+    expect(screen.getByTestId('dtb-pull-banner')).toHaveTextContent(/已过期/);
+    expect(screen.queryByText('dtb_fail_old')).toBeNull();
+    expect(confirm).not.toBeInTheDocument();
+  });
+
+  it.each([408, 503, 200])('rechecks uncertain PUT status %i without repeating the write', async status => {
+    const { user, fetchMock, config } = openPullPanel();
+    await user.click(await screen.findByTestId('btn-edit-dtb-config'));
+    await user.type(screen.getByTestId('input-dtb-whitelist'), ', hive.hotel_dw');
+    fetchMock.mockResolvedValueOnce(jsonResponse({ code: status === 200 ? 'OK' : 'TIMEOUT', data: config }, status));
+    await user.click(screen.getByTestId('btn-save-dtb-config'));
+    expect(await screen.findByTestId('dtb-pull-banner')).toHaveTextContent(/与草稿不一致.*hash_initial/);
+    expect(screen.getByTestId('input-dtb-whitelist')).toHaveValue('hive.air_dw, hive.hotel_dw');
+    expect(fetchMock.mock.calls.at(-1)?.[1]?.method).toBe('GET');
+  });
+
+  it.each([true, false])('reconciles a lost configuration response against persisted scope, match=%s', async matches => {
+    const { user, config, fetchMock, failReload } = openPullPanel();
+    await user.click(await screen.findByTestId('btn-edit-dtb-config'));
+    const cron = screen.getByTestId('input-dtb-cron');
+    await user.clear(cron);
+    await user.type(cron, '0 4 * * *');
+    if (matches) config.cron_expr = '0 4 * * *';
+    fetchMock.mockRejectedValueOnce(new TypeError('network'));
+    failReload();
+    await user.click(screen.getByTestId('btn-save-dtb-config'));
+    expect(await screen.findByTestId('dtb-pull-banner')).toHaveTextContent(/未能确认/);
+    expect(screen.getByTestId('btn-save-dtb-config')).toBeDisabled();
+    expect(cron).toHaveValue('0 4 * * *');
+    await user.click(screen.getByRole('button', { name: '重新核对保存结果' }));
+    expect(screen.getByTestId('dtb-pull-banner')).toHaveTextContent(matches ? /回读确认/ : /与草稿不一致/);
+    if (!matches) {
+      expect(cron).toHaveValue('0 4 * * *');
+      expect(screen.getByTestId('btn-save-dtb-config')).toBeEnabled();
+    }
+    expect(fetchMock.mock.calls.filter(([,init]) => init?.method === 'PUT')).toHaveLength(1);
+  });
+
   it('keeps a staged snapshot retryable until delivery and distinguishes queued builds from activation', async () => {
     const { user, batches, deliver } = openPullPanel();
     Object.assign(batches[0], {
@@ -448,7 +520,7 @@ describe('DtbPullFlow integration', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('SNAPSHOT_NOT_DELIVERED');
     expect(screen.queryByText(/候选构建已排队/)).toBeNull();
     deliver();
-    await user.click(confirm);
+    await user.click(await screen.findByRole('button', { name: '核验交付并提交候选构建' }));
     expect(await screen.findByText(/候选构建已排队/)).toHaveTextContent('job_candidate');
     expect(screen.getByText(/生效版本请查看/)).toBeInTheDocument();
     expect(confirm).not.toBeInTheDocument();
@@ -510,10 +582,8 @@ describe('DtbPullFlow integration', () => {
       await waitFor(() => {
         expect(screen.queryByTestId('dtb-pull-panel')).not.toBeInTheDocument();
       });
-      expect(await screen.findByTestId('subview-disabled-dtb-pull')).toHaveAttribute(
-        'aria-disabled',
-        'true',
-      );
+      expect(screen.queryByTestId('subview-disabled-dtb-pull')).toBeNull();
+      expect(screen.queryByText(/DTB 定时拉取|快照差异|B-C 语义对齐|数仓与血缘/)).toBeNull();
     },
     15000,
   );

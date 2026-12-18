@@ -4,7 +4,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { components } from '../api/schema.generated';
 import type { ProjectItem } from '../lib/projectsApi';
-import { parseWorkbenchPath } from '../lib/routes';
+import { parseWorkbenchPath, sanitizeWorkbenchSearch } from '../lib/routes';
 import { WorkbenchView } from './WorkbenchView';
 
 type BuildItem = components['schemas']['BuildItem'];
@@ -35,7 +35,7 @@ function page(items: BuildItem[] = [], current: BuildItem | null = null,
 }
 
 function view(id = 'kb', status: ProjectItem['status'] = 'active', allowed = true,
-  tab = 'pipeline', type: ProjectItem['type'] = 'knowledge_only', permissions = ['builds:manage']) {
+  tab = 'pipeline', type: ProjectItem['type'] = 'knowledge_only', permissions = ['builds:manage'], path = `/p/${id}/builds/${tab}`) {
   const project: ProjectItem = {
     storage_backend: 'postgresql',
     project_id: id, type, name: id, status, description: '', b_table_count: 0,
@@ -46,7 +46,7 @@ function view(id = 'kb', status: ProjectItem['status'] = 'active', allowed = tru
   return (
     <MemoryRouter>
       <WorkbenchView
-        route={parseWorkbenchPath(`/p/${id}/builds/${tab}`)}
+        route={parseWorkbenchPath(path)}
         activeProject={project}
         session={{
           session_id: 'session', expires_at_utc: created,
@@ -82,6 +82,25 @@ async function startBuild(name = '全量构建') {
   await user.type(screen.getByLabelText('触发原因'), ' 更新口径 ');
   await user.click(start);
 }
+
+it('keeps the build reason and keyboard focus after cancelling a backdrop dismissal', async () => {
+  const fetch = vi.fn().mockResolvedValueOnce(page());
+  vi.stubGlobal('fetch', fetch);
+  const user = userEvent.setup();
+  render(view());
+  const trigger = await screen.findByRole('button', { name: '全量构建' });
+  await user.click(trigger);
+  const input = screen.getByLabelText('触发原因');
+  await user.type(input, '修复口径');
+  await user.click(screen.getByRole('dialog').previousElementSibling!);
+  await user.click(screen.getByRole('button', { name: '继续编辑' }));
+  expect(input).toHaveFocus();
+  expect(input).toHaveValue('修复口径');
+  await user.keyboard('{Escape}');
+  await user.click(screen.getByRole('button', { name: '放弃更改' }));
+  expect(trigger).toHaveFocus();
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
 
 it('requires a confirmed first full build, polls the two indexes and never requests DTB', async () => {
   const completed = { ...published, job_id: running.job_id, c_commit: running.c_commit, release_id: 'release_a' };
@@ -221,6 +240,7 @@ it('submits incremental builds, preserves the reason when a full rebuild is requ
   expect(await screen.findByRole('alert')).toHaveTextContent('请改用全量构建');
   expect(screen.getByLabelText('触发原因')).toHaveValue(' 更新口径 ');
   await userEvent.click(screen.getByRole('button', { name: '取消' }));
+  await userEvent.click(screen.getByRole('button', { name: '放弃更改' }));
   expect(screen.getByText(/复用向量 3/)).toBeVisible();
   expect(screen.getByText(/撤回 docs_old/)).toBeVisible();
   expect(screen.getByText(/metric.sales/)).toBeVisible();
@@ -240,7 +260,8 @@ it('shows the release comparison, pins risk and pagination to the job, and resto
   vi.stubGlobal('fetch', fetch);
   render(diff());
   expect(await screen.findByText(/base_b/)).toBeVisible();
-  for (const text of ['target_b', '未变 2', '新增 1', '修改 1', '删除 0', '全局阻断', '报告已过期',
+  expect(screen.getByText(/基准 B.*base_b.*候选 B.*target_b/)).toBeVisible();
+  for (const text of ['未变 2', '新增 1', '修改 1', '删除 0', '全局阻断', '报告已过期',
     '影响范围未知', '依赖分区失效']) {
     expect(screen.getByText(new RegExp(text))).toBeVisible();
   }
@@ -318,6 +339,81 @@ const preview = {
   },
   dependencies: ['metric.sales → orders'], disabled: ['metric.cost'], pending: true,
 } satisfies components['schemas']['RollbackPreview'];
+
+it('links to the exact release for dimension checks only while debug is granted', async () => {
+  const job = { ...published, release_id: 'a'.repeat(32) };
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(page([job], job)));
+  const { rerender } = render(view('kb', 'active', true, 'pipeline', 'knowledge_only', ['builds:manage', 'retrieval:debug']));
+  expect(await screen.findByRole('link', { name: /核对维值与检索/ })).toHaveAttribute('href', '/p/kb/retrieval?release_id=' + job.release_id);
+  rerender(view());
+  expect(screen.queryByRole('link', { name: /核对维值与检索/ })).toBeNull();
+});
+
+it('reports the actual active release if the rollback target has been superseded', async () => {
+  const fetch = vi.fn().mockResolvedValueOnce(page([current, previous], current))
+    .mockResolvedValueOnce(response(preview)).mockResolvedValueOnce(response(preview))
+    .mockResolvedValueOnce(page([current, previous], current));
+  vi.stubGlobal('fetch', fetch);
+  render(view());
+  await userEvent.click(await screen.findByRole('button', { name: '对比并回滚' }));
+  await userEvent.click(await screen.findByRole('button', { name: '确认回滚' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent(/回滚目标.*实际生效.*release_new/);
+  expect(screen.queryByText(/已回滚/)).toBeNull();
+});
+
+it('distinguishes active and candidate batches and gates the unified review link', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(page([failed], current, report)));
+  render(view('dw', 'active', true, 'diff', 'warehouse', ['builds:manage', 'knowledge:assets', 'distill:manage']));
+  expect(await screen.findByText(/当前生效 B.*snapshot_new/)).toBeVisible();
+  expect(screen.getByText(/当前生效发布影响/)).toBeVisible();
+  expect(screen.getByText(/候选构建对比报告.*job_a.*target_b/)).toBeVisible();
+  expect(screen.getByRole('link', { name: '进入 B-C 对齐审校' })).toHaveAttribute('href', '/p/dw/distillation/alignment?job_id=job_a&b_version=target_b');
+  expect(screen.getByRole('link', { name: /metric.sales/ })).toHaveAttribute('href', '/p/dw/distillation/alignment?job_id=job_a&b_version=target_b&entity_ref=metric.sales');
+});
+
+it.each([['B2', '?b_version=B2'], ['sk-hidden', ''], ['../B2', ''], ['B2/route', '']])('passes only public B-version locators %s', (batch, expected) => {
+  expect(sanitizeWorkbenchSearch('?b_version=' + batch)).toBe(expected);
+});
+
+it('hands B2 to alignment, reads back the verified chain and isolates superseding B3', async () => {
+  const user = userEvent.setup();
+  const rights = ['builds:manage', 'distill:manage', 'knowledge:assets'];
+  const candidate = { ...report, target_snapshot_id: 'B2', stale: false };
+  const active = { ...current, b_version: 'B2', integrity: 'verified' };
+  let batch = 'B2';
+  let recovery: string | null = null;
+  let hasScan = true;
+  const fetch = vi.fn(async (url: string) => {
+    if (url.includes('/builds/')) return response({ current: active, items: [failed], report: candidate, impacts_verified: true,
+      impacts: [{ ref: 'metric.sales', status: 'recovered', causes: [{ recovery_basis: recovery }] }] });
+    if (url.endsWith('/alignment')) return response({ b_version: batch, processed: 1, failed: 0, remaining: 0,
+      items: hasScan ? [{ target: 'metric.sales', direction: 'b_to_c', reason: '候选依据 ' + batch, evidence: [], proposal_id: 'repair' }] : [] });
+    if (url.endsWith('/items/repair')) return response({ project_id: 'dw', proposal_id: 'repair', source: 'b_zone_alignment',
+      status: 'approved', committed_sha: active.c_commit, b_snapshot_ref: 'B2', current_revision: 2,
+      delivery: { effective: true, state: 'succeeded', current_release: active.release_id, current_commit: active.c_commit } });
+    return response({ items: [], total: 0 });
+  });
+  vi.stubGlobal('fetch', fetch);
+  const mounted = render(view('dw', 'active', true, 'diff', 'warehouse', rights));
+  await user.click(await screen.findByRole('link', { name: '核对 metric.sales' }));
+  mounted.rerender(view('dw', 'active', true, 'diff', 'warehouse', rights, '/p/dw/distillation/alignment'));
+  expect(await screen.findByText(/来源候选.*job_a.*B2.*metric.sales/)).toBeVisible();
+  await user.click(await screen.findByRole('button', { name: '回读修复进度' }));
+  expect(await screen.findByLabelText('修复进度')).toHaveTextContent('未确认恢复，禁止取数');
+  recovery = '新键已复核';
+  hasScan = false;
+  await user.click(screen.getByRole('button', { name: '刷新对齐结果' }));
+  expect(screen.queryByText(/候选依据 B2/)).toBeNull();
+  await user.click(screen.getByRole('button', { name: '回读修复进度' }));
+  expect(await screen.findByLabelText('修复进度')).toHaveTextContent(/审批.*已批准.*提交.*commit_new.*重验.*通过.*恢复.*新键已复核/);
+  batch = 'B3';
+  hasScan = true;
+  await user.click(screen.getByRole('button', { name: '刷新对齐结果' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent(/历史.*B2.*B3/);
+  expect(screen.queryByText(/候选依据 B3|新键已复核/)).toBeNull();
+  expect(screen.queryByRole('button', { name: '扫描对齐目标' })).toBeNull();
+  expect(screen.queryByRole('button', { name: '回读修复进度' })).toBeNull();
+});
 
 it('compares both complete releases before rollback and refreshes the current release without dropping pending work', async () => {
   const fetch = vi.fn().mockResolvedValueOnce(page([current, previous], current))
@@ -403,7 +499,8 @@ it('keeps the confirmed rollback target visible when reloading history fails', a
   await userEvent.click(await screen.findByRole('button', { name: '对比并回滚' }));
   await userEvent.click(await screen.findByRole('button', { name: '确认回滚' }));
   expect(await screen.findByRole('alert')).toHaveTextContent('UNAVAILABLE');
-  expect(screen.getByText(/当前生效版本/)).toHaveTextContent('release_previous');
+  expect(screen.getByRole('status')).toHaveTextContent('回滚目标 release_previous · 待回读生效版本');
+  expect(screen.queryByText(/当前生效版本|已回滚/)).toBeNull();
   expect(screen.getByRole('button', { name: '全量构建' })).toBeDisabled();
 });
 
@@ -418,6 +515,7 @@ it('reports storage, integrity and vector reuse per release, including a full bu
   expect(oldBuild).toHaveTextContent('检索后端 · PostgreSQL');
   expect(oldBuild).toHaveTextContent('复用向量 6');
   expect(oldBuild).toHaveTextContent('完整性 · 已通过');
+  expect(oldBuild).toHaveTextContent('维值索引 · 随构建状态未单独上报');
   await userEvent.click(screen.getByRole('button', { name: '增量构建' }));
   expect(screen.getByRole('dialog')).not.toHaveTextContent(/双库|两库/);
 });
@@ -494,6 +592,72 @@ async function openPolicy(data = policy) {
   return { user, mode, fetch, mounted, job };
 }
 
+it('keeps policy text through conflict and failed reload, rechecks replaced versions and wipes on denial', async () => {
+  const { user, mode, fetch } = await openPolicy();
+  await user.selectOptions(mode, 'frozen');
+  await user.type(screen.getByLabelText('变更理由'), '归档记录');
+  await user.type(screen.getByLabelText('人工金标回归记录'), '题集 Q2');
+  await user.type(screen.getByLabelText('回归差异数'), '0');
+  await user.selectOptions(screen.getByLabelText('核对 规则.md · rule'), 'covered');
+  await user.selectOptions(screen.getByLabelText('核对 背景.md · intro'), 'background');
+  await user.keyboard('{Escape}');
+  await user.click(screen.getByRole('button', { name: '继续编辑' }));
+  expect(screen.getByLabelText('核对 背景.md · intro')).toHaveFocus();
+  fetch.mockResolvedValueOnce(response(null, 409, 'ZONE_A_POLICY_CONFLICT'))
+    .mockResolvedValueOnce(response(null, 503, 'UNAVAILABLE'))
+    .mockResolvedValueOnce(response({ ...policy, preview_sha256: 'd'.repeat(64), documents: [
+      { ...policy.documents[0], version_id: 'new_rule' }, policy.documents[1],
+    ] })).mockResolvedValueOnce(response(null, 403, 'DENIED'));
+  await user.click(submitCandidate());
+  const reload = () => user.click(screen.getByRole('button', { name: '重新预览' }));
+  function checkDraft() {
+    expect(screen.getByLabelText('变更理由')).toHaveValue('归档记录');
+    expect(screen.getByLabelText('人工金标回归记录')).toHaveValue('题集 Q2');
+    expect(submitCandidate()).toBeDisabled();
+  }
+  checkDraft();
+  await reload();
+  checkDraft();
+  await reload();
+  checkDraft();
+  expect(screen.getByLabelText('核对 规则.md · new_rule')).toHaveValue('');
+  expect(screen.getByLabelText('核对 背景.md · intro')).toHaveValue('background');
+  await reload();
+  expect(screen.queryByDisplayValue('题集 Q2')).toBeNull();
+  expect(screen.queryByRole('dialog')).toBeNull();
+});
+
+it.each(['builds:manage', 'knowledge:assets', 'iam:grant_users'])('clears stale polling on policy denial for %s', async permission => {
+  const { user, fetch, job } = await openPolicy();
+  let finish!: (r: Response) => void;
+  fetch.mockReturnValueOnce(new Promise<Response>(resolve => { finish = resolve; }))
+    .mockResolvedValueOnce(Response.json({ code: 'IAM_PERMISSION_DENIED', message: `Missing permission '${permission}' on project 'dw'` }, { status: 403 }))
+    .mockResolvedValueOnce(page([], job));
+  await user.click(screen.getByRole('button', { name: '刷新构建记录' }));
+  await user.click(screen.getByRole('button', { name: '重新预览' }));
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(fetch.mock.calls[2][1].signal.aborted).toBe(true);
+  await act(async () => finish(page([running], previous)));
+  expect(screen.queryByText(/release_previous|job_a/)).toBeNull();
+  if (permission === 'builds:manage') {
+    expect(screen.queryByText(/当前生效版本/)).toBeNull();
+    expect(fetch).toHaveBeenCalledTimes(4);
+  } else expect(await screen.findByText(/当前生效版本/)).toHaveTextContent(job.release_id);
+});
+
+it('invalidates a late governance preview when build history loses permission first', async () => {
+  const { user, fetch } = await openPolicy();
+  let finish!: (r: Response) => void;
+  fetch.mockReturnValueOnce(new Promise<Response>(resolve => { finish = resolve; }))
+    .mockResolvedValueOnce(response(null, 403, 'IAM_PERMISSION_DENIED'));
+  await user.click(screen.getByRole('button', { name: '重新预览' }));
+  await user.click(screen.getByRole('button', { name: '刷新构建记录' }));
+  await act(async () => finish(response(policy)));
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(screen.queryByText(/当前生效版本/)).toBeNull();
+  expect(screen.getByRole('alert')).toHaveTextContent('IAM_PERMISSION_DENIED');
+});
+
 it('queues a freeze only after every version and gold result are checked, keeping the old release live', async () => {
   const { user, mode, fetch, job } = await openPolicy();
   const dialog = screen.getByRole('dialog');
@@ -547,7 +711,8 @@ it('requires separate unfreeze authorization, invalidates stale checks and clear
   expect(await screen.findByRole('alert')).toHaveTextContent('重新预览');
   expect(JSON.parse(fetch.mock.calls[2][1].body)).toMatchObject({ authorize_unfreeze: true, reviews: {}, online_recall: true });
   await user.click(screen.getByRole('button', { name: '重新预览' }));
-  expect(await screen.findByLabelText('变更理由')).toHaveValue('');
+  expect(await screen.findByLabelText('变更理由')).toHaveValue('恢复治理');
+  expect(screen.getByLabelText(/授权解除写入冻结/)).not.toBeChecked();
   await user.click(screen.getByRole('button', { name: '重新预览' }));
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
   expect(screen.queryByText(/规则.md/)).toBeNull();

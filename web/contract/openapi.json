@@ -484,6 +484,17 @@
       },
       "AlignmentReport": {
         "properties": {
+          "b_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "B Version"
+          },
           "failed": {
             "default": 0,
             "title": "Failed",
@@ -513,6 +524,19 @@
       "AlignmentScan": {
         "additionalProperties": false,
         "properties": {
+          "expected_b_version": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected B Version"
+          },
           "limit": {
             "default": 60,
             "maximum": 100.0,
@@ -9137,6 +9161,10 @@
       },
       "DebugResults": {
         "properties": {
+          "a_recall_enabled": {
+            "title": "A Recall Enabled",
+            "type": "boolean"
+          },
           "channels": {
             "items": {
               "type": "string"
@@ -9169,6 +9197,7 @@
           }
         },
         "required": [
+          "a_recall_enabled",
           "storage_backend",
           "channels",
           "release_id",

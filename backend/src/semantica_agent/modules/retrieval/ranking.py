@@ -198,9 +198,10 @@ def search(
 
 def rank(engine, settings, release, request, *, user_id=None, permission="retrieval:debug"):
     zones = set(request.zones)
-    if not release.a_recall_enabled or not release.manifest.get("a_policy", {}).get(
+    a_recall_enabled = release.a_recall_enabled and release.manifest.get("a_policy", {}).get(
         "online_recall", True
-    ):
+    )
+    if not a_recall_enabled:
         zones.discard("A")
     units = catalog(release.manifest, zones)
     q = request.query.casefold()
@@ -327,6 +328,7 @@ def rank(engine, settings, release, request, *, user_id=None, permission="retrie
         hit.evidence = units[hit.ref].text
         hits = [hit]
     return DebugResults(
+        a_recall_enabled=a_recall_enabled,
         storage_backend=release.storage_backend,
         channels=list(by_channel),
         release_id=release.release_id,

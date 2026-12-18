@@ -1,4 +1,7 @@
-import {EvidenceLocation} from './EvidenceLocation';
+import { useSearchParams } from 'react-router-dom';
+import { readPublishedModels } from '../lib/semanticsApi';
+import { fetchZoneADocumentDetail } from '../lib/documentsApi';
+import { EvidenceLocation } from './EvidenceLocation';
 import { Search } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { components } from '../api/schema.generated';
@@ -16,17 +19,33 @@ const channelLabels = new Map<string, string>([
   ...channels,
 ]);
 const zones = [['C', '已审语义'], ['A', '业务文档'], ['B', '数仓元数据']] as const;
+const publishedKinds = new Set(['concept', 'metric', 'binding', 'scenario', 'pending_metric']);
 const field = 'min-w-0 rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2';
 
 function formatScore(value: number | null) {
   return value === null ? '—' : Number(value.toFixed(5)).toString();
 }
 
-export function RetrievalPanel({ project, onUnauthorized }: {
+type Hit = Results['hits'][number];
+
+// S08 document citations include the immutable version and section, never a latest-version alias.
+export function documentCitation(source: string) {
+  const match = /^(doc_[\w-]+)@(ver_[\w-]+) · ([\w-]+) · L(\d+)–(\d+)$/u.exec(source);
+  if (!match) return null;
+  const [, docId, versionId, sectionId, first, last] = match;
+  const start_line = Number(first), end_line = Number(last);
+  if (!Number.isSafeInteger(end_line) || start_line < 1 || end_line < start_line) return null;
+  return { docId, versionId, sectionId, range: { start_line, end_line } };
+}
+
+export function RetrievalPanel({ project, canReadAssets, onUnauthorized }: {
+  canReadAssets: boolean;
   project: ProjectItem;
   onUnauthorized?: ApiRequestOptions['onUnauthorized'];
 }) {
   const sources = zones.filter(([zone]) => zone !== 'B' || project.type === 'warehouse');
+  const [params] = useSearchParams();
+  const [release, setRelease] = useState(params.get('release_id') ?? '');
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<(Results & { request: DebugSearch }) | null>(null);
   const [source, setSource] = useState<{ ref: string; text: string | null } | null>(null);
@@ -38,6 +57,7 @@ export function RetrievalPanel({ project, onUnauthorized }: {
   function search(form: FormData) {
     const body: DebugSearch = {
       query: query.trim(),
+      ...(release.trim() && { release_id: release.trim() }),
       channels: channels.map(([key]) => key).filter(key => form.has(key)),
       zones: sources.map(([key]) => key).filter(key => form.has(key)),
       rerank_enabled: form.has('rerank'),
@@ -48,6 +68,47 @@ export function RetrievalPanel({ project, onUnauthorized }: {
       return;
     }
     void request(body);
+  }
+
+  async function openAsset(hit: Hit) {
+    if (!results || !canReadAssets || (hit.zone === 'C' && project.type !== 'warehouse')) return;
+    const { signal, generation } = guard.next();
+    setError(null);
+    setSource({ ref: hit.ref, text: null });
+    const citation = hit.zone === 'A' && documentCitation(hit.source);
+    if (hit.zone !== 'C' && !citation) {
+      setSource(null);
+      return;
+    }
+    const response = citation
+      ? await fetchZoneADocumentDetail(project.project_id, citation.docId, citation, signal)
+      : await readPublishedModels(project.project_id, results.release_id, signal);
+    if (!guard.isCurrent(generation)) return;
+    const data = response.data;
+    if (response.ok && data) {
+      if (citation && 'lines' in data && data.project_id === project.project_id && data.doc_id === citation.docId &&
+          data.active_version.version_id === citation.versionId) {
+        const { start_line, end_line } = citation.range;
+        const lines = data.lines.filter(line => line.line_no >= start_line && line.line_no <= end_line);
+        if (lines.length === end_line - start_line + 1 && lines.every((line, i) =>
+          line.section_id === citation.sectionId && line.line_no === start_line + i)) {
+          setSource({ ref: hit.ref, text: lines.map(line => line.text).join('\n') });
+          return;
+        }
+      } else if (hit.zone === 'C' && 'items' in data && data.release_id === results.release_id) {
+        const asset = data.items.find(item => item.entity_ref === hit.ref && item.file_path === hit.source);
+        if (asset) {
+          const approvals = data.evidence_manifest?.filter(row => row.entity_ref === hit.ref && !row.section_anchor) ?? [];
+          const evidence = approvals.map(row => `获批修订 ${row.revision} · 证据摘要 ${row.evidence_sha256}`);
+          setSource({ ref: hit.ref, text: [...evidence, JSON.stringify(asset.definition, null, 2)].join('\n') });
+          return;
+        }
+      }
+    }
+    setSource(null);
+    if (response.kind === 'forbidden' || response.kind === 'unauthorized') setResults(null);
+    if (response.kind === 'unauthorized') onUnauthorized?.(response);
+    setError({ message: '同版资产不可用，请核对原发布及当前权限。' });
   }
 
   async function request(body: DebugSearch) {
@@ -65,13 +126,15 @@ export function RetrievalPanel({ project, onUnauthorized }: {
     setLoading(false);
     const data = response.data;
     const mismatched = data && body.release_id && data.release_id !== body.release_id;
-    if (response.ok && data && !mismatched) {
+    if (response.ok && data && !mismatched && data.release_id && data.storage_backend === 'postgresql' &&
+        data.hits.every(hit => body.zones.includes(hit.zone) && !(hit.zone === 'A' && data.a_recall_enabled === false))) {
       if (!ref) {
         setResults({ ...data, request: body });
         return;
       }
       const hit = data.hits[0];
-      if (hit?.ref === ref && hit.evidence) {
+      if (data.hits.length === 1 && hit?.ref === ref && hit.evidence &&
+          results?.hits.some(item => item.ref === ref && item.source === hit.source && item.zone === hit.zone && item.anchor === hit.anchor)) {
         setSource({ ref, text: hit.evidence });
         return;
       }
@@ -89,18 +152,27 @@ export function RetrievalPanel({ project, onUnauthorized }: {
         : response.httpStatus === 503 ? '检索来源不可用，请稍后重试。'
         : response.ok && mismatched ? '无法核对发布版本，请重新检索。'
         : response.ok ? '无法核对版本或出处，请重新检索。'
-        : response.message;
+        : '检索失败，请核对条件后重试。';
       setError({ message, retry: ref ? results?.request : body });
     }
   }
 
   return (
     <section className="space-y-5 text-sm [overflow-wrap:anywhere]">
-      <form className="space-y-4 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-4"
+      <h2 className="text-xl font-semibold">检索调试</h2>
+      <form className="min-w-0 space-y-4 border-y border-[var(--line)] py-4"
         onSubmit={event => {
           event.preventDefault();
           search(new FormData(event.currentTarget));
         }}>
+        <div className="flex flex-wrap items-center gap-3">
+          <label className="flex min-w-0 grow flex-wrap items-center gap-2">指定发布号
+            <input className={`${field} grow font-mono`} placeholder="留空使用当前生效发布" value={release}
+              pattern="[0-9a-f]{32}" title="32 位小写十六进制发布号" onChange={event => setRelease(event.target.value)} />
+          </label>
+          {release && <button type="button" className="text-[var(--accent)]" onClick={() => setRelease('')}>使用当前生效发布</button>}
+        </div>
+        <p className="text-xs text-[var(--muted)]">历史依据固定原发布，读取时重新核验当前权限。归档或关闭召回后，历史文档仍按授权阅读。</p>
         <div className="flex flex-wrap gap-3">
           <input className={field + ' grow basis-64'} aria-label="检索内容" maxLength={512} value={query}
             onChange={event => setQuery(event.target.value)} placeholder="输入业务问题或资产名称" />
@@ -140,18 +212,23 @@ export function RetrievalPanel({ project, onUnauthorized }: {
         <div className="space-y-3">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <h2 className="text-base font-semibold">「{results.request.query}」· {results.hits.length} 条结果</h2>
-            <span className="text-xs text-[var(--muted)]">发布版本 · {results.release_id}</span>
+            <span className="text-xs text-[var(--muted)]">{results.request.release_id ? '指定发布' : '检索时生效发布'} · {results.release_id}</span>
+            {!results.request.release_id && <button className="text-[var(--accent)] underline" onClick={() => {
+              setRelease(results.release_id);
+              setResults(prev => prev ? { ...prev, request: { ...prev.request, release_id: prev.release_id } } : prev);
+            }}>固定此发布</button>}
           </div>
           <div className="flex flex-wrap gap-x-5 gap-y-1 rounded-lg bg-[var(--rail)] px-3 py-2 text-[13px]">
             <span>实际后端 · {results.storage_backend === 'postgresql' ? 'PostgreSQL' : '未提供'}</span>
             <span>实际通道 · {results.channels
-              ? results.channels.map(key => channelLabels.get(key) ?? key).join('、') || '无'
+              ? results.channels.map(key => channelLabels.get(key) ?? '其他通道').join('、') || '无'
               : '未提供'}</span>
           </div>
           {results.degraded.length > 0 && (
             <p role="status" className="rounded-lg bg-amber-500/10 p-3">检索降级 · {results.degraded.join('；')}</p>
           )}
-          {!results.hits.length && <p role="status">未命中，请尝试缩短关键词或调整检索范围。</p>}
+          {results.a_recall_enabled === false && <p className="rounded-lg bg-[var(--tint)] p-3">A 区在线召回已关闭，业务文档未参与检索。</p>}
+          {!results.hits.length && !results.degraded.length && !(results.a_recall_enabled === false && results.request.zones.every(zone => zone === 'A')) && <p role="status">未命中，请尝试缩短关键词或调整检索范围。</p>}
           {results.hits.map(hit => (
             <article key={hit.ref} className="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -170,6 +247,10 @@ export function RetrievalPanel({ project, onUnauthorized }: {
               {hit.reasons.length > 0 && <p className="bg-amber-500/10 p-2">{hit.reasons.join('；')}</p>}
               <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line)] pt-2 text-[13px]">
                 <span>得分 {formatScore(hit.score)} · 重排分 {formatScore(hit.rerank_score)}</span>
+                {canReadAssets && ((project.type === 'warehouse' && hit.zone === 'C' && hit.source_path && !hit.reasons.length && publishedKinds.has(hit.kind)) ||
+                  (hit.zone === 'A' && documentCitation(hit.source))) && (
+                  <button className="font-medium text-[var(--accent)] underline" onClick={() => void openAsset(hit)}>打开同版资产</button>
+                )}
                 <button className="font-semibold text-[var(--accent)] hover:underline"
                   aria-label={results.hits.some(other => other !== hit && other.title === hit.title)
                     ? '查看来源 · ' + hit.title + ' · ' + (hit.zone==='C' ? hit.anchor ?? hit.ref : hit.source)
@@ -191,7 +272,7 @@ export function RetrievalPanel({ project, onUnauthorized }: {
                 <p>{hit.ref}</p>
                 {hit.paths.map(path => <p key={path}>{path}</p>)}
                 {Object.entries(hit.scores).map(([key, score]) => (
-                  <p key={key}>{channelLabels.get(key) ?? key} · {formatScore(score)} · 第 {hit.ranks[key]} 名</p>
+                  <p key={key}>{channelLabels.get(key) ?? '其他通道'} · {formatScore(score)} · 第 {hit.ranks[key]} 名</p>
                 ))}
               </details>
             </article>

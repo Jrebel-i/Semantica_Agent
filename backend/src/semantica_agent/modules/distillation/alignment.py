@@ -34,6 +34,7 @@ from .usecases import _register_draft, _resolve_frozen_project_context
 
 class AlignmentScan(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    expected_b_version: str | None = Field(default=None, min_length=1, max_length=64)
     limit: int = Field(default=60, ge=1, le=100, strict=True)
 
 
@@ -47,6 +48,7 @@ class AlignmentItem(BaseModel):
 
 
 class AlignmentReport(BaseModel):
+    b_version: str | None = None
     processed: int = 0
     remaining: int = 0
     failed: int = 0
@@ -292,6 +294,8 @@ def scan(request: Request, project_id: str, payload: AlignmentScan) -> ApiEnvelo
                 key: view[key]
                 for key in ("a_version", "b_version", "c_commit", "scope_hash", "manifest_sha256")
             }
+            if payload.expected_b_version and payload.expected_b_version != inputs["b_version"]:
+                raise stale()
             inputs["document_mode"] = _document_mode(db, project_id)
             if inputs["document_mode"] not in ("bootstrap", "continuous"):
                 view["mentions"] = []
@@ -314,9 +318,11 @@ def scan(request: Request, project_id: str, payload: AlignmentScan) -> ApiEnvelo
         project, actor = _warehouse(db, project_id, actor, True)
         _check_inputs(db, project, inputs)
         if complete:
-            return reply(request, AlignmentReport())
+            return reply(request, AlignmentReport(b_version=inputs["b_version"]))
         unchanged, pending = _pending(db, project_id, inputs, queue)
-        report = AlignmentReport(remaining=max(0, len(pending) - payload.limit))
+        report = AlignmentReport(
+            b_version=inputs["b_version"], remaining=max(0, len(pending) - payload.limit)
+        )
         for work in pending[: payload.limit]:
             _record(db, actor, get_request_id(request), project, view, inputs, work, report)
         last = db.get(Scan, project_id)
@@ -338,12 +344,26 @@ def latest(request: Request, project_id: str) -> ApiEnvelope[AlignmentReport]:
     with create_session_factory(request.app.state.engine)() as db:
         project, _ = _warehouse(db, project_id, actor, False)
         row = db.get(Scan, project_id)
-        if not row:
-            return reply(request, AlignmentReport())
-        try:
-            _check_inputs(db, project, row.inputs)
-        except AppError as exc:
-            if exc.code != "ALIGNMENT_STALE":
-                raise
-            return reply(request, AlignmentReport())
-        return reply(request, AlignmentReport.model_validate(row.receipt))
+        if row:
+            try:
+                _check_inputs(db, project, row.inputs)
+            except AppError as exc:
+                if exc.code != "ALIGNMENT_STALE":
+                    raise
+            else:
+                # Older receipts predate the public batch field. Only trust checked inputs.
+                report = AlignmentReport.model_validate(row.receipt)
+                report.b_version = row.inputs["b_version"]
+                return reply(request, report)
+        # Never attach a previous scan's items to a newer delivery.
+        cfg = db.get(DtbPullConfig, project_id)
+        batch = latest_success(db, project_id)
+        if (
+            cfg
+            and batch
+            and not cfg.baseline_pending
+            and cfg.scope_hash == cfg.approved_scope_hash == batch.scope_hash
+            and batch.snapshot_status == "imported"
+        ):
+            return reply(request, AlignmentReport(b_version=batch.batch_id))
+        return reply(request, AlignmentReport())

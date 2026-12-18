@@ -21,6 +21,10 @@ def test_renamed_physical_field_is_only_a_reviewable_patch(warehouse):
     view = _next(warehouse)
     report = data(client.post(SCAN, json={"limit": 1}))
     assert report["processed"] == 1 and not report["failed"], report
+    assert report["b_version"] == view["b_version"]
+    assert data(client.get(ROOT + "/alignment"))["b_version"] == view["b_version"]
+    stale = client.post(SCAN, json={"expected_b_version": "superseded"})
+    assert stale.status_code == 409 and stale.json()["code"] == "ALIGNMENT_STALE"
     first = report["items"][0]
     assert first["target"] == "field:air_order.orders.refunded" and first["direction"] == "b_to_c"
     detail = data(client.get(ROOT + "/items/" + first["proposal_id"]))
@@ -206,11 +210,12 @@ def test_frozen_scan_cannot_be_reused_after_another_delivery(warehouse):
     )
     verify()
     row["column_comment"] = "需要补充证明"
-    _next(warehouse)
+    newer = _next(warehouse)
     with pytest.raises(AppError) as exc:
         verify()
     assert exc.value.code == "ALIGNMENT_STALE"
-    assert not data(client.get(ROOT + "/alignment"))["items"]
+    latest = data(client.get(ROOT + "/alignment"))
+    assert not latest["items"] and latest["b_version"] == newer["b_version"]
 
 
 def test_ambiguous_term_is_not_bound_by_rank(warehouse):

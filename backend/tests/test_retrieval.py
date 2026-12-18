@@ -372,6 +372,27 @@ def test_table_search_shows_late_matching_column_to_reranker_and_keeps_evidence(
         assert "dummy_0" in evidence.hits[0].evidence and "net_amount" in evidence.hits[0].evidence
 
 
+def test_debug_reports_effective_document_recall_even_without_hits():
+    from types import SimpleNamespace
+
+    from semantica_agent.modules.retrieval import ranking
+    from semantica_agent.modules.retrieval.schemas import DebugSearch
+
+    request = DebugSearch(query="退款", channels=["lexical"], zones=["A"])
+    for current, original in [(True, True), (True, False), (False, True)]:
+        release = SimpleNamespace(
+            manifest=dict(graph=[], mentions=[], chunks=[], a_policy=dict(online_recall=original)),
+            vectors={},
+            project_id="test",
+            release_id="a" * 32,
+            storage_backend="postgresql",
+            a_recall_enabled=current,
+        )
+        result = ranking.rank(None, None, release, request)
+        assert not result.hits
+        assert result.model_dump().get("a_recall_enabled") is (current and original)
+
+
 def test_table_rerank_keeps_multi_channel_evidence_in_shortlist(monkeypatch):
     from types import SimpleNamespace
 

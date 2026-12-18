@@ -25,7 +25,17 @@ import {
 } from '../lib/warehouseApi';
 import { RequestStateView, type RequestViewState } from './RequestStateView';
 import { ZoneBSamplePanel } from './ZoneBSamplePanel';
-import { ZoneBLineagePanel } from './ZoneBLineagePanel';
+import { ZoneBLineagePanel, type LineageControls } from './ZoneBLineagePanel';
+
+interface LineageStep {
+  tableFqn: string;
+  column: string | null;
+  tab: 'lineage';
+  controls: LineageControls;
+  focus: string;
+  scroll: Array<{ element: HTMLElement; top: number; left: number }>;
+}
+const defaultControls: LineageControls = { direction: 'both', hops: 2 };
 
 type ErrorBannerState = Extract<RequestViewState, { kind: 'error' | 'forbidden' }>;
 
@@ -70,7 +80,11 @@ function toErrorState(res: ApiResult<unknown>): ErrorBannerState {
   };
 }
 
-export function ZoneBWarehousePanel({ project, canSample, onUnauthorized }: ZoneBWarehousePanelProps) {
+export function ZoneBWarehousePanel(props: ZoneBWarehousePanelProps) {
+  return <Warehouse key={JSON.stringify([props.project.project_id, props.project.type])} {...props} />;
+}
+
+function Warehouse({ project, canSample, onUnauthorized }: ZoneBWarehousePanelProps) {
   const treeGuardRef = useRef(new RequestGenerationGuard());
   const detailGuardRef = useRef(new RequestGenerationGuard());
 
@@ -89,11 +103,139 @@ export function ZoneBWarehousePanel({ project, canSample, onUnauthorized }: Zone
   const [detailError, setDetailError] = useState<ErrorBannerState | null>(null);
   const [activeTab, setActiveTab] = useState<'schema' | 'lineage' | 'sample'>('schema');
   const [selectedColumn, setSelectedColumn] = useState<string | null>(null);
-  const [copiedFqn, setCopiedFqn] = useState<boolean>(false);
+  const [copyStatus, setCopyStatus] = useState<'copied' | 'manual' | null>(null);
+  const [jumpError, setJumpError] = useState('');
+  const [showDetail, setShowDetail] = useState(false);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const origin = useRef<HTMLButtonElement | null>(null);
+  const detailPane = useRef<HTMLDivElement>(null);
+  const batchId = treeData?.batch_id;
+
+  const [controls, setControls] = useState(defaultControls);
+  const [steps, setSteps] = useState<LineageStep[]>([]);
+  const restore = useRef<LineageStep | null>(null);
+  const trace = useRef<HTMLButtonElement>(null);
+  const unauthorized = useRef(onUnauthorized);
+  unauthorized.current = onUnauthorized;
+  const invalidateJump = useCallback(() => {
+    detailGuardRef.current.abort();
+    setJumpError('');
+  }, []);
+  const denyWarehouse = useCallback((res: ApiResult<unknown>) => {
+    treeGuardRef.current.abort();
+    invalidateJump();
+    restore.current = null;
+    origin.current = null;
+    setSteps([]);
+    setControls(defaultControls);
+    setTreeData(null);
+    setDetailData(null);
+    setSelectedColumn(null);
+    setSelectedFqn(null);
+    setSearchText('');
+    setPolicyFilter('');
+    setExpandedCatalogs({});
+    setExpandedDbs({});
+    setActiveTab('schema');
+    setDetailError(null);
+    setShowDetail(false);
+    setDetailLoading(false);
+    setTreeLoading(false);
+    setCopyStatus(null);
+    setTreeError(toErrorState(res));
+    if (res.httpStatus === 401) unauthorized.current?.(res);
+  }, [invalidateJump]);
+
+  const restoreGraph = useCallback(() => {
+    const step = restore.current;
+    if (!step) return;
+    restore.current = null;
+    const buttons = detailPane.current?.querySelectorAll<HTMLElement>('[data-lineage-node]') ?? [];
+    const button = Array.from(buttons).find(element => element.dataset.lineageNode === step.focus);
+    (button ?? detailPane.current)?.focus({ preventScroll: true });
+    for (const { element, top, left } of step.scroll) {
+      element.scrollTop = top;
+      element.scrollLeft = left;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeTab === 'schema' && steps.length && selectedColumn) trace.current?.focus();
+  }, [activeTab, steps, selectedColumn, detailData]);
+
+  async function loadDetail(fqn: string, batch: string, jump?: { column: string | null; from?: LineageStep; back?: LineageStep }) {
+    const { generation, signal } = detailGuardRef.current.next();
+    setJumpError('');
+    setCopyStatus(null);
+    if (!jump) {
+      setSelectedFqn(fqn);
+      setDetailLoading(true);
+      setDetailData(null);
+      setDetailError(null);
+    }
+    const res = await fetchZoneBTableDetail(project.project_id, fqn, { batchId: batch }, signal);
+    if (!detailGuardRef.current.isCurrent(generation)) return;
+    setDetailLoading(false);
+    const table = res.data;
+    if (!res.ok || !table) {
+      if (res.httpStatus === 401 || res.httpStatus === 403) return denyWarehouse(res);
+      if (jump) setJumpError('无法核对目标表，已保留原表。');
+      else setDetailError(toErrorState(res));
+      return;
+    }
+    if (table.project_id !== project.project_id || table.batch_id !== batch || table.table_fqn !== fqn ||
+        [table.catalog_name, table.database_name, table.table_name].join('.') !== fqn ||
+        (jump?.column && !table.columns?.some(col => col.column_name === jump.column))) {
+      const message = '表标识、批次或字段不匹配，请刷新目录后核对。';
+      if (jump) setJumpError(message);
+      else setDetailError({ kind: 'error', message });
+      return;
+    }
+    if (jump) {
+      setSelectedFqn(fqn);
+      setSelectedColumn(jump.column);
+      if (jump.back) {
+        restore.current = jump.back;
+        setSteps(stack => stack.slice(0, -1));
+        setControls(jump.back.controls);
+        setActiveTab(jump.back.tab);
+      } else if (jump.from) {
+        const from = jump.from;
+        setSteps(stack => [...stack, from]);
+        setControls({ ...defaultControls, direction: jump.column ? 'upstream' : 'both' });
+        setActiveTab('schema');
+      }
+      detailPane.current?.focus();
+    }
+    setDetailData(table);
+  }
+
+  function jumpToTable(fqn: string, column: string | null, focus: string) {
+    if (!detailData || activeTab !== 'lineage') return;
+    const scroll: LineageStep['scroll'] = [];
+    for (let element: HTMLElement | null = detailPane.current; element; element = element.parentElement) {
+      scroll.push({ element, top: element.scrollTop, left: element.scrollLeft });
+    }
+    const from: LineageStep = { tableFqn: detailData.table_fqn, column: selectedColumn, tab: activeTab, controls, focus, scroll };
+    void loadDetail(fqn, detailData.batch_id, { column, from });
+  }
+
+  function resetTrail() {
+    restore.current = null;
+    setSteps([]);
+    setControls(defaultControls);
+    setSelectedColumn(null);
+  }
 
   const loadTree = useCallback(
     async (targetProjectId: string, query: string, pol: string) => {
       const { generation, signal } = treeGuardRef.current.next();
+      detailGuardRef.current.abort();
+      setDetailData(null);
+      setDetailError(null);
+      setDetailLoading(false);
+      resetTrail();
+      setJumpError('');
       setTreeLoading(true);
       setTreeError(null);
 
@@ -106,24 +248,35 @@ export function ZoneBWarehousePanel({ project, canSample, onUnauthorized }: Zone
 
       setTreeLoading(false);
       if (!res.ok || !res.data) {
-        if (res.httpStatus === 401 && onUnauthorized) {
-          onUnauthorized({ code: res.code, message: res.message, requestId: res.requestId });
-        }
+        if (res.httpStatus === 401 || res.httpStatus === 403) return denyWarehouse(res);
         setTreeData(null);
         setTreeError(toErrorState(res));
         return;
       }
 
+      if (res.data.project_id !== targetProjectId || (res.data.total_tables && !res.data.batch_id)) {
+        setTreeData(null);
+        setTreeError({ kind: 'error', message: '无法核对目录所属项目或快照批次。' });
+        return;
+      }
       setTreeData(res.data);
       const nextCats: Record<string, boolean> = {};
       const nextDbs: Record<string, boolean> = {};
       let firstFqn: string | null = null;
       let stillPresent = false;
+      const identities = new Set<string>();
       for (const cat of res.data.catalogs ?? []) {
         nextCats[cat.catalog_name] = true;
         for (const db of cat.databases ?? []) {
           nextDbs[`${cat.catalog_name}.${db.database_name}`] = true;
           for (const tbl of db.tables ?? []) {
+            if (tbl.table_fqn !== `${cat.catalog_name}.${db.database_name}.${tbl.table_name}` ||
+                tbl.catalog_name !== cat.catalog_name || tbl.database_name !== db.database_name || identities.has(tbl.table_fqn)) {
+              setTreeData(null);
+              setTreeError({ kind: 'error', message: '目录中存在冲突的表标识，请重新核对批次。' });
+              return;
+            }
+            identities.add(tbl.table_fqn);
             if (!firstFqn) firstFqn = tbl.table_fqn;
             if (tbl.table_fqn === selectedFqn) stillPresent = true;
           }
@@ -131,50 +284,16 @@ export function ZoneBWarehousePanel({ project, canSample, onUnauthorized }: Zone
       }
       setExpandedCatalogs((prev) => ({ ...nextCats, ...prev }));
       setExpandedDbs((prev) => ({ ...nextDbs, ...prev }));
-      if (!stillPresent) {
-        setSelectedFqn(firstFqn);
-      }
+      const next = stillPresent ? selectedFqn : firstFqn;
+      setSelectedFqn(next);
+      if (next && res.data.batch_id) void loadDetail(next, res.data.batch_id);
+      else setShowDetail(false);
     },
-    [onUnauthorized, selectedFqn],
-  );
-
-  const batchId = treeData?.batch_id ?? undefined;
-  const loadDetail = useCallback(
-    async (targetProjectId: string, fqn: string) => {
-      const { generation, signal } = detailGuardRef.current.next();
-      setDetailLoading(true);
-      setDetailError(null);
-
-      const res = await fetchZoneBTableDetail(targetProjectId, fqn, { batchId }, signal);
-      if (signal.aborted || !detailGuardRef.current.isCurrent(generation)) return;
-
-      setDetailLoading(false);
-      if (!res.ok || !res.data) {
-        if (res.httpStatus === 401 && onUnauthorized) {
-          onUnauthorized({ code: res.code, message: res.message, requestId: res.requestId });
-        }
-        setDetailData(null);
-        setDetailError(toErrorState(res));
-        return;
-      }
-      setDetailData(res.data);
-    },
-    [onUnauthorized, batchId],
+    [denyWarehouse, selectedFqn, project.project_id],
   );
 
   useEffect(() => {
-    // Clear stale selections immediately upon project switch per S05-A2.
-    treeGuardRef.current.abort();
-    detailGuardRef.current.abort();
-    setTreeData(null);
-    setTreeError(null);
-    setSelectedFqn(null);
-    setDetailData(null);
-    setDetailError(null);
-    setSelectedColumn(null);
-    setActiveTab('schema');
-    setCopiedFqn(false);
-
+    // Warehouse is keyed by project and type so selections never survive a scope change.
     if (project.type !== 'warehouse') {
       setTreeLoading(false);
       return;
@@ -189,27 +308,28 @@ export function ZoneBWarehousePanel({ project, canSample, onUnauthorized }: Zone
   }, [project.project_id, project.type]);
 
   useEffect(() => {
-    if (project.type !== 'warehouse') return;
-    if (!selectedFqn || treeData?.project_id !== project.project_id) {
-      setDetailLoading(false);
-      setDetailError(null);
-      detailGuardRef.current.abort();
-      setDetailData(null);
-      return;
-    }
-    void loadDetail(project.project_id, selectedFqn);
-  }, [project.project_id, project.type, treeData?.project_id, selectedFqn, loadDetail]);
+    if (showDetail) detailPane.current?.focus();
+    else origin.current?.focus();
+  }, [showDetail]);
+
+  function switchTab(tab: typeof activeTab) {
+    // A pending target lookup belongs to the lineage view that requested it.
+    invalidateJump();
+    restore.current = null;
+    setActiveTab(tab);
+  }
 
   const handleCopyFqn = async () => {
-    if (!detailData) return;
+    const title = heading.current;
+    if (!detailData || !title) return;
     try {
-      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(detailData.table_fqn);
-      }
+      await navigator.clipboard.writeText(detailData.table_fqn);
+      if (heading.current === title) setCopyStatus('copied');
     } catch {
-      // Clipboard API may be restricted in headless contexts; still reflect UI copy confirmation.
+      if (heading.current !== title) return;
+      window.getSelection()?.selectAllChildren(title);
+      setCopyStatus('manual');
     }
-    setCopiedFqn(true);
   };
 
   if (project.type !== 'warehouse') {
@@ -220,28 +340,29 @@ export function ZoneBWarehousePanel({ project, canSample, onUnauthorized }: Zone
         className="rounded-2xl border border-amber-500/40 bg-amber-500/10 p-6"
       >
         <p className="text-[14px] font-semibold text-amber-900 dark:text-amber-200">
-          纯知识项目不具备数仓 B 区目录（422 PROJECT_NO_WAREHOUSE_ZONE）
+          纯知识项目不提供数仓目录
         </p>
       </section>
     );
   }
 
+  if (treeError?.kind === 'forbidden') return <RequestStateView state={treeError} />;
+
   return (
     <section
       data-testid="zone-b-warehouse-panel"
-      className="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-5"
+      className="min-w-0 space-y-4 [overflow-wrap:anywhere]"
     >
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <div className="flex items-center gap-2">
             <Database className="h-4 w-4 text-[var(--accent)]" />
             <h2 className="text-[16px] font-semibold">
-              B 区数仓目录与单表结构 · {project.project_id}
+              数仓与血缘 · {project.name}
             </h2>
           </div>
           <p className="mt-1 text-[12px] text-[var(--muted)]">
-            按 Catalog / Database / Table 逐级定位可信 B1 结构、分区状态与解析诊断；查看表结构无需绑定个人
-            DTB Dev Key。
+            按 Catalog → Database → Table 查看字段和上下游。个人取样单独核验问数权限。
           </p>
         </div>
 
@@ -261,6 +382,7 @@ export function ZoneBWarehousePanel({ project, canSample, onUnauthorized }: Zone
           <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[var(--muted)]" />
           <input
             type="text"
+            aria-label="搜索目录"
             data-testid="input-zone-b-search"
             value={searchText}
             onChange={(e) => {
@@ -274,6 +396,7 @@ export function ZoneBWarehousePanel({ project, canSample, onUnauthorized }: Zone
         </div>
 
         <select
+          aria-label="查询策略"
           data-testid="select-zone-b-policy-filter"
           value={policyFilter}
           onChange={(e) => {
@@ -292,7 +415,7 @@ export function ZoneBWarehousePanel({ project, canSample, onUnauthorized }: Zone
 
         {treeData?.batch_id && (
           <span className="font-mono text-[11px] text-[var(--muted)]">
-            生效批次: {treeData.batch_id}
+            目录批次 · {treeData.batch_id}（取样另验生效发布）
           </span>
         )}
       </div>
@@ -309,10 +432,10 @@ export function ZoneBWarehousePanel({ project, canSample, onUnauthorized }: Zone
           }
         />
       ) : (
-        <div className="grid gap-4 lg:grid-cols-12">
+        <div className="grid min-w-0 gap-4 min-[721px]:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]">
           <div
             data-testid="zone-b-catalog-tree"
-            className="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3 lg:col-span-4"
+            className={`min-w-0 space-y-2 border-[var(--line)] min-[721px]:border-r min-[721px]:pr-3 ${showDetail ? 'max-[720px]:hidden' : ''}`}
           >
             <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--muted)]">
               <FolderTree className="h-3.5 w-3.5" />
@@ -340,6 +463,7 @@ export function ZoneBWarehousePanel({ project, canSample, onUnauthorized }: Zone
                     >
                       <button
                         type="button"
+                        aria-expanded={catOpen}
                         onClick={() =>
                           setExpandedCatalogs((prev) => ({
                             ...prev,
@@ -370,6 +494,7 @@ export function ZoneBWarehousePanel({ project, canSample, onUnauthorized }: Zone
                               <div key={dbKey} data-testid={`zone-b-db-${dbKey}`} className="space-y-1">
                                 <button
                                   type="button"
+                                  aria-expanded={dbOpen}
                                   onClick={() =>
                                     setExpandedDbs((prev) => ({ ...prev, [dbKey]: !dbOpen }))
                                   }
@@ -397,10 +522,15 @@ export function ZoneBWarehousePanel({ project, canSample, onUnauthorized }: Zone
                                           key={tbl.table_fqn}
                                           type="button"
                                           data-testid={`zone-b-table-${tbl.table_fqn}`}
-                                          onClick={() => {
-                                            setCopiedFqn(false);
-                                            setSelectedColumn(null);
-                                            setSelectedFqn(tbl.table_fqn);
+                                          aria-label={tbl.table_fqn}
+                                          aria-pressed={active}
+                                          onClick={event => {
+                                            if (!batchId) return;
+                                            origin.current = event.currentTarget;
+                                            setShowDetail(true);
+                                            detailPane.current?.focus();
+                                            resetTrail();
+                                            void loadDetail(tbl.table_fqn, batchId);
                                           }}
                                           className={`w-full rounded-lg border px-2.5 py-1.5 text-left transition-colors ${
                                             active
@@ -409,7 +539,7 @@ export function ZoneBWarehousePanel({ project, canSample, onUnauthorized }: Zone
                                           }`}
                                         >
                                           <div className="flex items-center justify-between gap-1.5">
-                                            <span className="truncate font-mono font-medium text-[var(--ink)]">
+                                            <span className="min-w-0 font-mono font-medium text-[var(--ink)]">
                                               {tbl.table_name}
                                             </span>
                                             <span
@@ -453,7 +583,18 @@ export function ZoneBWarehousePanel({ project, canSample, onUnauthorized }: Zone
             )}
           </div>
 
-          <div data-testid="zone-b-table-detail" className="min-w-0 lg:col-span-8">
+          <div data-testid="zone-b-table-detail" ref={detailPane} tabIndex={-1}
+            className={`min-w-0 ${showDetail ? '' : 'max-[720px]:hidden'}`}>
+            <button className="mb-3 text-sm text-[var(--accent)] min-[721px]:hidden" onClick={() => {
+              invalidateJump();
+              resetTrail();
+              setShowDetail(false);
+            }}>返回目录</button>
+            {steps.length > 0 && batchId && <button className="mb-3 ml-3 text-sm text-[var(--accent)] underline" onClick={() => {
+              const back = steps.at(-1)!;
+              void loadDetail(back.tableFqn, batchId, { column: back.column, back });
+            }}>返回上一步血缘</button>}
+            {jumpError && <p role="alert">{jumpError}</p>}
             {detailLoading ? (
               <div className="rounded-xl border border-[var(--line)] bg-[var(--paper)] p-5 text-[13px] text-[var(--muted)]">
                 正在读取单表结构、分区与解析诊断…
@@ -464,7 +605,7 @@ export function ZoneBWarehousePanel({ project, canSample, onUnauthorized }: Zone
                   detailError.kind === 'error' && selectedFqn
                     ? {
                         ...detailError,
-                        onRetry: () => void loadDetail(project.project_id, selectedFqn),
+                        onRetry: () => batchId && void loadDetail(selectedFqn, batchId),
                       }
                     : detailError
                 }
@@ -481,7 +622,7 @@ export function ZoneBWarehousePanel({ project, canSample, onUnauthorized }: Zone
                     <div className="flex flex-wrap items-center gap-2">
                       <Table2 className="h-4 w-4 text-[var(--accent)]" />
                       <h3
-                        data-testid="zone-b-detail-fqn"
+                        ref={heading} data-testid="zone-b-detail-fqn"
                         className="font-mono text-[15px] font-semibold"
                       >
                         {detailData.table_fqn}
@@ -492,7 +633,7 @@ export function ZoneBWarehousePanel({ project, canSample, onUnauthorized }: Zone
                         onClick={() => void handleCopyFqn()}
                         className="inline-flex items-center gap-1 rounded-md border border-[var(--line)] bg-[var(--sheet)] px-2 py-0.5 text-[11px] font-medium hover:bg-[var(--hover)]"
                       >
-                        {copiedFqn ? (
+                        {copyStatus === 'copied' ? (
                           <>
                             <Check className="h-3 w-3 text-emerald-600" />
                             <span>已复制三段表名</span>
@@ -504,9 +645,11 @@ export function ZoneBWarehousePanel({ project, canSample, onUnauthorized }: Zone
                           </>
                         )}
                       </button>
+                      {copyStatus === 'manual' && <span role="status">请手动复制所选表名</span>}
                     </div>
                     <p className="mt-1 text-[12px] text-[var(--muted)]">
-                      layer={detailData.table_layer || '—'} · comment={detailData.table_comment || '—'}
+                      批次 {detailData.batch_id} · {detailData.table_layer || '未分层'} · {detailData.table_comment || '暂无注释'}
+                      {detailData.output_task_id && ` · 产出任务 ${detailData.output_task_id}`}
                     </p>
                   </div>
 
@@ -553,8 +696,9 @@ export function ZoneBWarehousePanel({ project, canSample, onUnauthorized }: Zone
                 <div className="flex flex-wrap gap-1.5 border-b border-[var(--line)] pb-2 text-[12px]">
                   <button
                     type="button"
+                    aria-pressed={activeTab === 'schema'}
                     data-testid="tab-zone-b-schema"
-                    onClick={() => setActiveTab('schema')}
+                    onClick={() => switchTab('schema')}
                     className={`rounded-lg border px-3 py-1 ${
                       activeTab === 'schema'
                         ? 'border-[var(--accent)] bg-[var(--tint)] font-semibold text-[var(--accent)]'
@@ -565,8 +709,9 @@ export function ZoneBWarehousePanel({ project, canSample, onUnauthorized }: Zone
                   </button>
                   <button
                     type="button"
+                    aria-pressed={activeTab === 'lineage'}
                     data-testid="tab-zone-b-lineage"
-                    onClick={() => setActiveTab('lineage')}
+                    onClick={() => switchTab('lineage')}
                     className={`inline-flex items-center gap-1 rounded-lg border px-3 py-1 ${
                       activeTab === 'lineage'
                         ? 'border-[var(--accent)] bg-[var(--tint)] font-semibold text-[var(--accent)]'
@@ -578,8 +723,9 @@ export function ZoneBWarehousePanel({ project, canSample, onUnauthorized }: Zone
                   </button>
                   <button
                     type="button"
+                    aria-pressed={activeTab === 'sample'}
                     data-testid="tab-zone-b-sample"
-                    onClick={() => setActiveTab('sample')}
+                    onClick={() => switchTab('sample')}
                     className={`rounded-lg border px-3 py-1 ${
                       activeTab === 'sample'
                         ? 'border-[var(--accent)] bg-[var(--tint)] font-semibold text-[var(--accent)]'
@@ -592,10 +738,11 @@ export function ZoneBWarehousePanel({ project, canSample, onUnauthorized }: Zone
 
                 {activeTab === 'schema' ? (
                   <div className="space-y-4">
-                    <div className="overflow-x-auto rounded-xl border border-[var(--line)] bg-[var(--sheet)]">
+                    {!detailData.columns?.length && <p role="status">当前快照缺少字段信息，无法追溯字段或取样。</p>}
+                    <div tabIndex={0} role="region" aria-label="字段结构" className="overflow-x-auto rounded-xl border border-[var(--line)] bg-[var(--sheet)]">
                       <table
                         data-testid="zone-b-columns-table"
-                        className="w-full text-left text-[12px]"
+                        className="w-full min-w-[36rem] text-left text-[12px]"
                       >
                         <thead className="border-b border-[var(--line)] text-[var(--muted)]">
                           <tr>
@@ -603,7 +750,7 @@ export function ZoneBWarehousePanel({ project, canSample, onUnauthorized }: Zone
                             <th className="px-2.5 py-2">列名</th>
                             <th className="px-2.5 py-2">类型</th>
                             <th className="px-2.5 py-2">分区判定</th>
-                            <th className="px-2.5 py-2">注释 (优先 column_comment)</th>
+                            <th className="px-2.5 py-2">字段注释</th>
                             <th className="px-2.5 py-2">上游追溯</th>
                           </tr>
                         </thead>
@@ -634,8 +781,12 @@ export function ZoneBWarehousePanel({ project, canSample, onUnauthorized }: Zone
                                 <td className="px-2.5 py-1.5">
                                   <button
                                     type="button"
+                                    ref={col.column_name === selectedColumn ? trace : undefined}
+                                    aria-label={`查上游 · ${col.column_name}`}
                                     data-testid={`btn-trace-col-${col.column_name}`}
                                     onClick={() => {
+                                      invalidateJump();
+                                      setControls({ ...defaultControls, direction: 'upstream' });
                                       setSelectedColumn(col.column_name);
                                       setActiveTab('lineage');
                                     }}
@@ -694,9 +845,8 @@ export function ZoneBWarehousePanel({ project, canSample, onUnauthorized }: Zone
                     >
                       <div className="font-semibold">跨表候选关联与键唯一性声明</div>
                       <p className="mt-1 text-[var(--muted)]">
-                        B1 单表文件仅声明自身字段与粒度，不写入跨文件 relationships；跨表候选（
-                        {(detailData.cross_table_candidates ?? []).length} 项）随快照清单交 S06 人工核对，
-                        ETL 加工边与样本交集均不能证明关联键唯一。
+                        共有 {(detailData.cross_table_candidates ?? []).length} 项候选，需人工核对关联键和粒度。
+                        加工血缘与样本交集均不能证明关联键唯一。
                       </p>
                     </div>
 
@@ -727,19 +877,23 @@ export function ZoneBWarehousePanel({ project, canSample, onUnauthorized }: Zone
                     batchId={detailData.batch_id}
                     columns={detailData.columns ?? []}
                     selectedColumn={selectedColumn}
-                    onSelectColumn={setSelectedColumn}
-                    onJumpToTable={(fqn) => {
-                      setCopiedFqn(false);
-                      setSelectedColumn(null);
-                      setSelectedFqn(fqn);
+                    controls={controls}
+                    onControls={next => { invalidateJump(); setControls(next); }}
+                    onSelectColumn={column => {
+                      invalidateJump();
+                      if (column) setControls({ ...controls, direction: 'upstream' });
+                      setSelectedColumn(column);
                     }}
-                    onUnauthorized={onUnauthorized}
+                    onJumpToTable={jumpToTable}
+                    onInvalidate={invalidateJump}
+                    onGraphReady={restoreGraph}
+                    onDenied={denyWarehouse}
                   />
                 ) : (
                   <div data-testid="zone-b-sample-tab" className="text-[13px]">
                     {detailData.query_policy !== 'queryable' ? (
                       <p>当前表策略为 {detailData.query_policy}，禁止个人取样。</p>
-                    ) : !canSample ? (
+                    ) : !detailData.columns?.length ? <p>缺少字段信息，无法取样。</p> : !canSample || project.status !== 'active' ? (
                       <p>个人取样需要当前项目的知识资产和问数权限。</p>
                     ) : (
                       <ZoneBSamplePanel

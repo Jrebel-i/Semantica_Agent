@@ -1,3 +1,4 @@
+import { useDraftDismissal } from './useDraftDismissal';
 import { Link } from 'react-router-dom';
 import { buildWorkbenchPath } from '../lib/routes';
 import { AssetImpacts } from './AssetImpacts';
@@ -17,6 +18,7 @@ const secondary = 'rounded-lg border border-[var(--line)] px-3 py-1.5 hover:bg-[
 const primary = 'rounded-lg bg-[var(--primary)] px-3 py-1.5 text-white hover:bg-[var(--primary-hover)] disabled:opacity-50';
 const stages: Record<string, string> = {
   queued: '排队中', graph: '写入图索引', vectors: '写入向量索引',
+  missing_index: '索引缺失，需重新构建',
   verify: '完整性校验', published: '已发布', failed: '构建失败',
 };
 
@@ -39,19 +41,20 @@ function ReleaseChecks({ release }: { release: BuildItem | RollbackPreview['targ
 
 function BuildDiagram({ job, warehouse }: { job: BuildItem; warehouse: boolean }) {
   return (
-    <div className="grid items-center gap-3 rounded-xl bg-[var(--rail)] p-3 sm:grid-cols-[1fr_auto_1fr_auto_1fr]">
+    <div className="grid items-center gap-3 rounded-xl bg-[var(--rail)] p-3 md:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)_auto_minmax(0,1fr)]">
       <div className="space-y-1">
         <p>A 区文档 · {job.a_version ?? '无快照'}</p>
         {warehouse && <p>B 区 · {job.b_version ? `已拉取 ${job.b_version}` : '无快照'}</p>}
         <p>C 区 · {job.c_commit ? `已提交 ${job.c_commit}` : '无提交'}</p>
       </div>
-      <ArrowRight aria-hidden className="h-4 w-4 rotate-90 text-[var(--muted)] sm:rotate-0" />
+      <ArrowRight aria-hidden className="h-4 w-4 rotate-90 text-[var(--muted)] md:rotate-0" />
       <div className="space-y-1 tabular-nums">
         <p>图索引 {job.graph_count} / {job.graph_total}</p>
         <p>向量索引 {job.chunk_count} / {job.chunk_total}</p>
+        <p>维值索引 · 随构建状态未单独上报</p>
         <ReleaseChecks release={job} />
       </div>
-      <ArrowRight aria-hidden className="h-4 w-4 rotate-90 text-[var(--muted)] sm:rotate-0" />
+      <ArrowRight aria-hidden className="h-4 w-4 rotate-90 text-[var(--muted)] md:rotate-0" />
       <p>发布版本 · {job.release_id ?? '尚未发布'}</p>
     </div>
   );
@@ -86,10 +89,11 @@ function ReleaseComparison({ preview, warehouse }: { preview: RollbackPreview; w
 interface Props {
   project: ProjectItem;
   canGovernDocuments: boolean;
+  canDebug: boolean;
   onUnauthorized?: ApiRequestOptions['onUnauthorized'];
 }
 
-export function BuildPanel({ project, canGovernDocuments, onUnauthorized }: Props) {
+export function BuildPanel({ project, canGovernDocuments, canDebug, onUnauthorized }: Props) {
   const [history, setHistory] = useState<BuildPage | null>(null);
   const [problem, setProblem] = useState<RequestViewState | null>(null);
   const [checking, setChecking] = useState(false);
@@ -99,6 +103,11 @@ export function BuildPanel({ project, canGovernDocuments, onUnauthorized }: Prop
   const [preview, setPreview] = useState<RollbackPreview | null>(null);
   const [mode, setMode] = useState<BuildMode>('full');
   const [reason, setReason] = useState<string | null>(null);
+  const rollbackCheck = useRef<RollbackPreview | null>(null);
+  const initialReason = useRef('');
+  const editor = useDraftDismissal(reason !== null && reason !== initialReason.current, submitting, () => setReason(null));
+  const poll = useRef<number | undefined>(undefined);
+  const [needsFull, setNeedsFull] = useState(false);
   const [validation, setValidation] = useState('');
   const [focusId, setFocusId] = useState<string | null>(null);
   const target = useRef<HTMLElement>(null);
@@ -108,18 +117,43 @@ export function BuildPanel({ project, canGovernDocuments, onUnauthorized }: Prop
   const unauthorized = useRef(onUnauthorized);
   unauthorized.current = onUnauthorized;
 
+  function accessDenied(result: ApiResult<unknown>, governance = false) {
+    if (result.kind !== 'forbidden' && result.kind !== 'unauthorized') return false;
+    guard.current.abort();
+    window.clearTimeout(poll.current);
+    rollbackCheck.current = null;
+    initialReason.current = '';
+    setHistory(null);
+    setFocusId(null);
+    setPreview(null);
+    setReason(null);
+    setSubmitting(false);
+    setChecking(false);
+    setNotice('');
+    setValidation('');
+    setRollbackError('');
+    if (result.kind === 'unauthorized') unauthorized.current?.(result);
+    // Governance has additional grants. A fresh jobs read independently checks builds:manage.
+    if (governance && result.kind === 'forbidden' && !result.message?.includes('builds:manage')) {
+      setProblem(null);
+      setNotice('A 区治理权限不足，已清除草稿并重新核对构建权限。');
+      setRequest({ page: request.page });
+    } else {
+      setProblem({ kind: result.kind, code: result.code, message: '当前身份无权访问构建记录。' });
+    }
+    return true;
+  }
+
   useEffect(() => {
     const requests = guard.current;
     const { generation, signal } = requests.next();
-    let timer: number | undefined;
     void listBuilds(project.project_id, request.page, signal).then(result => {
       if (!requests.isCurrent(generation)) return;
       setChecking(false);
       if (!result.ok || !result.data) {
-        if (result.kind === 'unauthorized') unauthorized.current?.(result);
-        if (result.kind === 'forbidden' || result.kind === 'unauthorized') setHistory(null);
+        if (accessDenied(result)) return;
         setProblem({
-          kind: result.kind === 'forbidden' || result.kind === 'unauthorized' ? result.kind : 'error',
+          kind: 'error',
           message: result.message, code: result.code, requestId: result.requestId,
           onRetry: () => setRequest({ page: request.page }),
         });
@@ -127,12 +161,25 @@ export function BuildPanel({ project, canGovernDocuments, onUnauthorized }: Prop
       }
       setProblem(null);
       setHistory(result.data);
+      const check = rollbackCheck.current;
+      if (check) {
+        rollbackCheck.current = null;
+        const actual = result.data.current?.release_id;
+        setNotice('');
+        if (actual !== check.target.release_id) {
+          setRollbackError(`回滚目标 ${check.target.release_id} 与实际生效版本 ${actual ?? '未知'} 不符，请重新核对。`);
+        } else {
+          setNotice(check.pending ? '已回滚，最新来源仍待发布，草稿已保留。' : '已回滚，草稿已保留。');
+        }
+      }
       if (result.data.active_job_id) {
-        timer = window.setTimeout(() => setRequest({ page: request.page }), 2000);
+        poll.current = window.setTimeout(() => {
+          if (requests.isCurrent(generation)) setRequest({ page: request.page });
+        }, 2000);
       }
     });
     return () => {
-      window.clearTimeout(timer);
+      window.clearTimeout(poll.current);
       requests.abort();
     };
   }, [project.project_id, request]);
@@ -148,16 +195,6 @@ export function BuildPanel({ project, canGovernDocuments, onUnauthorized }: Prop
   const policyMismatch = preview && (preview.current.document_mode !== preview.target.document_mode ||
     preview.current.online_recall !== preview.target.online_recall);
   const locked = project.status !== 'active' || !!history?.active_job_id || submitting || checking || !!problem;
-
-  function accessDenied(result: ApiResult<unknown>) {
-    if (result.kind === 'unauthorized') unauthorized.current?.(result);
-    if (result.kind === 'forbidden' || result.kind === 'unauthorized') {
-      setHistory(null);
-      setProblem({ kind: result.kind, code: result.code, message: result.message });
-      return true;
-    }
-    return false;
-  }
 
   async function rollback(releaseId: string, confirmation?: RollbackPreview) {
     if (locked || !history) return;
@@ -185,8 +222,8 @@ export function BuildPanel({ project, canGovernDocuments, onUnauthorized }: Prop
       setPreview(result.data);
       return;
     } else {
-      setHistory({ ...history, current: job });
-      setNotice(result.data.pending ? '已回滚，最新来源仍待发布，草稿已保留。' : '已回滚，草稿已保留。');
+      rollbackCheck.current = result.data;
+      setNotice(`回滚目标 ${releaseId} · 待回读生效版本`);
     }
     setPreview(null);
     setChecking(true);
@@ -209,6 +246,7 @@ export function BuildPanel({ project, canGovernDocuments, onUnauthorized }: Prop
     } else if (result.httpStatus === 0 || result.httpStatus >= 500 || result.httpStatus < 400) {
       setNotice('未能确认提交结果，请先核对构建记录。');
     } else {
+      setNeedsFull(result.code === 'FULL_BUILD_REQUIRED');
       setValidation(result.code === 'FULL_BUILD_REQUIRED'
         ? '当前基线与来源或配置不兼容，请改用全量构建。' : result.message);
       return;
@@ -222,7 +260,9 @@ export function BuildPanel({ project, canGovernDocuments, onUnauthorized }: Prop
   function openConfirmation(mode: BuildMode, initial = '') {
     setRollbackError('');
     setMode(mode);
+    setNeedsFull(false);
     setValidation('');
+    initialReason.current = initial;
     setReason(initial);
   }
 
@@ -234,7 +274,7 @@ export function BuildPanel({ project, canGovernDocuments, onUnauthorized }: Prop
         <h2 className="text-[17px] font-semibold">双轨构建</h2>
         <div className="flex flex-wrap gap-2">
           {canGovernDocuments && history.current && project.status === 'active' && (
-            <DocumentPolicy key={history.current.release_id} projectId={project.project_id} locked={locked} accessDenied={accessDenied}
+            <DocumentPolicy projectId={project.project_id} locked={locked} accessDenied={result => accessDenied(result, true)}
               onSubmitted={jobId => {
                 setNotice(jobId ? 'A 区候选已提交，发布成功后切换。' : '未能确认提交结果，请先核对构建记录。');
                 setFocusId(jobId ?? null);
@@ -250,14 +290,16 @@ export function BuildPanel({ project, canGovernDocuments, onUnauthorized }: Prop
             onClick={() => openConfirmation('incremental')}>增量构建</button>
         </div>
       </header>
-      <AssetImpacts items={history.impacts} verified={history.impacts_verified} />
+      <p className="text-[var(--muted)]">仅证据修订可沿用同一提交。请按发布号核对生效内容，候选失败不会替换原发布。</p>
+      {history.active_job_id && <p>构建中 · {history.active_job_id} · 候选校验通过后切换</p>}
+      {!rollbackCheck.current && <AssetImpacts items={history.impacts} verified={history.impacts_verified} />}
       {rollbackError && <p role="alert">{rollbackError}</p>}
       {notice && <p role="status">{notice}</p>}
       {problem && <RequestStateView state={problem} />}
       <div className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-4">
         {history.current ? (
           <>
-            <h3 className="font-semibold text-[var(--accent)]">当前生效版本 · {history.current.release_id}</h3>
+            <h3 className="font-semibold text-[var(--accent)]">{rollbackCheck.current ? '回滚前版本' : '当前生效版本'} · {history.current.release_id}</h3>
             <BuildDiagram job={history.current} warehouse={warehouse} />
           </>
         ) : <p>暂无生效版本，首次发布请先全量构建。</p>}
@@ -279,11 +321,18 @@ export function BuildPanel({ project, canGovernDocuments, onUnauthorized }: Prop
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h4 className="font-semibold">{job.mode === 'full' ? '全量' : '增量'} · {job.job_id}</h4>
             <span className="text-[var(--accent)]">
-              {job.status === 'pending_dispatch' ? '等待调度' : stages[job.stage] ?? job.stage}
+              {job.status !== 'succeeded' && '候选 · '}
+              {job.status === 'pending_dispatch' ? '等待调度' : stages[job.stage] ?? '等待状态更新'}
             </span>
           </div>
           <p className="text-[var(--muted)]">{new Date(job.created_at).toLocaleString()} · {job.trigger_reason}</p>
           <BuildDiagram job={job} warehouse={warehouse} />
+          {canDebug && job.release_id && job.status === 'succeeded' && job.integrity === 'verified' && (
+            <Link className="mr-4 inline-block text-[var(--accent)] underline underline-offset-4"
+              to={buildWorkbenchPath({ projectId: project.project_id, view: 'retrieval' }) + '?release_id=' + encodeURIComponent(job.release_id)}>
+              按此发布核对维值与检索
+            </Link>
+          )}
           {warehouse && (
             <Link className="inline-block text-[var(--accent)] underline underline-offset-4"
               to={buildWorkbenchPath({ projectId: project.project_id, view: 'builds', subView: 'diff' })
@@ -342,7 +391,7 @@ export function BuildPanel({ project, canGovernDocuments, onUnauthorized }: Prop
         description={mode === 'full'
           ? '将按当前来源重建图索引和向量索引。完整性校验通过后统一切换，失败时保留原生效版本。'
           : '以当前生效版本为基准，复用未变向量并重验受影响对象。完整性校验后按策略发布，受损路径可能被隔离。'}
-        onClose={() => { if (!submitting) setReason(null); }}>
+        onClose={editor.dismiss}>
         <form className="space-y-4" onSubmit={event => { event.preventDefault(); void submit(); }}>
           <label className="block">触发原因
             <input className="mt-2 block w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] p-2"
@@ -350,12 +399,15 @@ export function BuildPanel({ project, canGovernDocuments, onUnauthorized }: Prop
               onChange={event => setReason(event.target.value)} />
           </label>
           {validation && <p role="alert">{validation}</p>}
+          {needsFull && mode === 'incremental' &&
+            <button type="button" className={secondary} onClick={() => { setMode('full'); setNeedsFull(false); setValidation(''); }}>切换到全量构建</button>}
           <div className="flex justify-end gap-2">
-            <button type="button" className={secondary} disabled={submitting} onClick={() => setReason(null)}>取消</button>
+            <button type="button" className={secondary} disabled={submitting} onClick={editor.dismiss}>取消</button>
             <button className={primary} disabled={locked || !reason?.trim()}>{submitting ? '正在提交…' : '开始构建'}</button>
           </div>
         </form>
       </AccessibleModal>
+      {editor.confirmation}
     </section>
   );
 }
