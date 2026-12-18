@@ -1,0 +1,47 @@
+{
+  "sanitized_summary": true,
+  "status": "released",
+  "run_id": "s133-5371318",
+  "date_utc": "2026-12-18",
+  "cluster_context": "<sanitized-test-cluster-context>",
+  "app_namespace": "semantica-agent-test",
+  "sessions_namespace": "semantica-agent-test-sessions",
+  "test_domain": "<sanitized-test-domain>",
+  "commit": "5371318d410f06b06cc6637a69034b07fa03d1e4",
+  "git_sha": "5371318",
+  "app_version": "0.1.0",
+  "build_id": "0.1.0+5371318",
+  "migration_head": "0059_pg_only",
+  "bundle_hash": "1695bc5fa645",
+  "app_image_digest": "semantica-agent@sha256:53d520e70ab213a99da7065a885c2c6d6fdfa7546faf59efe35855b33c2c1af7",
+  "runner_image_digest": "semantica-agent-runner@sha256:c25657e025caf848ed6a055128ff4f83d71baed458feb86a952c2da73b512b12",
+  "previous_api_image": "semantica-agent@sha256:7c4e2b3f1451d76400b3da83d2db8fd83a34e745b9d254e7e3d577fb5f77ee91",
+  "previous_runner_image": "semantica-agent-runner@sha256:5555159a23b41fd467be21c4e1d1b16cb4cc87963528b25e53b970700136d2ac",
+  "rollback_baseline": {
+    "git_sha": "66ac1be",
+    "rollback_drill_sec": 29,
+    "rollforward_drill_sec": 29
+  },
+  "remote_build_dir": "/tmp/semantica-remote-build/s133-5371318 (deleted)",
+  "remote_deploy_dir": "<sanitized-remote-deploy-dir>",
+  "cleanup_status": "verified_zero_leftover_temp_resources",
+  "smoke": {
+    "status": "passed",
+    "base_url": "<sanitized-loopback-tunnel-to-semantica-agent-test>",
+    "git_sha": "5371318",
+    "app_version": "0.1.0",
+    "build_id": "0.1.0+5371318",
+    "migration_head": "0059_pg_only",
+    "bundle_hash": "1695bc5fa645",
+    "build_aligned": true,
+    "verified_assets": 2,
+    "checked_routes": [
+      "/healthz",
+      "/readyz",
+      "/api/v1/system/version",
+      "/build-meta.json",
+      "/",
+      "/p/air-dw/knowledge/semantics"
+    ]
+  }
+}
