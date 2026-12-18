@@ -1,5 +1,6 @@
 import { AlertTriangle, Clock, Layers3 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import { clearStoredAccessToken } from '../lib/apiClient';
 import {
   completeDingTalkCallback,
   fetchCurrentSession,
@@ -86,6 +87,7 @@ export function DingTalkCallbackPage({
         return;
       }
       if (res.data.status === 'pending') {
+        clearStoredAccessToken();
         window.history.replaceState({ pendingReturn: res.data.return_to || '/' }, '', '/login/callback');
         setPhase({
           kind: 'pending',

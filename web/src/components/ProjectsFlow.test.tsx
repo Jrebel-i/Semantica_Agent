@@ -430,8 +430,8 @@ describe('Projects lifecycle and pure-knowledge gating UI', () => {
     checkGuidance(warehouse, warehouseAccess);
     expect(warehouse).toHaveTextContent('Presto');
     expect(warehouse).not.toHaveTextContent(/sda_|图库|向量集合/);
-    expect(screen.getByTestId('btn-physical-export')).not.toBeDisabled();
-    expect(screen.getByTestId('btn-sql-query-entry')).not.toBeDisabled();
+    expect(screen.getByRole('link', { name: '数仓与血缘' })).toHaveAttribute('href', '/p/dw_alpha/knowledge/warehouse');
+    expect(screen.queryByRole('link', { name: '物理映射' })).toBeNull();
 
     // Switch to pure knowledge project kb_gamma.
     await user.click(screen.getByTestId('header-project-context'));
@@ -446,10 +446,10 @@ describe('Projects lifecycle and pure-knowledge gating UI', () => {
     expect(knowledge).not.toHaveTextContent(/sda_/);
     expect(screen.queryByTestId('warehouse-binding-detail')).not.toBeInTheDocument();
     expect(screen.queryByText('Presto')).not.toBeInTheDocument();
-    expect(screen.getByTestId('subview-disabled-mapping')).toHaveAttribute('aria-disabled', 'true');
-    expect(screen.getByTestId('subview-disabled-warehouse')).toHaveAttribute('aria-disabled', 'true');
-    expect(screen.getByTestId('btn-physical-export')).toBeDisabled();
-    expect(screen.getByTestId('btn-sql-query-entry')).toBeDisabled();
+    expect(screen.queryByRole('link', { name: '物理映射' })).toBeNull();
+    expect(screen.queryByRole('link', { name: '数仓与血缘' })).toBeNull();
+    expect(screen.queryByTestId('btn-physical-export')).toBeNull();
+    expect(screen.queryByTestId('btn-sql-query-entry')).toBeNull();
   });
 
   it('blocks direct URL visit to /p/kb_gamma/knowledge/mapping', async () => {

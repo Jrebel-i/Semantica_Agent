@@ -1,4 +1,5 @@
 /// <reference types="vite/client" />
+import { useUnsavedChanges } from './UnsavedChanges';
 import { useEffect, useRef, useState } from 'react';
 import { RequestGenerationGuard } from '../lib/apiClient';
 import { createDistillationProposal } from '../lib/distillationApi';
@@ -256,6 +257,9 @@ export function NativeEditor({
   const [busy, setBusy] = useState(false);
   const [sent, setSent] = useState(false);
   const [extraPath, setExtraPath] = useState('');
+  const [baseline, setBaseline] = useState(files);
+  const filesChanged = files !== baseline && JSON.stringify(files) !== JSON.stringify(baseline);
+  useUnsavedChanges(!sent && (!!extraPath || filesChanged));
   const isMovedTopic = !!detail?.file_path.endsWith('.md') && files.some((f) => f.operation === 'delete' && f.file_path === detail.file_path);
   function moveTopic() {
     if (!detail || !detail.file_path.endsWith('.md') || isMovedTopic) return;
@@ -337,16 +341,16 @@ export function NativeEditor({
         )
       )
         return setMessage('缺少完整文档，无法切换编辑模式。');
-      setFiles(
-        files.map(({ file_path, operation }) => {
-          const f = summaries.find((item) => item.file_path === file_path)!;
-          return {
-            file_path,
-            operation,
-            ...(next ? { structured_doc: f.structured_doc } : { yaml_content: f.normalized_yaml }),
-          };
-        }),
-      );
+      const converted = files.map(({ file_path, operation }) => {
+        const f = summaries.find((item) => item.file_path === file_path)!;
+        return {
+          file_path,
+          operation,
+          ...(next ? { structured_doc: f.structured_doc } : { yaml_content: f.normalized_yaml }),
+        };
+      });
+      if (!filesChanged) setBaseline(converted);
+      setFiles(converted);
       setForm(next);
     }
     setPreview(data);

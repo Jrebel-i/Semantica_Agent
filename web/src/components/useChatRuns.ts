@@ -269,5 +269,5 @@ export function useChatRuns(projectId:string|null, onUnauthorized:ApiRequestOpti
   const forget = (id:string)=>unacknowledged.current.delete(id);
   const pendingQuestion = (id:string)=>unacknowledged.current.get(id)?.question;
   const active = turns.find(t=>t.status==='running' || isPaused(t));
-  return {turns,clarify,clarifying:busy && !!active && isPaused(active),skillRevision,load,send,retry,forget,pendingQuestion,stop,revoke,blocked,busy:blocked || busy || !!active,problem,active,stopping};
+  return {pause: () => guard.current.abort(), turns,clarify,clarifying:busy && !!active && isPaused(active),skillRevision,load,send,retry,forget,pendingQuestion,stop,revoke,blocked,busy:blocked || busy || !!active,problem,active,stopping};
 }

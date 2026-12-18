@@ -1,5 +1,5 @@
 import {draftPng, pngItem} from './chatFixtures';
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
@@ -20,6 +20,7 @@ function ok(data: unknown) {
 type Handler = (url: URL, method: string, body: unknown) => Response | Promise<Response>;
 
 function start(chat:Handler, context?:Handler, bound=true, search='', pool?:unknown[]) {
+  const grants = search === '/governance' ? [...permissions, 'iam:grant_users'] : permissions;
   let pendingImage = false;
   let selected = ['text', 'vision'];
   window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, 'test.jwt.token');
@@ -37,10 +38,11 @@ function start(chat:Handler, context?:Handler, bound=true, search='', pool?:unkn
     if (path.startsWith('/api/v1/chat/')) return chat(new URL(path, window.location.origin), options?.method ?? 'GET',
       options?.body ? JSON.parse(String(options.body)) : null);
     if (path.endsWith('/auth/session')) return ok({
-      session_id: 'login', user: { user_id: 'u1', status: 'active', display_name: '成员', permissions },
-      authorized_projects: projects.map(p => ({ ...p, effective_permissions: permissions })),
+      session_id: 'login', user: { user_id: 'u1', status: 'active', display_name: '成员', permissions: grants },
+      authorized_projects: projects.map(p => ({ ...p, effective_permissions: grants })),
       credential_status: { litellm_sk_bound: bound, dtb_dev_key_bound: false },
     });
+    if (path.includes('/iam/') || path.includes('/members')) return ok({ items: [], permission_catalog: [], total_pages: 1 });
     if (path.endsWith('/projects')) return ok({ items: projects, total: 2 });
     if (path.endsWith('/me/agent-model-bindings') && options?.method === 'PUT') {
       selected = JSON.parse(String(options.body)).model_ids;
@@ -65,6 +67,120 @@ afterEach(() => {
   vi.unstubAllGlobals();
   window.localStorage.clear();
   window.sessionStorage.clear();
+});
+
+it.each(['/settings','/governance'])('reads only history on %s with a saved running session', async path => {
+  sessionStorage.setItem('chat-selection:'+JSON.stringify(['u1','login','kb_gamma',true]), 's1');
+  const requests: string[] = [];
+  start(url => {
+    requests.push(url.pathname);
+    if (url.pathname === root) return ok(page);
+    if (url.pathname.endsWith('/events')) return stream([], true);
+    return ok({ ...item, runs: [active] });
+  }, url => { requests.push(url.pathname); return ok({ items: [] }); }, true, path);
+  expect(await screen.findByRole('button', { name: '口径' })).toBeVisible();
+  if (path === '/governance') expect(screen.getByTestId('tab-gov-rbac')).toBeVisible();
+  expect(requests).toEqual([root]);
+  expect(screen.queryByLabelText('问数草稿')).toBeNull();
+});
+
+it('stops the running subscription when leaving ask, then revalidates on return', async () => {
+  const user = start(url => url.pathname === root ? ok(page) : url.pathname.endsWith('/events')
+    ? stream([], true) : ok({ ...item, runs: [active] }));
+  await user.click(await screen.findByRole('button', { name: '口径' }));
+  const streams = () => vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes('/events?'));
+  await waitFor(() => expect(streams()).toHaveLength(1));
+  const signal = streams()[0][1]?.signal;
+  await user.click(screen.getByRole('link', { name: '问数设置' }));
+  await screen.findByTestId('btn-settings-return-workbench');
+  expect(signal?.aborted).toBe(true);
+  expect(streams()).toHaveLength(1);
+  await user.click(screen.getByRole('link', { name: '返回问数' }));
+  await waitFor(() => expect(streams()).toHaveLength(2));
+});
+
+it('blocks a same-project share history transition until draft loss is confirmed', async () => {
+  const user = start(url => url.pathname === root ? ok(page) : ok({}));
+  await user.type(await screen.findByLabelText('问数草稿'), '未发送的内容');
+  window.history.pushState({ idx: 1 }, '', '/p/kb_gamma?share=shared');
+  fireEvent.popState(window, { state: window.history.state });
+  await user.click(await screen.findByText('取消留在当前页'));
+  expect(screen.getByLabelText('问数草稿')).toHaveValue('未发送的内容');
+  expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes('/shares/'))).toBe(false);
+});
+
+it.each(['POST','PATCH','DELETE'])('holds %s pending until history reconciliation and requires verification', async method => {
+  let writes = 0;
+  let resolve!: (res: Response) => void;
+  const history = new Promise<Response>(done => { resolve = done; });
+  const user = start((url, verb) => {
+    if (verb === method) {
+      writes++;
+      return new Response(JSON.stringify({ code: 'TIMEOUT', message: '回执超时', request_id: 'req_lost' }), { status: 504 });
+    }
+    if (url.pathname === root && writes) return history;
+    return ok(url.pathname === root ? page : item);
+  });
+  if (method === 'POST') {
+    await user.type(await screen.findByLabelText('会话名称'), '口径');
+    await user.type(await screen.findByLabelText('问数草稿'), '仍可修订');
+  } else {
+    await user.click(await screen.findByRole('button', { name: '口径' }));
+    await user.click(await screen.findByRole('button', { name: method === 'PATCH' ? '改名' : '删除' }));
+    if (method === 'PATCH') await user.type(screen.getByLabelText('新名称'), '甲');
+  }
+  const button = screen.getByRole('button', { name: method === 'POST' ? '创建会话' : method === 'PATCH' ? '保存名称' : '确认永久删除' });
+  await user.click(button);
+  await waitFor(() => expect(writes).toBe(1));
+  expect(button).toBeDisabled();
+  expect(screen.getByText('正在处理会话…')).toBeVisible();
+  await act(async () => resolve(ok(page)));
+  expect(await screen.findByText(/req_lost/)).toHaveTextContent('核实');
+  expect(button).toBeDisabled();
+  await user.click(button);
+  expect(writes).toBe(1);
+  if (method === 'POST') expect(screen.getByLabelText('问数草稿')).toHaveValue('仍可修订');
+  if (method === 'PATCH') expect(screen.getByLabelText('新名称')).toHaveValue('口径甲');
+  await user.click(screen.getByText('已核实，允许重新提交'));
+  expect(button).toBeEnabled();
+  expect(writes).toBe(1);
+});
+
+it('returns to a new conversation when a lost delete is confirmed by the session endpoint', async () => {
+  let deletes = 0;
+  const user = start((url, verb) => {
+    if (verb === 'DELETE') {
+      deletes++;
+      return new Response(JSON.stringify({ code: 'TIMEOUT', request_id: 'delete_req' }), { status: 408 });
+    }
+    if (url.pathname === root) return ok(deletes ? { items: [], total: 0 } : page);
+    return deletes ? new Response(JSON.stringify({ code: 'CHAT_SESSION_NOT_FOUND' }), { status: 404 }) : ok(item);
+  });
+  await user.click(await screen.findByRole('button', { name: '口径' }));
+  await user.click(await screen.findByRole('button', { name: '删除' }));
+  await user.click(screen.getByRole('button', { name: '确认永久删除' }));
+  expect(await screen.findByText(/原会话已不存在/)).toHaveTextContent('delete_req');
+  expect(screen.getByLabelText('会话名称')).toBeVisible();
+  expect(deletes).toBe(1);
+});
+
+it('retries a failed reconciliation without repeating a lost create or clearing input', async () => {
+  let posts = 0;
+  let reads = 0;
+  const user = start((url, verb) => {
+    if (verb === 'POST') { posts++; throw new TypeError('Network error'); }
+    if (posts && url.pathname === root && ++reads === 1) return new Response('', { status: 503 });
+    return ok(page);
+  });
+  await user.type(await screen.findByLabelText('问数草稿'), '保留问题');
+  await user.click(screen.getByRole('button', { name: '创建会话' }));
+  await screen.findByText('重新回读会话');
+  expect(screen.getByRole('button', { name: '创建会话' })).toBeDisabled();
+  await user.click(screen.getByText('重新回读会话'));
+  await screen.findByText('已核实，允许重新提交');
+  expect(screen.getByLabelText('问数草稿')).toHaveValue('保留问题');
+  expect(screen.getByRole('button', { name: '创建会话' })).toBeDisabled();
+  expect([posts, reads]).toEqual([1, 2]);
 });
 
 it('creates an empty knowledge session and preserves its draft and image through settings', async () => {
@@ -154,6 +270,7 @@ it('drops late session details after a project switch and uses the warehouse def
   expect(screen.getByText('正在处理会话…')).toBeVisible();
   await user.click(screen.getByTestId('header-project-context'));
   await user.click(screen.getByTestId('project-option-dw_alpha'));
+  await user.click(screen.getByRole('button', { name: '放弃更改并离开' }));
   expect(await screen.findByLabelText('问数方言')).toHaveValue('Presto');
   await act(async ()=>complete(ok(item)));
   expect(screen.queryByRole('heading',{name:'口径'})).toBeNull();
@@ -1427,4 +1544,85 @@ it('keeps CLI evidence visible after selection and replaces only the current rev
   expect(screen.getByRole('button',{name:/主飞承运人/,pressed:true})).toBeDisabled();
   expect(screen.getByRole('button',{name:/出票承运人/,pressed:false})).toBeEnabled();
   expect(writes).toEqual([{selected_option_key:'flight',expected_revision:3}]);
+});
+
+it('preserves unresolved ambiguous POST writeCheck across new-session navigation until verified',async()=>{
+  let postCount=0;
+  let historyCalls=0;
+  const user=start((url,method)=>{
+    if(url.pathname===root && method==='POST'){
+      postCount+=1;
+      return new Response('',{status:500});
+    }
+    if(url.pathname===root && method==='GET'){
+      historyCalls+=1;
+      if(historyCalls>=2) return new Response('',{status:503});
+      return ok({items:[],total:0,total_pages:1});
+    }
+    return ok(page);
+  });
+  await user.type(await screen.findByLabelText('问数草稿'),'需要防重的提问');
+  await user.click(screen.getByRole('button',{name:'创建会话'}));
+  expect(await screen.findByRole('button',{name:'重新回读会话'})).toBeVisible();
+  expect(postCount).toBe(1);
+  expect(screen.getByRole('button',{name:'创建会话'})).toBeDisabled();
+
+  await user.click(screen.getByRole('link',{name:'新建问数'}));
+  expect(screen.getByRole('button',{name:'重新回读会话'})).toBeVisible();
+  expect(screen.getByRole('button',{name:'创建会话'})).toBeDisabled();
+  expect(postCount).toBe(1);
+});
+
+it('reconciles session A unresolved PATCH without replacing session B when user switched sessions',async()=>{
+  const sessionA={...item,session_id:'s1',title:'会话甲'};
+  const runB={...completed,events:completed.events.map(ev=>({...ev,data:{...ev.data,session_id:'s2'}}))};
+  const sessionB={...item,session_id:'s2',title:'会话乙',runs:[runB]};
+  let listCalls=0;
+  const user=start((url,method)=>{
+    if(url.pathname===root && method==='GET'){
+      listCalls+=1;
+      if(listCalls===2) return new Response('',{status:503});
+      return ok({items:[sessionA,sessionB],total:2,total_pages:1});
+    }
+    if(url.pathname===root+'/s1' && method==='PATCH') return new Response('',{status:500});
+    if(url.pathname===root+'/s1' && method==='GET') return ok({...sessionA,title:'会话甲-新名'});
+    if(url.pathname===root+'/s2' && method==='GET') return ok(sessionB);
+    return ok(page);
+  });
+  await user.click(await screen.findByRole('button',{name:'会话甲'}));
+  await user.click(await screen.findByRole('button',{name:'归档'}));
+  expect(await screen.findByRole('button',{name:'重新回读会话'})).toBeVisible();
+
+  // Switch to session B before retrying reconciliation for session A.
+  await user.click(screen.getByRole('button',{name:'会话乙'}));
+  expect(await screen.findByRole('heading',{name:'会话乙'})).toBeInTheDocument();
+  expect(await screen.findByText('根据审定指标')).toBeVisible();
+
+  await user.click(screen.getByRole('button',{name:'重新回读会话'}));
+  expect(await screen.findByText(/已回读会话「会话甲-新名」/)).toBeVisible();
+  expect(screen.getByRole('heading',{name:'会话乙'})).toBeInTheDocument();
+  expect(screen.getByText('根据审定指标')).toBeVisible();
+});
+
+it('retains inactive session configuration draft protection when switching projects',async()=>{
+  const sessionA={...item,session_id:'s1',title:'会话甲',thinking_level:'low'};
+  const sessionB={...item,session_id:'s2',title:'会话乙',thinking_level:'low'};
+  const user=start((url,method)=>{
+    if(url.pathname===root && method==='GET') return ok({items:[sessionA,sessionB],total:2,total_pages:1});
+    if(url.pathname===root+'/s1' && method==='GET') return ok(sessionA);
+    if(url.pathname===root+'/s2' && method==='GET') return ok(sessionB);
+    return ok(page);
+  });
+  await user.click(await screen.findByRole('button',{name:'会话甲'}));
+  await user.selectOptions(await screen.findByLabelText('思考档位'),'high');
+  // Switch to session B, leaving session A with an unsaved config-only draft.
+  await user.click(screen.getByRole('button',{name:'会话乙'}));
+  expect(await screen.findByRole('heading',{name:'会话乙'})).toBeInTheDocument();
+
+  // Switching projects must prompt because inactive session A has an unsaved config-only draft.
+  await user.click(screen.getByTestId('header-project-context'));
+  await user.click(screen.getByTestId('project-option-dw_alpha'));
+  expect(await screen.findByText('有未保存的更改')).toBeVisible();
+  await user.click(screen.getByRole('button',{name:'取消留在当前页'}));
+  expect(screen.getByTestId('header-project-context')).toHaveTextContent('知识丙');
 });

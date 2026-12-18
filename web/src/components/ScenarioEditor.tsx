@@ -3,6 +3,7 @@ import {
   createZoneCDraft, fetchScenarioEditor, validateZoneCDraft, previewRevision, type BatchPreview, type BatchChange,
   type ScenarioEditorData, type ScenarioSelection, type ZoneCDraftSummary,
 } from '../lib/semanticsApi';
+import { useUnsavedChanges } from './UnsavedChanges';
 import { RevisionPreview } from './ScenarioReview';
 import { AccessibleModal } from './AccessibleModal';
 import { button, field, entries, withEntries, ScenarioForm, type Entry, type Manifest } from './ScenarioForm';
@@ -30,6 +31,7 @@ export function ScenarioEditor(props: Props) {
   const [yaml,setYaml] = useState('');
   const [source,setSource] = useState(false);
   const [dirty,setDirty] = useState(false);
+  useUnsavedChanges(dirty);
   const [formChanged,setFormChanged] = useState(false);
   const [busy,setBusy] = useState(false);
   const [preview,setPreview] = useState<{deleting:boolean; data:BatchPreview}>();

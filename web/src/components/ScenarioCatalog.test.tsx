@@ -2,8 +2,15 @@ import { ScenarioPanel, ScenarioReverse } from './ScenarioPanel';
 import { AssignOntology, ScenarioDelivery } from './ScenarioReview';
 import { entries, withEntries, type Manifest } from './ScenarioForm';
 import userEvent from '@testing-library/user-event';
-import { cleanup, render, screen } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
+import { App } from '../App';
+import { AUTH_TOKEN_STORAGE_KEY } from '../lib/apiClient';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { createMemoryRouter, Link, MemoryRouter, RouterProvider } from 'react-router-dom';
+import { UnsavedChanges } from './UnsavedChanges';
+import { NativeEditor } from './NativeModels';
+import { MappingEditor } from './MappingEditor';
+import ledger from '../test/mapping-ledger.json';
+import type { MappingLedger } from '../lib/semanticsApi';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { ProjectItem } from '../lib/projectsApi';
 import { ZoneCSemanticsPanel } from './ZoneCSemanticsPanel';
@@ -23,6 +30,8 @@ function panel(overrides: Partial<ProjectItem> = {}) {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  sessionStorage.clear();
+  localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
   vi.restoreAllMocks();
 });
 
@@ -38,6 +47,83 @@ function response(items = [row], page = 1) {
   return Response.json({ code: 'OK', data: { project_id: 'proj_dw', commit_sha: 'c1', a_snapshot_ref: 'a1',
     is_head: true, published: false, build_state: null, items: { items, page, total_pages: items.length ? 2 : 0, total: items.length ? 11 : 0 } } });
 }
+
+it.each(['mapping', 'model', 'topic'])('protects unsaved %s edits and releases the guard after reverting', async kind => {
+  const user = userEvent.setup();
+  const router = createMemoryRouter([
+    { path: '/', element: <UnsavedChanges>
+      <Link to="/settings">离开编辑器</Link>
+      {kind === 'mapping'
+        ? <MappingEditor ledger={ledger as MappingLedger} target="new" onClose={() => {}} onDenied={() => {}} onSaved={() => {}} />
+        : <NativeEditor detail={null} close={() => {}} projectId={project.project_id} knowledgeOnly={false} topicOnly={kind === 'topic'} />}
+    </UnsavedChanges> },
+    { path: '/settings', element: <p>已进入设置页</p> },
+  ]);
+  render(<RouterProvider router={router} />);
+  const input = kind === 'mapping' ? screen.getByTestId('mapping-predicate') :
+    screen.getByLabelText(kind === 'topic' ? 'knowledge/air/adp_flow.md' : ontologyPath);
+  const original = (input as HTMLInputElement).value;
+  fireEvent.change(input, { target: { value: 'edited' } });
+  fireEvent.click(screen.getByText('离开编辑器'));
+  await user.click(await screen.findByText('取消留在当前页'));
+  expect(input).toHaveValue('edited');
+  fireEvent.change(input, { target: { value: original } });
+  fireEvent.click(screen.getByText('离开编辑器'));
+  expect(await screen.findByText('已进入设置页')).toBeVisible();
+  router.dispose();
+});
+
+it('protects a dirty scenario and commits chat selection only after leaving', async () => {
+  const user = userEvent.setup();
+  const path = '/p/proj_dw/knowledge/semantics?tab=scenarios';
+  window.history.pushState({}, '', path);
+  localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, 'test-session');
+  const storage = 'chat-selection:' + JSON.stringify(['u', 's', project.project_id, true]);
+  sessionStorage.setItem(storage, 'original');
+  const requests: string[] = [];
+  const session = { project_id: project.project_id, session_id: 'other', title: '其他对话', lifecycle: 'active' };
+  vi.stubGlobal('fetch', async (url: string) => {
+    const ok = (data: unknown) => Response.json({ code: 'OK', data });
+    if (url.endsWith('/auth/session')) return ok({ session_id: 's', user: {
+      user_id: 'u', status: 'active', display_name: '成员', permissions: ['admin:platform'] } });
+    if (url.endsWith('/projects')) return ok({ items: [project, { ...project, project_id: 'other' }] });
+    if (url.includes('/chat/sessions?')) return ok({ items: [session], total: 1 });
+    if (url.includes('/chat/sessions/')) {
+      requests.push(url);
+      return ok(url.includes('/attachments') ? { items: [] } : session);
+    }
+    if (url.includes('/scenario-editor')) return ok({ project_id: project.project_id, file_path: ontologyPath,
+      scenario_ref: row.ref, base_commit: 'c1', a_snapshot_ref: 'a1', operation: 'update', revision: 0,
+      choices: [metric], structured_doc: withEntries(base, [{ ref: row.ref, display_name: row.display_name, description: row.description }]), yaml_content: '' });
+    if (url.includes('/zone-c/')) return response();
+    return ok({ ready: true, items: [] });
+  });
+  render(<App />);
+  await user.click(await screen.findByRole('button', { name: /机票 ADP/ }));
+  await user.click(await screen.findByRole('button', { name: '编辑场景' }));
+  await user.type(await screen.findByLabelText('场景名称'), '修改');
+  for (const link of [screen.getByText('新建问数'), screen.getByTitle('其他对话')]) {
+    fireEvent.click(link);
+    await user.click(await screen.findByText('取消留在当前页'));
+    expect(screen.getByLabelText('场景名称')).toHaveValue('机票 ADP修改');
+    expect(sessionStorage.getItem(storage)).toBe('original');
+    expect(requests).toEqual([]);
+  }
+  fireEvent.click(screen.getByRole('button', { name: /搜索 Ctrl K/ }));
+  fireEvent.click(within(screen.getByRole('dialog', { name: '搜索' })).getByRole('button', { name: '其他对话' }));
+  await user.click(await screen.findByText('取消留在当前页'));
+  expect(sessionStorage.getItem(storage)).toBe('original');
+  expect(requests).toEqual([]);
+  fireEvent.click(screen.getByTestId('header-project-context'));
+  fireEvent.click(screen.getByTestId('project-option-other'));
+  await user.click(await screen.findByText('取消留在当前页'));
+  expect(screen.getByLabelText('场景名称')).toHaveValue('机票 ADP修改');
+  fireEvent.click(screen.getByTitle('其他对话'));
+  await user.click(await screen.findByText('放弃更改并离开'));
+  expect(await screen.findByRole('heading', { name: '其他对话' })).toBeVisible();
+  expect(requests.every(url => url.includes('/sessions/other'))).toBe(true);
+  expect(sessionStorage.getItem(storage)).toBe('other');
+});
 
 it('pins searches, pagination, topic and metric detail, restoring keyboard focus on return', async () => {
   const user = userEvent.setup();

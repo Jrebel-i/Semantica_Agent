@@ -22,6 +22,29 @@ function ModalHarness() {
 }
 
 describe('AccessibleModal', () => {
+  it('closes only the top dialog and skips hidden and disabled controls', async () => {
+    function Nested() {
+      const [inner, setInner] = useState(false);
+      const [outer, setOuter] = useState(true);
+      return <AccessibleModal open={outer} title="外层" onClose={() => setOuter(false)}>
+        <button onClick={() => setInner(true)}>继续</button>
+        <AccessibleModal open={inner} title="内层" onClose={() => setInner(false)}>
+          <div hidden><input /></div><fieldset disabled><input /></fieldset>
+          <button>完成</button>
+        </AccessibleModal>
+      </AccessibleModal>;
+    }
+    const user = userEvent.setup();
+    render(<Nested />);
+    const trigger = screen.getByText('继续');
+    await user.click(trigger);
+    await user.tab();
+    expect(screen.getByText('完成')).toHaveFocus();
+    await user.keyboard('{Escape}');
+    expect(trigger).toHaveFocus();
+    expect(screen.getAllByRole('dialog')).toHaveLength(1);
+  });
+
   it('traps Tab/Shift+Tab inside dialog and restores focus on Escape', async () => {
     const user = userEvent.setup();
     render(<ModalHarness />);

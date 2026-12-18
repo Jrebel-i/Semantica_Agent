@@ -3,7 +3,6 @@ import { useState, type FormEvent } from 'react';
 import {
   loginWithAdminPassword,
   startDingTalkLogin,
-  type SessionData,
 } from '../lib/authApi';
 import type { VersionData, WebBuildMeta } from '../lib/systemApi';
 import { useTheme } from './ThemeProvider';
@@ -14,7 +13,7 @@ interface LoginPageProps {
   expiredNotice: { code: string; message: string; requestId: string | null } | null;
   returnTo?: string;
   onExternalRedirect?: (url: string) => void;
-  onAuthenticated: (loginSession: SessionData) => void;
+  onAuthenticated: () => void;
 }
 
 export function LoginPage({
@@ -45,18 +44,7 @@ export function LoginPage({
 
     if (res.kind === 'ok' && res.data) {
       setPassword('');
-      onAuthenticated({
-        session_id: res.data.session_id,
-        expires_at_utc: res.data.expires_at_utc,
-        user: res.data.user,
-        authorized_projects: [],
-        credential_status: {
-          litellm_sk_bound: false,
-          litellm_sk_masked: null,
-          dtb_dev_key_bound: false,
-          dtb_dev_key_masked: null,
-        },
-      });
+      onAuthenticated();
       return;
     }
 
@@ -181,7 +169,8 @@ export function LoginPage({
               type="button"
               role="tab"
               aria-selected={authTab === 'password'}
-              onClick={() => setAuthTab('password')}
+              disabled={submitting}
+              onClick={() => { setErrorBox(null); setAuthTab('password'); }}
               className={`rounded-lg px-3 py-1.5 text-[13px] font-medium transition-colors ${
                 authTab === 'password'
                   ? 'bg-[var(--sheet)] text-[var(--accent)] shadow-sm'
@@ -194,7 +183,8 @@ export function LoginPage({
               type="button"
               role="tab"
               aria-selected={authTab === 'dingtalk'}
-              onClick={() => setAuthTab('dingtalk')}
+              disabled={submitting}
+              onClick={() => { setErrorBox(null); setPassword(''); setAuthTab('dingtalk'); }}
               className={`rounded-lg px-3 py-1.5 text-[13px] font-medium transition-colors ${
                 authTab === 'dingtalk'
                   ? 'bg-[var(--sheet)] text-[var(--accent)] shadow-sm'

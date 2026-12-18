@@ -64,6 +64,12 @@ export interface ApiEnvelopeLike<T> {
   data?: T | null;
 }
 
+// Unmounting the authenticated workspace also invalidates writes that have no local signal.
+let workspaceGeneration = 0;
+export function invalidateWorkbenchRequests() {
+  workspaceGeneration += 1;
+}
+
 export class RequestGenerationGuard {
   private generation = 0;
   private activeController: AbortController | null = null;
@@ -155,8 +161,10 @@ async function request<T>(
     ...headers,
   };
   const token = getStoredAccessToken();
+  const scoped = includeAuth && !path.startsWith('/api/v1/auth/') && !path.startsWith('/api/v1/system/version') && !path.startsWith('/api/v1/system/readiness');
+  const generation = workspaceGeneration;
   function checkCurrentRequest() {
-    if (signal?.aborted || token !== getStoredAccessToken()) {
+    if (signal?.aborted || token !== getStoredAccessToken() || (scoped && generation !== workspaceGeneration)) {
       throw new DOMException('Cancelled', 'AbortError');
     }
   }
@@ -199,6 +207,13 @@ async function request<T>(
 
     // A cancelled response must not clear a later session's token.
     checkCurrentRequest();
+    if (scoped && (response.status === 401 ||
+      (response.status === 403 && parsed?.code === 'IAM_PERMISSION_DENIED'))) {
+      window.dispatchEvent(new CustomEvent(RECHECK_ACCESS_EVENT, { detail: {
+        status: response.status, code: parsed?.code ?? 'INVALID_RESPONSE',
+        message: parsed?.message || '当前访问权限已失效，请重新核验。', requestId: parsed?.request_id || headerRequestId,
+      } }));
+    }
     if (!parsed || typeof parsed.code !== 'string') {
       const outcome: ApiResult<T> = {
         kind: response.status === 401 ? 'unauthorized' : response.status === 403 ? 'forbidden' : 'error',
@@ -242,9 +257,6 @@ async function request<T>(
     }
 
     if (response.status === 403) {
-      if (includeAuth && parsed.code === 'IAM_PERMISSION_DENIED' && path !== '/api/v1/auth/session') {
-        window.dispatchEvent(new Event(RECHECK_ACCESS_EVENT));
-      }
       return {
         kind: 'forbidden',
         ok: false,
@@ -296,7 +308,7 @@ async function request<T>(
       fieldErrors: [],
     };
   } catch (error) {
-    const aborted = token !== getStoredAccessToken() ||
+    const aborted = (scoped && generation !== workspaceGeneration) || token !== getStoredAccessToken() ||
       (error instanceof DOMException && error.name === 'AbortError');
     return {
       kind: 'error',

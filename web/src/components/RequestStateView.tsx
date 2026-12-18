@@ -1,142 +1,55 @@
-import { AlertTriangle, Inbox, Loader2, Lock, RefreshCw, ShieldAlert } from 'lucide-react';
+import { AlertTriangle, Inbox, Loader2, Lock, ShieldAlert } from 'lucide-react';
 
-export type RequestViewState =
+type Feedback = {
+  code?: string;
+  message?: string;
+  requestId?: string | null;
+  onRetry?: () => void;
+  onBack?: () => void;
+};
+
+export type RequestViewState = Feedback & (
   | { kind: 'loading'; label?: string }
   | { kind: 'empty'; title: string; description: string }
-  | { kind: 'unauthorized'; code?: string; message?: string; requestId?: string | null; onReauth?: () => void }
-  | { kind: 'forbidden'; code?: string; message?: string; requestId?: string | null }
-  | {
-      kind: 'error';
-      code?: string;
-      message: string;
-      requestId?: string | null;
-      onRetry?: () => void;
-    };
+  | { kind: 'filtered-empty'; onClear: () => void }
+  | { kind: 'unauthorized'; onReauth?: () => void }
+  | { kind: 'forbidden' }
+  | { kind: 'not-ready' }
+  | { kind: 'archived-readonly' }
+  | { kind: 'error' }
+);
+
+const feedback = {
+  loading: [Loader2, '正在加载数据…', ''],
+  empty: [Inbox, '暂无数据', ''],
+  'filtered-empty': [Inbox, '没有匹配结果', '请更换关键词或清除筛选条件。'],
+  unauthorized: [Lock, '登录态已失效', '请重新登录后继续操作。'],
+  forbidden: [ShieldAlert, '无访问权限', '请切换到获授权的入口，或联系项目管理员。'],
+  'not-ready': [AlertTriangle, '暂未就绪', '请稍后重试，或联系管理员检查依赖。'],
+  'archived-readonly': [Lock, '项目已归档，当前只读', '请切换项目，或联系管理员恢复并重新核对授权。'],
+  error: [AlertTriangle, '请求失败', '请稍后重试。'],
+} as const;
 
 export function RequestStateView({ state }: { state: RequestViewState }) {
-  if (state.kind === 'loading') {
-    return (
-      <div
-        role="status"
-        data-testid="state-loading"
-        className="flex items-center justify-center gap-2.5 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-8 text-[14px] text-[var(--muted)]"
-      >
-        <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
-        <span>{state.label ?? '正在加载数据…'}</span>
-      </div>
-    );
-  }
-
-  if (state.kind === 'empty') {
-    return (
-      <div
-        data-testid="state-empty"
-        className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-[var(--line)] bg-[var(--sheet)] px-6 py-10 text-center"
-      >
-        <Inbox className="h-7 w-7 text-[var(--muted)]" />
-        <div className="mt-3 text-[15px] font-semibold text-[var(--ink)]">{state.title}</div>
-        <p className="mt-1 max-w-md text-[13px] leading-relaxed text-[var(--muted)]">
-          {state.description}
-        </p>
-      </div>
-    );
-  }
-
-  if (state.kind === 'unauthorized') {
-    return (
-      <div
-        role="alert"
-        data-testid="state-unauthorized"
-        className="rounded-2xl border border-amber-600/40 bg-amber-500/10 p-5 text-[var(--ink)]"
-      >
-        <div className="flex items-start gap-3">
-          <Lock className="mt-0.5 h-5 w-5 shrink-0 text-amber-700 dark:text-amber-300" />
-          <div className="min-w-0 flex-1">
-            <div className="text-[15px] font-semibold">
-              登录态已失效（{state.code ?? 'AUTH_TOKEN_EXPIRED'}）
-            </div>
-            <p className="mt-1 text-[13px] text-[var(--muted)]">
-              {state.message || '当前会话凭证已失效，本地会话状态已清理，请重新登录后继续操作。'}
-            </p>
-            {state.requestId && (
-              <div className="mt-2 font-mono text-[12px] text-[var(--muted)]">
-                request_id: {state.requestId}
-              </div>
-            )}
-            {state.onReauth && (
-              <button
-                type="button"
-                onClick={state.onReauth}
-                className="mt-3 rounded-[9px] bg-[var(--primary)] px-3.5 py-1.5 text-[13px] font-medium text-white hover:bg-[var(--primary-hover)]"
-              >
-                清除过期态并重试
-              </button>
-            )}
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  if (state.kind === 'forbidden') {
-    return (
-      <div
-        role="alert"
-        data-testid="state-forbidden"
-        className="rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-5 text-[var(--ink)]"
-      >
-        <div className="flex items-start gap-3">
-          <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0 text-amber-700 dark:text-amber-300" />
-          <div className="min-w-0 flex-1">
-            <div className="text-[15px] font-semibold">
-              无访问权限（{state.code ?? 'IAM_PERMISSION_DENIED'}）
-            </div>
-            <p className="mt-1 text-[13px] text-[var(--muted)]">
-              {state.message || '当前身份缺少访问此项目的权限，请通过左侧导航切换到有权限的入口。'}
-            </p>
-            {state.requestId && (
-              <div className="mt-2 font-mono text-[12px] text-[var(--muted)]">
-                request_id: {state.requestId}
-              </div>
-            )}
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  return (
-    <div
-      role="alert"
-      data-testid="state-error"
-      className="rounded-2xl border border-red-600/35 bg-red-500/10 p-5 text-[var(--ink)]"
-    >
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="flex min-w-0 flex-1 items-start gap-3">
-          <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-red-700 dark:text-red-300" />
-          <div className="min-w-0">
-            <div className="text-[15px] font-semibold">
-              请求失败{state.code ? `（${state.code}）` : ''}
-            </div>
-            <p className="mt-1 break-words text-[13px] text-[var(--muted)]">{state.message}</p>
-            {state.requestId && (
-              <div className="mt-2 font-mono text-[12px] text-[var(--muted)]">
-                request_id: {state.requestId}
-              </div>
-            )}
-          </div>
-        </div>
-        {state.onRetry && (
-          <button
-            type="button"
-            onClick={state.onRetry}
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-[9px] border border-[var(--line)] bg-[var(--sheet)] px-3 py-1.5 text-[13px] font-medium hover:bg-[var(--hover)]"
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-            <span>重试</span>
-          </button>
-        )}
-      </div>
+  const [Icon, title, hint] = feedback[state.kind];
+  const loading = state.kind === 'loading';
+  const empty = state.kind === 'empty';
+  const alert = ['unauthorized', 'forbidden', 'error', 'not-ready'].includes(state.kind);
+  const action = state.kind === 'filtered-empty' ? state.onClear : state.kind === 'unauthorized'
+    ? state.onReauth : state.onRetry;
+  const button = 'mt-3 rounded-lg border border-[var(--line)] px-3 py-1.5 text-[var(--accent)] hover:bg-[var(--hover)]';
+  return <div role={alert ? 'alert' : 'status'} data-testid={`state-${state.kind}`}
+    className="flex items-start gap-3 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-5 text-sm">
+    <Icon size={18} className={`mt-0.5 shrink-0 ${loading ? 'animate-spin' : ''}`}
+      color={state.kind === 'error' ? 'var(--danger)' : alert ? 'var(--warning)' : 'var(--accent)'} />
+    <div className="min-w-0">
+      <strong>{loading ? state.label ?? title : empty ? state.title : title}{state.code && `（${state.code}）`}</strong>
+      {!loading && <p className="mt-1 text-[var(--muted)]">{empty ? state.description : state.message || hint}</p>}
+      {state.requestId && <div className="mt-1 font-mono text-xs">request_id: {state.requestId}</div>}
+      {action && <button type="button" className={button} onClick={action}>
+        {state.kind === 'filtered-empty' ? '清除筛选' : state.kind === 'unauthorized' ? '清除过期态并重试' : '重试'}
+      </button>}
+      {state.onBack && <button type="button" className={button} onClick={state.onBack}>返回</button>}
     </div>
-  );
+  </div>;
 }

@@ -44,6 +44,7 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
     if (lastId.current !== current?.session_id) {
       title.current?.focus();
       lastId.current = current?.session_id;
+      setDialog(null);
       setNotice('');
     }
   }, [current?.session_id]);
@@ -53,7 +54,13 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
   const bound = session.credential_status?.litellm_sk_bound && models.pool?.bound !== false;
   const canConfigure = canAccessView(session, 'settings', projectId);
   const readOnly = project.status !== 'active' || current?.lifecycle === 'archived';
-  const canSave = bound && ready && !pending && !readOnly && !runs.busy;
+  const canSave = bound && ready && !pending && !readOnly && !runs.busy && !chat.writeCheck;
+  const writeFeedback = <>
+    {error && <p role="alert">{error}</p>}
+    {chat.writeCheck && <button type="button" className={control} onClick={chat.verifyWrite}>
+      {chat.writeCheck.verified ? '已核实，允许重新提交' : '重新回读会话'}
+    </button>}
+  </>;
 
   const question = draft.text.trim();
   const previous = current && runs.pendingQuestion(current.session_id);
@@ -102,10 +109,12 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
     if (success) setNotice('会话设置已保存，草稿仍留在本页。');
   }
 
-  return <section data-testid="ask-credential-readiness"
-    className="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-4 text-[13px] sm:p-5">
+  return <section data-testid="ask-credential-readiness" className="space-y-4 text-[13px]">
+    {!readOnly && (!current || (!runs.turns.length && !runs.busy && !current.shared_summary)) &&
+      <Welcome project={project} />}
+    <div className="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-4 shadow-[var(--shadow)] sm:p-5">
     <div className="flex flex-wrap items-center justify-between gap-2">
-      <h2 ref={title} tabIndex={-1} className="min-w-0 break-all text-[17px] font-semibold">{current?.title ?? '新会话'}</h2>
+      <h2 ref={title} tabIndex={-1} className="sr-only">{current?.title ?? '新会话'}</h2>
       {project.status==='active' && <CliClarifications key={projectId} projectId={projectId}/>}
       {warehouse && project.status==='active' && <CliPlans key={'plans:'+projectId} projectId={projectId} bound={!!session.credential_status?.dtb_dev_key_bound}/>}
       {canConfigure && <Link className={control} to={buildWorkbenchPath({projectId, view:'settings'})}>问数设置</Link>}
@@ -113,7 +122,7 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
     {current && project.status === 'active' && (
       <div className="flex flex-wrap gap-2">
         <button ref={rename} className={control} disabled={pending || runs.busy} onClick={()=>{setName(current.title); setDialog('rename');}}>改名</button>
-        <button className={control} disabled={pending || runs.busy} onClick={()=>{
+        <button className={control} disabled={pending || runs.busy || !!chat.writeCheck} onClick={()=>{
           setNotice('');
           void chat.change({lifecycle:readOnly?'active':'archived'});
         }}>{readOnly?'恢复会话':'归档'}</button>
@@ -130,10 +139,10 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
               <input className={control+' w-full'} value={name} maxLength={128} aria-label="新名称"
                 onChange={event=>setName(event.target.value)}/> :
               <p className="break-all">将永久删除“{current.title}”及其未发送草稿，无法恢复。</p>}
-            {error && <p role="alert">{error}</p>}
+            {writeFeedback}
             <div className="flex flex-wrap justify-end gap-2">
               <button type="button" disabled={pending} className={control} onClick={()=>setDialog(null)}>取消</button>
-              <button className={control} disabled={pending || (dialog==='rename' && !name.trim())}>
+              <button className={control} disabled={pending || !!chat.writeCheck || (dialog==='rename' && !name.trim())}>
                 {dialog==='rename'?'保存名称':'确认永久删除'}
               </button>
             </div>
@@ -191,10 +200,37 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
     </fieldset>
     {chat.pending && <p role="status">正在处理会话…</p>}
     {attachments.busy && <p role="status">正在处理附件…</p>}
-    {error && !dialog ? <p role="alert">{error}</p> : notice && <p role="status">{notice}</p>}
+    {!dialog && writeFeedback}
+    {!error && notice && <p role="status">{notice}</p>}
     {warehouse && <div className="flex flex-wrap gap-3 text-[var(--muted)]">
       <button data-testid="btn-ask-sql-validate" disabled={!canSave} onClick={()=>setNotice('已具备模型凭据，只有通过校验的 SQL 才会在回答中显示。')}>SQL 校验条件</button>
       <button data-testid="btn-ask-sql-execute" disabled={readOnly || !session.credential_status?.dtb_dev_key_bound} onClick={()=>setNotice('已绑定只读取数凭据。取数需要先生成并确认查询计划。')}>只读取数{session.credential_status?.dtb_dev_key_bound?'已绑定':'未绑定'}</button>
     </div>}
+    </div>
   </section>;
+}
+
+function Welcome({ project }: { project: ProjectItem }) {
+  return <div className="pb-3 pt-[clamp(8px,6vh,64px)] text-center">
+    <svg className="mx-auto mb-3 w-[310px] max-w-full text-[var(--accent)]" viewBox="0 0 320 112" fill="currentColor" aria-hidden="true">
+      <circle cx="145" cy="53" r="25" fill="#edb36c" />
+      <path d="M18 89Q44 82 69 67T124 69Q153 44 184 65L301 89Z" opacity=".14" />
+      <path d="M14 89Q63 70 100 77T174 71L304 89Z" opacity=".24" />
+      <g fill="none" stroke="currentColor" strokeLinecap="round">
+        <path d="M20 64Q44 26 91 23" strokeDasharray="3 5" strokeWidth="1.5" />
+        <path d="M12 89h296M32 94h112m9 0h119m-198 5h140m-112 5h68M81 45h25m-18-5h27m134 1h22m-12 5h27" opacity=".45" />
+      </g>
+      <path transform="translate(95 25) rotate(-15)" d="M0-9h6l7 6 11-1-12-14h7L38-5h12q8 0 9 4Q57 2 49 2H37L18 15h-7L24 2H8Z" />
+      <g stroke="currentColor" strokeWidth="1.5" fill="var(--paper)">
+        <path d="M165 89V52h82v37zM184 89V31h44v58zM188 31v-5h36v5M182 34h48M185 48h42" />
+        <path d="M198 89V78a8 8 0 0 1 16 0v11Z" fill="currentColor" />
+      </g>
+      <text x="206" y="44" textAnchor="middle" fontSize="9" fontWeight="bold" letterSpacing="1">HOTEL</text>
+      {[170,177,190,199,208,217,232,239].map(x => <path key={x} transform={`translate(${x} 55)`} d="M0 0h4v5H0zM0 8h4v5H0z" />)}
+      {[55,72,155,260,276].map((x,i) => <path key={x} transform={`translate(${x} 89) scale(${i % 2 ? 1 : .7})`}
+        d="M-2 0Q2-14 0-28Q5-12 2 0ZM0-27Q-10-35-16-23Q-8-28 0-27Q-11-25-9-15Q-5-23 0-27Q8-22 10-16Q12-25 0-27Q7-31 16-25Q9-37 0-27Q0-40 10-40Q0-42 0-27Q-5-40-12-36Q-4-33 0-27" />)}
+    </svg>
+    <h1 className="text-[clamp(24px,5vw,32px)] font-semibold tracking-tight">今天想了解什么？</h1>
+    <p className="mt-2 line-clamp-2 text-[14px] text-[var(--muted)]" title={project.name}>向<span className="inline-block max-w-[45%] truncate align-bottom">{project.name}</span>提问，{project.type === 'warehouse' ? '查数据、看口径，或了解一张表。' : '查找政策和业务知识，了解答案的依据。'}</p>
+  </div>;
 }

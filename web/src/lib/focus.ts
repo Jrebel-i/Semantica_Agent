@@ -9,8 +9,18 @@ const FOCUSABLE_SELECTOR = [
 
 export function getFocusableElements(container: HTMLElement): HTMLElement[] {
   return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-    (el) => !el.hasAttribute('disabled') && el.getAttribute('aria-hidden') !== 'true',
+    (el) => el.tabIndex >= 0 && !el.matches(':disabled') &&
+      !el.closest('[hidden], [inert], [aria-hidden="true"], [aria-disabled="true"]') &&
+      !el.closest('details:not([open]) :not(summary)') &&
+      getComputedStyle(el).visibility !== 'hidden' && isDisplayed(el, container),
   );
+}
+
+function isDisplayed(element: HTMLElement, container: HTMLElement) {
+  for (let node: HTMLElement | null = element; node && node !== container; node = node.parentElement) {
+    if (getComputedStyle(node).display === 'none') return false;
+  }
+  return true;
 }
 
 export function trapTabFocus(container: HTMLElement, event: Pick<KeyboardEvent, 'shiftKey' | 'preventDefault'>) {
@@ -22,7 +32,7 @@ export function trapTabFocus(container: HTMLElement, event: Pick<KeyboardEvent, 
   const first = elements[0];
   const last = elements[elements.length - 1];
   const active = document.activeElement;
-  if (!container.contains(active) || active === (event.shiftKey ? first : last)) {
+  if (!elements.includes(active as HTMLElement) || active === (event.shiftKey ? first : last)) {
     event.preventDefault();
     (event.shiftKey ? last : first).focus();
   }

@@ -579,4 +579,15 @@ describe('DingTalk OAuth login, pending isolation, and admin approval UI', () =>
     await screen.findByRole('button', { name: '重新批准准入' });
     expect(screen.getByTestId('checkbox-approve-project-usr_dt_alice-proj_alpha')).not.toBeChecked();
   });
+
+  it('preserves existing stored access token on invalid DingTalk callback parameters', async () => {
+    window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, 'existing.tab.jwt');
+    window.history.pushState({}, '', '/login/callback?state=missing_code');
+    vi.stubGlobal('fetch', vi.fn().mockImplementation((input: RequestInfo | URL) => Promise.resolve(versionAndReady(String(input)))));
+
+    render(<App />);
+
+    expect(await screen.findByText(/缺少 authCode 或 state 参数/)).toBeVisible();
+    expect(window.localStorage.getItem(AUTH_TOKEN_STORAGE_KEY)).toBe('existing.tab.jwt');
+  });
 });

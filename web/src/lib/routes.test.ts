@@ -33,6 +33,7 @@ describe('parseWorkbenchPath', () => {
         isUnknownPath: false,
       },
     },
+    { pathname: '/p/air-dw/knowledge/mapping', expected: { projectId: 'air-dw', view: 'knowledge', subView: 'mapping', isUnknownPath: false } },
     {
       pathname: '/p/air-dw/builds/diff',
       expected: {
@@ -97,6 +98,18 @@ describe('buildWorkbenchPath', () => {
 });
 
 describe('sanitizeWorkbenchSearch', () => {
+  it.each([
+    ['?page=2&question=why&SQL=select&draft=x&evidence=body&authCode=secret', '?page=2'],
+    ['?tab=metrics&entity_ref=metric:air__gmv&commit_sha=abc123', '?tab=metrics&entity_ref=metric%3Aair__gmv&commit_sha=abc123'],
+    ['?path=c_zone%2Fmodels%2Fair.yaml&job_id=build_1', '?path=c_zone%2Fmodels%2Fair.yaml&job_id=build_1'],
+    ['?share=x&project_id=bad&token=abc', '?share='],
+    ['?share=s1&secret=abc', '?share=s1'],
+    ['?share=sk-private', '?share='],
+    ['?search=select+1&tab=sk-private&page=-2&path=../secrets&unknown=abc', ''],
+  ])('only retains public locators in %s', (input, expected) => {
+    expect(sanitizeWorkbenchSearch(input)).toBe(expected);
+  });
+
   it('removes sensitive credentials and raw queries while preserving safe params', () => {
     const cleaned = sanitizeWorkbenchSearch(
       '?page=2&search=sales&token=secret&sk=sk-123&dev_key=dk&sql=SELECT+1&query=hi',

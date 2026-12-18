@@ -1,3 +1,4 @@
+import { useUnsavedChanges } from './UnsavedChanges';
 import { useEffect, useState } from 'react';
 import { RequestGenerationGuard, type ApiResult } from '../lib/apiClient';
 import { patchDistillationDraft, type DistillationProposalDetail } from '../lib/distillationApi';
@@ -109,6 +110,7 @@ export function JointRevision({detail, edits, busy, submit, onDenied}:JointProps
   const [extra,setExtra] = useState<BatchChange[]>([]);
   const [error,setError] = useState('');
   const [pending,setPending] = useState(false);
+  useUnsavedChanges(extra.length > 0 || !!path);
   const [preview,setPreview] = useState<{data:BatchPreview; edits:JointProps['edits']}>();
   const [controller] = useState(() => new RequestGenerationGuard());
   useEffect(() => () => controller.abort(),[controller]);

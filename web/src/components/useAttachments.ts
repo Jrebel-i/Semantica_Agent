@@ -98,6 +98,6 @@ export function useAttachments(projectId:string|null, onUnauthorized:ApiRequestO
     clear();
     void request(id,'GET');
   }
-  return {items,busy,error,unknown,clear,load,validate,upload:(id:string,file:File)=>request(id,'POST',file),
+  return {pause: () => guard.current.abort(), items,busy,error,unknown,clear,load,validate,upload:(id:string,file:File)=>request(id,'POST',file),
     remove:(id:string,attachmentId:string)=>request(id,'DELETE',undefined,attachmentId)};
 }

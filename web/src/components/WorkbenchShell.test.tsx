@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
@@ -132,18 +132,275 @@ describe('WorkbenchShell & App integration', () => {
     await waitFor(() => {
       expect(screen.getByTestId('header-project-context')).toHaveTextContent('air-dw');
     });
-    expect(screen.getByTestId('sidebar-session-context')).toHaveTextContent('当前会话');
-    expect(screen.getByRole('heading', { name: '知识资产' })).toBeInTheDocument();
-
-    await waitFor(() => {
-      expect(screen.getByTestId('environment-verification-card')).toHaveTextContent('前后端版本一致');
-    });
+    expect(await screen.findByRole('heading', { name: '知识资产' })).toBeInTheDocument();
+    await user.click(screen.getByLabelText('查看版本与就绪状态'));
+    expect(await screen.findByTestId('version-status-dialog')).toHaveTextContent('前后端版本一致');
+    await user.keyboard('{Escape}');
 
     await user.click(screen.getByRole('button', { name: '深色' }));
     expect(document.documentElement.classList.contains('dark')).toBe(true);
 
     await user.click(screen.getByRole('button', { name: '浅色' }));
     expect(document.documentElement.classList.contains('dark')).toBe(false);
+  });
+
+  it('filters search and tasks by project and confirms draft loss', async () => {
+    const user = userEvent.setup();
+    window.history.pushState({}, '', '/p/dw?question=secret&page=2');
+    const { data } = await defaultSessionResponse().json();
+    const projects = [
+      { project_id: 'dw', name: '甲项目', type: 'warehouse', status: 'active' },
+      { project_id: 'kb', name: '乙项目', type: 'knowledge_only', status: 'active' },
+    ];
+    data.user.permissions = ['ask:chat', 'knowledge:assets', 'distill:manage'];
+    data.authorized_projects = projects.map((project, i) => ({ ...project,
+      effective_permissions: i ? ['ask:chat', 'knowledge:assets'] : data.user.permissions }));
+    const requests: string[] = [];
+    vi.stubGlobal('fetch', async (url: string) => {
+      const ok = (data: unknown) => jsonResponse({ code: 'OK', data });
+      if (url.endsWith('/auth/session')) return ok(data);
+      if (url.endsWith('/projects')) return ok({ items: projects });
+      if (url.includes('/distillation/') || url.includes('/iam/')) {
+        requests.push(url);
+        return ok({ total: 37 });
+      }
+      return ok({ ready: true, items: [] });
+    });
+    render(<App />);
+    expect((await screen.findByText('今天想了解什么？')).parentElement).toHaveTextContent('向甲项目提问');
+    expect(location.search).toBe('?page=2');
+    await user.click(screen.getByRole('button', { name: '项目工作台' }));
+    expect(screen.getByText('近期对话')).toBeVisible();
+    screen.getByLabelText('收起侧栏').focus();
+    await user.keyboard('{Enter}');
+    expect(screen.getByLabelText('展开侧栏')).toHaveFocus();
+    await user.keyboard('{Control>}k{/Control}');
+    const search = screen.getByRole('searchbox');
+    expect(search).toHaveFocus();
+    await user.type(search, '数仓');
+    expect(screen.getByText('数仓与血缘')).toBeVisible();
+    await user.keyboard('{Escape}');
+    expect(screen.getByLabelText('展开侧栏')).toHaveFocus();
+    await user.keyboard('{Enter}');
+    expect(screen.getByLabelText('收起侧栏')).toHaveFocus();
+    expect(screen.getByText('项目工作台')).toHaveAttribute('aria-expanded', 'false');
+    expect(requests).toHaveLength(0);
+    await user.type(screen.getByLabelText('会话名称'), '未保存');
+    for (const action of ['取消留在当前页', '放弃更改并离开']) {
+      await user.click(screen.getByTestId('header-project-context'));
+      await user.click(screen.getByTestId('project-option-kb'));
+      expect(screen.getByLabelText('会话名称')).toHaveValue('未保存');
+      await user.click(screen.getByText(action));
+    }
+    expect((await screen.findByText('今天想了解什么？')).parentElement).toHaveTextContent('向乙项目提问');
+    expect(screen.getByTestId('header-project-context')).toHaveTextContent('乙项目');
+    await user.keyboard('{Meta>}k{/Meta}');
+    expect(screen.queryByText('数仓与血缘')).toBeNull();
+    expect(screen.queryByText('全部提案')).toBeNull();
+    await user.keyboard('{Escape}');
+    await user.click(screen.getByLabelText('我的待办'));
+    expect(await screen.findByText('暂无待办')).toBeVisible();
+    expect(requests).toEqual([]);
+  });
+
+  it('loads authorized pending admissions on demand and retries failed counts', async () => {
+    window.history.pushState({}, '', '/');
+    const user = userEvent.setup();
+    let count = 0;
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url.endsWith('/auth/session')) return defaultSessionResponse();
+      if (url.includes('/iam/users?status=pending')) {
+        count++;
+        return count === 1
+          ? jsonResponse({ code: 'SERVICE_NOT_READY', message: '暂不可用', request_id: 'req_tasks' }, 503)
+          : jsonResponse({ code: 'OK', data: { items: [], total: 7 } });
+      }
+      return jsonResponse({ code: 'OK', data: { ready: true, items: [] } });
+    });
+    render(<App />);
+    await user.click(await screen.findByLabelText('我的待办'));
+    expect(await screen.findByTestId('state-error')).toHaveTextContent('req_tasks');
+    await user.click(within(screen.getByRole('dialog')).getByText('重试'));
+    expect(await screen.findByRole('link', { name: /待准入用户/ })).toHaveTextContent('7');
+    expect(count).toBe(2);
+  });
+
+  it('keeps the switcher usable but mounts only a verified project during A → B → C', async () => {
+    const user = userEvent.setup();
+    window.history.pushState({}, '', '/p/a');
+    const projects = ['a', 'b', 'c'].map(project_id => ({ project_id, name: `项目${project_id}`, type: 'warehouse', status: 'active' }));
+    const ok = (data: unknown) => jsonResponse({ code: 'OK', data });
+    const checks: Array<{ resolve: (r: Response) => void; signal: AbortSignal }> = [];
+    const history: string[] = [];
+    let initial = true;
+    let tasksSignal: AbortSignal | undefined;
+    let resolveTasks!: (r: Response) => void;
+    vi.stubGlobal('fetch', async (url: string, options: RequestInit) => {
+      if (url.endsWith('/auth/session')) return defaultSessionResponse();
+      if (url.endsWith('/projects')) {
+        if (initial) { initial = false; return ok({ items: projects }); }
+        return new Promise<Response>(resolve => checks.push({ resolve, signal: options.signal! }));
+      }
+      if (url.includes('/chat/sessions?')) history.push(new URL(url, location.origin).searchParams.get('project_id')!);
+      if (url.includes('/distillation/a/')) {
+        tasksSignal = options.signal!;
+        return new Promise<Response>(resolve => { resolveTasks = resolve; });
+      }
+      return ok({ ready: true, items: [], total: 0 });
+    });
+    render(<App />);
+    await screen.findByLabelText('会话名称');
+    await user.click(screen.getByLabelText('我的待办'));
+    await screen.findByText('正在读取待办…');
+    // Browser navigation while the task dialog is still open.
+    window.history.pushState({ idx: 1 }, '', '/p/b');
+    fireEvent.popState(window, { state: window.history.state });
+    await waitFor(() => expect(checks).toHaveLength(1));
+    expect(tasksSignal?.aborted).toBe(true);
+    expect(screen.queryByLabelText('会话名称')).toBeNull();
+    await user.click(screen.getByTestId('header-project-context'));
+    await user.click(screen.getByTestId('project-option-c'));
+    await waitFor(() => expect(checks).toHaveLength(2));
+    expect(checks[0].signal.aborted).toBe(true);
+    expect(history).toEqual(['a']);
+    await act(async () => checks[1].resolve(ok({ items: projects })));
+    await screen.findByLabelText('会话名称');
+    await user.click(screen.getByLabelText('我的待办'));
+    await screen.findByText('暂无待办');
+    await act(async () => {
+      checks[0].resolve(ok({ items: [{ ...projects[1], status: 'archived' }] }));
+      resolveTasks(ok({ total: 37 }));
+    });
+    expect(screen.queryByText('37')).toBeNull();
+    expect(screen.getByTestId('header-project-context')).toHaveTextContent('项目c');
+    await user.keyboard('{Escape}');
+    await user.click(screen.getByTestId('header-project-context'));
+    await user.click(screen.getByTestId('project-option-b'));
+    await waitFor(() => expect(checks).toHaveLength(3));
+    await act(async () => checks[2].resolve(ok({ items: [projects[2]] })));
+    expect(await screen.findByTestId('state-forbidden')).toBeVisible();
+    expect(history).toEqual(['a', 'c']);
+  });
+
+  it('hides platform project settings from a project manager in navigation and search', async () => {
+    const user = userEvent.setup();
+    window.history.pushState({}, '', '/p/dw');
+    const { data } = await defaultSessionResponse().json();
+    data.user.permissions = ['ask:chat', 'iam:grant_users'];
+    data.authorized_projects = [{ project_id: 'dw', effective_permissions: data.user.permissions }];
+    vi.stubGlobal('fetch', async (url: string) => jsonResponse({ code: 'OK', data: url.endsWith('/auth/session') ? data :
+      url.endsWith('/projects') ? { items: [{ project_id: 'dw', name: '数仓', type: 'warehouse', status: 'active' }] } : { ready: true, items: [] } }));
+    render(<App />);
+    await user.click(await screen.findByText('管理与设置'));
+    expect(screen.getByText('权限与运维')).toBeVisible();
+    expect(screen.queryByText('项目设置')).toBeNull();
+    await user.keyboard('{Control>}k{/Control}');
+    const dialog = within(screen.getByRole('dialog'));
+    expect(dialog.getByText('权限与运维')).toBeVisible();
+    expect(dialog.queryByText('项目设置')).toBeNull();
+  });
+
+  it.each(['ZONE_B_SCOPE_DENIED', 'IAM_PRIVILEGE_ESCALATION_DENIED', 'IAM_PERMISSION_DENIED', 'revoked', 'expired'])
+    ('distinguishes a local task refusal from confirmed access loss (%s)', async mode => {
+    const user = userEvent.setup();
+    window.history.pushState({}, '', '/p/dw');
+    const { data } = await defaultSessionResponse().json();
+    const project = { project_id: 'dw', type: 'warehouse', name: '隔离项目', status: 'active' };
+    let checks = 0;
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url.endsWith('/auth/session')) {
+        checks++;
+        if (checks > 1 && mode === 'revoked') data.user.status = 'pending';
+        return jsonResponse({ code: 'OK', data });
+      }
+      if (url.endsWith('/projects')) return jsonResponse({ code: 'OK', data: { items: [project] } });
+      if (url.includes('/distillation/')) return jsonResponse({ code: mode === 'revoked' ? 'IAM_PERMISSION_DENIED' : mode, request_id: 'denied', message: '权限变化' }, mode === 'expired' ? 401 : 403);
+      return jsonResponse({ code: 'OK', data: { ready: true, items: [], total: 0 } });
+    });
+    render(<App />);
+    await user.type(await screen.findByLabelText('会话名称'), '私人草稿');
+    await user.click(screen.getByLabelText('我的待办'));
+    if (mode === 'expired') {
+      expect(await screen.findByTestId('login-expired-notice')).toHaveTextContent('denied');
+      expect(localStorage.getItem(AUTH_TOKEN_STORAGE_KEY)).toBeNull();
+    } else if (mode === 'revoked') {
+      expect(await screen.findByText(/等待管理员准入审批/)).toBeVisible();
+      expect(checks).toBe(2);
+    } else {
+      expect(await within(screen.getByRole('dialog')).findByTestId('state-forbidden')).toHaveTextContent('denied');
+      expect(screen.getByDisplayValue('私人草稿')).toBeVisible();
+      expect(checks).toBe(mode === 'IAM_PERMISSION_DENIED' ? 2 : 1);
+      return;
+    }
+    expect(screen.queryByDisplayValue('私人草稿')).toBeNull();
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.queryByText('隔离项目')).toBeNull();
+  });
+
+  it('discards a dirty project after a silent grant check confirms project revocation', async () => {
+    const user = userEvent.setup();
+    window.history.pushState({}, '', '/p/dw');
+    const { data } = await defaultSessionResponse().json();
+    data.user.permissions = ['ask:chat', 'distill:manage'];
+    data.authorized_projects = [{ project_id: 'dw', effective_permissions: data.user.permissions }];
+    let checks = 0;
+    let finish!: (res: Response) => void;
+    const pending = new Promise<Response>(resolve => { finish = resolve; });
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url.endsWith('/auth/session')) return ++checks === 1 ? jsonResponse({ code: 'OK', data }) : pending;
+      if (url.endsWith('/projects')) return jsonResponse({ code: 'OK', data: { items: [
+        { project_id: 'dw', name: '隔离数仓', type: 'warehouse', status: 'active' },
+      ] } });
+      if (url.includes('/distillation/')) return jsonResponse({ code: 'IAM_PERMISSION_DENIED', message: '重新核验' }, 403);
+      return jsonResponse({ code: 'OK', data: { ready: true, items: [] } });
+    });
+    render(<App />);
+    await user.type(await screen.findByLabelText('会话名称'), '待核验的输入');
+    await user.click(screen.getByLabelText('我的待办'));
+    await waitFor(() => expect(checks).toBe(2));
+    expect(screen.getByDisplayValue('待核验的输入')).toBeVisible();
+    await act(async () => finish(jsonResponse({ code: 'OK', data: { ...data, authorized_projects: [] } })));
+    expect(await screen.findByTestId('state-forbidden')).toHaveTextContent('IAM_PERMISSION_DENIED');
+    expect(screen.queryByDisplayValue('待核验的输入')).toBeNull();
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByTestId('btn-logout')).toBeVisible();
+    expect(localStorage.getItem(AUTH_TOKEN_STORAGE_KEY)).toBe('test.jwt.token');
+  });
+
+  it('removes the old project before a replacement identity resolves and ignores late history', async () => {
+    const user = userEvent.setup();
+    window.history.pushState({}, '', '/p/dw');
+    let sessions = 0;
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>(resolve => { finish = resolve; });
+    let historySignal: AbortSignal | undefined;
+    vi.stubGlobal('fetch', async (url: string, options: RequestInit) => {
+      if (url.endsWith('/auth/session')) return ++sessions === 1 ? defaultSessionResponse() : pending;
+      if (url.includes('/chat/sessions?')) {
+        historySignal = options.signal ?? undefined;
+        await pending;
+        return jsonResponse({ code: 'OK', data: { items: [{ project_id: 'dw', session_id: 'late', title: '旧会话' }] } });
+      }
+      if (url.endsWith('/projects')) return jsonResponse({ code: 'OK', data: { items: [
+        { project_id: 'dw', name: '原项目', type: 'warehouse', status: 'active' },
+      ] } });
+      return jsonResponse({ code: 'OK', data: { ready: true, items: [] } });
+    });
+    render(<App />);
+    await user.type(await screen.findByLabelText('会话名称'), '切换前草稿');
+    window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, 'replacement');
+    fireEvent(window, new StorageEvent('storage', { key: AUTH_TOKEN_STORAGE_KEY }));
+    expect(screen.queryByDisplayValue('切换前草稿')).toBeNull();
+    expect(screen.queryByText('原项目')).toBeNull();
+    expect(historySignal?.aborted).toBe(true);
+    const { data } = await defaultSessionResponse().json();
+    data.user.permissions = ['personal:workspace'];
+    data.user.display_name = '新成员';
+    data.session_id = 'fresh';
+    finish(jsonResponse({ code: 'OK', data }));
+    expect(await screen.findByTestId('state-forbidden')).toBeVisible();
+    expect(screen.queryByText('旧会话')).toBeNull();
+    expect(screen.queryByText('原项目')).toBeNull();
   });
 
   it('opens mobile drawer, closes on Escape, and restores focus to trigger button', async () => {
@@ -325,6 +582,163 @@ describe('WorkbenchShell & App integration', () => {
     await waitFor(() => {
       expect(screen.queryByTestId('system-alert-banner')).not.toBeInTheDocument();
     });
-    expect(screen.getByTestId('environment-verification-card')).toHaveTextContent('依赖就绪');
+    await user.click(screen.getByLabelText('查看版本与就绪状态'));
+    expect(screen.getByTestId('version-status-dialog')).toHaveTextContent('依赖就绪');
+  });
+
+  it('preserves active project draft when another project permissions change', async () => {
+    const user = userEvent.setup();
+    let projectBGrants = ['ask:chat'];
+    let sessionCalls = 0;
+    window.history.pushState({}, '', '/p/proj_a');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/v1/auth/session')) {
+          sessionCalls += 1;
+          return Promise.resolve(
+            jsonResponse({
+              code: 'OK',
+              message: 'success',
+              request_id: 'req_sess_multi',
+              data: {
+                session_id: 'sess_multi_1',
+                expires_at_utc: '2026-12-14T20:00:00Z',
+                user: {
+                  user_id: 'usr_member_1',
+                  username: 'member-1',
+                  display_name: '项目成员',
+                  auth_method: 'password',
+                  status: 'active',
+                  role_id: 'user',
+                  role_name: '项目成员',
+                  permissions: ['ask:chat', 'personal:workspace'],
+                },
+                authorized_projects: [
+                  { project_id: 'proj_a', effective_permissions: ['ask:chat', 'personal:workspace'] },
+                  { project_id: 'proj_b', effective_permissions: projectBGrants },
+                ],
+                credential_status: {
+                  litellm_sk_bound: true,
+                  litellm_sk_masked: 'sk-***',
+                  dtb_dev_key_bound: false,
+                  dtb_dev_key_masked: null,
+                },
+              },
+            }),
+          );
+        }
+        if (url.includes('/api/v1/projects')) {
+          return Promise.resolve(
+            jsonResponse({
+              code: 'OK',
+              message: 'success',
+              request_id: 'req_proj_multi',
+              data: {
+                items: [
+                  { project_id: 'proj_a', name: '项目甲', type: 'warehouse', status: 'active' },
+                  { project_id: 'proj_b', name: '项目乙', type: 'warehouse', status: 'active' },
+                ],
+                total: 2,
+              },
+            }),
+          );
+        }
+        if (url.includes('/api/v1/chat/sessions?')) {
+          return Promise.resolve(
+            jsonResponse({ code: 'OK', message: 'ok', request_id: 'req_hist_ok', data: { items: [], total: 0, total_pages: 1 } }),
+          );
+        }
+        if (url.includes('/api/v1/me/agent-model-bindings')) {
+          return Promise.resolve(
+            jsonResponse({
+              code: 'OK',
+              message: 'ok',
+              request_id: 'req_models',
+              data: { bound: true, runners: [] },
+            }),
+          );
+        }
+        if (url.includes('/api/v1/me/skills')) {
+          return Promise.resolve(jsonResponse({ code: 'OK', message: 'ok', request_id: 'req_skills', data: { items: [] } }));
+        }
+        return Promise.resolve(
+          jsonResponse({
+            code: 'OK',
+            message: 'ok',
+            request_id: 'req_ok',
+            data: { ready: true, build_aligned: true, items: [] },
+          }),
+        );
+      }),
+    );
+
+    render(<App />);
+
+    const draftBox = await screen.findByLabelText('问数草稿');
+    await user.type(draftBox, '留在甲项目的未发送草稿');
+    expect(draftBox).toHaveValue('留在甲项目的未发送草稿');
+
+    const beforeCalls = sessionCalls;
+    projectBGrants = ['ask:chat', 'knowledge:assets'];
+    window.dispatchEvent(new Event('focus'));
+
+    await waitFor(() => {
+      expect(sessionCalls).toBeGreaterThan(beforeCalls);
+    });
+    expect(screen.getByLabelText('问数草稿')).toHaveValue('留在甲项目的未发送草稿');
+  });
+
+  it('keeps sidebar history retry control reachable when session history returns 403', async () => {
+    const user = userEvent.setup();
+    let historyCalls = 0;
+    window.history.pushState({}, '', '/p/proj_a');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/v1/auth/session')) {
+          return Promise.resolve(defaultSessionResponse());
+        }
+        if (url.includes('/api/v1/projects')) {
+          return Promise.resolve(
+            jsonResponse({
+              code: 'OK',
+              message: 'success',
+              request_id: 'req_proj_retry',
+              data: {
+                items: [{ project_id: 'proj_a', name: '项目甲', type: 'warehouse', status: 'active' }],
+                total: 1,
+              },
+            }),
+          );
+        }
+        if (url.includes('/api/v1/chat/sessions?')) {
+          historyCalls += 1;
+          if (historyCalls === 1) {
+            return Promise.resolve(
+              jsonResponse({ code: 'CHAT_FORBIDDEN', message: '暂无权读取历史', request_id: 'req_hist_403' }, 403),
+            );
+          }
+          return Promise.resolve(
+            jsonResponse({ code: 'OK', message: 'ok', request_id: 'req_hist_ok', data: { items: [], total: 0, total_pages: 1 } }),
+          );
+        }
+        return Promise.resolve(
+          jsonResponse({ code: 'OK', message: 'ok', request_id: 'req_ok', data: { ready: true, build_aligned: true, items: [] } }),
+        );
+      }),
+    );
+
+    render(<App />);
+
+    const retryBtn = await screen.findByRole('button', { name: '重试列表' });
+    expect(retryBtn).toBeVisible();
+    await user.click(retryBtn);
+    expect(await screen.findByText('暂无活跃会话')).toBeVisible();
+    expect(historyCalls).toBe(2);
   });
 });

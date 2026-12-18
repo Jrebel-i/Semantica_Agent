@@ -1,0 +1,39 @@
+import { createContext, useContext, useLayoutEffect, useRef, type ReactNode } from 'react';
+import { useBlocker } from 'react-router-dom';
+import { chatShareId, parseWorkbenchPath } from '../lib/routes';
+import { AccessibleModal } from './AccessibleModal';
+
+type Scope = 'page' | 'project';
+const UnsavedChangesContext = createContext<Map<symbol, Scope> | null>(null);
+
+// Session drafts survive a visit to settings. Page-local editors lose changes on any navigation.
+export function useUnsavedChanges(dirty: boolean, scope: Scope = 'page') {
+  const registry = useContext(UnsavedChangesContext);
+  useLayoutEffect(() => {
+    if (!dirty || !registry) return;
+    const id = Symbol();
+    registry.set(id, scope);
+    return () => { registry.delete(id); };
+  }, [dirty, registry, scope]);
+}
+
+export function UnsavedChanges({ children }: { children: ReactNode }) {
+  const registry = useRef(new Map<symbol, Scope>());
+  const blocker = useBlocker(({ currentLocation, nextLocation }) => {
+    if (nextLocation.pathname === '/login' || nextLocation.pathname === '/login/callback') return false;
+    if (nextLocation.pathname === currentLocation.pathname && nextLocation.search === currentLocation.search) return false;
+    const leavesProject = parseWorkbenchPath(nextLocation.pathname).projectId !== parseWorkbenchPath(currentLocation.pathname).projectId ||
+      chatShareId(nextLocation.search) !== chatShareId(currentLocation.search);
+    return Array.from(registry.current.values()).some(scope => scope === 'page' || leavesProject);
+  });
+  return <UnsavedChangesContext.Provider value={registry.current}>
+    {children}
+    {blocker.state === 'blocked' && <AccessibleModal open title="有未保存的更改" onClose={blocker.reset}>
+      <p>离开后将丢失当前草稿。</p>
+      <div className="mt-5 flex flex-wrap justify-end gap-3 text-sm">
+        <button data-initial-focus onClick={blocker.reset}>取消留在当前页</button>
+        <button className="rounded-lg bg-[var(--primary)] px-3 py-2 text-white" onClick={blocker.proceed}>放弃更改并离开</button>
+      </div>
+    </AccessibleModal>}
+  </UnsavedChangesContext.Provider>;
+}

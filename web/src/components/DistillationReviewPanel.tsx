@@ -1,3 +1,4 @@
+import { useUnsavedChanges } from './UnsavedChanges';
 import { EvidenceChanges, PublishedRevision } from './EvidenceRelease';
 import {AlignmentReview} from './AlignmentReview';
 import {ReviewRegenerate} from './ReviewRegenerate';
@@ -699,6 +700,7 @@ function ProposalReviewPanel({
     else drafts.delete(detail.proposal_id);
   },[detail,selectedId,older,dirty,drafts,editedYamls,formBuffers,conflictsDraft,pendingDraft,
     rationaleDraft,summaryNote,clarificationDraft,reviewComment,editMode]);
+  useUnsavedChanges(dirty || !!reviewComment || [...drafts.keys()].some(id => id !== selectedId));
   const assetsRequired=detail?.alignment_generated && !canAlign;
   const scopedDetail = detail?.project_id === project.project_id ? detail : null;
   const scopedInspected =

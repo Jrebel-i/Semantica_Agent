@@ -30,9 +30,9 @@ export const WORKBENCH_VIEWS: ReadonlyArray<ViewDefinition> = [
     description: 'A 区业务文档、B 区数仓与血缘、C 区语义资产与物理映射。',
     group: 'engineering',
     subViews: [
+      { id: 'semantics', label: '语义资产' },
       { id: 'documents', label: '业务文档' },
       { id: 'warehouse', label: '数仓与血缘' },
-      { id: 'semantics', label: '语义资产' },
       { id: 'mapping', label: '物理映射' },
     ],
   },
@@ -97,21 +97,18 @@ const VIEW_MAP = new Map<string, ViewDefinition>(WORKBENCH_VIEWS.map((v) => [v.i
 
 const PROJECT_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 
-const FORBIDDEN_QUERY_PARAMS = new Set([
-  'token',
-  'access_token',
-  'sk',
-  'api_key',
-  'litellm_sk',
-  'dev_key',
-  'dtb_dev_key',
-  'password',
-  'secret',
-  'client_secret',
-  'query',
-  'sql',
-  'auth_code',
+const LOCATORS = new Set([
+  'tab', 'search', 'job_id', 'proposal', 'commit_sha', 'batch_id', 'a_snapshot_ref',
+  'release_id', 'version', 'entity_id', 'tag', 'snapshot_id',
 ]);
+
+function publicLocator(key: string, value: string) {
+  if (!value || value.length > 512 || /(?:^|[:/])(?:sk-|bearer|eyJ)/i.test(value)) return false;
+  if (key === 'page') return /^[1-9]\d{0,7}$/.test(value);
+  if (key === 'path') return /^(?:[abc]_zone\/)?(?:[\p{L}\d_-]+\/)*[\p{L}\d_.-]+\.(?:ya?ml|md)$/u.test(value) && !value.includes('..');
+  if (key === 'entity_ref') return /^[\w.-]+(?::[\w.-]+)*$/.test(value);
+  return LOCATORS.has(key) && /^[\w.-]{1,128}$/.test(value);
+}
 
 export interface ParsedWorkbenchRoute {
   projectId: string | null;
@@ -216,10 +213,11 @@ export function sanitizeWorkbenchSearch(search: string): string {
   }
   const params = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search);
   const kept = new URLSearchParams();
+  const share = chatShareId(search);
   for (const [key, value] of params.entries()) {
-    if (!FORBIDDEN_QUERY_PARAMS.has(key.toLowerCase())) {
-      kept.append(key, value);
-    }
+    // Invalid shares stay in the isolated share flow, even after a reload.
+    if (key === 'share' && share !== null) kept.set('share', share);
+    else if (publicLocator(key, value)) kept.set(key, value);
   }
   const serialized = kept.toString();
   return serialized ? `?${serialized}` : '';
@@ -230,6 +228,6 @@ export function chatShareId(search:string):string|null {
   const params = new URLSearchParams(search);
   const ids = params.getAll('share');
   if (!ids.length) return null;
-  if (ids.length!==1 || !/^[A-Za-z0-9_-]{1,64}$/.test(ids[0]) || params.has('project_id')) return '';
+  if (ids.length!==1 || !/^[A-Za-z0-9_-]{1,64}$/.test(ids[0]) || /^(?:sk-|bearer)/i.test(ids[0]) || params.has('project_id')) return '';
   return ids[0];
 }

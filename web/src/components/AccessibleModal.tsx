@@ -1,6 +1,8 @@
 import { X } from 'lucide-react';
-import { useEffect, useId, useRef, type ReactNode } from 'react';
+import { useLayoutEffect, useId, useRef, type ReactNode } from 'react';
 import { getFocusableElements, trapTabFocus } from '../lib/focus';
+
+const stack: HTMLElement[] = [];
 
 interface AccessibleModalProps {
   open: boolean;
@@ -27,7 +29,7 @@ export function AccessibleModal({
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!open) {
       return;
     }
@@ -36,15 +38,13 @@ export function AccessibleModal({
 
     const dialog = dialogRef.current;
     if (dialog) {
+      stack.push(dialog);
       const focusables = getFocusableElements(dialog);
-      if (focusables.length > 0) {
-        focusables[0].focus();
-      } else {
-        dialog.focus();
-      }
+      (focusables.find(el => el.hasAttribute('data-initial-focus')) ?? focusables[0] ?? dialog).focus();
     }
 
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || stack.at(-1) !== dialog) return;
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
@@ -59,7 +59,9 @@ export function AccessibleModal({
     window.addEventListener('keydown', handleKeyDown, true);
     return () => {
       window.removeEventListener('keydown', handleKeyDown, true);
-      if (triggerRef.current && triggerRef.current.isConnected) {
+      const top = stack.at(-1) === dialog;
+      if (dialog) stack.splice(stack.indexOf(dialog), 1);
+      if (top && triggerRef.current?.isConnected) {
         triggerRef.current.focus();
       }
     };

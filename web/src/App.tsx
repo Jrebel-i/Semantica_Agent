@@ -1,337 +1,271 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BrowserRouter, useLocation, useNavigate } from 'react-router-dom';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createBrowserRouter, Navigate, RouterProvider, useLocation, useNavigate } from 'react-router-dom';
 import { DingTalkCallbackPage } from './components/DingTalkCallbackPage';
 import { LoginPage } from './components/LoginPage';
 import { ChatSessions } from './components/ChatSessions';
-import { canAccessView } from './lib/rbac';
+import { RequestStateView, type RequestViewState } from './components/RequestStateView';
 import { ThemeProvider } from './components/ThemeProvider';
+import { UnsavedChanges } from './components/UnsavedChanges';
 import { WorkbenchShell } from './components/WorkbenchShell';
 import { WorkbenchView } from './components/WorkbenchView';
 import {
-  AUTH_TOKEN_STORAGE_KEY,
-  RECHECK_ACCESS_EVENT,
-  clearStoredAccessToken,
-  getStoredAccessToken,
-  RequestGenerationGuard,
+  AUTH_TOKEN_STORAGE_KEY, RECHECK_ACCESS_EVENT, clearStoredAccessToken, getStoredAccessToken,
+  invalidateWorkbenchRequests, RequestGenerationGuard,
 } from './lib/apiClient';
-import {
-  fetchCurrentSession,
-  logoutCurrentSession,
-  type SessionData,
-} from './lib/authApi';
+import { fetchCurrentSession, logoutCurrentSession, type SessionData } from './lib/authApi';
 import { listProjects, type ProjectItem } from './lib/projectsApi';
-import { chatShareId, parseWorkbenchPath } from './lib/routes';
+import { getEffectivePermissions, isPlatformAdmin } from './lib/rbac';
+import { buildWorkbenchPath, chatShareId, parseWorkbenchPath, sanitizeWorkbenchSearch } from './lib/routes';
+import { canOpen } from './lib/workbenchNavigation';
 import {
-  fetchSystemReadiness,
-  fetchSystemVersion,
-  readClientBuildMeta,
-  type ReadinessData,
-  type SystemResult,
-  type VersionData,
+  fetchSystemReadiness, fetchSystemVersion, readClientBuildMeta,
+  type ReadinessData, type SystemResult, type VersionData,
 } from './lib/systemApi';
+
+type Notice = { code: string; message: string; requestId: string | null };
+
+function returnPath(path?: string | null) {
+  if (!path?.startsWith('/') || path.startsWith('//') || path.includes('\\')) return '/';
+  const url = new URL(path, window.location.origin);
+  if (url.origin !== window.location.origin || url.pathname.startsWith('/login')) return '/';
+  return url.pathname + sanitizeWorkbenchSearch(url.search);
+}
+
+function identityScope(session: SessionData) {
+  const grants = (session.authorized_projects ?? []).map(p => [p.project_id,
+    Array.isArray(p.effective_permissions) ? p.effective_permissions.map(String).sort() : []]);
+  return JSON.stringify([session.session_id, session.user.user_id, session.user.status, [...session.user.permissions].sort(), grants.sort()]);
+}
 
 function WorkbenchRouterContent() {
   const location = useLocation();
   const navigate = useNavigate();
-  const route = useMemo(() => parseWorkbenchPath(location.pathname), [location.pathname]);
+  const callback = location.pathname === '/login/callback';
+  const safePath = location.pathname + sanitizeWorkbenchSearch(location.search);
+  const from = returnPath((location.state as { from?: string } | null)?.from);
   const clientBuild = useMemo(() => readClientBuildMeta(), []);
-
-  const [versionState, setVersionState] = useState<SystemResult<VersionData> | null>(null);
-  const [readinessState, setReadinessState] = useState<SystemResult<ReadinessData> | null>(null);
-  const [isRefreshing, setIsRefreshing] = useState(false);
-
+  const [versionState, setVersion] = useState<SystemResult<VersionData> | null>(null);
+  const [readinessState, setReadiness] = useState<SystemResult<ReadinessData> | null>(null);
+  const [isRefreshingStatus, setRefreshing] = useState(false);
   const [session, setSession] = useState<SessionData | null>(null);
-  const [projects, setProjects] = useState<ProjectItem[]>([]);
-  const [projectsLoading, setProjectsLoading] = useState(false);
-  const [projectsError, setProjectsError] = useState<{
-    code: string;
-    message: string;
-    requestId: string | null;
-    isForbidden: boolean;
-  } | null>(null);
-  const projectsGuardRef = useRef(new RequestGenerationGuard());
-  const [checkingSession, setCheckingSession] = useState<boolean>(() =>
-    Boolean(getStoredAccessToken()),
-  );
-  const [expiredNotice, setExpiredNotice] = useState<{
-    code: string;
-    message: string;
-    requestId: string | null;
-  } | null>(null);
-
-  const locationRef = useRef({
-    pathname: location.pathname,
-    fullPath: `${location.pathname}${location.search}`,
-  });
-  locationRef.current = {
-    pathname: location.pathname,
-    fullPath: `${location.pathname}${location.search}`,
-  };
-
-  const handleUnauthorized = useCallback(
-    (info: { code: string; message: string; requestId: string | null }) => {
-      clearStoredAccessToken();
-      setSession(null);
-      setExpiredNotice(info);
-      if (locationRef.current.pathname !== '/login') {
-        navigate('/login', {
-          replace: true,
-          state: { from: locationRef.current.fullPath },
-        });
-      }
-    },
-    [navigate],
-  );
-
-  const loadProjects = useCallback(async () => {
-    const { generation, signal } = projectsGuardRef.current.next();
-    setProjectsLoading(true);
-    setProjectsError(null);
-    const res = await listProjects(signal);
-    if (!projectsGuardRef.current.isCurrent(generation) || res.aborted) {
-      return;
-    }
-    setProjectsLoading(false);
-    if (res.kind === 'unauthorized') {
-      handleUnauthorized({ code: res.code, message: res.message, requestId: res.requestId });
-      return;
-    }
-    if (res.ok && res.data) {
-      setProjects(res.data.items);
-      return;
-    }
-    setProjectsError({
-      code: res.code,
-      message: res.message,
-      requestId: res.requestId,
-      isForbidden: res.kind === 'forbidden',
-    });
-  }, [handleUnauthorized]);
-
-  const activeUserId = session?.user?.user_id ?? null;
-  const grants = JSON.stringify([session?.user.permissions, session?.authorized_projects]);
-
-  // Route changes may reload projects without losing drafts in the current one.
-  useEffect(() => {
-    setProjects([]);
-  }, [activeUserId, grants]);
-
-  useEffect(() => {
-    if (!activeUserId) {
-      setProjectsError(null);
-      setProjectsLoading(false);
-      return;
-    }
-    void loadProjects();
-    return () => projectsGuardRef.current.abort();
-  }, [activeUserId, grants, loadProjects]);
-
-  const activeProject = useMemo(
-    () => (route.projectId ? projects.find((p) => p.project_id === route.projectId) ?? null : null),
-    [projects, route.projectId],
-  );
-
-  const loadStatus = useCallback(async (signal?: AbortSignal) => {
-    setIsRefreshing(true);
-    try {
-      const [ver, ready] = await Promise.all([
-        fetchSystemVersion(signal),
-        fetchSystemReadiness(signal),
-      ]);
-      if (!signal?.aborted) {
-        setVersionState(ver);
-        setReadinessState(ready);
-      }
-    } finally {
-      if (!signal?.aborted) {
-        setIsRefreshing(false);
-      }
-    }
-  }, []);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    void loadStatus(controller.signal);
-    return () => controller.abort();
-  }, [loadStatus]);
-
+  const [checking, setChecking] = useState(() => !callback && !!getStoredAccessToken());
+  const [expiredNotice, setNotice] = useState<Notice | null>(null);
+  const [failure, setFailure] = useState<RequestViewState | null>(null);
   const checks = useRef(new RequestGenerationGuard());
-  const refreshSession = useCallback(async () => {
+  const status = useRef(new RequestGenerationGuard());
+  const currentPath = useRef(safePath);
+  currentPath.current = safePath;
+
+  const refreshStatus = useCallback(async () => {
+    const { signal } = status.current.next();
+    setRefreshing(true);
+    const [version, readiness] = await Promise.all([fetchSystemVersion(signal), fetchSystemReadiness(signal)]);
+    if (signal.aborted) return;
+    setVersion(version);
+    setReadiness(readiness);
+    setRefreshing(false);
+  }, []);
+  useEffect(() => {
+    void refreshStatus();
+    return () => status.current.abort();
+  }, [refreshStatus]);
+
+  const unauthorized = useCallback((info: Notice) => {
+    checks.current.abort();
+    clearStoredAccessToken();
+    setSession(null);
+    setFailure(null);
+    setChecking(false);
+    setNotice(info);
+    navigate('/login', { replace: true, state: { from: currentPath.current } });
+  }, [navigate]);
+
+  const checkSession = useCallback(async (accessOnly = false) => {
+    const { signal } = checks.current.next();
     if (!getStoredAccessToken()) {
-      setCheckingSession(false);
       setSession(null);
+      setChecking(false);
       return;
     }
-    const { signal } = checks.current.next();
     const res = await fetchCurrentSession(signal);
     if (signal.aborted || res.aborted) return;
-    setCheckingSession(false);
+    setChecking(false);
     if (res.ok && res.data?.user) {
-      setSession(res.data);
-      setExpiredNotice(null);
-    } else if (res.kind === 'unauthorized' || res.kind === 'forbidden') {
-      handleUnauthorized(res);
-    }
-  }, [handleUnauthorized]);
+      const updated = res.data;
+      setSession(current => accessOnly && current && identityScope(current) === identityScope(updated) ? current : updated);
+      setNotice(null);
+      setFailure(null);
+    } else if (res.kind === 'unauthorized' || res.kind === 'forbidden') unauthorized(res);
+    else setFailure({ kind: 'error', message: res.message, requestId: res.requestId });
+  }, [unauthorized]);
 
-  useEffect(() => {
+  const refreshSession = useCallback(() => checkSession(), [checkSession]);
+  useLayoutEffect(() => {
+    if (callback) {
+      setChecking(false);
+      return;
+    }
     void refreshSession();
     return () => checks.current.abort();
-  }, [refreshSession]);
+  }, [callback, refreshSession]);
 
+  const accessCheck = useRef<Promise<void> | null>(null);
   useEffect(() => {
-    if (!activeUserId) return;
-    const recheck = () => {
-      if (!document.hidden) void refreshSession();
+    if (!session || callback) return;
+    const recheck = () => { if (!document.hidden) void refreshSession(); };
+    const denied = (event: Event) => {
+      const detail = (event as CustomEvent<Notice & { status: number }>).detail;
+      if (detail?.status === 401) return unauthorized(detail);
+      // A denied operation alone does not prove that the session lost its grants.
+      accessCheck.current ??= checkSession(true).finally(() => { accessCheck.current = null; });
     };
     window.addEventListener('focus', recheck);
-    window.addEventListener(RECHECK_ACCESS_EVENT, recheck);
+    window.addEventListener(RECHECK_ACCESS_EVENT, denied);
     document.addEventListener('visibilitychange', recheck);
     return () => {
       window.removeEventListener('focus', recheck);
-      window.removeEventListener(RECHECK_ACCESS_EVENT, recheck);
+      window.removeEventListener(RECHECK_ACCESS_EVENT, denied);
       document.removeEventListener('visibilitychange', recheck);
     };
-  }, [activeUserId, refreshSession]);
+  }, [callback, session, refreshSession, checkSession, unauthorized]);
 
-  useEffect(() => {
-    if (checkingSession) {
-      return;
+  useLayoutEffect(() => {
+    if (callback) return;
+    if (!checking && !session && !failure && location.pathname !== '/login') {
+      navigate('/login', { replace: true, state: { from: safePath } });
+    } else if (session && location.pathname === '/login') navigate(from, { replace: true });
+    else if (safePath !== location.pathname + location.search + location.hash) {
+      navigate(safePath, { replace: true, state: location.state });
     }
-    if (!session && location.pathname !== '/login' && location.pathname !== '/login/callback') {
-      navigate('/login', {
-        replace: true,
-        state: { from: `${location.pathname}${location.search}` },
-      });
-    } else if (session && location.pathname === '/login') {
-      const target =
-        (location.state as { from?: string } | null)?.from || '/';
-      navigate(target === '/login' ? '/' : target, { replace: true });
-    }
-  }, [checkingSession, location.pathname, location.search, location.state, navigate, session]);
+  }, [callback, checking, session, failure, location, navigate, safePath, from]);
 
-  const handleLogout = async () => {
+  function logout() {
     checks.current.abort();
-    const res = await logoutCurrentSession();
-    if (res.aborted) return;
     setSession(null);
-    setProjects([]);
-    setExpiredNotice(null);
-    navigate('/login', { replace: true });
+    setChecking(true);
+    setFailure(null);
+    setNotice(null);
+    void logoutCurrentSession().then(res => {
+      if (res.aborted) return;
+      setChecking(false);
+      if (!res.ok) setNotice(res);
+      navigate('/login', { replace: true });
+    });
+  }
+
+  if (callback) return <DingTalkCallbackPage search={location.search}
+    onAuthenticated={(loggedIn, target) => {
+      setSession(loggedIn); setNotice(null); setFailure(null);
+      navigate(returnPath(target), { replace: true });
+    }} onReturnToLogin={() => navigate('/login', { replace: true })} />;
+  if (checking) return <RequestStateView state={{ kind: 'loading', label: '正在核对登录会话…' }} />;
+  if (!session && failure) return <RequestStateView state={{ ...failure, onRetry: refreshSession, onBack: logout }} />;
+  if (!session || location.pathname === '/login') return <LoginPage clientBuild={clientBuild}
+    apiVersion={versionState?.data ?? null} expiredNotice={expiredNotice} returnTo={from}
+    onAuthenticated={() => { setChecking(true); void refreshSession(); }} />;
+  if (session.user.status !== 'active') return <RequestStateView state={{ kind: 'forbidden',
+    message: session.user.status === 'pending' ? '等待管理员准入审批，获批后请重试。' : '准入已撤销，请联系管理员。',
+    onRetry: refreshSession, onBack: logout }} />;
+
+  const identity = JSON.stringify([session.session_id, session.user.user_id, session.user.status]);
+  return <Workspace key={identity} session={session} onRefreshSession={refreshSession} onUnauthorized={unauthorized}
+    onLogout={logout} clientBuild={clientBuild} versionState={versionState} readinessState={readinessState}
+    isRefreshingStatus={isRefreshingStatus} onRefreshStatus={refreshStatus} failure={failure} />;
+}
+
+type WorkspaceProps = Pick<React.ComponentProps<typeof WorkbenchShell>, 'session' | 'onLogout' | 'clientBuild' |
+  'versionState' | 'readinessState' | 'isRefreshingStatus' | 'onRefreshStatus'> & {
+    onRefreshSession: () => Promise<void>;
+    onUnauthorized: (info: Notice) => void;
+    failure: RequestViewState | null;
   };
 
-  if (checkingSession) {
-    return (
-      <div
-        role="status"
-        className="flex min-h-dvh items-center justify-center bg-[var(--paper)] text-[14px] text-[var(--muted)]"
-      >
-        正在核对登录会话…
-      </div>
-    );
-  }
+function Workspace({ onRefreshSession, onUnauthorized, failure, ...props }: WorkspaceProps) {
+  const { session } = props;
+  const location = useLocation();
+  const route = parseWorkbenchPath(location.pathname);
+  const [projects, setProjects] = useState<ProjectItem[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<(Notice & { isForbidden: boolean }) | null>(null);
+  const guard = useRef(new RequestGenerationGuard());
+  // Every entry, including A → B → A, must receive its own successful project snapshot.
+  const target = useMemo(() => ({ projectId: route.projectId }), [route.projectId]);
+  const [verified, setVerified] = useState<typeof target>();
+  const refresh = useCallback(async () => {
+    const { signal, generation } = guard.current.next();
+    setLoading(true);
+    setError(null);
+    const res = await listProjects(signal);
+    if (!guard.current.isCurrent(generation) || res.aborted) return;
+    setLoading(false);
+    if (res.kind === 'unauthorized') return onUnauthorized(res);
+    if (res.ok && Array.isArray(res.data?.items)) {
+      setVerified(target);
+      setProjects(res.data.items.filter(p => isPlatformAdmin(session) || getEffectivePermissions(session, p.project_id).length));
+    } else {
+      if (res.kind === 'forbidden') setProjects([]);
+      setError({ code: res.code, message: res.message, requestId: res.requestId, isForbidden: res.kind === 'forbidden' });
+    }
+  }, [session, onUnauthorized, target]);
+  useLayoutEffect(() => {
+    void refresh();
+    return () => guard.current.abort();
+  }, [refresh, route.projectId]);
 
-  if (location.pathname === '/login/callback') {
-    return (
-      <DingTalkCallbackPage
-        search={location.search}
-        onAuthenticated={(loggedIn, returnTo) => {
-          setSession(loggedIn);
-          setExpiredNotice(null);
-          const nextPath =
-            returnTo && returnTo.startsWith('/') && !returnTo.startsWith('//') ? returnTo : '/';
-          navigate(nextPath === '/login' ? '/' : nextPath, { replace: true });
-        }}
-        onReturnToLogin={() => navigate('/login', { replace: true })}
-      />
-    );
-  }
-
-  if (location.pathname === '/login' || !session) {
-    const returnTo = (location.state as { from?: string } | null)?.from || '/';
-    return (
-      <LoginPage
-        clientBuild={clientBuild}
-        apiVersion={versionState?.data ?? null}
-        expiredNotice={expiredNotice}
-        returnTo={returnTo}
-        onAuthenticated={(loggedIn) => {
-          setSession(loggedIn);
-          setExpiredNotice(null);
-          navigate(returnTo === '/login' ? '/' : returnTo, { replace: true });
-        }}
-      />
-    );
-  }
-
-  const shareId = route.view==='ask'?chatShareId(location.search):null;
-  const canAsk = canAccessView(session, 'ask', route.projectId);
+  const activeProject = verified === target ? projects.find(p => p.project_id === target.projectId) ?? null : null;
+  useLayoutEffect(() => () => invalidateWorkbenchRequests(), [route.projectId, activeProject?.status, activeProject?.type]);
+  const shareId = route.view === 'ask' ? chatShareId(location.search) : null;
+  const canAsk = canOpen(session, activeProject, 'ask');
+  const listEnabled = shareId === null && !route.isUnknownPath && canAsk;
+  const routePermissions = JSON.stringify(
+    [...(route.projectId ? getEffectivePermissions(session, route.projectId) : session.user.permissions)].sort(),
+  );
   const scope = JSON.stringify([session.user.user_id, session.session_id, route.projectId, canAsk]);
-  return (
-    <ChatSessions key={JSON.stringify([scope,shareId])} scope={scope} shareId={shareId}
-      projectId={activeProject?.project_id ?? null}
-      enabled={shareId===null && route.view === 'ask' && !route.isUnknownPath && canAsk}
-      onUnauthorized={handleUnauthorized}>
-      <WorkbenchShell
-        route={route}
-        session={session}
-        projects={projects}
-        activeProject={activeProject}
-        clientBuild={clientBuild}
-        versionState={versionState}
-        readinessState={readinessState}
-        isRefreshingStatus={isRefreshing}
-        onRefreshStatus={() => void loadStatus()}
-        onLogout={() => void handleLogout()}
-        authNotice={expiredNotice}
-        onDismissAuthNotice={() => setExpiredNotice(null)}
-      >
-        <WorkbenchView
-          route={route}
-          session={session}
-          projects={projects}
-          activeProject={activeProject}
-          projectsLoading={projectsLoading}
-          projectsError={projectsError}
-          onRefreshProjects={() => void loadProjects()}
-          onRefreshSession={refreshSession}
-          clientBuild={clientBuild}
-          versionState={versionState}
-          readinessState={readinessState}
-          isRefreshingStatus={isRefreshing}
-          onRefreshStatus={() => void loadStatus()}
-          onLogout={() => void handleLogout()}
-          onUnauthorized={handleUnauthorized}
-        />
+  if (route.view === 'ask' && !route.projectId && !projects.length && loading) {
+    return <RequestStateView state={{ kind: 'loading', label: '正在读取项目…' }} />;
+  }
+  if (!route.projectId && !route.isUnknownPath && route.view === 'ask' && shareId === null &&
+      projects.length === 1 && projects[0].status === 'active' && canOpen(session, projects[0], 'ask')) {
+    return <Navigate replace to={buildWorkbenchPath({ projectId: projects[0].project_id, view: 'ask' })} />;
+  }
+  const shared = { ...props, route, projects, activeProject };
+  return <UnsavedChanges key={JSON.stringify([scope, routePermissions, shareId, activeProject?.status, activeProject?.type])}>
+    <ChatSessions scope={scope} shareId={shareId} projectId={canAsk ? route.projectId : null}
+      listEnabled={listEnabled} activeEnabled={listEnabled && route.view === 'ask'} onUnauthorized={onUnauthorized}>
+      <WorkbenchShell {...shared}>
+        {failure && <RequestStateView state={{ ...failure, onRetry: onRefreshSession }} />}
+        {error && (route.view !== 'governance' || verified !== target) && <RequestStateView state={{ ...error,
+          kind: error.isForbidden ? 'forbidden' : 'error', onRetry: refresh }} />}
+        {route.projectId && verified !== target ? (!error && <RequestStateView state={{ kind: 'loading', label: '正在核验项目…' }} />) :
+          <WorkbenchView {...shared} projectsLoading={loading} projectsError={error} onRefreshProjects={refresh}
+            onRefreshSession={onRefreshSession} onUnauthorized={onUnauthorized} />}
       </WorkbenchShell>
     </ChatSessions>
-  );
+  </UnsavedChanges>;
+}
+
+function Router() {
+  const [router, setRouter] = useState<ReturnType<typeof createBrowserRouter>>();
+  useLayoutEffect(() => {
+    const instance = createBrowserRouter([{ path: '*', element: <WorkbenchRouterContent /> }]);
+    setRouter(instance);
+    return () => instance.dispose();
+  }, []);
+  return router ? <RouterProvider router={router} /> : null;
 }
 
 export function App() {
-  // A different tab authenticated or signed out. Drop all previous page state.
   const [generation, setGeneration] = useState(0);
   useEffect(() => {
     const reset = (event: StorageEvent) => {
-      if (event.key === AUTH_TOKEN_STORAGE_KEY || event.key === null) {
-        // Discard the pending identity and any cached one-use callback query.
-        if (window.location.pathname === '/login/callback') {
-          window.history.replaceState({}, '', '/login');
-        }
-        setGeneration((value) => value + 1);
-      }
+      if (event.key !== AUTH_TOKEN_STORAGE_KEY && event.key !== null) return;
+      if (window.location.pathname === '/login/callback') window.history.replaceState({}, '', '/login');
+      setGeneration(n => n + 1);
     };
     window.addEventListener('storage', reset);
     return () => window.removeEventListener('storage', reset);
   }, []);
-
-  return (
-    <ThemeProvider>
-      <BrowserRouter key={generation}>
-        <WorkbenchRouterContent />
-      </BrowserRouter>
-    </ThemeProvider>
-  );
+  return <ThemeProvider><Router key={generation} /></ThemeProvider>;
 }
 
 export default App;

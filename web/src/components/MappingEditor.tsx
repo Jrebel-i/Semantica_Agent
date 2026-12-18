@@ -4,6 +4,7 @@ import {
   createZoneCDraft, previewMappingChange,
   type MappingAsset, type MappingLedger, type MappingPreview, type ZoneCDraftSummary,
 } from '../lib/semanticsApi';
+import { useUnsavedChanges } from './UnsavedChanges';
 import { AccessibleModal } from './AccessibleModal';
 
 const input = 'mt-1 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2 py-2';
@@ -28,6 +29,8 @@ export function MappingEditor({ ledger, target, onClose, onDenied, onSaved }: {
   const [saved, setSaved] = useState<ZoneCDraftSummary>();
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  useUnsavedChanges(!saved && (dataset !== (remap ? target.dataset ?? '' : '') ||
+    field !== (remap ? target.field ?? '' : '') || !!(column || concept || role || predicate || keys.some(Boolean))));
   const guard = useRef(new RequestGenerationGuard()).current;
   useEffect(() => () => guard.abort(), [guard]);
 
