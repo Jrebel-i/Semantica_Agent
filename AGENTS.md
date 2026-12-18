@@ -32,7 +32,7 @@
 
 ## 前端设计
 
-前端开发和评审先看[松绿版工作台](init/semantica_dataagent.html)与[前端设计指引](docs/frontend-design.md)。个人设置从左下角头像进入。以当前原型为布局、视觉和交互参考，权限、数据归属、接口及验收按架构、契约和模块 spec 核对。不要移植原型的模拟数据或单文件实现。
+前端开发和评审先看[S18 定稿工作台](init/Semantica-S18-Prototype.html)、[前端设计指引](docs/frontend-design.md)与 [S18 实现和验收](docs/specs/18-workbench-ui.md)。个人设置从左下角头像进入。以当前原型为布局、视觉和交互参考，权限、数据归属、接口及验收按架构、契约和模块 spec 核对。不要移植原型的模拟数据或单文件实现。
 
 改动 C 区模型、场景、专题或消费端时核对 [S17](docs/specs/17-ossie-native-models.md)、[接口契约](docs/specs/contracts.md)与 [ADP 原生样例](web/src/components/adp)。
 

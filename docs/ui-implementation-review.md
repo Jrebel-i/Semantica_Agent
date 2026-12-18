@@ -1,6 +1,6 @@
 # 从工作台原型到前后端实现
 
-**前端开发请看[当前松绿版原型](../init/semantica_dataagent.html)和[设计指引](frontend-design.md)。** 下文原型行号和布局描述对应历史版本 `Semantica_Agent@92c5f8b`，用于追溯评审和查找回归场景。
+**前端开发请看[S18 定稿原型](../init/Semantica-S18-Prototype.html)和[设计指引](frontend-design.md)。** 下文原型行号和布局描述对应历史版本 `Semantica_Agent@92c5f8b`，用于追溯评审和查找回归场景。
 
 评审同时参考 [API 与 MCP 契约](../init/Semantica%20Api%20And%20Mcp%20Contracts.md)、[架构图](../init/Semantica%20System%20Architecture.md)、[工程约束](code-standards.md) 和旧实现 `Semantica_DataAgent@299ae82`。下文是评审建议，保留现有 10 个 MCP 工具，未修改正式约束。接入细节见 [旧系统手册](legacy-integrations.md)。
 

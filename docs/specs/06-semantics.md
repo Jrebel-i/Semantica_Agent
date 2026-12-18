@@ -8,7 +8,7 @@
 
 按[原生模型契约](contracts.md)与 [ADP 三文件](../../web/src/components/adp)校验本体、语义模型和 Mapping。专题使用 Markdown，证据按段落审校。场景和待绑定指标属于本体。
 
-[原型映射页](../../init/semantica_dataagent.html#mapping)分为概念绑定、数据集、表关联。按概念、表或字段查找，从指标反查数据集与维度，展开关联的方向、键对、快照条件和证明状态。详情联动 B1，移动端返回保留搜索条件。编写映射时从固定 B1 选表列，先看引用影响，再保存草稿。YAML 和表单共用字段路径、校验结果与版本冲突处理。纯知识项目隐藏物理操作与导出选项。
+[S18 语义资产](18-workbench-ui.md)按文件浏览。[映射模型](../../init/Semantica-S18-Prototype.html#mapping)展示绑定、角色和切片，数据集与表关联归[语义模型](../../init/Semantica-S18-Prototype.html#semantic)。统一模板与字段规则见[模型契约](../../init/Semantica-S18-Prototype.html#contract)。按概念、表或字段查找，从指标反查数据集与维度，展开关联的方向、键对、快照条件和证明状态。详情联动 B1，移动端返回保留搜索条件。编写映射时从固定 B1 选表列，先看引用影响，再保存草稿。YAML 和表单共用字段路径、校验结果与版本冲突处理。纯知识项目隐藏物理操作与导出选项。
 
 ## 界面与契约
 

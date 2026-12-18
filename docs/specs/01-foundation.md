@@ -14,7 +14,7 @@ API 遵循契约 §1，统一 UTC、请求号、错误信封及分页。SSE、�
 
 `web/` 使用 React、TypeScript、Tailwind 和 Vite。统一应用框架容纳九个视图。URL 表达项目、当前页面和可分享的实体定位，密钥、查询内容及会话令牌不进入 URL。菜单与命令面板依据 S02 的有效权限生成。保留键盘操作、浅深色和移动端抽屉。加载、空数据、无权、失败重试分别呈现，401 清理身份，403 保留可访问的入口。切换项目递增请求代号并丢弃旧响应。生成的 OpenAPI 类型纳入差异检查，流式帧另以样例验证。
 
-工作台框架遵循[前端设计指引](../frontend-design.md)。用[松绿版原型](../../init/semantica_dataagent.html)核对桌面侧栏、项目位置、移动端导航、深浅色和键盘焦点。问数与个人设置复用同一套页面框架与弹窗。构建与知识审校分别提供[快照差异](../../init/semantica_dataagent.html#diff)和[B-C 语义对齐](../../init/semantica_dataagent.html#alignment)入口，按项目类型与权限显示。
+工作台框架遵循[前端设计指引](../frontend-design.md)。用[松绿版原型](../../init/Semantica-S18-Prototype.html)核对桌面侧栏、项目位置、移动端导航、深浅色和键盘焦点。问数与个人设置复用同一套页面框架与弹窗。构建与知识审校分别提供[快照差异](../../init/Semantica-S18-Prototype.html#diff)和[B-C 语义对齐](../../init/Semantica-S18-Prototype.html#alignment)入口，按项目类型与权限显示。
 
 ## 开发任务
 

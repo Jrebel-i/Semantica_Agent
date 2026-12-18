@@ -297,6 +297,8 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 
 ## [S10](10-chat.md) · 19 项
 
+[S18.2](18-workbench-ui.md#分项实施) [#136](https://github.com/Jrebel-i/Semantica_Agent/issues/136) 的会话变更由 S10 负责。既有会话 PATCH、列表与详情补充[本人置顶状态](10-chat.md#本人会话置顶)。[分享改造](10-chat.md#分享单轮问答)沿用单轮快照。计划增加 `POST /chat/sessions/{session_id}/share-preview`，按本人已完成轮次返回只读预览与 `preview_digest`。创建时沿用会话 PATCH，`share` 仅提交 `message_id`、`preview_digest`、`expires_days`。读取、撤销、克隆沿用下表。预览接口尚未实现，未计入当前路由数。
+
 | 方法 | 路径 | 入口权限 |
 | --- | --- | --- |
 | POST | `/chat/queries/{query_exec_id}/analyze` | `ask:chat`，本人活动会话的有效 Web 结果 |

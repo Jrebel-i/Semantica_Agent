@@ -2,6 +2,8 @@
 
 智能问数与知识演化平台（模块化单体架构，ADR 0001）。
 
+工作台前端设计见[定稿原型](init/Semantica-S18-Prototype.html)、[页面设计](docs/frontend-design.md)、[S18 实施规格](docs/specs/18-workbench-ui.md)与 [L17 验收](docs/specs/acceptance.md#l17)。下载 HTML 后可离线查看。
+
 ## 目录结构
 
 - `backend/`：单一 Python 3.12+ 后端包（FastAPI + SQLAlchemy 2.0 + Alembic），按业务模块拆分在 `backend/src/semantica_agent/modules/`。
