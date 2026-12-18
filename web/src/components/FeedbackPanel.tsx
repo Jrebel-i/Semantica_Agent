@@ -125,7 +125,7 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,renderPro
   }
 
   const inline=channel==='gaps';
-  const detail=item && <article hidden={wide} className={'min-w-0 space-y-3 '+(mobileDetail?'':'hidden lg:block')}>
+  const detail=item && <article className={'min-w-0 space-y-3 '+(wide?'hidden':mobileDetail?'':'hidden lg:block')}>
         <button ref={backButton} type="button" className={control+' lg:hidden'}
           onClick={()=>setMobileDetail(false)}>返回问题列表</button>
         <h3 className="font-semibold">{item.question}</h3>
@@ -179,8 +179,7 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,renderPro
           <button className={action} disabled={loading}>重试生成初稿</button>
         </form>}
       </article>;
-  const proposal=item?.proposal_id && expanded!==null && <div hidden={!expanded}
-      className={!mobileDetail?'hidden lg:block':wide?'':'lg:ml-6 lg:border-l-2 lg:border-[var(--line)] lg:pl-3'}>
+  const proposal=item?.proposal_id && expanded!==null && <div hidden={!expanded} className={!expanded?undefined:!mobileDetail?'hidden lg:block':wide?'':'lg:ml-6 lg:border-l-2 lg:border-[var(--line)] lg:pl-3'}>
       <button className={control} ref={expand} onClick={()=>setWide(!wide)}>{wide?'返回问题详情':'宽屏编辑'}</button>
       {renderProposal(item.proposal_id,deny)}
     </div>;
@@ -194,7 +193,7 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,renderPro
           else setQuery(prev=>({...prev,offset:0}));
         }}/>}
     {stale && <p role="status">扫描完成，已保留当前详情。请先保存修改，再刷新候选列表。</p>}
-    <form className={wide?'hidden':'flex flex-wrap gap-2'} onSubmit={e=>{
+      <form className={wide?'hidden':'flex flex-wrap gap-2'} onSubmit={e=>{
       e.preventDefault();
       setQuery({...query,keyword:keyword.trim(),offset:0});
     }}>
@@ -215,8 +214,8 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,renderPro
         {!page.items.length && <p role="status">没有符合条件的问题。</p>}
         <div className={inline?"space-y-3":"max-h-60 space-y-2 overflow-y-auto lg:max-h-[65vh]"}>
           {page.items.map(row=><div key={row.item_id} className="space-y-2">
-          <button hidden={wide} ref={selected===row.item_id?activeButton:null} aria-pressed={selected===row.item_id}
-            className={control+' w-full text-left aria-pressed:border-[var(--accent)] '+(inline && mobileDetail?'hidden lg:block':'block')}
+          <button ref={selected===row.item_id?activeButton:null} aria-pressed={selected===row.item_id}
+            className={control+' w-full text-left aria-pressed:border-[var(--accent)] '+(wide?'hidden':inline && mobileDetail?'hidden lg:block':'block')}
             onClick={()=>void inspect(row.item_id)}>
             <span className="block font-medium">{row.question}</span>
             <span className="text-xs text-[var(--muted)]">{labels[row.status]} · <span>触发 {row.trigger_count} 次</span></span>
@@ -224,7 +223,7 @@ export function FeedbackPanel({project,channel,canRetry,onUnauthorized,renderPro
           {inline && item?.item_id===row.item_id && <>{detail}{proposal}</>}
           </div>)}
         </div>
-        <div hidden={wide} className={'flex-wrap items-center gap-2 text-xs '+(inline && mobileDetail?'hidden lg:flex':'flex')}>
+        <div className={'flex-wrap items-center gap-2 text-xs '+(wide?'hidden':inline && mobileDetail?'hidden lg:flex':'flex')}>
           共 {page.total} 项{page.total_pages>1 && ` · 第 ${page.page} / ${page.total_pages} 页`}
           <button className={control} disabled={!offset} onClick={()=>setQuery({...query,offset:offset-limit})}>上一页</button>
           <button className={control} disabled={offset+limit>=page.total} onClick={()=>setQuery({...query,offset:offset+limit})}>下一页</button>

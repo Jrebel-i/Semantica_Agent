@@ -407,7 +407,7 @@ export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkil
           className={`flex items-center gap-2 rounded-xl border px-3.5 py-2.5 text-[13px] ${
             banner.kind === 'error'
               ? 'border-red-500/30 bg-red-500/10 text-red-900 dark:text-red-200'
-              : 'border-[var(--accent)]/40 bg-[var(--tint)] text-[var(--ink)]'
+              : 'border-[var(--accent)] bg-[var(--tint)] text-[var(--ink)]'
           }`}
         >
           <CheckCircle2 className="h-4 w-4 shrink-0 text-[var(--accent)]" />
@@ -482,7 +482,7 @@ export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkil
                   onClick={() => void handleToggleEnabled(skill)}
                   className={`rounded-[9px] border px-3 py-1.5 text-[12px] font-medium ${
                     skill.enabled
-                      ? 'border-[var(--accent)]/40 bg-[var(--tint)] text-[var(--accent)]'
+                      ? 'border-[var(--accent)] bg-[var(--tint)] text-[var(--accent)]'
                       : 'border-[var(--line)] bg-[var(--paper)] text-[var(--ink)]'
                   }`}
                 >

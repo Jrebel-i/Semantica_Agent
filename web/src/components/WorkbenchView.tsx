@@ -27,6 +27,7 @@ import { ZoneADocumentsPanel } from './ZoneADocumentsPanel';
 import { ZoneBWarehousePanel } from './ZoneBWarehousePanel';
 import { ZoneCSemanticsPanel } from './ZoneCSemanticsPanel';
 import { usePersonalModels } from './usePersonalModels';
+import { PageHeader } from './ui/PageHeader';
 
 import type { WorkbenchShell } from './WorkbenchShell';
 
@@ -47,6 +48,7 @@ interface Props extends Partial<Pick<React.ComponentProps<typeof WorkbenchShell>
 export function WorkbenchView(props: Props) {
   const { route, session, projects = [], activeProject, projectsLoading, onRefreshProjects, onRefreshSession } = props;
   const navigate = useNavigate();
+  const { search } = useLocation();
   const { view, subView, projectId } = route;
   const def = getViewDefinition(view);
   const back = () => navigate('/');
@@ -72,12 +74,22 @@ export function WorkbenchView(props: Props) {
       {target && <Link className="text-[var(--accent)] underline" to={target.path}>返回{target.label}视图</Link>}
     </section>;
   }
-  const width = view === 'ask' ? 'max-w-[788px]' : view === 'knowledge' ? 'max-w-[1490px]' : 'max-w-[900px]';
-  return <div className={`mx-auto space-y-4 ${width}`}>
+  const govTab = view === 'governance' ? new URLSearchParams(search).get('tab') ?? '' : '';
+  const width = view === 'ask' ? 'max-w-[788px]' : view === 'knowledge' ? 'max-w-[1490px]' :
+    view === 'governance' ? (['events', 'jobs', 'audit'].includes(govTab) ? 'max-w-[1210px]' : 'max-w-[960px]') :
+    view === 'settings' ? 'max-w-[900px]' : 'max-w-[1210px]';
+  const layout = view === 'ask' ? 'flex min-h-full flex-col' : '';
+  const allowed = canOpen(session, activeProject, view, subView);
+  const returnTarget = navigation(session, activeProject).ask;
+  return <div className={`mx-auto w-full space-y-4 ${layout} ${width}`}>
     {activeProject?.status === 'archived' && <div data-testid="project-archived-banner">
       <RequestStateView state={{ kind: 'archived-readonly', onRetry: onRefreshProjects }} />
     </div>}
-    {canOpen(session, activeProject, view, subView) && <Panel key={JSON.stringify([session.user.user_id, session.session_id, projectId, activeProject?.type, activeProject?.status])} {...props} />}
+    {!allowed ? <section className="space-y-4" data-testid="workbench-restricted">
+      <PageHeader title={def.label} />
+      <RequestStateView state={{ kind: 'forbidden', code: 'WORKBENCH_VIEW_UNAVAILABLE', message: '当前项目状态或授权不允许打开此页面。' }} />
+      {returnTarget && <Link className="text-[13px] text-[var(--accent)] underline" to={returnTarget.path}>返回问数空间</Link>}
+    </section> : <Panel key={JSON.stringify([session.user.user_id, session.session_id, projectId, activeProject?.type, activeProject?.status])} {...props} />}
   </div>;
 }
 
@@ -125,6 +137,7 @@ function Governance({ session, projects = [], projectsLoading = false, projectsE
   const projectId = route.projectId;
   const navigate = useNavigate();
   return <div className="min-w-0 space-y-4">
+    <PageHeader title="权限与运维" />
     <WorkbenchTabs label="权限与运维子模块" testPrefix="tab-gov-" active={tab}
       tabs={admin ? tabs : {rbac: tabs.rbac}} select={key => { if(key !== tab) void navigate(`?tab=${key}`); }}>
     {tab === 'projects' ? <ProjectsPanel projects={projects} isLoading={projectsLoading} errorState={projectsError}

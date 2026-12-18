@@ -421,7 +421,7 @@ function ServiceAccounts({
           className={`rounded-xl border px-3.5 py-2.5 text-[13px] ${
             banner.kind === 'error'
               ? 'border-red-500/30 bg-red-500/10 text-red-900 dark:text-red-200'
-              : 'border-[var(--accent)]/40 bg-[var(--tint)] text-[var(--ink)]'
+              : 'border-[var(--accent)] bg-[var(--tint)] text-[var(--ink)]'
           }`}
         >
           {banner.text}
@@ -495,7 +495,7 @@ function ServiceAccounts({
                 usable
                   ? 'bg-[var(--tint)] text-[var(--accent)]'
                   : item.status === 'revoked'
-                    ? 'bg-red-500/12 text-red-700 dark:text-red-300'
+                    ? 'bg-[var(--rose)] text-red-700 dark:text-red-300'
                     : 'bg-[var(--rail)] text-[var(--muted)]';
               return (
                 <div

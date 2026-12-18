@@ -224,7 +224,7 @@ export function PersonalEnvVarsPanel({ onUnauthorized }: PersonalEnvVarsPanelPro
           className={`flex items-center gap-2 rounded-xl border px-3.5 py-2.5 text-[13px] ${
             banner.kind === 'error'
               ? 'border-red-500/30 bg-red-500/10 text-red-900 dark:text-red-200'
-              : 'border-[var(--accent)]/40 bg-[var(--tint)] text-[var(--ink)]'
+              : 'border-[var(--accent)] bg-[var(--tint)] text-[var(--ink)]'
           }`}
         >
           <CheckCircle2 className="h-4 w-4 shrink-0 text-[var(--accent)]" />

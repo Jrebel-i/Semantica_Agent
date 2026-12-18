@@ -55,7 +55,7 @@ export function PersonalSettingsPanel(props: Props) {
     navigate(buildWorkbenchPath({ projectId, view: 'ask' }));
   }
   const back = <><ArrowLeft size={16} />返回问数</>;
-  return <div data-testid="personal-settings-panel" className="mx-auto min-w-0 max-w-4xl space-y-5 text-[var(--ink)] [overflow-wrap:anywhere]">
+  return <div data-testid="personal-settings-panel" className="mx-auto min-w-0 space-y-5 text-[var(--ink)] [overflow-wrap:anywhere]">
     <h1 className="text-[26px] font-semibold">个人设置</h1>
     <div data-testid="settings-mobile-bar" className="flex items-center justify-between gap-2 min-[721px]:hidden">
       <button data-testid="btn-settings-return-workbench" onClick={returnToAsk} className={control + ' flex items-center gap-1'}>{back}</button>

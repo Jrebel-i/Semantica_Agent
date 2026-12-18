@@ -74,7 +74,7 @@ export function AccessibleModal({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
       <div
-        className="fixed inset-0 bg-black/45"
+        className="fixed inset-0 bg-[#141d18]/35 backdrop-blur-[2px]"
         aria-hidden="true"
         onMouseDown={event => event.preventDefault()}
         onClick={() => onCloseRef.current()}
@@ -86,9 +86,9 @@ export function AccessibleModal({
         aria-labelledby={titleId}
         tabIndex={-1}
         data-testid={testId}
-        className={`relative z-10 max-h-[85dvh] w-full ${maxWidthClass} overflow-y-auto rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-5 text-[var(--ink)] shadow-xl`}
+        className={`relative z-10 flex max-h-[85dvh] w-full ${maxWidthClass} flex-col overflow-hidden rounded-[17px] border border-[var(--line)] bg-[var(--sheet)] text-[var(--ink)] shadow-xl`}
       >
-        <div className="flex items-start justify-between gap-3 border-b border-[var(--line)] pb-3">
+        <div className="sticky top-0 z-10 flex shrink-0 items-start justify-between gap-3 border-b border-[var(--line)] bg-[var(--sheet)] px-5 pb-3 pt-5">
           <div className="min-w-0">
             <h2 id={titleId} className="text-[18px] font-semibold">
               {title}
@@ -106,7 +106,7 @@ export function AccessibleModal({
             <X className="h-4 w-4" />
           </button>
         </div>
-        <div className="mt-4">{children}</div>
+        <div className="min-h-0 overflow-y-auto px-5 pb-5 pt-4">{children}</div>
       </div>
     </div>
   );

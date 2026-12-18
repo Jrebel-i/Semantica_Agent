@@ -1,5 +1,5 @@
 import {Pin} from 'lucide-react';
-import {useRef,useState} from 'react';
+import {useEffect,useRef,useState} from 'react';
 import type {components} from '../api/schema.generated';
 import {AccessibleModal} from './AccessibleModal';
 import {useChatSessions} from './ChatSessions';
@@ -11,6 +11,7 @@ export function SessionRow({row,open}:{row:Item;open:(id:string)=>void}) {
   const chat = useChatSessions();
   const trigger = useRef<HTMLButtonElement>(null);
   const [menu,setMenu] = useState(false);
+  const [pos,setPos] = useState<{top:number;left:number}>({top:0,left:0});
   const [dialog,setDialog] = useState<'rename'|'delete'|'share'|null>(null);
   const [name,setName] = useState('');
   const sid = row.session_id;
@@ -20,7 +21,34 @@ export function SessionRow({row,open}:{row:Item;open:(id:string)=>void}) {
     trigger.current?.focus();
     setMenu(false);
   }
-  return <div onBlur={e=>{if (!e.currentTarget.contains(e.relatedTarget)) setMenu(false);}}>
+  function toggleMenu() {
+    if (menu) {
+      setMenu(false);
+      return;
+    }
+    const rect = trigger.current?.getBoundingClientRect();
+    if (rect) {
+      const width = 168;
+      const estimatedHeight = 148;
+      const left = Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8));
+      const top = rect.bottom + estimatedHeight + 8 > window.innerHeight
+        ? Math.max(8, rect.top - estimatedHeight - 4)
+        : rect.bottom + 4;
+      setPos({top, left});
+    }
+    setMenu(true);
+  }
+  useEffect(() => {
+    if (!menu) return;
+    const dismiss = () => setMenu(false);
+    window.addEventListener('scroll', dismiss, true);
+    window.addEventListener('resize', dismiss);
+    return () => {
+      window.removeEventListener('scroll', dismiss, true);
+      window.removeEventListener('resize', dismiss);
+    };
+  }, [menu]);
+  return <div className="relative" onBlur={e=>{if (!e.currentTarget.contains(e.relatedTarget)) setMenu(false);}}>
     <div className="flex items-center rounded-lg hover:bg-[var(--hover)]" onKeyDown={e=>{
       if (menu && e.key==='Escape') { e.preventDefault(); closeMenu(); }
     }}>
@@ -31,9 +59,10 @@ export function SessionRow({row,open}:{row:Item;open:(id:string)=>void}) {
         <span className="truncate">{row.title}</span>
       </button>
       {chat.writable && !chat.runs.blocked && <button ref={trigger} aria-expanded={menu} aria-label={row.title+'的会话操作'}
-        disabled={busy} className="rounded-lg px-2 py-1 hover:bg-[var(--tint)]" onClick={()=>setMenu(!menu)}>…</button>}
+        disabled={busy} className="rounded-lg px-2 py-1 hover:bg-[var(--tint)]" onClick={toggleMenu}>…</button>}
     </div>
-    {menu && <div role="group" aria-label="会话操作" className="grid grid-cols-2 gap-1 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-2 [&>button]:rounded-lg [&>button]:py-2 [&>button:hover]:bg-[var(--hover)]"
+    {menu && <div role="group" aria-label="会话操作" style={{top: pos.top, left: pos.left}}
+      className="wb-session-popup fixed z-40 grid w-[168px] grid-cols-2 gap-1 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-2 [&>button]:rounded-lg [&>button]:py-2 [&>button:hover]:bg-[var(--hover)]"
       onKeyDown={e=>{if (e.key==='Escape') {e.preventDefault();closeMenu();}}}
       onClick={closeMenu}>
       {active && <>

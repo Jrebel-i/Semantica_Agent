@@ -1,4 +1,5 @@
-import {AccessibleModal} from './AccessibleModal';
+import { AccessibleModal } from './AccessibleModal';
+import { PageHeader } from './ui/PageHeader';
 import {Fragment,useEffect,useRef,useState} from 'react';
 import type {components} from '../api/schema.generated';
 import {apiRequest,RequestGenerationGuard,type ApiRequestOptions} from '../lib/apiClient';
@@ -99,6 +100,7 @@ export function TicketPanel({project,canEvolve,onUnauthorized}:Props){
   return <section className="space-y-4 text-[14px] [overflow-wrap:anywhere]" onKeyDown={e=>{
     if(e.key==='Escape' && selected && !writing && !removing){active.current?.focus();setSelected('');}
   }}>
+    <PageHeader title="历史工单" subtitle={project.name} />
     <form onSubmit={e=>{
       e.preventDefault();
       setQuery({...query,page:'1',keyword:keyword.trim()});

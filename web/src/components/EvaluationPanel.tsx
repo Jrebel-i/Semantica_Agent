@@ -4,6 +4,7 @@ import type {ProjectItem} from '../lib/projectsApi';
 import {resolvePersonalModel,type PersonalModels} from './usePersonalModels';
 import {modelLabel} from './operationLabels';
 import {WorkbenchTabs} from './WorkbenchTabs';
+import {PageHeader} from './ui/PageHeader';
 import type {components} from '../api/schema.generated';
 import {CasePanel} from './CasePanel';
 import {EvaluationReport,type Report,type Result} from './EvaluationReport';
@@ -189,6 +190,7 @@ export function EvaluationPanel({project,models,ask,workspace,bound,hasKey,onUna
 
   if(denied) return <p role="alert">无权访问当前项目的评测记录，请刷新权限。{requestId && ' request_id: '+requestId}</p>;
   return <section className="space-y-4 text-sm [overflow-wrap:anywhere]">
+    <PageHeader title="效果评估" subtitle={project.name} />
     <WorkbenchTabs label="效果评估" tabs={{cases:'题库管理',reports:'评测报告'}} active={history?'reports':'cases'}
       select={id=>showHistory(id==='reports')} disabled={busy || preparing}>
     {preparing && <p role="status">正在核对已启用的题目…</p>}

@@ -487,7 +487,7 @@ export function AgentRunnersModelsSection({
                     className={`flex items-start gap-2 rounded-xl border px-3 py-2 text-[12px] ${
                       runner.candidate_status === 'ready' && runner.readiness_status === 'ready'
                         ? 'border-[var(--line)] bg-[var(--paper)] text-[var(--muted)]'
-                        : 'border-red-500/25 bg-red-500/8 text-red-900 dark:text-red-200'
+                        : 'border-red-500/25 bg-[var(--rose)] text-red-900 dark:text-red-200'
                     }`}
                   >
                     {runner.candidate_status === 'ready' ? (

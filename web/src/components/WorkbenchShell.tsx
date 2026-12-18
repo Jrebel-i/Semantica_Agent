@@ -134,8 +134,8 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
   function sidebar(mobile: boolean) {
     return <div className="flex h-full min-h-0 flex-col bg-[var(--rail)]">
       <div className="flex h-[63px] shrink-0 items-center justify-between px-4">
-        <Link className="flex items-center gap-2 text-lg font-semibold" to={nav.ask?.path ?? '/'} onClick={leaveNav}>
-          <Layers3 className="text-[var(--accent)]" />Semantica</Link>
+        <Link className="flex items-center gap-2 text-[20px] font-bold tracking-[-0.8px]" to={nav.ask?.path ?? '/'} onClick={leaveNav}>
+          <span className="wb-brand-mark" aria-hidden="true"><Layers3 size={18} strokeWidth={2.5} /></span><span>Semantica</span></Link>
         {mobile ? <button ref={closeDrawer} aria-label="关闭导航抽屉" onClick={() => setDrawer(false)}><X size={18} /></button>
           : <button ref={desktopToggle} aria-label="收起侧栏" onClick={toggleSidebar}><PanelLeftClose size={18} /></button>}
       </div>

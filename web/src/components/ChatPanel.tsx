@@ -116,7 +116,7 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
     <section data-testid="ask-credential-readiness" className="min-w-0 space-y-4 text-[13px] [overflow-wrap:anywhere]">
     {!readOnly && (!current || (!runs.turns.length && !runs.busy && !current.shared_summary)) &&
       <Welcome project={project} />}
-    <div className="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-4 shadow-[var(--shadow)] sm:p-5">
+    <div className="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-4 [box-shadow:var(--shadow)] sm:p-5">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h2 ref={title} tabIndex={-1} className="sr-only">{current?.title ?? '新会话'}</h2>
       {project.status==='active' && <CliClarifications key={projectId} projectId={projectId}/>}

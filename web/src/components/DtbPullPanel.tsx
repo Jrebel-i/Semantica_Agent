@@ -389,7 +389,7 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
       className={`rounded-xl border px-3.5 py-2.5 text-[13px] ${
         banner.kind === 'error'
           ? 'border-red-500/30 bg-red-500/10 text-red-900 dark:text-red-200'
-          : 'border-[var(--accent)]/40 bg-[var(--tint)] text-[var(--ink)]'
+          : 'border-[var(--accent)] bg-[var(--tint)] text-[var(--ink)]'
       }`}
     >
       {banner.text}
@@ -855,7 +855,7 @@ function ProjectPullPanel({ project, onUnauthorized }: DtbPullPanelProps) {
                   {(batch.failure_stage || batch.error_message) && (
                     <div
                       data-testid={`dtb-batch-error-${batch.batch_id}`}
-                      className="flex items-start gap-2 rounded-xl border border-red-500/25 bg-red-500/8 px-3 py-2 text-[12px] text-red-900 dark:text-red-200"
+                      className="flex items-start gap-2 rounded-xl border border-red-500/25 bg-[var(--rose)] px-3 py-2 text-[12px] text-red-900 dark:text-red-200"
                     >
                       {batch.status === 'needs_reconcile' ? (
                         <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
