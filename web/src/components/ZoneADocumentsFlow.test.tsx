@@ -58,6 +58,34 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
     vi.unstubAllGlobals();
   });
 
+  it.each([720, 721])('opens only the first document above 720px and respects back at %i', async width => {
+    vi.stubGlobal('innerWidth', width);
+    const project = { project_id: 'kb', name: '业务', status: 'active', type: 'knowledge_only' } as ProjectItem;
+    const doc = { project_id: 'kb', doc_id: 'd', folder_path: '规则', filename: '订单.md', migration_status: 'pending' };
+    const version = { version_id: 'v', version_number: 1, content_sha256: 'hash', migration_status: 'pending' };
+    const reads: string[] = [];
+    vi.stubGlobal('fetch', async (url: string) => {
+      const ok = (data: unknown) => jsonResponse({code:'OK',message:'ok',request_id:'r',data});
+      if (url.includes('/tree?')) return ok({project_id:'kb',folders:[],items:[doc,{...doc,doc_id:'other',filename:'规则.md'}],status_counts:{all:2},total_pages:1});
+      reads.push(url.split('/').at(-1)!);
+      return ok({...doc,active_version:version,versions:[version],sections:[],lines:[{line_no:1,text:'订单范围'}],mentions:[],verification_diffs:[]});
+    });
+    render(<ZoneADocumentsPanel project={project}/>);
+    const row = await screen.findByTestId('open-doc-d');
+    if (width === 720) {
+      expect(reads).toEqual([]);
+      await userEvent.click(row);
+    }
+    expect(await screen.findByText('订单范围')).toBeVisible();
+    expect(reads).toEqual(['d']);
+    if (width === 720) {
+      await userEvent.click(screen.getByTestId('btn-mobile-back-to-list'));
+      await waitFor(() => expect(row).toHaveFocus());
+      expect(screen.queryByTestId('btn-mobile-back-to-list')).toBeNull();
+      expect(reads).toEqual(['d']);
+    }
+  });
+
   it.each([true,false])('冻结请求迟到时按最新搜索刷新目录，清空搜索=%s',async clear=>{
     const user=userEvent.setup();
     const queries:string[]=[];

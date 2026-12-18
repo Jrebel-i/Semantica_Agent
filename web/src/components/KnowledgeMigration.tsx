@@ -5,6 +5,8 @@ import {AccessibleModal} from './AccessibleModal';
 import {field,primary,useMigration,type Access,type Schema} from './useMigration';
 
 type Props=Omit<Access,'onDenied'> & {
+  inline?: { dirty: {current:boolean} };
+  pendingKeys?: Map<string,string>;
   documents?:string[];
   documentPaths?:Record<string,string>;
   platformAdmin?:boolean;
@@ -17,7 +19,8 @@ type Props=Omit<Access,'onDenied'> & {
 
 export function KnowledgeMigration(props:Props){
   const dirtyModels=useRef(false);
-  const pending=useRef(new Map<string,string>());
+  const localPending=useRef(new Map<string,string>());
+  const pending=props.pendingKeys ?? localPending.current;
   const [open,setOpen]=useState(false);
   const [denied,setDenied]=useState(false);
   const title=props.proposal?'跨篇归并':'知识迁移';
@@ -26,18 +29,20 @@ export function KnowledgeMigration(props:Props){
     setOpen(false);
     if(!denied) props.onReview?.();
   }
+  const workspace = <div className="space-y-4 text-sm [overflow-wrap:anywhere]">
+    {denied?<p role="alert">没有知识迁移权限，请核对项目授权。</p>:
+      <Workspace key={JSON.stringify([props.projectId,props.platformAdmin,props.documents,props.folder,props.proposal?.proposal_id,props.proposal?.current_revision])}
+        {...props} dirtyModels={props.inline?.dirty ?? dirtyModels} pending={pending} onDenied={result=>{
+          pending.clear();
+          setDenied(true);
+          props.onAccessLost?.(result);
+        }}/>}
+  </div>;
+  if (props.inline) return workspace;
   return <>
-    <button className={field} disabled={props.disabled} onClick={()=>{setDenied(false);setOpen(true);}}>{title}</button>
+    <button className="wb-btn wb-btn-border" disabled={props.disabled} onClick={()=>{setDenied(false);setOpen(true);}}>{title}</button>
     <AccessibleModal open={open} title={title} onClose={close} maxWidthClass="max-w-3xl">
-      <div className="space-y-4 text-sm [overflow-wrap:anywhere]">
-        {denied?<p role="alert">没有知识迁移权限，请核对项目授权。</p>:
-          <Workspace key={JSON.stringify([props.projectId,props.platformAdmin,props.documents,props.folder,props.proposal?.proposal_id,props.proposal?.current_revision])}
-            {...props} dirtyModels={dirtyModels} pending={pending.current} onDenied={result=>{
-              pending.current.clear();
-              setDenied(true);
-              props.onAccessLost?.(result);
-            }}/>}
-      </div>
+      {workspace}
     </AccessibleModal>
   </>;
 }
@@ -63,16 +68,25 @@ function Workspace(props:Props & Access & {pending:Map<string,string>;dirtyModel
     dirtyModels.current=models.dirty;
     return ()=>{dirtyModels.current=false;};
   },[dirtyModels,models.dirty]);
-  const [task,setTask]=useState<string|null>(null);
+  const [task,setTask]=useState<string|null>(props.inline ? '' : null);
   const [returning,setReturning]=useState(false);
   function returnToScope(){
     invalidate();
     setReturning(true);
     setTask(null);
   }
-  if(task!==null) return <MigrationTasks access={props} initial={task}
-    back={returnToScope}
-    selectBaseline={proposal?undefined:id=>{setBaseline(id);setMode('incremental');returnToScope();}}/>;
+  const retry=preview && uncertain && pending.has(preview.preview_digest);
+  const configuration = <div className="space-y-3 rounded-xl bg-[var(--tint2)] p-4">
+    <ModelPolicy/>
+    {platformAdmin?<PlatformModels models={models} disabled={launching || !!retry}/>:
+      <p>当前推理与核对模型由平台统一配置。若缺少平台凭据、模型或预算，请联系平台管理员。</p>}
+  </div>;
+  if(task!==null) return <>
+    {props.inline && configuration}
+    <MigrationTasks access={props} initial={task}
+      back={returnToScope}
+      selectBaseline={proposal?undefined:id=>{setBaseline(id);setMode('incremental');returnToScope();}}/>
+  </>;
   const scope:Schema['MigrationScope']={
     mode:mode==='full'||mode==='incremental'?mode:'selected',
     ...(mode==='concept'?{target:target.trim()}:{}),
@@ -112,12 +126,9 @@ function Workspace(props:Props & Access & {pending:Map<string,string>;dirtyModel
       setTask(result.task_id);
     }
   }
-  const retry=preview && uncertain && pending.has(preview.preview_digest);
   return <>
     <button className={field} autoFocus={returning} disabled={busy} onClick={()=>setTask('')}>迁移任务</button>
-    <ModelPolicy/>
-    {platformAdmin?<PlatformModels models={models} disabled={launching || !!retry}/>:
-      <p>当前推理与核对模型由平台统一配置。若缺少平台凭据、模型或预算，请联系平台管理员。</p>}
+    {configuration}
     <fieldset className="space-y-3" disabled={busy || !!retry} onChange={invalidate}>
       {proposal?<p>当前人工稿 · 修订 {proposal.current_revision}。归并后需核对差异并手动采纳。</p>:
         <label className="flex flex-wrap items-center gap-2">迁移范围

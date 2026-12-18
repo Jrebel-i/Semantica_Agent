@@ -3,16 +3,45 @@ import type { components } from '../api/schema.generated';
 import { apiRequest } from '../lib/apiClient';
 import type { ProposalFileSnapshot } from '../lib/distillationApi';
 
-// Render text nodes only. Even an unvalidated draft cannot create HTML, links or subrequests.
+function inlineCode(text: string) {
+  return text.split(/(`[^`]+`)/).map((part, i) => i % 2
+    ? <code key={i} className="rounded bg-[var(--rail)] px-1.5 py-0.5 text-[13px]">{part.slice(1, -1)}</code>
+    : part);
+}
+
+// Only React text nodes and fixed elements, including for unvalidated drafts.
 export function TopicPreview({ text }: { text: string }) {
-  return <article aria-label="专题预览" className="space-y-2 rounded-xl bg-[var(--sheet)] p-3 text-sm [overflow-wrap:anywhere]">
-    {text.split(/\r?\n/).map((line, i) => {
-      const heading = /^ {0,3}(#{1,6})\s+(.+)/.exec(line);
-      if (heading) return <div key={i} role="heading" aria-level={heading[1].length}
-        className={heading[1].length === 1 ? 'text-lg font-semibold' : 'pt-2 font-semibold'}>{heading[2]}</div>;
-      return <div key={i} className="whitespace-pre-wrap">{line}</div>;
-    })}
-  </article>;
+  const lines = text.split(/\r?\n/);
+  const blocks = [];
+  const bullet = /^ {0,3}[-+*]\s+/;
+  const quote = /^ {0,3}> ?/;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line.trim()) continue;
+    const heading = /^ {0,3}(#{1,6})\s+(.+)/.exec(line);
+    if (heading) {
+      const Heading = (['h1','h2','h3','h4','h5','h6'] as const)[heading[1].length - 1];
+      const size = Heading === 'h1' ? 'text-[23px]' : Heading === 'h2' ? 'text-xl' : 'text-base';
+      blocks.push(<Heading key={i} className={`pt-2 font-semibold ${size}`}>{inlineCode(heading[2])}</Heading>);
+    } else if (bullet.test(line)) {
+      const start = i;
+      while (i + 1 < lines.length && bullet.test(lines[i + 1])) i++;
+      blocks.push(
+        <ul key={start} className="list-disc space-y-1 pl-6">
+          {lines.slice(start, i + 1).map((item, index) => (
+            <li key={index}>{inlineCode(item.replace(bullet, ''))}</li>
+          ))}
+        </ul>,
+      );
+    } else if (quote.test(line)) {
+      blocks.push(<blockquote key={i} className="rounded-r-lg border-l-[3px] border-[var(--accent)] bg-[var(--tint2)] px-4 py-2.5">
+        {inlineCode(line.replace(quote, ''))}
+      </blockquote>);
+    } else {
+      blocks.push(<p key={i} className="whitespace-pre-wrap leading-[1.85]">{inlineCode(line)}</p>);
+    }
+  }
+  return <article aria-label="专题预览" className="min-w-0 space-y-4 text-[15px] leading-[1.85] [overflow-wrap:anywhere]">{blocks}</article>;
 }
 
 export type Row = components['schemas']['TopicComparison'];

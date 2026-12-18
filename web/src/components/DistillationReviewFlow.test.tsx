@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { components } from '../api/schema.generated';
@@ -61,12 +61,13 @@ describe('DistillationReviewFlow', () => {
     for(const [key,id] of [['ArrowLeft','impact'],['ArrowRight','overview'],['End','impact'],['Home','overview'],['ArrowRight','files']]){
       await user.keyboard(`{${key}}`);
       const tab=screen.getByTestId('tab-review-'+id);
-      const panel=screen.getByRole('tabpanel');
+      const panel=screen.getByRole('tabpanel', {name:tab.textContent!});
       expect(tab).toHaveFocus();
       expect(tab).toHaveAttribute('aria-selected','true');
       expect(tab).toHaveAttribute('aria-controls',panel.id);
       expect(panel).toHaveAttribute('aria-labelledby',tab.id);
-      expect(screen.getAllByRole('tab').filter(t=>t.tabIndex===0)).toEqual([tab]);
+      const tabs = within(screen.getByRole('tablist', {name:'审校详情视图'}));
+      expect(tabs.getAllByRole('tab').filter(t=>t.tabIndex===0)).toEqual([tab]);
     }
     const yaml=screen.getByTestId('textarea-distill-yaml');
     expect(yaml).toHaveAttribute('readonly');
@@ -77,6 +78,28 @@ describe('DistillationReviewFlow', () => {
     await user.click(screen.getByTestId('tab-review-evidence'));
     if(evidenceOnly) expect(screen.queryByTestId('btn-save-evidence-revision')).toBeNull();
     expect(writes).toEqual([]);
+  });
+
+  it('syncs status tabs and select in both directions and resets page to 1', async () => {
+    const user = userEvent.setup();
+    const queries: Array<[string | null, string | null]> = [];
+    vi.stubGlobal('fetch', async (url: string) => {
+      const sp = new URL(url, location.origin).searchParams;
+      queries.push([sp.get('status'), sp.get('page')]);
+      return jsonResponse({code:'OK',message:'ok',request_id:'r',data:{items:[],total:40}});
+    });
+    render(<DistillationReviewPanel project={WAREHOUSE_PROJECT} subView="all" />);
+    const select = screen.getByTestId('select-distill-status-filter');
+    await waitFor(() => expect(screen.getByRole('button', { name: '下一页' })).toBeEnabled());
+    await user.click(screen.getByRole('button', { name: '下一页' }));
+    await waitFor(() => expect(queries.at(-1)).toEqual([null, '2']));
+    await user.click(screen.getByRole('tab', {name:'待审校'}));
+    expect(select).toHaveValue('pending_review');
+    await user.selectOptions(select, 'approved');
+    expect(screen.getByRole('tab', {name:'已批准'})).toHaveAttribute('aria-selected', 'true');
+    await user.click(screen.getByRole('tab', {name:'全部提案'}));
+    expect(select).toHaveValue('');
+    expect(queries).toEqual([[null, '1'], [null, '2'], ['pending_review', '1'], ['approved', '1'], [null, '1']]);
   });
 
   it('compares original lines only on demand and requires project disclosure before approving a topic', async () => {

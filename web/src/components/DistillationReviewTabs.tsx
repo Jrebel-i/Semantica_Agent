@@ -1,4 +1,6 @@
 import type { ApiResult } from '../lib/apiClient';
+import { Notice } from './ui/Notice';
+import { StatusBadge } from './ui/StatusBadge';
 import { ReviewJoin } from './JoinEvidence';
 import {
   AlertTriangle,
@@ -203,7 +205,8 @@ export function OverviewTab({
   const gate = detectBlockingGate(detail);
 
   return (
-    <div data-testid="review-tab-panel-overview" className="space-y-3 text-[12px]">
+    <div data-testid="review-tab-panel-overview" className="space-y-4 text-sm leading-relaxed">
+      <h4 className="text-base font-semibold">修订概览</h4>
       {isHistorical && (
         <div
           data-testid="historical-revision-banner"
@@ -228,17 +231,15 @@ export function OverviewTab({
           detail={detail} name={name} proof={proof} refresh={refreshProofs} onDenied={onProofDenied} />
       ))}
       {gate.blocked && !isHistorical && (
-        <div
-          data-testid="overview-blocking-alert"
-          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-amber-900 dark:text-amber-200"
-        >
+        <Notice tone="warning">
+        <div data-testid="overview-blocking-alert" className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-start gap-2">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
             <div>
               <div className="font-semibold">
                 整份修订存在阻塞项（{detail.blocking_count ?? 1} 项），暂不可批准
               </div>
-              <p className="mt-0.5 text-[11px]">{gate.message}</p>
+              <p className="mt-1 text-[13px] text-[var(--sub)]">{gate.message}</p>
             </div>
           </div>
           <button
@@ -250,6 +251,7 @@ export function OverviewTab({
             定位阻塞项
           </button>
         </div>
+        </Notice>
       )}
 
       <div className="grid gap-2.5 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-3 sm:grid-cols-2">
@@ -307,10 +309,12 @@ export function OverviewTab({
                 <div className="font-semibold text-[var(--ink)]">
                   Git 原子提交与构建状态：
                   <span data-testid="commit-status-value" className="ml-1 font-mono">
-                    {detail.commit_status ?? 'not_committed'}
+                    <StatusBadge tone={detail.commit_status === 'committed' ? 'green' : detail.commit_status === 'conflict' ? 'danger' : 'amber'}>
+                      {detail.commit_status ?? 'not_committed'}
+                    </StatusBadge>
                   </span>
                 </div>
-                <p className="mt-0.5 text-[11px] text-[var(--muted)]">
+                <Notice tone={detail.commit_status === 'conflict' || detail.commit_status === 'needs_reconcile' ? 'warning' : 'info'}>
                   {detail.commit_status === 'committed'
                     ? `已提交至 Git。${detail.build_job_id?'已登记构建任务，请核对发布进度。':'构建是否排队尚未确认。'}`
                     : detail.commit_status === 'conflict'
@@ -318,7 +322,7 @@ export function OverviewTab({
                       : detail.commit_status === 'needs_reconcile'
                         ? '检测到 Git 与关系库状态不一致，需核验提交历史与摘要后再补记或重审。'
                         : '已批准并冻结清单，待提交至 Git。'}
-                </p>
+                </Notice>
               </div>
               <div className="flex flex-wrap gap-2">
                 {detail.status === 'approved' &&
@@ -566,16 +570,19 @@ export function FilesDiffTab({
             </div>
           )}
 
-          {!evidenceOnly && <div className="rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-2.5">
-            <div className="mb-1 flex items-center gap-1.5 text-[11px] font-medium text-[var(--muted)]">
-              <FileCode2 className="h-3.5 w-3.5" />
+          {!evidenceOnly && <div className="min-w-0 space-y-3">
+            <h4 className="flex items-center gap-2 text-base font-semibold">
+              <FileCode2 size={17} />
               <span>结构化差异预览 (Unified Diff)</span>
-            </div>
+            </h4>
             <pre
               data-testid="distill-file-diff"
-              className="max-h-40 overflow-auto whitespace-pre-wrap font-mono text-[11px] text-[var(--ink)]"
+              tabIndex={0}
+              className="max-h-[50vh] overflow-auto whitespace-pre-wrap rounded-lg bg-[var(--rail)] py-3 font-mono text-[13px] leading-6"
             >
-              {activeFile.diff_text}
+              {activeFile.diff_text.split(/(?<=\n)/).map((line, i) => (
+                <span key={i} className={`block px-4 ${line.startsWith('+') ? 'bg-[var(--tint)] text-[var(--accent)]' : line.startsWith('-') ? 'bg-[var(--rose)] text-[var(--danger)]' : ''}`}>{line}</span>
+              ))}
             </pre>
           </div>}
         </div>
@@ -639,7 +646,7 @@ export function EvidenceConflictsTab({
   readOnly: boolean;
 }) {
   return (
-    <div data-testid="review-tab-panel-evidence" className="space-y-3 text-[12px]">
+    <div data-testid="review-tab-panel-evidence" className="space-y-4 text-sm leading-relaxed">
       {/* Frozen Evidence Anchors */}
       <div className="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-3">
         <div className="flex items-center gap-1.5 font-semibold">
@@ -785,7 +792,7 @@ export function EvidenceConflictsTab({
           data-testid="distill-pending-items-section"
           className="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-3"
         >
-          <div className="font-semibold">待核验必要项（任一阻塞状态禁止批准）</div>
+          <h4 className="text-base font-semibold">待核验必要项（任一阻塞状态禁止批准）</h4>
           {pendingItems.map((item, idx) => {
             const iid = String(item.item_id ?? `pnd_${idx}`);
             const st = PENDING_STATUS_HINT[String(item.status ?? 'UNRESOLVED')] ?? {
@@ -933,10 +940,10 @@ export function ImpactHistoryTab({
   const fieldPairs = activeView.field_pairs ?? [];
 
   return (
-    <div data-testid="review-tab-panel-impact" className="space-y-3 text-[12px]">
+    <div data-testid="review-tab-panel-impact" className="space-y-4 text-sm leading-relaxed">
       {reverseDeps.length > 0 && (
         <div data-testid="distill-reverse-deps" className="space-y-1.5">
-          <div className="font-semibold">反向引用影响清单 ({reverseDeps.length} 项)</div>
+          <h4 className="text-base font-semibold">反向引用影响清单 ({reverseDeps.length} 项)</h4>
           <div className="overflow-x-auto rounded-lg border border-[var(--line)] bg-[var(--sheet)]">
             <table className="w-full text-left text-[12px]">
               <thead className="border-b border-[var(--line)] text-[var(--muted)]">

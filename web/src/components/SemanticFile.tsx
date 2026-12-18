@@ -1,3 +1,5 @@
+import { ArrowRight, ChevronRight } from 'lucide-react';
+import { StatusBadge } from './ui/StatusBadge';
 import { useState } from 'react';
 import type { ZoneCEntityDetail, ZoneCFileDetail } from '../lib/semanticsApi';
 import { TopicPreview } from './KnowledgeTopics';
@@ -132,37 +134,40 @@ export function SemanticFile(props: Props) {
   const valid = file.validation?.valid && !!doc;
   const groups = valid ? sections(doc) : [];
   const selected = groups.flatMap((group) => group.rows).find((row) => row.key === entry);
+  const relationships = records(selected?.value.relationships);
   const mismatch = entity && (entity.file_path !== file.file_path || entity.commit_sha !== file.commit_sha);
   return (
     <article className="min-w-0 space-y-4 text-sm leading-relaxed [overflow-wrap:anywhere]">
-      <header className="space-y-1">
-        <h3 className="text-[21px] font-semibold">{title(file)}</h3>
-        <code>{file.file_path}</code>
-        <p className="text-xs text-[var(--muted)]">
-          当前文件提交 commit_sha · {file.commit_sha} · template_version {file.template_version}
+      <header className="space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h3 className="text-[21px] font-semibold">{title(file)}</h3>
+          <div className="wb-segment text-[13px]">
+            {valid && (
+              <button className="wb-segment-btn aria-pressed:font-semibold" aria-pressed={!source} onClick={() => setSource(false)}>
+                {entry ? '条目摘录' : markdown ? '阅读专题' : '结构视图'}
+              </button>
+            )}
+            <button className="wb-segment-btn aria-pressed:font-semibold" aria-pressed={source || !valid} onClick={() => setSource(true)}>
+              完整文件源码
+            </button>
+          </div>
+        </div>
+        <code className="text-[13px] text-[var(--sub)]">{file.file_path}</code>
+        <p className="overflow-x-auto whitespace-nowrap text-xs text-[var(--muted)]" tabIndex={0}>
+          当前文件提交 commit_sha · {file.commit_sha} · template_version {file.template_version} · SHA-256 · {file.content_sha256}
         </p>
-        <p className="text-xs text-[var(--muted)]">SHA-256 · {file.content_sha256}</p>
-        {valid && <p>{String(doc.description ?? '')}</p>}
       </header>
-      <div className="flex flex-wrap gap-2">
-        {valid && (
-          <button className={action} aria-pressed={!source} onClick={() => setSource(false)}>
-            {entry ? '条目摘录' : markdown ? '阅读专题' : '结构视图'}
-          </button>
-        )}
-        <button className={action} aria-pressed={source || !valid} onClick={() => setSource(true)}>
-          完整文件源码
-        </button>
+      <div className="flex flex-wrap items-center justify-end gap-1">
         {valid && !mismatch && entity?.entity_kind === 'scenario' && entry.startsWith('scenario:') && (
-          <button className={action} disabled={archived} onClick={editScenario}>
+          <button className="wb-btn" disabled={archived} onClick={editScenario}>
             编辑场景
           </button>
         )}
-        <button className={action} onClick={() => downloadText(file.file_path, file.yaml_content)}>
+        <button className="wb-btn" onClick={() => downloadText(file.file_path, file.yaml_content)}>
           下载当前文件源码
         </button>
         <button
-          className={action}
+          className="wb-btn wb-btn-border"
           data-testid="btn-edit-selected-entity"
           disabled={archived || !!mismatch}
           onClick={edit}
@@ -170,6 +175,7 @@ export function SemanticFile(props: Props) {
           编辑完整文件草稿
         </button>
       </div>
+      {valid && !!doc.description && <p className="leading-[1.85] text-[var(--sub)]">{String(doc.description)}</p>}
       {!valid && (
         <div role="alert">
           校验失败，已保留完整原文。
@@ -195,17 +201,29 @@ export function SemanticFile(props: Props) {
               </h4>
               {selected?.owner && <p>所属作用域 · {selected.owner}</p>}
               {entity && <EntityLinks {...props} entity={entity} />}
-              {records(selected?.value.relationships).map((rel) => (
-                <details key={String(rel.name)}>
-                  <summary className="cursor-pointer">
-                    关系 · {String(rel.name)} → {String(records(rel.roles)[0]?.concept)}
-                  </summary>
-                  <pre className={code}>{JSON.stringify(rel, null, 2)}</pre>
-                </details>
+              {relationships.map((rel) => (
+                <div key={String(rel.name)} className="space-y-2 rounded-lg bg-[var(--tint2)] px-4 py-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <strong>{String(rel.name)}</strong>
+                    <ArrowRight size={16} className="text-[var(--muted)]" />
+                    {records(rel.roles).map((role, i) => (
+                      <span key={i} className="rounded-md border border-[var(--line)] bg-[var(--sheet)] px-2 py-1">
+                        {String(role.concept)}{role.name ? ` · ${role.name}` : ''}
+                      </span>
+                    ))}
+                    {(rel.multiplicity || rel.cardinality) ? (
+                      <StatusBadge tone="green">{String(rel.multiplicity ?? rel.cardinality)}</StatusBadge>
+                    ) : null}
+                  </div>
+                  {!!rel.description && <p className="text-[var(--sub)]">{String(rel.description)}</p>}
+                </div>
               ))}
-              <pre className={code}>
-                {entity?.yaml_content ?? (selected ? JSON.stringify(selected.value, null, 2) : '未找到条目')}
-              </pre>
+              <details open={!relationships.length && !!entity?.yaml_content}>
+                <summary className="cursor-pointer py-2 font-medium text-[var(--accent)]">查看条目原文</summary>
+                <pre className={code}>
+                  {entity?.yaml_content ?? (selected ? JSON.stringify(selected.value, null, 2) : '未找到条目')}
+                </pre>
+              </details>
             </>
           )}
         </>
@@ -237,22 +255,18 @@ export function SemanticFile(props: Props) {
               )
             );
           })}
-          {groups.map((group) => (
-            <section key={group.label} className="divide-y divide-[var(--line)]">
-              <h4 className="pb-2 font-semibold">
-                {group.label} · {group.rows.length}
-              </h4>
-              {group.rows.map(({ key, title, owner, value, ref }) => (
-                <button
-                  key={key}
-                  data-location={key}
-                  onClick={() => open(key)}
-                  className="block w-full space-y-1 py-3 text-left hover:bg-[var(--hover)]"
-                >
-                  <span className={link}>{title}</span> {owner && <span>· {owner}</span>}
-                  <code className="block text-xs text-[var(--muted)]">{ref}</code>
-                  <span className="block">
-                    {[
+          <div>
+            {groups.map((group, groupIndex) => (
+              <details key={group.label} className="fileGroup" open={groupIndex === 0}>
+                <summary>
+                  <ChevronRight size={16} />
+                  <strong>{group.label}</strong>
+                  <StatusBadge tone="neutral">{group.rows.length}</StatusBadge>
+                </summary>
+                <div className="mb-3 min-[721px]:ml-4">
+                  {group.rows.map(({ key, title, owner, value, ref }) => {
+                    const count = records(value.relationships).length;
+                    const hint = [
                       value.description,
                       value.business_formula,
                       value.pending_reason,
@@ -260,20 +274,26 @@ export function SemanticFile(props: Props) {
                       value.source,
                       value.role_alias,
                       value.filter_predicate,
-                      records(value.relationships).length
-                        ? `${records(value.relationships).length} 条关系`
-                        : '',
+                      count ? `${count} 条关系` : '',
                       Array.isArray(value.fields) && typeof value.fields[0] === 'string'
                         ? value.fields.join(', ')
                         : '',
-                    ]
-                      .filter(Boolean)
-                      .join(' · ')}
-                  </span>
-                </button>
-              ))}
-            </section>
-          ))}
+                    ].filter(Boolean).join(' · ');
+                    return (
+                      <button key={key} data-location={key} onClick={() => open(key)} className="docEntry">
+                        <span className="min-w-0 flex-1">
+                          <strong>{title}</strong> {owner && <span>· {owner}</span>}
+                          {ref && <code className="block text-xs text-[var(--muted)]">{ref}</code>}
+                          {hint && <span className="block text-[13px] text-[var(--sub)]">{hint}</span>}
+                        </span>
+                        <ChevronRight size={15} className="shrink-0 text-[var(--muted)]" />
+                      </button>
+                    );
+                  })}
+                </div>
+              </details>
+            ))}
+          </div>
         </>
       )}
     </article>

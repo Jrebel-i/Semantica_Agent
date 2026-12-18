@@ -146,7 +146,25 @@ it('starts a mapping draft in its owning folder and guards local dismissal', asy
   expect(screen.getByLabelText(path)).toHaveValue('保留草稿');
 });
 
-it('reads one selected file, restores filtered page, focus and scroll after item drill-down', async () => {
+it('opens only the first desktop file and respects returning to the list', async () => {
+  vi.stubGlobal('innerWidth', 721);
+  const paths: (string | null)[] = [];
+  vi.stubGlobal('fetch', async (url: string) => {
+    const path = new URL(url, location.origin).searchParams.get('path');
+    paths.push(path);
+    return ok({ items: { items: [airFile, { file_path: 'ontology/shop.ontology.yaml' }] }, selected_file: path ? airFile : null });
+  });
+  render(panel());
+  expect(await screen.findByText('结构视图')).toHaveAttribute('aria-pressed', 'true');
+  expect(screen.getByTestId('zone-c-file-' + air.path)).toHaveAttribute('aria-pressed', 'true');
+  expect(paths).toEqual([null, air.path]);
+  await userEvent.click(screen.getByText('返回文件列表'));
+  expect(await screen.findByTestId('zone-c-file-' + air.path)).toHaveAttribute('aria-pressed', 'false');
+  expect(paths).toEqual([null, air.path, null]);
+});
+
+it('on mobile reads one selected file, restores filtered page, focus and scroll after item drill-down', async () => {
+  vi.stubGlobal('innerWidth', 720);
   const user = userEvent.setup();
   const requests: URL[] = [];
   const ref = 'concept:air__order_code';
@@ -271,8 +289,9 @@ it.each(['ontology', 'semantic_models'] as const)(
         },
       });
     });
-    render(panel());
-    await user.click(screen.getByRole('tab', { name: '映射模型' }));
+    render(<MemoryRouter initialEntries={['/?tab=mappings']}>
+      <ZoneCSemanticsPanel project={project} />
+    </MemoryRouter>);
     await user.click(await screen.findByTestId('zone-c-file-' + mapping.path));
     const trigger = folder === 'ontology' ? /本体 · air →/ : /语义模型 · air_order →/;
     const button = await screen.findByRole('button', { name: trigger });
@@ -640,6 +659,14 @@ it('previews a standalone topic without activating links or parsing YAML', async
   });
   expect(container.querySelector('img,script,iframe')).toBeNull();
   expect(screen.getByText('<script>alert()</script>')).toBeVisible();
+  fireEvent.change(input, { target: { value: '## 范围\n### 例外\n- `订单`\n- 支付\n> <img src="//outside">' } });
+  expect(screen.getByRole('heading', { level: 2, name: '范围' })).toBeVisible();
+  expect(screen.getByRole('heading', { level: 3, name: '例外' })).toBeVisible();
+  const article = screen.getByLabelText('专题预览');
+  expect(article.querySelectorAll('ul > li')).toHaveLength(2);
+  expect(article.querySelector('code')).toHaveTextContent('订单');
+  expect(article.querySelector('blockquote')).toHaveTextContent('<img src="//outside">');
+  expect(article.querySelector('img')).toBeNull();
   fireEvent.change(input, { target: { value: text } });
   expect(screen.getByRole('heading', { name: '结算流程' })).toBeVisible();
   await user.click(screen.getByText('预览校验'));
@@ -1054,4 +1081,41 @@ it('moves an existing topic and attaches a referencing YAML file in one atomic b
     [newPath, 'create'],
     [ontPath, 'update'],
   ]);
+});
+
+it('keeps directory list as return destination after desktop implicit selection and sibling file switches', async () => {
+  const user = userEvent.setup();
+  const secondPath = 'ontology/airport.ontology.yaml';
+  const secondFile = {
+    ...airFile,
+    file_path: secondPath,
+    content_sha256: 'c'.repeat(64),
+    structured_doc: { name: 'airport', display_name: '机场业务本体', concepts: [] },
+  };
+  vi.stubGlobal('fetch', async (url: string) => {
+    const sp = new URL(url, location.origin).searchParams;
+    const requested = sp.get('path');
+    return ok({
+      current_head: 'c1',
+      folders: [],
+      drafts: [],
+      items: {
+        items: [
+          { file_path: air.path, content_sha256: airFile.content_sha256, commit_sha: 'c1' },
+          { file_path: secondPath, content_sha256: secondFile.content_sha256, commit_sha: 'c1' },
+        ],
+        total: 2,
+        total_pages: 1,
+      },
+      selected_file: requested === secondPath ? secondFile : requested === air.path ? airFile : null,
+    });
+  });
+  render(panel());
+  expect(await screen.findByText(air.path)).toBeVisible();
+  await user.click(screen.getByTestId(`zone-c-file-${secondPath}`));
+  expect(await screen.findByText(secondPath)).toBeVisible();
+  const backBtn = screen.getByTestId('btn-zone-c-mobile-back');
+  expect(backBtn).toHaveTextContent('返回文件列表');
+  await user.click(backBtn);
+  expect(await screen.findByText('选择文件查看内容')).toBeVisible();
 });

@@ -1,3 +1,6 @@
+import { PageHeader } from './ui/PageHeader';
+import { StatusBadge } from './ui/StatusBadge';
+import { WorkbenchTabs } from './WorkbenchTabs';
 import { useUnsavedChanges } from './UnsavedChanges';
 import { EvidenceChanges, PublishedRevision } from './EvidenceRelease';
 import {AlignmentReview} from './AlignmentReview';
@@ -12,7 +15,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
-  ShieldCheck,
+  Files,
   XCircle,
 } from 'lucide-react';
 import type { components } from '../api/schema.generated';
@@ -284,17 +287,24 @@ function ProposalReviewPanel({
     setConflictStale(false);
   }, []);
 
+  const queryRef = useRef({ sourceFilter, statusFilter, layer, page, search });
+  queryRef.current = { sourceFilter, statusFilter, layer, page, search };
+
   const loadQueue = useCallback(
     async (preferProposalId?: string | null) => {
       if (fixedId) return;
       const { generation, signal } = queueGuardRef.current.next();
+      const activeQuery = queryRef.current;
       setListLoading(true);
       setListError(null);
       const res = await listDistillationItems(
         project.project_id,
         {
-          source: sourceFilter || undefined,
-          status: statusFilter || undefined,layer,page,keyword:search,
+          source: activeQuery.sourceFilter || undefined,
+          status: activeQuery.statusFilter || undefined,
+          layer: activeQuery.layer,
+          page: activeQuery.page,
+          keyword: activeQuery.search,
         },
         signal,
       );
@@ -311,7 +321,7 @@ function ProposalReviewPanel({
       const nextItems = (res.data.items ?? []).filter(row=>row.project_id===project.project_id);
       const count=res.data.total ?? nextItems.length;
       setTotal(count);
-      if(page>1 && !nextItems.length && count<=(page-1)*20){
+      if(activeQuery.page>1 && !nextItems.length && count<=(activeQuery.page-1)*20){
         setPage(Math.max(1,Math.ceil(count/20)));
         return;
       }
@@ -729,53 +739,40 @@ function ProposalReviewPanel({
   const hasTopic = activeView?.files.some(f=>f.layer==='knowledge');
   const topicRows = (activeView?.impact_summary?.topic_evidence ?? []) as TopicRow[];
 
-  return (
-    <section
-      data-testid="distillation-review-panel"
-      className="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-5"
-    >
-      {!fixedId && <>
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <div className="flex items-center gap-2">
-            <ShieldCheck className="h-4 w-4 text-[var(--accent)]" />
-            <h2 className="text-[16px] font-semibold">
-              知识沉淀与手工变更审校队列 · {project.project_id}
-            </h2>
-          </div>
-          <p className="mt-1 text-[12px] text-[var(--muted)]">
-            每份修订分别保存文件、基准和证据。请先解决阻塞项，再批准并提交。构建发布后才生效。
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
+  const pendingCount = listLoading || listError ? 0 : items.filter(item => item.status === 'pending_review').length;
+  function filterStatus(status: string) {
+    setPage(1);
+    setStatusFilter(status);
+    setMobileShowDetail(false);
+  }
+  const header = (
+    <PageHeader title="知识审校"
+      badge={pendingCount > 0 && <StatusBadge tone="amber">{total > items.length ? '本页 ' : ''}{pendingCount} 条待审校</StatusBadge>}
+      actions={<>
+          <button type="button" data-testid="btn-refresh-distill-queue"
+            onClick={() => void loadQueue(selectedId)} className="wb-btn wb-btn-border">
+            <RefreshCw size={16} />
+            <span>刷新</span>
+          </button>
           <button
             type="button"
             disabled={project.status!=='active' || (!canAlign && project.type==='knowledge_only')}
             data-testid="btn-open-new-proposal"
             onClick={() => setCreateOpen(true)}
-            className="inline-flex items-center gap-1.5 rounded-[9px] bg-[var(--primary)] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)]"
+            className="wb-btn wb-btn-primary disabled:opacity-50"
           >
             <Plus className="h-3.5 w-3.5" />
             <span>新建审校提案</span>
           </button>
-          <button
-            type="button"
-            data-testid="btn-refresh-distill-queue"
-            onClick={() => void loadQueue(selectedId)}
-            className="inline-flex items-center gap-1 rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1.5 text-[12px] font-medium hover:bg-[var(--hover)]"
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-            <span>刷新</span>
-          </button>
-        </div>
-      </div>
-
-      <div className="flex flex-wrap items-center gap-2 border-y border-[var(--line)] py-2.5 text-[12px]">
+      </>} />
+  );
+  const workspace = <>
+      {!fixedId && (
+      <div className="flex flex-wrap items-center gap-3 text-[13px]">
         <label className="flex items-center gap-1.5">
           <span className="text-[var(--muted)]">渠道</span>
           <select
-            disabled={subView==='alignment'}
+            disabled={subView==='alignment' || submitting}
             data-testid="select-distill-source-filter"
             value={sourceFilter}
             onChange={(e) => {setPage(1);setSourceFilter(e.target.value);}}
@@ -791,15 +788,14 @@ function ProposalReviewPanel({
         <label className="flex items-center gap-1.5">
           <span className="text-[var(--muted)]">状态</span>
           <select
+            disabled={submitting}
             data-testid="select-distill-status-filter"
             value={statusFilter}
-            onChange={(e) => {setPage(1);setStatusFilter(e.target.value);}}
+            onChange={(e) => filterStatus(e.target.value)}
             className="rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2 py-1 text-[12px]"
           >
             <option value="">全部状态</option>
-            <option value="pending_review">待审校</option>
-            <option value="approved">已批准</option>
-            <option value="rejected">已驳回</option>
+            {Object.entries(STATUS_LABELS).map(([status,label]) => <option key={status} value={status}>{label}</option>)}
           </select>
         </label>
         <select aria-label="提案层级" className={field} value={layer} onChange={e=>{setPage(1);setLayer(e.target.value);}}>
@@ -814,7 +810,7 @@ function ProposalReviewPanel({
         </form>
       </div>
 
-      </>}
+      )}
       {listError ? (
         <RequestStateView
           state={
@@ -824,9 +820,9 @@ function ProposalReviewPanel({
           }
         />
       ) : (
-        <div className="grid min-w-0 gap-4 [overflow-wrap:anywhere] lg:grid-cols-12">
+        <div className={`grid min-w-0 grid-cols-1 gap-6 [overflow-wrap:anywhere] ${fixedId ? '' : 'min-[721px]:grid-cols-[minmax(290px,34%)_minmax(0,1fr)]'}`}>
           {!fixedId && <div
-            className={`min-w-0 space-y-2 lg:col-span-4 ${mobileShowDetail ? 'hidden lg:block' : 'block'}`}
+            className={`min-w-0 space-y-2 min-[721px]:border-r min-[721px]:border-[var(--line)] min-[721px]:pr-4 ${mobileShowDetail ? 'max-[720px]:hidden' : ''}`}
             data-testid="distill-queue-list"
           >
             <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -859,28 +855,26 @@ function ProposalReviewPanel({
                       setSelection({ projectId: project.project_id, proposalId: item.proposal_id });
                       setMobileShowDetail(true);
                     }}
-                    className={`w-full rounded-xl border p-3 text-left transition-colors ${
-                      active
-                        ? 'border-[var(--accent)] bg-[var(--tint)]'
-                        : 'border-[var(--line)] bg-[var(--paper)] hover:bg-[var(--hover)]'
-                    }`}
+                    aria-pressed={active}
+                    className="w-full rounded-lg p-3 text-left transition-colors hover:bg-[var(--tint2)] aria-pressed:bg-[var(--tint)] aria-pressed:shadow-[inset_3px_0_var(--accent)]"
                   >
                     <div className="flex items-start justify-between gap-2">
-                      <span className="text-[13px] font-semibold text-[var(--ink)]">
+                      <span className="rounded-lg bg-[var(--tint2)] p-2 text-[var(--accent)]"><Files size={17} /></span>
+                      <span className="min-w-0 flex-1 pt-1 text-sm font-bold text-[var(--ink)]">
                         {item.title}
                       </span>
                       <span
                         data-testid={`distill-status-${item.proposal_id}`}
-                        className="shrink-0 rounded-full border border-[var(--line)] bg-[var(--sheet)] px-2 py-0.5 text-[11px] font-medium"
+                        className="shrink-0"
                       >
-                        {STATUS_LABELS[item.status] ?? item.status}
+                        <StatusBadge tone={item.status === 'pending_review' ? 'amber' : item.status === 'approved' ? 'green' : item.status === 'rejected' ? 'danger' : 'neutral'}>
+                          {STATUS_LABELS[item.status] ?? item.status}
+                        </StatusBadge>
                       </span>
                     </div>
-                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--muted)]">
-                      <span className="rounded bg-[var(--rail)] px-1.5 py-0.5 font-mono">
-                        {SOURCE_LABELS[item.source] ?? '未知来源'}
-                      </span>
-                      <span className="font-mono">rev {item.current_revision}</span>
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs text-[var(--muted)]">
+                      <StatusBadge tone="neutral">{SOURCE_LABELS[item.source] ?? '未知来源'}</StatusBadge>
+                      <span className="font-mono">rev {item.current_revision}</span> ·
                       <span>{item.file_count} 文件{selected.has(item.proposal_id) && " · 已选"}</span>
                       {item.commit_status && (
                         <span
@@ -900,9 +894,8 @@ function ProposalReviewPanel({
                       {blockers > 0 && (
                         <span
                           data-testid={`distill-blocking-badge-${item.proposal_id}`}
-                          className="rounded bg-amber-500/20 px-1.5 py-0.5 font-medium text-amber-800 dark:text-amber-200"
                         >
-                          {blockers} 项阻塞
+                          <StatusBadge tone="amber">{blockers} 项阻塞</StatusBadge>
                         </span>
                       )}
                     </div>
@@ -913,7 +906,7 @@ function ProposalReviewPanel({
           </div>}
 
           <div
-            className={fixedId ? 'lg:col-span-12 min-w-0' : `min-w-0 lg:col-span-8 ${mobileShowDetail ? 'block' : 'hidden lg:block'}`}
+            className={`min-w-0 ${fixedId || mobileShowDetail ? '' : 'max-[720px]:hidden'}`}
             data-testid="distill-detail-panel"
           >
             {mobileShowDetail && (
@@ -922,7 +915,7 @@ function ProposalReviewPanel({
                 data-testid="btn-mobile-back-to-list"
                 ref={backButton}
                 onClick={() => {returning.current=true;setMobileShowDetail(false);}}
-                className="mb-2 inline-flex items-center gap-1.5 rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1 text-[12px] font-medium lg:hidden"
+                className="mb-2 inline-flex items-center gap-1.5 rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1 text-[12px] font-medium min-[721px]:hidden"
               >
                 <ArrowLeft className="h-3.5 w-3.5" />
                 <span>返回列表</span>
@@ -977,7 +970,7 @@ function ProposalReviewPanel({
               <div className="space-y-4 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-4">
                 <div className="flex flex-wrap items-start justify-between gap-2 border-b border-[var(--line)] pb-3">
                   <div>
-                    <h3 className="text-[15px] font-semibold">{detail.title}</h3>
+                    <h3 className="text-[21px] font-semibold">{detail.title}</h3>
                     <p className="mt-1 text-[12px] text-[var(--muted)]">
                       ID: <span className="font-mono">{detail.proposal_id}</span> · 渠道：
                       <span>{SOURCE_LABELS[detail.source] ?? '未知来源'}</span> · 修订：
@@ -1061,7 +1054,7 @@ function ProposalReviewPanel({
                 <div
                   role="tablist"
                   aria-label="审校详情视图"
-                  className="flex flex-wrap gap-1.5 border-b border-[var(--line)] pb-2.5 text-[12px]"
+                  className="flex gap-5 overflow-x-auto border-b border-[var(--line)] text-sm"
                 >
                   {(
                     [
@@ -1095,11 +1088,7 @@ function ProposalReviewPanel({
                       aria-selected={activeTab === key}
                       data-testid={`tab-review-${key}`}
                       onClick={() => setActiveTab(key)}
-                      className={`rounded-lg border px-3 py-1 font-medium transition-colors ${
-                        activeTab === key
-                          ? 'border-[var(--accent)] bg-[var(--tint)] text-[var(--accent)]'
-                          : 'border-[var(--line)] bg-[var(--sheet)] text-[var(--muted)] hover:bg-[var(--hover)]'
-                      }`}
+                      className="shrink-0 border-b-2 border-transparent px-1 py-3 text-[var(--muted)] aria-selected:border-[var(--accent)] aria-selected:font-semibold aria-selected:text-[var(--accent)]"
                     >
                       {label}
                     </button>
@@ -1274,6 +1263,15 @@ function ProposalReviewPanel({
         </div>
       )}
 
+    </>;
+  return (
+    <section data-testid="distillation-review-panel" className="min-w-0 space-y-4">
+      {fixedId ? workspace : <>
+        {header}
+        <WorkbenchTabs label="提案状态" tabs={{ '': '全部提案', ...STATUS_LABELS }} active={statusFilter} disabled={submitting} select={filterStatus}>
+          {workspace}
+        </WorkbenchTabs>
+      </>}
       <AccessibleModal
         open={createOpen}
         title="新建手工或 B 区对齐审校提案"

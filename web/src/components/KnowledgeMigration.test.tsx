@@ -14,6 +14,24 @@ function reply(data:unknown,status=200){
 }
 const button=(name:string)=>screen.getByRole('button',{name});
 
+it('shows tasks and model policy inline only with migration permission',async()=>{
+  const user=userEvent.setup();
+  const requests:string[]=[];
+  vi.stubGlobal('fetch',async(url:string)=>{
+    requests.push(url);
+    return reply(url.includes('zone-a/tree')?{...page,project_id:'kb',folders:[],status_counts:{all:0}}:page);
+  });
+  const app=render(<ZoneADocumentsPanel project={project} canMigrate/>);
+  await user.click(screen.getByRole('tab',{name:'迁移任务'}));
+  expect(await screen.findByText('暂无迁移任务。')).toBeVisible();
+  expect(screen.getByText(/当前推理与核对模型由平台统一配置/)).toBeVisible();
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(requests.some(url=>url.includes('platform-sk'))).toBe(false);
+  app.rerender(<ZoneADocumentsPanel project={project}/>);
+  expect(screen.queryByRole('tab',{name:'迁移任务'})).toBeNull();
+  expect(screen.queryByText('暂无迁移任务。')).toBeNull();
+});
+
 it('只有平台管理员可以保留凭据修改双模型，改后保留文档并重新预览，历史保持未知',async()=>{
   const user=userEvent.setup();
   const config={default_distill_model:'old',default_verify_model:'',version:4,bound:true,base_url:'https://private.invalid',

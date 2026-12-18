@@ -1,5 +1,8 @@
 import { ModelPolicy, ModelRecord } from './MigrationModels';
 import { migrationIssue } from './useMigration';
+import { PageHeader } from './ui/PageHeader';
+import { StatusBadge } from './ui/StatusBadge';
+import { WorkbenchTabs } from './WorkbenchTabs';
 import { KnowledgeMigration } from './KnowledgeMigration';
 import {
   ArrowLeft,
@@ -13,7 +16,7 @@ import {
   Search,
   Upload,
 } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { RequestGenerationGuard } from '../lib/apiClient';
 import {
   confirmZoneAImport,
@@ -127,6 +130,14 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
 
   // Narrow-screen reading mode & scroll restoration
   const [mobileReading, setMobileReading] = useState(false);
+  const returnedToList = useRef(false);
+  const [documentTab, setDocumentTab] = useState('library');
+  const migrationAllowed = canMigrate && project.status === 'active';
+  const migrationVisible = migrationAllowed && documentTab === 'migration';
+  const dirtyModels = useRef(false);
+  const pendingKeys = useRef(new Map<string, string>());
+  const migrationProps = { platformAdmin, documentPaths, projectId, documents: selectedDocIds,
+    folder: selectedFolder, onAccessLost: revoke, onUnauthorized, pendingKeys: pendingKeys.current };
   const listContainerRef = useRef<HTMLDivElement | null>(null);
   const savedScrollTopRef = useRef(0);
 
@@ -194,6 +205,10 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
       }
       if (res.ok && res.data && Array.isArray(res.data.folders) && res.data.project_id === projectId) {
         setTreeData(res.data);
+        const firstId = res.data.items?.[0]?.doc_id;
+        if (firstId && !returnedToList.current && (typeof window === 'undefined' || window.innerWidth > 720)) {
+          setActiveDocId(current => current ?? firstId);
+        }
         if (searchInput.trim()) {
           const hitExpanded = collectMatchingFolderPaths(res.data.folders);
           setExpandedFolders((prev) => ({ ...prev, ...hitExpanded }));
@@ -378,7 +393,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
   const uncertain = Boolean(task?.outstanding_call_id);
 
   useEffect(() => {
-    if (!task || staged || restaging || task.stale_ignored ||
+    if (migrationVisible || !task || staged || restaging || task.stale_ignored ||
         (!taskActionPending && task.status !== 'pending' && task.status !== 'migrating')) return;
     const guard = new RequestGenerationGuard();
     let timer: number;
@@ -418,7 +433,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
       window.clearTimeout(timer);
       guard.abort();
     };
-  }, [task, staged, restaging, taskActionPending, projectId, loadDocDetail, selectedSectionId, onUnauthorized, revoke]);
+  }, [migrationVisible, task, staged, restaging, taskActionPending, projectId, loadDocDetail, selectedSectionId, onUnauthorized, revoke]);
 
   const handleMigration = async (operation: 'run' | 'confirm') => {
     if (!docDetail || !task || isArchived || taskActionPending) return;
@@ -484,14 +499,16 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
   };
 
   const handleMobileBackToList = () => {
+    returnedToList.current = true;
     setMobileReading(false);
-    requestAnimationFrame(() => {
-      if (listContainerRef.current) {
-        opener.current?.focus({preventScroll:true});
-        listContainerRef.current.scrollTop = savedScrollTopRef.current;
-      }
-    });
   };
+
+  useLayoutEffect(() => {
+    if (!mobileReading && returnedToList.current && listContainerRef.current) {
+      opener.current?.focus({preventScroll:true});
+      listContainerRef.current.scrollTop = savedScrollTopRef.current;
+    }
+  }, [mobileReading]);
 
   const handleCreateFolderSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -637,27 +654,14 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
   );
 
   const items = treeData?.items ?? [];
+  const sectionStarts = new Set(docDetail?.sections.map(section => section.start_line));
   const totalPages = treeData?.total_pages ?? 0;
 
-  return (
-    <div data-testid="zone-a-documents-panel" className="min-w-0 space-y-4 [overflow-wrap:anywhere]">
-      {/* Top Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-4">
-        <div>
-          <h2 className="text-[16px] font-semibold">
-            A 区业务文档与版本化原文 · {project.name}（
-            <span className="font-mono">{project.project_id}</span>）
-          </h2>
-          <p className="mt-0.5 text-[12px] text-[var(--muted)]">
-            支持 Markdown / PDF / Word 批量导入、多级目录树浏览、敏感字段拒收与不可变历史版本阅读。
-          </p>
-        </div>
-
+  const toolbar = (
+    <PageHeader title="业务文档" subtitle={`${project.name} · 原文、版本与迁移记录`} actions={
+        !migrationVisible && (
         <div className="flex flex-wrap items-center gap-2">
-          {canMigrate && project.status === 'active' && (
-            <KnowledgeMigration platformAdmin={platformAdmin} documentPaths={documentPaths} projectId={projectId} documents={selectedDocIds} folder={selectedFolder}
-              onAccessLost={revoke} onUnauthorized={onUnauthorized} />
-          )}
+          {migrationAllowed && <KnowledgeMigration {...migrationProps} />}
           <button
             type="button"
             disabled={isArchived}
@@ -667,7 +671,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
               setFolderModalError(null);
               setFolderModalOpen(true);
             }}
-            className="inline-flex items-center gap-1.5 rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-[13px] font-medium hover:bg-[var(--hover)] disabled:opacity-50"
+            className="wb-btn wb-btn-border disabled:opacity-50"
           >
             <FolderPlus className="h-3.5 w-3.5" />
             <span>新建目录</span>
@@ -684,23 +688,24 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
               setUploadResult(null);
               setUploadModalOpen(true);
             }}
-            className="inline-flex items-center gap-1.5 rounded-[9px] bg-[var(--primary)] px-3.5 py-1.5 text-[13px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-50"
+            className="wb-btn wb-btn-primary disabled:opacity-50"
           >
             <Upload className="h-3.5 w-3.5" />
             <span>上传文档</span>
           </button>
         </div>
-      </div>
-
-      {/* Main Split Workspace */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+        )
+    } />
+  );
+  const library = (
+      <div className="grid min-w-0 grid-cols-1 gap-6 min-[721px]:grid-cols-[minmax(280px,35%)_minmax(0,1fr)]">
         {/* Left/Center Index Pane (hidden on narrow viewport when reading a doc) */}
         <div
-          className={`min-w-0 space-y-3 lg:col-span-5 ${mobileReading ? 'hidden lg:block' : 'block'}`}
+          className={`min-w-0 space-y-4 min-[721px]:border-r min-[721px]:border-[var(--line)] min-[721px]:pr-5 ${mobileReading ? 'max-[720px]:hidden' : ''}`}
           data-testid="zone-a-index-pane"
         >
           {/* Search & 5-state Filters */}
-          <div className="space-y-2.5 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-4">
+          <div className="space-y-3 border-b border-[var(--line)] pb-4">
             <div className="relative">
               <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-[var(--muted)]" />
               <input
@@ -745,7 +750,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
           {/* Multi-level Folder Tree */}
           <div
             data-testid="zone-a-folder-tree"
-            className="rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-3"
+            className="border-b border-[var(--line)] pb-3"
           >
             <button
               type="button"
@@ -779,7 +784,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
           <div
             ref={listContainerRef}
             data-testid="zone-a-doc-list-scroll"
-            className="max-h-[420px] space-y-2 overflow-y-auto rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-3"
+            className="max-h-[55vh] space-y-2 overflow-y-auto"
           >
             {selectedDocIds.length > 0 && (
               <div
@@ -870,7 +875,9 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
                               data-testid={`badge-status-${item.doc_id}`}
                               className="rounded bg-[var(--rail)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--muted)]"
                             >
-                              v{item.latest_version_number} · {statusLabel(item.migration_status)}
+                              <StatusBadge tone={item.migration_status === 'synced' ? 'green' : item.migration_status === 'failed' ? 'danger' : 'neutral'}>
+                                v{item.latest_version_number} · {statusLabel(item.migration_status)}
+                              </StatusBadge>
                             </span>
                           </div>
                         </div>
@@ -916,12 +923,12 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
 
         {/* Right Versioned Reader Pane */}
         <div
-          className={`min-w-0 lg:col-span-7 ${mobileReading ? 'block' : 'hidden lg:block'}`}
+          className={`min-w-0 ${mobileReading ? '' : 'max-[720px]:hidden'}`}
           data-testid="zone-a-doc-reader"
         >
-          <div className="rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-5">
+          <div className="min-w-0">
             {mobileReading && (
-              <div className="mb-3 border-b border-[var(--line)] pb-2.5 lg:hidden">
+              <div className="mb-3 border-b border-[var(--line)] pb-2.5 min-[721px]:hidden">
                 <button
                   type="button"
                   autoFocus
@@ -962,7 +969,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
                       <FileText className="h-4 w-4 shrink-0 text-[var(--accent)]" />
-                      <h3 className="truncate text-[16px] font-semibold">{docDetail.title}</h3>
+                      <h3 className="text-[21px] font-semibold">{docDetail.title}</h3>
                     </div>
                     <p className="mt-1 break-all font-mono text-[12px] text-[var(--muted)]">
                       {docDetail.folder_path || '根目录'} / {docDetail.filename} · 摘要{' '}
@@ -1032,7 +1039,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex min-w-0 flex-wrap items-center gap-2 break-all font-mono text-[11px]">
                       <span data-testid="doc-detail-migration-status">
-                        状态：{migrationLabel ?? statusLabel(docDetail.active_version.migration_status)}
+                        <StatusBadge tone="neutral">状态：{migrationLabel ?? statusLabel(docDetail.active_version.migration_status)}</StatusBadge>
                       </span>
                       {docDetail.is_deprecated && (
                         <span
@@ -1359,7 +1366,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
 
                 {/* Normalized Numbered Lines */}
                 {readerTab === 'original' && (
-                  <div className="max-h-[380px] divide-y divide-[var(--line)] overflow-y-auto rounded-xl border border-[var(--line)] bg-[var(--paper)]">
+                  <article className="max-h-[65vh] max-w-[800px] overflow-y-auto text-[15px] leading-[1.85]">
                     {docDetail.lines.map((ln) => {
                       const activeRange = jumpRange ?? docDetail.highlighted_range;
                       const hl =
@@ -1372,28 +1379,41 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
                           ref={ln.line_no === activeRange?.start_line ? firstHighlightedLine : null}
                           data-testid={`doc-line-${ln.line_no}`}
                           data-highlighted={hl ? 'true' : 'false'}
-                          className={`flex items-start gap-3 px-3 py-1.5 text-[13px] ${
+                          className={`flex items-start gap-3 rounded-lg px-2 py-1.5 ${
                             hl ? 'bg-[var(--tint)]' : ''
                           }`}
                         >
-                        <span className="w-16 shrink-0 font-mono text-[11px] text-[var(--muted)]">
+                        <span className="w-14 shrink-0 pt-1 font-mono text-[11px] text-[var(--muted)]">
                           L{ln.line_no}
                           {ln.page_number ? ` · P${ln.page_number}` : ''}
                           {ln.paragraph_index ? ` · ¶${ln.paragraph_index}` : ''}
                         </span>
-                        <span className="min-w-0 flex-1 whitespace-pre-wrap break-words">
+                        <span className={`min-w-0 flex-1 whitespace-pre-wrap break-words ${sectionStarts.has(ln.line_no) ? 'text-[17px] font-semibold' : ''}`}>
                           <SourceLine text={ln.text} range={hl ? jumpRange : null} />
                         </span>
                       </div>
                     );
                   })}
-                  </div>
+                  </article>
                 )}
               </div>
             ) : null}
           </div>
         </div>
       </div>
+  );
+  return (
+    <div data-testid="zone-a-documents-panel" className="min-w-0 space-y-4 [overflow-wrap:anywhere]">
+      {toolbar}
+      {migrationAllowed ? (
+        <WorkbenchTabs label="业务文档" tabs={{ library: '文档库', migration: '迁移任务' }} active={documentTab}
+          select={next => {
+            if (next !== documentTab && dirtyModels.current && !window.confirm('平台模型修改尚未保存，确认放弃修改并关闭？')) return;
+            setDocumentTab(next);
+          }}>
+          {migrationVisible ? <KnowledgeMigration {...migrationProps} inline={{dirty: dirtyModels}} /> : library}
+        </WorkbenchTabs>
+      ) : library}
 
       {/* Create Folder Modal */}
       <AccessibleModal

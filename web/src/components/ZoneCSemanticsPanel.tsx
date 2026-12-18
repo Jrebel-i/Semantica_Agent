@@ -1,4 +1,5 @@
-import { ArrowLeft, BookOpen, Ellipsis, Plus } from 'lucide-react';
+import { ArrowLeft, BookOpen, ChevronRight, Ellipsis, FileCode2, FileText, Plus } from 'lucide-react';
+import { PageHeader } from './ui/PageHeader';
 import { useId, useLayoutEffect, useRef, useState } from 'react';
 import { ScenarioEditor } from './ScenarioEditor';
 import { useSearchParams } from 'react-router-dom';
@@ -49,7 +50,7 @@ function ProjectSemantics({ project, initialSubView, onUnauthorized }: Props) {
   const [params, setParams] = useSearchParams();
   const route = params.toString();
   const lastRoute = useRef(route);
-  const [history, setHistory] = useState<History>(() => ({
+  const [history, setHistory] = useState<History & { implicit?: boolean }>(() => ({
     current: initialView(params, knowledgeOnly, initialSubView),
     stack: [],
   }));
@@ -144,7 +145,10 @@ function ProjectSemantics({ project, initialSubView, onUnauthorized }: Props) {
   function goBack() {
     if (previous) navigate(back(history));
     else if (entry && !ledger && file) filter({ path: file.file_path, page });
-    else switchTab(tab);
+    else if (detail && !ledger) {
+      const offsets = scrollers(index.current).map(node => node.scrollTop);
+      navigate({ current: { ...view, path: '', entry: '' }, stack: [], restore: { focus: view.path, offsets } });
+    } else switchTab(tab);
   }
   const restore = history.restore;
   useLayoutEffect(() => {
@@ -157,12 +161,14 @@ function ProjectSemantics({ project, initialSubView, onUnauthorized }: Props) {
       const trigger = Array.from(pane.querySelectorAll<HTMLElement>('button')).find(
         (el) => el.dataset.location === restore.focus || el.textContent === restore.focus,
       );
+      const group = trigger?.closest('details');
+      if (group) group.open = true;
       (trigger ?? pane).focus({ preventScroll: true });
-    } else if (detail && pane) {
+    } else if (detail && pane && !history.implicit) {
       pane.scrollTop = 0;
       pane.focus();
     }
-  }, [tab, detail, ledger, loading, error, restore, entry, view.path]);
+  }, [tab, detail, ledger, loading, error, restore, entry, view.path, history.implicit]);
   const backButton = (
     <button
       className={action + ' inline-flex items-center gap-1'}
@@ -207,6 +213,17 @@ function ProjectSemantics({ project, initialSubView, onUnauthorized }: Props) {
         filename(f.file_path)?.toLowerCase().includes(view.filter.trim().toLowerCase()),
       );
   const denied = files.denied || entities.denied;
+  const firstPath = directory?.[0]?.file_path;
+  // Keep implicit selection local. Restored lists and cross-model lookups own their navigation.
+  useLayoutEffect(() => {
+    if (typeof window !== 'undefined' && window.innerWidth <= 720) return;
+    if (tab === 'contract' || tab === 'scenarios' || repository || ledger || detail || previous || restore ||
+        loading || error || denied || !firstPath) return;
+    setHistory(current => current === history
+      ? { current: { ...view, path: firstPath }, stack: [], implicit: true }
+      : current);
+  }, [tab, repository, ledger, detail, previous, restore, loading, error, denied, firstPath, history, view]);
+  const FileIcon = tab === 'knowledge' ? FileText : FileCode2;
 
   return (
     <div
@@ -214,14 +231,13 @@ function ProjectSemantics({ project, initialSubView, onUnauthorized }: Props) {
       data-testid="zone-c-semantics-panel"
       className="min-w-0 space-y-4 text-sm [overflow-wrap:anywhere]"
     >
-      <header className="flex flex-wrap items-center justify-between gap-2">
-        <h2 className="text-2xl font-semibold">语义资产</h2>
+      <PageHeader title="语义资产" actions={
         <div className="flex flex-wrap items-center gap-2">
           {tab !== 'contract' && tab !== 'scenarios' && !ledger && !denied && (
             <button
               disabled={archived}
               data-testid="btn-open-zone-c-editor"
-              className="inline-flex items-center gap-1 rounded-lg bg-[var(--primary)] px-3 py-2 font-medium text-white disabled:opacity-50"
+              className="wb-btn wb-btn-primary order-last disabled:opacity-50"
               onClick={() => setEditor('new')}
             >
               <Plus size={16} />
@@ -273,7 +289,7 @@ function ProjectSemantics({ project, initialSubView, onUnauthorized }: Props) {
             )}
           </div>
         </div>
-      </header>
+      } />
       {published && !knowledgeOnly && !denied && (
         <PublishedModels projectId={projectId} onUnauthorized={onUnauthorized} />
       )}
@@ -395,7 +411,7 @@ function ProjectSemantics({ project, initialSubView, onUnauthorized }: Props) {
                 tabIndex={-1}
                 data-testid="zone-c-index-pane"
                 className={
-                  'max-h-[70vh] min-w-0 space-y-3 overflow-y-auto pr-2 ' +
+                  'max-h-[70vh] min-w-0 space-y-3 overflow-y-auto min-[721px]:border-r min-[721px]:border-[var(--line)] min-[721px]:pr-5 ' +
                   (detail ? 'max-[720px]:hidden' : '')
                 }
               >
@@ -469,14 +485,32 @@ function ProjectSemantics({ project, initialSubView, onUnauthorized }: Props) {
                       data-location={f.file_path}
                       data-testid={'zone-c-file-' + f.file_path}
                       aria-pressed={f.file_path === view.path}
-                      onClick={() => visit({ path: f.file_path, entry: '' }, f.file_path)}
-                      className="block w-full rounded-lg px-3 py-3 text-left hover:bg-[var(--hover)] aria-pressed:bg-[var(--tint)] aria-pressed:font-semibold"
+                      title={f.file_path}
+                      onClick={() => {
+                        if (f.file_path === view.path && !entry) {
+                          content.current?.focus();
+                          return;
+                        }
+                        const siblingFromList = (!history.stack.length && (history.implicit || (view.path && !entry))) ||
+                          (history.stack.length === 1 && !previous?.path && !previous?.entry && !previous?.repository && previous?.tab === tab);
+                        if (siblingFromList) {
+                          const base: History = { current: { ...view, path: '', entry: '' }, stack: [] };
+                          navigate(descend(base, { ...view, path: f.file_path, entry: '' }, f.file_path, scrollers(index.current).map(n => n.scrollTop)));
+                        } else {
+                          visit({ path: f.file_path, entry: '' }, f.file_path);
+                        }
+                      }}
+                      className="flex w-full items-center gap-3 rounded-lg px-3 py-3 text-left hover:bg-[var(--tint2)] aria-pressed:bg-[var(--tint)] aria-pressed:font-semibold aria-pressed:text-[var(--accent)]"
                     >
-                      {names[f.content_sha256] && names[f.content_sha256] !== filename(f.file_path) && (
-                        <span className="block">{names[f.content_sha256]}</span>
-                      )}
-                      <code>{filename(f.file_path)}</code>
-                      <small className="block text-[var(--muted)]">{f.file_path}</small>
+                      <FileIcon size={19} className="shrink-0" />
+                      <span className="min-w-0 flex-1">
+                        {names[f.content_sha256] && names[f.content_sha256] !== filename(f.file_path) && (
+                          <strong className="block">{names[f.content_sha256]}</strong>
+                        )}
+                        <code className="text-[13px]">{filename(f.file_path)}</code>
+                        {tab === 'knowledge' && <small className="block text-[var(--muted)]">{f.file_path}</small>}
+                      </span>
+                      <ChevronRight size={15} className="shrink-0 text-[var(--muted)]" />
                     </button>
                   ))}
                 {!error &&
