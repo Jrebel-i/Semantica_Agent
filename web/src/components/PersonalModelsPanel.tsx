@@ -30,8 +30,9 @@ export function PersonalModelsPanel({ models, initialAgent, onBind }: {
   const selected = new Set(runner?.selected_model_ids);
   const saved = runner?.model_ids ?? [...selected];
   const unavailable = saved.length - selected.size;
-  const items = runner?.models.filter(({ model_id }) =>
-    (filter === 'all' || selected.has(model_id)) && model_id.toLowerCase().includes(query.trim().toLowerCase()),
+  const items = runner?.models.filter(({ model_id, vision_supported }) =>
+    (filter === 'all' || (filter === 'vision' ? vision_supported : selected.has(model_id))) &&
+    model_id.toLowerCase().includes(query.trim().toLowerCase()),
   );
 
   return (
@@ -39,7 +40,7 @@ export function PersonalModelsPanel({ models, initialAgent, onBind }: {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-[17px] font-semibold">模型偏好</h2>
-          <p className="mt-1 text-[var(--muted)]">为每个运行器单独勾选问数模型，更改自动保存。</p>
+          <p className="mt-1 text-[var(--muted)]">同步个人目录后按 Agent 筛选兼容模型。勾选自动保存，仅影响个人问数。</p>
         </div>
         {pool?.bound ? (
           <button type="button" className={button} disabled={!!pending} onClick={models.sync}>同步模型</button>
@@ -53,7 +54,7 @@ export function PersonalModelsPanel({ models, initialAgent, onBind }: {
             {pool.runners.map((item) => (
               <button key={item.agent_id} type="button" aria-pressed={item === runner}
                 className={button + ' max-w-full break-all aria-pressed:bg-[var(--tint)] aria-pressed:text-[var(--accent)]'}
-                onClick={() => setAgentId(item.agent_id)}>{item.display_name}</button>
+                onClick={() => { setAgentId(item.agent_id); setFilter('all'); setQuery(''); }}>{item.display_name}</button>
             ))}
           </div>
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -81,12 +82,13 @@ export function PersonalModelsPanel({ models, initialAgent, onBind }: {
             <select aria-label="筛选模型" className={control} value={filter} onChange={(event) => setFilter(event.target.value)}>
               <option value="all">全部模型</option>
               <option value="selected">已选模型</option>
+              <option value="vision">支持图片</option>
             </select>
           </div>
           <div className="divide-y divide-[var(--line)] rounded-xl border border-[var(--line)] bg-[var(--sheet)]">
             {items?.length ? items.map(({ model_id, vision_supported, thinking_levels }) => (
               <label key={model_id} className="flex items-center gap-3 px-4 py-3">
-                <input type="checkbox" aria-label={model_id} checked={selected.has(model_id)} disabled={!!pending}
+                <input type="checkbox" aria-label={model_id} value={model_id} checked={selected.has(model_id)} disabled={!!pending}
                   className="accent-[var(--primary)]" onChange={(event) => {
                     const ids = event.target.checked ? [...saved, model_id] : saved.filter((id) => id !== model_id);
                     void save(runner.agent_id, ids);

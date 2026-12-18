@@ -1,25 +1,11 @@
-import {
-  ArrowLeft,
-  ChevronRight,
-  Database,
-  KeyRound,
-  LockKeyhole,
-  MessagesSquare,
-  Moon,
-  ShieldCheck,
-  Sun,
-} from 'lucide-react';
+import { ArrowLeft, Moon, Sun } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { RequestGenerationGuard } from '../lib/apiClient';
 import type { SessionData } from '../lib/authApi';
 import {
-  bindPersonalDtbDevKey,
-  bindPersonalLiteLlmSk,
-  fetchPersonalCredentials,
-  unbindPersonalDtbDevKey,
-  unbindPersonalLiteLlmSk,
-  type PersonalCredentialsData,
+  bindPersonalDtbDevKey, bindPersonalLiteLlmSk, fetchPersonalCredentials,
+  unbindPersonalDtbDevKey, unbindPersonalLiteLlmSk, type PersonalCredentialsData,
 } from '../lib/credentialsApi';
 import type { ProjectItem } from '../lib/projectsApi';
 import { buildWorkbenchPath } from '../lib/routes';
@@ -29,21 +15,18 @@ import { PersonalMcpSaPanel } from './PersonalMcpSaPanel';
 import { PersonalModelsPanel } from './PersonalModelsPanel';
 import type { PersonalModels } from './usePersonalModels';
 import { PersonalSkillsPanel } from './PersonalSkillsPanel';
-import { RequestStateView } from './RequestStateView';
 import { useTheme } from './ThemeProvider';
+import { usePageDirty, useUnsavedChanges } from './UnsavedChanges';
 
-type SettingsSectionId = 'account' | 'models' | 'skills' | 'env_vars' | 'mcp_sa';
-type CredKind = 'litellm' | 'dtb';
+const tabs = [
+  ['account', '账户与外观'], ['credentials', '个人凭据'], ['models', '模型偏好'],
+  ['skills', '个人技能'], ['env_vars', '环境变量'], ['mcp_sa', '本地接入'],
+] as const;
+type Section = typeof tabs[number][0];
+const control = 'max-w-full rounded-lg border border-[var(--line)] bg-[var(--sheet)] px-3 py-2 text-sm hover:bg-[var(--tint)] disabled:opacity-50';
+const primary = 'rounded-lg bg-[var(--primary)] px-4 py-2 text-sm font-medium text-white disabled:opacity-50';
 
-const SETTINGS_NAV_ITEMS: ReadonlyArray<{ id: SettingsSectionId; label: string }> = [
-  { id: 'account', label: '账号与凭据' },
-  { id: 'models', label: '模型偏好' },
-  { id: 'skills', label: '个人技能' },
-  { id: 'env_vars', label: '环境变量' },
-  { id: 'mcp_sa', label: '本地接入' },
-];
-
-interface PersonalSettingsPanelProps {
+interface Props {
   models: PersonalModels;
   session: SessionData | null;
   projectId: string | null;
@@ -53,661 +36,208 @@ interface PersonalSettingsPanelProps {
   onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
 }
 
-export function PersonalSettingsPanel({
-  models,
-  session,
-  projectId,
-  activeProject,
-  onRefreshSession,
-  onLogout,
-  onUnauthorized,
-}: PersonalSettingsPanelProps) {
+export function PersonalSettingsPanel(props: Props) {
+  const { session, projectId, models, onUnauthorized } = props;
   const navigate = useNavigate();
-  const { theme, setTheme } = useTheme();
-  const initialAgent = useLocation().state?.modelAgent;
-  const [section, setSection] = useState<SettingsSectionId>(
-    typeof initialAgent === 'string' ? 'models' : 'account',
+  const { state } = useLocation();
+  const initialAgent = state?.modelAgent;
+  const [section, setSection] = useState<Section>(
+    typeof initialAgent === 'string' ? 'models' : state?.skills ? 'skills' : 'account',
   );
-
-  const [credData, setCredData] = useState<PersonalCredentialsData | null>(null);
-  const [loadingCreds, setLoadingCreds] = useState(true);
-  const [credLoadError, setCredLoadError] = useState<{
-    code: string;
-    message: string;
-    requestId: string | null;
-    isForbidden: boolean;
-  } | null>(null);
-  const [actionBanner, setActionBanner] = useState<{ kind: 'ok' | 'error'; text: string } | null>(
-    null,
-  );
-
-  const [modalKind, setModalKind] = useState<CredKind | null>(null);
-  const [secretInput, setSecretInput] = useState('');
-  const [baseUrlInput, setBaseUrlInput] = useState('');
-  const [modalError, setModalError] = useState<string | null>(null);
-  const [submitting, setSubmitting] = useState(false);
-  const [unbindConfirmKind, setUnbindConfirmKind] = useState<CredKind | null>(null);
-
-  const guardRef = useRef(new RequestGenerationGuard());
-
-  const loadPersonalCredentials = useCallback(async () => {
-    const { generation, signal } = guardRef.current.next();
-    setLoadingCreds(true);
-    setCredLoadError(null);
-    const res = await fetchPersonalCredentials(signal);
-    if (!guardRef.current.isCurrent(generation) || res.aborted) {
-      return;
-    }
-    setLoadingCreds(false);
-    if (res.kind === 'unauthorized') {
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-      return;
-    }
-    if (res.ok && res.data && typeof res.data.litellm_sk_bound === 'boolean') {
-      setCredData(res.data);
-      return;
-    }
-    if (!res.ok) {
-      setCredLoadError({
-        code: res.code,
-        message: res.message,
-        requestId: res.requestId,
-        isForbidden: res.kind === 'forbidden',
-      });
-    }
-  }, [onUnauthorized]);
-
-  useEffect(() => {
-    void loadPersonalCredentials();
-  }, [loadPersonalCredentials]);
-
-  const effectiveLlmBound =
-    credData?.litellm_sk_bound ?? Boolean(session?.credential_status?.litellm_sk_bound);
-  const effectiveLlmMasked =
-    credData?.litellm_sk_masked ?? session?.credential_status?.litellm_sk_masked ?? null;
-  const effectiveLlmBaseUrl =
-    credData?.litellm_base_url ??
-    session?.credential_status?.litellm_base_url ??
-    credData?.approved_litellm_base_urls?.[0] ??
-    'https://litellm-gateway.internal.corp/v1';
-
-  const effectiveDtbBound =
-    credData?.dtb_dev_key_bound ?? Boolean(session?.credential_status?.dtb_dev_key_bound);
-  const effectiveDtbMasked =
-    credData?.dtb_dev_key_masked ?? session?.credential_status?.dtb_dev_key_masked ?? null;
-
-  const approvedGateways =
-    credData?.approved_litellm_base_urls && credData.approved_litellm_base_urls.length > 0
-      ? credData.approved_litellm_base_urls
-      : [effectiveLlmBaseUrl];
-
-  const handleReturnWorkbench = () => {
+  const pageDirty = usePageDirty();
+  function switchSection(next: Section) {
+    if (section === next) return;
+    if (pageDirty() && !window.confirm('切换栏目将放弃未保存的更改，继续吗？')) return;
+    setSection(next);
+    document.getElementById(`settings-${next}`)?.focus();
+  }
+  function returnToAsk() {
     navigate(buildWorkbenchPath({ projectId, view: 'ask' }));
-  };
-
-  const openManageModal = (kind: CredKind) => {
-    setModalKind(kind);
-    // Security rule: never echo or pre-fill an existing secret on replace.
-    setSecretInput('');
-    setBaseUrlInput(effectiveLlmBaseUrl);
-    setModalError(null);
-  };
-
-  const handleSaveCredential = async (event: FormEvent) => {
-    event.preventDefault();
-    if (!modalKind) {
-      return;
-    }
-    if (!secretInput.trim()) {
-      setModalError('请输入新的凭据值，或点击取消保留当前配置。');
-      return;
-    }
-    setSubmitting(true);
-    setModalError(null);
-    const res =
-      modalKind === 'litellm'
-        ? await bindPersonalLiteLlmSk({
-            base_url: baseUrlInput,
-            api_key: secretInput,
-          })
-        : await bindPersonalDtbDevKey({ dev_key: secretInput });
-    setSubmitting(false);
-
-    if (res.kind === 'unauthorized') {
-      setModalKind(null);
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-      return;
-    }
-    if (!res.ok) {
-      setModalError(
-        `${res.code}: ${res.message}${res.requestId ? ` (request_id: ${res.requestId})` : ''}`,
-      );
-      return;
-    }
-
-    // A replacement can have the same masked suffix and gateway as the old key.
-    if (modalKind === 'litellm') void models.reload();
-    const kindLabel = modalKind === 'litellm' ? '对话模型 LiteLLM SK' : '数仓取数 DTB Dev Key';
-    setSecretInput('');
-    setModalKind(null);
-    setActionBanner({
-      kind: 'ok',
-      text: `${kindLabel}已更新并加密保存（${res.data?.masked_key ?? '••••'}）。`,
-    });
-    await Promise.all([loadPersonalCredentials(), Promise.resolve(onRefreshSession?.())]);
-  };
-
-  const handleConfirmUnbind = async () => {
-    if (!unbindConfirmKind) {
-      return;
-    }
-    setSubmitting(true);
-    const res =
-      unbindConfirmKind === 'litellm'
-        ? await unbindPersonalLiteLlmSk()
-        : await unbindPersonalDtbDevKey();
-    setSubmitting(false);
-
-    if (res.kind === 'unauthorized') {
-      setUnbindConfirmKind(null);
-      setModalKind(null);
-      onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
-      return;
-    }
-    if (!res.ok) {
-      setActionBanner({
-        kind: 'error',
-        text: `${res.code}: ${res.message}${res.requestId ? ` (request_id: ${res.requestId})` : ''}`,
-      });
-      setUnbindConfirmKind(null);
-      return;
-    }
-
-    if (unbindConfirmKind === 'litellm') void models.reload();
-    const kindLabel =
-      unbindConfirmKind === 'litellm' ? '对话模型 LiteLLM SK' : '数仓取数 DTB Dev Key';
-    setUnbindConfirmKind(null);
-    setModalKind(null);
-    setActionBanner({
-      kind: 'ok',
-      text: `已解绑${kindLabel}，问数工作台能力状态已同步更新。`,
-    });
-    await Promise.all([loadPersonalCredentials(), Promise.resolve(onRefreshSession?.())]);
-  };
-
-  const isKnowledgeOnly = activeProject?.type === 'knowledge_only';
-  const initialChar = (
-    session?.user.display_name ||
-    session?.user.username ||
-    'S'
-  )[0].toUpperCase();
-
-  return (
-    <div data-testid="personal-settings-panel" className="mx-auto max-w-4xl space-y-5">
-      {/* Mobile settings header with return to workbench & section selector */}
-      <div
-        data-testid="settings-mobile-bar"
-        className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] pb-3 lg:hidden"
-      >
-        <button
-          type="button"
-          data-testid="btn-settings-return-workbench"
-          onClick={handleReturnWorkbench}
-          className="inline-flex items-center gap-1.5 rounded-[9px] border border-[var(--line)] bg-[var(--sheet)] px-3 py-1.5 text-[13px] font-medium hover:bg-[var(--hover)]"
-        >
-          <ArrowLeft className="h-3.5 w-3.5" />
-          <span>返回工作台</span>
-        </button>
-
-        <select
-          aria-label="切换设置页面"
-          data-testid="settings-mobile-select"
-          value={section}
-          onChange={(e) => setSection(e.target.value as SettingsSectionId)}
-          className="max-w-[65%] rounded-[9px] border border-[var(--line)] bg-[var(--sheet)] px-3 py-1.5 text-[13px] text-[var(--ink)]"
-        >
-          {SETTINGS_NAV_ITEMS.map((item) => (
-            <option key={item.id} value={item.id}>
-              {item.label}
-            </option>
-          ))}
-        </select>
-      </div>
-
-      {/* Desktop sub-page navigation & return action */}
-      <div className="hidden items-center justify-between gap-3 border-b border-[var(--line)] pb-2 lg:flex">
-        <div role="tablist" aria-label="个人设置栏目" className="flex items-center gap-4">
-          {SETTINGS_NAV_ITEMS.map((item) => {
-            const active = section === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                data-testid={`settings-tab-${item.id}`}
-                onClick={() => setSection(item.id)}
-                className={`border-b-2 px-1 pb-2 text-[14px] transition-colors ${
-                  active
-                    ? 'border-[var(--accent)] font-semibold text-[var(--accent)]'
-                    : 'border-transparent text-[var(--muted)] hover:text-[var(--ink)]'
-                }`}
-              >
-                {item.label}
-              </button>
-            );
-          })}
-        </div>
-
-        <button
-          type="button"
-          data-testid="btn-settings-return-desktop"
-          onClick={handleReturnWorkbench}
-          className="inline-flex items-center gap-1.5 rounded-[9px] border border-[var(--line)] bg-[var(--sheet)] px-3 py-1.5 text-[13px] font-medium hover:bg-[var(--hover)]"
-        >
-          <ArrowLeft className="h-3.5 w-3.5" />
-          <span>返回工作台</span>
-        </button>
-      </div>
-
-      {actionBanner && (
-        <div
-          data-testid="settings-action-banner"
-          role={actionBanner.kind === 'error' ? 'alert' : 'status'}
-          className={`rounded-xl border px-3.5 py-2.5 text-[13px] ${
-            actionBanner.kind === 'error'
-              ? 'border-red-500/30 bg-red-500/10 text-red-900 dark:text-red-200'
-              : 'border-[var(--accent)]/40 bg-[var(--tint)] text-[var(--ink)]'
-          }`}
-        >
-          {actionBanner.text}
-        </div>
-      )}
-
-      {section === 'skills' ? (
-        <PersonalSkillsPanel onUnauthorized={onUnauthorized} />
-      ) : section === 'env_vars' ? (
-        <PersonalEnvVarsPanel onUnauthorized={onUnauthorized} />
-      ) : section === 'mcp_sa' ? (
-        <PersonalMcpSaPanel
-          session={session}
-          projectId={projectId}
-          onUnauthorized={onUnauthorized}
-        />
-      ) : section === 'models' ? (
-        <PersonalModelsPanel models={models} initialAgent={initialAgent} onBind={() => setSection('account')} />
-      ) : (
-        <div className="space-y-6">
-          {/* Identity Card matching #settings .prefProfile */}
-          {session && (
-            <section
-              data-testid="settings-identity-card"
-              className="flex flex-wrap items-center justify-between gap-4 rounded-2xl bg-[var(--tint2)] p-5"
-            >
-              <div className="flex min-w-0 items-center gap-4">
-                <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-[#315e47] text-[20px] font-semibold text-[#fffdf6]">
-                  {initialChar}
-                </span>
-                <div className="min-w-0">
-                  <h2 className="truncate text-[18px] font-semibold text-[var(--ink)]">
-                    {session.user.display_name || session.user.username}
-                  </h2>
-                  <p className="mt-0.5 truncate text-[13px] text-[var(--muted)]">
-                    @{session.user.username} · {session.user.role_name}（
-                    <span className="font-mono">{session.user.role_id}</span>）
-                  </p>
-                </div>
-              </div>
-
-              <div className="flex flex-col items-end gap-1.5 text-[13px]">
-                <span className="inline-flex items-center gap-1.5 text-[var(--ink)]">
-                  <ShieldCheck className="h-4 w-4 text-[var(--accent)]" />
-                  <span>
-                    {session.user.auth_method === 'password' ? '本地账号登录' : '钉钉登录'}
-                  </span>
-                </span>
-                {onLogout && (
-                  <button
-                    type="button"
-                    onClick={onLogout}
-                    className="text-[12px] text-[var(--muted)] underline hover:text-[var(--ink)]"
-                  >
-                    退出当前会话
-                  </button>
-                )}
-              </div>
-            </section>
-          )}
-
-          {/* Personal Credentials Box */}
-          <section data-testid="settings-credentials-section" className="space-y-3">
-            <h2 className="text-[17px] font-semibold">个人凭据</h2>
-
-            {loadingCreds && !credData ? (
-              <RequestStateView state={{ kind: 'loading', label: '正在核对凭据绑定状态…' }} />
-            ) : credLoadError ? (
-              <RequestStateView
-                state={{
-                  kind: credLoadError.isForbidden ? 'forbidden' : 'error',
-                  code: credLoadError.code,
-                  message: credLoadError.message,
-                  requestId: credLoadError.requestId,
-                  onRetry: () => void loadPersonalCredentials(),
-                }}
-              />
-            ) : (
-              <div className="divide-y divide-[var(--line)] rounded-2xl border border-[var(--line)] bg-[var(--sheet)]">
-                {/* LiteLLM SK Row */}
-                <div
-                  data-testid="cred-row-litellm"
-                  className="flex flex-wrap items-center gap-3 px-5 py-4"
-                >
-                  <MessagesSquare className="hidden h-4 w-4 shrink-0 text-[var(--muted)] sm:block" />
-                  <div className="min-w-[200px] flex-1">
-                    <h3 className="text-[15px] font-semibold">对话模型 (LiteLLM SK)</h3>
-                    <p className="mt-0.5 text-[13px] text-[var(--muted)]">
-                      用于在线问答和同步个人可用模型。
-                      {effectiveLlmBound && effectiveLlmMasked && (
-                        <span className="ml-2 font-mono text-[12px]" data-testid="masked-litellm-sk">
-                          {effectiveLlmMasked}
-                        </span>
-                      )}
-                    </p>
-                  </div>
-                  <span
-                    data-testid="status-litellm-sk"
-                    className={`rounded-full px-2.5 py-0.5 text-[12px] font-medium ${
-                      effectiveLlmBound
-                        ? 'bg-[var(--tint)] text-[var(--accent)]'
-                        : 'bg-[var(--rail)] text-[var(--muted)]'
-                    }`}
-                  >
-                    {effectiveLlmBound ? '已绑定' : '未绑定'}
-                  </span>
-                  <button
-                    type="button"
-                    data-testid="btn-manage-litellm-sk"
-                    onClick={() => openManageModal('litellm')}
-                    className={`inline-flex items-center gap-1 rounded-[9px] px-3 py-1.5 text-[13px] font-medium ${
-                      effectiveLlmBound
-                        ? 'border border-[var(--line)] bg-[var(--paper)] hover:bg-[var(--hover)]'
-                        : 'bg-[var(--primary)] text-white hover:bg-[var(--primary-hover)]'
-                    }`}
-                  >
-                    <span>{effectiveLlmBound ? '管理' : '绑定'}</span>
-                    <ChevronRight className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-
-                {/* DTB Dev Key Row */}
-                <div
-                  data-testid="cred-row-dtb"
-                  className="flex flex-wrap items-center gap-3 px-5 py-4"
-                >
-                  <Database className="hidden h-4 w-4 shrink-0 text-[var(--muted)] sm:block" />
-                  <div className="min-w-[200px] flex-1">
-                    <h3 className="text-[15px] font-semibold">数仓取数 (DTB Dev Key)</h3>
-                    <p className="mt-0.5 text-[13px] text-[var(--muted)]">
-                      {isKnowledgeOnly
-                        ? '当前为纯知识项目，无需取数凭据。'
-                        : '使用本人的 DTB 权限取样和执行只读查询。'}
-                      {effectiveDtbBound && effectiveDtbMasked && (
-                        <span className="ml-2 font-mono text-[12px]" data-testid="masked-dtb-key">
-                          {effectiveDtbMasked}
-                        </span>
-                      )}
-                    </p>
-                  </div>
-                  <span
-                    data-testid="status-dtb-dev-key"
-                    className={`rounded-full px-2.5 py-0.5 text-[12px] font-medium ${
-                      effectiveDtbBound
-                        ? 'bg-[var(--tint)] text-[var(--accent)]'
-                        : 'bg-[var(--rail)] text-[var(--muted)]'
-                    }`}
-                  >
-                    {effectiveDtbBound ? '已绑定' : '未绑定'}
-                  </span>
-                  <button
-                    type="button"
-                    data-testid="btn-manage-dtb-dev-key"
-                    onClick={() => openManageModal('dtb')}
-                    className={`inline-flex items-center gap-1 rounded-[9px] px-3 py-1.5 text-[13px] font-medium ${
-                      effectiveDtbBound
-                        ? 'border border-[var(--line)] bg-[var(--paper)] hover:bg-[var(--hover)]'
-                        : 'bg-[var(--primary)] text-white hover:bg-[var(--primary-hover)]'
-                    }`}
-                  >
-                    <span>{effectiveDtbBound ? '管理' : '绑定'}</span>
-                    <ChevronRight className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              </div>
-            )}
-
-            <p className="flex items-center gap-1.5 text-[12px] text-[var(--muted)]">
-              <LockKeyhole className="h-3.5 w-3.5 shrink-0" />
-              <span>个人凭据只供本人使用，按用途隔离存储，缺失时不回退后台或他人密钥。解绑取数凭据后，仍可生成和校验 SQL。</span>
-            </p>
-          </section>
-
-          {/* Workbench Appearance */}
-          <section data-testid="settings-appearance-section" className="space-y-3">
-            <h2 className="text-[17px] font-semibold">工作台外观</h2>
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] px-5 py-4">
-              <div>
-                <h3 className="text-[15px] font-semibold">显示模式</h3>
-                <p className="mt-0.5 text-[13px] text-[var(--muted)]">
-                  在此浏览器上记住你的选择，切换即时生效。
-                </p>
-              </div>
-              <div
-                className="flex items-center rounded-lg border border-[var(--line)] bg-[var(--rail)] p-0.5 text-[13px]"
-                role="group"
-                aria-label="显示模式"
-              >
-                <button
-                  type="button"
-                  onClick={() => setTheme('light')}
-                  aria-pressed={theme === 'light'}
-                  data-testid="settings-theme-light"
-                  className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 transition-colors ${
-                    theme === 'light'
-                      ? 'bg-[var(--sheet)] font-semibold text-[var(--ink)] shadow-sm'
-                      : 'text-[var(--muted)] hover:text-[var(--ink)]'
-                  }`}
-                >
-                  <Sun className="h-3.5 w-3.5" />
-                  <span>浅色</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setTheme('dark')}
-                  aria-pressed={theme === 'dark'}
-                  data-testid="settings-theme-dark"
-                  className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 transition-colors ${
-                    theme === 'dark'
-                      ? 'bg-[var(--sheet)] font-semibold text-[var(--ink)] shadow-sm'
-                      : 'text-[var(--muted)] hover:text-[var(--ink)]'
-                  }`}
-                >
-                  <Moon className="h-3.5 w-3.5" />
-                  <span>深色</span>
-                </button>
-              </div>
-            </div>
-          </section>
-        </div>
-      )}
-
-      {/* Bind / Replace Modal — NEVER echoes existing plaintext secret */}
-      <AccessibleModal
-        open={modalKind !== null}
-        title={modalKind === 'litellm' ? '对话模型凭据 (LiteLLM SK)' : '数仓取数凭据 (DTB Dev Key)'}
-        description={
-          modalKind === 'litellm'
-            ? '用于个人在线对话与模型列表同步，提交后使用 AES-GCM 加密落库。'
-            : '仅用于本人授权范围内的只读查询与取样，提交后使用 AES-GCM 加密落库。'
-        }
-        onClose={() => {
-          if (!submitting) {
-            setSecretInput('');
-            setModalKind(null);
-          }
-        }}
-      >
-        <form onSubmit={(e) => void handleSaveCredential(e)} className="space-y-3.5">
-          {((modalKind === 'litellm' && effectiveLlmBound) ||
-            (modalKind === 'dtb' && effectiveDtbBound)) && (
-            <div
-              data-testid="modal-bound-masked-state"
-              className="flex items-center justify-between gap-2 rounded-xl bg-[var(--tint2)] px-3 py-2.5 text-[13px]"
-            >
-              <span className="inline-flex items-center gap-2 font-mono">
-                <KeyRound className="h-3.5 w-3.5 text-[var(--accent)]" />
-                <span>{modalKind === 'litellm' ? effectiveLlmMasked : effectiveDtbMasked}</span>
-              </span>
-              <span className="rounded-full bg-[var(--tint)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent)]">
-                已绑定
-              </span>
-            </div>
-          )}
-
-          {modalKind === 'litellm' && (
-            <div>
-              <label htmlFor="cred-litellm-base-url" className="block text-[13px] font-medium">
-                批准的模型网关地址
-              </label>
-              <select
-                id="cred-litellm-base-url"
-                value={baseUrlInput}
-                onChange={(e) => setBaseUrlInput(e.target.value)}
-                className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-2 font-mono text-[12px]"
-              >
-                {approvedGateways.map((gw) => (
-                  <option key={gw} value={gw}>
-                    {gw}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
-
-          <div>
-            <label htmlFor="cred-secret-input" className="block text-[13px] font-medium">
-              {((modalKind === 'litellm' && effectiveLlmBound) ||
-                (modalKind === 'dtb' && effectiveDtbBound))
-                ? '新的密钥值（替换时不回显原值）'
-                : '密钥值'}
-            </label>
-            <input
-              id="cred-secret-input"
-              data-testid="input-credential-secret"
-              type="password"
-              autoComplete="off"
-              value={secretInput}
-              onChange={(e) => setSecretInput(e.target.value)}
-              placeholder="输入个人密钥，提交后仅保留脱敏摘要"
-              className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-2 font-mono text-[13px]"
-            />
-          </div>
-
-          {modalError && (
-            <div
-              role="alert"
-              data-testid="modal-credential-error"
-              className="rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-[12px] text-red-900 dark:text-red-200"
-            >
-              {modalError}
-            </div>
-          )}
-
-          <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
-            {((modalKind === 'litellm' && effectiveLlmBound) ||
-              (modalKind === 'dtb' && effectiveDtbBound)) && (
-              <button
-                type="button"
-                data-testid="btn-open-unbind-confirm"
-                onClick={() => setUnbindConfirmKind(modalKind)}
-                className="mr-auto rounded-[9px] border border-red-500/35 px-3 py-1.5 text-[13px] text-red-700 hover:bg-red-500/10 dark:text-red-300"
-              >
-                解绑凭据
-              </button>
-            )}
-
-            <button
-              type="button"
-              data-testid="btn-cancel-credential-modal"
-              disabled={submitting}
-              onClick={() => {
-                setSecretInput('');
-                setModalKind(null);
-              }}
-              className="rounded-[9px] border border-[var(--line)] px-3 py-1.5 text-[13px] hover:bg-[var(--hover)]"
-            >
-              取消
-            </button>
-            <button
-              type="submit"
-              data-testid="btn-submit-credential-secret"
-              disabled={submitting}
-              className="rounded-[9px] bg-[var(--primary)] px-4 py-1.5 text-[13px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-60"
-            >
-              {submitting
-                ? '提交中…'
-                : (modalKind === 'litellm' && effectiveLlmBound) ||
-                    (modalKind === 'dtb' && effectiveDtbBound)
-                  ? '替换凭据'
-                  : '绑定凭据'}
-            </button>
-          </div>
-        </form>
-      </AccessibleModal>
-
-      {/* Dedicated Unbind Impact Confirmation Modal */}
-      <AccessibleModal
-        open={unbindConfirmKind !== null}
-        title={
-          unbindConfirmKind === 'litellm'
-            ? '确认解绑对话模型凭据？'
-            : '确认解绑数仓取数凭据？'
-        }
-        description={
-          unbindConfirmKind === 'litellm'
-            ? '解绑后，在线问答发送消息和个人模型同步将暂停（返回 412），重新绑定后可恢复使用。'
-            : '解绑后，将无法取样和执行只读 SQL 查询，但仍可正常生成、复制和校验 SQL。'
-        }
-        onClose={() => !submitting && setUnbindConfirmKind(null)}
-      >
-        <div data-testid="unbind-confirm-modal" className="space-y-4">
-          <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-[13px] text-[var(--ink)]">
-            {unbindConfirmKind === 'litellm'
-              ? '影响说明：缺少个人 LiteLLM SK 时不会回退使用平台或其他用户的密钥，在线问数发送按钮将被禁用。'
-              : '影响说明：缺少个人 DTB Dev Key 时不会使用项目 Pull Key 代查业务数据，仅保留 SQL 生成与校验能力。'}
-          </div>
-
-          <div className="flex justify-end gap-2">
-            <button
-              type="button"
-              data-testid="btn-cancel-unbind"
-              disabled={submitting}
-              onClick={() => setUnbindConfirmKind(null)}
-              className="rounded-[9px] border border-[var(--line)] px-3.5 py-1.5 text-[13px] hover:bg-[var(--hover)]"
-            >
-              取消
-            </button>
-            <button
-              type="button"
-              data-testid="btn-confirm-unbind"
-              disabled={submitting}
-              onClick={() => void handleConfirmUnbind()}
-              className="rounded-[9px] bg-red-600 px-4 py-1.5 text-[13px] font-medium text-white hover:bg-red-700 disabled:opacity-60"
-            >
-              {submitting ? '解绑中…' : '确认解绑'}
-            </button>
-          </div>
-        </div>
-      </AccessibleModal>
+  }
+  const back = <><ArrowLeft size={16} />返回问数</>;
+  return <div data-testid="personal-settings-panel" className="mx-auto min-w-0 max-w-4xl space-y-5 text-[var(--ink)] [overflow-wrap:anywhere]">
+    <h1 className="text-[26px] font-semibold">个人设置</h1>
+    <div data-testid="settings-mobile-bar" className="flex items-center justify-between gap-2 min-[721px]:hidden">
+      <button data-testid="btn-settings-return-workbench" onClick={returnToAsk} className={control + ' flex items-center gap-1'}>{back}</button>
+      <select aria-label="切换设置页面" data-testid="settings-mobile-select" className={control}
+        value={section} onChange={e => switchSection(e.target.value as Section)}>
+        {tabs.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+      </select>
     </div>
-  );
+    <div className="flex items-center justify-between gap-3 border-b border-[var(--line)]">
+      <div role="tablist" aria-label="个人设置栏目" className="flex min-w-0 gap-4 overflow-x-auto whitespace-nowrap">
+        {tabs.map(([id, label], index) => <button key={id} id={`settings-${id}`} role="tab"
+          data-testid={`settings-tab-${id}`} aria-controls="personal-section" aria-selected={section === id}
+          tabIndex={section === id ? 0 : -1} onClick={() => switchSection(id)}
+          className="border-b-2 border-transparent px-1 py-3 text-sm text-[var(--muted)] outline-offset-[-3px] aria-selected:border-[var(--accent)] aria-selected:font-semibold aria-selected:text-[var(--accent)]"
+          onKeyDown={event => {
+            const count = tabs.length;
+            const next = { ArrowRight: (index + 1) % count, ArrowLeft: (index + count - 1) % count,
+              Home: 0, End: count - 1 }[event.key];
+            if (next === undefined) return;
+            event.preventDefault();
+            switchSection(tabs[next][0]);
+          }}>{label}</button>)}
+      </div>
+      <button data-testid="btn-settings-return-desktop" onClick={returnToAsk}
+        className="hidden shrink-0 items-center gap-1 text-sm text-[var(--accent)] min-[721px]:flex">{back}</button>
+    </div>
+    <div id="personal-section" role="tabpanel" aria-labelledby={`settings-${section}`} tabIndex={0}>
+      {section === 'account' && session && <Account session={session} onLogout={props.onLogout} />}
+      {section === 'credentials' && <Credentials {...props} />}
+      {section === 'models' && <PersonalModelsPanel models={models} initialAgent={initialAgent} onBind={() => switchSection('credentials')} />}
+      {section === 'skills' && <PersonalSkillsPanel onUnauthorized={onUnauthorized}
+        onImported={state?.skills && projectId ? skillId => navigate(buildWorkbenchPath({projectId, view:'ask'}), {
+          state: {focusSkill: skillId}, replace: true,
+        }) : undefined} />}
+      {section === 'env_vars' && <PersonalEnvVarsPanel onUnauthorized={onUnauthorized} />}
+      {section === 'mcp_sa' && <PersonalMcpSaPanel {...{ session, projectId, onUnauthorized }} />}
+    </div>
+  </div>;
+}
+
+function Account({ session, onLogout }: { session: SessionData; onLogout: Props['onLogout'] }) {
+  const { theme, setTheme } = useTheme();
+  const { user } = session;
+  const name = user.display_name || user.username;
+  return <>
+    <section data-testid="settings-identity-card" className="flex flex-wrap items-center gap-4 border-b border-[var(--line)] py-6">
+      <span className="grid size-14 place-items-center rounded-full bg-[var(--primary)] text-xl text-white">{name?.[0]}</span>
+      <div className="min-w-0 flex-1">
+        <h2 className="text-xl font-semibold">{name}</h2>
+        <p className="text-sm text-[var(--muted)]">@{user.username} · {user.role_name} · {user.auth_method === 'password' ? '本地账号登录' : '钉钉登录'}</p>
+        <p className="mt-1 text-sm text-[var(--muted)]">获准项目 · {session.authorized_projects?.map(p => p.name).join('、') || '暂无'}</p>
+      </div>
+      {onLogout && <button className={control} onClick={onLogout}>退出当前会话</button>}
+    </section>
+    <section data-testid="settings-appearance-section" className="space-y-3 py-6">
+      <h2 className="text-lg font-semibold">工作台外观</h2>
+      <div role="group" aria-label="显示模式" className="flex gap-3">
+        {(['light', 'dark'] as const).map(mode => <button key={mode} onClick={() => setTheme(mode)}
+          className={control + ' flex w-36 items-center gap-2 aria-pressed:border-[var(--accent)] aria-pressed:bg-[var(--tint)] aria-pressed:font-semibold'}
+          aria-pressed={theme === mode} data-testid={`settings-theme-${mode}`}>
+          {mode === 'light' ? <><Sun size={17}/>浅色</> : <><Moon size={17}/>深色</>}
+        </button>)}
+      </div>
+    </section>
+  </>;
+}
+
+const labels = { litellm: '对话模型 (LiteLLM SK)', dtb: '数仓取数 (DTB Dev Key)' };
+type Kind = keyof typeof labels;
+
+function Credentials({ activeProject, models, onRefreshSession, onUnauthorized }: Props) {
+  const [data, setData] = useState<PersonalCredentialsData | null>(null);
+  const [failure, setFailure] = useState('');
+  const [notice, setNotice] = useState('');
+  const [kind, setKind] = useState<Kind | null>(null);
+  const [secret, setSecret] = useState('');
+  const [gateway, setGateway] = useState('');
+  const [confirm, setConfirm] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const guard = useRef(new RequestGenerationGuard());
+  const load = useCallback(async () => {
+    const { signal } = guard.current.next();
+    setFailure('');
+    const result = await fetchPersonalCredentials(signal);
+    if (signal.aborted || result.aborted) return;
+    if (result.kind === 'unauthorized') return onUnauthorized?.(result);
+    if (!result.ok || typeof result.data?.litellm_sk_bound !== 'boolean' || typeof result.data.dtb_dev_key_bound !== 'boolean') {
+      setFailure(`无法读取凭据状态。请求号 ${result.requestId ?? '未知'}`);
+      return;
+    }
+    setData(result.data);
+  }, [onUnauthorized]);
+  useEffect(() => {
+    const current = guard.current;
+    void load();
+    return () => current.abort();
+  }, [load]);
+  const gateways = data?.approved_litellm_base_urls ?? [];
+  const currentUrl = data?.litellm_base_url;
+  const initial = currentUrl ?? gateways[0] ?? '';
+  const bound = { litellm: data?.litellm_sk_bound, dtb: data?.dtb_dev_key_bound };
+  const llm = kind === 'litellm';
+  const dirty = !!kind && (!!secret || (llm && gateway !== initial));
+  useUnsavedChanges(dirty);
+  function requestClose() {
+    if (!busy && (!dirty || window.confirm('放弃未保存的凭据更改？'))) close();
+  }
+  function close() {
+    setConfirm(false);
+    setKind(null);
+    setSecret('');
+    setError('');
+  }
+  async function submit(remove: boolean) {
+    if (!kind || busy) return;
+    if (!remove && !secret.trim()) return setError('请输入新的凭据值。');
+    if (!remove && llm && !gateways.includes(gateway)) return setError('请先选择获批网关。');
+    setBusy(true);
+    setError('');
+    const result = remove
+      ? await (llm ? unbindPersonalLiteLlmSk() : unbindPersonalDtbDevKey())
+      : await (llm ? bindPersonalLiteLlmSk({ base_url: gateway, api_key: secret }) : bindPersonalDtbDevKey({ dev_key: secret }));
+    setBusy(false);
+    setConfirm(false);
+    if (result.aborted) return;
+    if (result.kind === 'unauthorized') return onUnauthorized?.(result);
+    if (!result.ok || result.data?.bound !== !remove) {
+      setError(`操作未确认，请核对凭据后重试。请求号 ${result.requestId ?? '未知'}`);
+      return;
+    }
+    close();
+    setNotice(`${labels[kind]}${remove ? '已解绑' : '已加密保存'}。`);
+    if (llm) void models.reload();
+    await Promise.all([load(), onRefreshSession?.()]);
+  }
+  return <section data-testid="settings-credentials-section" className="space-y-4 text-sm">
+    <h2 className="text-lg font-semibold">个人凭据</h2>
+    <p className="text-[var(--muted)]">个人问数模型凭据仅用于本人问答和模型同步。平台统一配置迁移与核对模型，不使用个人密钥。</p>
+    {notice && <p role="status" data-testid="settings-action-banner" className="rounded-lg bg-[var(--tint)] p-3">{notice}</p>}
+    {failure ? <p role="alert">{failure} <button className={control} onClick={() => void load()}>重试</button></p> :
+      !data ? <p role="status">正在核对凭据绑定状态…</p> : (['litellm', 'dtb'] as const).map(id => {
+        const suffix = id === 'litellm' ? 'litellm-sk' : 'dtb-dev-key';
+        return <div key={id} data-testid={`cred-row-${id}`} className="flex flex-wrap items-center gap-3 border-b border-[var(--line)] py-4">
+          <div className="min-w-40 flex-1">
+            <h3 className="font-semibold">{labels[id]}</h3>
+            <p className="mt-1 text-[var(--muted)]">{id === 'litellm' ? '使用本人获批的模型网关。' : activeProject?.type === 'knowledge_only' ? '当前为纯知识项目，无需取数凭据。' : '仅按本人权限取样和执行只读查询。'}</p>
+          </div>
+          <span data-testid={`status-${suffix}`}>{bound[id] ? '已绑定' : '未绑定'}</span>
+          <button data-testid={`btn-manage-${suffix}`} className={bound[id] ? control : primary}
+            onClick={() => { setKind(id); setGateway(initial); setNotice(''); }}>{bound[id] ? '管理' : '绑定'}</button>
+        </div>;
+      })}
+    <AccessibleModal open={!!kind} title={kind ? labels[kind] : ''}
+      onClose={requestClose}>
+      {kind && <form className="space-y-4" onSubmit={(event: FormEvent) => { event.preventDefault(); void submit(false); }}>
+        {llm && <label className="block">批准的模型网关地址
+          <select className={control + ' mt-1 block w-full'} value={gateway} onChange={e => setGateway(e.target.value)}>
+            {!gateways.includes(initial) && <option value={initial} disabled>{gateways.length ? '原网关不可用，请重新选择' : '暂无获批网关'}</option>}
+            {gateways.map(url => <option key={url} value={url}>{url}{url === currentUrl ? '（当前）' : ''}</option>)}
+          </select>
+        </label>}
+        <label className="block">{bound[kind] ? '新的密钥值（替换后原值失效）' : '密钥值'}
+          <input data-testid="input-credential-secret" data-initial-focus className={control + ' mt-1 block w-full'} type="password"
+            autoComplete="new-password" disabled={busy} value={secret} onChange={e => setSecret(e.target.value)} />
+        </label>
+        {error && <p role="alert">{error}</p>}
+        <div className="flex flex-wrap justify-end gap-2">
+          {bound[kind] && <button type="button" className={control + ' mr-auto'} disabled={busy} data-testid="btn-open-unbind-confirm" onClick={() => setConfirm(true)}>解绑凭据</button>}
+          <button type="button" data-testid="btn-cancel-credential-modal" className={control} disabled={busy} onClick={requestClose}>取消</button>
+          <button className={primary} disabled={busy} data-testid="btn-submit-credential-secret">{bound[kind] ? '替换凭据' : '绑定凭据'}</button>
+        </div>
+      </form>}
+    </AccessibleModal>
+    <AccessibleModal open={confirm} title={llm ? '确认解绑对话模型凭据？' : '确认解绑数仓取数凭据？'} onClose={() => !busy && setConfirm(false)}>
+      <div data-testid="unbind-confirm-modal">
+        <p>{llm ? '解绑后暂停在线问答和模型同步（412），重新绑定后可恢复。' : '解绑后无法取样或执行查询，仍可生成、复制和校验 SQL。'}</p>
+        <div className="mt-4 flex justify-end gap-2">
+          <button className={control} data-initial-focus data-testid="btn-cancel-unbind" disabled={busy} onClick={() => setConfirm(false)}>取消</button>
+          <button className={primary} data-testid="btn-confirm-unbind" disabled={busy} onClick={() => void submit(true)}>确认解绑</button>
+        </div>
+      </div>
+    </AccessibleModal>
+  </section>;
 }

@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { fetchPersonalSkills, type PersonalSkillItem } from '../lib/workspaceApi';
 import { useChatSessions } from './ChatSessions';
-import { Link } from 'react-router-dom';
+import { Link, useLocation } from 'react-router-dom';
 import { buildWorkbenchPath } from '../lib/routes';
 import { ModelFeedback } from './PersonalModelsPanel';
 import { resolvePersonalModel, type PersonalModels } from './usePersonalModels';
@@ -10,7 +10,7 @@ const control = 'min-w-0 max-w-full rounded-lg border border-[var(--line)] bg-[v
 
 export function useAskDraft(models: PersonalModels) {
   const {draft, setDraft, attachments, onUnauthorized, runs} = useChatSessions();
-  const [skills,setSkills] = useState<Pick<PersonalSkillItem,'name'|'skill_id'|'version'>[]>([]);
+  const [skills,setSkills] = useState<(Pick<PersonalSkillItem,'name'|'skill_id'|'version'|'total_size_bytes'> & {binary:boolean})[]>([]);
   const [skillError,setSkillError] = useState(false);
   useEffect(()=>{
     setSkillError(false);
@@ -25,7 +25,9 @@ export function useAskDraft(models: PersonalModels) {
       }
       setSkills(result.data.items
         .filter(row=>row?.enabled===true && typeof row.skill_id==='string' && typeof row.name==='string' && Number.isInteger(row.version))
-        .map(({name,skill_id,version})=>({name,skill_id,version})));
+        .map(({name,skill_id,version,files,total_size_bytes}) => ({
+          name, skill_id, version, total_size_bytes, binary: !!files?.some(file => !file.is_text),
+        })));
     });
     return ()=>controller.abort();
   },[onUnauthorized,runs.skillRevision]);
@@ -33,9 +35,12 @@ export function useAskDraft(models: PersonalModels) {
   const staleSkills = selected.some(s=>!skills.some(row=>row.skill_id===s.skill_id && row.version===s.version));
   const { runners, runner, options, model, levels, staleLevel, level } = resolvePersonalModel(models, draft);
   const blockedImage = attachments.items.some(a=>a.media_type==='image/png') && !model?.vision_supported;
-  const ready = !!model && !staleLevel && !blockedImage && !models.pending;
+  const mounted = skills.filter(skill => selected.some(s => s.skill_id === skill.skill_id));
+  const incompatibleSkills = mounted.some(skill => skill.binary) ||
+    mounted.reduce((sum, skill) => sum + (skill.total_size_bytes ?? 0), 0) > 256 * 1024;
+  const ready = !!model && !staleLevel && !blockedImage && !incompatibleSkills && !models.pending;
 
-  return { skills, selected, staleSkills, skillError, draft, setDraft, runners, runner, options, model, levels, level, staleLevel, ready, blockedImage };
+  return { skills, selected, staleSkills, incompatibleSkills, skillError, draft, setDraft, runners, runner, options, model, levels, level, staleLevel, ready, blockedImage };
 }
 
 export function AskModelControls({ models, composer, projectId, upload }: {
@@ -45,7 +50,20 @@ export function AskModelControls({ models, composer, projectId, upload }: {
   projectId: string | null;
 }) {
   const { skills, selected, staleSkills, skillError, draft, setDraft, runners, runner, options, model, levels, level, staleLevel, blockedImage } = composer;
-  const {attachments} = useChatSessions();
+  const {attachments, pending, runs} = useChatSessions();
+  const {state, key} = useLocation();
+  const imported = useRef<HTMLInputElement>(null);
+  const focused = useRef<string | null>(null);
+  useEffect(() => {
+    const input = imported.current;
+    if (!input || focused.current === key || pending || attachments.busy || runs.busy) return;
+    if (input.closest('fieldset:disabled')) return;
+    const selector = input.closest('details');
+    if (selector) selector.open = true;
+    const target = input.disabled ? input.closest('label') : input;
+    target?.focus();
+    if (target && document.activeElement === target) focused.current = key;
+  }, [key, skills, pending, attachments.busy, runs.busy]);
   return (
     <div className="mt-4 space-y-3 text-[13px]">
       <textarea aria-label="问数草稿" placeholder="输入你的问题" rows={2} value={draft.text}
@@ -105,22 +123,36 @@ export function AskModelControls({ models, composer, projectId, upload }: {
         </p>
       )}
       <p className="text-[var(--muted)]">支持 UTF-8 文本（TXT、CSV、MD）和 PNG（8 位非隔行，最长边 2048 像素）。单件上限 256 KiB，每轮最多 5 件，共 512 KiB。</p>
-      {skills.length>0 && <details className="rounded-lg border border-[var(--line)] p-2">
+      <details className="rounded-lg border border-[var(--line)] p-2">
         <summary className="cursor-pointer">本轮个人技能 · 已选 {selected.length}/5</summary>
         {skills.map(({skill_id,name,version})=>{
-          const checked = selected.some(s=>s.skill_id===skill_id && s.version===version);
-          return <label key={skill_id} className="mt-2 flex items-center gap-2 break-all">
-            <input type="checkbox" checked={checked} disabled={staleSkills || (!checked && selected.length>=5)}
-              onChange={()=>setDraft({...draft,skills:checked?selected.filter(s=>s.skill_id!==skill_id):[...selected,{skill_id,version}]})}/>
-            {name} v{version}
+          const pinned = selected.find(s => s.skill_id === skill_id);
+          const checked = pinned?.version === version;
+          return <label key={skill_id} tabIndex={-1} className="mt-2 flex items-center gap-2 break-all">
+            <input ref={state?.focusSkill === skill_id ? imported : undefined} type="checkbox" checked={checked}
+              disabled={!pinned && (staleSkills || selected.length >= 5)}
+              onChange={() => {
+                const others = selected.filter(s => s.skill_id !== skill_id);
+                setDraft({...draft, skills:checked ? others : [...others,{skill_id,version}]});
+              }}/>
+            {name} v{version}{pinned && !checked && `（当前固定 v${pinned.version}，勾选切换）`}
           </label>;
         })}
-      </details>}
+        <Link className="mt-2 block underline" state={{skills:true}} to={buildWorkbenchPath({projectId,view:'settings'})}>导入个人技能</Link>
+      </details>
       {skillError && <p role="status">无法载入个人技能。</p>}
       {staleSkills && <p role="alert">原选技能已变更或不可用。
         <button className={control} onClick={()=>setDraft({...draft,skills:[]})}>清空技能选择</button>
       </p>}
-      {blockedImage && model && <p role="alert">当前模型不支持图片，请移除图片或更换模型后再发送。</p>}
+      {(staleSkills || skillError || composer.incompatibleSkills || (selected.length > 0 && !model)) && <div className="space-y-2">
+        {composer.incompatibleSkills && <p role="alert">本轮技能需要完整的 UTF-8 文本，合计不超过 256 KiB。请取消勾选或重新导入。</p>}
+        <Link className="underline" state={{skills:true}} to={buildWorkbenchPath({projectId,view:'settings'})}>管理个人技能与版本</Link>
+      </div>}
+      {blockedImage && <div role="alert">当前模型不支持图片，请移除图片或更换模型后再发送。
+        {runner && options.some(option => option.vision_supported) ? <button type="button" className={control}
+          onClick={() => setDraft({...draft, model: options.find(option => option.vision_supported)?.model_id, level: undefined})}>切换到支持图片的模型</button> :
+          <Link className="underline" state={{modelAgent:runner?.agent_id ?? ''}} to={buildWorkbenchPath({projectId,view:'settings'})}>选择支持图片的模型</Link>}
+      </div>}
     </div>
   );
 }

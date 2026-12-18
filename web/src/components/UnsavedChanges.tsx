@@ -17,8 +17,22 @@ export function useUnsavedChanges(dirty: boolean, scope: Scope = 'page') {
   }, [dirty, registry, scope]);
 }
 
+export function usePageDirty() {
+  const registry = useContext(UnsavedChangesContext);
+  return () => registry ? Array.from(registry.values()).includes('page') : false;
+}
+
 export function UnsavedChanges({ children }: { children: ReactNode }) {
   const registry = useRef(new Map<symbol, Scope>());
+  useLayoutEffect(() => {
+    function preventLoss(event: BeforeUnloadEvent) {
+      if (!registry.current.size) return;
+      event.preventDefault();
+      event.returnValue = true;
+    }
+    window.addEventListener('beforeunload', preventLoss);
+    return () => window.removeEventListener('beforeunload', preventLoss);
+  }, []);
   const blocker = useBlocker(({ currentLocation, nextLocation }) => {
     if (nextLocation.pathname === '/login' || nextLocation.pathname === '/login/callback') return false;
     if (nextLocation.pathname === currentLocation.pathname && nextLocation.search === currentLocation.search) return false;

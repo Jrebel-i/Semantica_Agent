@@ -42,7 +42,8 @@ export function CliClarifications({projectId}:{projectId:string}){
       }
     }
     setItems([]);
-    if([401,403,404].includes(result.httpStatus)) setProblem('当前无法访问该澄清。');
+    if(result.httpStatus===410) setProblem('业务澄清已过期，请返回原 MCP 会话重新发起。');
+    else if([401,403,404].includes(result.httpStatus)) setProblem('当前无法访问该澄清。');
     else if(result.httpStatus===409) setProblem('澄清状态已变化，请重新加载。');
     else setProblem('暂时无法确认澄清状态，请重新加载。');
   }
@@ -56,7 +57,7 @@ export function CliClarifications({projectId}:{projectId:string}){
 
   return <>
     <button className={control} onClick={()=>void refresh()}>处理 CLI 澄清</button>
-    <AccessibleModal open={open} title="我的 CLI 澄清" description="仅显示本人在当前项目的请求。确认后请返回 CLI 继续。" onClose={close}>
+    <AccessibleModal open={open} title="CLI 业务澄清" description="仅确认当前项目的业务口径，不授权执行。确认后请返回原 MCP 会话继续。" onClose={close}>
       <div className="space-y-4 [overflow-wrap:anywhere]">
         {busy && <p role="status">正在同步口径…</p>}
         {problem && <><p role="alert">{problem}</p><button className={control} onClick={()=>void refresh()}>重新加载</button></>}

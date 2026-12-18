@@ -1,11 +1,14 @@
 import { AlertTriangle, CheckCircle2, Copy, KeyRound, Plus, ShieldOff, Terminal } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { isValidProjectId } from '../lib/routes';
+import { useUnsavedChanges } from './UnsavedChanges';
 import { RequestGenerationGuard } from '../lib/apiClient';
 import type { SessionData } from '../lib/authApi';
 import {
   createPersonalServiceAccount,
   fetchPersonalServiceAccounts,
   revokePersonalServiceAccount,
+  verifyPersonalServiceAccount,
   type CreateServiceAccountData,
   type ServiceAccountItem,
   type ServiceAccountListData,
@@ -23,9 +26,18 @@ interface PersonalMcpSaPanelProps {
 
 const EXPIRY_DAY_OPTIONS = [30, 90, 180, 365] as const;
 
-function buildFallbackCliTemplate(projId: string): string {
-  const cleaned = projId.trim() || '<PROJECT_ID>';
-  return `claude mcp add --transport http semantica-${cleaned} <YOUR_SEMANTICA_ORIGIN>/mcp/${cleaned} --header "Authorization: Bearer <YOUR_MCP_SA_SECRET>"`;
+function endpoint(project: string) {
+  return `${window.location.origin}/mcp/${encodeURIComponent(project)}`;
+}
+
+function template(project: string) {
+  return JSON.stringify({ mcpServers: { semantica: {
+    type: 'http', url: endpoint(project), headers: { Authorization: 'Bearer ${SEMANTICA_MCP_TOKEN}' },
+  } } }, null, 2);
+}
+
+function active(item: ServiceAccountItem) {
+  return item.status === 'active' && !item.revoked_at_utc && Date.parse(item.expires_at_utc) > Date.now();
 }
 
 async function copyToClipboard(text: string): Promise<boolean> {
@@ -40,7 +52,13 @@ async function copyToClipboard(text: string): Promise<boolean> {
   return false;
 }
 
-export function PersonalMcpSaPanel({
+export function PersonalMcpSaPanel(props: PersonalMcpSaPanelProps) {
+  const {session, projectId} = props;
+  // Neither pending requests nor one-time credentials may cross a login or workspace boundary.
+  return <ServiceAccounts key={JSON.stringify([session?.session_id, session?.user.user_id, projectId])} {...props} />;
+}
+
+function ServiceAccounts({
   session,
   projectId,
   onUnauthorized,
@@ -71,15 +89,46 @@ export function PersonalMcpSaPanel({
   const [selectedScope, setSelectedScope] = useState('knowledge_read');
   const [expiresDays, setExpiresDays] = useState<number>(90);
   const [issueError, setIssueError] = useState<string | null>(null);
+  const [issuing, setIssuing] = useState(false);
+  const issuance = useRef(new RequestGenerationGuard());
   const [submitting, setSubmitting] = useState(false);
 
   // One-time plaintext secret modal state — cleared IMMEDIATELY upon close
-  const [oneTimeSecretData, setOneTimeSecretData] = useState<CreateServiceAccountData | null>(null);
+  const [issuedData, setOneTimeSecretData] = useState<CreateServiceAccountData | null>(null);
 
   // Revoke confirmation modal state
   const [revokeTarget, setRevokeTarget] = useState<ServiceAccountItem | null>(null);
 
+  const [verifyTarget, setVerifyTarget] = useState<ServiceAccountItem | null>(null);
+  const [token, setToken] = useState('');
+  const [copyMessage, setCopyMessage] = useState('');
   const guardRef = useRef(new RequestGenerationGuard());
+  const verification = useRef(new RequestGenerationGuard());
+  useUnsavedChanges(issueOpen || !!token || !!issuedData);
+
+  const closeVerify = useCallback(() => {
+    verification.current.abort();
+    setVerifyTarget(null);
+    setToken('');
+    setSubmitting(false);
+  }, []);
+
+  async function verify(account: ServiceAccountItem, secret: string) {
+    if (!active(account) || !secret.trim() || submitting || !canUse(account)) return;
+    const {signal} = verification.current.next();
+    setSubmitting(true);
+    const result = await verifyPersonalServiceAccount(account, secret.trim(), signal);
+    if (signal.aborted) return;
+    closeVerify();
+    if (result.aborted) return;
+    const receipt = result.data;
+    const valid = result.ok && receipt?.sa_id === account.sa_id && receipt.project_id === account.project_id &&
+      receipt.owner_user_id === session?.user.user_id && receipt.client_id === account.client_id && receipt.scope === account.scope &&
+      Date.parse(receipt.expires_at_utc) > Date.now() && active(account);
+    setBanner(valid ? {kind:'ok', text:`${account.client_id} 已通过项目权限验证。请在客户端连接并调用 tools/list。`}
+      : {kind:'error', text:`验证失败，请核对项目、密钥、权限和有效期。请求号 ${result.requestId ?? '未知'}`});
+    if (!valid) void loadServiceAccounts();
+  }
 
   const loadServiceAccounts = useCallback(async () => {
     const { generation, signal } = guardRef.current.next();
@@ -99,29 +148,66 @@ export function PersonalMcpSaPanel({
     }
     setLoading(false);
     if (res.kind === 'unauthorized') {
+      setData(null);
       onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
       return;
     }
-    if (res.ok && res.data) {
+    if (res.ok && res.data && Array.isArray(res.data.issuable_projects)) {
       setData(res.data);
       return;
     }
-    if (!res.ok) {
-      setLoadError({
-        code: res.code,
-        message: res.message,
-        requestId: res.requestId,
-        isForbidden: res.kind === 'forbidden',
-      });
-    }
+    if (res.kind === 'forbidden' || res.ok) setData(null);
+    setLoadError({
+      code: res.code,
+      message: '无法加载服务账号，请重试。',
+      requestId: res.requestId,
+      isForbidden: res.kind === 'forbidden',
+    });
   }, [onUnauthorized, page, searchInput, statusFilter]);
 
   useEffect(() => {
+    const guard = guardRef.current;
     void loadServiceAccounts();
+    return () => guard.abort();
   }, [loadServiceAccounts]);
 
-  const items = useMemo(() => data?.items ?? [], [data]);
-  const issuableProjects = useMemo(() => data?.issuable_projects ?? [], [data]);
+  useLayoutEffect(() => {
+    const check = verification.current;
+    return () => check.abort();
+  }, []);
+
+  const items = useMemo(() => data?.items?.filter(item => item.owner_user_id === session?.user.user_id) ?? [], [data, session]);
+  const issuableProjects = useMemo(() => (data?.issuable_projects ?? []).flatMap(project => {
+    if (session?.user.status !== 'active' || !session.user.permissions.includes('personal:workspace')) return [];
+    const grant = session.authorized_projects?.find(p => p.project_id === project.project_id);
+    const permissions = grant?.effective_permissions;
+    if (!isValidProjectId(project.project_id) || grant?.status !== 'active' || !Array.isArray(permissions) || !permissions.includes('ask:chat')) return [];
+    const scopes = project.scopes?.filter(scope => Array.isArray(scope.required_permissions) && scope.required_permissions.every(p => permissions.includes(p)) &&
+      (scope.code !== 'knowledge_and_query' || (grant.type === 'warehouse' && project.project_type === 'warehouse')))
+      .map(scope => scope.code === 'knowledge_and_query' && !session.credential_status?.dtb_dev_key_bound
+        ? {...scope, disabled_reason:'请先绑定个人 DTB Dev Key'} : scope);
+    return scopes?.length ? [{ ...project, scopes }] : [];
+  }), [data, session]);
+  const canUse = useCallback((account: ServiceAccountItem) => {
+    const grant = session?.authorized_projects?.find(p => p.project_id === account.project_id);
+    const permissions = grant?.effective_permissions;
+    return account.owner_user_id === session?.user.user_id && Array.isArray(permissions) &&
+      (account.required_permissions ?? []).every(p => permissions.includes(p)) &&
+      issuableProjects.some(project => project.project_id === account.project_id &&
+        project.scopes.some(scope => scope.code === account.scope && !scope.disabled_reason));
+  }, [issuableProjects, session]);
+  const liveAccess = useRef(canUse);
+  const oneTimeSecretData = issuedData && canUse(issuedData.service_account) ? issuedData : null;
+  useLayoutEffect(() => {
+    liveAccess.current = canUse;
+    if (issuedData && !canUse(issuedData.service_account)) {
+      setOneTimeSecretData(null);
+      setCopyMessage('');
+      setBanner(null);
+    }
+    if (verifyTarget && !canUse(verifyTarget)) closeVerify();
+  }, [canUse, issuedData, verifyTarget, closeVerify]);
+
   const total = data?.total ?? 0;
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
 
@@ -150,9 +236,7 @@ export function PersonalMcpSaPanel({
 
   const selectedIssueProject = useMemo(
     () =>
-      issuableProjects.find((proj) => proj.project_id === issueProjectId) ??
-      issuableProjects[0] ??
-      null,
+      issuableProjects.find((proj) => proj.project_id === issueProjectId) ?? null,
     [issueProjectId, issuableProjects],
   );
 
@@ -163,18 +247,31 @@ export function PersonalMcpSaPanel({
 
   const selectedScopeMeta = useMemo(
     () =>
-      selectedIssueScopes.find((scope) => scope.code === selectedScope) ??
-      selectedIssueScopes.find((scope) => !scope.disabled_reason) ??
-      selectedIssueScopes[0] ??
-      null,
+      selectedIssueScopes.find((scope) => scope.code === selectedScope) ?? null,
     [selectedIssueScopes, selectedScope],
   );
 
+  const issueContext = JSON.stringify([issueProjectId, selectedScope,
+    selectedIssueScopes.filter(scope => !scope.disabled_reason).map(scope => scope.code).sort()]);
+  useLayoutEffect(() => {
+    const guard = issuance.current;
+    setIssuing(false);
+    return () => guard.abort();
+  }, [issueContext]);
+  useLayoutEffect(() => {
+    if (issueOpen && (!selectedScopeMeta || selectedScopeMeta.disabled_reason)) {
+      setIssueOpen(false);
+      setNameSuffix('');
+      setBanner({kind:'error', text:'项目或权限范围已变化，请重新核对可签发范围。'});
+    }
+  }, [issueOpen, selectedScopeMeta]);
+
+  function cancelIssue() {
+    if (!issuing && (!nameSuffix || window.confirm('放弃未签发的账号设置？'))) setIssueOpen(false);
+  }
+
   const openIssueModal = () => {
-    const initialProj =
-      (projectId && issuableProjects.find((p) => p.project_id === projectId)) ||
-      issuableProjects[0] ||
-      null;
+    const initialProj = activeTemplateProject;
     setIssueProjectId(initialProj?.project_id ?? '');
     const initialScopes = initialProj?.scopes ?? [];
     const firstEnabled = initialScopes.find((s) => !s.disabled_reason) ?? initialScopes[0];
@@ -202,6 +299,7 @@ export function PersonalMcpSaPanel({
 
   const handleSubmitIssue = async (event: FormEvent) => {
     event.preventDefault();
+    if (issuing || !EXPIRY_DAY_OPTIONS.some(days => days === expiresDays)) return;
     if (!selectedIssueProject) {
       setIssueError('当前没有可签发服务账号的授权项目。');
       return;
@@ -215,34 +313,39 @@ export function PersonalMcpSaPanel({
       setIssueError(selectedScopeMeta?.disabled_reason ?? '请选择有效的权限范围。');
       return;
     }
-    setSubmitting(true);
+    const {generation, signal} = issuance.current.next();
+    setIssuing(true);
     setIssueError(null);
     const res = await createPersonalServiceAccount({
       project_id: selectedIssueProject.project_id,
       name_suffix: trimmedSuffix,
       scope: selectedScopeMeta.code,
       expires_days: expiresDays,
-    });
-    setSubmitting(false);
+    }, signal);
+    if (!issuance.current.isCurrent(generation)) return;
+    setIssuing(false);
+    if (res.aborted) return;
 
     if (res.kind === 'unauthorized') {
       setIssueOpen(false);
       onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
       return;
     }
-    if (!res.ok || !res.data) {
-      setIssueError(
-        `${res.code}: ${res.message}${res.requestId ? ` (request_id: ${res.requestId})` : ''}`,
-      );
+    const issued = res.data?.service_account;
+    if (!res.ok || !res.data?.client_secret || !issued || !active(issued) || !liveAccess.current(issued) ||
+        issued.project_id !== selectedIssueProject.project_id || issued.scope !== selectedScopeMeta.code) {
+      setIssueError(`${res.code === 'SA_NAME_CONFLICT' ? 'SA_NAME_CONFLICT · 账号已存在，请更换后缀。' : '无法确认签发结果，请检查账号列表。'} 请求号 ${res.requestId ?? '未知'}`);
       return;
     }
 
+    setSelectedTemplateProjectId(issued.project_id);
+    setCopyMessage('');
     setIssueOpen(false);
     setOneTimeSecretData(res.data);
     setPage(1);
     setBanner({
       kind: 'ok',
-      text: `已签发服务账号 ${res.data.service_account.client_id}。请在一次性弹窗中保存密钥，关闭后无法找回。`,
+      text: `已签发服务账号 ${res.data.service_account.client_id}。弹窗关闭后无法再次查看密钥。`,
     });
     await loadServiceAccounts();
   };
@@ -260,15 +363,17 @@ export function PersonalMcpSaPanel({
       onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
       return;
     }
-    if (!res.ok) {
+    if (!res.ok || res.data?.sa_id !== revokeTarget.sa_id || res.data.project_id !== revokeTarget.project_id || res.data.status !== 'revoked') {
       setBanner({
         kind: 'error',
-        text: `${res.code}: ${res.message}${res.requestId ? ` (request_id: ${res.requestId})` : ''}`,
+        text: `吊销结果未确认，请刷新。请求号 ${res.requestId ?? '未知'}`,
       });
       setRevokeTarget(null);
       return;
     }
 
+    setData(prev => prev && ({ ...prev, items: prev.items?.map(row =>
+      row.sa_id === revokeTarget.sa_id ? {...row, status:'revoked' as const} : row) }));
     const revokedClientId = revokeTarget.client_id;
     setRevokeTarget(null);
     setBanner({
@@ -284,14 +389,10 @@ export function PersonalMcpSaPanel({
   };
 
   const previewClientId = `sa_${selectedIssueProject?.project_id ?? '<project>'}_${session?.user.username ?? '<user>'}_${nameSuffix.trim() || '<suffix>'}`;
-  const cliCommandTemplate =
-    activeTemplateProject?.cli_command_template ??
-    buildFallbackCliTemplate(projectId ?? 'proj_id');
-  const cliEndpointPath =
-    activeTemplateProject?.mcp_endpoint_path ?? `/mcp/${(projectId ?? '<project_id>').trim()}`;
+  const cliCommandTemplate = activeTemplateProject ? template(activeTemplateProject.project_id) : '';
+  const cliEndpointPath = activeTemplateProject ? endpoint(activeTemplateProject.project_id) : '';
 
-  return (
-    <div data-testid="personal-mcp-sa-panel" className="space-y-6">
+  const accounts = <>
       {/* Header & Action */}
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
@@ -304,7 +405,7 @@ export function PersonalMcpSaPanel({
         <button
           type="button"
           data-testid="btn-open-issue-sa"
-          disabled={issuableProjects.length === 0}
+          disabled={loading || !!loadError || issuableProjects.length === 0}
           onClick={openIssueModal}
           className="inline-flex items-center gap-1.5 rounded-[9px] bg-[var(--primary)] px-3.5 py-2 text-[13px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:cursor-not-allowed disabled:opacity-50"
         >
@@ -383,14 +484,15 @@ export function PersonalMcpSaPanel({
           <div className="divide-y divide-[var(--line)] rounded-2xl border border-[var(--line)] bg-[var(--sheet)]">
             {items.map((item) => {
               const reqPerms = item.required_permissions ?? [];
+              const usable = active(item);
               const badgeLabel =
-                item.status === 'active'
+                usable
                   ? '有效'
                   : item.status === 'revoked'
                     ? '已吊销'
                     : '已过期';
               const badgeClass =
-                item.status === 'active'
+                usable
                   ? 'bg-[var(--tint)] text-[var(--accent)]'
                   : item.status === 'revoked'
                     ? 'bg-red-500/12 text-red-700 dark:text-red-300'
@@ -423,9 +525,6 @@ export function PersonalMcpSaPanel({
                         项目：{item.project_name}（<span className="font-mono">{item.project_id}</span>）
                       </span>
                       <span>范围：{item.scope_label}</span>
-                      <span>
-                        密钥摘要：<span className="font-mono">{item.secret_prefix}</span>
-                      </span>
                     </div>
 
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-[var(--muted)]">
@@ -442,7 +541,10 @@ export function PersonalMcpSaPanel({
                   </div>
 
                   <div className="flex shrink-0 items-center gap-2">
-                    {item.status === 'active' && (
+                    {usable && canUse(item) && <button
+                      className="rounded-lg border border-[var(--line)] px-3 py-1.5 text-xs" data-testid={`btn-verify-sa-${item.sa_id}`}
+                      onClick={() => { setVerifyTarget(item); setBanner(null); }}>验证账号</button>}
+                    {usable && (
                       <button
                         type="button"
                         data-testid={`btn-revoke-sa-${item.sa_id}`}
@@ -489,16 +591,20 @@ export function PersonalMcpSaPanel({
         </div>
       )}
 
-      {/* CLI Command Template Card — STRICTLY placeholders only */}
-      <section
+  </>;
+
+  return (
+    <div data-testid="personal-mcp-sa-panel" className="flex min-w-0 flex-col gap-5">
+      {!loading && data && !activeTemplateProject && <p role="status">暂无可接入的授权项目，请核对项目状态和问数权限。</p>}
+      {activeTemplateProject && <section
         data-testid="mcp-cli-template-card"
-        className="space-y-3 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-4 sm:p-5"
+        className="min-w-0 space-y-3 border-b border-[var(--line)] pb-5"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h3 className="text-[15px] font-semibold">本地 CLI 连接命令模板</h3>
+            <h3 className="text-[17px] font-semibold">项目 MCP · Streamable HTTP</h3>
             <p className="mt-0.5 text-[12px] text-[var(--muted)]">
-              模板仅含占位符，不包含真实密钥；路径绑定目标项目：<span className="font-mono">{cliEndpointPath}</span>
+              项目地址 · <code>{cliEndpointPath}</code>
             </p>
           </div>
           {issuableProjects.length > 0 && (
@@ -507,7 +613,7 @@ export function PersonalMcpSaPanel({
               data-testid="select-cli-template-project"
               value={activeTemplateProject?.project_id ?? ''}
               onChange={(e) => setSelectedTemplateProjectId(e.target.value)}
-              className="rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1.5 text-[12px]"
+              className="max-w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2 py-1.5 text-sm"
             >
               {issuableProjects.map((proj) => (
                 <option key={proj.project_id} value={proj.project_id}>
@@ -526,18 +632,14 @@ export function PersonalMcpSaPanel({
 
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="text-[12px] text-[var(--muted)]">
-            请将 <span className="font-mono">&lt;YOUR_SEMANTICA_ORIGIN&gt;</span> 与{' '}
-            <span className="font-mono">&lt;YOUR_MCP_SA_SECRET&gt;</span> 替换为当前访问域名和签发时复制的一次性密钥。
+            在支持变量替换的客户端设置 SEMANTICA_MCP_TOKEN。验证账号后连接该地址，依次调用 initialize、notifications/initialized 和 tools/list 检查连接。
           </span>
           <button
             type="button"
             data-testid="btn-copy-cli-template"
             onClick={() => {
-              void copyToClipboard(cliCommandTemplate).then(() => {
-                setBanner({
-                  kind: 'ok',
-                  text: '已复制本地 CLI 连接命令模板（仅含占位符，未写入任何密钥）。',
-                });
+              void copyToClipboard(cliCommandTemplate).then(ok => {
+                setBanner(ok ? {kind:'ok', text:'已复制配置模板，仅含变量占位符。'} : {kind:'error', text:'复制失败，请手动复制模板。'});
               });
             }}
             className="inline-flex items-center gap-1.5 rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-[12px] font-medium hover:bg-[var(--hover)]"
@@ -546,7 +648,23 @@ export function PersonalMcpSaPanel({
             <span>复制模板</span>
           </button>
         </div>
-      </section>
+      </section>}
+
+      {accounts}
+      <AccessibleModal open={!!verifyTarget} title="验证服务账号" onClose={closeVerify}>
+        {verifyTarget && <form className="space-y-3 text-sm" onSubmit={e => { e.preventDefault(); void verify(verifyTarget, token); }}>
+          <p>{verifyTarget.client_id} · {verifyTarget.project_name} · {verifyTarget.scope_label}</p>
+          <label className="block">服务账号密钥
+            <input className="block w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] p-2" type="password" data-initial-focus
+              autoComplete="off" disabled={submitting} value={token} onChange={e => {
+                verification.current.abort();
+                setSubmitting(false);
+                setToken(e.target.value);
+              }} />
+          </label>
+          <button disabled={!token.trim() || submitting || !active(verifyTarget)} className="rounded-lg bg-[var(--primary)] px-3 py-2 text-white">确认验证</button>
+        </form>}
+      </AccessibleModal>
 
       {/* Issue SA Modal with Pre-Issue Review */}
       <AccessibleModal
@@ -554,9 +672,10 @@ export function PersonalMcpSaPanel({
         title="签发项目 MCP 服务账号"
         description="签发前请核对绑定项目、权限范围与有效期；密钥不可跨项目、不可超出本人有效权限。"
         testId="issue-sa-modal"
-        onClose={() => !submitting && setIssueOpen(false)}
+        onClose={cancelIssue}
       >
         <form onSubmit={(e) => void handleSubmitIssue(e)} className="space-y-3.5">
+          <fieldset disabled={issuing} className="min-w-0 space-y-3.5">
           <div>
             <label htmlFor="sa-issue-project" className="block text-[13px] font-medium">
               绑定项目
@@ -610,7 +729,7 @@ export function PersonalMcpSaPanel({
                   disabled={Boolean(scope.disabled_reason)}
                 >
                   {scope.label}
-                  {scope.disabled_reason ? `（不可选：${scope.disabled_reason}）` : ''}
+                  {scope.disabled_reason ? `（不可选：${scope.disabled_reason.replace('账号与凭据', '个人凭据')}）` : ''}
                 </option>
               ))}
             </select>
@@ -640,6 +759,7 @@ export function PersonalMcpSaPanel({
             </select>
           </div>
 
+          </fieldset>
           {/* Pre-issue summary check */}
           <div
             data-testid="sa-issue-review-summary"
@@ -659,7 +779,7 @@ export function PersonalMcpSaPanel({
             </div>
             <div>
               有效期：{expiresDays} 天 · 接入端点：
-              <span className="font-mono">{selectedIssueProject?.mcp_endpoint_path ?? '-'}</span>
+              <span className="font-mono">{selectedIssueProject ? endpoint(selectedIssueProject.project_id) : '-'}</span>
             </div>
           </div>
 
@@ -677,8 +797,8 @@ export function PersonalMcpSaPanel({
             <button
               type="button"
               data-testid="btn-cancel-issue-sa"
-              disabled={submitting}
-              onClick={() => setIssueOpen(false)}
+              disabled={issuing}
+              onClick={cancelIssue}
               className="rounded-[9px] border border-[var(--line)] px-3.5 py-1.5 text-[13px] hover:bg-[var(--hover)]"
             >
               取消
@@ -686,10 +806,10 @@ export function PersonalMcpSaPanel({
             <button
               type="submit"
               data-testid="btn-submit-issue-sa"
-              disabled={submitting || !selectedScopeMeta || Boolean(selectedScopeMeta.disabled_reason)}
+              disabled={issuing || !selectedScopeMeta || Boolean(selectedScopeMeta.disabled_reason)}
               className="rounded-[9px] bg-[var(--primary)] px-4 py-1.5 text-[13px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-60"
             >
-              {submitting ? '签发中…' : '确认签发'}
+              {issuing ? '签发中…' : '确认签发'}
             </button>
           </div>
         </form>
@@ -707,7 +827,7 @@ export function PersonalMcpSaPanel({
           <div className="space-y-3.5">
             <div className="flex items-start gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 text-[12px] text-[var(--ink)]">
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
-              <span>{oneTimeSecretData.one_time_notice}</span>
+              <span>关闭或刷新后无法再次查看密钥。请先保存到安全位置。</span>
             </div>
 
             <div className="space-y-1 text-[12px] text-[var(--muted)]">
@@ -731,7 +851,7 @@ export function PersonalMcpSaPanel({
                 <button
                   type="button"
                   data-testid="btn-copy-one-time-secret"
-                  onClick={() => void copyToClipboard(oneTimeSecretData.client_secret)}
+                  onClick={() => void copyToClipboard(oneTimeSecretData.client_secret).then(ok => setCopyMessage(ok ? '已复制密钥' : '复制失败，请手动复制'))}
                   className="inline-flex items-center gap-1 rounded-lg border border-[var(--line)] px-2.5 py-1 text-[12px] hover:bg-[var(--hover)]"
                 >
                   <Copy className="h-3 w-3" />
@@ -746,10 +866,11 @@ export function PersonalMcpSaPanel({
             </div>
 
             <div className="space-y-1 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3">
-              <div className="text-[12px] font-medium">CLI 连接命令模板（仅含占位符）</div>
+              {copyMessage && <p role="status">{copyMessage}</p>}
+              <div className="text-[12px] font-medium">Streamable HTTP 配置（仅含占位符）</div>
               <pre className="overflow-x-auto font-mono text-[11px] text-[var(--muted)]">
                 <code data-testid="sa-one-time-cli-template" className="break-all whitespace-pre-wrap">
-                  {oneTimeSecretData.cli_command_template}
+                  {template(oneTimeSecretData.service_account.project_id)}
                 </code>
               </pre>
             </div>

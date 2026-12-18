@@ -133,10 +133,20 @@ export async function createPersonalServiceAccount(payload: {
   name_suffix: string;
   scope: string;
   expires_days: number;
-}): Promise<ApiResult<CreateServiceAccountData>> {
+}, signal?: AbortSignal): Promise<ApiResult<CreateServiceAccountData>> {
   return apiRequest<CreateServiceAccountData>('/api/v1/me/service-accounts', {
     method: 'POST',
+    signal,
     body: payload,
+  });
+}
+
+export function verifyPersonalServiceAccount(account: ServiceAccountItem, secret: string, signal: AbortSignal) {
+  // An SA rejection must not clear the user's independent browser session.
+  return apiRequest<VerifiedMcpServiceAccount>('/api/v1/me/service-accounts/verify', {
+    method: 'POST', includeAuth: false, cache: 'no-store', signal,
+    headers: { Authorization: `Bearer ${secret}` },
+    body: { project_id: account.project_id, required_scope: account.scope },
   });
 }
 

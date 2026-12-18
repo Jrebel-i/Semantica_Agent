@@ -51,6 +51,7 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
     }
   }, [current?.session_id]);
   const projectId = project.project_id;
+  const savedRunner = models.pool?.runners.find(item => item.agent_id === current?.agent_runner);
   const warehouse = project.type === 'warehouse';
   const dialect = draft.dialect ?? project.default_dialect ?? 'Doris';
   const bound = session.credential_status?.litellm_sk_bound && models.pool?.bound !== false;
@@ -120,6 +121,7 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
       <h2 ref={title} tabIndex={-1} className="sr-only">{current?.title ?? '新会话'}</h2>
       {project.status==='active' && <CliClarifications key={projectId} projectId={projectId}/>}
       {warehouse && project.status==='active' && <CliPlans key={'plans:'+projectId} projectId={projectId} bound={!!session.credential_status?.dtb_dev_key_bound}/>}
+      {warehouse && project.status==='active' && <p className="w-full text-[var(--muted)]">CLI 取数中可声明独立物理核查目的、另行确认执行计划。确认后请返回原 MCP 会话执行。</p>}
       {canConfigure && <Link className={control} to={buildWorkbenchPath({projectId, view:'settings'})}>问数设置</Link>}
     </div>
     {current && project.status === 'active' && (
@@ -157,7 +159,7 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
       <p>请在问数设置中绑定个人模型密钥。</p> : !canConfigure ?
       <p>请联系管理员开通个人工作空间权限。</p> : null}
     {current && <p className="break-all text-[var(--muted)]">
-      {[current.agent_runner, current.model_id, current.thinking_level, warehouse && current.dialect].filter(Boolean).join(' · ')}
+      {[savedRunner?.display_name, current.model_id, current.thinking_level, warehouse && current.dialect].filter(Boolean).join(' · ')}
     </p>}
     {current?.shared_summary && !runs.blocked && <div className="space-y-2"><h3>已克隆的问答摘要</h3><SummaryText summary={current.shared_summary}/></div>}
     <ChatTranscript showEvidence={(runId,trigger)=>setEvidence({runId,trigger})} archived={project.status!=='active'} turns={runs.turns} warehouse={warehouse} readOnly={readOnly} bound={!!session.credential_status?.dtb_dev_key_bound} />

@@ -6,6 +6,7 @@ import {
   savePersonalEnvVars,
   type PersonalEnvVarItem,
 } from '../lib/workspaceApi';
+import { useUnsavedChanges } from './UnsavedChanges';
 import { AccessibleModal } from './AccessibleModal';
 import { RequestStateView } from './RequestStateView';
 
@@ -36,6 +37,17 @@ export function PersonalEnvVarsPanel({ onUnauthorized }: PersonalEnvVarsPanelPro
   // Delete Confirm Modal
   const [deleteTarget, setDeleteTarget] = useState<PersonalEnvVarItem | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  const editing = items.find(item => item.key === editingKey);
+  const dirty = formOpen && (!!valueInput || keyInput !== (editingKey ?? '') || secretInput !== (editing?.secret ?? true));
+  useUnsavedChanges(dirty);
+  function requestClose() {
+    if (!submitting && (!dirty || window.confirm('放弃未保存的变量更改？'))) closeForm();
+  }
+  function closeForm() {
+    setFormOpen(false);
+    setValueInput('');
+  }
 
   const guardRef = useRef(new RequestGenerationGuard());
 
@@ -81,8 +93,7 @@ export function PersonalEnvVarsPanel({ onUnauthorized }: PersonalEnvVarsPanelPro
   const openEditModal = (item: PersonalEnvVarItem) => {
     setEditingKey(item.key);
     setKeyInput(item.key);
-    // Security rule: sensitive variable edit box ALWAYS starts blank (replace-only).
-    setValueInput(item.secret ? '' : (item.value ?? ''));
+    setValueInput('');
     setSecretInput(item.secret);
     setKeyError(null);
     setFormOpen(true);
@@ -114,7 +125,7 @@ export function PersonalEnvVarsPanel({ onUnauthorized }: PersonalEnvVarsPanelPro
           }
           return {
             key: cleanedKey,
-            value: it.secret ? (valueInput ? valueInput : undefined) : valueInput,
+            value: valueInput || (it.secret || secretInput ? undefined : it.value),
             secret: secretInput,
           };
         })
@@ -138,7 +149,7 @@ export function PersonalEnvVarsPanel({ onUnauthorized }: PersonalEnvVarsPanelPro
     }
     if (!res.ok || !res.data) {
       // Preserve form inputs and display reserved/duplicate error in-place at key field
-      setKeyError(`${res.code}: ${res.message}`);
+      setKeyError(`${res.code} · 保存失败，请检查名称和新值。请求号 ${res.requestId ?? '未知'}`);
       return;
     }
     setItems(res.data.items);
@@ -263,9 +274,7 @@ export function PersonalEnvVarsPanel({ onUnauthorized }: PersonalEnvVarsPanelPro
                     <span>{item.secret ? '敏感加密' : '明文'}</span>
                   </span>
                 </div>
-                <div className="truncate font-mono text-[12px] text-[var(--muted)]">
-                  {item.secret ? (item.masked_value || '••••••••') : (item.value ?? '')}
-                </div>
+                <p className="text-xs text-[var(--muted)]">{item.has_value ? '已设置' : '未设置'}</p>
               </div>
 
               <div className="flex items-center gap-2">
@@ -298,11 +307,11 @@ export function PersonalEnvVarsPanel({ onUnauthorized }: PersonalEnvVarsPanelPro
         open={formOpen}
         title={editingKey ? `编辑变量 · ${editingKey}` : '新增个人环境变量'}
         description={
-          editingKey && secretInput
-            ? '敏感变量安全策略：输入框默认留空且不回显原值；填写新值将覆盖密文，留空则保留原密文。'
+          editingKey
+            ? '已保存的值不回显。留空保留原值，变更加密方式或敏感变量名时请重新输入。'
             : '请勿使用系统/鉴权/项目保留前缀（如 SEMANTICA_、AUTH_、LITELLM_、DTB_、MCP_、PATH）。'
         }
-        onClose={() => !submitting && setFormOpen(false)}
+        onClose={requestClose}
       >
         <form
           data-testid="env-var-form-modal"
@@ -338,7 +347,7 @@ export function PersonalEnvVarsPanel({ onUnauthorized }: PersonalEnvVarsPanelPro
               type="checkbox"
               data-testid="checkbox-env-secret"
               checked={secretInput}
-              disabled={editingKey !== null && secretInput}
+              disabled={!!editing?.secret}
               onChange={(e) => setSecretInput(e.target.checked)}
             />
             <span className="inline-flex items-center gap-1">
@@ -369,7 +378,7 @@ export function PersonalEnvVarsPanel({ onUnauthorized }: PersonalEnvVarsPanelPro
             <button
               type="button"
               disabled={submitting}
-              onClick={() => setFormOpen(false)}
+              onClick={requestClose}
               className="rounded-[9px] border border-[var(--line)] px-3 py-1.5 text-[13px]"
             >
               取消

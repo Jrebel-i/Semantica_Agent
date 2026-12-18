@@ -51,6 +51,7 @@ export function CliPlans({projectId,bound}:{projectId:string;bound:boolean}){
 
   async function load(plan?:Plan,decision?:{card:Purpose;action:Decision}){
     const card=decision?.card;
+    if ((plan && (!bound || plan.confirmed || !isPlan(plan,projectId))) || (card && !isPurpose(card,projectId))) return;
     const expiry=card?.expires_at ?? plan?.plan_summary.expires_at;
     if(expiry && Date.now()>=expiry*1000) return tick(Date.now());
     setFeedback('');
@@ -76,6 +77,7 @@ export function CliPlans({projectId,bound}:{projectId:string;bound:boolean}){
       body?null:apiRequest<{items:unknown[]}>(purposesPath+query,opts),
     ]);
     if(signal.aborted) return;
+    tick(Date.now());
     setBusy(false);
     const result=pending && !pending.ok?pending:primary;
     const data=result.data;
@@ -116,12 +118,12 @@ export function CliPlans({projectId,bound}:{projectId:string;bound:boolean}){
     setItems([]);
     setCards([]);
     if(card && [409,410,422].includes(result.httpStatus)) return setProblem('请求已过期或状态已变化，请重新加载核对。'+(result.code==='QUERY_TARGET_INVALID'?result.message:''));
-    if([401,403,404].includes(result.httpStatus)) return setProblem('当前无权访问或计划已移除。');
+    if([401,403,404].includes(result.httpStatus)) return setProblem('当前无权访问，或请求、计划已移除。请核对项目和账号。');
     if(result.httpStatus===412) return setProblem('请绑定个人只读取数凭据后再试。');
     if(result.code==='QUERY_TARGET_INVALID') return setProblem(result.message);
     if([409,410,422].includes(result.httpStatus)) return setProblem('计划已失效或状态已变化。请重新加载核对，失效时回到原 CLI 会话重新校验并确认。');
     if(!result.ok) return setProblem('暂时无法确认计划状态，请重新加载核对。');
-    setProblem('计划信息异常，请重新加载。');
+    setProblem('计划信息异常，请求或计划不属于当前项目或内容不匹配。请重新加载。');
   }
 
   function close(){
@@ -130,18 +132,19 @@ export function CliPlans({projectId,bound}:{projectId:string;bound:boolean}){
     setItems([]);
     select(null);
     previous.current=null;
+    setBusy(false);
     setOpen(false);
   }
 
   const notice=selected && (
     selected.plan_summary.expires_at*1000<=now?'计划已过期，请回到原 CLI 会话重新校验并确认。':
-    selected.confirmed?'已授权，请返回原 CLI 会话继续取数。':
+    selected.confirmed?'已授权，请返回原 CLI 会话，在原 MCP 会话中执行。':
     !bound?'请绑定个人只读取数凭据后再确认。':''
   );
   return <>
     <button className={control} onClick={()=>void load()}>确认 CLI 取数</button>
-    <AccessibleModal open={open} title="我的 CLI 取数计划" maxWidthClass="max-w-2xl" onClose={close}
-      description="仅授权原 CLI 会话使用相同 SQL 和方言执行一次。确认后仍需回到 CLI 发起取数。">
+    <AccessibleModal open={open} title="CLI 物理核查声明与执行计划确认" maxWidthClass="max-w-2xl" onClose={close}
+      description="声明目的后需另行确认执行计划。仅授权原 MCP 会话使用相同 SQL 和方言执行一次，请返回原客户端执行。">
       <div className="space-y-3 [overflow-wrap:anywhere]">
         <p>当前项目 · {projectId}</p>
         {busy && <p role="status">正在同步取数计划…</p>}
@@ -157,7 +160,7 @@ export function CliPlans({projectId,bound}:{projectId:string;bound:boolean}){
           }}>返回计划列表</button>
           <h3 className="font-semibold">{selected.sa_name} · {selected.sa_id} · {selected.created_at}</h3>
           {selected.plan_summary.request_type==='physical_check' && Array.isArray(selected.plan_summary.physical_scope) && <>
-            <h3 className="font-semibold">第二步 · 确认实际执行</h3>
+            <h3 className="font-semibold">第二步 · 执行计划确认</h3>
             <p>请求 <code>{selected.physical_request_id}</code></p>
             <PhysicalColumns scope={selected.plan_summary.physical_scope}/>
           </>}

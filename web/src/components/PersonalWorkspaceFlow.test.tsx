@@ -39,7 +39,7 @@ function sessionOk() {
       credential_status: {
         litellm_sk_bound: true,
         litellm_sk_masked: 'sk-••••1234',
-        litellm_base_url: 'https://litellm-gateway.internal.corp/v1',
+        litellm_base_url: 'https://gateway.example.org/v1',
         dtb_dev_key_bound: false,
         dtb_dev_key_masked: null,
       },
@@ -58,9 +58,10 @@ describe('PersonalWorkspaceFlow integration', () => {
     vi.unstubAllGlobals();
   });
 
-  it('separates skills and env_vars into two pages, supports preview/conflict/toggle, blank secret edit, and cancel delete', async () => {
-    const user = userEvent.setup();
-    window.history.pushState({}, '', '/p/proj_dw/settings');
+  function setup(options: {overwrite?: 'lost' | 'offline' | 'invalid' | 'unresolved' | 'timeout' | 'success'; ask?: boolean} = {}) {
+    const uploads: FormData[] = [];
+    let readFailed = false;
+    window.history.pushState({}, '', options.ask ? '/p/proj_dw' : '/p/proj_dw/settings');
 
     const skills: Array<Record<string, unknown>> = [
       {
@@ -96,6 +97,7 @@ describe('PersonalWorkspaceFlow integration', () => {
     ];
 
     let envVars: Array<Record<string, unknown>> = [
+      { env_var_id:'env_2', key:'REPORT_TAG', secret:false, value:'private-tag-value', has_value:true },
       {
         env_var_id: 'env_1',
         key: 'PARTNER_TOKEN',
@@ -158,15 +160,34 @@ describe('PersonalWorkspaceFlow integration', () => {
               data: {
                 litellm_sk_bound: true,
                 litellm_sk_masked: 'sk-••••1234',
-                litellm_base_url: 'https://litellm-gateway.internal.corp/v1',
-                approved_litellm_base_urls: ['https://litellm-gateway.internal.corp/v1'],
+                litellm_base_url: 'https://gateway.example.org/v1',
+                approved_litellm_base_urls: ['https://gateway.example.org/v1'],
                 dtb_dev_key_bound: false,
                 dtb_dev_key_masked: null,
               },
             }),
           );
         }
+        if (url.endsWith('/api/v1/me/skills') && method === 'POST') {
+          const request = JSON.parse(String(init?.body));
+          const item = {...skills[0], skill_id:'created', name:request.name, skill_md_content:request.content,
+            description:request.description, enabled:request.enabled, source_type:'inline', version:1};
+          skills.push(item);
+          return jsonResponse({code:'OK',message:'created',data:item},201);
+        }
+        if (url.endsWith('/api/v1/me/skills/created') && method === 'DELETE') {
+          skills.splice(skills.findIndex(skill => skill.skill_id === 'created'),1);
+          return jsonResponse({code:'OK',message:'deleted',data:{skill_id:'created'}});
+        }
+        if (url.endsWith('/me/agent-model-bindings')) return jsonResponse({code:'OK', data:{bound:true,runners:[{
+          agent_id:'pi',display_name:'Pi',mode:'inherit',model_ids:null, selected_model_ids:['qwen-plus'],
+          models:[{model_id:'qwen-plus',vision_supported:false,thinking_levels:[]}],
+        }]}});
         if (url.endsWith('/api/v1/me/skills') && method === 'GET') {
+          if (options.overwrite === 'offline' && uploads.length === 2 && !readFailed) {
+            readFailed = true;
+            return jsonResponse({code:'UNAVAILABLE'},503);
+          }
           return Promise.resolve(
             jsonResponse({
               code: 'OK',
@@ -177,14 +198,16 @@ describe('PersonalWorkspaceFlow integration', () => {
           );
         }
         if (url.includes('/api/v1/me/skills/skl_1') && method === 'PATCH') {
-          const body = JSON.parse(String(init?.body ?? '{}')) as { enabled?: boolean };
-          skills[0] = { ...skills[0], enabled: body.enabled ?? skills[0].enabled };
+          const body = JSON.parse(String(init?.body ?? '{}'));
+          skills[0] = { ...skills[0], enabled: body.enabled ?? skills[0].enabled,
+            ...(body.content && { skill_md_content: body.content, version: Number(skills[0].version) + 1 }) };
           return Promise.resolve(
             jsonResponse({ code: 'OK', message: 'updated', request_id: 'req_skl_p', data: skills[0] }),
           );
         }
         if (url.includes('/api/v1/me/skills/upload') && method === 'POST') {
           const form = init?.body as FormData;
+          uploads.push(form);
           const previewOnly = form.get('preview_only') === 'true';
           const strategy = form.get('conflict_strategy');
           if (previewOnly) {
@@ -215,10 +238,18 @@ describe('PersonalWorkspaceFlow integration', () => {
               }),
             );
           }
+          if (strategy === 'overwrite') {
+            if (!options.overwrite) return jsonResponse({code:'SKILL_INVALID', message:'invalid', data:null}, 422);
+            skills[0] = {...skills[0],version:2,content_sha256:options.overwrite === 'unresolved' ? 'other' : 'shazip',skill_md_content:'# Zip v2'};
+            if (options.overwrite === 'success') return jsonResponse({code:'OK',data:{mode:'saved', skill:skills[0]}});
+            if (options.overwrite === 'offline') return Promise.reject(new Error('offline'));
+            if (options.overwrite === 'invalid') return jsonResponse({code:'OK', data:{mode:'saved',skill:{}}});
+            return jsonResponse({code:'TIMEOUT'}, options.overwrite === 'timeout' ? 408 : 504);
+          }
           if (strategy === 'rename') {
             const newSkl = {
               ...skills[0],
-              skill_id: 'skl_2',
+              skill_id: 'skl_2', content_sha256:'shazip',
               name: String(form.get('custom_name') || 'refund-helper-v2'),
               version: 1,
             };
@@ -315,7 +346,145 @@ describe('PersonalWorkspaceFlow integration', () => {
     );
 
     render(<App />);
+    return uploads;
+  }
 
+  async function overwrite(user: ReturnType<typeof userEvent.setup>) {
+    await user.click(await screen.findByTestId('btn-open-upload-skill'));
+    await user.upload(screen.getByLabelText('单个 SKILL.md'), new File(['# Zip v2'], 'SKILL.md'));
+    await user.click(await screen.findByTestId('btn-conflict-overwrite'));
+    await user.click(screen.getByRole('button',{name:'确认覆盖'}));
+  }
+
+  it.each(['lost','invalid','offline','unresolved','timeout'] as const)('reconciles an uncertain overwrite without resubmitting (%s)', async outcome => {
+    const uploads = setup({overwrite:outcome});
+    const user = userEvent.setup();
+    await user.click(await screen.findByTestId('settings-tab-skills'));
+    await overwrite(user);
+    expect(screen.queryByText(/旧版未变/)).toBeNull();
+    if (outcome === 'offline' || outcome === 'unresolved') {
+      const retry = await screen.findByRole('button',{name:'重新核对技能列表'});
+      expect(screen.getByTestId('skill-upload-modal')).toHaveTextContent('未确认');
+      expect(screen.getByTestId('btn-conflict-overwrite')).toBeDisabled();
+      await user.click(retry);
+    }
+    if (outcome === 'unresolved') {
+      expect(screen.getByTestId('skill-upload-preview')).toBeVisible();
+      expect(screen.queryByTestId('skills-action-banner')).toBeNull();
+    } else {
+      expect(await screen.findByTestId('skills-action-banner')).toHaveTextContent('v2');
+      expect(screen.getByTestId('skill-card-refund-helper')).toHaveTextContent('v2');
+      expect(screen.queryByTestId('skill-upload-modal')).toBeNull();
+    }
+    expect(uploads).toHaveLength(2);
+  });
+
+  it('returns to the open turn selector after import without replacing the draft pin', async () => {
+    setup({ask:true,overwrite:'success'});
+    const user = userEvent.setup();
+    await user.type(await screen.findByLabelText('问数草稿'),'待发的问题');
+    await user.click(screen.getByText(/本轮个人技能/));
+    await user.click(await screen.findByLabelText('refund-helper v1'));
+    await user.click(screen.getByText('导入个人技能'));
+    await overwrite(user);
+    const skill = await screen.findByRole('checkbox',{name:/refund-helper v2/});
+    expect(location.pathname).toBe('/p/proj_dw');
+    expect(screen.getByLabelText('问数草稿')).toHaveValue('待发的问题');
+    expect(skill.closest('details')).toHaveAttribute('open');
+    expect(skill).toHaveFocus();
+    expect(skill).not.toBeChecked();
+    expect(screen.getByText(/当前固定 v1/)).toBeVisible();
+    expect(screen.getByText('发送问题')).toBeDisabled();
+    await user.click(skill);
+    expect(skill).toBeChecked();
+    expect(screen.getByText('发送问题')).toBeEnabled();
+  });
+
+  it('previews SKILL.md, offers ZIP without directory support and preserves v1 after a confirmed overwrite fails', async () => {
+    const user = userEvent.setup();
+    const uploads = setup();
+    await user.click(await screen.findByTestId('settings-tab-skills'));
+    await user.click(await screen.findByTestId('btn-open-upload-skill'));
+    expect(screen.getByText(/不支持目录.*ZIP/)).toBeVisible();
+    await user.upload(screen.getByLabelText('单个 SKILL.md'), new File(['# skill'], 'SKILL.md'));
+    expect(await screen.findByTestId('skill-upload-preview')).toHaveTextContent('# Zip v2');
+    expect(uploads[0].getAll('relative_paths')).toEqual(['SKILL.md']);
+    await user.click(screen.getByTestId('btn-conflict-overwrite'));
+    expect(uploads).toHaveLength(1);
+    await user.click(screen.getByRole('button', {name:'确认覆盖'}));
+    expect(await screen.findByTestId('skill-upload-error')).toHaveTextContent('导入失败，旧版未变。');
+    expect(uploads[1].get('conflict_strategy')).toBe('overwrite');
+    vi.stubGlobal('confirm', vi.fn().mockReturnValueOnce(false).mockReturnValue(true));
+    await user.click(screen.getByTestId('btn-cancel-upload-skill'));
+    expect(screen.getByTestId('skill-upload-preview')).toHaveTextContent('# Zip v2');
+    await user.click(screen.getByTestId('btn-cancel-upload-skill'));
+    expect(screen.getByTestId('skill-card-refund-helper')).toHaveTextContent('v1');
+    await user.click(screen.getByTestId('btn-preview-skill-refund-helper'));
+    expect(screen.getByTestId('skill-preview-content')).toHaveTextContent('Refund Helper');
+  });
+
+  it('submits the directory hierarchy for both preview and renamed import', async () => {
+    const user = userEvent.setup();
+    const uploads = setup();
+    const prototype = HTMLInputElement.prototype;
+    const previous = Object.getOwnPropertyDescriptor(prototype, 'webkitdirectory');
+    Object.defineProperty(prototype, 'webkitdirectory', { configurable:true, writable:true, value:false });
+    try {
+      await user.click(await screen.findByTestId('settings-tab-skills'));
+      await user.click(await screen.findByTestId('btn-open-upload-skill'));
+      const paths = ['refund/SKILL.md', 'refund/references/guide.md'];
+      const files = paths.map(path => Object.defineProperty(new File(['text'], path.split('/').pop()!), 'webkitRelativePath', {value:path}));
+      const directory = screen.getByLabelText('技能目录');
+      expect(directory).toHaveAttribute('webkitdirectory');
+      await user.upload(directory, files);
+      await user.click(await screen.findByTestId('btn-conflict-rename'));
+      await screen.findByTestId('skill-card-refund-helper-v2');
+      expect(uploads.map(form => form.getAll('relative_paths'))).toEqual([paths, paths]);
+      expect(uploads[1].get('custom_name')).toBe('refund-helper-v2');
+    } finally {
+      if (previous) Object.defineProperty(prototype, 'webkitdirectory', previous);
+      else Reflect.deleteProperty(prototype, 'webkitdirectory');
+    }
+  });
+
+  it('creates online and deletes only after confirmation', async () => {
+    setup();
+    const user = userEvent.setup();
+    await user.click(await screen.findByTestId('settings-tab-skills'));
+    await user.click(screen.getByTestId('btn-open-create-skill'));
+    await user.type(screen.getByLabelText('技能名称'), 'sales-format');
+    await user.clear(screen.getByLabelText('SKILL.md 正文'));
+    await user.type(screen.getByLabelText('SKILL.md 正文'), '# 周报格式');
+    vi.stubGlobal('confirm', vi.fn(() => false));
+    await user.click(screen.getByRole('button',{name:'取消'}));
+    expect(screen.getByLabelText('SKILL.md 正文')).toHaveValue('# 周报格式');
+    await user.click(screen.getByTestId('btn-submit-create-skill'));
+    expect(await screen.findByTestId('skill-card-sales-format')).toHaveTextContent('v1');
+    await user.click(screen.getByTestId('btn-delete-skill-sales-format'));
+    expect(screen.getByTestId('skill-card-sales-format')).toBeInTheDocument();
+    await user.click(screen.getByTestId('btn-confirm-delete-skill'));
+    await screen.findByTestId('skill-card-refund-helper');
+    expect(screen.queryByTestId('skill-card-sales-format')).toBeNull();
+  });
+
+  it('switches the draft to the edited version only after explicit selection', async () => {
+    setup();
+    const user = userEvent.setup();
+    await user.click(await screen.findByTestId('settings-tab-skills'));
+    await user.click(await screen.findByRole('button', {name:'本轮选用 v1'}));
+    await user.click(screen.getByTestId('btn-edit-skill-refund-helper'));
+    await user.type(screen.getByTestId('textarea-skill-edit-content'), '修订');
+    vi.stubGlobal('confirm', vi.fn(() => false));
+    await user.click(screen.getByRole('button',{name:'取消'}));
+    expect(screen.getByTestId('textarea-skill-edit-content')).toHaveValue('# Refund Helper\nv1\n修订');
+    await user.click(screen.getByTestId('btn-submit-edit-skill'));
+    await user.click(await screen.findByRole('button', {name:'从 v1 切换至 v2'}));
+    expect(screen.getByRole('button', {name:'本轮已选 v2'})).toHaveAttribute('aria-pressed','true');
+  });
+
+  it('separates skills and env_vars, previews ZIP, renames conflicts, toggles and cancels deletion', async () => {
+    const user = userEvent.setup();
+    const uploads = setup();
     // Page 1: Personal Skills (`个人技能`)
     await waitFor(() => {
       expect(screen.getByTestId('settings-tab-skills')).toBeInTheDocument();
@@ -354,6 +523,8 @@ describe('PersonalWorkspaceFlow integration', () => {
       expect(screen.getByTestId('skill-card-refund-helper-v2')).toBeInTheDocument();
     });
 
+    expect(uploads[1].getAll('relative_paths')).toEqual(['refund-helper.zip']);
+    expect(uploads[1].get('conflict_strategy')).toBe('rename');
     // Delete confirmation modal cancel preserves skill
     await user.click(screen.getByTestId('btn-delete-skill-refund-helper'));
     expect(screen.getByTestId('skill-delete-confirm-modal')).toBeInTheDocument();
@@ -366,6 +537,10 @@ describe('PersonalWorkspaceFlow integration', () => {
       expect(screen.getByTestId('env-row-PARTNER_TOKEN')).toBeInTheDocument();
     });
 
+    expect(document.body.innerHTML).not.toMatch(/private-tag-value|8899/);
+    await user.click(screen.getByTestId('btn-edit-env-REPORT_TAG'));
+    expect(screen.getByTestId('input-env-value')).toHaveValue('');
+    await user.click(screen.getByRole('button', {name:'取消'}));
     // Editing secret env var ALWAYS opens blank value box & prompts replace-only
     await user.click(screen.getByTestId('btn-edit-env-PARTNER_TOKEN'));
     expect((screen.getByTestId('input-env-value') as HTMLInputElement).value).toBe('');
@@ -384,6 +559,9 @@ describe('PersonalWorkspaceFlow integration', () => {
     await waitFor(() => {
       expect(screen.getByTestId('env-key-error')).toHaveTextContent('ENV_VAR_RESERVED_NAME');
     });
+    vi.stubGlobal('confirm', vi.fn().mockReturnValueOnce(false).mockReturnValue(true));
+    await user.click(screen.getByRole('button', { name: '取消' }));
+    expect(screen.getByTestId('input-env-value')).toHaveValue('val');
     await user.click(screen.getByRole('button', { name: '取消' }));
 
     // Delete cancel keeps PARTNER_TOKEN intact

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { RequestGenerationGuard } from '../lib/apiClient';
 import { fetchModelPool, saveModelBinding, syncModelPool, type PersonalModelPool } from '../lib/workspaceApi';
 
+const syncWarning = '模型同步失败，保留上次可用模型列表。';
 type Operation = 'read' | 'sync' | 'save';
 interface Snapshot {
   scope: string | null;
@@ -37,13 +38,15 @@ export function usePersonalModels(
       return;
     }
     if (res.ok && res.data && typeof res.data.bound === 'boolean' && Array.isArray(res.data.runners)) {
+      // A returned catalog already reflects current grants, even when discovery failed.
       setState({ scope, pool: res.data, error: stale ? '模型配置已变化，已重新读取，请确认选择。' : undefined });
-    } else if (res.kind === 'forbidden' || res.httpStatus === 412 || operation === 'read' || stale) {
+    } else if (res.kind === 'forbidden' || res.httpStatus === 412 || operation === 'read' || stale ||
+        (operation === 'sync' && res.httpStatus > 0 && res.httpStatus < 500)) {
       const error = res.kind === 'forbidden' ? '无权访问模型偏好。'
         : res.httpStatus === 412 ? '请先绑定个人对话凭据。' : '模型偏好读取失败。';
       setState({ scope, pool: null, error });
     } else {
-      const error = operation === 'sync' ? '模型同步失败，保留上次选择。' : '模型偏好保存失败，请重试。';
+      const error = operation === 'sync' ? syncWarning : '模型偏好保存失败，请重试。';
       setState((prev) => ({ ...prev, error }));
     }
   }, [scope]);
@@ -61,7 +64,7 @@ export function usePersonalModels(
   return {
     pool,
     pending,
-    error: error ?? (pool?.sync_error ? '模型同步失败，保留上次选择。' : undefined),
+    error: error ?? (pool?.sync_error ? syncWarning : undefined),
     retry: scope && !pool && error ? () => request('read', fetchModelPool) : undefined,
     reload: () => request('read', fetchModelPool),
     sync: () => request('sync', syncModelPool),
@@ -78,7 +81,8 @@ export function resolvePersonalModel(
 ) {
   const runners = models.pool?.bound ? models.pool.runners : [];
   const runner = draft.agent ? runners.find((item) => item.agent_id === draft.agent) : runners[0];
-  const options = runner?.models.filter((item) => runner.selected_model_ids.includes(item.model_id)) ?? [];
+  const selected = new Set(runner?.selected_model_ids);
+  const options = runner?.models.filter(item => selected.has(item.model_id)) ?? [];
   const model = draft.model ? options.find((item) => item.model_id === draft.model) : options[0];
   const levels = model?.thinking_levels ?? [];
   const staleLevel = !!model && !!draft.level && !levels.includes(draft.level);

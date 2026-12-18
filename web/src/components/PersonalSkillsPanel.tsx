@@ -21,10 +21,29 @@ import {
   type SkillFileEntryModel,
   type SkillUploadPreviewData,
 } from '../lib/workspaceApi';
+import { useChatSessions } from './ChatSessions';
+import { useUnsavedChanges } from './UnsavedChanges';
 import { AccessibleModal } from './AccessibleModal';
 import { RequestStateView } from './RequestStateView';
 
+type PendingImport = {
+  name: string;
+  digest: string;
+  existingIds: Set<string>;
+  previous?: {id: string; version: number};
+};
+
+function matchesImport(item: PersonalSkillItem, pending: PendingImport) {
+  const previous = pending.previous;
+  return !!item?.skill_id && item.name === pending.name && !!pending.digest &&
+    item.content_sha256 === pending.digest && Number.isSafeInteger(item.version) &&
+    (previous
+      ? item.skill_id === previous.id && item.version > previous.version
+      : item.version === 1 && !pending.existingIds.has(item.skill_id));
+}
+
 interface PersonalSkillsPanelProps {
+  onImported?: (skillId: string) => void;
   onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
 }
 
@@ -38,7 +57,7 @@ description: 自定义问数分析辅助技能。
 在生成口径说明前先列出关键业务假设。
 `;
 
-export function PersonalSkillsPanel({ onUnauthorized }: PersonalSkillsPanelProps) {
+export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkillsPanelProps) {
   const [skills, setSkills] = useState<PersonalSkillItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<{
@@ -78,7 +97,31 @@ export function PersonalSkillsPanel({ onUnauthorized }: PersonalSkillsPanelProps
   // Delete Confirmation Modal
   const [deleteTarget, setDeleteTarget] = useState<PersonalSkillItem | null>(null);
 
+  const {draft, setDraft, current, writable} = useChatSessions();
+  const [pendingImport, setPendingImport] = useState<PendingImport | null>(null);
+  const [importedId, setImportedId] = useState<string | null>(null);
+  const [confirmOverwrite, setConfirmOverwrite] = useState(false);
+  const [directorySupported] = useState(() => 'webkitdirectory' in document.createElement('input'));
+  const dirty = (createOpen && (!!createName || !!createDesc || createContent !== DEFAULT_SKILL_MD)) ||
+    (!!editTarget && (editDesc !== editTarget.description || editContent !== editTarget.skill_md_content)) ||
+    (uploadOpen && pickedFiles.length > 0);
+  useUnsavedChanges(dirty);
   const [submitting, setSubmitting] = useState(false);
+  const canClose = () => !submitting && (!dirty || window.confirm('放弃未保存的技能更改？'));
+  // Wait for the dirty form to unregister before navigating back to the composer.
+  useEffect(() => {
+    if (importedId && onImported) onImported(importedId);
+  }, [importedId, onImported]);
+  const cancelCreate = () => { if (canClose()) setCreateOpen(false); };
+  const cancelEdit = () => { if (canClose()) setEditTarget(null); };
+  const cancelUpload = () => { if (canClose()) closeUpload(); };
+  function closeUpload() {
+    setPendingImport(null);
+    setPickedFiles([]);
+    setUploadPreview(null);
+    setUploadOpen(false);
+    setConfirmOverwrite(false);
+  }
   const guardRef = useRef(new RequestGenerationGuard());
 
   const loadSkills = useCallback(async () => {
@@ -104,10 +147,13 @@ export function PersonalSkillsPanel({ onUnauthorized }: PersonalSkillsPanelProps
       return;
     }
     setSkills(res.data.items);
+    return res.data.items;
   }, [onUnauthorized]);
 
   useEffect(() => {
+    const guard = guardRef.current;
     void loadSkills();
+    return () => guard.abort();
   }, [loadSkills]);
 
   const handleToggleEnabled = async (skill: PersonalSkillItem) => {
@@ -181,14 +227,15 @@ export function PersonalSkillsPanel({ onUnauthorized }: PersonalSkillsPanelProps
     await loadSkills();
   };
 
-  const handleFilesSelected = async (files: File[]) => {
+  const handleFilesSelected = async (files: File[], mode: 'single' | 'directory' | 'zip') => {
     setPickedFiles(files);
     setUploadError(null);
     setConflictActive(false);
     setUploadPreview(null);
-    if (files.length === 0) {
-      return;
-    }
+    if (!files.length) return;
+    if (mode === 'single' && (files.length !== 1 || files[0].name !== 'SKILL.md')) return setUploadError('请选择一个名为 SKILL.md 的文件。');
+    if (mode === 'zip' && (files.length !== 1 || !/\.zip$/i.test(files[0].name))) return setUploadError('请选择一个 ZIP 压缩包。');
+    if (mode === 'directory' && files.some(file => !file.webkitRelativePath)) return setUploadError('无法读取目录相对路径，请改用 ZIP。');
     setSubmitting(true);
     const res = await uploadPersonalSkillPackage({
       files,
@@ -199,8 +246,8 @@ export function PersonalSkillsPanel({ onUnauthorized }: PersonalSkillsPanelProps
       onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
       return;
     }
-    if (!res.ok || !res.data) {
-      setUploadError(`${res.code}: ${res.message}`);
+    if (!res.ok || !res.data?.preview) {
+      setUploadError(`无法预览，请检查文件格式和大小。请求号 ${res.requestId ?? '未知'}`);
       return;
     }
     setUploadPreview(res.data.preview);
@@ -209,7 +256,37 @@ export function PersonalSkillsPanel({ onUnauthorized }: PersonalSkillsPanelProps
     setConflictActive(res.data.preview.conflict);
   };
 
+  function finishImport(skill: PersonalSkillItem) {
+    closeUpload();
+    setConflictActive(false);
+    setBanner({ kind:'ok', text:`技能包「${skill.name}」（v${skill.version}，共 ${skill.file_count} 个文件）已导入。` });
+    if (onImported) setImportedId(skill.skill_id);
+  }
+
+  async function reconcileImport(pending: PendingImport) {
+    setSubmitting(true);
+    const items = await loadSkills();
+    setSubmitting(false);
+    const saved = items?.find(item => matchesImport(item, pending));
+    if (saved) finishImport(saved);
+  }
+
   const submitUpload = async (strategy: 'error' | 'overwrite' | 'rename') => {
+    if (pendingImport || submitting || !uploadPreview || (strategy === 'overwrite' && !confirmOverwrite)) return;
+    const pending: PendingImport = {
+      name: strategy === 'rename' ? renameInput.trim() : uploadPreview.name,
+      digest: uploadPreview.content_sha256,
+      existingIds: new Set(skills.map(item => item.skill_id)),
+    };
+    if (strategy === 'overwrite') {
+      if (!uploadPreview.existing_skill_id || !uploadPreview.existing_version) {
+        setConfirmOverwrite(false);
+        setUploadError('原技能版本未知，请重新选择文件并预览。');
+        return;
+      }
+      pending.previous = {id: uploadPreview.existing_skill_id, version: uploadPreview.existing_version};
+    }
+    setConfirmOverwrite(false);
     if (pickedFiles.length === 0) {
       setUploadError('请先选择 SKILL.md、文件夹或 .zip 压缩包。');
       return;
@@ -219,7 +296,7 @@ export function PersonalSkillsPanel({ onUnauthorized }: PersonalSkillsPanelProps
     const res = await uploadPersonalSkillPackage({
       files: pickedFiles,
       conflictStrategy: strategy,
-      customName: strategy === 'rename' ? renameInput : undefined,
+      customName: strategy === 'rename' ? pending.name : undefined,
       previewOnly: false,
       enabled: true,
     });
@@ -228,22 +305,21 @@ export function PersonalSkillsPanel({ onUnauthorized }: PersonalSkillsPanelProps
       onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
       return;
     }
-    if (!res.ok || !res.data?.skill) {
+    if (res.aborted) return;
+    if (res.ok && res.data?.mode === 'saved' && res.data.skill && matchesImport(res.data.skill, pending)) {
+      finishImport(res.data.skill);
+      if (!onImported) await loadSkills();
+      return;
+    }
+    if (res.httpStatus >= 400 && res.httpStatus < 500 && res.httpStatus !== 408) {
       if (res.code === 'SKILL_NAME_CONFLICT') {
         setConflictActive(true);
       }
-      setUploadError(`${res.code}: ${res.message}`);
+      setUploadError(res.code === 'SKILL_NAME_CONFLICT' ? '名称已被占用，请换一个名称或重新预览。' : `导入失败，旧版未变。请求号 ${res.requestId ?? '未知'}`);
       return;
     }
-    setUploadOpen(false);
-    setPickedFiles([]);
-    setUploadPreview(null);
-    setConflictActive(false);
-    setBanner({
-      kind: 'ok',
-      text: `技能包「${res.data.skill.name}」（v${res.data.skill.version}，共 ${res.data.skill.file_count} 个文件）已导入，旧版未受异常上传破坏。`,
-    });
-    await loadSkills();
+    setPendingImport(pending);
+    await reconcileImport(pending);
   };
 
   const handleConfirmDelete = async () => {
@@ -294,6 +370,9 @@ export function PersonalSkillsPanel({ onUnauthorized }: PersonalSkillsPanelProps
             type="button"
             data-testid="btn-open-create-skill"
             onClick={() => {
+              setCreateName('');
+              setCreateDesc('');
+              setCreateContent(DEFAULT_SKILL_MD);
               setCreateError(null);
               setCreateOpen(true);
             }}
@@ -316,7 +395,7 @@ export function PersonalSkillsPanel({ onUnauthorized }: PersonalSkillsPanelProps
             className="inline-flex items-center gap-1.5 rounded-[9px] bg-[var(--primary)] px-3.5 py-1.5 text-[13px] font-medium text-white hover:bg-[var(--primary-hover)]"
           >
             <Upload className="h-3.5 w-3.5" />
-            <span>上传目录 / 压缩包</span>
+            <span>导入 SKILL.md、目录或 ZIP</span>
           </button>
         </div>
       </div>
@@ -353,12 +432,15 @@ export function PersonalSkillsPanel({ onUnauthorized }: PersonalSkillsPanelProps
           state={{
             kind: 'empty',
             title: '暂无个人 Skill',
-            description: '点击右上角「新建技能」在线编写 SKILL.md，或「上传目录 / 压缩包」导入已有技能包。',
+            description: '在线编写 SKILL.md，或导入单文件、目录或 ZIP。',
           }}
         />
       ) : (
         <div data-testid="skills-list" className="space-y-3">
-          {skills.map((skill) => (
+          {skills.map((skill) => {
+            const pinned = draft.skills?.find(item => item.skill_id === skill.skill_id);
+            const selected = pinned?.version === skill.version;
+            return (
             <div
               key={skill.skill_id}
               data-testid={`skill-card-${skill.name}`}
@@ -384,6 +466,15 @@ export function PersonalSkillsPanel({ onUnauthorized }: PersonalSkillsPanelProps
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
+                {writable && skill.enabled && current?.lifecycle !== 'archived' && <button type="button" aria-pressed={selected}
+                  disabled={!pinned && (draft.skills?.length ?? 0) >= 5}
+                  className="rounded-lg border border-[var(--line)] px-3 py-1.5 text-xs aria-pressed:bg-[var(--tint)] disabled:opacity-50"
+                  onClick={() => {
+                    const other = (draft.skills ?? []).filter(item => item.skill_id !== skill.skill_id);
+                    setDraft({...draft, skills: selected ? other : [...other, {skill_id: skill.skill_id, version: skill.version}]});
+                  }}>
+                  {selected ? `本轮已选 v${skill.version}` : pinned ? `从 v${pinned.version} 切换至 v${skill.version}` : `本轮选用 v${skill.version}`}
+                </button>}
                 <button
                   type="button"
                   aria-pressed={skill.enabled}
@@ -437,7 +528,7 @@ export function PersonalSkillsPanel({ onUnauthorized }: PersonalSkillsPanelProps
                 </button>
               </div>
             </div>
-          ))}
+          );})}
         </div>
       )}
 
@@ -447,7 +538,7 @@ export function PersonalSkillsPanel({ onUnauthorized }: PersonalSkillsPanelProps
         maxWidthClass="max-w-2xl"
         title="新建个人 Skill"
         description="仅需填写技能名称与 SKILL.md 正文，重名时将拦截并保留已有技能。"
-        onClose={() => !submitting && setCreateOpen(false)}
+        onClose={cancelCreate}
       >
         <form
           data-testid="skill-create-modal"
@@ -516,7 +607,7 @@ export function PersonalSkillsPanel({ onUnauthorized }: PersonalSkillsPanelProps
             <button
               type="button"
               disabled={submitting}
-              onClick={() => setCreateOpen(false)}
+              onClick={cancelCreate}
               className="rounded-[9px] border border-[var(--line)] px-3 py-1.5 text-[13px]"
             >
               取消
@@ -539,7 +630,7 @@ export function PersonalSkillsPanel({ onUnauthorized }: PersonalSkillsPanelProps
         maxWidthClass="max-w-2xl"
         title={`编辑技能 · ${editTarget?.name ?? ''}`}
         description="修改简介或 SKILL.md 内容，保存后递增版本号；未修改的附件文件自动保留。"
-        onClose={() => !submitting && setEditTarget(null)}
+        onClose={cancelEdit}
       >
         <form
           data-testid="skill-edit-modal"
@@ -588,7 +679,7 @@ export function PersonalSkillsPanel({ onUnauthorized }: PersonalSkillsPanelProps
             <button
               type="button"
               disabled={submitting}
-              onClick={() => setEditTarget(null)}
+              onClick={cancelEdit}
               className="rounded-[9px] border border-[var(--line)] px-3 py-1.5 text-[13px]"
             >
               取消
@@ -664,23 +755,29 @@ export function PersonalSkillsPanel({ onUnauthorized }: PersonalSkillsPanelProps
         maxWidthClass="max-w-3xl"
         title="上传 Skill 文件、目录或 ZIP 压缩包"
         description="上传前先解析预览目录树与安全校验；异常路径、符号链接、超限体积或失败的覆盖操作均不会影响旧版。"
-        onClose={() => !submitting && setUploadOpen(false)}
+        onClose={cancelUpload}
       >
         <div data-testid="skill-upload-modal" className="space-y-3.5">
-          <div>
-            <label htmlFor="skill-upload-files" className="block text-[12px] font-medium">
-              选择文件（支持单个 SKILL.md、多文件目录或 .zip 压缩包）
+          <fieldset disabled={submitting || !!pendingImport} className="grid min-w-0 gap-3 text-sm sm:grid-cols-3">
+            <label className="min-w-0">单个 SKILL.md
+              <input type="file" accept=".md" className="block w-full" onChange={e => void handleFilesSelected(Array.from(e.target.files ?? []), 'single')} />
             </label>
-            <input
-              id="skill-upload-files"
-              data-testid="input-skill-upload-files"
-              type="file"
-              multiple
-              onChange={(e) => void handleFilesSelected(Array.from(e.target.files ?? []))}
-              className="mt-1 block w-full text-[13px]"
-            />
-          </div>
+            {directorySupported ? <label className="min-w-0">技能目录
+              <input type="file" multiple {...{webkitdirectory: ''}} className="block w-full"
+                onChange={e => void handleFilesSelected(Array.from(e.target.files ?? []), 'directory')} />
+            </label> : <p>浏览器不支持目录上传，请将目录压缩为 ZIP 后导入。</p>}
+            <label className="min-w-0">ZIP 压缩包
+              <input type="file" accept=".zip" data-testid="input-skill-upload-files" className="block w-full"
+                onChange={e => void handleFilesSelected(Array.from(e.target.files ?? []), 'zip')} />
+            </label>
+          </fieldset>
 
+          {pendingImport && <div role="status" className="space-y-2 rounded-lg bg-[var(--tint)] p-3 text-sm">
+            <p>「{pendingImport.name}」导入结果未确认，可能已写入。请核对技能列表，避免重复提交。</p>
+            <button type="button" disabled={submitting} className="underline" onClick={() => void reconcileImport(pendingImport)}>
+              {submitting ? '正在核对…' : '重新核对技能列表'}
+            </button>
+          </div>}
           {uploadError && (
             <div
               role="alert"
@@ -746,7 +843,7 @@ export function PersonalSkillsPanel({ onUnauthorized }: PersonalSkillsPanelProps
                 <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
                 <span>
                   检测到同名技能「{uploadPreview.name}」（当前线上为 v
-                  {uploadPreview.existing_version ?? 1}）：覆盖将替换原内容并递增版本；改名将保留原版本。
+                  {uploadPreview.existing_version ?? '未知'}）。覆盖会创建新版，历史轮次不变。改名可保留两个技能。
                 </span>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -754,6 +851,7 @@ export function PersonalSkillsPanel({ onUnauthorized }: PersonalSkillsPanelProps
                   type="text"
                   aria-label="改名后的技能名称"
                   data-testid="input-skill-rename"
+                  disabled={submitting || !!pendingImport}
                   value={renameInput}
                   onChange={(e) => setRenameInput(e.target.value)}
                   className="rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1 font-mono text-[12px]"
@@ -761,7 +859,7 @@ export function PersonalSkillsPanel({ onUnauthorized }: PersonalSkillsPanelProps
                 <button
                   type="button"
                   data-testid="btn-conflict-rename"
-                  disabled={submitting}
+                  disabled={submitting || !!pendingImport || !renameInput.trim() || renameInput.trim() === uploadPreview.name}
                   onClick={() => void submitUpload('rename')}
                   className="rounded-[9px] bg-[var(--primary)] px-3 py-1 text-[12px] font-medium text-white"
                 >
@@ -770,8 +868,8 @@ export function PersonalSkillsPanel({ onUnauthorized }: PersonalSkillsPanelProps
                 <button
                   type="button"
                   data-testid="btn-conflict-overwrite"
-                  disabled={submitting}
-                  onClick={() => void submitUpload('overwrite')}
+                  disabled={submitting || !!pendingImport}
+                  onClick={() => setConfirmOverwrite(true)}
                   className="rounded-[9px] border border-red-500/40 bg-red-600 px-3 py-1 text-[12px] font-medium text-white"
                 >
                   确认覆盖原技能
@@ -785,7 +883,7 @@ export function PersonalSkillsPanel({ onUnauthorized }: PersonalSkillsPanelProps
               type="button"
               disabled={submitting}
               data-testid="btn-cancel-upload-skill"
-              onClick={() => setUploadOpen(false)}
+              onClick={cancelUpload}
               className="rounded-[9px] border border-[var(--line)] px-3 py-1.5 text-[13px]"
             >
               取消
@@ -793,7 +891,7 @@ export function PersonalSkillsPanel({ onUnauthorized }: PersonalSkillsPanelProps
             {!conflictActive && (
               <button
                 type="button"
-                disabled={submitting || pickedFiles.length === 0}
+                disabled={submitting || !!pendingImport || !uploadPreview}
                 data-testid="btn-submit-upload-skill"
                 onClick={() => void submitUpload('error')}
                 className="rounded-[9px] bg-[var(--primary)] px-4 py-1.5 text-[13px] font-medium text-white disabled:opacity-50"
@@ -802,6 +900,14 @@ export function PersonalSkillsPanel({ onUnauthorized }: PersonalSkillsPanelProps
               </button>
             )}
           </div>
+        </div>
+      </AccessibleModal>
+
+      <AccessibleModal open={confirmOverwrite} title={`覆盖技能「${uploadPreview?.name}」？`}
+        description="此操作将替换整个技能目录并启用新版。已挂载的历史轮次保持原版本。" onClose={() => setConfirmOverwrite(false)}>
+        <div className="flex justify-end gap-3 text-sm">
+          <button data-initial-focus onClick={() => setConfirmOverwrite(false)}>取消</button>
+          <button className="rounded-lg bg-[var(--primary)] px-3 py-2 text-white" onClick={() => void submitUpload('overwrite')}>确认覆盖</button>
         </div>
       </AccessibleModal>
 
