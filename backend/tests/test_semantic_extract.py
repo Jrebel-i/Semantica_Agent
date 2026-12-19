@@ -1260,3 +1260,52 @@ def test_same_anchor_distinct_mention_ids_cannot_collapse_into_one_rule():
     s["mentions"].append(dict(s["mentions"][0], mention_id="m2"))
     x = claim(s, exceptions=["不含税"])
     assert s["id"] in validate_extract(TARGET, [s], batch(x))[1]
+
+
+def test_markdown_bullet_restriction_strips_list_prefix_and_keeps_rule_strict():
+    text = "- 涉及平台 A 时必须区分主平台与子平台；渠道角色不能代替平台识别。"
+    s = source(
+        text, statement_type="boundary", mention_role="boundary_patch", normalized_term="平台识别"
+    )
+    x = claim(
+        s,
+        target="平台识别",
+        statement_type="boundary",
+        object="主平台与子平台",
+        conditions=["涉及平台 A 时必须区分主平台与子平台"],
+        exceptions=["渠道角色不能代替平台识别"],
+    )
+    answer = batch(x) | dict(core_definitions=[], exceptions_and_boundaries=[x])
+    assert not validate_extract("平台识别", [s], answer)[1]
+    x_missing = claim(
+        s,
+        target="平台识别",
+        statement_type="boundary",
+        object="主平台与子平台",
+        conditions=[],
+        exceptions=["渠道角色不能代替平台识别"],
+    )
+    ans_missing = batch(x_missing) | dict(
+        core_definitions=[], exceptions_and_boundaries=[x_missing]
+    )
+    assert s["id"] in validate_extract("平台识别", [s], ans_missing)[1]
+
+
+def test_definition_table_cell_compound_valid_noun_not_forced_as_condition():
+    text = "| 整体利润 | 主利润、有效净利、平台利润三类合计 |"
+    s = source(text, statement_type="definition", normalized_term="整体利润")
+    s["table_header"] = "| 说法 | 含义 |"
+    x = claim(s, target="整体利润", object="整体利润", conditions=[], exceptions=[])
+    assert not validate_extract("整体利润", [s], batch(x))[1]
+    for bad_text, stype, role in (
+        ("| 整体利润 | 有效 |", "definition", "primary_def"),
+        ("| 整体利润 | 有效期内统计 |", "definition", "primary_def"),
+        ("| 整体利润 | 仅统计有效净利 |", "definition", "primary_def"),
+        ("| 整体利润 | 有效净利 |", "filter", "primary_def"),
+    ):
+        sb = source(bad_text, statement_type=stype, mention_role=role, normalized_term="整体利润")
+        sb["table_header"] = "| 说法 | 含义 |"
+        xb = claim(sb, target="整体利润", statement_type=stype, object="整体利润", conditions=[])
+        group = "filters_and_exclusions" if stype == "filter" else "core_definitions"
+        ans = batch(xb) | {"core_definitions": [], group: [xb]}
+        assert sb["id"] in validate_extract("整体利润", [sb], ans)[1], bad_text

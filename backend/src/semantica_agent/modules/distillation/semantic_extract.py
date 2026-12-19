@@ -162,13 +162,15 @@ MAP_SYSTEM = (
 
 2. quote 必须逐字复制对应 source.text 全文。
    assertion 必须是同一 source.text 中连续、完整的原文陈述。
-   单条陈述直接复制整个 text。summary_claim 仅供理解，
+   单条陈述必须完整逐字复制整个 source.text 作为 assertion（包括行首列表符号如 "- "、"1. " 等，
+   严禁删去行首符号或截断）。summary_claim 仅供理解，
    禁止将其作为原文、断言或公式依据，禁止补写解释性文字。
 
 3. object 优先逐字复制明确提供的提及对象。
    无明确对象且原文为独立 SQL 聚合公式时，object 逐字复制输入 target，
    不使用 SQL 操作数字段。简单字段筛选使用原文等式左侧字段名。
    其他情况（含 definition 等非公式陈述）的 object 必须逐字取自 source.text，
+   仅填核心业务主体词（不带外侧装饰性中英文引号；若行首为 "- **主体**：..." 形式取主体本身），
    不得填写 source.text 中未出现的标题或改写名称，无法确定则标记待核实。
 
 4. 独立 SQL 聚合公式必须完整逐字复制到 assertion 和 formula。
@@ -180,6 +182,8 @@ MAP_SYSTEM = (
    按从左到右顺序，将每个含业务限定（比较符、等式、IN、IS NULL、范围词或否定）的完整单元格逐字复制到
    conditions 或 exceptions，去掉单元格外侧空白和分隔竖线；
    含否定或例外的单元格归入 exceptions，其余含业务限定的单元格归入 conditions。
+   非表格正文同样遵循：不含否定或排除词（如不、未、无、非、除、排除、禁止、但）的
+   条件陈述放入 conditions，不要误放入 exceptions。
    保留括号、比较符、百分比、单位、范围词和否定，不得省略任何含限定的单元格。
    例如整行 "| field = 'X' | 默认范围(≥90%) |"：quote 和 assertion 均为该完整行，
    conditions 须按顺序同时包含 ["field = 'X'", "默认范围(≥90%)"]，unit 填“%”。
@@ -478,12 +482,39 @@ def _formula_clause(rule, clause):
     )
 
 
+_LIST_PREFIX = re.compile(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)")
+_TEMPORAL_OR_STATE_VALID = re.compile(r"有效(?:期|范围|时间|日|状态)")
+
+
 def _strip_target_prefix(part: str, target: str) -> str:
-    if part == target:
-        return ""
-    if part.startswith(target):
-        return part[len(target) :].lstrip(":：、 \t")
-    return part
+    stripped = _LIST_PREFIX.sub("", part)
+    for prefix in (target, f"**{target}**", f"`{target}`"):
+        if stripped == prefix:
+            return ""
+        if stripped.startswith(prefix):
+            return stripped[len(prefix) :].lstrip(":：、 \t")
+    return stripped
+
+
+def _cell_has_non_subject_qualifier(cell: str, rule) -> bool:
+    if cell == rule.target:
+        return False
+    found = QUALIFIERS.findall(cell)
+    if not found:
+        return False
+    if (
+        rule.statement_type == "definition"
+        and all(q == "有效" for q in found)
+        and not _TEMPORAL_OR_STATE_VALID.search(cell)
+        and re.sub(r"有效|\s+", "", cell)
+        and all(
+            m.end() < len(cell)
+            and (cell[m.end()].isalnum() or "\u4e00" <= cell[m.end()] <= "\u9fff")
+            for m in re.finditer(r"有效", cell)
+        )
+    ):
+        return False
+    return True
 
 
 def _is_metadata_clause(core: str, rule) -> bool:
@@ -509,7 +540,7 @@ def _qualifiers(rule, cells, clauses):
             elif (
                 _COMPARISON.search(cell)
                 or re.search(r"\bIN\s*\(", cell, re.I)
-                or (cell != rule.target and QUALIFIERS.search(cell))
+                or _cell_has_non_subject_qualifier(cell, rule)
             ):
                 conditions.append(cell)
         return (
