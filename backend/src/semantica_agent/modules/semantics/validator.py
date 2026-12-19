@@ -6,7 +6,9 @@ import re
 from dataclasses import asdict, dataclass
 from typing import Any
 
+import sqlglot
 import yaml
+from sqlglot import exp
 
 from semantica_agent.core.errors import AppError
 
@@ -313,9 +315,35 @@ def _valid_predicate(text: str) -> bool:
 
 
 def numeric_aggregate_fields(sql_text: str) -> set[str]:
-    """Include arithmetic and nested calls inside SUM and AVG, ignoring quoted text."""
+    """Check numeric inputs of SUM and AVG, excluding conditional predicates."""
     if aggregate := _SINGLE_SUM.fullmatch(sql_text):
         return {aggregate[1]}
+    try:
+        tree = sqlglot.parse_one(sql_text, read="doris")
+    except (sqlglot.errors.SqlglotError, RecursionError):
+        return _numeric_fields_fallback(sql_text)
+
+    def condition(node):
+        return isinstance(node.parent, (exp.If, exp.Case)) and node.arg_key == "this"
+
+    cleaned = _STRING_LITERAL_RE.sub(" ", sql_text)
+    fields = set()
+    for aggregate in tree.find_all(exp.Sum, exp.Avg):
+        for node in aggregate.walk(prune=condition):
+            if condition(node):
+                continue
+            if isinstance(node, exp.Column):
+                fields.add(".".join(part.name for part in node.parts))
+            elif isinstance(node, exp.Func) and not node.args:
+                token = node.sql(dialect="doris").strip().removesuffix("()").lower()
+                if re.fullmatch(r"[a-z_][a-z0-9_]*", token) and re.search(
+                    rf"\b{re.escape(token)}\b(?!\s*\()", cleaned, re.I
+                ):
+                    fields.add(token)
+    return fields
+
+
+def _numeric_fields_fallback(sql_text: str) -> set[str]:
     cleaned = _STRING_LITERAL_RE.sub(" ", sql_text)
     names = set()
     depth = 0

@@ -69,7 +69,10 @@ class PinnedTableProof(_StrictModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
     table_fqn: str = Field(min_length=1)
+    raw_table_fqn: str = Field(min_length=1)
     columns: tuple[str, ...] = Field(default_factory=tuple)
+    raw_columns: tuple[str, ...] = Field(default_factory=tuple)
+    partition_columns: tuple[str, ...] = Field(default_factory=tuple)
     grain_candidates: tuple[tuple[str, ...], ...] = Field(default_factory=tuple)
     query_policy: str = "queryable"
     snapshot_ref: str | None = None
@@ -81,7 +84,10 @@ class PinnedTableProof(_StrictModel):
         if not isinstance(values, Mapping):
             return values
         data = dict(values)
+        data.setdefault("raw_table_fqn", data.get("table_fqn"))
         data["columns"] = tuple(data.get("columns") or ())
+        data["raw_columns"] = tuple(data.get("raw_columns") or data["columns"])
+        data["partition_columns"] = tuple(data.get("partition_columns") or ())
         data["grain_candidates"] = tuple(
             tuple(candidate) for candidate in (data.get("grain_candidates") or ())
         )
@@ -90,10 +96,17 @@ class PinnedTableProof(_StrictModel):
     @model_validator(mode="after")
     def normalize_schema(self) -> Self:
         object.__setattr__(self, "table_fqn", _normalize_fqn(self.table_fqn))
+        if self.raw_table_fqn.casefold() != self.table_fqn:
+            raise ValueError("raw table name must match the pinned schema")
         object.__setattr__(
             self,
             "columns",
             tuple(_normalize_identifier(column) for column in self.columns),
+        )
+        if tuple(map(_normalize_identifier, self.raw_columns)) != self.columns:
+            raise ValueError("raw column names must match the pinned schema")
+        object.__setattr__(
+            self, "partition_columns", tuple(map(_normalize_identifier, self.partition_columns))
         )
         object.__setattr__(
             self,
@@ -104,6 +117,12 @@ class PinnedTableProof(_StrictModel):
             ),
         )
         return self
+
+    def exact_column_name(self, physical: str) -> str:
+        normalized = _normalize_identifier(physical)
+        if self.columns.count(normalized) != 1:
+            raise ValueError("physical column must resolve uniquely")
+        return self.raw_columns[self.columns.index(normalized)]
 
 
 class PinnedZoneBCatalog(_StrictModel):
@@ -243,6 +262,7 @@ class PinnedZoneBCatalog(_StrictModel):
                 {
                     "table_fqn": table_fqn,
                     "columns_json": columns_json,
+                    "partition_columns_json": partition_columns_json,
                     "grain_candidates_json": grain_candidates_json,
                     "query_policy": query_policy,
                     "project_id": row_project_id,
@@ -251,6 +271,7 @@ class PinnedZoneBCatalog(_StrictModel):
                 for (
                     table_fqn,
                     columns_json,
+                    partition_columns_json,
                     grain_candidates_json,
                     query_policy,
                     row_project_id,
@@ -259,6 +280,7 @@ class PinnedZoneBCatalog(_StrictModel):
                     select(
                         ZoneBTableSnapshot.table_fqn,
                         ZoneBTableSnapshot.columns_json,
+                        ZoneBTableSnapshot.partition_columns_json,
                         ZoneBTableSnapshot.grain_candidates_json,
                         ZoneBTableSnapshot.query_policy,
                         ZoneBTableSnapshot.project_id,
@@ -284,11 +306,7 @@ class PinnedZoneBCatalog(_StrictModel):
         if len(parts) == 3:
             return [table for table in self.tables if _table_parts(table.table_fqn) == parts]
         if len(parts) == 2:
-            return [
-                table
-                for table in self.tables
-                if _table_parts(table.table_fqn)[1:] == parts
-            ]
+            return [table for table in self.tables if _table_parts(table.table_fqn)[1:] == parts]
         return []
 
     def resolve_table(self, table_ref: str) -> PinnedTableProof | AdmissionBlocker:
@@ -297,8 +315,7 @@ class PinnedZoneBCatalog(_StrictModel):
             return AdmissionBlocker(
                 code="TABLE_NOT_FOUND",
                 message=(
-                    f"no queryable table matches {table_ref!r} "
-                    f"in snapshot {self.b_snapshot_ref}"
+                    f"no queryable table matches {table_ref!r} in snapshot {self.b_snapshot_ref}"
                 ),
                 location="source_table",
             )
@@ -320,11 +337,15 @@ class AdmissionBlocker(_StrictModel):
 class AdmittedSqlVariant(_StrictModel):
     metric_ref: str
     source_table_fqn: str
+    raw_table_fqn: str
     formula: str
     logical_formula: str
     required_filters: list[str] = Field(default_factory=list)
     explanatory_notes: list[str] = Field(default_factory=list)
     logical_fields: dict[str, str] = Field(default_factory=dict)
+    physical_column_casing: dict[str, str] = Field(default_factory=dict)
+    proven_dimensions: list[str] = Field(default_factory=list)
+    partition_fields: dict[str, str] = Field(default_factory=dict)
     grain_columns: list[str] = Field(default_factory=list)
 
 
@@ -352,7 +373,7 @@ def stable_variant_metric_ref(
     metric_slug = _slug_with_digest(
         metric_name,
         prefix="m",
-        max_length=110 - len(suffix),
+        max_length=48 - len(suffix),
         digest_length=12,
     )
     return f"metric:{domain_slug}__{metric_slug}{suffix}"
@@ -438,8 +459,7 @@ def prove_sql_variant(
         formula_node = _parse_single_sql(formula_sql, reject_queries=True)
         formula_qualifiers = _column_qualifiers(formula_node)
         if any(
-            not _qualifier_matches(qualifier, table.table_fqn)
-            for qualifier in formula_qualifiers
+            not _qualifier_matches(qualifier, table.table_fqn) for qualifier in formula_qualifiers
         ):
             return _blocked(
                 "TABLE_MISMATCH",
@@ -471,9 +491,7 @@ def prove_sql_variant(
             filter_node = _parse_single_sql(predicate, reject_queries=True)
         except ValueError as exc:
             blockers.append(
-                AdmissionBlocker(
-                    code="FILTER_REJECTED", message=str(exc), location="filter"
-                )
+                AdmissionBlocker(code="FILTER_REJECTED", message=str(exc), location="filter")
             )
             continue
         for column in _columns_from_node(filter_node):
@@ -489,19 +507,16 @@ def prove_sql_variant(
             )
         except ValueError as exc:
             blockers.append(
-                AdmissionBlocker(
-                    code="FILTER_REJECTED", message=str(exc), location="filter"
-                )
+                AdmissionBlocker(code="FILTER_REJECTED", message=str(exc), location="filter")
             )
 
+    proven_dimensions = []
     for column_name in evidence.dimension_columns:
         try:
             dimension_node = _parse_column_reference(column_name)
         except ValueError as exc:
             blockers.append(
-                AdmissionBlocker(
-                    code="COLUMN_NOT_FOUND", message=str(exc), location="dimension"
-                )
+                AdmissionBlocker(code="COLUMN_NOT_FOUND", message=str(exc), location="dimension")
             )
             continue
         blocker = _prove_column(table, dimension_node, "dimension")
@@ -510,6 +525,7 @@ def prove_sql_variant(
         else:
             physical = _normalize_identifier(dimension_node.name)
             rewritten_fields[physical] = _logical_name(physical, evidence.logical_field_map)
+            proven_dimensions.append(rewritten_fields[physical])
 
     grain_physical = [_normalize_identifier(column) for column in evidence.grain_columns]
     if not grain_physical:
@@ -526,9 +542,7 @@ def prove_sql_variant(
                 grain_node = _parse_column_reference(column_name)
             except ValueError as exc:
                 blockers.append(
-                    AdmissionBlocker(
-                        code="COLUMN_NOT_FOUND", message=str(exc), location="grain"
-                    )
+                    AdmissionBlocker(code="COLUMN_NOT_FOUND", message=str(exc), location="grain")
                 )
                 continue
             blocker = _prove_column(table, grain_node, "grain")
@@ -547,14 +561,20 @@ def prove_sql_variant(
                 AdmissionBlocker(
                     code="GRAIN_UNPROVEN",
                     message=(
-                        "explicit physical grain does not exactly match "
-                        "a pinned grain candidate"
+                        "explicit physical grain does not exactly match a pinned grain candidate"
                     ),
                     location="grain",
                 )
             )
 
-    resolved_collision = _resolved_field_collision(rewritten_fields)
+    partition_fields = {}
+    for physical in table.partition_columns:
+        if blocker := _prove_column(table, exp.column(physical), "partition"):
+            blockers.append(blocker)
+        else:
+            partition_fields[physical] = _logical_name(physical, evidence.logical_field_map)
+    all_fields = rewritten_fields | partition_fields
+    resolved_collision = _resolved_field_collision(all_fields)
     if resolved_collision is not None:
         blockers.append(resolved_collision)
 
@@ -563,6 +583,7 @@ def prove_sql_variant(
     if blockers:
         return SqlVariantProofResult(blockers=blockers)
 
+    rewritten_filters = list(dict.fromkeys(rewritten_filters))
     metric_ref = stable_variant_metric_ref(
         evidence.domain,
         evidence.metric_name,
@@ -572,11 +593,15 @@ def prove_sql_variant(
         admitted=AdmittedSqlVariant(
             metric_ref=metric_ref,
             source_table_fqn=table.table_fqn,
+            raw_table_fqn=table.raw_table_fqn,
             formula=formula_sql,
             logical_formula=logical_formula,
             required_filters=rewritten_filters,
             explanatory_notes=list(evidence.explanatory_notes),
             logical_fields=rewritten_fields,
+            physical_column_casing={key: table.exact_column_name(key) for key in all_fields},
+            proven_dimensions=list(dict.fromkeys(proven_dimensions)),
+            partition_fields=partition_fields,
             grain_columns=grain,
         )
     )
@@ -618,6 +643,15 @@ def _table_from_row(
         item.get("column_name", item.get("name")) if isinstance(item, Mapping) else item
         for item in raw_columns
     ]
+    partitions = _row_value(row, "partition_columns")
+    if partitions is None:
+        partitions = _row_value(row, "partition_columns_json")
+        if partitions is None:
+            partitions = []
+        elif isinstance(partitions, str):
+            partitions = json.loads(partitions)
+    if not isinstance(partitions, (tuple, list)):
+        raise ValueError("invalid pinned partition column list")
     raw_grain = _row_value(row, "grain_candidates")
     if raw_grain is None:
         raw_grain = _json_value(_row_value(row, "grain_candidates_json"), [])
@@ -625,6 +659,8 @@ def _table_from_row(
     return PinnedTableProof(
         table_fqn=str(_row_value(row, "table_fqn") or ""),
         columns=[str(column) for column in columns if column is not None],
+        raw_columns=_row_value(row, "raw_columns") or (),
+        partition_columns=partitions,
         grain_candidates=grain_candidates,
         query_policy=str(_row_value(row, "query_policy") or "queryable"),
         snapshot_ref=snapshot_ref,
@@ -684,10 +720,7 @@ def _normalize_table_key(value: str) -> str:
 
 def _slug(value: str, *, fallback: str) -> str:
     normalized = (
-        unicodedata.normalize("NFKD", str(value))
-        .encode("ascii", "ignore")
-        .decode()
-        .lower()
+        unicodedata.normalize("NFKD", str(value)).encode("ascii", "ignore").decode().lower()
     )
     slug = _SLUG_PART.sub("_", normalized).strip("_")
     if not slug:
@@ -718,7 +751,6 @@ def _canonical_filter(value: str) -> str:
         return sqlglot.parse_one(text, read="presto").sql(dialect="presto")
     except (sqlglot.errors.SqlglotError, RecursionError):
         return text
-
 
 
 def _parse_single_sql(text: str, *, reject_queries: bool) -> exp.Expression:
@@ -850,8 +882,6 @@ def _is_filter_literal(node: exp.Expression) -> bool:
     return isinstance(node, (exp.Literal, exp.Boolean)) or (
         isinstance(node, exp.Neg) and isinstance(node.this.unnest(), exp.Literal)
     )
-
-
 
 
 def _columns_from_node(node: exp.Expression) -> list[exp.Column]:

@@ -16,6 +16,19 @@ from semantica_agent.modules.semantics.topics import parse_topic, sha
 from .evidence_identity import Rule, Statement, overlaps
 from .feedback import digest
 from .formula_syntax import aggregate_operands, looks_like_aggregate, split_top_level_assignment
+from .sql_variant_admission import (
+    AdmissionBlocker,
+    prove_sql_variant,
+    stable_variant_metric_ref,
+)
+from .sql_variant_plan import (
+    VariantConflict,
+    document_variants,
+    source_pairs,
+    supported_dimensions,
+    variant_dataset,
+    variant_metric,
+)
 from .statement_identity import (
     applicable,
     formula_identity,
@@ -24,6 +37,26 @@ from .statement_identity import (
     scenario_identity,
 )
 from .topic_evidence import SourceSpan, TopicBinding
+
+_AMBIGUOUS_OWNER = AdmissionBlocker(
+    code="AMBIGUOUS_SIBLING_OWNER",
+    message="同篇文档包含多个 SQL 变体，筛选或维度归属不唯一",
+    location="siblings",
+)
+_RESTRICTIONS = AdmissionBlocker(
+    code="UNSUPPORTED_RESTRICTIONS",
+    message="SQL 变体含未支持的业务条件、例外、有效期或精度约束，须人工审校",
+    location="restrictions",
+)
+_SAFE_MESSAGES = {
+    _AMBIGUOUS_OWNER.code: _AMBIGUOUS_OWNER.message,
+    _RESTRICTIONS.code: _RESTRICTIONS.message,
+    "GRAIN_UNPROVEN": "物理粒度未经固定快照证明，请核实粒度字段",
+    "TABLE_NOT_FOUND": "固定快照缺少可查询的来源表",
+    "COLUMN_NOT_FOUND": "固定快照缺少所需的物理列",
+    "FILTER_REJECTED": "筛选条件未通过校验，请核实依据后重建",
+    "MULTI_SOURCE_UNSUPPORTED": "SQL 变体仅支持单一物理来源",
+}
 
 
 @dataclass
@@ -114,7 +147,25 @@ def native_concept(name, ref, label, description):
 
 
 class NativePlan:
-    def __init__(self, docs, claims, warehouse):
+    def __init__(
+        self,
+        docs,
+        claims,
+        warehouse,
+        *,
+        zone_b_catalog=None,
+        document_texts=None,
+        document_lines=None,
+        sql_variant_evidence=None,
+    ):
+        self.zone_b_catalog = zone_b_catalog
+        self.document_texts = document_texts or {}
+        self.document_lines = document_lines or {}
+        self.variant_domains = {}
+        self.sql_variant_evidence = sql_variant_evidence or {}
+        self.review_blockers: list[dict] = []
+        self.field_pairs: list[dict] = []
+        self.sql_variant_refs: set[str] = set()
         self.before = docs
         self.docs = deepcopy(docs)
         self.claims = claims
@@ -160,13 +211,16 @@ class NativePlan:
             else set()
         )
         refs.add(_domain(r.business_domain))
+        if r.business_domain:
+            refs.add(stable_variant_metric_ref(r.business_domain, "x").split(":")[1].split("__")[0])
         return [
             a
             for a in self.names[r.target.casefold()]
             if a.kind in kinds
             and (ignore_window or not isinstance(r, Rule) or applicable(r, a))
             and (
-                a.ref.split(":")[1].split("__")[0] in refs
+                self.variant_domains.get(a.ref) == r.business_domain
+                or a.ref.split(":")[1].split("__")[0] in refs
                 or (owner and a.file_path in self.owners and self.owners[a.file_path] is owner)
             )
         ]
@@ -624,9 +678,210 @@ class NativePlan:
                     raise ValueError("场景引用多个时期的同名指标，须明确有效期")
                 self.scenario(c, {key: values[0][1] for key, values in versions.items()})
 
+    def _review_variant(self, group, evidence, blockers, ref=None):
+        ref = ref or stable_variant_metric_ref(
+            evidence.domain, evidence.metric_name, evidence.filter_predicates
+        )
+        diagnostics = [
+            dict(
+                code=b.code,
+                location=b.location,
+                target_ref=ref,
+                message=_SAFE_MESSAGES.get(
+                    b.code, "SQL 变体未通过物理或语义校验，请核实依据后重建"
+                ),
+            )
+            for b in blockers
+        ]
+        self.review_blockers.extend(diagnostics)
+        first = diagnostics[0]
+        for c in group:
+            c.route("review_blocker", "", f"[{first['code']}] {first['message']}")
+
+    def _mount_variant(self, group, admitted, note_spans):
+        path, model, dataset = variant_dataset(self.docs, self.before, admitted)
+        dimensions = supported_dimensions(
+            self.assets, model["name"], dataset["name"], admitted.proven_dimensions
+        )
+        spans = {
+            tuple(s.model_dump().values()): s for sources in note_spans.values() for s in sources
+        }
+        metric, topic = variant_metric(group[0].statement, admitted, dimensions, note_spans)
+        ref = admitted.metric_ref
+        existing = [
+            m for m in dataset["metrics"] if m["nonportable_extensions"][0]["data"]["ref"] == ref
+        ]
+        if existing != [metric]:
+            if ref in self.assets:
+                for c in group:
+                    c.conflict([self.assets[ref]])
+                return
+            if ref in self.sql_variant_refs or any(
+                obj["name"].casefold() == metric["name"].casefold()
+                for obj in dataset["fields"] + dataset["metrics"]
+            ):
+                raise VariantConflict("METRIC_CONFLICT", "同名或同标识指标口径不同", "metrics")
+            dataset["metrics"].append(metric)
+        if topic:
+            topic_path, doc = topic
+            if self.docs.get(topic_path, doc) != doc:
+                raise VariantConflict("TOPIC_CONFLICT", "已有专题与说明不一致", "knowledge_refs")
+            section = doc["sections"][0]
+            if topic_path not in self.before:
+                previous = next((b for b in self.bindings if b.knowledge_ref == doc["ref"]), None)
+                if previous:
+                    spans.update(
+                        {tuple(s.model_dump().values()): s for s in previous.source_evidence_refs}
+                    )
+                    self.bindings.remove(previous)
+                self.bindings.append(
+                    TopicBinding(
+                        knowledge_ref=doc["ref"],
+                        section_anchor=section["section_anchor"],
+                        content_sha256=section["content_sha256"],
+                        source_evidence_refs=list(spans.values()),
+                    )
+                )
+                self.docs[topic_path] = doc
+            for c in group[1:]:
+                if c.statement.statement_type != "filter" or not any(
+                    tuple(s.model_dump().values()) in spans for s in c.spans()
+                ):
+                    continue
+                c.paragraph = doc["ref"] + "#" + section["section_anchor"]
+                c.paragraph_sha256 = section["content_sha256"]
+        if not model["datasets"]:
+            model["datasets"].append(dataset)
+            self.docs[path] = model
+        else:
+            for index, ds in enumerate(model["datasets"]):
+                if ds["name"] == dataset["name"]:
+                    model["datasets"][index] = dataset
+                    break
+        if ref not in self.sql_variant_refs:
+            self.field_pairs.extend(
+                dict(
+                    old_field=admitted.physical_column_casing[key],
+                    new_field=value,
+                    target_asset=ref,
+                    status="matched",
+                )
+                for key, value in (admitted.logical_fields | admitted.partition_fields).items()
+            )
+        self.physical.add(ref)
+        self.sql_variant_refs.add(ref)
+        self.variant_domains[ref] = group[0].statement.business_domain
+        for c in group:
+            c.route("metric", ref, "已核实冻结快照的物理来源、粒度和逻辑字段，待人工审校")
+
+    def _has_unsupported_restrictions(self, rule, peers, evidence):
+        if (
+            rule.conditions
+            or rule.exceptions
+            or rule.effective_from
+            or rule.effective_to
+            or rule.precision != "不适用"
+        ):
+            return True
+        accounted = {
+            re.sub(r"\s+", " ", value.strip().strip("`")).casefold()
+            for value in (*evidence.filter_predicates, *evidence.explanatory_notes)
+        }
+        for peer in peers:
+            s = peer.statement
+            if s.exceptions or s.effective_from or s.effective_to or s.precision != "不适用":
+                return True
+            if s.statement_type == "filter":
+                for cond in s.conditions:
+                    normalized = re.sub(r"\s+", " ", cond.strip().strip("`")).casefold()
+                    if normalized and normalized not in accounted:
+                        return True
+            elif s.conditions:
+                return True
+        return False
+
+    def _plan_variants(self):
+        all_targets = {
+            c.statement.target.casefold()
+            for c in self.claims
+            if c.statement.statement_type == "formula"
+        }
+        documents = defaultdict(list)
+        for claim in self.claims:
+            for pair in source_pairs(claim) or {None}:
+                documents[pair].append(claim)
+        candidates = []
+        routed = set()
+        for pair, claims in documents.items():
+            variants, ambiguous = document_variants(
+                claims,
+                self.document_texts.get(pair, ""),
+                self.document_lines.get(pair, {}),
+                self.sql_variant_evidence,
+                all_targets=all_targets,
+            )
+            candidates.extend(variants)
+            for peer in ambiguous:
+                peer.route(
+                    "review_blocker", "", f"[{_AMBIGUOUS_OWNER.code}] {_AMBIGUOUS_OWNER.message}"
+                )
+                routed.add(id(peer))
+        for candidate in candidates:
+            rule = candidate.claim.statement
+            evidence = candidate.evidence
+            group = [candidate.claim, *candidate.peers]
+            if any(id(c) in routed for c in group):
+                raise ValueError("同一陈述存在多个 SQL 变体归属")
+            routed.update(id(c) for c in group)
+            blockers = [_AMBIGUOUS_OWNER] if candidate.ambiguous else []
+            if self._has_unsupported_restrictions(rule, candidate.peers, evidence):
+                blockers.append(_RESTRICTIONS)
+            if blockers:
+                self._review_variant(group, evidence, blockers)
+                continue
+            proof = prove_sql_variant(evidence, self.zone_b_catalog)
+            if not proof.is_admitted:
+                self._review_variant(group, evidence, proof.blockers)
+                continue
+            try:
+                self._mount_variant(group, proof.admitted, candidate.note_spans)
+            except VariantConflict as exc:
+                blocker = AdmissionBlocker(code=exc.code, message=str(exc), location=exc.location)
+                self._review_variant(group, evidence, [blocker], proof.admitted.metric_ref)
+        if self.sql_variant_refs:
+            self.assets = build_assets(self.docs, include_yaml=False)
+            for ref in sorted(self.sql_variant_refs):
+                asset = self.assets[ref]
+                for name in _aliases(asset):
+                    if not any(existing.ref == ref for existing in self.names[name]):
+                        self.names[name].append(asset)
+        return routed
+
     def build(self):
         groups = defaultdict(list)
+        variants = (
+            self._plan_variants() if self.warehouse and self.zone_b_catalog is not None else set()
+        )
+        if self.review_blockers:
+            first = self.review_blockers[0]
+            for c in self.claims:
+                if c.destination != "review_blocker":
+                    c.route(
+                        "review_blocker",
+                        "",
+                        f"[{first['code']}] 同批存在阻断项：{first['message']}",
+                    )
+                    c.paragraph = c.paragraph_sha256 = ""
+            self.docs = deepcopy(self.before)
+            self.bindings.clear()
+            self.unassigned.clear()
+            self.physical.clear()
+            self.sql_variant_refs.clear()
+            self.field_pairs.clear()
+            return []
         for c in self.claims:
+            if id(c) in variants:
+                continue
             s = c.statement
             if s.statement_type == "skip":
                 c.route("skip", "", "已确认跳过，无需生成资产")
