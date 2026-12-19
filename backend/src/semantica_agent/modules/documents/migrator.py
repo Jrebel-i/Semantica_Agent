@@ -21,6 +21,7 @@ from .statements import (
     extract_observed_distribution_tokens,
     is_clean_navigation_preview_row,
     narrative_restricted,
+    observed_distribution_for_span,
     preserves_qualifiers,
     provenance_section_lines,
     restricted,
@@ -650,7 +651,11 @@ def audit_dual_model_outputs(
                 if isinstance(start, int) and isinstance(end, int):
                     original = original[start:end]
             is_obs, obs_tokens = (
-                extract_observed_distribution_tokens(original)
+                (
+                    observed_distribution_for_span(lines, start_line, end_line)
+                    if m_raw.get("start_offset") is None and m_raw.get("end_offset") is None
+                    else extract_observed_distribution_tokens(original)
+                )
                 if statement == "skip"
                 else (False, frozenset())
             )

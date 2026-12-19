@@ -245,10 +245,12 @@ def gather_many(engine, settings, *, user_id, frozen, targets):
         gathered = groups[names[mention["normalized_term"].strip().casefold()]]
         key = evidence_fingerprint(anchor, text)
         source_kind = mention.get("_source_kind")
-        status, reason = classify(mention, text, source_kind=source_kind)
+        status, reason = classify(
+            mention, text, source_kind=source_kind, table_header=mention.get("_table_header")
+        )
         if (
             status == "EXCLUDED"
-            and source_kind not in ("NAVIGATION_PREVIEW", "PROVENANCE")
+            and source_kind not in ("NAVIGATION_PREVIEW", "PROVENANCE", "OBSERVED_DISTRIBUTION")
             and mention.get("triage_category") in ("SCENARIO_CONTEXT", "SKIP_DISTILL")
         ):
             status, reason = "PENDING", "核对背景或跳过依据"

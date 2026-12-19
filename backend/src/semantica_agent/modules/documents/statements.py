@@ -198,6 +198,36 @@ def narrative_restricted(
     )
 
 
+_OBS_FILTER_VALUE_HEADER = re.compile(
+    r"^(?:值组合|筛选值|过滤值|filter[ _]values?|value[ _]combination)$",
+    re.I,
+)
+_SQL_IDENT = r"[A-Za-z_][A-Za-z0-9_.]*"
+_SQL_LIT = r"(?:'[^'\n]*'|-?\d+(?:\.\d+)?)"
+_OBS_SQL_COMPLETE = re.compile(
+    rf"^(?:{_SQL_IDENT}\s*(?:<>|!=|<=|>=|=|<|>)\s*{_SQL_LIT}"
+    rf"|(?:NOT\s+)?{_SQL_IDENT}\s+(?:NOT\s+)?LIKE\s+'[^'\n]*'"
+    rf"|{_SQL_IDENT}\s+IS\s+(?:NOT\s+)?NULL"
+    rf"|(?:NOT\s+)?{_SQL_IDENT}\s+(?:NOT\s+)?IN\s*\(\s*{_SQL_LIT}(?:\s*,\s*{_SQL_LIT})*\s*\))$",
+    re.I,
+)
+_OBS_SQL_TRUNCATED = re.compile(
+    rf"^(?:NOT\s+)?{_SQL_IDENT}\s+(?:NOT\s+)?IN\s*\(\s*"
+    rf"(?:{_SQL_LIT}\s*,\s*)*(?:'[^'\n]*|{_SQL_LIT})?$",
+    re.I,
+)
+
+
+def _is_observed_sql_predicate(cell: str) -> bool:
+    stripped = unicodedata.normalize("NFKC", cell).strip().strip("`").strip()
+    if not stripped:
+        return False
+    if stripped.endswith(("...", "…")):
+        body = stripped.rstrip(".…").strip()
+        return bool(body and _OBS_SQL_TRUNCATED.fullmatch(body))
+    return bool(_OBS_SQL_COMPLETE.fullmatch(stripped))
+
+
 def extract_observed_distribution_tokens(text: str) -> tuple[bool, frozenset[str]]:
     normalized = unicodedata.normalize("NFKC", text)
     rows = [
@@ -227,16 +257,58 @@ def extract_observed_distribution_tokens(text: str) -> tuple[bool, frozenset[str
             for col, h in enumerate(headers)
             if _SAMPLE_DATE_HEADER.fullmatch(h.strip()) and not _RULE_HEADER.search(h)
         }
+        filter_value_columns = {
+            col for col, h in enumerate(headers) if _OBS_FILTER_VALUE_HEADER.fullmatch(h.strip())
+        }
         for row in rows[start + 1 : table["end_line"]]:
             for col, val in enumerate(_table_cells(row["text"])):
                 stripped = val.strip("`").strip()
+                if not stripped or stripped in {"—", "-"}:
+                    continue
                 if (col in numeric_columns and _NUMERIC_CELL.fullmatch(stripped)) or (
                     col in sample_date_columns and _ISO_DATE_CELL.fullmatch(stripped)
                 ):
                     allowed_tokens.add(stripped)
+                elif col in filter_value_columns:
+                    if not _is_observed_sql_predicate(val):
+                        return False, frozenset()
                 elif narrative_restricted(val, statement_type="skip", _check_table=False):
                     return False, frozenset()
     return True, frozenset(allowed_tokens)
+
+
+def observed_distribution_for_span(
+    lines: list[dict], start_line: int, end_line: int
+) -> tuple[bool, frozenset[str]]:
+    if not (1 <= start_line <= end_line <= len(lines)):
+        return False, frozenset()
+    original = "\n".join(row["text"] for row in lines[start_line - 1 : end_line])
+    direct = extract_observed_distribution_tokens(original)
+    if direct[0]:
+        return direct
+    nonempty = [i for i in range(start_line, end_line + 1) if lines[i - 1]["text"].strip()]
+    if not nonempty:
+        return False, frozenset()
+    for table in _observed_distribution_tables(lines):
+        data_start = table["start_line"] + 2
+        if data_start <= nonempty[0] and nonempty[-1] <= table["end_line"]:
+            header = lines[table["start_line"] - 1]["text"]
+            sep = lines[table["start_line"]]["text"]
+            body = "\n".join(lines[i - 1]["text"] for i in nonempty)
+            return extract_observed_distribution_tokens(f"{header}\n{sep}\n{body}")
+    return False, frozenset()
+
+
+def is_observed_distribution_rows(text: str, header_text: str | None = None) -> bool:
+    if extract_observed_distribution_tokens(text)[0]:
+        return True
+    if not header_text or "\n" in header_text or "\r" in header_text or "|" not in header_text:
+        return False
+    headers = _table_cells(header_text)
+    if not headers:
+        return False
+    sep = "|" + "|".join("---" for _ in headers) + "|"
+    return extract_observed_distribution_tokens(f"{header_text}\n{sep}\n{text}")[0]
 
 
 def is_observed_distribution_text(text: str) -> bool:

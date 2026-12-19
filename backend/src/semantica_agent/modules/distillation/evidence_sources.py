@@ -17,6 +17,7 @@ from semantica_agent.modules.documents.snapshots import (
 )
 from semantica_agent.modules.documents.statements import (
     is_clean_navigation_preview_row,
+    observed_distribution_for_span,
     provenance_section_lines,
     table_header_for_row,
 )
@@ -267,13 +268,17 @@ def iter_sources(engine, settings, *, user_id, frozen, target, mention_ids=None,
                 source_kind = "NAVIGATION_PREVIEW"
             elif nonempty_span and all(line in prov_lines for line in nonempty_span):
                 source_kind = "PROVENANCE"
+            elif observed_distribution_for_span(
+                data["lines"], anchor["start_line"], anchor["end_line"]
+            )[0]:
+                source_kind = "OBSERVED_DISTRIBUTION"
         if source_kind:
             mention = dict(
                 mention,
                 _source_kind=source_kind,
                 _table_header=(
-                    table_header_for_row(data["lines"], anchor["start_line"])
-                    if source_kind == "NAVIGATION_PREVIEW"
+                    header_text
+                    if source_kind in ("NAVIGATION_PREVIEW", "OBSERVED_DISTRIBUTION")
                     else None
                 ),
             )

@@ -591,6 +591,111 @@ def test_phase4_hyphenated_id_narrative_dates_skip_verbatim_and_row_anchors():
     }
 
 
+def test_phase4b_observed_distribution_rows_filter_values_and_overview_banner():
+    from semantica_agent.modules.distillation.evidence_identity import classify
+    from semantica_agent.modules.documents.review import is_source_note
+
+    # 1. Row-only slice inside observed distribution table passes Stage 1 & Stage 2.
+    freq_doc = "| 看板 | 查询次数 | 最近使用 |\n|---|---|---|\n| 机票业绩月报 | 1 | 2026-08-19 |"
+    row_text = "| 机票业绩月报 | 1 | 2026-08-19 |"
+    header_text = "| 看板 | 查询次数 | 最近使用 |"
+    row_skip = dict(
+        statement(row_text, "skip", "SKIP_DISTILL"),
+        mention_role="note",
+        start_line=3,
+        end_line=3,
+        applicable_scope="来源频次",
+    )
+    assert not audit_statements(freq_doc, [row_skip], [row_skip])["verification_diffs"]
+    assert (
+        classify(
+            row_skip,
+            row_text,
+            source_kind="OBSERVED_DISTRIBUTION",
+            table_header=header_text,
+        )[0]
+        == "EXCLUDED"
+    )
+    src_row, ans_row = narrative(row_text, "skip")
+    src_row.update(source_kind="OBSERVED_DISTRIBUTION", table_header=header_text)
+    src_row["mentions"][0].update(triage_category="SKIP_DISTILL", mention_role="note")
+    assert not validate_extract("ADP", [src_row], ans_row)[1]
+
+    # 2. Filter-value distribution table with SQL predicates & continuation rows passes verbatim,
+    # while normative prose or aggregate formulas in 值组合 stay blocked.
+    dist_doc = (
+        "| 字段 | 值组合 | 出现次数 | 占比 |\n"
+        "|---|---|---|---|\n"
+        "| gpg_buyer_group | gpg_buyer_group = 'Group3' | 5 | 100.0% |\n"
+        "|  | NOT main_carrier IN ('UO', '5J', 'TR', ... | 71 | 4.9% |"
+    )
+    dist_skip = dict(
+        statement(dist_doc, "skip", "SKIP_DISTILL"),
+        mention_role="note",
+        start_line=1,
+        end_line=4,
+        applicable_scope="观测样本分布",
+    )
+    assert not audit_statements(dist_doc, [dist_skip], [dist_skip])["verification_diffs"]
+    assert classify(dist_skip, dist_doc, source_kind="OBSERVED_DISTRIBUTION")[0] == "EXCLUDED"
+    for bad_cell in (
+        "仅限国内机票，不含退票",
+        "status = 'OK'，仅限国内",
+        "status = 'OK' only domestic",
+        "status = 'OK' -- only domestic",
+        "status = 'OK' abc",
+        "status = 'OK' ... only domestic",
+        "status IN (",
+        "SUM(amount) > 10",
+        "status = 'OK' AND active = 1",
+    ):
+        bad_dist = (
+            "| 字段 | 值组合 | 出现次数 | 占比 |\n"
+            "|---|---|---|---|\n"
+            f"| status | {bad_cell} | 5 | 100.0% |"
+        )
+        bad_skip = dict(
+            statement(bad_dist, "skip", "SKIP_DISTILL"),
+            mention_role="note",
+            start_line=1,
+            end_line=3,
+            applicable_scope="观测样本分布",
+        )
+        assert "RESTRICTED_STATEMENT" in {
+            d["code"]
+            for d in audit_statements(bad_dist, [bad_skip], [bad_skip])["verification_diffs"]
+        }
+        assert classify(bad_skip, bad_dist, source_kind="OBSERVED_DISTRIBUTION")[0] == "PENDING"
+
+    # 3. Overview banner passes verbatim via is_source_note; normative/off-format stay blocked.
+    banner = (
+        "> 变体 2 个 | 来源看板: `Business Analysis - GPG - AM`, `机票业绩月报` "
+        "| 生成: 2026-09-18 14:10"
+    )
+    assert is_source_note([{"text": banner}], banner)
+    banner_skip = dict(
+        statement(banner, "skip", "SKIP_DISTILL"),
+        mention_role="note",
+        start_line=1,
+        end_line=1,
+        applicable_scope="元信息",
+    )
+    assert not audit_statements(banner, [banner_skip], [banner_skip])["verification_diffs"]
+    for bad_banner in (
+        "> 变体 1 个 | 来源看板: `仅限国内` | 生成: 2026-09-18 14:10",
+        "> 变体 1 个 | 来源看板: `Board` | 生成时间: 2026-09-18 14:10",
+        "> 变体 1 个 | 来源看板: `Board` | 生成: 2026-09-18 14:10:30Z",
+    ):
+        assert not is_source_note([{"text": bad_banner}], bad_banner)
+        bad_banner_skip = dict(banner_skip, summary_claim=bad_banner)
+        assert "RESTRICTED_STATEMENT" in {
+            d["code"]
+            for d in audit_statements(bad_banner, [bad_banner_skip], [bad_banner_skip])[
+                "verification_diffs"
+            ]
+        }
+
+
 def test_same_anchor_requires_each_distinct_statement():
     claims = ["订单按原价结算。", "订单按月入账。"]
     text = "".join(claims)

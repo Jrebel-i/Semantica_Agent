@@ -12,6 +12,7 @@ from semantica_agent.modules.documents.statements import (
     ROUTE_CONTRACT,
     STATEMENT_ROLES,
     is_clean_navigation_preview_row,
+    is_observed_distribution_rows,
     is_verified_provenance_text,
     narrative_restricted,
     restricted,
@@ -339,6 +340,10 @@ def _grounded(target, source, claim):
                         or (
                             source.get("source_kind") == "PROVENANCE"
                             and is_verified_provenance_text(text)
+                        )
+                        or (
+                            source.get("source_kind") == "OBSERVED_DISTRIBUTION"
+                            and is_observed_distribution_rows(text, source.get("table_header"))
                         )
                         or is_source_note([{"text": text}], text.strip().removeprefix("- "))
                     )

@@ -4,7 +4,7 @@ import json
 import re
 from typing import Any
 
-from .statements import ROUTE_CONTRACT
+from .statements import ROUTE_CONTRACT, narrative_restricted
 from .statements import observed_distribution_tables as _shared_observed_distribution_tables
 
 Record = dict[str, Any]
@@ -207,7 +207,13 @@ _HTML_TAGS = frozenset(
 _SQL_LITERAL_BRANCH = re.compile(r"(?<![A-Za-z0-9_])(['\"])([^'\"\n]{1,64})\1\s*=\s*\1\2\1")
 _GENERATED = re.compile(
     r"(?:生成时间|导出时间|generated[ _]at|exported[ _]at)\s*[:：]\s*"
-    r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2})?Z?",
+    r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?",
+    re.I,
+)
+_OVERVIEW_BANNER = re.compile(
+    r"^>\s*变体\s+\d+\s+个\s*\|\s*来源看板\s*[:：]\s*"
+    r"(`[^`|，,；;。！？!?\n]{1,80}`(?:\s*,\s*`[^`|，,；;。！？!?\n]{1,80}`){0,7})\s*\|\s*"
+    r"生成\s*[:：]\s*\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}$",
     re.I,
 )
 _SOURCE_SECTION = re.compile(
@@ -216,11 +222,21 @@ _SOURCE_SECTION = re.compile(
 
 
 def is_source_note(rows: list[Record], claim: str) -> bool:
-    """Only an isolated timestamp explicitly labelled as document provenance."""
+    """Only an isolated timestamp or overview banner explicitly labelled as document provenance."""
     if len(rows) != 1:
         return False
-    text = rows[0]["text"].strip().removeprefix("- ")
-    return bool(_GENERATED.fullmatch(text) and text == claim.strip())
+    raw = rows[0]["text"].strip()
+    text = raw.removeprefix("- ")
+    if _GENERATED.fullmatch(text) and text == claim.strip():
+        return True
+    banner = _OVERVIEW_BANNER.fullmatch(raw)
+    if banner and raw == claim.strip():
+        boards = [part.strip().strip("`").strip() for part in banner.group(1).split(",")]
+        return bool(boards) and all(
+            board and not narrative_restricted(board, statement_type="skip", _check_table=False)
+            for board in boards
+        )
+    return False
 
 
 def _is_sql_parameter_line(text: str) -> bool:

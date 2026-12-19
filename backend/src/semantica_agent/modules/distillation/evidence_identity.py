@@ -7,7 +7,11 @@ from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 
-from semantica_agent.modules.documents.statements import is_verified_provenance_text, restricted
+from semantica_agent.modules.documents.statements import (
+    is_observed_distribution_rows,
+    is_verified_provenance_text,
+    restricted,
+)
 
 _SOURCE = ("project_id", "doc_id", "version_id", "parser_version", "section_id")
 
@@ -86,12 +90,16 @@ def _specific(value: object) -> bool:
     return _known(value) and value.strip() != "不适用"
 
 
-def classify(mention: dict, text: str, *, source_kind=None) -> tuple[str, str]:
+def classify(mention: dict, text: str, *, source_kind=None, table_header=None) -> tuple[str, str]:
     """Only an unambiguous S04 background/skip pair can leave the denominator."""
     if (
-        source_kind in ("NAVIGATION_PREVIEW", "PROVENANCE")
+        source_kind in ("NAVIGATION_PREVIEW", "PROVENANCE", "OBSERVED_DISTRIBUTION")
         and _known(text)
         and (source_kind != "PROVENANCE" or is_verified_provenance_text(text))
+        and (
+            source_kind != "OBSERVED_DISTRIBUTION"
+            or is_observed_distribution_rows(text, table_header)
+        )
         and mention.get("triage_category") == "SKIP_DISTILL"
         and mention.get("mention_role") == "note"
         and mention.get("statement_type") == "skip"
@@ -118,6 +126,8 @@ def classify(mention: dict, text: str, *, source_kind=None) -> tuple[str, str]:
         reason = (
             "经核验的导航预览，不生成结构化规则"
             if source_kind == "NAVIGATION_PREVIEW"
+            else "经核验的观测频次或分布样本，不生成结构化规则"
+            if source_kind == "OBSERVED_DISTRIBUTION"
             else "经核验的来源与置信度元信息，不生成结构化规则"
         )
         return "EXCLUDED", reason
