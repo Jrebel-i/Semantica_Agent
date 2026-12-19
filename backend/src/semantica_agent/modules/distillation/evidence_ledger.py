@@ -141,7 +141,7 @@ def coverage(db, run_id, *, before_routing=False):
                 if (
                     not destination
                     or (
-                        destination != "skip"
+                        destination not in ("skip", "review_blocker")
                         and not link.get("target_ref")
                         and run
                         and run.proposal_id
@@ -173,9 +173,12 @@ def coverage(db, run_id, *, before_routing=False):
                     kind,
                     {"rule", "reuse", "concept"} if kind == "definition" else {"rule", "reuse"},
                 )
+                allowed.add("review_blocker")
+                if kind in ("filter", "definition", "boundary"):
+                    allowed.add("metric")
                 if link.get("destination") not in allowed or not link.get("reason"):
                     blocked = True
-                elif link.get("target_ref") or link["destination"] == "skip":
+                elif link.get("target_ref") or destination in ("skip", "review_blocker"):
                     destinations[link["destination"]] += 1
         if required and status == "EXCLUDED":
             blocked = True

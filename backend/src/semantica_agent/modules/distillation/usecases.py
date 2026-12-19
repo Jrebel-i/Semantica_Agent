@@ -430,7 +430,7 @@ def _compute_evidence_sha256(
     payload = {
         **(
             {"review": impact_summary, "base": base_c_commit}
-            if "review_dependencies" in impact_summary
+            if "review_dependencies" in impact_summary or impact_summary.get("review_only_blocker")
             else {}
         ),
         "a_snapshot_ref": a_snapshot_ref,
@@ -2045,7 +2045,16 @@ def patch_distillation_draft(
                 "semantica", {"schema_version": 1}
             ).setdefault("pending_metrics", []).append(unassigned)
             payload.files = [FileChangeInput(file_path=path, structured_doc=doc)]
-        if payload.files is not None:
+        if current_impact.get("review_only_blocker"):
+            if payload.files is not None:
+                raise AppError(
+                    status_code=409,
+                    code="DISTILL_REVIEW_ONLY_BLOCKED",
+                    message="只审阻断提案不支持直接附加提交文件，请补齐依据或驳回后重建",
+                )
+            prepared_files, base_commits = [], {}
+            manifest_sha256, impact_summary = manifest_digest([]), dict(current_impact)
+        elif payload.files is not None:
             if proposal.source == "manual":
                 require_permission(actor, "knowledge:assets", project_id=project_id)
             if not payload.files:
@@ -2118,7 +2127,7 @@ def patch_distillation_draft(
                 target["scenario_ref"] = scenario_ref
         if payload.topic_bindings:
             require_permission(actor, "knowledge:assets", project_id=project_id)
-        if project.project_type == "warehouse":
+        if project.project_type == "warehouse" and prepared_files:
             impact_summary["evidence_parents"] = approved_evidence.parents(
                 session, project, prepared_files
             )
@@ -2640,7 +2649,6 @@ def decide_distillation_item(
         if payload.action == "approve":
             from .evidence_ledger import require_reviewed
 
-            require_reviewed(session, proposal, actor.user.user_id, settings)
             if not current_rev.base_c_commit or not current_rev.evidence_sha256:
                 raise AppError(
                     status_code=409,
@@ -2658,6 +2666,15 @@ def decide_distillation_item(
                 check_origin(session, project, proposal, actor)
                 raise
             raw_files, recorded_base_commits = reviewed_files(current_rev)
+            if reviewed.get("review_only_blocker") or (
+                not raw_files and not reviewed.get("evidence_only")
+            ):
+                raise AppError(
+                    status_code=409,
+                    code="DISTILL_REVIEW_ONLY_BLOCKED",
+                    message="只审阻断提案不含可执行文件，禁止直接批准或提交",
+                )
+            require_reviewed(session, proposal, actor.user.user_id, settings)
             if any(f["file_path"].endswith(".md") for f in raw_files):
                 if payload.disclosure != "confirmed":
                     raise AppError(
