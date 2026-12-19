@@ -1627,6 +1627,10 @@ def test_explicit_calculation_accompanies_aggregate_shorthand_without_inferring_
     )
     task = stage(client, text)
     assert task["stage"] == "staged_candidate"
+    assert any(
+        fact["reason"] == "aggregate_shorthand"
+        for fact in gateway.generate_calls[0]["reference_checks"]
+    )
     assert not task["requires_human_review"]
     detail = client.get(f"{ZONE}/documents/{task['doc_id']}").json()["data"]
     assert detail["published_version_id"] is None and detail["business_questions"] == []
@@ -1671,3 +1675,284 @@ def test_storage_key_guarantees_do_not_require_a_business_choice():
         dict(status="warning", confirmed_decisions=[1], verified_mentions=[dict(start_line=10)]),
     )
     assert review.business_questions([result]) == []
+
+
+def _indexed_lines(text):
+    return [
+        dict(line_no=i, text=value, section_id="s") for i, value in enumerate(text.splitlines(), 1)
+    ]
+
+
+def test_typed_evidence_helpers_detect_only_verified_shapes():
+    from types import SimpleNamespace
+
+    from semantica_agent.modules.documents import notices, references, review
+
+    lines = _indexed_lines(
+        "# Metric\n```sql\nSUM(net_amt)\n```\n\nSUM(...)\n\n"
+        "| status | frequency |\n|---|---|\n| active | 12 |"
+    )
+    assert review.formula_context(lines) == [
+        dict(
+            function="SUM",
+            field="net_amt",
+            expression="SUM(net_amt)",
+            expression_line=3,
+            shorthand_line=6,
+            heading_line=1,
+        )
+    ]
+    facts = references.checks(
+        None,
+        None,
+        SimpleNamespace(folder_path="", project_id="p", doc_id="d"),
+        "other",
+        lines,
+    )
+    assert [fact["reason"] for fact in facts] == [
+        "aggregate_shorthand",
+        "observed_distribution",
+    ]
+    assert facts[0]["line"] == 6 and facts[1]["line"] == 8 and facts[1]["end_line"] == 10
+    tables = review.observed_distribution_tables(lines)
+    assert tables == [dict(start_line=8, end_line=10)]
+    notes = notices.collect(lines, [], [])
+    assert {note["code"] for note in notes} == {"OBSERVED_DISTRIBUTION"}
+    guidance = review.template_guidance(
+        _indexed_lines("```sql\nSELECT * WHERE dt = {{start_date}}\nCASE WHEN 'day' = 'day'\n```")
+    )
+    assert "疑似动态参数行=[2]" in guidance
+    assert "疑似 SQL 字面量分支行=[3]" in guidance
+    assert any(
+        note["code"] == "SQL_TEMPLATE"
+        for note in notices.collect(
+            _indexed_lines("```sql\nSELECT * WHERE dt = {{start_date}}\n```"), [], []
+        )
+    )
+    for ambiguous in (
+        "# Metric\n```sql\nSUM(a)\n```\nSUM(...)\n# Other\n```sql\nSUM(b)\n```",
+        "# Metric\n```sql\nAVG(net_amt)\n```\nSUM(...)",
+        "# Metric\nSUM(...)\n```sql\nSUM(net_amt)\n```",
+    ):
+        assert not review.formula_context(_indexed_lines(ambiguous))
+
+
+def test_sql_literal_comparison_is_not_a_parameter_marker():
+    from semantica_agent.modules.documents import notices, review
+
+    assert review.sql_template_hints(_indexed_lines("```sql\nWHERE 'all' = 'active'\n```")) == {
+        "parameter_lines": [],
+        "literal_branch_lines": [],
+        "block_lines": [],
+    }
+    assert review.sql_template_hints(_indexed_lines("```sql\nWHERE 'all' = 'all'\n```")) == {
+        "parameter_lines": [],
+        "literal_branch_lines": [2],
+        "block_lines": [2],
+    }
+    variants = _indexed_lines(
+        "```sql\nWHERE ('all' = 'all')\nCASE WHEN ('day' = 'day') THEN 1 END\n"
+        "CASE 'all' = 'all'\n```\n\n```sql\nSELECT * WHERE dt >= <start_date>\n"
+        "SELECT '<span>' || <time>\nSELECT '<br>'\n```"
+    )
+    hints = review.sql_template_hints(variants)
+    assert hints == {
+        "parameter_lines": [8, 9],
+        "literal_branch_lines": [2, 3, 4],
+        "block_lines": [2, 8],
+    }
+    guidance = review.template_guidance(variants)
+    assert "疑似动态参数行=[8, 9]" in guidance
+    assert "疑似 SQL 字面量分支行=[2, 3, 4]" in guidance
+    sql_notes = [n for n in notices.collect(variants, [], []) if n["code"] == "SQL_TEMPLATE"]
+    assert [n["start_line"] for n in sql_notes] == [2, 8]
+    assert review.sql_template_hints(_indexed_lines("```sql\nSELECT '<br>'\n```")) == {
+        "parameter_lines": [],
+        "literal_branch_lines": [],
+        "block_lines": [],
+    }
+
+
+@pytest.mark.parametrize(
+    "pending",
+    [
+        {"reason": "简写缺少 operand", "proof": 1},
+        {"reason": "aggregate_shorthand", "proof": 1, "detail": "extra"},
+        {"reason": "aggregate_shorthand", "proof": 2},
+    ],
+)
+def test_typed_reconciliation_rejects_non_exact_questions(pending):
+    from semantica_agent.modules.documents import batches, references
+
+    piece = batches.Piece(_indexed_lines("# Metric\nSUM(net_amt)\nSUM(...)"), [])
+    facts = [
+        dict(
+            reason="aggregate_shorthand",
+            proof=1,
+            line=3,
+            shorthand_line=3,
+            expression_line=2,
+            heading_line=1,
+            function="SUM",
+            field="net_amt",
+            expression="SUM(net_amt)",
+        )
+    ]
+    gen = dict(pending_verification_items=[pending])
+    verified = dict(
+        status="ok",
+        verified_mentions=[{"normalized_term": "metric"}],
+        confirmed_proofs=[1],
+        verification_diffs=[],
+        pending_verification_items=[],
+    )
+    result = references.reconcile(piece, gen, verified, facts)
+    assert result["pending_verification_items"] == [pending]
+    valid_gen = dict(pending_verification_items=[dict(reason="aggregate_shorthand", proof=1)])
+    assert (
+        references.reconcile(piece, valid_gen, verified, facts)["pending_verification_items"] == []
+    )
+    for bad_fact in (
+        dict(reason="aggregate_shorthand", proof=1, line=3),
+        dict(
+            reason="aggregate_shorthand",
+            line=3,
+            shorthand_line=3,
+            expression_line=2,
+            heading_line=1,
+        ),
+        dict(
+            reason="aggregate_shorthand",
+            proof=1,
+            line=3,
+            shorthand_line=3,
+            expression_line=999,
+            heading_line=1,
+            function="DROP TABLE",
+            field="x y",
+            expression="anything",
+        ),
+        dict(
+            reason="aggregate_shorthand",
+            proof=1,
+            line=3,
+            shorthand_line=3,
+            expression_line=2,
+            heading_line=1,
+            function="SUM",
+            field="other_amt",
+            expression="SUM(other_amt)",
+        ),
+    ):
+        assert (
+            references.reconcile(piece, valid_gen, verified, [bad_fact])[
+                "pending_verification_items"
+            ]
+            == valid_gen["pending_verification_items"]
+        )
+    reversed_piece = batches.Piece(_indexed_lines("# Metric\nSUM(...)\nSUM(net_amt)"), [])
+    reversed_fact = [
+        dict(
+            reason="aggregate_shorthand",
+            proof=1,
+            line=2,
+            shorthand_line=2,
+            expression_line=3,
+            heading_line=1,
+            function="SUM",
+            field="net_amt",
+            expression="SUM(net_amt)",
+        )
+    ]
+    assert (
+        references.reconcile(reversed_piece, valid_gen, verified, reversed_fact)[
+            "pending_verification_items"
+        ]
+        == valid_gen["pending_verification_items"]
+    )
+    window2 = batches.Piece(
+        [dict(line_no=20, text="- 聚合: `SUM(...)`", section_id="s")],
+        [dict(line_no=1, text="# Metric", section_id="s")],
+    )
+    cross_fact = [
+        dict(
+            reason="aggregate_shorthand",
+            proof=1,
+            line=20,
+            shorthand_line=20,
+            expression_line=5,
+            heading_line=1,
+            function="SUM",
+            field="net_amt",
+            expression="SUM(net_amt)",
+        )
+    ]
+    assert (
+        references.reconcile(window2, valid_gen, verified, cross_fact)["pending_verification_items"]
+        == []
+    )
+
+
+def test_distribution_reconciliation_requires_the_whole_table_window():
+    from semantica_agent.modules.documents import batches, references
+
+    facts = [dict(reason="observed_distribution", proof=1, line=2, end_line=4)]
+    gen = dict(pending_verification_items=[dict(reason="observed_distribution", proof=1)])
+    verified = dict(
+        status="ok",
+        verified_mentions=[{"normalized_term": "distribution"}],
+        confirmed_proofs=[1],
+        verification_diffs=[],
+        pending_verification_items=[],
+    )
+    partial = batches.Piece(_indexed_lines("title\n| status | frequency |\n|---|---|"), [])
+    full = batches.Piece(_indexed_lines("title\n| status | frequency |\n|---|---|\n| ok | 4 |"), [])
+    assert partial.payload(dict(reference_checks=facts))["reference_checks"] == []
+    assert full.payload(dict(reference_checks=facts))["reference_checks"] == facts
+    assert references.reconcile(partial, gen, verified, facts)["pending_verification_items"]
+    assert references.reconcile(full, gen, verified, facts)["pending_verification_items"] == []
+
+
+def test_typed_reconciliation_rejects_warning_or_unconfirmed_verifier():
+    from semantica_agent.modules.documents import batches, references
+
+    piece = batches.Piece(_indexed_lines("# Metric\nSUM(net_amt)\nSUM(...)"), [])
+    facts = [
+        dict(
+            reason="aggregate_shorthand",
+            proof=1,
+            line=3,
+            shorthand_line=3,
+            expression_line=2,
+            heading_line=1,
+            function="SUM",
+            field="net_amt",
+            expression="SUM(net_amt)",
+        )
+    ]
+    gen = dict(pending_verification_items=[dict(reason="aggregate_shorthand", proof=1)])
+    base = dict(
+        verified_mentions=[{"normalized_term": "metric"}],
+        confirmed_proofs=[1],
+        verification_diffs=[],
+        pending_verification_items=[],
+    )
+    for verified in (dict(base, status="warning"), dict(base, status="ok", confirmed_proofs=[])):
+        assert references.reconcile(piece, gen, verified, facts)["pending_verification_items"]
+
+
+def test_distribution_detector_ignores_rules_and_fenced_tables():
+    from semantica_agent.modules.documents import review
+
+    for non_dist in (
+        "| status | rule |\n|---|---|\n| active | required |",
+        "| status | frequency rule |\n|---|---|\n| active | at least 3 records |",
+        "| status | count rule |\n|---|---|\n| active | 3 |",
+        "| status | distribution rule |\n|---|---|\n| active | 40% |",
+        "| status | frequency |\n|---|---|\n| active | at least 3 records |",
+        "```\n| status | frequency |\n|---|---|\n| active | 3 |\n```",
+        "| status | frequency |\n|---|---|\n| active | 3 |\n| broken | 4 | extra |",
+    ):
+        assert review.observed_distribution_tables(_indexed_lines(non_dist)) == []
+    escaped = _indexed_lines("| filter | frequency |\n|---|---|\n| `a|b` or 3 \\| 4 | 12.5% |")
+    assert review.observed_distribution_tables(escaped) == [dict(start_line=1, end_line=3)]

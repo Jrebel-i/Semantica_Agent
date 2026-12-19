@@ -5,6 +5,7 @@ import re
 
 from sqlalchemy import select
 
+from . import review
 from .models import ZoneADocument, ZoneADocumentVersion
 
 RULE = """
@@ -12,6 +13,11 @@ reference_checks 是只读检查结果，proof 为正整数。仅证明本项目
 指定表有该列或原文具有参数标记，不证明业务含义、审批状态或公式正确。
 extension_line 仅表示链接目标某行有同一预览片段的连续后文，不能据此猜测后文。
 仅缺文档审批、维护人或审核日期不阻断候选提取。业务审批条件、生效范围仍需核实。可选参数未绑定值本身不是缺陷。
+仅当生成侧只询问已验证简写省略的运算对象（或仅询问观测频次分布表不构成固定过滤/全集枚举），
+且没有冲突的主体、范围或条件，才可使用精确问题 {"reason":"aggregate_shorthand","proof":<n>}
+或 {"reason":"observed_distribution","proof":<n>}。只有独立核验在 confirmed_proofs 中确认该编号，
+且 status == 'ok'、verification_diffs 和 pending_verification_items 均为空时，才能消除该精确问题。
+自由文本、额外字段、错误编号、warning 状态、歧义或多个公式均不得消除。
 对仅询问检查事实的问题，生成阶段可用 {"reason":"link_exists","proof":1}
 （reason 与 proof 必须对应检查记录）。核验阶段逐项独立核实，在 confirmed_proofs
 中列出确认的编号，如 [1]。只回复 ok 不能消除待核对项。未决问题、缺失条件、
@@ -94,6 +100,28 @@ def checks(session, settings, doc, project_type, lines):
                 break
         if len(facts) >= 20:
             break
+    if formulas := review.formula_context(lines):
+        fact = formulas[0]
+        facts.append(
+            dict(
+                reason="aggregate_shorthand",
+                line=fact["shorthand_line"],
+                shorthand_line=fact["shorthand_line"],
+                expression_line=fact["expression_line"],
+                heading_line=fact["heading_line"],
+                function=fact["function"],
+                field=fact["field"],
+                expression=fact["expression"],
+            )
+        )
+    for table in review.observed_distribution_tables(lines)[:8]:
+        facts.append(
+            dict(
+                reason="observed_distribution",
+                line=table["start_line"],
+                end_line=table["end_line"],
+            )
+        )
     if project_type == "warehouse":
         from ..warehouse.usecases import migration_columns
 
@@ -121,6 +149,60 @@ def checks(session, settings, doc, project_type, lines):
     return [dict(item, proof=i) for i, item in enumerate(facts, 1)]
 
 
+def in_lines(fact, lines):
+    """Check whether a reference fact's full physical span lies inside whole lines."""
+    if not isinstance(fact, dict):
+        return False
+    start = fact.get("line")
+    end = fact.get("end_line", start)
+    return (
+        type(start) is int
+        and type(end) is int
+        and start <= end
+        and set(range(start, end + 1)) <= lines
+    )
+
+
+def _valid_fact(fact, line_texts, all_texts):
+    proof = fact.get("proof")
+    reason = fact.get("reason")
+    if type(proof) is not int or proof < 1 or not isinstance(reason, str) or not reason:
+        return False
+    if reason != "aggregate_shorthand":
+        return True
+    shorthand_line = fact.get("shorthand_line")
+    expression_line = fact.get("expression_line")
+    heading_line = fact.get("heading_line")
+    expression = fact.get("expression")
+    if not (
+        type(shorthand_line) is int
+        and shorthand_line == fact.get("line")
+        and type(expression_line) is int
+        and type(heading_line) is int
+        and heading_line >= 1
+        and heading_line < expression_line < shorthand_line
+        and isinstance(expression, str)
+        and len(expression) <= 256
+    ):
+        return False
+    expr_match = review._EXPRESSION.fullmatch(expression)
+    if (
+        not expr_match
+        or fact.get("function") != expr_match[1].upper()
+        or fact.get("field") != expr_match[2]
+    ):
+        return False
+    shorthand_text = line_texts.get(shorthand_line, "").strip()
+    short_match = review._ABBREV.fullmatch(shorthand_text)
+    if not short_match or short_match[1].upper() != fact["function"]:
+        return False
+    if expression_line in all_texts and all_texts[expression_line].strip() != expression:
+        return False
+    if heading_line in all_texts and not re.match(r"^#\s+", all_texts[heading_line].strip()):
+        return False
+    return True
+
+
 def reconcile(piece, gen, verified, facts):
     """Only discharge exact, closed questions. Preserve the raw batch receipts."""
     answers = verified.get("confirmed_proofs")
@@ -137,8 +219,20 @@ def reconcile(piece, gen, verified, facts):
         and verified.get("pending_verification_items") == []
     ):
         return gen
-    lines = {line["line_no"] for line in piece.lines if line.get("start_offset") is None}
-    known = {i["proof"]: i["reason"] for i in facts if i["line"] in lines}
+    line_texts = {
+        line["line_no"]: line["text"] for line in piece.lines if line.get("start_offset") is None
+    }
+    all_texts = {
+        row["line_no"]: row["text"]
+        for row in piece.context
+        if row.get("start_offset") is None and isinstance(row.get("text"), str)
+    }
+    all_texts.update(line_texts)
+    lines = set(line_texts)
+    known = {}
+    for fact in facts:
+        if in_lines(fact, lines) and _valid_fact(fact, line_texts, all_texts):
+            known[fact["proof"]] = fact["reason"]
     if not set(answers) <= known.keys() or len(answers) != len(set(answers)):
         return gen
 

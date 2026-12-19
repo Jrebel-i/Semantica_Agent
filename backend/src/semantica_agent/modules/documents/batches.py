@@ -87,7 +87,7 @@ class Piece:
         if "reference_checks" in source or "review_notices" in source:
             whole = {r["line_no"] for r in self.lines if r.get("start_offset") is None}
             result["reference_checks"] = [
-                f for f in source.get("reference_checks", []) if f["line"] in whole
+                f for f in source.get("reference_checks", []) if references.in_lines(f, whole)
             ]
             if source.get("review_protocol") == REVIEW_PROTOCOL:
                 hints = references.schema_context(

@@ -2,6 +2,7 @@
 
 import re
 
+from . import review
 from .references import LINK
 
 RULE = """
@@ -14,6 +15,10 @@ NAVIGATION_PREVIEW 所在行仅供导航。保留选择条件、目标、频次�
 DOCUMENT_REVIEW 仅表示文档流程未结束，不能据此推断业务未生效或填充日期。
 参数实参和使用频次的样例不定义固定过滤条件。区分加工时已经内置的条件与查询时
 需要额外应用的条件。列存在不证明字段映射、状态码含义或加工逻辑，静态血缘只说明依赖。
+OBSERVED_DISTRIBUTION 和 SQL_TEMPLATE 仅为信息提示，不能降低阻断级别，也不得复制到
+pending_verification_items 或 verification_diffs。统计频次/分布表记录历史样本，不能证明固定过滤、
+默认值、穷举枚举或互斥性。SQL 模板提示只要求区分显式模板参数与硬编码谓词，须结合文档声明核实，
+不能臆造默认值或压制真实过滤、范围、日期冲突。
 若独立公式不全、引用错误、口径冲突、必需条件缺失或缺乏业务证据仍须列为待核对，
 逐条写明 reason、start_line、end_line，不可降低严重程度。没有未决项方可返回 ok。
 """
@@ -101,6 +106,22 @@ def collect(lines, facts, lineage):
                 columns[0]["line"],
                 "匹配列未取得可用的上游列血缘，无法据此核实加工逻辑。",
             )
+    distribution_tables = review.observed_distribution_tables(lines)
+    for table in distribution_tables[:8]:
+        add(
+            "OBSERVED_DISTRIBUTION",
+            table["start_line"],
+            "统计频次或分布表记录历史样本，不能证明固定过滤、默认值、穷举枚举或互斥性。"
+            "原文其他位置的明确规范规则仍须独立保留并核实。",
+        )
+    sql_hints = review.sql_template_hints(lines)
+    for line in sql_hints["block_lines"][:8]:
+        add(
+            "SQL_TEMPLATE",
+            line,
+            "SQL 模板提示仅用于区分显式模板参数与硬编码谓词，须结合文档声明核实，"
+            "不能臆造默认值或压制真实过滤、范围、日期冲突。",
+        )
     return notes
 
 
