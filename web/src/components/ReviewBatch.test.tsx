@@ -291,14 +291,18 @@ it('keeps local YAML and feedback when regeneration fails and disables acceptanc
 it('returns focus to the same row and ignores a late decision for a previous proposal',async()=>{
   let finish!:(r:Response)=>void;
   const wait=new Promise<Response>(resolve=>{finish=resolve;});
-  const {user}=await start(path=>{
+  const {user,visit}=await start(path=>{
     if(path.startsWith('items?')) return reply({items:[proposal('a'),proposal('b')],total:2});
     if(path.endsWith('decide')) return wait;
     return reply(proposal(path.slice(6)));
   });
   await user.click(await screen.findByTestId('btn-distill-approve'));
-  await user.click(screen.getByRole('button',{name:'返回审校列表'}));
+  expect(screen.getByRole('button',{name:'返回审校列表'})).toBeDisabled();
+  visit('conversation');
+  visit('review');
+  await user.click(await screen.findByTestId('btn-mobile-back-to-list'));
   const trigger=()=>screen.getByTestId('distill-item-b');
+  await waitFor(()=>expect(trigger()).toBeVisible());
   await user.click(trigger());
   await screen.findByRole('heading',{name:'定义 b'});
   await user.click(screen.getByTestId('btn-mobile-back-to-list'));

@@ -99,14 +99,22 @@ describe('PersonalMcpSaFlow integration', () => {
     return writes;
   }
 
+  async function openAskSettings(user: ReturnType<typeof userEvent.setup>) {
+    if (!screen.queryByRole('dialog', { name: '问数设置' })) {
+      await user.click(await screen.findByRole('button', { name: '问数设置' }));
+    }
+  }
+
   it('separates business choice, declaration and single-plan authorization without executing from Web', async () => {
     const user = userEvent.setup();
     const writes = openCli();
+    await openAskSettings(user);
     await user.click(await screen.findByText('处理 CLI 澄清'));
     expect(await screen.findByRole('dialog', {name:'CLI 业务澄清'})).toHaveTextContent('不授权执行');
     await user.click(await screen.findByText('出票'));
     expect(await screen.findByText('已确认 · 出票')).toBeVisible();
     await user.keyboard('{Escape}');
+    await openAskSettings(user);
     await user.click(screen.getByText('确认 CLI 取数'));
     expect(await screen.findByText(/第一步 · 独立物理核查目的声明/)).toBeVisible();
     expect(screen.queryByText('确认执行此计划一次')).toBeNull();
@@ -123,7 +131,9 @@ describe('PersonalMcpSaFlow integration', () => {
   });
 
   it('offers only business clarification in a knowledge-only project', async () => {
+    const user = userEvent.setup();
     openCli('knowledge_only');
+    await openAskSettings(user);
     await screen.findByText('处理 CLI 澄清');
     expect(screen.queryByText(/物理核查|确认 CLI 取数|执行计划确认/)).toBeNull();
   });
@@ -131,6 +141,7 @@ describe('PersonalMcpSaFlow integration', () => {
   it.each(['other plan','other request','expired'] as const)('blocks CLI authorization for %s', async invalid => {
     const user = userEvent.setup();
     const writes = openCli('warehouse', invalid);
+    await openAskSettings(user);
     await user.click(await screen.findByText('确认 CLI 取数'));
     if (invalid === 'expired') {
       await screen.findByText(/请求已过期/);

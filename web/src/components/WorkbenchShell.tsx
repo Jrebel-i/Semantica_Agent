@@ -171,6 +171,7 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
         </div>}
       </nav>
       <footer className="flex shrink-0 items-center gap-1 border-t border-[var(--line)] p-3">
+        <span className="sr-only">{user.auth_method === 'password' ? '账号密码登录' : '钉钉登录'}</span>
         {settings ? <Link className="workbench-nav min-w-0 flex-1 px-1" title="打开个人设置" aria-label="个人设置" to={settings.path} onClick={leaveNav}>{account}</Link>
           : <div className="workbench-nav min-w-0 flex-1 px-1">{account}</div>}
         <button data-testid="btn-logout" className="rounded-lg p-2 text-[var(--muted)] hover:bg-[var(--hover)]" aria-label="退出登录" title="退出登录" onClick={onLogout}>

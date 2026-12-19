@@ -383,6 +383,7 @@ describe('PersonalWorkspaceFlow integration', () => {
     setup({ask:true,overwrite:'success'});
     const user = userEvent.setup();
     await user.type(await screen.findByLabelText('问数草稿'),'待发的问题');
+    await user.click(screen.getByRole('button', { name: '问数设置' }));
     await user.click(screen.getByText(/本轮个人技能/));
     await user.click(await screen.findByLabelText('refund-helper v1'));
     await user.click(screen.getByText('导入个人技能'));
