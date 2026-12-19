@@ -82,6 +82,11 @@ GUIDANCE = (
    （若存在实际变更或争议用 DISCUSSION_OR_TEMPORAL）。
    含多条独立限定或禁令的列表应逐条按单行锚定并在 summary_claim 中完整保留否定与条件词，
    禁止将多条规则合并压缩而遗漏限定词。
+   仅不含具体字段/表达式运算对象的字面省略简写（如 SUM(...)）归为
+   definition/primary_def/DEFINITIONAL；含完整字段或表达式运算对象的聚合公式
+   （如 SUM(amount)）归为 formula/formula/DEFINITIONAL。
+   业务常见说法或同义表达映射表若包含筛选条件、口径区分、指标路由或排除规则，
+   须逐行提取，不得整表忽略。
    不含业务规则的来源/物理表字段清单、Zone A 导航预览和不含规范性规则的观察频次/分布表
    使用 SKIP_DISTILL + skip + note。
    正例：status = 'paid' 是 filter/primary_def/DEFINITIONAL，event_date >= <start_date> 也是该路由，
@@ -167,10 +172,21 @@ _ROLE_EXAMPLE_GUIDANCE = (
 )
 
 
+_VERIFY_PRESERVE_GUIDANCE = (
+    "\n核验侧对独立核实无误的生成提及，必须逐字保持 normalized_term、summary_claim、"
+    "triage_category、statement_type、mention_role、business_domain、applicable_scope、"
+    "effective_from、effective_to 与物理行号原样不变，严禁同义改写、改动标点或在同属"
+    "有效 DEFINITIONAL 的子类型间无故互换；仅发现实质错误、遗漏或非法路由时才修正并"
+    "逐条写入 verification_diffs，且 status=warning 时仍须在 verified_mentions 中保留"
+    "已核实提及，不得清空。"
+)
+
+
 EXAMPLES = {
     stage: example
     + "\nmention_role 只能使用闭合集合，并必须与 statement_type 精确配对。"
     + _ROLE_EXAMPLE_GUIDANCE
+    + (_VERIFY_PRESERVE_GUIDANCE if stage == "verify" else "")
     for stage, example in PRIOR_EXAMPLES.items()
 }
 

@@ -85,6 +85,16 @@ _ROUTE_GUARD = (
     "flow, scenario-metric membership, or approved Zone C topic references. "
     "Keep rules or constraints (应/必须/不得/不能/变化时) in structured types + DEFINITIONAL "
     "(or DISCUSSION_OR_TEMPORAL if disputed/changed); anchor bullet constraints per line. "
+    "Only literal ellipsis shorthand like SUM(...) without a column/expression operand is "
+    "definition/primary_def/DEFINITIONAL; a full aggregate like SUM(amount) is "
+    "formula/formula/DEFINITIONAL. "
+    "Extract rows of alias/expression mapping tables whenever they state filters, routing, "
+    "exclusions, or scope rules. "
+)
+_VERIFY_PRESERVE = (
+    " Preserve accurate generated mentions verbatim (term, summary_claim, route, metadata, "
+    "lines) without cosmetic paraphrasing or unflagged subtype swaps; keep verified_mentions "
+    "populated even when status=warning."
 )
 _SMALL_CLASSIFY = _COMPACT_CLASSIFY + _ROUTE_GUARD
 CLASSIFY = _COMPACT_CLASSIFY + ROUTE_CONTRACT + " " + _ROUTE_GUARD
@@ -96,7 +106,7 @@ RULES = (
     "(DEFINITIONAL, SCENARIO_CONTEXT, DISCUSSION_OR_TEMPORAL or SKIP_DISTILL). "
     "Preserve offsets, exceptions, exclusions and negations. Report ambiguity as pending."
 )
-PROMPTS = {
+_BASE_PROMPTS = {
     "generate": CLASSIFY
     + (
         "Extract Zone A rules. Return JSON with lists candidates (term, summary), "
@@ -114,13 +124,17 @@ PROMPTS = {
     )
     + RULES,
 }
+PROMPTS = {
+    "generate": _BASE_PROMPTS["generate"],
+    "verify": _BASE_PROMPTS["verify"] + _VERIFY_PRESERVE,
+}
 
 
-LEGACY_PROMPTS = {k: v.replace(CLASSIFY, LEGACY_CLASSIFY) for k, v in PROMPTS.items()}
+LEGACY_PROMPTS = {k: v.replace(CLASSIFY, LEGACY_CLASSIFY) for k, v in _BASE_PROMPTS.items()}
 
 
 # Small windows must leave room for physical context and the generated payload.
-_COMPACT_PROMPTS = {k: v.replace(CLASSIFY, _COMPACT_CLASSIFY) for k, v in PROMPTS.items()}
+_COMPACT_PROMPTS = {k: v.replace(CLASSIFY, _COMPACT_CLASSIFY) for k, v in _BASE_PROMPTS.items()}
 _SMALL_PROMPTS = {k: v.replace(CLASSIFY, _SMALL_CLASSIFY) for k, v in PROMPTS.items()}
 
 

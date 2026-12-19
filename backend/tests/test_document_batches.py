@@ -2067,7 +2067,12 @@ def test_small_window_live_prompts_include_route_guard_without_mutating_frozen_r
         "Never pair process/scenario/reference",
         "only for pure flow, scenario-metric membership, or approved Zone C topic references",
         "anchor bullet constraints per line",
+        "Only literal ellipsis shorthand like SUM(...) without a column/expression operand is "
+        "definition/primary_def/DEFINITIONAL; a full aggregate like SUM(amount) is "
+        "formula/formula/DEFINITIONAL.",
+        "Extract rows of alias/expression mapping tables",
     )
+    verify_token = "Preserve accurate generated mentions verbatim"
     assert live_large == migrator.PROMPTS
     assert legacy_small == migrator.LEGACY_PROMPTS
     assert live_small != prior_small
@@ -2077,13 +2082,17 @@ def test_small_window_live_prompts_include_route_guard_without_mutating_frozen_r
             assert token in live_large[phase]
             assert token not in prior_small[phase]
             assert token not in legacy_small[phase]
+        assert (verify_token in live_small[phase]) is (phase == "verify")
+        assert (verify_token in live_large[phase]) is (phase == "verify")
+        assert verify_token not in prior_small[phase]
+        assert verify_token not in legacy_small[phase]
         assert ROUTE_CONTRACT not in live_small[phase]
         assert ROUTE_CONTRACT in live_large[phase]
 
     names = ("g", "v")
     lines = [dict(line_no=1, text="维护要求：规则变化时应同步更新。", section_id="s")]
     sections = [dict(title="维护要求", start_line=1, level=1)]
-    for budgets in ((small, small), (small, large), (large, small)):
+    for budgets in ((small, small), (small, large), (large, small), (large, large)):
         settings = SimpleNamespace(
             platform_model_budgets=dict(zip(names, budgets, strict=True)),
             zone_a_model_budgets={},
@@ -2094,10 +2103,16 @@ def test_small_window_live_prompts_include_route_guard_without_mutating_frozen_r
         _, planned, _ = batches.migration_plan(
             settings, names, {}, lines, sections, "v", "sha", "url", None, False
         )
-        assert "review_guidance" not in planned[0]
+        guided = budgets == (large, large)
+        assert ("review_guidance" in planned[0]) is guided
         for phase, model, budget in zip(("generate", "verify"), names, budgets, strict=True):
             payload = batches.serialize_request(phase, model, budget, **planned[0]).decode()
             for token in guard_tokens:
                 assert token in payload
+            assert (verify_token in payload) is (phase == "verify")
             assert (ROUTE_CONTRACT in payload) is (budget is large)
+            if guided:
+                assert "formula/formula/DEFINITIONAL" in payload
+                assert "业务常见说法或同义表达映射表" in payload
+                assert ("逐字保持 normalized_term" in payload) is (phase == "verify")
             budget.check(payload.encode())
