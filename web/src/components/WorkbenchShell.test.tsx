@@ -3,6 +3,16 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { AUTH_TOKEN_STORAGE_KEY } from '../lib/apiClient';
+async function ensureAskSettings(user: ReturnType<typeof userEvent.setup>) {
+  if (!screen.queryByRole('dialog', { name: '问数设置' })) {
+    await user.click(await screen.findByRole('button', { name: '问数设置' }));
+  }
+}
+async function askControl(user: ReturnType<typeof userEvent.setup>, label: string) {
+  await ensureAskSettings(user);
+  return screen.getByLabelText(label);
+}
+
 
 function jsonResponse(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), {
@@ -185,11 +195,11 @@ describe('WorkbenchShell & App integration', () => {
     expect(screen.getByLabelText('收起侧栏')).toHaveFocus();
     expect(screen.getByText('项目工作台')).toHaveAttribute('aria-expanded', 'false');
     expect(requests).toHaveLength(0);
-    await user.type(screen.getByLabelText('会话名称'), '未保存');
+    await user.type(await askControl(user, '会话名称'), '未保存');
     for (const action of ['取消留在当前页', '放弃更改并离开']) {
       await user.click(screen.getByTestId('header-project-context'));
       await user.click(screen.getByTestId('project-option-kb'));
-      expect(screen.getByLabelText('会话名称')).toHaveValue('未保存');
+      expect(await askControl(user, '会话名称')).toHaveValue('未保存');
       await user.click(screen.getByText(action));
     }
     expect((await screen.findByText('今天想了解什么？')).parentElement).toHaveTextContent('向乙项目提问');
@@ -249,7 +259,7 @@ describe('WorkbenchShell & App integration', () => {
       return ok({ ready: true, items: [], total: 0 });
     });
     render(<App />);
-    await screen.findByLabelText('会话名称');
+    await askControl(user, '会话名称');
     await user.click(screen.getByLabelText('我的待办'));
     await screen.findByText('正在读取待办…');
     // Browser navigation while the task dialog is still open.
@@ -264,7 +274,7 @@ describe('WorkbenchShell & App integration', () => {
     expect(checks[0].signal.aborted).toBe(true);
     expect(history).toEqual(['a']);
     await act(async () => checks[1].resolve(ok({ items: projects })));
-    await screen.findByLabelText('会话名称');
+    await askControl(user, '会话名称');
     await user.click(screen.getByLabelText('我的待办'));
     await screen.findByText('暂无待办');
     await act(async () => {
@@ -318,7 +328,7 @@ describe('WorkbenchShell & App integration', () => {
       return jsonResponse({ code: 'OK', data: { ready: true, items: [], total: 0 } });
     });
     render(<App />);
-    await user.type(await screen.findByLabelText('会话名称'), '私人草稿');
+    await user.type(await askControl(user, '会话名称'), '私人草稿');
     await user.click(screen.getByLabelText('我的待办'));
     if (mode === 'expired') {
       expect(await screen.findByTestId('login-expired-notice')).toHaveTextContent('denied');
@@ -327,7 +337,7 @@ describe('WorkbenchShell & App integration', () => {
       expect(await screen.findByText(/等待管理员准入审批/)).toBeVisible();
       expect(checks).toBe(2);
     } else {
-      expect(await within(screen.getByRole('dialog')).findByTestId('state-forbidden')).toHaveTextContent('denied');
+      expect(await within(screen.getByRole('dialog', {name:'我的待办'})).findByTestId('state-forbidden')).toHaveTextContent('denied');
       expect(screen.getByDisplayValue('私人草稿')).toBeVisible();
       expect(checks).toBe(mode === 'IAM_PERMISSION_DENIED' ? 2 : 1);
       return;
@@ -355,7 +365,7 @@ describe('WorkbenchShell & App integration', () => {
       return jsonResponse({ code: 'OK', data: { ready: true, items: [] } });
     });
     render(<App />);
-    await user.type(await screen.findByLabelText('会话名称'), '待核验的输入');
+    await user.type(await askControl(user, '会话名称'), '待核验的输入');
     await user.click(screen.getByLabelText('我的待办'));
     await waitFor(() => expect(checks).toBe(2));
     expect(screen.getByDisplayValue('待核验的输入')).toBeVisible();
@@ -387,7 +397,7 @@ describe('WorkbenchShell & App integration', () => {
       return jsonResponse({ code: 'OK', data: { ready: true, items: [] } });
     });
     render(<App />);
-    await user.type(await screen.findByLabelText('会话名称'), '切换前草稿');
+    await user.type(await askControl(user, '会话名称'), '切换前草稿');
     window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, 'replacement');
     fireEvent(window, new StorageEvent('storage', { key: AUTH_TOKEN_STORAGE_KEY }));
     expect(screen.queryByDisplayValue('切换前草稿')).toBeNull();
@@ -467,7 +477,7 @@ describe('WorkbenchShell & App integration', () => {
     expect(drawer).toHaveAttribute('aria-modal', 'true');
     const nav = within(drawer);
     const first = nav.getByRole('link', { name: 'Semantica' });
-    const last = nav.getByTitle('打开个人设置');
+    const last = nav.getByRole('button', { name: '退出登录' });
     expect(nav.getByRole('button', { name: '关闭导航抽屉' })).toHaveFocus();
     await user.tab({ shift: true });
     expect(first).toHaveFocus();
@@ -738,7 +748,7 @@ describe('WorkbenchShell & App integration', () => {
     const retryBtn = await screen.findByRole('button', { name: '重试列表' });
     expect(retryBtn).toBeVisible();
     await user.click(retryBtn);
-    expect(await screen.findByText('暂无活跃会话')).toBeVisible();
+    expect(await screen.findByText('暂无近期对话')).toBeVisible();
     expect(historyCalls).toBe(2);
   });
 });

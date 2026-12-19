@@ -4,7 +4,7 @@ import {CliClarifications} from './CliClarifications';
 import {SharedConversation, SummaryText} from './ChatShares';
 import {ChatTranscript, EvidenceDrawer} from './ChatTranscript';
 import { useEffect, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useLocation } from 'react-router-dom';
 import type { SessionData } from '../lib/authApi';
 import type { ProjectItem } from '../lib/projectsApi';
 import { canAccessView } from '../lib/rbac';
@@ -39,15 +39,24 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
   const {runner, model, level, ready} = composer;
   const [notice, setNotice] = useState('');
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const settingsBtnRef = useRef<HTMLButtonElement>(null);
   const title = useRef<HTMLHeadingElement>(null);
   const turn = runs.turns.find(t=>t.run_id===evidence?.runId);
   const [dialog, setDialog] = useState<'rename'|'delete'|null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [cliClarifySignal, setCliClarifySignal] = useState(0);
+  const [cliPlansSignal, setCliPlansSignal] = useState(0);
+  const location = useLocation();
   const [name, setName] = useState('');
   const lastId = useRef(current?.session_id);
+  useEffect(() => {
+    if (location.state?.focusSkill) setSettingsOpen(true);
+  }, [location.key, location.state?.focusSkill]);
   useEffect(() => {
     if (lastId.current !== current?.session_id) {
       lastId.current = current?.session_id;
       setDialog(null);
+      setSettingsOpen(false);
       title.current?.focus();
       setNotice('');
     }
@@ -169,10 +178,11 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
     </div>
     <div className={isWelcome ? 'ask-home' : 'ask-dock'}>
       {isWelcome && <Welcome project={project} />}
-      <fieldset className="wb-composer min-w-0 bg-[var(--sheet)] p-4" disabled={disabled} onChange={()=>setNotice('')}>
-        <AskModelControls inputRef={inputRef} bound={bound} showFeedback={bound && canConfigure && project.status === 'active'} canSend={canSend} canUpload={canSave} onSend={()=>void save(true)}
-          upload={file=>void save(false,file)} models={models} composer={composer} projectId={projectId}>
-          {warehouse && <select aria-label="问数方言" value={dialect}
+      <div className="wb-composer min-w-0 bg-[var(--sheet)] p-4" onChange={()=>setNotice('')}>
+        <AskModelControls inputRef={inputRef} settingsBtnRef={settingsBtnRef} bound={bound} showFeedback={bound && canConfigure && project.status === 'active'} canSend={canSend} canUpload={canSave} onSend={()=>void save(true)}
+          upload={file=>void save(false,file)} models={models} composer={composer} projectId={projectId} disabled={disabled} settingsOpen={settingsOpen}
+          onOpenSettings={()=>setSettingsOpen(true)} settingsIndicator={composer.selected.length > 0 || composer.staleSkills || composer.incompatibleSkills || !!retrySkills}>
+          {warehouse && <select disabled={disabled} aria-label="问数方言" value={dialect}
             onChange={event=>setDraft({...draft,dialect:event.target.value==='Doris'?'Doris':'Presto'})}>
             <option>Doris</option><option>Presto</option>
           </select>}
@@ -182,10 +192,10 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
           </button>
         </AskModelControls>
         {tooLong && <p role="alert">问题最多 512 个字符。</p>}
-      </fieldset>
+      </div>
       {!readOnly && (!canConfigure ? <p>请联系管理员开通个人工作空间权限。</p> : !bound &&
-        <p role="status" className="ask-credential-notice">尚未绑定个人模型密钥，暂无法发送问题　
-          <Link className="underline" state={{section:'credentials'}} to={settings}>前往绑定个人凭据</Link>
+        <p role="status" className="ask-credential-notice">尚未绑定个人模型密钥，暂无法发送问题。
+          <Link className="ml-2 underline" state={{section:'credentials'}} to={settings}>前往绑定个人凭据</Link>
         </p>)}
       {isWelcome && <PromptExamples project={project} disabled={disabled} onPrompt={text=>{
         setNotice('');
@@ -196,43 +206,60 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
       {attachments.busy && <p role="status">正在处理附件…</p>}
       {!dialog && writeFeedback}
       {!error && notice && <p role="status">{notice}</p>}
-      <div className="ask-utility" onChange={()=>setNotice('')}>
-      {!current && <input className="w-36 border-b border-[var(--line)] bg-transparent py-1" disabled={readOnly || pending || runs.busy}
-        aria-label="会话名称" placeholder="会话名称（选填）" maxLength={128}
-        value={draft.title ?? ''} onChange={event=>setDraft({...draft,title:event.target.value})} />}
-      <fieldset disabled={disabled} className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
-      {canConfigure && <SkillControls composer={composer} projectId={projectId}/>}
-      {warehouse && <details>
-        <summary className="cursor-pointer">另起独立物理核查</summary>
-        <p className="my-2 font-medium">仅核对物理数据，未核验业务口径</p>
-        <p>清空草稿后，按「独立物理核查 三段表名 列名,列名」填写并发送新问题。请列出全部使用的列。</p>
-        <button type="button" className={control} disabled={!!question || !!retrySkills}
-          onClick={()=>setDraft({...draft,text:'独立物理核查 '})}>填写物理表列</button>
-      </details>}
-        {current && !!retrySkills && <button type="button" className={control} onClick={()=>{
-          runs.forget(current.session_id);
-          setDraft({...draft,skills:[]});
-        }}>放弃重试</button>}
-        <button type="button" data-testid="btn-ask-send" disabled={!canSave} onClick={()=>void save()}
-          className={control}>
-          {!bound ? '需绑定个人密钥 (412)' : current ? '保存会话设置' : '创建会话'}
-        </button>
-      </fieldset>
-      {canConfigure && <>
-        <Link to={settings}>问数设置</Link>
-        <Link to={settings} state={{modelAgent:runner?.agent_id ?? ''}}>模型偏好</Link>
-      </>}
-      {warehouse && <>
-      <button data-testid="btn-ask-sql-validate" disabled={!canSave} onClick={()=>setNotice('已具备模型凭据，只有通过校验的 SQL 才会在回答中显示。')}>SQL 校验条件</button>
-      <button data-testid="btn-ask-sql-execute" disabled={readOnly || !session.credential_status?.dtb_dev_key_bound} onClick={()=>setNotice('已绑定只读取数凭据。取数需要先生成并确认查询计划。')}>只读取数{session.credential_status?.dtb_dev_key_bound?'已绑定':'未绑定'}</button>
-      </>}
+      {settingsOpen && <AccessibleModal open={settingsOpen} title="问数设置" onClose={()=>setSettingsOpen(false)}>
+        <div className="space-y-4" onChange={()=>setNotice('')}>
+          {!current && <label className="block">会话名称
+            <input className={control+' mt-1 w-full'} disabled={readOnly || pending || runs.busy}
+              aria-label="会话名称" placeholder="会话名称（选填）" maxLength={128}
+              value={draft.title ?? ''} onChange={event=>setDraft({...draft,title:event.target.value})}/>
+          </label>}
+          <fieldset disabled={disabled} className="min-w-0 space-y-3">
+            {canConfigure && <SkillControls composer={composer} projectId={projectId}/>}
+            {warehouse && <details>
+              <summary className="cursor-pointer">另起独立物理核查</summary>
+              <p className="my-2 font-medium">仅核对物理数据，未核验业务口径</p>
+              <p>清空草稿后，按「独立物理核查 三段表名 列名,列名」填写并发送新问题。请列出全部使用的列。</p>
+              <button type="button" className={control} disabled={!!question || !!retrySkills}
+                onClick={()=>{setDraft({...draft,text:'独立物理核查 '}); setSettingsOpen(false); requestAnimationFrame(()=>inputRef.current?.focus());}}>填写物理表列</button>
+            </details>}
+            {current && !!retrySkills && <button type="button" className={control} onClick={()=>{
+              runs.forget(current.session_id);
+              setDraft({...draft,skills:[]});
+            }}>放弃重试</button>}
+            <button type="button" data-testid="btn-ask-send" disabled={!canSave} onClick={()=>void save()} className={control}>
+              {!bound ? '需绑定个人密钥 (412)' : current ? '保存会话设置' : '创建会话'}
+            </button>
+          </fieldset>
+          {canConfigure && <div className="flex flex-wrap gap-x-4 gap-y-1">
+            <Link to={settings}>个人设置</Link>
+            <Link to={settings} state={{modelAgent:runner?.agent_id ?? ''}}>模型偏好</Link>
+          </div>}
+          {warehouse && <div className="flex flex-wrap gap-x-4 gap-y-1">
+            <button data-testid="btn-ask-sql-validate" disabled={!canSave} onClick={()=>setNotice('已具备模型凭据，只有通过校验的 SQL 才会在回答中显示。')}>SQL 校验条件</button>
+            <button data-testid="btn-ask-sql-execute" disabled={readOnly || !session.credential_status?.dtb_dev_key_bound} onClick={()=>setNotice('已绑定只读取数凭据。取数需要先生成并确认查询计划。')}>只读取数{session.credential_status?.dtb_dev_key_bound?'已绑定':'未绑定'}</button>
+          </div>}
+          {project.status==='active' && <div className="flex flex-wrap items-center gap-2">
+            <button type="button" className={control} onClick={()=>{setSettingsOpen(false); setCliClarifySignal(n=>n+1);}}>处理 CLI 澄清</button>
+            {warehouse && <button type="button" className={control} onClick={()=>{setSettingsOpen(false); setCliPlansSignal(n=>n+1);}}>确认 CLI 取数</button>}
+            {warehouse && <span className="text-xs text-[var(--muted)]">CLI / MCP 协作 · 确认后请返回原 MCP 会话执行</span>}
+          </div>}
+          <p className="text-xs text-[var(--muted)]">支持 UTF-8 文本（TXT、CSV、MD）和 PNG（8 位非隔行，最长边 2048 像素）。单件上限 256 KiB，每轮最多 5 件，共 512 KiB。</p>
+        </div>
+      </AccessibleModal>}
       {project.status==='active' && <>
-        <CliClarifications key={projectId} projectId={projectId}/>
-        {warehouse && <CliPlans key={'plans:'+projectId} projectId={projectId} bound={!!session.credential_status?.dtb_dev_key_bound}/>}
-        {warehouse && <span>CLI / MCP 协作 · 确认后请返回原 MCP 会话执行</span>}
+        <CliClarifications key={projectId} projectId={projectId} openSignal={cliClarifySignal} hideTrigger onClosed={()=>requestAnimationFrame(()=>settingsBtnRef.current?.focus())}/>
+        {warehouse && <CliPlans key={'plans:'+projectId} projectId={projectId} bound={!!session.credential_status?.dtb_dev_key_bound} openSignal={cliPlansSignal} hideTrigger/>}
       </>}
-      <p className="w-full">支持 UTF-8 文本（TXT、CSV、MD）和 PNG（8 位非隔行，最长边 2048 像素）。单件上限 256 KiB，每轮最多 5 件，共 512 KiB。</p>
-      </div>
+      {!settingsOpen && (composer.staleSkills || composer.incompatibleSkills || composer.skillError) && <div className="ask-skill-alert space-y-1" role="status">
+        {composer.skillError && <p>无法载入个人技能。</p>}
+        {composer.staleSkills && <p role="alert">原选技能已变更或不可用，请打开问数设置处理。 <button className={control} onClick={()=>setDraft({...draft,skills:[]})}>清空技能选择</button></p>}
+        {composer.incompatibleSkills && <p role="alert">本轮技能需要完整的 UTF-8 文本，合计不超过 256 KiB，请打开问数设置处理。</p>}
+      </div>}
+      {!settingsOpen && current && !!retrySkills && <button type="button" className={control+' mt-2'} onClick={()=>{
+        runs.forget(current.session_id);
+        setDraft({...draft,skills:[]});
+      }}>放弃重试</button>}
+
     </div>
   </section>
   {turn && <EvidenceDrawer key={turn.run_id} turn={turn} close={()=>chat.closeEvidence()}/>}

@@ -1,11 +1,33 @@
 import {draftPng, pngItem} from './chatFixtures';
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { AUTH_TOKEN_STORAGE_KEY } from '../lib/apiClient';
 import type { components } from '../api/schema.generated';
 import type { ProjectItem } from '../lib/projectsApi';
+async function ensureAskSettings(user: ReturnType<typeof userEvent.setup>) {
+  if (!screen.queryByRole('dialog', { name: '问数设置' })) {
+    await user.click(await screen.findByRole('button', { name: '问数设置' }));
+  }
+}
+async function askButton(user: ReturnType<typeof userEvent.setup>, testId: string) {
+  await ensureAskSettings(user);
+  return screen.getByTestId(testId);
+}
+async function askText(user: ReturnType<typeof userEvent.setup>, matcher: RegExp) {
+  await ensureAskSettings(user);
+  return screen.getByText(matcher);
+}
+async function goPersonalSettings(user: ReturnType<typeof userEvent.setup>) {
+  await ensureAskSettings(user);
+  await user.click(within(screen.getByRole('dialog', { name: '问数设置' })).getByRole('link', { name: '个人设置' }));
+}
+async function goModelSettings(user: ReturnType<typeof userEvent.setup>) {
+  await ensureAskSettings(user);
+  await user.click(within(screen.getByRole('dialog', { name: '问数设置' })).getByRole('link', { name: '模型偏好' }));
+}
+
 
 function jsonResponse(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), {
@@ -309,9 +331,11 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
     render(<App />);
 
     // 1. Both credentials bound -> Ask readiness enables both chat and read-only SQL execution.
+    await ensureAskSettings(user);
     await waitFor(() => {
       expect(screen.getByTestId('btn-ask-sql-execute')).toBeEnabled();
     });
+    await ensureAskSettings(user);
     await waitFor(() => expect(screen.getByTestId('btn-ask-send')).toBeEnabled());
 
     // 2. Click bottom-left avatar to open /settings.
@@ -365,9 +389,10 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
     await waitFor(() => {
       expect(screen.getByTestId('ask-credential-readiness')).toBeInTheDocument();
     });
+    await ensureAskSettings(user);
     await waitFor(() => expect(screen.getByTestId('btn-ask-send')).toBeEnabled());
-    expect(screen.getByTestId('btn-ask-sql-validate')).toBeEnabled();
-    expect(screen.getByTestId('btn-ask-sql-execute')).toBeDisabled();
+    expect(await askButton(user, 'btn-ask-sql-validate')).toBeEnabled();
+    expect(await askButton(user, 'btn-ask-sql-execute')).toBeDisabled();
 
     // 6. Unbind LiteLLM SK -> Ask send becomes disabled with 412 prompt.
     await user.click(screen.getByTitle('打开个人设置'));
@@ -386,10 +411,11 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
     });
 
     await user.click(screen.getByTestId('btn-settings-return-workbench'));
+    await ensureAskSettings(user);
     await waitFor(() => {
       expect(screen.getByTestId('btn-ask-send')).toBeDisabled();
     });
-    expect(screen.getByTestId('btn-ask-send')).toHaveTextContent('412');
+    expect(await askButton(user, 'btn-ask-send')).toHaveTextContent('412');
   });
 
   it('navigates tabs by keyboard, restores modal focus and returns with the mobile draft', async () => {
@@ -398,7 +424,7 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
     const user = userEvent.setup();
     render(<App />);
     await user.type(await screen.findByLabelText('问数草稿'), '保留这段');
-    await user.click(screen.getByRole('link', {name: '问数设置'}));
+    await goPersonalSettings(user);
     (await screen.findByRole('tab', {name:'账户与外观'})).focus();
     await user.keyboard('{ArrowRight}');
     expect(screen.getByRole('tab', {name:'个人凭据', selected:true})).toHaveFocus();
@@ -422,7 +448,7 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
     expect(unload()).toBe(true);
     await user.type(draft,'未发送');
     expect(unload()).toBe(false);
-    await user.click(screen.getByRole('link',{name:'问数设置'}));
+    await goPersonalSettings(user);
     await user.click(await screen.findByRole('tab',{name:'模型偏好'}));
     expect(await screen.findByText('跟随平台默认')).toBeVisible();
     expect(unload()).toBe(false);
@@ -436,7 +462,7 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
     const app = render(<App />);
     await user.type(await screen.findByLabelText('问数草稿'), '我的问题');
     await user.selectOptions(await screen.findByLabelText('问数运行器'), 'codex');
-    await user.click(screen.getByRole('link', { name: '模型偏好' }));
+    await goModelSettings(user);
     expect(await screen.findByText('自定义模型')).toBeVisible();
     await user.click(screen.getByRole('button', { name: '清空选择' }));
     expect(await screen.findByText('已清空选择')).toBeVisible();
@@ -451,10 +477,10 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
     expect(screen.getByLabelText('gpt-5.4')).toBeChecked();
     await user.click(screen.getByTestId('btn-settings-return-desktop'));
     expect(await screen.findByText(/Codex.*无法发送/)).toBeVisible();
-    expect(screen.getByTestId('btn-ask-send')).toBeDisabled();
+    expect(await askButton(user, 'btn-ask-send')).toBeDisabled();
     expect(screen.getByLabelText('问数草稿')).toHaveValue('我的问题');
     expect(window.location.pathname).toContain('/p/proj_dw');
-    await user.click(screen.getByRole('link', { name: '模型偏好' }));
+    await goModelSettings(user);
     expect(await screen.findByRole('button', { name: 'Codex', pressed: true })).toBeVisible();
     app.unmount();
     render(<App />);
@@ -469,14 +495,14 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
     await user.click(screen.getByTestId('btn-settings-return-workbench'));
     await user.selectOptions(await screen.findByLabelText('问数运行器'), 'codex');
     expect(screen.getByLabelText('问数模型')).toHaveValue('qwen-plus');
-    expect(screen.getByTestId('btn-ask-send')).toBeEnabled();
+    expect(await askButton(user, 'btn-ask-send')).toBeEnabled();
   });
 
   it('blocks leaving a dirty credential form and retains the unsaved replacement on cancel', async () => {
     setup();
     const user = userEvent.setup();
     render(<App />);
-    await user.click(await screen.findByRole('link', {name:'问数设置'}));
+    await goPersonalSettings(user);
     await user.click(screen.getByRole('tab', {name:'个人凭据'}));
     await user.click(await screen.findByTestId('btn-manage-litellm-sk'));
     const field = screen.getByTestId('input-credential-secret');
@@ -502,7 +528,7 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
     const user = userEvent.setup();
     render(<App />);
     await user.selectOptions(await screen.findByLabelText('问数模型'), 'qwen-plus');
-    await user.click(screen.getByRole('link',{name:'模型偏好'}));
+    await goModelSettings(user);
     pool.runners[0].models.reverse();
     await user.click(screen.getByText('同步模型'));
     expect(screen.getAllByRole('checkbox').map(input => input.getAttribute('aria-label'))).toEqual(['qwen-plus','gpt-5.4']);
@@ -534,7 +560,7 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
     const {pool, failures} = setup();
     const user = userEvent.setup();
     render(<App />);
-    await user.click(await screen.findByRole('link',{name:'模型偏好'}));
+    await goModelSettings(user);
     expect(screen.getByLabelText('gpt-5.4')).toBeChecked();
     pool.runners.pop();
     Object.assign(pool.runners[0],{mode:'empty', model_ids:[], selected_model_ids:[]});
@@ -558,13 +584,13 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
     expect(screen.getByLabelText('思考档位')).toBeDisabled();
     expect(screen.queryByRole('option', { name: 'high' })).toBeNull();
     expect(screen.getByLabelText('添加图片')).toBeDisabled();
-    expect(screen.getByTestId('btn-ask-send')).toBeDisabled();
+    expect(await askButton(user, 'btn-ask-send')).toBeDisabled();
     expect(screen.getByText(/不支持图片/)).toBeVisible();
     await user.click(screen.getByText('切换到支持图片的模型'));
     expect(screen.getByLabelText('问数模型')).toHaveValue('gpt-5.4');
     await user.selectOptions(screen.getByLabelText('问数模型'), 'qwen-plus');
     await user.click(screen.getByRole('button', { name: '移除图片' }));
-    expect(screen.getByTestId('btn-ask-send')).toBeEnabled();
+    expect(await askButton(user, 'btn-ask-send')).toBeEnabled();
   });
 
   it('offers repair for a skill that cannot mount and keeps the question on return', async () => {
@@ -573,7 +599,7 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
     const user = userEvent.setup();
     render(<App />);
     await user.type(await screen.findByLabelText('问数草稿'), '分析趋势');
-    await user.click(await screen.findByText(/本轮个人技能/));
+    await user.click(await askText(user, /本轮个人技能/));
     await user.click(screen.getByLabelText('图表 v2'));
     expect(screen.getByText('发送问题')).toBeDisabled();
     await user.click(screen.getByText('管理个人技能与版本'));
@@ -588,13 +614,13 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
     const { failures } = setup();
     const user = userEvent.setup();
     render(<App />);
-    await user.click(await screen.findByRole('link', { name: '模型偏好' }));
+    await goModelSettings(user);
     failures.stale = true;
     await user.click(await screen.findByLabelText('gpt-5.4'));
     expect(await screen.findByText(/暂无可用运行器/)).toBeVisible();
     await user.click(screen.getByTestId('btn-settings-return-desktop'));
-    expect(screen.getByTestId('btn-ask-send')).toBeDisabled();
-    expect(screen.getByTestId('btn-ask-sql-validate')).toBeDisabled();
+    expect(await askButton(user, 'btn-ask-send')).toBeDisabled();
+    expect(await askButton(user, 'btn-ask-sql-validate')).toBeDisabled();
   });
 
   it('retains unavailable custom choices while editing available ones', async () => {
@@ -602,7 +628,7 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
     Object.assign(pool.runners[0], { mode: 'custom', model_ids: ['hidden', 'qwen-plus'], selected_model_ids: ['qwen-plus'] });
     const user = userEvent.setup();
     render(<App />);
-    await user.click(await screen.findByRole('link', { name: '模型偏好' }));
+    await goModelSettings(user);
     await user.click(await screen.findByLabelText('qwen-plus'));
     expect(writes).toEqual([{ agent_id: 'pi', model_ids: ['hidden'] }]);
   });
@@ -613,7 +639,7 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
     const user = userEvent.setup();
     const app = render(<App />);
     expect(await screen.findByText(/模型偏好读取失败/)).toBeVisible();
-    expect(screen.getByTestId('btn-ask-send')).toBeDisabled();
+    expect(await askButton(user, 'btn-ask-send')).toBeDisabled();
     failures.read = false;
     await user.click(screen.getByRole('button', { name: '重试' }));
     await user.click(await screen.findByRole('link', { name: '模型偏好' }));
@@ -631,8 +657,8 @@ describe('Personal Settings account, masked credentials, and Ask readiness', () 
     render(<App />);
     expect(await screen.findByText(/同步失败/)).toBeVisible();
     expect(screen.getByLabelText('问数模型')).toHaveValue('gpt-5.4');
-    expect(screen.getByTestId('btn-ask-send')).toBeEnabled();
-    await user.click(screen.getByRole('link', { name: '模型偏好' }));
+    expect(await askButton(user, 'btn-ask-send')).toBeEnabled();
+    await goModelSettings(user);
     await screen.findByLabelText('gpt-5.4');
     failures.sync = false;
     await user.click(screen.getByRole('button', { name: '同步模型' }));

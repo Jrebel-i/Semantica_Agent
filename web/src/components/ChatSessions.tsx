@@ -1,3 +1,4 @@
+import { History } from 'lucide-react';
 import {SessionRow} from './SessionRow';
 import { useLocation, useNavigationType } from 'react-router-dom';
 import { useUnsavedChanges } from './UnsavedChanges';
@@ -468,21 +469,37 @@ export function useChatSessions() {
 
 export function SessionHistory({open}: {open: (id: string) => void}) {
   const {history, historyError, filter, setFilter, retry,rowError} = useChatSessions();
+  const [filterOpen, setFilterOpen] = useState(false);
+  const showFilters = filterOpen || filter.lifecycle !== 'active' || !!filter.search;
   return <div className="mt-2 space-y-2 text-[13px]">
-    <div className="flex gap-1">
-      {['active','archived'].map(value => <button key={value} type="button"
-        className="rounded-lg px-2 py-1 aria-pressed:bg-[var(--tint)] aria-pressed:text-[var(--accent)]"
-        aria-pressed={filter.lifecycle===value} onClick={()=>setFilter({...filter, page:1, lifecycle:value})}>
-        {value === 'active' ? '活跃' : '已归档'}
-      </button>)}
+    <div className="flex items-center justify-between px-2">
+      <span className="text-xs text-[var(--muted)]">近期对话</span>
+      <button type="button" className="rounded-lg p-1.5 text-[var(--muted)] hover:bg-[var(--hover)]"
+        aria-label="筛选会话" title="搜索与归档会话" aria-expanded={showFilters} onClick={()=>{
+          if (showFilters) {
+            setFilterOpen(false);
+            if (filter.lifecycle !== 'active' || filter.search) setFilter({...filter, page:1, lifecycle:'active', search:''});
+          } else setFilterOpen(true);
+        }}>
+        <History size={15}/>
+      </button>
     </div>
-    <input type="search" maxLength={128} aria-label="搜索会话" placeholder="搜索会话" value={filter.search}
-      className="w-full rounded-lg border border-[var(--line)] bg-[var(--sheet)] px-2 py-1.5"
-      onChange={event=>setFilter({...filter,page:1,search:event.target.value})}/>
+    {showFilters && <>
+      <div className="flex gap-1">
+        {['active','archived'].map(value => <button key={value} type="button"
+          className="rounded-lg px-2 py-1 aria-pressed:bg-[var(--tint)] aria-pressed:text-[var(--accent)]"
+          aria-pressed={filter.lifecycle===value} onClick={()=>setFilter({...filter, page:1, lifecycle:value})}>
+          {value === 'active' ? '活跃' : '已归档'}
+        </button>)}
+      </div>
+      <input type="search" maxLength={128} aria-label="搜索会话" placeholder="搜索会话" value={filter.search}
+        className="w-full rounded-lg border border-[var(--line)] bg-[var(--sheet)] px-2 py-1.5"
+        onChange={event=>setFilter({...filter,page:1,search:event.target.value})}/>
+    </>}
     {rowError && <p role="alert">{rowError} <button onClick={retry}>刷新列表</button></p>}
     {historyError ? <p>{historyError} <button className="underline" onClick={retry}>重试列表</button></p>
       : !history ? <p>正在读取会话…</p> : !history.items.length ?
-        <p className="px-2 text-[var(--muted)]">{filter.search ? '没有匹配的会话' : filter.lifecycle==='active' ? '暂无活跃会话' : '暂无归档会话'}</p>
+        <p className="px-2 text-[var(--muted)]">{filter.search ? '没有匹配的会话' : filter.lifecycle==='archived' ? '暂无归档会话' : '暂无近期对话'}</p>
       : history.items.map(row => <SessionRow key={row.session_id} row={row} open={open}/>)}
     {history && (history.total_pages>1 || filter.page>1) && <div className="flex justify-between">
       <button disabled={filter.page===1} onClick={()=>setFilter({...filter,page:filter.page-1})}>上一页</button>

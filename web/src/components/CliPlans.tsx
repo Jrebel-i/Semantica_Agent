@@ -25,7 +25,7 @@ function isPlan(value:unknown,projectId:string):value is Plan {
       row.physical_request_id==null);
 }
 
-export function CliPlans({projectId,bound}:{projectId:string;bound:boolean}){
+export function CliPlans({projectId,bound,openSignal,hideTrigger}:{projectId:string;bound:boolean;openSignal?:number;hideTrigger?:boolean}){
   const {onUnauthorized}=useChatSessions();
   const requests=useRef(new RequestGenerationGuard());
   const [now,tick]=useState(Date.now);
@@ -141,8 +141,16 @@ export function CliPlans({projectId,bound}:{projectId:string;bound:boolean}){
     selected.confirmed?'已授权，请返回原 CLI 会话，在原 MCP 会话中执行。':
     !bound?'请绑定个人只读取数凭据后再确认。':''
   );
+  const lastSignal=useRef(openSignal ?? 0);
+  useEffect(()=>{
+    if(openSignal && openSignal!==lastSignal.current){
+      lastSignal.current=openSignal;
+      void load();
+    }
+  },[openSignal]);
+
   return <>
-    <button className={control} onClick={()=>void load()}>确认 CLI 取数</button>
+    {!hideTrigger && <button className={control} onClick={()=>void load()}>确认 CLI 取数</button>}
     <AccessibleModal open={open} title="CLI 物理核查声明与执行计划确认" maxWidthClass="max-w-2xl" onClose={close}
       description="声明目的后需另行确认执行计划。仅授权原 MCP 会话使用相同 SQL 和方言执行一次，请返回原客户端执行。">
       <div className="space-y-3 [overflow-wrap:anywhere]">

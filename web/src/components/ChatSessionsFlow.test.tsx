@@ -4,6 +4,41 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { AUTH_TOKEN_STORAGE_KEY } from '../lib/apiClient';
+async function ensureAskSettings(user: ReturnType<typeof userEvent.setup>) {
+  if (!screen.queryByRole('dialog', { name: '问数设置' })) {
+    await user.click(await screen.findByRole('button', { name: '问数设置' }));
+  }
+}
+async function askControl(user: ReturnType<typeof userEvent.setup>, label: string) {
+  await ensureAskSettings(user);
+  return screen.getByLabelText(label);
+}
+async function askButton(user: ReturnType<typeof userEvent.setup>, testId: string) {
+  await ensureAskSettings(user);
+  return screen.getByTestId(testId);
+}
+async function askText(user: ReturnType<typeof userEvent.setup>, matcher: RegExp) {
+  await ensureAskSettings(user);
+  return screen.getByText(matcher);
+}
+async function goPersonalSettings(user: ReturnType<typeof userEvent.setup>) {
+  await ensureAskSettings(user);
+  await user.click(within(screen.getByRole('dialog', { name: '问数设置' })).getByRole('link', { name: '个人设置' }));
+}
+async function openSessionFilter(user: ReturnType<typeof userEvent.setup>) {
+  if (!screen.queryByLabelText('搜索会话')) {
+    await user.click(await screen.findByRole('button', { name: '筛选会话' }));
+  }
+}
+async function askAction(user: ReturnType<typeof userEvent.setup>, name: string) {
+  await ensureAskSettings(user);
+  return within(screen.getByRole('dialog', { name: '问数设置' })).getByRole('button', { name });
+}
+async function goModelSettings(user: ReturnType<typeof userEvent.setup>) {
+  await ensureAskSettings(user);
+  await user.click(within(screen.getByRole('dialog', { name: '问数设置' })).getByRole('link', { name: '模型偏好' }));
+}
+
 
 const root = '/api/v1/chat/sessions';
 const project = { project_id: 'kb_gamma', name: '知识丙', type: 'knowledge_only', status: 'active' };
@@ -72,11 +107,15 @@ afterEach(() => {
 it('keeps the unbound Ask composer visible and fills a contextual example without sending', async () => {
   const user = start(url => url.pathname === root ? ok({items: [], total_pages: 1, total: 0}) : ok({ ...item, runs: [] }), undefined, false);
   expect(await screen.findByLabelText('问数草稿')).toBeVisible();
+  expect(screen.getByRole('button', { name: '发送问题' })).toBeDisabled();
   expect(screen.getByRole('button', { name: '查政策' })).toBeVisible();
   expect(screen.getByRole('button', { name: '看定义' })).toBeVisible();
   expect(screen.getByRole('button', { name: '核依据' })).toBeVisible();
   expect(screen.getByRole('link', { name: '前往绑定个人凭据' })).toBeVisible();
-  expect(screen.getByRole('button', { name: '发送问题' })).toBeDisabled();
+  expect(screen.queryByRole('dialog', {name:'问数设置'})).toBeNull();
+  expect(screen.queryByText(/支持 UTF-8 文本/)).toBeNull();
+  expect(screen.queryByText(/本轮个人技能/)).toBeNull();
+  expect(screen.queryByText('今天想了解什么？')).toBeVisible();
   await user.click(screen.getByRole('button', { name: '查政策' }));
   expect(screen.getByLabelText('问数草稿')).toHaveValue('查找与当前业务相关的政策要求和适用范围');
   const draft = screen.getByLabelText('问数草稿');
@@ -91,11 +130,12 @@ it('keeps the unbound Ask composer visible and fills a contextual example withou
 });
 
 it.each([true,false])('disables the composer without workspace permission, bound=%s',async bound=>{
+  const user = userEvent.setup();
   start(()=>ok(page),undefined,bound,'',undefined,false);
   expect(await screen.findByLabelText('问数草稿')).toBeDisabled();
   expect(screen.getByRole('button',{name:'发送问题'})).toBeDisabled();
   expect(screen.getByRole('button',{name:'查政策'})).toBeDisabled();
-  expect(screen.getByTestId('btn-ask-send')).toBeDisabled();
+  expect(await askButton(user, 'btn-ask-send')).toBeDisabled();
   expect(screen.queryByRole('link',{name:'前往绑定个人凭据'})).toBeNull();
   expect(vi.mocked(fetch).mock.calls.some(([path])=>String(path).endsWith('/me/skills'))).toBe(false);
 });
@@ -145,7 +185,7 @@ it('stops the running subscription when leaving ask, then revalidates on return'
   const streams = () => vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes('/events?'));
   await waitFor(() => expect(streams()).toHaveLength(1));
   const signal = streams()[0][1]?.signal;
-  await user.click(screen.getByRole('link', { name: '问数设置' }));
+  await goPersonalSettings(user);
   await screen.findByTestId('btn-settings-return-workbench');
   expect(signal?.aborted).toBe(true);
   expect(streams()).toHaveLength(1);
@@ -176,7 +216,7 @@ it.each(['POST','PATCH','DELETE'])('holds %s pending until history reconciliatio
     return ok(url.pathname === root ? page : item);
   });
   if (method === 'POST') {
-    await user.type(await screen.findByLabelText('会话名称'), '口径');
+    await user.type(await askControl(user, '会话名称'), '口径');
     await user.type(await screen.findByLabelText('问数草稿'), '仍可修订');
   } else {
     await user.click(await screen.findByRole('button', { name: '口径' }));
@@ -214,7 +254,7 @@ it('returns to a new conversation when a lost delete is confirmed by the session
   await user.click(await screen.findByRole('button', { name: '删除' }));
   await user.click(screen.getByRole('button', { name: '确认永久删除' }));
   expect(await screen.findByText(/原会话已不存在/)).toHaveTextContent('delete_req');
-  expect(screen.getByLabelText('会话名称')).toBeVisible();
+  expect(await askControl(user, '会话名称')).toBeVisible();
   expect(deletes).toBe(1);
 });
 
@@ -227,13 +267,13 @@ it('retries a failed reconciliation without repeating a lost create or clearing 
     return ok(page);
   });
   await user.type(await screen.findByLabelText('问数草稿'), '保留问题');
-  await user.click(screen.getByRole('button', { name: '创建会话' }));
+  await user.click(await askAction(user, '创建会话'));
   await screen.findByText('重新回读会话');
-  expect(screen.getByRole('button', { name: '创建会话' })).toBeDisabled();
+  expect(await askAction(user, '创建会话')).toBeDisabled();
   await user.click(screen.getByText('重新回读会话'));
   await screen.findByText('已核实，允许重新提交');
   expect(screen.getByLabelText('问数草稿')).toHaveValue('保留问题');
-  expect(screen.getByRole('button', { name: '创建会话' })).toBeDisabled();
+  expect(await askAction(user, '创建会话')).toBeDisabled();
   expect([posts, reads]).toEqual([1, 2]);
 });
 
@@ -246,24 +286,24 @@ it('creates an empty knowledge session and preserves its draft and image through
     }
     return ok({items: writes.length ? [item] : [], total_pages: writes.length, total: writes.length});
   });
-  expect(await screen.findByText('暂无活跃会话')).toBeVisible();
+  expect(await screen.findByText('暂无近期对话')).toBeVisible();
   expect(screen.queryByLabelText('问数方言')).toBeNull();
   await user.selectOptions(await screen.findByLabelText('问数模型'), 'vision');
   await user.selectOptions(screen.getByLabelText('思考档位'), 'high');
-  await user.type(screen.getByLabelText('会话名称'), '口径');
+  await user.type(await askControl(user, '会话名称'), '口径');
   await user.type(screen.getByLabelText('问数草稿'), '草稿');
-  await user.click(screen.getByRole('button', { name: '创建会话' }));
+  await user.click(await askAction(user, '创建会话'));
   expect(await screen.findByRole('heading', {name:'口径'})).toBeVisible();
   expect(writes).toEqual([{project_id:'kb_gamma', title:'口径', agent_runner:'pi', model_id:'vision', thinking_level:'high'}]);
   await user.upload(screen.getByLabelText('添加图片'), draftPng());
-  await user.click(screen.getByRole('link',{name:'问数设置'}));
+  await goPersonalSettings(user);
   await user.click(await screen.findByTestId('btn-settings-return-workbench'));
   expect(await screen.findByRole('heading', {name:'口径'})).toBeVisible();
   expect(screen.getByLabelText('问数草稿')).toHaveValue('草稿');
   expect(screen.getByTestId('header-project-context')).toHaveTextContent('kb_gamma');
   await user.selectOptions(screen.getByLabelText('问数模型'), 'text');
   expect(screen.getByText(/不支持图片/)).toBeVisible();
-  expect(screen.getByRole('button', {name:'保存会话设置'})).toBeDisabled();
+  expect(await askAction(user, '保存会话设置')).toBeDisabled();
 });
 
 it('restores preferences, isolates drafts, renames, archives, restores and confirms deletion', async () => {
@@ -282,6 +322,7 @@ it('restores preferences, isolates drafts, renames, archives, restores and confi
     return response;
   });
   await user.type(await screen.findByLabelText('问数草稿'), '未建草稿');
+  await openSessionFilter(user);
   await user.type(screen.getByLabelText('搜索会话'), '成本');
   expect(await screen.findByText('没有匹配的会话')).toBeVisible();
   await user.clear(screen.getByLabelText('搜索会话'));
@@ -306,7 +347,7 @@ it('restores preferences, isolates drafts, renames, archives, restores and confi
   expect(writes).toEqual([['PATCH',{title:'口径甲'}],['PATCH',{lifecycle:'archived'}],['PATCH',{lifecycle:'active'}]]);
   await user.click(screen.getByRole('button',{name:'删除'}));
   await user.click(screen.getByRole('button',{name:'确认永久删除'}));
-  expect(await screen.findByText('暂无活跃会话')).toBeVisible();
+  expect(await screen.findByText('暂无近期对话')).toBeVisible();
   expect(writes.at(-1)).toEqual(['DELETE',null]);
   expect(screen.getByLabelText('问数草稿')).toHaveValue('未建草稿');
 });
@@ -329,7 +370,7 @@ it('drops late session details after a project switch and uses the warehouse def
   await act(async ()=>complete(ok(item)));
   expect(screen.queryByRole('heading',{name:'口径'})).toBeNull();
   expect(screen.getByLabelText('问数草稿')).toHaveValue('');
-  expect(screen.getByText('暂无活跃会话')).toBeVisible();
+  expect(screen.getByText('暂无近期对话')).toBeVisible();
 });
 
 it('reloads the selected session without persisting a draft or silently replacing an unavailable model', async () => {
@@ -343,9 +384,9 @@ it('reloads the selected session without persisting a draft or silently replacin
   expect(await screen.findByRole('heading',{name:'口径'})).toBeVisible();
   expect(screen.getByLabelText('问数草稿')).toHaveValue('');
   expect(screen.getByLabelText('问数模型')).toHaveValue('');
-  expect(screen.getByRole('button',{name:'保存会话设置'})).toBeDisabled();
+  expect(await askAction(user, '保存会话设置')).toBeDisabled();
   await user.selectOptions(screen.getByLabelText('问数模型'), 'text');
-  expect(screen.getByRole('button',{name:'保存会话设置'})).toBeEnabled();
+  expect(await askAction(user, '保存会话设置')).toBeEnabled();
 });
 
 it('requires reselection when preferences remove the model used by default at creation', async () => {
@@ -353,17 +394,17 @@ it('requires reselection when preferences remove the model used by default at cr
   const user = start((_, method) => method === 'POST' ? ok(created) : ok({ items: [], total: 0 }));
   await user.type(await screen.findByLabelText('问数草稿'), '问题');
   expect(screen.getByLabelText('问数模型')).toHaveValue('text');
-  await user.click(screen.getByRole('button', { name: '创建会话' }));
+  await user.click(await askAction(user, '创建会话'));
   await screen.findByRole('heading', { name: '口径' });
-  await user.click(screen.getByRole('link', { name: '模型偏好' }));
+  await goModelSettings(user);
   await user.click(await screen.findByLabelText('text'));
   await screen.findByText('已选 1 个模型');
   await user.click(screen.getByTestId('btn-settings-return-desktop'));
   expect(await screen.findByLabelText('问数模型')).toHaveValue('');
   expect(screen.getByLabelText('问数草稿')).toHaveValue('问题');
-  expect(screen.getByRole('button', { name: '保存会话设置' })).toBeDisabled();
+  expect(await askAction(user, '保存会话设置')).toBeDisabled();
   await user.selectOptions(screen.getByLabelText('问数模型'), 'vision');
-  expect(screen.getByRole('button', { name: '保存会话设置' })).toBeEnabled();
+  expect(await askAction(user, '保存会话设置')).toBeEnabled();
 });
 
 it('keeps the saved default thinking level and requires a new choice after capability sync', async () => {
@@ -378,17 +419,17 @@ it('keeps the saved default thinking level and requires a new choice after capab
   await user.type(screen.getByLabelText('问数草稿'), '草稿');
   await user.upload(screen.getByLabelText('添加图片'), draftPng());
   expect(screen.getByLabelText('思考档位')).toHaveValue('low');
-  await user.click(screen.getByRole('button', { name: '保存会话设置' }));
+  await user.click(await askAction(user, '保存会话设置'));
   await screen.findByText(/会话设置已保存/);
-  await user.click(screen.getByRole('link', { name: '模型偏好' }));
+  await goModelSettings(user);
   await user.click(await screen.findByRole('button', { name: '同步模型' }));
   await user.click(screen.getByTestId('btn-settings-return-desktop'));
   expect(await screen.findByLabelText('思考档位')).toHaveValue('');
   expect(screen.getByLabelText('问数草稿')).toHaveValue('草稿');
   expect(screen.getByText('draft.png')).toBeVisible();
-  expect(screen.getByRole('button', { name: '保存会话设置' })).toBeDisabled();
+  expect(await askAction(user, '保存会话设置')).toBeDisabled();
   await user.selectOptions(screen.getByLabelText('思考档位'), 'high');
-  expect(screen.getByRole('button', { name: '保存会话设置' })).toBeEnabled();
+  expect(await askAction(user, '保存会话设置')).toBeEnabled();
 });
 
 function frame(seq:number, event:string, fields = {}) {
@@ -670,7 +711,7 @@ it('restores pending files and only sends enabled personal skills and attachment
   await user.click(await screen.findByRole('button',{name:'口径'}));
   expect(await screen.findByText('note.txt')).toBeVisible();
   expect(screen.queryByText('已停用技能')).toBeNull();
-  await user.click(screen.getByText(/本轮个人技能/));
+  await user.click(await askText(user, /本轮个人技能/));
   await user.click(screen.getByRole('checkbox',{name:/周报/}));
   const send = screen.getByRole('button',{name:'发送问题'});
   await user.type(screen.getByLabelText('问数草稿'),'查看附件');
@@ -766,7 +807,7 @@ it.each(['CHAT_SKILL_NOT_FOUND','CHAT_ATTACHMENT_NOT_FOUND'])('allows correcting
   },url=>ok({items:url.pathname.endsWith('/me/skills')?[mySkill]:[note]}));
   await user.click(await screen.findByRole('button',{name:'口径'}));
   await screen.findByText('note.txt');
-  await user.click(screen.getByText(/本轮个人技能/));
+  await user.click(await askText(user, /本轮个人技能/));
   await user.click(screen.getByRole('checkbox',{name:/周报/}));
   await user.type(screen.getByLabelText('问数草稿'),'重新选择');
   await user.click(screen.getByRole('button',{name:'发送问题'}));
@@ -782,12 +823,12 @@ it('limits personal skills to five and requires a new choice after a version cha
     items:Array.from({length:6},(_,i)=>({...mySkill,skill_id:'sk'+i,name:'周报'+i,version})),
   }));
   await user.type(await screen.findByLabelText('问数草稿'),'问题');
-  await user.click(await screen.findByText(/本轮个人技能/));
+  await user.click(await askText(user, /本轮个人技能/));
   const choices = screen.getAllByRole('checkbox',{name:/周报/});
   for (const choice of choices.slice(0,5)) await user.click(choice);
   expect(choices[5]).toBeDisabled();
   version++;
-  await user.click(screen.getByRole('link',{name:'问数设置'}));
+  await goPersonalSettings(user);
   await user.click(await screen.findByTestId('btn-settings-return-workbench'));
   expect(await screen.findByText(/原选技能已变更/)).toBeVisible();
   expect(screen.getByRole('button',{name:'发送问题'})).toBeDisabled();
@@ -837,7 +878,7 @@ it('pins the selected skill version and reloads choices on a concurrent update',
   },url=>ok({items:url.pathname.endsWith('/me/skills')?[{...mySkill,version}]:[]}));
   await user.click(await screen.findByRole('button',{name:'口径'}));
   await screen.findByRole('heading',{name:'口径'});
-  await user.click(screen.getByText(/本轮个人技能/));
+  await user.click(await askText(user, /本轮个人技能/));
   await user.click(screen.getByRole('checkbox',{name:/周报 v3/}));
   await user.type(screen.getByLabelText('问数草稿'),'问题');
   await user.click(screen.getByRole('button',{name:'发送问题'}));
@@ -867,14 +908,14 @@ it.each([true,false])('reconciles a send interrupted by switching sessions by re
     await screen.findByRole('heading',{name:'口径'});
   };
   await open();
-  await user.click(screen.getByText(/本轮个人技能/));
+  await user.click(await askText(user, /本轮个人技能/));
   await user.click(screen.getByRole('checkbox',{name:/周报/}));
   await user.type(screen.getByLabelText('问数草稿'),active.content);
   await user.click(screen.getByRole('button',{name:'发送问题'}));
   await user.click(screen.getByRole('link',{name:'新建问数'}));
   await open();
   await act(async ()=>finish(stream([frame(1,'run.failed',{code:'ACCESS_REVOKED'})])));
-  expect(screen.getByText(/本轮个人技能/)).toHaveTextContent('已选 0/5');
+  expect(await askText(user, /本轮个人技能/)).toHaveTextContent('已选 0/5');
   expect(screen.getByLabelText('问数草稿')).toHaveValue(committed?'':active.content);
   if (!committed) {
     await user.click(screen.getByRole('button',{name:/重试上次发送/}));
@@ -1030,7 +1071,7 @@ it.each(['s1','s2'])('cross-page deletion only cancels the matching late selecti
   await act(async()=>finishRead(ok(saved==='s1'?{...item,runs:[completed]}:other)));
   if(saved==='s1') {
     expect(sessionStorage.getItem(key)).toBeNull();
-    expect(screen.getByLabelText('会话名称')).toBeVisible();
+    expect(await askControl(user, '会话名称')).toBeVisible();
     expect(screen.queryByText('根据审定指标')).toBeNull();
     expect(vi.mocked(fetch).mock.calls.some(([url])=>String(url).includes('/s1/attachments'))).toBe(false);
   } else {
@@ -1052,7 +1093,7 @@ it.each([true,false])('cross-page archive reconciles a paused run when return ha
   });
   await user.click(await screen.findByRole('button',{name:'口径'}));
   await screen.findByText('停止生成');
-  await user.click(screen.getByRole('link',{name:'问数设置'}));
+  await goPersonalSettings(user);
   await user.click(await screen.findByRole('button',{name:'口径的会话操作'}));
   await user.click(screen.getByText('归档'));
   const back=()=>user.click(screen.getByRole('link',{name:'返回问数'}));
@@ -1219,6 +1260,7 @@ it('renames, archives, restores and deletes an inactive row without replacing th
   await user.type(screen.getByLabelText('新名称'),'乙');
   await user.click(screen.getByText('保存名称'));
   await menu('另一会话乙','归档');
+  await openSessionFilter(user);
   await user.click(screen.getByRole('button',{name:'已归档'}));
   await menu('另一会话乙','恢复');
   await user.click(screen.getByRole('button',{name:'活跃'}));
@@ -1251,7 +1293,7 @@ it('archives the selected row into read-only history and returns to new chat on 
   expect(menu.getByText('恢复')).toBeVisible();
   await user.click(menu.getByText('删除'));
   await user.click(screen.getByText('确认永久删除'));
-  expect(await screen.findByLabelText('会话名称')).toBeVisible();
+  expect(await askControl(user, '会话名称')).toBeVisible();
 });
 
 it('keeps unsafe turns out of the share form and never substitutes private text',async ()=>{
@@ -1472,6 +1514,7 @@ it.each(['row','header'])('manages archived links without preview or creation fr
     methods.push(method);
     return ok(method==='DELETE'?shared:archived);
   });
+  await openSessionFilter(user);
   await user.click(await screen.findByRole('button',{name:'已归档'}));
   await user.click(await screen.findByRole('button',{name:entry==='row'?'口径的会话操作':'口径'}));
   await user.click(await screen.findByRole('button',{name:'管理链接'}));
@@ -1737,7 +1780,7 @@ it('blocks creation and sending while the previously saved runner is absent from
   expect(await screen.findByText('运行器已停用，请重选')).toBeInTheDocument();
   await user.type(screen.getByLabelText('问数草稿'),'销售额');
   expect(screen.getByText('发送问题')).toBeDisabled();
-  expect(screen.getByText('保存会话设置')).toBeDisabled();
+  expect(await askAction(user, '保存会话设置')).toBeDisabled();
   await user.selectOptions(screen.getByLabelText('问数运行器'),'codex');
   expect(screen.getByText('发送问题')).toBeEnabled();
   expect(writes).toEqual([]);
@@ -1774,7 +1817,7 @@ it.each(['','?share=share-1'])('disallows new sessions when no runner is availab
   if(!search){
     await user.type(screen.getByLabelText('问数草稿'),'销售额');
     expect(screen.getByText('发送问题')).toBeDisabled();
-    expect(screen.getByText('创建会话')).toBeDisabled();
+    expect(await askAction(user, '创建会话')).toBeDisabled();
   }
   expect(screen.queryByText('克隆到我的会话')).toBeNull();
   expect(writes).toEqual([]);
@@ -1844,7 +1887,7 @@ it('loads only personal CLI clarifications on demand and resolves a version once
     if(method==='GET') return ok([{...clarification,selected_option_key:null}]);
     return pending;
   });
-  const trigger=await screen.findByText('处理 CLI 澄清');
+  const trigger=await askText(user, /处理 CLI 澄清/);
   expect(requests).toEqual([]);
   await user.click(trigger);
   expect(await screen.findByText(clarification.question)).toBeVisible();
@@ -1854,7 +1897,7 @@ it('loads only personal CLI clarifications on demand and resolves a version once
   expect(await screen.findByText('已确认 · 出票承运人')).toBeVisible();
   expect(screen.getByText('已确认 · 出票承运人')).toHaveFocus();
   await user.keyboard('{Escape}');
-  expect(trigger).toHaveFocus();
+  await waitFor(()=>expect(screen.getByRole('button',{name:'问数设置'})).toHaveFocus());
   expect(requests).toEqual([
     ['/api/v1/chat/clarifications?project_id=kb_gamma','GET',null],
     ['/api/v1/chat/clarifications/clar1/resolve?project_id=kb_gamma','POST',{selected_option_key:'ticket',expected_revision:0}],
@@ -1869,7 +1912,7 @@ it('removes stale CLI choices on conflict and retries against a fresh snapshot',
     conflict=true;
     return new Response('',{status:409});
   });
-  await user.click(await screen.findByText('处理 CLI 澄清'));
+  await user.click(await askText(user, /处理 CLI 澄清/));
   await user.click(await screen.findByText('主飞承运人'));
   expect(await screen.findByText(/澄清状态已变化/)).toBeVisible();
   expect(screen.queryByText('主飞承运人')).toBeNull();
@@ -1997,7 +2040,7 @@ it('clears CLI options when access is revoked on submission',async()=>{
     if(url.pathname===root) return ok(page);
     return method==='GET'?ok([clarification]):new Response('',{status:403});
   });
-  await user.click(await screen.findByText('处理 CLI 澄清'));
+  await user.click(await askText(user, /处理 CLI 澄清/));
   await user.click(await screen.findByText('主飞承运人'));
   expect(await screen.findByText('当前无法访问该澄清。')).toBeVisible();
   expect(screen.queryByText(clarification.question)).toBeNull();
@@ -2012,7 +2055,7 @@ it('keeps CLI evidence visible after selection and replaces only the current rev
     writes.push(body);
     return ok({...clarification,revision:4,selected_option_key:'flight'});
   });
-  await user.click(await screen.findByText('处理 CLI 澄清'));
+  await user.click(await askText(user, /处理 CLI 澄清/));
   expect(await screen.findByText('已确认 · 出票承运人')).toBeVisible();
   expect(screen.getByText('policy.md#L15')).toBeVisible();
   expect(screen.getByText('按销售归属统计')).toBeVisible();
@@ -2042,14 +2085,14 @@ it('preserves unresolved ambiguous POST writeCheck across new-session navigation
     return ok(page);
   });
   await user.type(await screen.findByLabelText('问数草稿'),'需要防重的提问');
-  await user.click(screen.getByRole('button',{name:'创建会话'}));
+  await user.click(await askAction(user, '创建会话'));
   expect(await screen.findByRole('button',{name:'重新回读会话'})).toBeVisible();
   expect(postCount).toBe(1);
-  expect(screen.getByRole('button',{name:'创建会话'})).toBeDisabled();
+  expect(await askAction(user, '创建会话')).toBeDisabled();
 
   await user.click(screen.getByRole('link',{name:'新建问数'}));
   expect(screen.getByRole('button',{name:'重新回读会话'})).toBeVisible();
-  expect(screen.getByRole('button',{name:'创建会话'})).toBeDisabled();
+  expect(await askAction(user, '创建会话')).toBeDisabled();
   expect(postCount).toBe(1);
 });
 

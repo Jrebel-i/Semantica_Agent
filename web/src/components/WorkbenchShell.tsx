@@ -129,7 +129,7 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
     <span className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-[var(--tint)] font-semibold text-[var(--accent)]">{display?.[0]}</span>
     <span className="min-w-0 flex-1"><strong className="block truncate text-[var(--ink)]">{display}</strong>
       <small className="block truncate">{user.role_name || user.role_id}</small></span>
-    {nav.settings && <Settings2 size={17} />}
+    {settings && <Settings2 size={16} className="shrink-0 text-[var(--muted)]" aria-hidden="true" />}
   </>;
   function sidebar(mobile: boolean) {
     return <div className="flex h-full min-h-0 flex-col bg-[var(--rail)]">
@@ -167,17 +167,15 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
           })}
         </>}
         {canList && <div data-testid="sidebar-session-context" className="mt-4 border-t border-[var(--line)] pt-4">
-          <div className="px-2.5 text-xs text-[var(--muted)]">近期对话</div>
           <SessionHistory open={openConversation} />
         </div>}
       </nav>
-      <footer className="shrink-0 border-t border-[var(--line)] p-3">
-        <div className="flex justify-between px-2 text-xs text-[var(--muted)]">
-          <span>{user.auth_method === 'password' ? '账号密码登录' : '钉钉登录'}</span>
-          <button data-testid="btn-logout" className="flex items-center gap-1" onClick={onLogout}><LogOut size={13} />退出登录</button>
-        </div>
-        {settings ? <Link className="workbench-nav" title="打开个人设置" aria-label="个人设置" to={settings.path} onClick={leaveNav}>{account}</Link>
-          : <div className="workbench-nav">{account}</div>}
+      <footer className="flex shrink-0 items-center gap-1 border-t border-[var(--line)] p-3">
+        {settings ? <Link className="workbench-nav min-w-0 flex-1 px-1" title="打开个人设置" aria-label="个人设置" to={settings.path} onClick={leaveNav}>{account}</Link>
+          : <div className="workbench-nav min-w-0 flex-1 px-1">{account}</div>}
+        <button data-testid="btn-logout" className="rounded-lg p-2 text-[var(--muted)] hover:bg-[var(--hover)]" aria-label="退出登录" title="退出登录" onClick={onLogout}>
+          <LogOut size={16} />
+        </button>
       </footer>
     </div>;
   }
@@ -210,8 +208,10 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
         }}><BookOpen size={17} /></button>}
         {route.view === 'ask' && canList && chat.current && <ShareMessage key={chat.current.session_id} />}
         <button data-testid="btn-version-status" aria-label="查看版本与就绪状态" onClick={() => setDialog('status')}><Activity size={17} /></button>
-        <button aria-label="浅色" aria-pressed={theme === 'light'} onClick={() => setTheme('light')}><Sun size={17} /></button>
-        <button aria-label="深色" aria-pressed={theme === 'dark'} onClick={() => setTheme('dark')}><Moon size={17} /></button>
+        <button aria-label={theme === 'light' ? '深色' : '浅色'} aria-pressed={theme === 'dark'} title={theme === 'light' ? '切换深色模式' : '切换浅色模式'}
+          onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')}>
+          {theme === 'light' ? <Moon size={17} /> : <Sun size={17} />}
+        </button>
         <button aria-label="我的待办" onClick={() => setDialog('tasks')}><Bell size={18} /></button>
       </header>
       {(outage || comparison.status === 'mismatch') && <div role="status" data-testid="system-alert-banner"

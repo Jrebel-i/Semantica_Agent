@@ -1,4 +1,4 @@
-import { Image, Paperclip } from 'lucide-react';
+import { Image, Paperclip, SlidersHorizontal } from 'lucide-react';
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { fetchPersonalSkills, type PersonalSkillItem } from '../lib/workspaceApi';
 import { useChatSessions } from './ChatSessions';
@@ -92,7 +92,7 @@ export function SkillControls({composer, projectId}: DraftProps) {
   </>;
 }
 
-export function AskModelControls({models, composer, projectId, bound, showFeedback = bound, upload, onSend, canSend, canUpload, inputRef, children}: DraftProps & {
+export function AskModelControls({models, composer, projectId, bound, showFeedback = bound, upload, onSend, canSend, canUpload, inputRef, settingsBtnRef, children, disabled, settingsOpen, onOpenSettings, settingsIndicator}: DraftProps & {
   bound: boolean;
   showFeedback?: boolean;
   models: PersonalModels;
@@ -101,12 +101,17 @@ export function AskModelControls({models, composer, projectId, bound, showFeedba
   canSend: boolean;
   canUpload: boolean;
   inputRef: RefObject<HTMLTextAreaElement | null>;
+  settingsBtnRef?: RefObject<HTMLButtonElement | null>;
   children: ReactNode;
+  disabled: boolean;
+  settingsOpen?: boolean;
+  onOpenSettings?: () => void;
+  settingsIndicator?: boolean;
 }) {
   const {draft, setDraft, runners, runner, options, model, levels, level, staleLevel, blockedImage} = composer;
   const {attachments} = useChatSessions();
   return <>
-      <textarea ref={inputRef} aria-label="问数草稿" placeholder="输入你想了解的问题…" rows={2} value={draft.text}
+      <textarea ref={inputRef} disabled={disabled} aria-label="问数草稿" placeholder="输入你想了解的问题…" rows={2} value={draft.text}
         className="block w-full resize-none border-0 bg-transparent text-[15px] leading-relaxed outline-none"
         onKeyDown={event => {
           if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return;
@@ -114,7 +119,7 @@ export function AskModelControls({models, composer, projectId, bound, showFeedba
           if (canSend) onSend();
         }}
         onChange={event => setDraft({...draft, text:event.target.value})} />
-      <DraftAttachments />
+      <DraftAttachments disabled={disabled} />
       <div className="composeBar mt-2 flex flex-wrap items-center gap-1 text-[var(--sub)]">
         <div className="mr-auto flex">
           {(['添加附件','添加图片'] as const).map((label,i)=>(
@@ -129,27 +134,32 @@ export function AskModelControls({models, composer, projectId, bound, showFeedba
                 }}/>
             </label>
           ))}
+          <button ref={settingsBtnRef} type="button" aria-haspopup="dialog" aria-expanded={settingsOpen} aria-label="问数设置" title="问数设置"
+            className="wb-icon-btn gap-1 px-2" onClick={onOpenSettings}>
+            <SlidersHorizontal size={16} aria-hidden="true"/><span className="hidden sm:inline">问数设置</span>
+            {settingsIndicator && <span aria-label="有待处理的问数设置" className="size-1.5 rounded-full bg-[var(--warning)]"/>}
+          </button>
         </div>
           {models.pool?.bound === true && runners.length ? (
             <>
-              <select aria-label="问数运行器" className="font-medium text-[var(--accent)]" value={runner?.agent_id ?? ''}
+              <select aria-label="问数运行器" disabled={disabled} className="font-medium text-[var(--accent)]" value={runner?.agent_id ?? ''}
                 onChange={(event) => setDraft({ ...draft, agent: event.target.value, model: undefined, level: undefined })}>
                 {!runner && <option value="">运行器已停用，请重选</option>}
                 {runners.map((item) => <option key={item.agent_id} value={item.agent_id}>{item.display_name}</option>)}
               </select>
-              <select aria-label="问数模型" disabled={!options.length} value={model?.model_id ?? ''}
+              <select aria-label="问数模型" disabled={disabled || !options.length} value={model?.model_id ?? ''}
                 onChange={(event) => setDraft({ ...draft, model: event.target.value, level: undefined })}>
                 {!model && <option value="">{draft.model ? '模型已不可用，请重选' : '未选模型'}</option>}
                 {options.map(({ model_id }) => <option key={model_id} value={model_id}>{model_id}</option>)}
               </select>
-              <select aria-label="思考档位" disabled={!levels.length} value={level ?? ''}
+              <select aria-label="思考档位" disabled={disabled || !levels.length} value={level ?? ''}
                 onChange={(event) => setDraft({ ...draft, level: event.target.value })}>
                 {staleLevel && <option value="" disabled>原档位已不可用，请重选</option>}
                 {!staleLevel && !levels.length && <option value="">不可调整思考档位</option>}
                 {levels.map((value) => <option key={value} value={value}>{value}</option>)}
               </select>
               {staleLevel && !levels.length && (
-                <button type="button" className={control} onClick={() => setDraft({ ...draft, level: undefined })}>
+                <button type="button" disabled={disabled} className={control} onClick={() => setDraft({ ...draft, level: undefined })}>
                   改用标准推理
                 </button>
               )}
@@ -176,14 +186,14 @@ export function AskModelControls({models, composer, projectId, bound, showFeedba
   </>;
 }
 
-function DraftAttachments() {
+function DraftAttachments({disabled = false}: {disabled?: boolean}) {
   const {current,attachments,runs} = useChatSessions();
   if (runs.blocked || (!attachments.items.length && !attachments.error && !attachments.unknown)) return null;
   return <div className="mt-2 space-y-2">
       {current && attachments.items.map(file=><div key={file.attachment_id} className="flex flex-wrap items-center gap-2">
         <span className="break-all">{file.filename}</span>
         <span>{file.size_bytes} B · 待发送</span>
-        <button type="button" className={control} disabled={attachments.unknown}
+        <button type="button" className={control} disabled={disabled || attachments.unknown}
           onClick={()=>void attachments.remove(current.session_id,file.attachment_id)}>
           {file.media_type==='image/png'?'移除图片':'移除 '+file.filename}
         </button>

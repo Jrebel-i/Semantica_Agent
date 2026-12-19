@@ -6,7 +6,7 @@ import {useChatSessions} from './ChatSessions';
 
 const control='rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 enabled:hover:bg-[var(--hover)] disabled:opacity-50';
 
-export function CliClarifications({projectId}:{projectId:string}){
+export function CliClarifications({projectId,openSignal,hideTrigger,onClosed}:{projectId:string;openSignal?:number;hideTrigger?:boolean;onClosed?:()=>void}){
   const {onUnauthorized}=useChatSessions();
   const requests=useRef(new RequestGenerationGuard());
   const confirmed=useRef<string|null>(null);
@@ -53,10 +53,19 @@ export function CliClarifications({projectId}:{projectId:string}){
     confirmed.current=null;
     setOpen(false);
     setItems([]);
+    onClosed?.();
   }
 
+  const lastSignal=useRef(openSignal ?? 0);
+  useEffect(()=>{
+    if(openSignal && openSignal!==lastSignal.current){
+      lastSignal.current=openSignal;
+      void refresh();
+    }
+  },[openSignal]);
+
   return <>
-    <button className={control} onClick={()=>void refresh()}>处理 CLI 澄清</button>
+    {!hideTrigger && <button className={control} onClick={()=>void refresh()}>处理 CLI 澄清</button>}
     <AccessibleModal open={open} title="CLI 业务澄清" description="仅确认当前项目的业务口径，不授权执行。确认后请返回原 MCP 会话继续。" onClose={close}>
       <div className="space-y-4 [overflow-wrap:anywhere]">
         {busy && <p role="status">正在同步口径…</p>}

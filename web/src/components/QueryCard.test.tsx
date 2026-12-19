@@ -3,6 +3,16 @@ import userEvent from '@testing-library/user-event';
 import {afterEach,expect,it,vi} from 'vitest';
 import {App} from '../App';
 import {AUTH_TOKEN_STORAGE_KEY} from '../lib/apiClient';
+async function ensureAskSettings(user: ReturnType<typeof userEvent.setup>) {
+  if (!screen.queryByRole('dialog', { name: '问数设置' })) {
+    await user.click(await screen.findByRole('button', { name: '问数设置' }));
+  }
+}
+async function askText(user: ReturnType<typeof userEvent.setup>, matcher: RegExp) {
+  await ensureAskSettings(user);
+  return screen.getByText(matcher);
+}
+
 
 const root='/api/v1/chat/sessions';
 const msg=root+'/s1/messages/m1/';
@@ -62,11 +72,11 @@ afterEach(()=>{
 const inspect=()=>screen.findByRole('button',{name:'核对取数计划'});
 it('starts a separate physical question without overwriting an existing draft',async()=>{
   const user=await open(()=>response({plan,executions:[]}));
-  await user.click(screen.getByText('另起独立物理核查'));
-  const start=screen.getByRole('button',{name:'填写物理表列'});
-  await user.click(start);
+  await user.click(await askText(user, /另起独立物理核查/));
+  await user.click(screen.getByRole('button',{name:'填写物理表列'}));
   expect(screen.getByRole('textbox',{name:'问数草稿'})).toHaveValue('独立物理核查 ');
-  expect(start).toBeDisabled();
+  await user.click(await askText(user, /另起独立物理核查/));
+  expect(screen.getByRole('button',{name:'填写物理表列'})).toBeDisabled();
   expect(screen.getByText('销售额')).toBeVisible();
 });
 it('labels an independent physical check on the card, confirmation and result',async()=>{
@@ -438,8 +448,9 @@ const otherPlan={...cliPlan,plan_id:'v2',sa_id:'sa_b',plan_summary:{...summary,v
 async function cli(request:(path:string,body:unknown)=>Response|Promise<Response>,bound=true){
   const user=await open((path,body)=>path.startsWith(cliPath)?request(path,body):
     path.startsWith(purposePath)?response({items:[]}):response({plan,executions:[]}),bound);
-  await user.click(screen.getByRole('button',{name:'确认 CLI 取数'}));
-  return {user,dialog:within(await screen.findByRole('dialog'))};
+  await ensureAskSettings(user);
+  await user.click(within(screen.getByRole('dialog', {name:'问数设置'})).getByRole('button',{name:'确认 CLI 取数'}));
+  return {user,dialog:within(await screen.findByRole('dialog',{name:'CLI 物理核查声明与执行计划确认'}))};
 }
 it('authorizes only the inspected CLI plan for one SA and dialect in this project',async()=>{
   const calls:unknown[]=[];
@@ -522,7 +533,8 @@ it('dismisses late CLI confirmations after closing and reopening the list',async
   await user.click(dialog.getByText('仅授权此计划一次'));
   expect(dialog.getByText('仅授权此计划一次')).toBeDisabled();
   await user.keyboard('{Escape}');
-  await user.click(screen.getByRole('button',{name:'确认 CLI 取数'}));
+  await ensureAskSettings(user);
+  await user.click(within(screen.getByRole('dialog', {name:'问数设置'})).getByRole('button',{name:'确认 CLI 取数'}));
   await screen.findByText(/sa_b/);
   await act(async()=>finish(response({...cliPlan,confirmed:true})));
   expect(screen.getByText(/sa_b/)).toBeVisible();
@@ -553,8 +565,10 @@ it('restores a standalone CLI request and a separately confirmable plan after in
     return response({plan,executions:[]});
   });
   const show=async()=>{
-    await user.click(screen.getByRole('button',{name:'确认 CLI 取数'}));
-    return within(await screen.findByRole('dialog'));
+    await ensureAskSettings(user);
+    await ensureAskSettings(user);
+  await user.click(within(screen.getByRole('dialog', {name:'问数设置'})).getByRole('button',{name:'确认 CLI 取数'}));
+    return within(await screen.findByRole('dialog', {name:'CLI 物理核查声明与执行计划确认'}));
   };
   let dialog=await show();
   expect(await dialog.findByText(declare)).toBeVisible();
@@ -597,8 +611,9 @@ it.each(['cancel','expired','conflict','changed','wrong request','other project'
     }
     return path.startsWith(cliPath)?response({items:[]}):response({plan,executions:[]});
   });
-  await user.click(screen.getByRole('button',{name:'确认 CLI 取数'}));
-  const dialog=within(await screen.findByRole('dialog'));
+  await ensureAskSettings(user);
+  await user.click(within(screen.getByRole('dialog', {name:'问数设置'})).getByRole('button',{name:'确认 CLI 取数'}));
+  const dialog=within(await screen.findByRole('dialog', {name:'CLI 物理核查声明与执行计划确认'}));
   if(mode==='expired') expect(await dialog.findByText(/请求已过期/)).toBeVisible();
   else if(mode==='other project'||mode==='bad scope') expect(await dialog.findByRole('alert')).toHaveTextContent('信息异常');
   else {
