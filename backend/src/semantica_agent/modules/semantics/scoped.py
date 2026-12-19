@@ -1,6 +1,7 @@
 """Scoped Ossie expressions. The only executable formula is the standard SQL tree."""
 
 import re
+import unicodedata
 from graphlib import CycleError, TopologicalSorter
 
 import sqlglot
@@ -74,6 +75,191 @@ def predicate(text, fields, path, *, window=False):
             )
         ):
             raise Invalid(path, "日期窗口须为 BETWEEN :start_day AND :end_day")
+
+
+def _check_unqualified_column(node, declared, path):
+    node = node.unnest()
+    if (
+        not isinstance(node, exp.Column)
+        or len(node.parts) != 1
+        or node.table
+        or node.db
+        or node.catalog
+        or node.this.quoted
+        or node.name not in declared
+    ):
+        raise Invalid(path, "逻辑聚合只能引用未限定的数据集逻辑字段")
+
+
+def _check_conditional_predicate(node, declared, path):
+    node = node.unnest()
+    if isinstance(node, (exp.And, exp.Or)):
+        _check_conditional_predicate(node.this, declared, path)
+        _check_conditional_predicate(node.expression, declared, path)
+        return
+    if isinstance(node, exp.Not):
+        _check_conditional_predicate(node.this, declared, path)
+        return
+    if isinstance(node, exp.Is):
+        if not isinstance(node.expression, exp.Null):
+            raise Invalid(path, "条件聚合仅支持 IS NULL / IS NOT NULL")
+        _check_unqualified_column(node.this, declared, path)
+        return
+    if isinstance(node, exp.In):
+        if node.args.get("query") is not None or not node.expressions:
+            raise Invalid(path, "条件聚合 IN 仅支持常量值列表")
+        _check_unqualified_column(node.this, declared, path)
+        for item in node.expressions:
+            item = item.unnest()
+            if not (isinstance(item, exp.Literal) and (item.is_string or item.is_number)):
+                raise Invalid(path, "条件聚合 IN 仅支持常量值列表")
+        return
+    if isinstance(node, (exp.EQ, exp.NEQ, exp.LT, exp.LTE, exp.GT, exp.GTE)):
+        left, right = node.this.unnest(), node.expression.unnest()
+        if isinstance(left, exp.Column) and isinstance(right, exp.Literal):
+            _check_unqualified_column(left, declared, path)
+            return
+        if isinstance(right, exp.Column) and isinstance(left, exp.Literal):
+            _check_unqualified_column(right, declared, path)
+            return
+        raise Invalid(path, "条件聚合比较仅支持逻辑字段与常量比较")
+    raise Invalid(path, "不支持的条件聚合谓词")
+
+
+def _is_zero_literal(node) -> bool:
+    node = node.unnest()
+    if isinstance(node, exp.Literal) and node.is_number:
+        try:
+            return float(node.this) == 0.0
+        except ValueError:
+            return False
+    return False
+
+
+def _check_case_node(node, declared, path):
+    if not isinstance(node, exp.Case) or node.this is not None:
+        raise Invalid(path, "条件聚合仅支持标准 CASE WHEN ... THEN ... ELSE 0 END")
+    ifs = list(node.args.get("ifs") or ())
+    if not ifs:
+        raise Invalid(path, "条件聚合 CASE 至少须包含一个 WHEN 分支")
+    for branch in ifs:
+        _check_conditional_predicate(branch.this, declared, path)
+        true_val = branch.args.get("true")
+        if true_val is None:
+            raise Invalid(path, "条件聚合 THEN 分支缺少值")
+        if not _is_zero_literal(true_val):
+            _check_unqualified_column(true_val, declared, path)
+    default = node.args.get("default")
+    if default is None or not _is_zero_literal(default):
+        raise Invalid(path, "条件聚合 ELSE 分支必须显式为 0")
+
+
+def _check_sum_body(node, declared, path):
+    inner = node.unnest()
+    if isinstance(inner, exp.Column):
+        _check_unqualified_column(inner, declared, path)
+        return
+    if isinstance(inner, exp.Case):
+        _check_case_node(inner, declared, path)
+        return
+    if isinstance(inner, exp.Mul):
+        left, right = inner.this.unnest(), inner.expression.unnest()
+        if isinstance(left, exp.Case) and isinstance(right, exp.Column):
+            _check_case_node(left, declared, path)
+            _check_unqualified_column(right, declared, path)
+            return
+        if isinstance(right, exp.Case) and isinstance(left, exp.Column):
+            _check_case_node(right, declared, path)
+            _check_unqualified_column(left, declared, path)
+            return
+    raise Invalid(path, "受限逻辑聚合仅支持 SUM(字段) 或 SUM(CASE WHEN ... END [* 逻辑字段])")
+
+
+def validate_logical_aggregate(text, fields, path):
+    """Validate one restricted single-root SUM aggregate over one logical dataset."""
+    if not isinstance(text, str) or not text.strip() or len(text) > 2000:
+        raise Invalid(path, "不支持的逻辑聚合表达式")
+    if unicodedata.normalize("NFKC", text) != text:
+        raise Invalid(path, "逻辑聚合不得使用兼容字符")
+    if any(
+        unicodedata.category(char) in {"Cf", "Cc"} and char not in "\t\r\n"
+        for char in text
+    ):
+        raise Invalid(path, "逻辑聚合不得包含隐形或控制字符")
+
+    quote = False
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if quote:
+            if char == "\\":
+                raise Invalid(path, "逻辑聚合字符串不得使用反斜杠转义")
+            if char == "'":
+                if index + 1 < len(text) and text[index + 1] == "'":
+                    index += 2
+                    continue
+                quote = False
+            index += 1
+            continue
+        if char == "'":
+            quote = True
+            index += 1
+            continue
+        if char in {'"', "`"}:
+            raise Invalid(path, "逻辑聚合不得使用引号或反引号标识符")
+        if text.startswith(("--", "/*", "*/"), index) or char == ";":
+            raise Invalid(path, "逻辑聚合不得包含注释或多条语句")
+        index += 1
+    if quote:
+        raise Invalid(path, "逻辑聚合字符串未闭合")
+
+    from semantica_agent.modules.distillation.formula_syntax import (
+        aggregate_operands,
+        valid_aggregate,
+    )
+
+    if not valid_aggregate(text):
+        raise Invalid(path, "逻辑聚合须为白名单内的单根聚合")
+    operands = aggregate_operands(text)
+    declared = {name for name in fields if isinstance(name, str)}
+    declared_folded = {name.casefold() for name in declared}
+    if any("." in operand for operand in operands):
+        raise Invalid(path, "逻辑聚合只能引用未限定的数据集逻辑字段")
+    if operands - declared_folded:
+        raise Invalid(path, "逻辑聚合引用了未声明的本数据集逻辑字段")
+
+    canonical = set()
+    for dialect in DIALECTS:
+        node = parse(text, dialect, path)
+        if any(current.comments for current in node.walk()):
+            raise Invalid(path, "逻辑聚合不得包含注释")
+        if not isinstance(node, exp.Sum) or list(node.iter_expressions()) != [node.this]:
+            raise Invalid(path, "受限逻辑聚合仅支持单根 SUM 表达式")
+        if node.find(exp.Distinct) or node.find(exp.Window):
+            raise Invalid(path, "逻辑聚合不支持 DISTINCT 或窗口函数")
+        _check_sum_body(node.this, declared, path)
+        columns = list(node.find_all(exp.Column))
+        if not columns or any(
+            len(column.parts) != 1
+            or column.table
+            or column.db
+            or column.catalog
+            or column.this.quoted
+            or column.name not in declared
+            for column in columns
+        ):
+            raise Invalid(path, "逻辑聚合只能引用未限定的数据集逻辑字段")
+        canonical.add(node.sql(dialect="postgres"))
+    if len(canonical) != 1:
+        raise Invalid(path, "逻辑聚合在不同方言下解析不一致")
+    return operands
+
+
+def _check_dataset_expression(text, fields, path):
+    if re.search(r"\bCASE\b", text, re.I):
+        validate_logical_aggregate(text, fields, path)
+    else:
+        formula(text, {}, fields, path)
 
 
 def formula(text, names, fields, path):
@@ -181,7 +367,10 @@ def check_model(model, refs):
             unique(local, m.name.casefold(), p + ".name")
             unique(refs, data.ref, ext + ".ref")
             check_dialects(m.expression, p + ".expression.nonportable_dialects")
-            formula(m.expression.sql, names, fields, p + ".expression.sql")
+            if fields is None:
+                formula(m.expression.sql, names, fields, p + ".expression.sql")
+            else:
+                _check_dataset_expression(m.expression.sql, fields, p + ".expression.sql")
             if fields is None and (data.required_filters or data.metric_variants):
                 raise Invalid(ext, "模型级指标须从数据集指标继承过滤和变体")
             if fields is not None and data.depends_on_metrics:
@@ -204,7 +393,11 @@ def check_model(model, refs):
             variants = set()
             for j, v in enumerate(data.metric_variants):
                 unique(variants, v.name, f"{ext}.metric_variants[{j}].name")
-                formula(v.sql, names, fields, f"{ext}.metric_variants[{j}].sql")
+                if fields is None:
+                    formula(v.sql, names, fields, f"{ext}.metric_variants[{j}].sql")
+                else:
+                    _check_dataset_expression(v.sql, fields, f"{ext}.metric_variants[{j}].sql")
+
 
 
 def check_dimensions(items):
