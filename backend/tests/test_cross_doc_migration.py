@@ -1866,3 +1866,62 @@ def test_review_round2_guards_statements_identity_and_non_overlapping_concept_ru
     plan = NativePlan(docs, [claim], warehouse=True)
     changes = plan.build()
     assert claim.destination == "rule" and changes
+
+
+def test_preserves_qualifiers_exempts_only_exact_structured_table_subject_cell():
+    from semantica_agent.modules.documents.statements import preserves_qualifiers
+
+    row = "| 有效净利 | `app.demo_metrics` | `biz_date` | 已定义渠道来源；其他维度未确认完整支持 |"
+    claim = (
+        "数据源为 app.demo_metrics，业务时间为 biz_date，"
+        "已定义渠道来源；其他维度未确认完整支持。"
+    )
+    assert not preserves_qualifiers(row, claim)
+    assert preserves_qualifiers(row, claim, term="有效净利")
+    assert preserves_qualifiers(row.replace("有效净利", "**有效净利**"), claim, term="有效净利")
+    # Remaining-cell qualifiers remain strictly enforced.
+    assert not preserves_qualifiers(
+        row, "数据源为 app.demo_metrics，业务时间为 biz_date，已定义渠道来源。", term="有效净利"
+    )
+    # Repeated qualifier in a later cell is still enforced even when stripped from cell 0.
+    assert not preserves_qualifiers(
+        "| 有效净利 | 需在有效期内统计 |", "按期统计", term="有效净利"
+    )
+    # Predicates, thresholds, sentence punctuation, partial matches, and prose stay enforced.
+    assert not preserves_qualifiers(
+        "| 有效状态 != 'void' | 正式订单 |", "正式订单", term="有效状态 != 'void'"
+    )
+    assert not preserves_qualifiers("| >= 90% 订单 | 固定范围 |", "固定范围", term=">= 90% 订单")
+    assert not preserves_qualifiers("| 有效 | 启用状态 |", "启用状态", term="有效")
+    assert not preserves_qualifiers("| 有效期内 | 统计范围 |", "统计范围", term="有效期内")
+    assert not preserves_qualifiers("| 不含测试单 | 正式订单 |", "正式订单", term="不含测试单")
+    assert not preserves_qualifiers(
+        "| 有效净利，不含测试单 | 统计范围 |", "统计范围", term="有效净利，不含测试单"
+    )
+    assert not preserves_qualifiers(row, claim, term="有效")
+    assert not preserves_qualifiers("有效净利统计范围未确认。", "统计范围未确认。", term="有效净利")
+
+    # End-to-end Stage 1 audit: structured mention passes; narrative/skip mention does not.
+    table = (
+        "| 指标 | 数据源 | 业务时间 | 筛选能力 |\n"
+        "| --- | --- | --- | --- |\n"
+        f"{row}"
+    )
+    structured = dict(
+        statement(claim, "definition"),
+        normalized_term="有效净利",
+        mention_role="primary_def",
+        start_line=3,
+        end_line=3,
+    )
+    assert not audit_statements(table, [structured], [structured])["verification_diffs"]
+    skipped = dict(
+        statement(claim, "skip", "SKIP_DISTILL"),
+        normalized_term="有效净利",
+        mention_role="note",
+        start_line=3,
+        end_line=3,
+    )
+    assert "MISSING_QUALIFIER" in {
+        d["code"] for d in audit_statements(table, [skipped], [skipped])["verification_diffs"]
+    }

@@ -675,10 +675,56 @@ def statement_type(item):
     return "definition" if value == "定义" else value
 
 
-def preserves_qualifiers(original, summary):
+_SUBJECT_CELL_PUNCT = re.compile(r"[，,。；;：:！？!?]")
+_COMPOUND_SUBJECT_QUALIFIERS = frozenset({"有效", "valid"})
+_TEMPORAL_VALID_SUBJECT = re.compile(
+    r"有效(?:期|范围|时间|日)|\bvalid\s*(?:period|range|until|from|date)\b", re.I
+)
+
+
+def _unwrap_cell_label(cell: str) -> str:
+    text = unicodedata.normalize("NFKC", cell).strip()
+    for marker in ("**", "__", "`"):
+        if len(text) > 2 * len(marker) and text.startswith(marker) and text.endswith(marker):
+            inner = text[len(marker) : -len(marker)].strip()
+            if marker not in inner:
+                return inner
+    return text
+
+
+def _strip_subject_cell(original: str, term: str | None) -> str:
+    """Exclude an exact compound subject cell label already preserved in normalized_term."""
+    if not term or "\n" in original.strip():
+        return original
+    cells = _table_cells(original, strict=True)
+    if len(cells) < 2:
+        return original
+    first = _unwrap_cell_label(cells[0])
+    cleaned = _unwrap_cell_label(term)
+    if (
+        not cleaned
+        or first.casefold() != cleaned.casefold()
+        or _COMPARE_OP.search(first)
+        or _THRESHOLDS.search(first)
+        or _SUBJECT_CELL_PUNCT.search(first)
+        or _TEMPORAL_VALID_SUBJECT.search(first)
+    ):
+        return original
+    found = QUALIFIERS.findall(first)
+    if (
+        not found
+        or not all(q.casefold() in _COMPOUND_SUBJECT_QUALIFIERS for q in found)
+        or not re.sub(r"(?i)有效|\bvalid\b|\s+", "", first)
+    ):
+        return original
+    return " | ".join(cells[1:])
+
+
+def preserves_qualifiers(original, summary, *, term: str | None = None):
+    source = _strip_subject_cell(original, term)
     folded = summary.casefold()
-    return all(signal.casefold() in folded for signal in QUALIFIERS.findall(original)) and set(
-        _THRESHOLDS.findall(original)
+    return all(signal.casefold() in folded for signal in QUALIFIERS.findall(source)) and set(
+        _THRESHOLDS.findall(source)
     ).issubset(_THRESHOLDS.findall(summary))
 
 

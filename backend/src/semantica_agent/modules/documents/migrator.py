@@ -16,6 +16,7 @@ from semantica_agent.request_budget import ModelBudget
 from .review import feedback, is_source_note
 from .statements import (
     _EXPLICIT_DATE,
+    NARRATIVE_TYPES,
     ROUTE_CONTRACT,
     STATEMENT_ROLES,
     extract_observed_distribution_tokens,
@@ -744,8 +745,15 @@ def audit_dual_model_outputs(
                         message="陈述含限定、例外或未决条件，须核实原文",
                     )
                 )
-            if not preserves_qualifiers(original, summary_claim) or (
-                prior and not preserves_qualifiers(original, prior["summary_claim"])
+            term_for_qualifiers = None if statement in NARRATIVE_TYPES else normalized_term
+            prior_term = (
+                None
+                if not prior or previous[2] in NARRATIVE_TYPES
+                else str(prior.get("normalized_term") or "").strip()[:256]
+            )
+            if not preserves_qualifiers(original, summary_claim, term=term_for_qualifiers) or (
+                prior
+                and not preserves_qualifiers(original, prior["summary_claim"], term=prior_term)
             ):
                 verification_diffs.append(
                     dict(
