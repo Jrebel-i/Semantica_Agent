@@ -2047,3 +2047,57 @@ def test_distribution_detector_ignores_rules_and_fenced_tables():
         assert review.observed_distribution_tables(_indexed_lines(non_dist)) == []
     escaped = _indexed_lines("| filter | frequency |\n|---|---|\n| `a|b` or 3 \\| 4 | 12.5% |")
     assert review.observed_distribution_tables(escaped) == [dict(start_line=1, end_line=3)]
+
+
+def test_small_window_live_prompts_include_route_guard_without_mutating_frozen_replay():
+    from types import SimpleNamespace
+
+    from semantica_agent.modules.documents import batches, migrator
+    from semantica_agent.modules.documents.statements import ROUTE_CONTRACT
+    from semantica_agent.request_budget import ModelBudget
+
+    small = ModelBudget(window=8000, output=1024, margin=512)
+    large = ModelBudget(window=16000, output=1024, margin=512)
+    live_small = migrator.migration_prompts(small, False)
+    live_large = migrator.migration_prompts(large, False)
+    prior_small = migrator.migration_prompts(small, "prior")
+    legacy_small = migrator.migration_prompts(small, True)
+
+    guard_tokens = (
+        "Never pair process/scenario/reference",
+        "only for pure flow, scenario-metric membership, or approved Zone C topic references",
+        "anchor bullet constraints per line",
+    )
+    assert live_large == migrator.PROMPTS
+    assert legacy_small == migrator.LEGACY_PROMPTS
+    assert live_small != prior_small
+    for phase in ("generate", "verify"):
+        for token in guard_tokens:
+            assert token in live_small[phase]
+            assert token in live_large[phase]
+            assert token not in prior_small[phase]
+            assert token not in legacy_small[phase]
+        assert ROUTE_CONTRACT not in live_small[phase]
+        assert ROUTE_CONTRACT in live_large[phase]
+
+    names = ("g", "v")
+    lines = [dict(line_no=1, text="维护要求：规则变化时应同步更新。", section_id="s")]
+    sections = [dict(title="维护要求", start_line=1, level=1)]
+    for budgets in ((small, small), (small, large), (large, small)):
+        settings = SimpleNamespace(
+            platform_model_budgets=dict(zip(names, budgets, strict=True)),
+            zone_a_model_budgets={},
+            zone_a_navigation_context=False,
+            zone_a_max_batch_bytes=None,
+            zone_a_disable_thinking_models=(),
+        )
+        _, planned, _ = batches.migration_plan(
+            settings, names, {}, lines, sections, "v", "sha", "url", None, False
+        )
+        assert "review_guidance" not in planned[0]
+        for phase, model, budget in zip(("generate", "verify"), names, budgets, strict=True):
+            payload = batches.serialize_request(phase, model, budget, **planned[0]).decode()
+            for token in guard_tokens:
+                assert token in payload
+            assert (ROUTE_CONTRACT in payload) is (budget is large)
+            budget.check(payload.encode())

@@ -74,7 +74,15 @@ GUIDANCE = (
     + """
    明确定义、完整公式、枚举、固定或参数化 WHERE 过滤器、例外和边界使用 DEFINITIONAL，
    并填写精确的 statement_type 与 mention_role。纯流程、场景归属和已批准 Zone C 主题引用
-   使用 SCENARIO_CONTEXT + context。来源/表字段清单、Zone A 导航预览和观察频次/分布表
+   使用 SCENARIO_CONTEXT + context。严禁将 process/scenario/reference 与 DEFINITIONAL、
+   DISCUSSION_OR_TEMPORAL 或 primary_def 混搭（这三类只能配 SCENARIO_CONTEXT + context）。
+   若原文含否定、例外、禁止、必选条件或“应/必须/不得/不能/变化时”等约束（含维护要求与规则禁令），
+   禁止降级为 process/reference/scenario，
+   必须归为 definition/filter/boundary/exception + DEFINITIONAL
+   （若存在实际变更或争议用 DISCUSSION_OR_TEMPORAL）。
+   含多条独立限定或禁令的列表应逐条按单行锚定并在 summary_claim 中完整保留否定与条件词，
+   禁止将多条规则合并压缩而遗漏限定词。
+   不含业务规则的来源/物理表字段清单、Zone A 导航预览和不含规范性规则的观察频次/分布表
    使用 SKIP_DISTILL + skip + note。
    正例：status = 'paid' 是 filter/primary_def/DEFINITIONAL，event_date >= <start_date> 也是该路由，
    纯审核流程是 process/context/SCENARIO_CONTEXT。反例：把参数过滤器路由为 scenario/context，
