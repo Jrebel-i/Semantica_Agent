@@ -88,6 +88,10 @@ GUIDANCE = (
 5. 未解决的冲突 (conflicts)、实质歧义、遗漏及影响结果的缺失条件逐条报告。
    待核对项包含 reason 和定位，差异包含 message 和定位。不要重复列出已满足的检查。
    确认不存在问题时才返回空列表。
+   skip/note/SKIP_DISTILL 对来源字段清单、导航预览和来源与置信度说明必须逐字复制原文行。
+   禁止改写或补充用途解释。观测分布表摘要只引用表内原始数值和日期，不追加解释词。
+   process/scenario/reference/skip 的 effective_from 和 effective_to 必须为 null。
+   表格按行精确锚定，每条提及只覆盖直接支撑断言的连续行，范围、生效日期和例外分别锚定所在行。
 """
 )
 
@@ -149,8 +153,16 @@ PRIOR_EXAMPLES = {
 }
 
 
+_ROLE_EXAMPLE_GUIDANCE = (
+    "\n角色闭合对照：definition/filter->primary_def, formula->formula, enum->enum_dict, "
+    "exception/boundary->boundary_patch, process/scenario/reference->context, skip->note。"
+)
+
+
 EXAMPLES = {
-    stage: example + "\nmention_role 只能使用闭合集合，并必须与 statement_type 精确配对。"
+    stage: example
+    + "\nmention_role 只能使用闭合集合，并必须与 statement_type 精确配对。"
+    + _ROLE_EXAMPLE_GUIDANCE
     for stage, example in PRIOR_EXAMPLES.items()
 }
 

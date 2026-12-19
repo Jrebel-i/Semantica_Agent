@@ -67,6 +67,9 @@ def _pending(engine, settings, run, user_id, pending):
             if evidence_fingerprint(anchor, text) != row["id"]:
                 raise ledger.invalid()
             source["text"] = text
+            if mention.get("_source_kind"):
+                source["source_kind"] = mention["_source_kind"]
+                source["table_header"] = mention.get("_table_header")
             if mention.get("triage_category") == "SKIP_DISTILL" and not mention.get(
                 "statement_type"
             ):

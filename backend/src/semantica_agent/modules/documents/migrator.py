@@ -15,13 +15,17 @@ from semantica_agent.request_budget import ModelBudget
 
 from .review import feedback, is_source_note
 from .statements import (
+    _EXPLICIT_DATE,
     ROUTE_CONTRACT,
     STATEMENT_ROLES,
     extract_observed_distribution_tokens,
+    is_clean_navigation_preview_row,
     narrative_restricted,
     preserves_qualifiers,
+    provenance_section_lines,
     restricted,
     statement_key,
+    table_header_for_row,
     validate_statement_route,
 )
 
@@ -344,6 +348,36 @@ def _route(item):
     return validate_statement_route(item)
 
 
+def _canonicalize_narrative_dates(item, lines):
+    if not isinstance(item, dict):
+        return item
+    if not item.get("effective_from") and not item.get("effective_to"):
+        return item
+    route, valid = validate_statement_route(item)
+    if not valid or route[2] not in ("process", "scenario", "reference", "skip"):
+        return item
+    start, end = item.get("start_line"), item.get("end_line")
+    if not (type(start) is int and type(end) is int and 1 <= start <= end <= len(lines)):
+        return item
+    original = "\n".join(row["text"] for row in lines[start - 1 : end])
+    start_offset, end_offset = item.get("start_offset"), item.get("end_offset")
+    if start_offset is not None or end_offset is not None:
+        if (
+            start != end
+            or type(start_offset) is not int
+            or type(end_offset) is not int
+            or not 0 <= start_offset < end_offset <= len(original)
+        ):
+            return item
+        original = original[start_offset:end_offset]
+    claim = item.get("summary_claim")
+    if not isinstance(claim, str):
+        return item
+    if not _EXPLICIT_DATE.search(original) and not _EXPLICIT_DATE.search(claim):
+        return dict(item, effective_from=None, effective_to=None)
+    return item
+
+
 def audit_dual_model_outputs(
     *,
     project_id: str,
@@ -358,8 +392,36 @@ def audit_dual_model_outputs(
     parser_warnings: list[dict[str, Any]],
     generated_payload: dict[str, Any],
     verification_payload: dict[str, Any],
+    review_notices: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Deterministically enforce anchor bounds, no-fabricated-mappings, and review gating."""
+    # Canonicalize inherited dates symmetrically before statement-key matching.
+    generated_payload = dict(generated_payload)
+    if isinstance(generated_payload.get("mentions"), list):
+        generated_payload["mentions"] = [
+            _canonicalize_narrative_dates(item, lines) for item in generated_payload["mentions"]
+        ]
+    verification_payload = dict(verification_payload)
+    if isinstance(verification_payload.get("verified_mentions"), list):
+        verification_payload["verified_mentions"] = [
+            _canonicalize_narrative_dates(item, lines)
+            for item in verification_payload["verified_mentions"]
+        ]
+
+    def _list(payload: dict[str, Any], key: str) -> list[Any]:
+        value = payload.get(key)
+        return value if isinstance(value, list) else []
+
+    preview_lines = {
+        n["start_line"]
+        for n in (review_notices if isinstance(review_notices, list) else [])
+        if isinstance(n, dict)
+        and type(n.get("start_line")) is int
+        and n.get("code") == "NAVIGATION_PREVIEW"
+        and n.get("extension_line")
+    }
+    prov_lines = provenance_section_lines(lines)
+
     valid_section_ids = {
         str(s.get("section_id")) for s in sections if isinstance(s, dict) and s.get("section_id")
     }
@@ -367,14 +429,12 @@ def audit_dual_model_outputs(
     lower_source = normalized_text.lower()
 
     verification_diffs: list[dict[str, Any]] = [
-        dict(d)
-        for d in (verification_payload.get("verification_diffs") or [])
-        if isinstance(d, dict)
+        dict(d) for d in _list(verification_payload, "verification_diffs") if isinstance(d, dict)
     ]
     pending_items: list[dict[str, Any]] = []
     for raw_pending in [
-        *(generated_payload.get("pending_verification_items") or []),
-        *(verification_payload.get("pending_verification_items") or []),
+        *_list(generated_payload, "pending_verification_items"),
+        *_list(verification_payload, "pending_verification_items"),
     ]:
         if isinstance(raw_pending, dict):
             pending_items.append(dict(raw_pending))
@@ -396,7 +456,7 @@ def audit_dual_model_outputs(
             )
 
     raw_candidates = [
-        dict(c) for c in (generated_payload.get("candidates") or []) if isinstance(c, dict)
+        dict(c) for c in _list(generated_payload, "candidates") if isinstance(c, dict)
     ]
     sanitized_candidates: list[dict[str, Any]] = []
     for idx, cand in enumerate(raw_candidates):
@@ -489,7 +549,7 @@ def audit_dual_model_outputs(
         raw_mentions = []
 
     generated = defaultdict(list)
-    for mention in generated_payload.get("mentions") or []:
+    for mention in _list(generated_payload, "mentions"):
         if valid_mention(mention):
             generated[statement_key(mention)].append(mention)
     checked = Counter(statement_key(m) for m in raw_mentions if valid_mention(m))
@@ -594,13 +654,42 @@ def audit_dual_model_outputs(
                 if statement == "skip"
                 else (False, frozenset())
             )
+            verified_preview = False
+            verified_provenance = False
+            header_text = table_header_for_row(lines, start_line)
+            nonempty_in_span = [
+                index
+                for index in range(start_line, end_line + 1)
+                if lines[index - 1]["text"].strip()
+            ]
+            if statement == "skip" and start_line == end_line in preview_lines:
+                verified_preview = (
+                    m_raw.get("start_offset") is None
+                    and m_raw.get("end_offset") is None
+                    and summary_claim == original.strip()
+                    and is_clean_navigation_preview_row(original, header_text)
+                )
+            if (
+                statement == "skip"
+                and m_raw.get("start_offset") is None
+                and m_raw.get("end_offset") is None
+            ):
+                verified_provenance = (
+                    bool(nonempty_in_span)
+                    and all(index in prov_lines for index in nonempty_in_span)
+                    and summary_claim == original.strip()
+                )
             narrative_invalid = not source_note and (
                 (
-                    not is_obs
+                    not verified_preview
+                    and not verified_provenance
+                    and not is_obs
                     and narrative_restricted(original, statement_type=statement, _check_table=False)
                 )
                 or (
-                    not (is_obs and summary_claim == original.strip())
+                    not verified_preview
+                    and not verified_provenance
+                    and not (is_obs and summary_claim == original.strip())
                     and narrative_restricted(
                         summary_claim,
                         statement_type=statement,

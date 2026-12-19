@@ -1,17 +1,24 @@
 """Read each S04 mention in a pinned S07 release before S11 classification."""
 
 import json
+import posixpath
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from semantica_agent.core.errors import AppError
 from semantica_agent.modules.builds.models import Build, CurrentRelease
+from semantica_agent.modules.documents import notices, references
 from semantica_agent.modules.documents.parser import ParsedLine, scan_sensitive_content
 from semantica_agent.modules.documents.snapshots import (
     _last_event,
     current_snapshot_ref,
     verified_payload,
+)
+from semantica_agent.modules.documents.statements import (
+    is_clean_navigation_preview_row,
+    provenance_section_lines,
+    table_header_for_row,
 )
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import resolve_job_actor
@@ -154,8 +161,16 @@ def iter_sources(engine, settings, *, user_id, frozen, target, mention_ids=None,
         and (mention_ids is None or m["mention_id"] in mention_ids)
         and m["normalized_term"].strip().casefold() in terms
     )
+    frozen_by_path: dict[str, tuple[str, dict]] = {}
+    for fdoc_id, fmeta in view.manifest["documents"].items():
+        fpath = (fmeta.get("file_path") or "").removeprefix("quick_base/")
+        if fpath:
+            frozen_by_path[fpath] = (fdoc_id, fmeta)
+    frozen_texts: dict[str, str] = {}
     originals = {}
     data = None
+    preview_lines: set[int] = set()
+    prov_lines: set[int] = set()
     for mention in sorted(
         items,
         key=lambda m: (
@@ -182,6 +197,55 @@ def iter_sources(engine, settings, *, user_id, frozen, target, mention_ids=None,
                     db, pid, doc_id, meta["version_id"], meta["snapshot_sha256"]
                 )
                 originals = {m["mention_id"]: m for m in data["mentions"]}
+                prov_lines = provenance_section_lines(data["lines"])
+                doc_path = (meta.get("file_path") or "").removeprefix("quick_base/")
+                folder = posixpath.dirname(doc_path) if doc_path else ""
+                link_paths: dict[str, int] = {}
+                for row in data["lines"]:
+                    for link in references.LINK.findall(row["text"]):
+                        resolved = posixpath.normpath(posixpath.join(folder, link))
+                        if resolved.startswith(("/", "../")) or "%" in resolved:
+                            continue
+                        link_paths.setdefault(resolved, row["line_no"])
+                        if len(link_paths) >= 16:
+                            break
+                    if len(link_paths) >= 16:
+                        break
+                link_facts = []
+                for resolved, number in link_paths.items():
+                    target_entry = frozen_by_path.get(resolved)
+                    if (
+                        not target_entry
+                        or target_entry[0] == doc_id
+                        or not 1 <= number <= len(data["lines"])
+                    ):
+                        continue
+                    target_doc_id, target_meta = target_entry
+                    target_text = frozen_texts.get(target_doc_id)
+                    if target_text is None:
+                        target_payload = verified_payload(
+                            db,
+                            pid,
+                            target_doc_id,
+                            target_meta["version_id"],
+                            target_meta["snapshot_sha256"],
+                        )
+                        target_text = target_payload["normalized_text"]
+                        frozen_texts[target_doc_id] = target_text
+                    link_facts.append(
+                        dict(
+                            reason="link_exists",
+                            line=number,
+                            path=resolved,
+                            version=target_meta["version_id"],
+                            **references._extension(data["lines"][number - 1]["text"], target_text),
+                        )
+                    )
+                preview_lines = {
+                    note["start_line"]
+                    for note in notices.collect(data["lines"], link_facts, [])
+                    if note.get("code") == "NAVIGATION_PREVIEW" and note.get("extension_line")
+                }
         original = originals.get(mention["mention_id"])
         if (
             not original
@@ -189,6 +253,30 @@ def iter_sources(engine, settings, *, user_id, frozen, target, mention_ids=None,
         ):
             raise frozen_sources._unavailable()
         anchor, text = _original(mention, meta, data)
+        source_kind = None
+        if anchor.get("start_offset") is None and anchor.get("end_offset") is None:
+            header_text = table_header_for_row(data["lines"], anchor["start_line"])
+            nonempty_span = [
+                line
+                for line in range(anchor["start_line"], anchor["end_line"] + 1)
+                if data["lines"][line - 1]["text"].strip()
+            ]
+            if anchor.get("start_line") == anchor.get(
+                "end_line"
+            ) in preview_lines and is_clean_navigation_preview_row(text, header_text):
+                source_kind = "NAVIGATION_PREVIEW"
+            elif nonempty_span and all(line in prov_lines for line in nonempty_span):
+                source_kind = "PROVENANCE"
+        if source_kind:
+            mention = dict(
+                mention,
+                _source_kind=source_kind,
+                _table_header=(
+                    table_header_for_row(data["lines"], anchor["start_line"])
+                    if source_kind == "NAVIGATION_PREVIEW"
+                    else None
+                ),
+            )
         yield mention, anchor, text
     with Session(engine) as db:
         reauthorize(db, user_id=user_id, frozen=frozen, settings=settings)

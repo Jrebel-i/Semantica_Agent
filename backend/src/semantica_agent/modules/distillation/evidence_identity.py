@@ -7,7 +7,7 @@ from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 
-from semantica_agent.modules.documents.statements import restricted
+from semantica_agent.modules.documents.statements import is_verified_provenance_text, restricted
 
 _SOURCE = ("project_id", "doc_id", "version_id", "parser_version", "section_id")
 
@@ -86,8 +86,41 @@ def _specific(value: object) -> bool:
     return _known(value) and value.strip() != "不适用"
 
 
-def classify(mention: dict, text: str) -> tuple[str, str]:
+def classify(mention: dict, text: str, *, source_kind=None) -> tuple[str, str]:
     """Only an unambiguous S04 background/skip pair can leave the denominator."""
+    if (
+        source_kind in ("NAVIGATION_PREVIEW", "PROVENANCE")
+        and _known(text)
+        and (source_kind != "PROVENANCE" or is_verified_provenance_text(text))
+        and mention.get("triage_category") == "SKIP_DISTILL"
+        and mention.get("mention_role") == "note"
+        and mention.get("statement_type") == "skip"
+        and not any(
+            mention.get(k)
+            for k in (
+                "effective_from",
+                "effective_to",
+                "conditions",
+                "exceptions",
+                "unresolved_terms",
+            )
+        )
+        and isinstance(mention.get("summary_claim"), str)
+        and mention["summary_claim"].strip() == text.strip()
+        and (
+            mention.get("applicable_scope") is None
+            or (
+                isinstance(mention.get("applicable_scope"), str)
+                and not restricted(mention["applicable_scope"], reference=True)
+            )
+        )
+    ):
+        reason = (
+            "经核验的导航预览，不生成结构化规则"
+            if source_kind == "NAVIGATION_PREVIEW"
+            else "经核验的来源与置信度元信息，不生成结构化规则"
+        )
+        return "EXCLUDED", reason
     kind, role = mention.get("triage_category"), mention.get("mention_role")
     background = kind in ("SCENARIO_CONTEXT", "SKIP_DISTILL")
     substantive = role in ("primary_def", "boundary_patch", "enum_dict", "formula")

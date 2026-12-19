@@ -4,7 +4,12 @@ import re
 
 from . import review
 from .references import LINK
-from .statements import narrative_restricted, validate_statement_route
+from .statements import (
+    is_clean_navigation_preview_row,
+    narrative_restricted,
+    table_header_for_row,
+    validate_statement_route,
+)
 
 LEGACY_RULE = """
 review_notices 是程序已记录的提示。只对会使当前候选事实错误或不完整的问题提出阻断，
@@ -27,8 +32,8 @@ pending_verification_items 或 verification_diffs。统计频次/分布表记录
 RULE = """
 review_notices 是程序已记录的提示。只对会使当前候选事实错误或不完整的问题提出阻断，
 不要把提示本身复制到 pending_verification_items 或 verification_diffs。
-NAVIGATION_PREVIEW 所在行仅供导航。应路由为 SKIP_DISTILL / skip / note，只有明确引用已批准 Zone C
-主题时才可用 SCENARIO_CONTEXT / reference / context。禁止从预览产生可执行公式或筛选规则。
+NAVIGATION_PREVIEW 所在行仅供导航，必须路由为 SKIP_DISTILL / skip / note 并逐字复制原文行，
+禁止改写或补充解释，禁止从预览产生可执行公式或筛选规则。
 不能以预览缺少详情、链接模板不是实体文件、需要读另一篇作为核验差异。
 核验时只判断这条导航关系是否忠实，不要求导航页能独立完成计算。
 DOCUMENT_REVIEW 仅表示文档流程未结束，不能据此推断业务未生效或填充日期。
@@ -99,6 +104,11 @@ def collect(lines, facts, lineage):
                 n,
                 f"已定位详情文档 {target['path']}{loc}。本行仅供选择口径，不能直接用于计算。",
             )
+            notes[-1].update(
+                end_line=n,
+                target_path=target["path"],
+                extension_line=target.get("extension_line"),
+            )
     markers = [f for f in facts if f["reason"] == "parameter_marker"]
     if markers:
         add(
@@ -144,18 +154,76 @@ def collect(lines, facts, lineage):
     return notes
 
 
-def guard(verification, notes):
-    previews = {i["start_line"] for i in notes if i["code"] == "NAVIGATION_PREVIEW"}
+def guard(verification, notes, lines=None, *, legacy=False):
+    if (
+        not isinstance(verification, dict)
+        or not isinstance(verification.get("verified_mentions"), list)
+        or not isinstance(verification.get("verification_diffs"), list)
+        or not isinstance(notes, list)
+    ):
+        return
+    previews = {
+        i["start_line"]
+        for i in notes
+        if isinstance(i, dict)
+        and type(i.get("start_line")) is int
+        and i.get("code") == "NAVIGATION_PREVIEW"
+    }
+    extended_previews = {
+        i["start_line"]
+        for i in notes
+        if isinstance(i, dict)
+        and type(i.get("start_line")) is int
+        and i.get("code") == "NAVIGATION_PREVIEW"
+        and i.get("extension_line")
+    }
     for item in verification["verified_mentions"]:
-        if not any(item["start_line"] <= n <= item["end_line"] for n in previews):
+        if not isinstance(item, dict):
             continue
-        (triage, _role, statement), valid = validate_statement_route(item)
-        if not valid or triage == "DEFINITIONAL" or statement not in ("skip", "reference"):
-            code = "PREVIEW_AS_DEFINITION"
-        elif narrative_restricted(item.get("summary_claim", ""), statement_type=statement):
-            code = "RESTRICTED_STATEMENT"
+        start_line, end_line = item.get("start_line"), item.get("end_line")
+        if type(start_line) is not int or type(end_line) is not int:
+            continue
+        if not any(start_line <= n <= end_line for n in previews):
+            continue
+        if legacy:
+            (triage, _role, statement), valid = validate_statement_route(item)
+            claim = item.get("summary_claim", "")
+            if not valid or triage == "DEFINITIONAL" or statement not in ("skip", "reference"):
+                code = "PREVIEW_AS_DEFINITION"
+            elif narrative_restricted(
+                claim if isinstance(claim, str) else "", statement_type=statement
+            ):
+                code = "RESTRICTED_STATEMENT"
+            else:
+                continue
         else:
-            continue
+            (triage, role, statement), valid = validate_statement_route(item, allow_defaults=False)
+            if (triage, role, statement) != ("SKIP_DISTILL", "note", "skip") or not valid:
+                code = "PREVIEW_AS_DEFINITION"
+            elif (
+                lines is not None
+                and start_line == end_line in extended_previews
+                and item.get("start_offset") is None
+                and item.get("end_offset") is None
+            ):
+                n = start_line
+                if (
+                    1 <= n <= len(lines)
+                    and isinstance(item.get("summary_claim"), str)
+                    and item["summary_claim"].strip() == lines[n - 1]["text"].strip()
+                    and is_clean_navigation_preview_row(
+                        lines[n - 1]["text"], table_header_for_row(lines, n)
+                    )
+                ):
+                    continue
+                code = "RESTRICTED_STATEMENT"
+            elif narrative_restricted(
+                item.get("summary_claim", "") if isinstance(item.get("summary_claim"), str) else "",
+                statement_type=statement,
+            ):
+                code = "RESTRICTED_STATEMENT"
+            else:
+                continue
         verification["verification_diffs"].append(
             dict(
                 code=code,

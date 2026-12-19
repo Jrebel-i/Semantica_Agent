@@ -40,8 +40,11 @@ class Batch:
 
 
 def _batch(target, sources, models, limit):
-    payload = dict(target=target, sources=sources)
-    if len(encoded(sources)) > limit:
+    wire_sources = [
+        {k: v for k, v in s.items() if k not in ("source_kind", "table_header")} for s in sources
+    ]
+    payload = dict(target=target, sources=wire_sources)
+    if len(encoded(wire_sources)) > limit:
         raise BudgetError("证据超出本批上限")
     # The response must at least reproduce the quotation and one rule per location.
     minimum = 200 + sum(550 + 2 * len(encoded(s["text"])) for s in sources)

@@ -307,6 +307,290 @@ def test_skip_summary_can_only_reuse_exact_observations(invented):
     assert "RESTRICTED_STATEMENT" in audit_skip(FREQUENCY_TABLE, summary + " " + invented)
 
 
+def test_phase4_navigation_preview_and_provenance_align_across_stages():
+    from semantica_agent.modules.distillation.evidence_identity import classify
+    from semantica_agent.modules.documents import notices
+    from semantica_agent.modules.documents.migrator import audit_dual_model_outputs
+    from semantica_agent.modules.documents.statements import (
+        is_verified_provenance_span,
+        is_verified_provenance_text,
+        provenance_section_lines,
+        table_header_for_row,
+    )
+
+    # 1. Verified NAVIGATION_PREVIEW with truncated SQL passes Stage 1 & Stage 2 as exact skip.
+    nav_doc = (
+        "## 变体对比（消歧用）\n"
+        "| 变体 | 指纹 | 聚合 | 表达式 | 可拆维度 | 查询次数 |\n"
+        "|---|---|---|---|---|---|\n"
+        "| [variant_001](variant_001.md) | fp_a1b2c3d4 | `sum` | "
+        "SUM(CASE WHEN item_status = 400 AND NOT product_type IN ('BAGGAGE')... | "
+        "product_type, item_source | 1 |\n"
+        "| [variant_002](variant_002.md) | fp_1234abcd | `sum` | 仅限会员 | product_type | 2 |\n"
+        "| [variant_003](variant_003.md) | fp_deadbeef | `sum` | 仅限会员，不含退票... | "
+        "product_type | 3 |"
+    )
+    nav_lines = [
+        dict(text=line, line_no=n, section_id="sec_1")
+        for n, line in enumerate(nav_doc.splitlines(), 1)
+    ]
+    assert table_header_for_row(nav_lines, 4) == nav_lines[1]["text"]
+    assert table_header_for_row(nav_lines, 5) == nav_lines[1]["text"]
+    assert table_header_for_row(nav_lines, 6) == nav_lines[1]["text"]
+    preview_notes = [
+        dict(code="NAVIGATION_PREVIEW", start_line=4, end_line=4, extension_line=12),
+        dict(code="NAVIGATION_PREVIEW", start_line=5, end_line=5, extension_line=12),
+        dict(code="NAVIGATION_PREVIEW", start_line=6, end_line=6, extension_line=12),
+    ]
+    clean_row = nav_lines[3]["text"]
+    dirty_row = nav_lines[4]["text"]
+    fake_trunc_row = nav_lines[5]["text"]
+    clean_skip = dict(
+        statement(clean_row, "skip", "SKIP_DISTILL"),
+        mention_role="note",
+        start_line=4,
+        end_line=4,
+        applicable_scope="导航",
+    )
+    dirty_skip = dict(clean_skip, summary_claim=dirty_row, start_line=5, end_line=5)
+    fake_trunc_skip = dict(clean_skip, summary_claim=fake_trunc_row, start_line=6, end_line=6)
+    # Stage 1 guard + audit allow exact clean preview and block normative prose/ref/struct.
+    v_clean = dict(verified_mentions=[clean_skip], verification_diffs=[])
+    notices.guard(v_clean, preview_notes, lines=nav_lines)
+    assert not v_clean["verification_diffs"]
+    assert not audit_statements(nav_doc, [clean_skip], [clean_skip], review_notices=preview_notes)[
+        "verification_diffs"
+    ]
+    for blocked in (dirty_skip, fake_trunc_skip):
+        v_blocked = dict(verified_mentions=[blocked], verification_diffs=[])
+        notices.guard(v_blocked, preview_notes, lines=nav_lines)
+        assert {d["code"] for d in v_blocked["verification_diffs"]} == {"RESTRICTED_STATEMENT"}
+        assert "RESTRICTED_STATEMENT" in {
+            d["code"]
+            for d in audit_statements(nav_doc, [blocked], [blocked], review_notices=preview_notes)[
+                "verification_diffs"
+            ]
+        }
+    ref_on_preview = dict(
+        clean_skip,
+        triage_category="SCENARIO_CONTEXT",
+        statement_type="reference",
+        mention_role="context",
+    )
+    v_ref = dict(verified_mentions=[ref_on_preview], verification_diffs=[])
+    notices.guard(v_ref, preview_notes, lines=nav_lines)
+    assert {d["code"] for d in v_ref["verification_diffs"]} == {"PREVIEW_AS_DEFINITION"}
+    # Frozen legacy replay keeps backward-compatible default route handling in notices.guard.
+    legacy_skip = dict(
+        start_line=4,
+        end_line=4,
+        triage_category="SKIP_DISTILL",
+        summary_claim="导航概览",
+    )
+    v_legacy = dict(verified_mentions=[legacy_skip], verification_diffs=[])
+    notices.guard(v_legacy, preview_notes, lines=nav_lines, legacy=True)
+    assert not v_legacy["verification_diffs"]
+    # Malformed null/scalar arrays in LLM payloads never crash notices.guard or audit.
+    notices.guard(
+        dict(verified_mentions=None, verification_diffs=[]),
+        [*preview_notes, "bad_notice"],
+        lines=nav_lines,
+    )
+    for bad_gen, bad_ver in (
+        (
+            dict(candidates=[], mentions=None, pending_verification_items=[]),
+            dict(status="warning", verified_mentions=None, verification_diffs=[]),
+        ),
+        (
+            dict(candidates=1, mentions=1, pending_verification_items=1),
+            dict(
+                status="warning",
+                verified_mentions=[
+                    dict(clean_skip, summary_claim=123, effective_from="2026-01-01")
+                ],
+                verification_diffs=1,
+                pending_verification_items=1,
+            ),
+        ),
+    ):
+        malformed_audit = audit_dual_model_outputs(
+            project_id="proj_test",
+            project_type="general",
+            doc_id="doc_test",
+            version_id="ver_test",
+            content_sha256="a" * 64,
+            parser_version="md_v2",
+            normalized_text="标题",
+            sections=[dict(section_id="sec_1", title="T", level=1, start_line=1, end_line=1)],
+            lines=[dict(line_no=1, text="标题", section_id="sec_1")],
+            parser_warnings=[],
+            generated_payload=bad_gen,
+            verification_payload=bad_ver,
+            review_notices=[*preview_notes, "bad_notice"],
+        )
+        assert any(
+            d["code"] == "INCOMPLETE_RESPONSE" for d in malformed_audit["verification_diffs"]
+        )
+    # Stage 2 classify + validate_extract agree on clean preview vs dirty preview.
+    assert classify(clean_skip, clean_row, source_kind="NAVIGATION_PREVIEW")[0] == "EXCLUDED"
+    src_clean, ans_clean = narrative(clean_row, "skip")
+    src_clean.update(source_kind="NAVIGATION_PREVIEW", table_header=nav_lines[1]["text"])
+    src_clean["mentions"][0].update(triage_category="SKIP_DISTILL", mention_role="note")
+    assert not validate_extract("ADP", [src_clean], ans_clean)[1]
+    src_dirty, ans_dirty = narrative(dirty_row, "skip")
+    src_dirty.update(source_kind="NAVIGATION_PREVIEW", table_header=nav_lines[1]["text"])
+    src_dirty["mentions"][0].update(triage_category="SKIP_DISTILL", mention_role="note")
+    assert validate_extract("ADP", [src_dirty], ans_dirty)[1]
+
+    # 2. Strict PROVENANCE section vs fake heading with business rule or bad timestamp.
+    prov_doc = (
+        "## 来源与置信度\n"
+        "- `auto` — 自动解析自 QuickBI SQL query\n"
+        "- 表达式归一化可能丢失边界情况\n"
+        "- 生成时间: 2026-04-12T10:30:00+08:00"
+    )
+    prov_lines = [
+        dict(text=line, line_no=n, section_id="sec_1")
+        for n, line in enumerate(prov_doc.splitlines(), 1)
+    ]
+    assert provenance_section_lines(prov_lines) == {2, 3, 4}
+    assert is_verified_provenance_span(prov_lines, 2, 4)
+    prov_body = "\n".join(row["text"] for row in prov_lines[1:])
+    prov_skip = dict(
+        statement(prov_body, "skip", "SKIP_DISTILL"),
+        mention_role="note",
+        start_line=2,
+        end_line=4,
+        applicable_scope="元信息",
+    )
+    assert not audit_statements(prov_doc, [prov_skip], [prov_skip])["verification_diffs"]
+    assert classify(prov_skip, prov_body, source_kind="PROVENANCE")[0] == "EXCLUDED"
+    src_prov, ans_prov = narrative(prov_body, "skip")
+    src_prov["source_kind"] = "PROVENANCE"
+    src_prov["mentions"][0].update(triage_category="SKIP_DISTILL", mention_role="note")
+    assert not validate_extract("ADP", [src_prov], ans_prov)[1]
+    # Unpunctuated arbitrary bullets are never verified as provenance and stay PENDING in Stage 2.
+    unverified_prov = "## 来源\n- 订单金额"
+    unverified_lines = [
+        dict(text=line, line_no=n, section_id="sec_1")
+        for n, line in enumerate(unverified_prov.splitlines(), 1)
+    ]
+    assert not provenance_section_lines(unverified_lines)
+    assert not is_verified_provenance_text("- 订单金额")
+    unverified_skip = dict(
+        statement("- 订单金额", "skip", "SKIP_DISTILL"),
+        mention_role="note",
+        start_line=2,
+        end_line=2,
+        applicable_scope="元信息",
+    )
+    assert classify(unverified_skip, "- 订单金额", source_kind="PROVENANCE")[0] == "PENDING"
+    for fake_prov in (
+        "## 来源\n- `auto` — 自动解析自 QuickBI SQL query\n- 退款不予结算",
+        "## 来源\n- 生成时间：2026-10-01 06:30，次日生效",
+    ):
+        fake_lines = [
+            dict(text=line, line_no=n, section_id="sec_1")
+            for n, line in enumerate(fake_prov.splitlines(), 1)
+        ]
+        assert not provenance_section_lines(fake_lines)
+        fake_body = "\n".join(row["text"] for row in fake_lines[1:])
+        assert not is_verified_provenance_text(fake_body)
+        fake_skip = dict(
+            statement(fake_body, "skip", "SKIP_DISTILL"),
+            mention_role="note",
+            start_line=2,
+            end_line=len(fake_lines),
+            applicable_scope="元信息",
+        )
+        assert "RESTRICTED_STATEMENT" in {
+            d["code"]
+            for d in audit_statements(fake_prov, [fake_skip], [fake_skip])["verification_diffs"]
+        }
+
+
+def test_phase4_hyphenated_id_narrative_dates_skip_verbatim_and_row_anchors():
+    # 1. Hyphenated technical ID allowed in reference, while qualifier-bearing ID stays blocked.
+    ref_text = "- 整体利润场景通过 `requires: [AIR-API-BUYER-ACCESS-FEE-001]` 引用本场景。"
+    ref_item = dict(
+        statement(ref_text, "reference", "SCENARIO_CONTEXT"),
+        mention_role="context",
+        effective_from="2026-01-01",
+    )
+    # Inherited doc-level effective_from absent from source span is symmetrically canonicalized.
+    res = audit_statements(ref_text, [ref_item], [ref_item])
+    assert not res["verification_diffs"]
+    assert res["verified_mentions"][0]["effective_from"] is None
+    for bad_id in (
+        "- 通过 `NOT-ALLOWED-001` 引用本场景。",
+        "- 指标 A-100 参考本场景。",
+        "- 金额 USD-50 参考本场景。",
+    ):
+        bad_ref = dict(statement(bad_id, "reference", "SCENARIO_CONTEXT"), mention_role="context")
+        assert "RESTRICTED_STATEMENT" in {
+            d["code"] for d in audit_statements(bad_id, [bad_ref], [bad_ref])["verification_diffs"]
+        }
+    # Explicit date IN the anchored narrative span is NOT cleared and still blocks.
+    dated_ref_text = "- 2026-01-01 起引用本场景。"
+    dated_ref = dict(
+        statement(dated_ref_text, "reference", "SCENARIO_CONTEXT"),
+        mention_role="context",
+        effective_from="2026-01-01",
+    )
+    assert "RESTRICTED_STATEMENT" in {
+        d["code"]
+        for d in audit_statements(dated_ref_text, [dated_ref], [dated_ref])["verification_diffs"]
+    }
+    # 2. Verbatim skip passes while paraphrased '用途未注明' / '仅为历史频次样本' stay blocked.
+    source_row = "| air_profit_cny | dm.dm_air_adp_order_item_metrics_df | — |"
+    assert not audit_skip(source_row, source_row)
+    assert "RESTRICTED_STATEMENT" in audit_skip(
+        source_row, "air_profit_cny 的来源表为 dm.dm_air_adp_order_item_metrics_df，用途未注明。"
+    )
+    assert "RESTRICTED_STATEMENT" in audit_skip(
+        FREQUENCY_TABLE, "订单 5 2026-01-01，仅为历史频次样本。"
+    )
+    # 3. 7-row attribute table: row-level anchors pass; broad 7-row anchor missing qualifiers fails.
+    attr_table = (
+        "| 指标名称 | 接入费 |\n"
+        "| 指标字段 | `trade_amount_cny` |\n"
+        "| 数据表 | `app.api_fee_df` |\n"
+        "| 业务粒度 | 流水级 |\n"
+        "| 业务范围 | 底层已限定类型，无需筛选 |\n"
+        "| 生效范围 | 自 2026-01-01 起生效，排除更早记录 |\n"
+        "| 备注 | 仅作统计 |"
+    )
+    row_def = dict(
+        statement(
+            "指标字段 trade_amount_cny，数据表 app.api_fee_df，业务粒度流水级。", "definition"
+        ),
+        mention_role="primary_def",
+        start_line=1,
+        end_line=4,
+    )
+    row_scope = dict(
+        statement("底层已限定类型，无需筛选。", "filter"),
+        mention_role="primary_def",
+        start_line=5,
+        end_line=5,
+    )
+    row_eff = dict(
+        statement("自 2026-01-01 起生效，排除更早记录。", "boundary"),
+        mention_role="boundary_patch",
+        start_line=6,
+        end_line=6,
+        effective_from="2026-01-01",
+    )
+    assert not audit_statements(
+        attr_table, [row_def, row_scope, row_eff], [row_def, row_scope, row_eff]
+    )["verification_diffs"]
+    broad_def = dict(row_def, start_line=1, end_line=7)
+    assert "MISSING_QUALIFIER" in {
+        d["code"]
+        for d in audit_statements(attr_table, [broad_def], [broad_def])["verification_diffs"]
+    }
+
+
 def test_same_anchor_requires_each_distinct_statement():
     claims = ["订单按原价结算。", "订单按月入账。"]
     text = "".join(claims)
@@ -328,7 +612,7 @@ def test_same_anchor_requires_each_distinct_statement():
     assert not audit_statements(text, mentions, mentions[::-1])["verification_diffs"]
 
 
-def audit_statements(text, mentions, checked):
+def audit_statements(text, mentions, checked, *, review_notices=None):
     from semantica_agent.modules.documents.migrator import audit_dual_model_outputs
 
     return audit_dual_model_outputs(
@@ -352,6 +636,7 @@ def audit_statements(text, mentions, checked):
             verification_diffs=[],
             pending_verification_items=[],
         ),
+        review_notices=review_notices,
     )
 
 

@@ -43,7 +43,14 @@ ROUTE_CONTRACT = (
     "without a full operand is definition/primary_def/DEFINITIONAL, never aggregation or skip. "
     "Dimension or time semantics attached "
     "to a metric are definition/primary_def/DEFINITIONAL, or formula/formula/DEFINITIONAL when "
-    "part of a complete formula."
+    "part of a complete formula. "
+    "skip/note/SKIP_DISTILL source lists, navigation previews and provenance notes must copy the "
+    "original line verbatim as summary_claim. Never paraphrase or add usage explanations. "
+    "process/scenario/reference/skip effective_from and effective_to are always null. "
+    "Anchor each table mention to only the continuous rows that support its claim, with scope, "
+    "effective dates and exceptions anchored to their own rows. "
+    "Role mapping is definition/filter->primary_def, formula->formula, enum->enum_dict, "
+    "exception/boundary->boundary_patch, process/scenario/reference->context, skip->note."
 )
 
 
@@ -78,9 +85,10 @@ _ASCII_QUALIFIERS = re.compile(
     re.I,
 )
 _TECH_TOKEN = re.compile(
-    r"(?<![A-Za-z0-9_])(?:[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+|"
-    r"[A-Za-z_]+_\d+[A-Za-z0-9_]*)(?![A-Za-z0-9_])"
+    r"(?<![A-Za-z0-9_-])(?:[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+|"
+    r"[A-Za-z_]+_\d+[A-Za-z0-9_]*|[A-Z]{2,}[A-Z0-9]*(?:-[A-Z0-9]+){2,})(?![A-Za-z0-9_-])"
 )
+_EXPLICIT_DATE = re.compile(r"\d{4}[-年/.]\d{1,2}(?:[-月/.]\d{1,2}日?)?")
 _PLACEHOLDER = re.compile(
     r"(?<![\w=<>≤≥≠+\-*/])"
     r"(?:\{\{[A-Za-z_][\w.-]{0,79}\}\}|\$\{[A-Za-z_][\w.-]{0,79}\}|<[A-Za-z_][\w.-]{0,79}>)"
@@ -233,6 +241,185 @@ def extract_observed_distribution_tokens(text: str) -> tuple[bool, frozenset[str
 
 def is_observed_distribution_text(text: str) -> bool:
     return extract_observed_distribution_tokens(text)[0]
+
+
+_PREVIEW_HEADER = re.compile(
+    r"^(?:表达式|公式|计算(?:式|表达式)?|WHERE(?:\([^)]*\))?|过滤(?:条件)?|筛选(?:条件)?|"
+    r"可拆维度|维度|预览|摘要|expression|formula|where|filter|dimensions?|preview|summary)$",
+    re.I,
+)
+_ID_HEADER = re.compile(r"^(?:指纹|fingerprint|variant_?id|变体(?:编号|id)?|id)$", re.I)
+_SQL_PREVIEW_START = re.compile(
+    r"^(?:(?:SUM|AVG|MIN|MAX|COUNT|COALESCE|NULLIF|ROUND|CAST|IF)\s*\(|"
+    r"CASE\s+WHEN\b|[A-Za-z_][A-Za-z0-9_]*[._][A-Za-z0-9_.]+)",
+    re.I,
+)
+
+
+def is_clean_navigation_preview_row(row_text: str, header_text: str | None = None) -> bool:
+    cells = _table_cells(row_text)
+    if header_text is None:
+        return False
+    headers = _table_cells(header_text)
+    if not cells or len(headers) != len(cells):
+        return False
+    numeric_columns = _distribution_columns(headers)
+    preview_columns = {col for col, h in enumerate(headers) if _PREVIEW_HEADER.fullmatch(h.strip())}
+    id_columns = {col for col, h in enumerate(headers) if _ID_HEADER.fullmatch(h.strip())}
+    link = re.compile(r"\[[^\]\n]+\]\((?!//)[^\s()?#:\\]+\.md\)")
+    technical = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
+    identifier = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{1,63}$")
+    inline_scalar = re.compile(r"^`[^`\s=<>≤≥≠+*/(),]+`$")
+    for column, value in enumerate(cells):
+        stripped = value.strip()
+        if not stripped or stripped in {"—", "-"}:
+            continue
+        if link.fullmatch(stripped):
+            label = (
+                re.sub(r"\]\((?!//)[^\s()?#:\\]+\.md\)$", "]", stripped)
+                .removeprefix("[")
+                .removesuffix("]")
+            )
+            if narrative_restricted(label, statement_type="skip", _check_table=False):
+                return False
+            continue
+        inner = stripped.strip("`").strip()
+        if (
+            column in preview_columns
+            and inner.endswith(("...", "…"))
+            and len(inner.rstrip(".…").strip()) > 0
+            and _SQL_PREVIEW_START.match(inner.rstrip(".…").strip())
+        ):
+            continue
+        if (
+            column in id_columns
+            and identifier.fullmatch(inner)
+            and not _ASCII_QUALIFIERS.search(inner)
+        ):
+            continue
+        if inline_scalar.fullmatch(stripped) and not narrative_restricted(
+            inner, statement_type="skip", _check_table=False
+        ):
+            continue
+        if column in numeric_columns and _NUMERIC_CELL.fullmatch(inner):
+            continue
+        if "," in stripped and all(
+            technical.fullmatch(part.strip())
+            and not _ASCII_QUALIFIERS.search(part.strip())
+            and not re.search(r"\d", part.strip())
+            for part in stripped.split(",")
+        ):
+            continue
+        if narrative_restricted(value, statement_type="skip", _check_table=False):
+            return False
+    return True
+
+
+_PROVENANCE_HEADING = re.compile(
+    r"^(#{1,6})\s*(?:来源与置信度|来源说明|来源|元数据|文档信息|置信度|metadata|provenance|sources?)\s*$",
+    re.I,
+)
+_PROVENANCE_TIMESTAMP = re.compile(
+    r"^(?:[-*]\s+)?(?:生成时间|导出时间|generated[ _]at|exported[ _]at)\s*[:：]\s*"
+    r"\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?$",
+    re.I,
+)
+_PROVENANCE_ORIGIN = re.compile(
+    r"^[-*]\s+(?:`?auto`?|自动解析|解析方式|生成方式|来源|置信度)\s*(?:—|--|-|[:：])\s*"
+    r"(?:自动解析自|auto[- ]?parsed from|解析自)\s+[A-Za-z0-9_.\s/-]{1,80}$",
+    re.I,
+)
+_PROVENANCE_DISCLAIMER = re.compile(r"^[-*]\s+表达式归一化可能丢失(?:边界|特殊)情况[。.]?$")
+_PROVENANCE_KV = re.compile(
+    r"^[-*]\s+(?:来源|置信度|命名来源|生成方式|解析方式|来源看板|文档版本|版本|指纹|"
+    r"维护人|负责人|作者|variant_?id|fingerprint|confidence|source|owner|author)\s*[:：]\s*"
+    r"[^，,；;。！？!?\n]{1,80}$",
+    re.I,
+)
+
+
+def _is_provenance_line(text: str) -> bool:
+    normalized = unicodedata.normalize("NFKC", text).strip()
+    return bool(
+        _PROVENANCE_TIMESTAMP.fullmatch(normalized)
+        or _PROVENANCE_ORIGIN.fullmatch(normalized)
+        or _PROVENANCE_DISCLAIMER.fullmatch(normalized)
+        or (
+            _PROVENANCE_KV.fullmatch(normalized)
+            and not narrative_restricted(normalized, statement_type="skip", _check_table=False)
+        )
+    )
+
+
+def provenance_section_lines(lines: list[dict]) -> set[int]:
+    result: set[int] = set()
+    fence = None
+    headings = []
+    provenance_headings = []
+    for index, row in enumerate(lines):
+        text = unicodedata.normalize("NFKC", row["text"]).strip()
+        if text.startswith(("```", "~~~")):
+            fence = None if fence and text.startswith(fence) else (text[:3] if not fence else fence)
+            continue
+        if fence:
+            continue
+        heading = re.match(r"^(#{1,6})\s+", text)
+        if heading:
+            level = len(heading.group(1))
+            headings.append((index, level))
+            if _PROVENANCE_HEADING.fullmatch(text):
+                provenance_headings.append((index, level))
+    for index, level in provenance_headings:
+        end = len(lines)
+        for next_index, next_level in headings:
+            if next_index > index and next_level <= level:
+                end = next_index
+                break
+        body = []
+        for row_index in range(index + 1, end):
+            text = unicodedata.normalize("NFKC", lines[row_index]["text"]).strip()
+            if text:
+                body.append((row_index, text))
+        if body and all(_is_provenance_line(text) for _, text in body):
+            result.update(lines[row_index].get("line_no", row_index + 1) for row_index, _ in body)
+    return result
+
+
+def is_verified_provenance_text(text: str) -> bool:
+    rows = [line for line in text.splitlines() if unicodedata.normalize("NFKC", line).strip()]
+    return bool(rows) and all(_is_provenance_line(line) for line in rows)
+
+
+def is_verified_provenance_span(lines: list[dict], start_line: int, end_line: int) -> bool:
+    if not (1 <= start_line <= end_line <= len(lines)):
+        return False
+    nonempty = [
+        index for index in range(start_line, end_line + 1) if lines[index - 1]["text"].strip()
+    ]
+    if not nonempty:
+        return False
+    verified = provenance_section_lines(lines)
+    return all(index in verified for index in nonempty)
+
+
+def table_header_for_row(lines: list[dict], line_no: int) -> str | None:
+    index = line_no - 1
+    if index < 2 or index >= len(lines) or "|" not in lines[index]["text"]:
+        return None
+    cursor = index - 1
+    while (
+        cursor >= 1
+        and "|" in lines[cursor]["text"]
+        and not _MD_TABLE_SEP_RE.match(lines[cursor]["text"])
+    ):
+        cursor -= 1
+    if (
+        cursor >= 1
+        and _MD_TABLE_SEP_RE.match(lines[cursor]["text"])
+        and "|" in lines[cursor - 1]["text"]
+    ):
+        return lines[cursor - 1]["text"]
+    return None
 
 
 def _table_cells(text: str) -> list[str]:

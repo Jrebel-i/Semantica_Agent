@@ -89,7 +89,7 @@ def configuration(models):
     return dict(
         models=[dict(model=m.model, version=m.version, budget=m.window.version) for m in models],
         prompt=digest([semantic_extract.MAP_SYSTEM, semantic_reduce._SYSTEM]),
-        rules="semantic-v3",
+        rules="semantic-v4",
         schema=digest(
             [semantic_extract.BatchSemanticExtract.model_json_schema(), Rule.model_json_schema()]
         ),

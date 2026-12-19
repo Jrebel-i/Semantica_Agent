@@ -11,6 +11,8 @@ from semantica_agent.modules.documents.statements import (
     NARRATIVE_TYPES,
     ROUTE_CONTRACT,
     STATEMENT_ROLES,
+    is_clean_navigation_preview_row,
+    is_verified_provenance_text,
     narrative_restricted,
     restricted,
     statement_type,
@@ -127,6 +129,7 @@ MAP_SYSTEM = (
     "unresolved_subterms 每项 {source_id,term}，包括输入未定义子概念。"
     "source_coverage 每个输入一项 {source_id,rule_ids}，列全该出处规则编号。"
     "缺证或不适用附 pending_reason 或 exclusion_basis，禁止猜测。"
+    "表格证据必须按行精确锚定，只引用直接支撑断言的连续行，范围、生效日期和例外分别使用各自行的来源。"
 )
 
 _ROLE = {
@@ -328,7 +331,17 @@ def _grounded(target, source, claim):
             and (
                 (
                     rule.statement_type == "skip"
-                    and is_source_note([{"text": text}], text.strip().removeprefix("- "))
+                    and (
+                        (
+                            source.get("source_kind") == "NAVIGATION_PREVIEW"
+                            and is_clean_navigation_preview_row(text, source.get("table_header"))
+                        )
+                        or (
+                            source.get("source_kind") == "PROVENANCE"
+                            and is_verified_provenance_text(text)
+                        )
+                        or is_source_note([{"text": text}], text.strip().removeprefix("- "))
+                    )
                 )
                 or not narrative_restricted(text, statement_type=rule.statement_type)
             )

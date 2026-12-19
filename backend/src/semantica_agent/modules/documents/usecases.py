@@ -1817,7 +1817,12 @@ def execute_zone_a_migration_task(
             session.commit()
             return _serialize_task(row)
 
-    notices.guard(raw_verify, source.get("review_notices", []))
+    notices.guard(
+        raw_verify,
+        source.get("review_notices", []),
+        lines=raw_lines,
+        legacy=bool(source.get("legacy_classify")),
+    )
     audited = audit_dual_model_outputs(
         project_id=project_id,
         project_type=project_type,
@@ -1831,6 +1836,7 @@ def execute_zone_a_migration_task(
         parser_warnings=parser_warnings if isinstance(parser_warnings, list) else [],
         generated_payload=generated_payload,
         verification_payload=raw_verify,
+        review_notices=source.get("review_notices", []),
     )
     if source.get("decision_protocol") == "evidence-v1":
         # This flag routes A-zone questions only. Snapshot delivery and C-zone
