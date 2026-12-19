@@ -232,6 +232,27 @@ def gather(engine, settings, *, user_id, frozen, target):
     return gather_many(engine, settings, user_id=user_id, frozen=frozen, targets=[target])[target]
 
 
+def mention_context(mention):
+    """Project the same frozen context for extraction and subsequent ledger matching."""
+    context = {
+        key: mention.get(key)
+        for key in (
+            "mention_id",
+            "triage_category",
+            "mention_role",
+            "business_domain",
+            "applicable_scope",
+            "effective_from",
+            "effective_to",
+            "statement_type",
+        )
+    }
+    for key in ("object", "grain", "unit", "precision"):
+        if key in mention:
+            context[key] = mention[key]
+    return context
+
+
 def gather_many(engine, settings, *, user_id, frozen, targets):
     """Read each source document once across all concepts in this task."""
     from .evidence_identity import classify, evidence_fingerprint
@@ -276,20 +297,7 @@ def gather_many(engine, settings, *, user_id, frozen, targets):
         if item.status != status:
             item.status, item.reason, item.required = "CONFLICTED", "同一出处的提及分类不一致", True
         item.mentions.append(
-            {
-                k: mention.get(k)
-                for k in (
-                    "mention_id",
-                    "triage_category",
-                    "mention_role",
-                    "business_domain",
-                    "applicable_scope",
-                    "effective_from",
-                    "effective_to",
-                    "statement_type",
-                    "source_authority",
-                )
-            }
+            dict(mention_context(mention), source_authority=mention.get("source_authority"))
         )
     return groups
 

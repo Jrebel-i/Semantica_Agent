@@ -69,28 +69,19 @@ def _pending(engine, settings, run, user_id, pending):
             source["text"] = text
             if mention.get("_source_kind"):
                 source["source_kind"] = mention["_source_kind"]
-                source["table_header"] = mention.get("_table_header")
+            if mention.get("_table_header"):
+                source["table_header"] = mention["_table_header"]
             if mention.get("triage_category") == "SKIP_DISTILL" and not mention.get(
                 "statement_type"
             ):
                 mention = dict(mention, statement_type="skip")
             source["mentions"].append(
-                {
-                    name: mention.get(name)
-                    for name in (
-                        "mention_id",
-                        "normalized_term",
-                        "summary_claim",
-                        "triage_category",
-                        "mention_role",
-                        "business_domain",
-                        "applicable_scope",
-                        "effective_from",
-                        "effective_to",
-                        "statement_type",
-                        "unresolved_terms",
-                    )
-                }
+                dict(
+                    ledger.mention_context(mention),
+                    normalized_term=mention.get("normalized_term"),
+                    summary_claim=mention.get("summary_claim"),
+                    unresolved_terms=mention.get("unresolved_terms"),
+                )
             )
         yield source
     if next(stream, None) is not None:

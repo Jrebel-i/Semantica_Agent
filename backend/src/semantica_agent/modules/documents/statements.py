@@ -494,13 +494,14 @@ def table_header_for_row(lines: list[dict], line_no: int) -> str | None:
     return None
 
 
-def _table_cells(text: str) -> list[str]:
-    """Split a Markdown table row on unescaped pipes outside inline code spans."""
+def table_cells(text: str, *, strict: bool = False) -> list[str]:
+    """Split a Markdown row, preserving escapes and inline code verbatim."""
     raw = text.strip()
-    if raw.startswith("|"):
+    if strict and ("\n" in raw or "\r" in raw):
+        return []
+    framed_start = raw.startswith("|")
+    if framed_start:
         raw = raw[1:]
-    if raw.endswith("|") and not raw.endswith("\\|"):
-        raw = raw[:-1]
     cells: list[str] = []
     buf: list[str] = []
     escaped = False
@@ -535,13 +536,20 @@ def _table_cells(text: str) -> list[str]:
             continue
         if ch == "|" and code_ticks == 0:
             cells.append("".join(buf).strip())
+            if i == len(raw) - 1:
+                return [] if strict and not framed_start else cells
             buf = []
             i += 1
             continue
         buf.append(ch)
         i += 1
+    if strict and (code_ticks or escaped or framed_start):
+        return []
     cells.append("".join(buf).strip())
     return cells
+
+
+_table_cells = table_cells
 
 
 _MD_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{0,}:?\s*$")

@@ -255,6 +255,7 @@ def iter_sources(engine, settings, *, user_id, frozen, target, mention_ids=None,
             raise frozen_sources._unavailable()
         anchor, text = _original(mention, meta, data)
         source_kind = None
+        header_text = None
         if anchor.get("start_offset") is None and anchor.get("end_offset") is None:
             header_text = table_header_for_row(data["lines"], anchor["start_line"])
             nonempty_span = [
@@ -282,6 +283,8 @@ def iter_sources(engine, settings, *, user_id, frozen, target, mention_ids=None,
                     else None
                 ),
             )
+        elif header_text and anchor["start_line"] == anchor["end_line"]:
+            mention = dict(mention, _table_header=header_text)
         yield mention, anchor, text
     with Session(engine) as db:
         reauthorize(db, user_id=user_id, frozen=frozen, settings=settings)

@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import re
+import unicodedata
 from functools import lru_cache
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
@@ -222,9 +223,14 @@ class PendingMetric(Closed):
     @field_validator("business_formula")
     @classmethod
     def business_only(cls, value):
+        cleaned = "".join(
+            "" if unicodedata.category(ch) in ("Cf", "Cc") and not ch.isspace() else ch
+            for ch in unicodedata.normalize("NFKC", value)
+        )
+        normalized = re.sub(r"\s+", " ", cleaned)
         if re.search(
             r"[`;]|--|/\*|[a-z_]\w*\s*\.\s*[a-z_]|[a-z_]\w*\s*\(|\b(?:select|from|where|join|union|insert|update|delete|drop|case|when|group\s+by)\b|[a-z]+_\w+",
-            value,
+            normalized,
             re.I | re.ASCII,
         ):
             raise ValueError("业务公式不能包含 SQL 或物理表列")

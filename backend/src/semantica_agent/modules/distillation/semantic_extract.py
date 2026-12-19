@@ -1,6 +1,7 @@
 """Validate a single untrusted Map response against frozen S04 evidence."""
 
 import re
+import unicodedata
 from itertools import combinations
 from typing import Annotated
 
@@ -9,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from semantica_agent.modules.documents.review import is_source_note
 from semantica_agent.modules.documents.statements import (
     NARRATIVE_TYPES,
+    QUALIFIERS,
     ROUTE_CONTRACT,
     STATEMENT_ROLES,
     is_clean_navigation_preview_row,
@@ -17,6 +19,7 @@ from semantica_agent.modules.documents.statements import (
     narrative_restricted,
     restricted,
     statement_type,
+    table_cells,
     validate_statement_route,
 )
 
@@ -26,6 +29,12 @@ from .evidence_identity import (
     conflicts,
     evidence_fingerprint,
     semantic_fingerprint,
+)
+from .formula_syntax import (
+    continues_aggregate_sql,
+    looks_like_aggregate,
+    split_top_level_assignment,
+    valid_aggregate,
 )
 
 _Key = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^\S+$")]
@@ -80,8 +89,9 @@ _GROUPS = {
 }
 
 
-def _index(sources, batch):
+def _index(sources, batch, answer):
     indexed = {}
+    changed = set()
     for source in sources:
         key = evidence_fingerprint(source["anchor"], source["text"])
         if key != source["id"] or key in indexed:
@@ -95,7 +105,13 @@ def _index(sources, batch):
         raise ValueError("来源清单不匹配")
     seen = set()
     for group, types in _GROUPS.items():
-        for c in getattr(batch, group):
+        for c, entry in zip(getattr(batch, group), answer[group], strict=True):
+            # Rule trims subjects and conditions. A model must reproduce these fields verbatim.
+            raw = entry["rule"]
+            if any(
+                raw[k] != getattr(c.rule, k) for k in ("target", "object", "conditions") if k in raw
+            ):
+                changed.add(c.source_id)
             if c.source_id not in indexed or c.id in seen or c.rule.statement_type not in types:
                 raise ValueError("规则编号、类别或锚点不符")
             indexed[c.source_id].append(c)
@@ -103,7 +119,7 @@ def _index(sources, batch):
     for row in batch.source_coverage:
         if sorted(row.rule_ids) != sorted(c.id for c in indexed[row.source_id]):
             raise ValueError("规则与来源映射不符")
-    return indexed
+    return indexed, changed
 
 
 MAP_SYSTEM = (
@@ -120,17 +136,52 @@ MAP_SYSTEM = (
     "core_definitions 放 definition，formulas_and_grains 放 formula，"
     "filters_and_exclusions 放 filter、enum，exceptions_and_boundaries 放 exception、boundary。"
     "每条 {id,source_id,quote,rule}，id 为批内唯一短编号，source_id 为输入 id，"
-    "quote 逐字复制该条完整 text。rule 必填 target、business_domain、object、applicable_scope、"
+    "rule 必填 target、business_domain、object、applicable_scope、"
     "effective_from、effective_to、statement_type、assertion、formula、unit、precision、"
     "grain、conditions、exceptions。域、范围和日期照抄对应提及，日期为 YYYY-MM-DD 或 null。"
-    "statement_type 按组别取值，assertion 照录完整原文陈述，多条分别提取并覆盖整段。"
-    "公式照录，否则 formula 为 null。对象、单位、精度、粒度照抄，后三项无关填“不适用”。"
-    "conditions 和 exceptions 是逐字条件与例外数组，含完整比较符、数字、单位、否定，无则[]。"
+    "statement_type 按组别取值，多条陈述分别提取并覆盖整段。"
+    "公式照录，否则 formula 为 null。单位、精度、粒度照抄，无关填“不适用”。"
+    "conditions 和 exceptions 是按原文顺序排列的逐字条件与例外数组，否定归入 exceptions，无则[]。"
     "intra_batch_conflicts 每项 {left_id,right_id,difference,reason}，关联两条规则编号。"
-    "unresolved_subterms 每项 {source_id,term}，包括输入未定义子概念。"
+    "unresolved_subterms 每项 {source_id,term}。"
     "source_coverage 每个输入一项 {source_id,rule_ids}，列全该出处规则编号。"
     "缺证或不适用附 pending_reason 或 exclusion_basis，禁止猜测。"
     "表格证据必须按行精确锚定，只引用直接支撑断言的连续行，范围、生效日期和例外分别使用各自行的来源。"
+    """
+严格遵守以下逐字取证规则，独立核验阶段使用相同规则：
+
+1. 每条 rule.target 必须逐字复制输入顶层 target，包括空格、后缀和大小写。
+   禁止缩写、改名、替换为字段名或自行推断其他目标。
+
+2. quote 必须逐字复制对应 source.text 全文。
+   assertion 必须是同一 source.text 中连续、完整的原文陈述。
+   单条陈述直接复制整个 text。summary_claim 仅供理解，
+   禁止将其作为原文、断言或公式依据，禁止补写解释性文字。
+
+3. object 优先逐字复制明确提供的提及对象。
+   无明确对象且原文为独立 SQL 聚合公式时，object 逐字复制输入 target，
+   不使用 SQL 操作数字段。简单字段筛选使用原文等式左侧字段名。
+   其他情况仅使用有明确原文依据的对象，无法确定则标记待核实。
+
+4. 独立 SQL 聚合公式必须完整逐字复制到 assertion 和 formula。
+   保留 CASE WHEN、比较符、IN、NOT IN、全部枚举值、括号和引号。
+   公式内部谓词由完整 formula 承载，不重复拆入 conditions 或 exceptions。
+   公式外的业务条件和例外仍须独立保留。
+
+5. Markdown 表格按完整原文行输出 quote 和 assertion。
+   按从左到右的顺序，将每个含业务限定的完整单元格逐字复制到
+   conditions 或 exceptions，去掉单元格外侧空白和分隔竖线；
+   含否定或例外的单元格归入 exceptions，其余含业务限定的单元格归入 conditions。
+   保留括号、比较符、百分比、单位、范围词和否定，不得省略限定说明。
+   例如“默认范围(≥90%)”须完整保留，unit 填“%”。
+
+6. unresolved_subterms 仅记录未核实的业务子概念。
+   必须保留输入 unresolved_terms 中的全部项目。
+   SQL 物理列名、表名、函数名、关键字、枚举字面值本身不是业务子概念。
+   不得仅因物理绑定未知而添加未核实子概念。
+   输入为空且无其他真实未决业务子概念时返回 []。
+   有真实未决项或无法判断时必须保留并标记待核实。
+"""
 )
 
 _ROLE = {
@@ -140,13 +191,70 @@ _ROLE = {
     "boundary_patch": "boundary",
 }
 _NEGATION = re.compile(
-    r"不|未|无|非|勿|禁|否|例外|除|排除|豁免|但|\b(?:not|no|never|except\w*|exclud\w*|unless|without)\b",
+    r"不|未|无|非|勿|禁|否|例外|除|排除|豁免|但|\b(?:not|no|cannot|never|except\w*|exclud\w*|unless|without)\b|n't\b",
     re.I,
 )
-_COMPARISON = re.compile(r"[=<>≤≥≠]|[!<>]=|至多|不少于|大于|小于|仅限|如果|若|条件")
+_COMPARISON = re.compile(
+    r"[=<>≤≥≠]|[!<>]=|\b(?:IS\s+(?:NOT\s+)?NULL|(?:NOT\s+)?IN\s*\()|"
+    r"至多|至少|不少于|大于|小于|高于|低于|超过|等于|以内|以上|以下|"
+    r"仅限|限于|限定|上限|下限|仅|只|必须|须|应当|方可|方能|满足|满(?=\s*\d)|"
+    r"如果|若|倘若|一旦|条件|否则|另有|期间|有效期|临时|暂|试行|扣减|免单|"
+    r"当[^。；\n]{1,64}时|直到|\b(?:only|must|if|until|before|after|since|subject to)\b",
+    re.I,
+)
 _MEASURE = re.compile(
     r"[0-9]\s*((?:[百千万亿]+|美|欧|日|港)?元|%|％|千克|公斤|公里|"
     r"毫秒|秒|分钟|小时|天|张|单|件|人次)"
+)
+_SQL_COMMENTS = re.compile(r"--[^\n]*|/\*.*?\*/", re.DOTALL)
+_SQL_PREFIX_KEYWORD = re.compile(
+    r"(?<![A-Za-z0-9_])(?:SELECT|DISTINCT|ALL|FROM|WHERE|AND|OR|NOT|CASE|WHEN|THEN|ELSE|"
+    r"HAVING|ON|AS|BY|IN|LIKE|ILIKE|RLIKE|REGEXP|SIMILAR|BETWEEN|IS|UNION|INTERSECT|"
+    r"EXCEPT|JOIN|OVER|FILTER|CAST|COALESCE|WITH|DIV|MOD|XOR|USING|WINDOW|QUALIFY|"
+    r"SET|VALUES)\s*$",
+    re.I,
+)
+_SQL_NEXT_OP = re.compile(r"^(?:--|/\*|::|\|\||&&|[+\-*/×÷−%=<>!≤≥≠;,)(\[\]&|^~])")
+_SQL_NEXT_KEYWORD_BODY = (
+    r"AS|OVER|FILTER|WITHIN|FROM|WHERE|GROUP|HAVING|ORDER|LIMIT|OFFSET|FETCH|QUALIFY|"
+    r"WINDOW|UNION|INTERSECT|EXCEPT|JOIN|INNER|LEFT|RIGHT|FULL|CROSS|NATURAL|ON|USING|"
+    r"AND|OR|NOT|IN|IS|LIKE|ILIKE|RLIKE|REGEXP|SIMILAR|BETWEEN|CASE|WHEN|THEN|ELSE|END|"
+    r"SELECT|WITH|INTO|COLLATE|ESCAPE|NULLS|ASC|DESC|PARTITION|RANGE|ROWS|GROUPS|"
+    r"DISTINCT|ALL|DIV|MOD|XOR"
+)
+_SQL_NEXT_KEYWORD = re.compile(rf"^(?:{_SQL_NEXT_KEYWORD_BODY})\b", re.I)
+_ENGLISH_QUALIFIER = re.compile(
+    r"\b(?:only|must|if|unless|except\w*|exclud\w*|without|until|before|after|since|"
+    r"subject to|not|no|cannot|never)\b|n't\b",
+    re.I,
+)
+_ENGLISH_SQL_DISALLOWED = re.compile(
+    r"[`\"'();.,_+\-*/%=<>!|&^~]|--"
+    r"|\b(?:SELECT|AS|JOIN|GROUP|ORDER|HAVING|LIMIT|OFFSET|FETCH|UNION|INTERSECT|"
+    r"EXCEPT|OVER|FILTER|WINDOW|QUALIFY|CASE|THEN|ELSE|END|DIV|MOD|XOR)\b",
+    re.I,
+)
+_FENCE_INFO = re.compile(r"^[A-Za-z0-9_+#.-]{0,32}$")
+_ISO_DATE_START = re.compile(r"^\d{4}[-/]\d{1,2}[-/]\d{1,2}")
+_METADATA_CLAUSE = re.compile(
+    r"^(?:"
+    r"单位\s*[:：]?\s*(?:(?:[百千万亿]+|美|欧|日|港)?元|%|％|千克|公斤|公里|"
+    r"毫秒|秒|分钟|小时|天|张|单|件|人次)"
+    r"|(?:精度|保留)\s*[:：]?\s*(?:\d+(?:\.\d+)?位?|(?:小数点后)?\d+位|整数|[一二两三四]位小数)"
+    r"|(?:(?:粒度|统计粒度)\s*[:：]?\s*)?按?(?:每)?(?:日|天|周|月|季|季度|年|小时|分钟|"
+    r"订单|单|人|人次|用户|会员|客户|航段|客票|航司|渠道|门店|城市|国家|品类|商品|SKU|笔|次)"
+    r")$",
+    re.I,
+)
+_NUMERIC_LITERAL = re.compile(
+    r"(?<![^\W\d_])(?:0[xXbBoO][0-9a-fA-F_]+|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)(?![^\W\d_])"
+)
+_STRING_LITERAL = re.compile(r"'(?:''|\\.|[^'\\])*'")
+_INLINE_CODE_SPAN = re.compile(r"(`+)(.+?)\1")
+_FILTER_FIELD = re.compile(
+    r"(?<![a-zA-Z0-9_.`])(?:(`+)([a-zA-Z_][\w.]*)\1|([a-zA-Z_][\w.]*))\s*"
+    r"(?:=(?!=)|<>|!=|<=|>=|<|>|[≤≥≠]|\b(?:NOT\s+)?IN\s*\(|\bIS\s+(?:NOT\s+)?NULL\b)",
+    re.I,
 )
 
 
@@ -253,73 +361,520 @@ def _literal(value, text):
     )
 
 
-def _clauses(text):
+def _ends_with_unescaped_pipe(text: str) -> bool:
+    return text.endswith("|") and (len(text) - 1 - len(text[:-1].rstrip("\\"))) % 2 == 0
+
+
+def _row_cells(source, rule):
+    text = source["text"].strip()
+    header = source.get("table_header")
+    trailing_pipe = _ends_with_unescaped_pipe(text)
+    if not header and not text.startswith("|") and not trailing_pipe:
+        return None
+    if rule.assertion != source["text"] or (
+        not header and not (text.startswith("|") and trailing_pipe)
+    ):
+        return []
+    cells = table_cells(text, strict=True)
+    if header and len(table_cells(header, strict=True)) != len(cells):
+        return []
+    return cells
+
+
+def _clauses(text, *, delimiters="，,。；;\n且或"):
     # A comma within a function call is not a clause boundary.
     start = 0
     stack = []
     clauses = []
+    quoted = False
     for index, char in enumerate(text):
-        if char in "(（":
+        if char == "'" and stack:
+            quoted = not quoted
+        elif quoted:
+            continue
+        elif char in "(（":
             stack.append(")" if char == "(" else "）")
         elif char in ")）":
             if not stack or stack.pop() != char:
                 return []
-        elif not stack and char in "，,。；;\n且或":
+        elif not stack and char in delimiters:
             clauses.append(text[start:index].strip())
             start = index + 1
     return [] if stack else [*clauses, text[start:].strip()]
 
 
-def _qualifiers(rule):
-    text = rule.assertion
-    if any(not _literal(value, text) for value in (*rule.conditions, *rule.exceptions)):
-        return False
-    clauses = _clauses(text)
-    if not clauses:
-        return False
-    for clause in clauses:
-        if clause.strip() == rule.formula:
+def _restriction_segments(text: str) -> list[str]:
+    # Split on sentence/clause boundaries without breaking punctuation-bridged 且/或 conjuncts.
+    start = 0
+    stack = []
+    segments = []
+    quoted = False
+    length = len(text)
+    for index, char in enumerate(text):
+        if char == "'" and stack:
+            quoted = not quoted
+        elif quoted:
             continue
-        for pattern, fields in (
-            (_NEGATION, rule.exceptions),
-            (_COMPARISON, rule.conditions + rule.exceptions),
+        elif char in "(（":
+            stack.append(")" if char == "(" else "）")
+        elif char in ")）":
+            if not stack or stack.pop() != char:
+                return []
+        elif not stack and char in "，,。；;\n":
+            if char in "，,；;\n":
+                prev_idx = index - 1
+                while prev_idx >= start and text[prev_idx].isspace():
+                    prev_idx -= 1
+                next_idx = index + 1
+                while next_idx < length and text[next_idx].isspace():
+                    next_idx += 1
+                if (prev_idx >= start and text[prev_idx] in "且或") or (
+                    next_idx < length and text[next_idx] in "且或"
+                ):
+                    continue
+            segments.append(text[start:index].strip())
+            start = index + 1
+    return [] if stack else [*segments, text[start:].strip()]
+
+
+def _conjunct_spans(text: str) -> list[tuple[int, int, str]]:
+    start = 0
+    stack = []
+    spans = []
+    quoted = False
+    for index, char in enumerate(text):
+        if char == "'" and stack:
+            quoted = not quoted
+        elif quoted:
+            continue
+        elif char in "(（":
+            stack.append(")" if char == "(" else "）")
+        elif char in ")）":
+            if not stack or stack.pop() != char:
+                return []
+        elif not stack and char in "且或":
+            spans.append((start, index, text[start:index].strip(" \t\r\n，,")))
+            start = index + 1
+    return [] if stack else [*spans, (start, len(text), text[start:].strip(" \t\r\n，,"))]
+
+
+def _formula_clause(rule, clause):
+    if not rule.formula:
+        return False
+    if clause == rule.formula:
+        return True
+    inline = f"`{rule.formula}`"
+    return clause == inline or bool(
+        re.fullmatch(re.escape(rule.target) + r"\s*[:：]?\s*" + re.escape(inline), clause)
+    )
+
+
+def _strip_target_prefix(part: str, target: str) -> str:
+    if part == target:
+        return ""
+    if part.startswith(target):
+        return part[len(target) :].lstrip(":：、 \t")
+    return part
+
+
+def _is_metadata_clause(core: str, rule) -> bool:
+    if not core or core == rule.target:
+        return True
+    return bool(_METADATA_CLAUSE.fullmatch(core))
+
+
+def _is_positive_restriction(core: str, rule) -> bool:
+    return not _is_metadata_clause(core, rule) and bool(
+        _COMPARISON.search(core) or QUALIFIERS.search(core)
+    )
+
+
+def _qualifiers(rule, cells, clauses):
+    if cells is not None:
+        conditions, exceptions = [], []
+        for cell in cells:
+            if _formula_clause(rule, cell):
+                continue
+            if _NEGATION.search(cell):
+                exceptions.append(cell)
+            elif (
+                _COMPARISON.search(cell)
+                or re.search(r"\bIN\s*\(", cell, re.I)
+                or (cell != rule.target and QUALIFIERS.search(cell))
+            ):
+                conditions.append(cell)
+        return (
+            len(set(conditions + exceptions)) == len(conditions + exceptions)
+            and rule.conditions == conditions
+            and rule.exceptions == exceptions
+        )
+    segments = [
+        seg
+        for seg in _restriction_segments(_strip_fence_delimiters(rule.assertion))
+        if seg and not _formula_clause(rule, seg)
+    ]
+    external_texts = []
+    for seg in segments:
+        spans = _conjunct_spans(seg)
+        if any(_formula_clause(rule, part) for _, _, part in spans):
+            external_texts.extend(
+                part for _, _, part in spans if part and not _formula_clause(rule, part)
+            )
+        else:
+            external_texts.append(seg)
+    for value in (*rule.conditions, *rule.exceptions):
+        if not _literal(value, rule.assertion):
+            return False
+        if (
+            rule.formula
+            and looks_like_aggregate(rule.formula)
+            and not any(_literal(value, text) for text in external_texts)
         ):
-            signal = pattern.search(clause)
-            if signal and not any(clause[signal.start() :].strip() in field for field in fields):
+            return False
+    for seg in segments:
+        spans = [item for item in _conjunct_spans(seg) if item[2]]
+        idx = 0
+        while idx < len(spans):
+            start, end, part = spans[idx]
+            if _formula_clause(rule, part):
+                idx += 1
+                continue
+            core = _strip_target_prefix(part, rule.target) if idx == 0 else part
+            negated = bool(core and _NEGATION.search(core))
+            positive = not negated and _is_positive_restriction(core, rule)
+            if not negated and not positive:
+                idx += 1
+                continue
+            part_offset = seg.find(part, start)
+            core_offset = part_offset + len(part) - len(core)
+            span_end = end
+            while idx + 1 < len(spans):
+                _, next_end, next_part = spans[idx + 1]
+                if (
+                    _formula_clause(rule, next_part)
+                    or _NEGATION.search(next_part)
+                    or _is_positive_restriction(next_part, rule)
+                ):
+                    break
+                span_end = next_end
+                idx += 1
+            required = seg[core_offset:span_end].strip(" \t\r\n，,；;")
+            fields = rule.exceptions if negated else rule.conditions + rule.exceptions
+            if not any(required in field for field in fields):
+                return False
+            idx += 1
+    return True
+
+
+def _fenced_spans(text: str) -> list[tuple[int, int, int, int, bool]]:
+    spans = []
+    offset = 0
+    fence = None
+    for line in text.splitlines(keepends=True):
+        line_end = offset + len(line)
+        stripped = line.strip()
+        if fence is None:
+            if stripped.startswith(("```", "~~~")):
+                ch = stripped[0]
+                count = len(stripped) - len(stripped.lstrip(ch))
+                info = stripped[count:].strip()
+                if (ch != "`" or "`" not in info) and _FENCE_INFO.fullmatch(info):
+                    fence = (ch, count, offset, line_end)
+        else:
+            ch, count, block_start, body_start = fence
+            if len(stripped) >= count and set(stripped) == {ch}:
+                close_end = offset + len(line.rstrip("\r\n"))
+                spans.append((block_start, body_start, offset, close_end, True))
+                fence = None
+        offset = line_end
+    if fence is not None:
+        _, _, block_start, body_start = fence
+        spans.append((block_start, body_start, len(text), len(text), False))
+    return spans
+
+
+def _strip_fence_delimiters(text: str) -> str:
+    closed = [span for span in _fenced_spans(text) if span[4]]
+    if not closed:
+        return text
+    parts = []
+    cursor = 0
+    for block_start, body_start, body_end, block_end, _ in closed:
+        parts.append(text[cursor:block_start])
+        parts.append(text[body_start:body_end])
+        cursor = block_end
+    parts.append(text[cursor:])
+    return "".join(parts)
+
+
+def _is_invisible(ch: str) -> bool:
+    return unicodedata.category(ch) in ("Cf", "Cc") and ch not in "\t\r\n"
+
+
+def _strip_invisible(text: str) -> str:
+    return "".join("" if _is_invisible(ch) else ch for ch in text)
+
+
+def _is_retained_restriction(text: str, rule) -> bool:
+    if rule is None or not text:
+        return False
+    inner = text
+    code = re.fullmatch(r"(`+)(.+?)\1", text)
+    if code and code[1] not in code[2]:
+        inner = code[2].strip()
+    if not inner:
+        return False
+    if not any(text in field for field in (*rule.conditions, *rule.exceptions)):
+        return False
+    if _ENGLISH_SQL_DISALLOWED.search(inner) or re.search(r"\b(?:FROM|WHERE)\b", inner):
+        return False
+    if not inner.isascii():
+        return bool(code) and bool(_NEGATION.search(inner) or QUALIFIERS.search(inner))
+    if re.search(r"\bfrom\b", inner, re.I) and re.search(r"\bwhere\b", inner, re.I):
+        return False
+    if not re.match(r"^[A-Za-z]", inner) or not re.search(r"\s", inner):
+        return False
+    return bool(_ENGLISH_QUALIFIER.search(inner))
+
+
+def _continues_sql(
+    rest: str, *, aggregate: bool, expression: str = "", comma: bool = False, rule=None
+) -> bool:
+    if not rest:
+        return False
+    head_raw = re.split(r"[，。；]", rest, maxsplit=1)[0]
+    if any(_is_invisible(ch) for ch in head_raw):
+        return True
+    raw_lines = [line.strip() for line in head_raw.splitlines() if line.strip()]
+    if not raw_lines:
+        return False
+    lines = [unicodedata.normalize("NFKC", line).strip() for line in raw_lines]
+    first = lines[0]
+    if _SQL_NEXT_OP.match(first):
+        return True
+    if not aggregate:
+        return False
+    if _SQL_NEXT_KEYWORD.match(first) or looks_like_aggregate(first):
+        return True
+    if _ISO_DATE_START.match(first):
+        return False
+    if not comma and _is_retained_restriction(raw_lines[0], rule):
+        if len(lines) == 1:
+            return False
+        if any(
+            continues_aggregate_sql(
+                expression, "\n".join(lines[:i]), comma=False, prefix_lines=False
+            )
+            for i in range(2, len(lines) + 1)
+        ):
+            return True
+        return _continues_sql(
+            "\n".join(raw_lines[1:]),
+            aggregate=aggregate,
+            expression=expression,
+            comma=False,
+            rule=rule,
+        )
+    if re.match(r"^[A-Za-z_][\w.]*\s*\(", first):
+        return True
+    return continues_aggregate_sql(expression, "\n".join(lines), comma=comma)
+
+
+def _bounded_formula(
+    formula: str, text: str, *, aggregate: bool, expression: str = "", rule=None
+) -> bool:
+    matches = list(re.finditer(re.escape(formula), text))
+    if not matches:
+        return False
+    fences = _fenced_spans(text)
+    for match in matches:
+        outer_start, outer_end = match.start(), match.end()
+        inside_fence = False
+        for block_start, body_start, body_end, block_end, closed in fences:
+            if outer_start < block_end and outer_end > block_start:
+                if not closed or text[body_start:body_end].strip() != formula:
+                    return False
+                outer_start, outer_end = block_start, block_end
+                inside_fence = True
+                break
+        if (
+            not inside_fence
+            and outer_start > 0
+            and text[outer_start - 1] == "`"
+            and outer_end < len(text)
+            and text[outer_end] == "`"
+        ):
+            outer_start -= 1
+            outer_end += 1
+        before = text[:outer_start]
+        after = text[outer_end:]
+        raw_prev = before.rstrip(" \t\r\n")
+        if raw_prev and _is_invisible(raw_prev[-1]):
+            return False
+        if aggregate:
+            line_prefix = before.rsplit("\n", 1)[-1]
+            if "--" in line_prefix or before.rfind("/*") > before.rfind("*/"):
+                return False
+            prev = _SQL_COMMENTS.sub(
+                "",
+                _strip_invisible(
+                    unicodedata.normalize("NFKC", before.replace("，", " ").replace("；", " "))
+                ),
+            ).rstrip()
+            if (
+                re.search(r"[+\-*/×÷−%=<>!^~&,(\[;]$", prev)
+                or prev.endswith(("::", "||"))
+                or _SQL_PREFIX_KEYWORD.search(prev)
+            ):
+                return False
+        after_same = after.lstrip(" \t")
+        if after_same and _is_invisible(after_same[0]):
+            return False
+        if after_same.startswith((";", "--", "/*", "::", "||")):
+            return False
+        if after_same:
+            if after_same[0] in "\r\n":
+                if _continues_sql(
+                    after_same.lstrip(),
+                    aggregate=aggregate,
+                    expression=expression,
+                    comma=False,
+                    rule=rule,
+                ):
+                    return False
+            elif aggregate and after_same[0] == ",":
+                return False
+            elif after_same[0] in ",，或":
+                if _continues_sql(
+                    after_same[1:].lstrip(),
+                    aggregate=aggregate,
+                    expression=expression,
+                    comma=after_same[0] == ",",
+                    rule=rule,
+                ):
+                    return False
+            elif aggregate and after_same[0] not in "。；且|":
                 return False
     return True
 
 
-_AGGREGATE = re.compile(
-    r"(?:SUM|AVG|MIN|MAX|COUNT)\s*\(\s*(?:DISTINCT\s+)?[a-zA-Z_][\w.]*"
-    r"(?:\s*[+\-*/]\s*[a-zA-Z_][\w.]*)?\s*\)",
-    re.I,
-)
-
-
-def _formula(rule, source):
+def _formula(rule, source, clauses):
     # Keep the complete expression. Prefixes can silently drop a deduction or denominator.
     formula = rule.formula
-    if not formula or re.search(r"[<>≤≥≠]|!=|==", formula):
+    if not formula:
         return False
-    clauses = _clauses(rule.assertion)
-    if _AGGREGATE.fullmatch(formula):
-        inline = f"`{formula}`"
-        complete = formula in clauses or any(
-            re.fullmatch(re.escape(rule.target) + r"\s*[:：]?\s*" + re.escape(inline), c)
-            or c == inline
-            for c in clauses
-        )
-        return complete and (
-            rule.target in source["text"]
-            or any(m.get("normalized_term") == rule.target for m in source["mentions"])
-        )
-    if formula not in clauses:
+    name, expression = split_top_level_assignment(formula)
+    if name is not None and (name != rule.target or not expression):
         return False
-    if "=" in formula:
-        name, expression = formula.split("=", 1)
-        return name.strip() == rule.target and bool(expression.strip())
-    return bool(re.search(r"[+*/×÷−-]", formula)) and rule.target in rule.assertion
+    if looks_like_aggregate(formula):
+        return (
+            ";" not in rule.assertion.replace(formula, "")
+            and not re.search(re.escape(formula) + r"\s*;", source["text"])
+            and any(_formula_clause(rule, c) for c in clauses)
+            and valid_aggregate(expression)
+            and _bounded_formula(
+                formula, rule.assertion, aggregate=True, expression=expression, rule=rule
+            )
+            and _bounded_formula(
+                formula, source["text"], aggregate=True, expression=expression, rule=rule
+            )
+            and (
+                rule.target in source["text"]
+                or any(m.get("normalized_term") == rule.target for m in source["mentions"])
+            )
+        )
+    if (
+        formula not in clauses
+        or not _bounded_formula(formula, rule.assertion, aggregate=False, rule=rule)
+        or not _bounded_formula(formula, source["text"], aggregate=False, rule=rule)
+        or re.search(
+            r"[=<>≤≥≠!;'\"]|--|/\*|\b(?:SELECT|CASE|IN|NOT|TRUE|FALSE|NULL|UNKNOWN)\b",
+            expression,
+            re.I,
+        )
+    ):
+        return False
+    if not re.search(r"[^\W\d_]", _NUMERIC_LITERAL.sub("", expression)) or re.search(
+        r"[+*/×÷−-]$", expression
+    ):
+        return False
+    return name is not None or (
+        bool(re.search(r"[+*/×÷−-]", formula)) and rule.target in rule.assertion
+    )
+
+
+def _unwrap_filter_clause(clause: str) -> str:
+    candidate = clause.strip()
+    while candidate:
+        code = re.fullmatch(r"(`+)(.+?)\1", candidate)
+        if code and code[1] not in code[2]:
+            candidate = code[2].strip()
+            continue
+        if candidate.startswith("(") and candidate.endswith(")"):
+            depth = 0
+            in_quote = False
+            balanced_outer = True
+            for idx, ch in enumerate(candidate):
+                if ch == "'":
+                    in_quote = not in_quote
+                elif in_quote:
+                    continue
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0 and idx < len(candidate) - 1:
+                        balanced_outer = False
+                        break
+            if balanced_outer and depth == 0 and not in_quote:
+                candidate = candidate[1:-1].strip()
+                continue
+        break
+    return candidate
+
+
+def _unwrap_inline_code_spans(text: str) -> str:
+    return _INLINE_CODE_SPAN.sub(
+        lambda m: f" {m[2]} " if m[1] not in m[2] and "|" not in m[2] else m[0],
+        text,
+    )
+
+
+def _canonical_object(rule, source, cells, clauses):
+    mentions = source["mentions"]
+    body_clauses = (
+        clauses if cells is not None else _clauses(_strip_fence_delimiters(rule.assertion))
+    )
+    substantive = [c for c in body_clauses if c]
+    if (
+        rule.statement_type == "formula"
+        and looks_like_aggregate(rule.formula)
+        and len(substantive) == 1
+        and substantive[0] in (rule.formula, f"`{rule.formula}`")
+    ):
+        name, _ = split_top_level_assignment(rule.formula)
+        if name is None:
+            objects = {m["object"] for m in mentions if m.get("object")}
+            return (objects == {rule.object} if objects else rule.object == rule.target) and any(
+                statement_type(m) == "formula"
+                and m.get("normalized_term") == rule.target
+                and _aligned(m, rule)
+                for m in mentions
+            )
+    if rule.statement_type == "filter" and not any(m.get("object") for m in mentions):
+        fields = set()
+        for clause in clauses:
+            masked = _STRING_LITERAL.sub(" '' ", _unwrap_filter_clause(clause))
+            candidate = _unwrap_inline_code_spans(masked)
+            for match in _FILTER_FIELD.finditer(candidate):
+                fields.add(match[2] or match[3])
+        if len(fields) == 1:
+            return fields == {rule.object}
+        if len(fields) > 1:
+            return False
+    return _literal(rule.object, source["text"]) or any(
+        m.get("object") == rule.object for m in mentions
+    )
 
 
 def _grounded(target, source, claim):
@@ -354,12 +909,19 @@ def _grounded(target, source, claim):
             and (rule.statement_type == "scenario") == bool(rule.metric_names)
             and all(name in text for name in rule.metric_names)
         )
-    if (
-        claim.quote != text
-        or rule.target != target
-        or rule.assertion not in text
-        or not _qualifiers(rule)
-    ):
+    if claim.quote != text or rule.target != target or rule.assertion not in text:
+        return False
+    cells = _row_cells(source, rule)
+    clauses = []
+    for part in cells if cells is not None else [rule.assertion]:
+        if not (parts := _clauses(part)):
+            return False
+        clauses.extend(parts)
+    if not clauses or not _qualifiers(rule, cells, clauses):
+        return False
+    if rule.statement_type == "formula" and not _formula(rule, source, clauses):
+        return False
+    if not _canonical_object(rule, source, cells, clauses):
         return False
     if re.search(r"生效|失效|截至|截止(?:日期|至)|自.+起", text) and not (
         rule.effective_from or rule.effective_to
@@ -367,7 +929,7 @@ def _grounded(target, source, claim):
         return False
     if any(unit != rule.unit for unit in _MEASURE.findall(rule.assertion)):
         return False
-    fields = ("object", "unit", "precision", "grain")
+    fields = ("unit", "precision", "grain")
     for field in fields:
         value = getattr(rule, field)
         if value == "不适用":
@@ -381,9 +943,7 @@ def _grounded(target, source, claim):
             m.get(field) == value for m in source["mentions"]
         ):
             return False
-    if rule.statement_type == "formula":
-        return _formula(rule, source)
-    return rule.formula is None
+    return rule.statement_type == "formula" or rule.formula is None
 
 
 def _complete(target, source, claims):
@@ -462,12 +1022,12 @@ def validate_extract(
     except ValueError:
         # Validation paths can contain untrusted object keys even when input is hidden.
         raise ValueError("批次提取响应结构不完整或无效") from None
-    indexed = _index(sources, batch)
+    indexed, changed = _index(sources, batch, answer)
     rules = {s["id"]: [] for s in sources}
     pending = _review_notes(batch, indexed, sources)
     for source in sources:
         key = source["id"]
-        if _complete(target, source, indexed[key]):
+        if key not in changed and _complete(target, source, indexed[key]):
             rules[key] = [c.rule for c in indexed[key]]
         else:
             pending.setdefault(key, "原文、语境或必要规则待核实")

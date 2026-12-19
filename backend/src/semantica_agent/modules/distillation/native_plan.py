@@ -15,6 +15,7 @@ from semantica_agent.modules.semantics.topics import parse_topic, sha
 
 from .evidence_identity import Rule, Statement, overlaps
 from .feedback import digest
+from .formula_syntax import aggregate_operands, looks_like_aggregate, split_top_level_assignment
 from .statement_identity import (
     applicable,
     formula_identity,
@@ -86,6 +87,16 @@ def _aliases(asset):
         for s in (asset.name, data.get("name", ""), *data.get("ai_context", {}).get("synonyms", []))
         if s
     }
+
+
+def _operands(formula: str) -> str | frozenset[str]:
+    _, expression = split_top_level_assignment(formula)
+    if not looks_like_aggregate(expression):
+        return expression.casefold()
+    columns = aggregate_operands(expression)
+    if not columns:
+        raise ValueError("无法核实聚合公式依赖")
+    return columns
 
 
 def _domain(domain):
@@ -385,10 +396,10 @@ class NativePlan:
 
     def dependencies(self, rule, metrics):
         # Match only operands. A name on the left of '=' is never a dependency.
-        expression = rule.formula.split("=", 1)[-1].casefold()
+        operands = _operands(rule.formula)
         names = {name: {ref} for name, ref in metrics.items()}
         for name, assets in self.names.items():
-            if name not in expression or not any(
+            if name not in operands or not any(
                 a.kind in ("metric", "pending_metric") for a in assets
             ):
                 continue
@@ -399,12 +410,13 @@ class NativePlan:
                 names.setdefault(name, set()).update(a.ref for a in candidates)
         found = set()
         for name in sorted(names, key=len, reverse=True):
-            if name not in expression:
+            if name not in operands:
                 continue
             if len(names[name]) != 1:
                 raise ValueError("依赖指标存在多个同义定义，需人工核实")
             found.update(names[name])
-            expression = expression.replace(name, "\x00")
+            if isinstance(operands, str):
+                operands = operands.replace(name, "\x00")
         if metrics[rule.target.casefold()] in found:
             raise ValueError("公式不能引用自身")
         return sorted(found)
@@ -460,10 +472,11 @@ class NativePlan:
         claim.route("pending_metrics", ref, "待绑定，不能取数")
 
     def formal(self, r, owner, ref):
-        expression = r.formula.partition("=")[2].strip()
+        target, expression = split_top_level_assignment(r.formula)
         match = re.fullmatch(r"(SUM|COUNT|AVG|MIN|MAX)\(([A-Za-z][A-Za-z0-9_]*)\)", expression)
         if (
-            not match
+            target != r.target
+            or not match
             or r.conditions
             or r.exceptions
             or r.effective_from
@@ -585,8 +598,9 @@ class NativePlan:
                     ]
                     continue
                 metrics = {key: ref}
+                operands = _operands(r.formula)
                 for name, candidates in versions.items():
-                    if name == key or name not in r.formula.split("=", 1)[-1].casefold():
+                    if name == key or name not in operands:
                         continue
                     active = [
                         v

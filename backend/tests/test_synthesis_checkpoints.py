@@ -21,6 +21,21 @@ class Crash(Local):
         return super().complete(**kwargs)
 
 
+def test_semantic_v5_rejects_v4_checkpoint_before_model_calls(kb):
+    from semantica_agent.modules.distillation.semantic_batches import platform
+    from semantica_agent.modules.distillation.synthesis_records import configuration
+
+    engine, settings, run = prepare(kb)
+    config = configuration(platform(engine, settings))
+    assert config["rules"] == "semantic-v5"
+    with Session(engine) as db, db.begin():
+        db.get(Run, run.run_id).config = dict(config, rules="semantic-v4")
+    client = Local()
+    result = analyze(engine, settings, run.run_id, client=client)
+    assert result.phase == "blocked" and not client.requests
+    assert not result.proposal_id and result.config["rules"] == "semantic-v4"
+
+
 def test_crash_does_not_replay_verified_map_or_silently_rebill(kb):
     engine, settings, run = prepare(kb, 2)
     limits = settings.platform_model_budgets

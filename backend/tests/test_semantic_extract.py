@@ -74,10 +74,16 @@ def batch(*entries):
 
 
 @pytest.mark.parametrize(
-    "expression",
-    ["SUM(amount)", "COUNT(DISTINCT order_id)", "avg(price)", "MAX(a.b)", "MIN(cost + tax)"],
+    "expression,operand",
+    [
+        ("SUM(net_profit_cny)", "net_profit_cny"),
+        ("COUNT(DISTINCT order_id)", "order_id"),
+        ("avg(price)", "price"),
+        ("MAX(a.b)", "a.b"),
+        ("MIN(cost + tax)", "cost"),
+    ],
 )
-def test_audited_standalone_aggregate(expression):
+def test_audited_standalone_aggregate(expression, operand):
     from test_cross_doc_migration import audit_statements, statement
 
     item = statement(expression, "formula")
@@ -86,12 +92,814 @@ def test_audited_standalone_aggregate(expression):
     assert not result["verification_diffs"]
     s = source(expression)
     s["mentions"] = [dict(result["verified_mentions"][0], mention_id="m")]
-    field = expression.split("(")[1].removeprefix("DISTINCT ").split(")")[0].split()[0]
-    x = claim(s, object=field, statement_type="formula", formula=expression, exceptions=[])
+    x = claim(s, object=TARGET, statement_type="formula", formula=expression, exceptions=[])
     answer = batch(x) | dict(core_definitions=[], formulas_and_grains=[x])
     assert not validate_extract(TARGET, [s], answer)[1]
+    x["rule"]["object"] = operand
+    assert validate_extract(TARGET, [s], answer)[1]
+    x["rule"]["object"] = TARGET
     s["mentions"][0]["normalized_term"] = "其他"
     assert validate_extract(TARGET, [s], answer)[1]
+
+
+CASE_SQL = (
+    "SUM(CASE WHEN product_type IN ('A', 'B') AND status IN (100, 200) "
+    "AND (group_code = 'G1' OR group_code <> 'G2') AND score >= 1 AND score <= 10 "
+    "AND category NOT IN ('X', 'Y') THEN amount_cny - cost ELSE 0 END)"
+)
+
+
+def formula_batch(expression, **changes):
+    s = source(expression, mention_role="formula", statement_type="formula", normalized_term=TARGET)
+    rule = dict(statement_type="formula", object=TARGET, formula=expression, exceptions=[])
+    x = claim(s, **(rule | changes))
+    return s, batch(x) | dict(core_definitions=[], formulas_and_grains=[x])
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        CASE_SQL,
+        f"{TARGET} = {CASE_SQL}",
+        "SUM(CASE WHEN NOT (x != 0) THEN y / 2 WHEN x < 1 THEN -y ELSE 0 END)",
+        "COUNT(DISTINCT order_id)",
+        "SUM((amount - cost) * 2)",
+        "SUM(CASE WHEN status = 1 THEN amount ELSE 0 END * rate)",
+    ],
+)
+def test_formula_preserves_complete_sql(expression):
+    s, answer = formula_batch(expression)
+    rules, pending = validate_extract(TARGET, [s], answer)
+    assert not pending
+    assert rules[s["id"]][0].formula == expression
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "SUM(amount=price)",
+        "SUM(a>10)",
+        "SUM(a) > 10",
+        "SUM(a) - cost",
+        "SUM(a,)",
+        "SUM(CASE WHEN x > 0 THEN y END",
+        "SUM(CASE WHEN x > 0 THEN y END)",
+        "SUM(CASE WHEN x > 0 y ELSE 0 END)",
+        "SUM(CASE WHEN THEN y ELSE 0 END)",
+        "SUM(CASE WHEN x IN (" + ",".join(["1"] * 260) + ") THEN y ELSE 0 END)",
+        "SUM(CASE WHEN x IN (1,) THEN y ELSE 0 END)",
+        "SUM(CASE WHEN x IN (a) THEN y ELSE 0 END)",
+        "SUM(CASE WHEN x IN (SELECT a FROM t) THEN y ELSE 0 END)",
+        "SUM(CASE WHEN x > 0 THEN y = 1 ELSE 0 END)",
+        "SUM(CASE WHEN x > 0 THEN y ELSE '0' END)",
+        "SUM(CASE WHEN x = 1 THEN y ELSE 0 END) + 1",
+        "SUM(CASE WHEN x = 1 THEN y ELSE 0 END) AS total",
+        "SUM(CASE x WHEN 1 THEN y ELSE 0 END)",
+        "SUM(CASE WHEN x = 1 THEN ELSE 0 END)",
+        "SUM(CASE WHEN x = 1 THEN y ELSE END)",
+        "SUM(CASE WHEN x IN () THEN y ELSE 0 END)",
+        "SUM(CASE WHEN x == 1 THEN y ELSE 0 END)",
+        "SUM(CASE WHEN x > 0 THEN y ELSE 0 END) > 10",
+        "SUM((SELECT amount FROM orders))",
+        "SUM(a); SELECT 1",
+        "SUM(a);",
+        "SUM(a) -- comment",
+        "SUM(/* comment */a)",
+        "SUM(a) AS total",
+        "SUM(a) OVER ()",
+        "SUM(a) trailing",
+        "SUM(ROUND(a,2))",
+        "SUM(1)",
+        "COUNT(*)",
+        "SUM(" + "(" * 60 + "a" + ")" * 60 + ")",
+        "SUM(" + "+".join(["a"] * 150) + ")",
+        "a > 10",
+        "a = 10",
+        "a NOT IN (1,2)",
+    ],
+)
+def test_predicates_and_invalid_aggregates_never_become_business_formulas(expression):
+    for text in (expression, f"{TARGET}={expression}"):
+        s, answer = formula_batch(text)
+        assert validate_extract(TARGET, [s], answer)[1], text
+
+
+def test_field_equality_is_not_a_business_formula_even_when_the_target_matches():
+    for value in (
+        "10",
+        "'G1'",
+        "'A-B'",
+        "TRUE",
+        "FALSE",
+        "NULL",
+        "UNKNOWN",
+        "1e2",
+        "-1.5E-3",
+        "0x10",
+    ):
+        text = f"group_code = {value}"
+        s, answer = formula_batch(text, target="group_code", object="group_code")
+        s["mentions"][0]["normalized_term"] = "group_code"
+        assert validate_extract("group_code", [s], answer)[1], text
+        t = f"{TARGET} = {value}"
+        s2, answer2 = formula_batch(t)
+        assert validate_extract(TARGET, [s2], answer2)[1], t
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "SUM\u00a0(amount)",
+        "SUM\u00a0(a,b)",
+        "SUM\u3000(a,b)",
+        "SUM\u1680(amount)",
+        "SUM\u200b(amount)",
+        "SUM\ufeff(amount)",
+        "SUM\u2060(amount)",
+        "SUM（a,b）",
+        "ＳＵＭ（amount）",
+    ],
+)
+def test_unicode_whitespace_and_fullwidth_aggregates_blocked_at_extract_and_pending(expression):
+    from pydantic import ValidationError
+
+    from semantica_agent.modules.semantics.native import PendingMetric
+
+    for text in (expression, f"{TARGET} = {expression}"):
+        s, answer = formula_batch(text)
+        assert validate_extract(TARGET, [s], answer)[1], text
+        with pytest.raises(ValidationError):
+            PendingMetric.model_validate(
+                dict(
+                    ref="metric:air__valid_order",
+                    display_name=TARGET,
+                    business_formula=text,
+                    pending_reason="待核实",
+                )
+            )
+    ok = PendingMetric.model_validate(
+        dict(
+            ref="metric:air__valid_order",
+            display_name=TARGET,
+            business_formula="A类订单(含税) - 退款",
+            pending_reason="待核实",
+        )
+    )
+    assert ok.business_formula == "A类订单(含税) - 退款"
+
+
+@pytest.mark.parametrize(
+    "text,formula,unit,grain,precision,allowed",
+    [
+        (
+            "有效订单 = SUM(amount)\n/ COUNT(id)，单位元，按订单，精度2",
+            "有效订单 = SUM(amount)",
+            "元",
+            "按订单",
+            "2",
+            False,
+        ),
+        (
+            "有效订单 = SUM(amount)\n- cost",
+            "有效订单 = SUM(amount)",
+            "不适用",
+            "不适用",
+            "不适用",
+            False,
+        ),
+        (
+            "有效订单 = SUM(amount)\nAS total",
+            "有效订单 = SUM(amount)",
+            "不适用",
+            "不适用",
+            "不适用",
+            False,
+        ),
+        (
+            "有效订单 = SUM(amount)\nOVER ()",
+            "有效订单 = SUM(amount)",
+            "不适用",
+            "不适用",
+            "不适用",
+            False,
+        ),
+        (
+            "有效订单 = SUM(amount)\n-- comment",
+            "有效订单 = SUM(amount)",
+            "不适用",
+            "不适用",
+            "不适用",
+            False,
+        ),
+        (
+            "有效订单 = SUM(amount)\n/* comment */",
+            "有效订单 = SUM(amount)",
+            "不适用",
+            "不适用",
+            "不适用",
+            False,
+        ),
+        (
+            "有效订单 = SUM(amount)\nFILTER (WHERE x = 1)",
+            "有效订单 = SUM(amount)",
+            "不适用",
+            "不适用",
+            "不适用",
+            False,
+        ),
+        (
+            "有效订单 = SUM(amount)\ntotal",
+            "有效订单 = SUM(amount)",
+            "不适用",
+            "不适用",
+            "不适用",
+            False,
+        ),
+        (
+            "有效订单 = SUM(amount)\ntotal FROM orders，单位元，按订单，精度2",
+            "有效订单 = SUM(amount)",
+            "元",
+            "按订单",
+            "2",
+            False,
+        ),
+        (
+            "有效订单 = SUM(amount)\n| cost，单位元，按订单，精度2",
+            "有效订单 = SUM(amount)",
+            "元",
+            "按订单",
+            "2",
+            False,
+        ),
+        (
+            "有效订单 = SUM(amount)\n\u200b- cost，单位元，按订单，精度2",
+            "有效订单 = SUM(amount)",
+            "元",
+            "按订单",
+            "2",
+            False,
+        ),
+        (
+            "有效订单 = SUM(amount)\n\ufeff- cost，单位元，按订单，精度2",
+            "有效订单 = SUM(amount)",
+            "元",
+            "按订单",
+            "2",
+            False,
+        ),
+        (
+            "有效订单 = SUM(amount)\n\u2060- cost，单位元，按订单，精度2",
+            "有效订单 = SUM(amount)",
+            "元",
+            "按订单",
+            "2",
+            False,
+        ),
+        (
+            "有效订单 = SUM(amount),\ncost FROM orders，单位元，按订单，精度2",
+            "有效订单 = SUM(amount)",
+            "元",
+            "按订单",
+            "2",
+            False,
+        ),
+        (
+            "有效订单 = SUM(amount),\ncost\u200b FROM orders，单位元，按订单，精度2",
+            "有效订单 = SUM(amount)",
+            "元",
+            "按订单",
+            "2",
+            False,
+        ),
+        (
+            "有效订单 = SUM(amount),\n0 AS cost FROM orders，单位元，按订单，精度2",
+            "有效订单 = SUM(amount)",
+            "元",
+            "按订单",
+            "2",
+            False,
+        ),
+        (
+            "有效订单 = SUM(amount)\n－ cost，单位元，按订单，精度2",
+            "有效订单 = SUM(amount)",
+            "元",
+            "按订单",
+            "2",
+            False,
+        ),
+        (
+            "有效订单 = SUM(amount)\ntotal FROM orders AS o WHERE o.paid，单位元，按订单，精度2",
+            "有效订单 = SUM(amount)",
+            "元",
+            "按订单",
+            "2",
+            False,
+        ),
+        (
+            "有效订单 = SUM(amount)\ntotal FROM `orders` WHERE paid，单位元，按订单，精度2",
+            "有效订单 = SUM(amount)",
+            "元",
+            "按订单",
+            "2",
+            False,
+        ),
+        (
+            "有效订单 = SUM(amount),\ncost AS c FROM orders WHERE paid，单位元，按订单，精度2",
+            "有效订单 = SUM(amount)",
+            "元",
+            "按订单",
+            "2",
+            False,
+        ),
+        (
+            "有效订单 = SUM(amount),\n0 cost FROM orders，单位元，按订单，精度2",
+            "有效订单 = SUM(amount)",
+            "元",
+            "按订单",
+            "2",
+            False,
+        ),
+        (
+            "有效订单 = SUM(amount)\ntotal FROM orders WHERE\npaid，单位元，按订单，精度2",
+            "有效订单 = SUM(amount)",
+            "元",
+            "按订单",
+            "2",
+            False,
+        ),
+        (
+            "有效订单 = SUM(amount)\ntotal FROM\norders，单位元，按订单，精度2",
+            "有效订单 = SUM(amount)",
+            "元",
+            "按订单",
+            "2",
+            False,
+        ),
+        (
+            "有效订单 = SUM(amount)\ntotal FROM `订单` WHERE paid，单位元，按订单，精度2",
+            "有效订单 = SUM(amount)",
+            "元",
+            "按订单",
+            "2",
+            False,
+        ),
+        (
+            "有效订单 = SUM(amount),\ncost FROM 订单 WHERE paid，单位元，按订单，精度2",
+            "有效订单 = SUM(amount)",
+            "元",
+            "按订单",
+            "2",
+            False,
+        ),
+        (
+            "有效订单 = SUM(amount)\ntotal FROM 订单 WHERE (\n"
+            + " AND\n".join(f"flag{i}" for i in range(7))
+            + "\n)\n单位元，按订单，精度2",
+            "有效订单 = SUM(amount)",
+            "元",
+            "按订单",
+            "2",
+            False,
+        ),
+        ("SELECT -- comment\nSUM(amount)", "SUM(amount)", "不适用", "不适用", "不适用", False),
+        ("amount DIV\nSUM(amount)", "SUM(amount)", "不适用", "不适用", "不适用", False),
+        (
+            "有效订单\n```sql\nSUM(amount)\n/ COUNT(id)\n```",
+            "SUM(amount)",
+            "不适用",
+            "不适用",
+            "不适用",
+            False,
+        ),
+        (
+            "有效订单\n```sql\nSELECT\nSUM(amount)\nFROM orders\n```",
+            "SUM(amount)",
+            "不适用",
+            "不适用",
+            "不适用",
+            False,
+        ),
+        ("有效订单 = 实付\n- 退款，单位元", "有效订单 = 实付", "元", "不适用", "不适用", False),
+        (
+            "有效订单 = SUM(amount)\n单位元，按订单，精度2",
+            "有效订单 = SUM(amount)",
+            "元",
+            "按订单",
+            "2",
+            True,
+        ),
+        (
+            "有效订单\n```sql\nSUM(amount)\n```\n单位元，按订单，精度2",
+            "SUM(amount)",
+            "元",
+            "按订单",
+            "2",
+            True,
+        ),
+        (
+            "有效订单 = 实付-退款\n单位元，按订单，精度2",
+            "有效订单 = 实付-退款",
+            "元",
+            "按订单",
+            "2",
+            True,
+        ),
+    ],
+)
+def test_multiline_sql_continuations_are_rejected_while_external_qualifiers_pass(
+    text, formula, unit, grain, precision, allowed
+):
+    s, answer = formula_batch(text, formula=formula, unit=unit, grain=grain, precision=precision)
+    assert (not validate_extract(TARGET, [s], answer)[1]) == allowed
+
+
+@pytest.mark.parametrize(
+    "restriction,partial",
+    [
+        ("仅统计已付款", None),
+        ("必须为会员", None),
+        ("限会员", None),
+        ("每人限一次", None),
+        ("适用范围为已付款订单", None),
+        ("members only", "only"),
+        ("仅统计已付款且已发货", "仅统计已付款"),
+        ("仅统计已付款，且已发货", "仅统计已付款"),
+        ("仅统计已付款\n且已发货", "仅统计已付款"),
+        ("仅统计已付款且\n已发货", "仅统计已付款"),
+        ("only include orders from paying members", "only"),
+        ("only include orders where payment succeeded", "only"),
+        ("only when payment succeeded", "only"),
+        ("orders from paying members only", "only"),
+        ("orders from members only", "only"),
+        ("only from paying members", "only"),
+    ],
+)
+def test_prose_external_restrictions_on_formulas_cannot_be_dropped(restriction, partial):
+    text = f"有效订单 = SUM(amount)\n{restriction}，单位元，按订单，精度2"
+    for precision in ("2", restriction):
+        s_omit, ans_omit = formula_batch(
+            text,
+            formula="有效订单 = SUM(amount)",
+            unit="元",
+            grain="按订单",
+            precision=precision,
+            conditions=[],
+        )
+        assert validate_extract(TARGET, [s_omit], ans_omit)[1], (restriction, precision)
+    if partial is not None:
+        s_part, ans_part = formula_batch(
+            text,
+            formula="有效订单 = SUM(amount)",
+            unit="元",
+            grain="按订单",
+            precision="2",
+            conditions=[partial],
+        )
+        assert validate_extract(TARGET, [s_part], ans_part)[1], (restriction, partial)
+    s_keep, ans_keep = formula_batch(
+        text,
+        formula="有效订单 = SUM(amount)",
+        unit="元",
+        grain="按订单",
+        precision="2",
+        conditions=[restriction],
+    )
+    assert not validate_extract(TARGET, [s_keep], ans_keep)[1], restriction
+
+
+def test_triple_backtick_inline_restrictions_and_independent_bridged_conjuncts():
+    for phrase, field in (
+        ("仅统计已付款", "conditions"),
+        ("限会员", "conditions"),
+        ("每人限一次", "conditions"),
+        ("members only", "conditions"),
+        ("未退款", "exceptions"),
+    ):
+        wrapped = f"```{phrase}```"
+        text = f"有效订单 = SUM(amount)，单位元，按订单，精度2，{wrapped}。"
+        s_drop, ans_drop = formula_batch(
+            text, formula="有效订单 = SUM(amount)", unit="元", grain="按订单", precision="2"
+        )
+        assert validate_extract(TARGET, [s_drop], ans_drop)[1], phrase
+        s_keep, ans_keep = formula_batch(
+            text,
+            formula="有效订单 = SUM(amount)",
+            unit="元",
+            grain="按订单",
+            precision="2",
+            **{field: [wrapped]},
+        )
+        assert not validate_extract(TARGET, [s_keep], ans_keep)[1], phrase
+
+    s_neg, ans_neg = formula_batch(
+        "有效订单 = SUM(amount)，仅统计已付款，且未退款，单位元，按订单，精度2",
+        formula="有效订单 = SUM(amount)",
+        unit="元",
+        grain="按订单",
+        precision="2",
+        conditions=["仅统计已付款"],
+        exceptions=["未退款"],
+    )
+    assert not validate_extract(TARGET, [s_neg], ans_neg)[1]
+
+    s_two, ans_two = formula_batch(
+        "有效订单 = SUM(amount)，仅统计已付款，且必须已发货，单位元，按订单，精度2",
+        formula="有效订单 = SUM(amount)",
+        unit="元",
+        grain="按订单",
+        precision="2",
+        conditions=["仅统计已付款", "必须已发货"],
+    )
+    assert not validate_extract(TARGET, [s_two], ans_two)[1]
+    ans_two["formulas_and_grains"][0]["rule"]["conditions"] = ["仅统计已付款"]
+    assert validate_extract(TARGET, [s_two], ans_two)[1]
+
+    # Adjacent triple-backtick English/Chinese restrictions pass after newline or closed fence.
+    for raw, formula, cond in (
+        (
+            "有效订单 = SUM(amount)\n```members only```，单位元，按订单，精度2",
+            "有效订单 = SUM(amount)",
+            "```members only```",
+        ),
+        (
+            "有效订单\n```sql\nSUM(amount)\n```\n```members only```，单位元，按订单，精度2",
+            "SUM(amount)",
+            "```members only```",
+        ),
+        (
+            "有效订单 = SUM(amount)\n```仅统计已付款```，单位元，按订单，精度2",
+            "有效订单 = SUM(amount)",
+            "```仅统计已付款```",
+        ),
+    ):
+        s_adj, ans_adj = formula_batch(
+            raw, formula=formula, unit="元", grain="按订单", precision="2", conditions=[cond]
+        )
+        assert not validate_extract(TARGET, [s_adj], ans_adj)[1], raw
+        ans_adj["formulas_and_grains"][0]["rule"]["conditions"] = []
+        assert validate_extract(TARGET, [s_adj], ans_adj)[1], raw
+
+    # Retained restrictions followed by SQL continuations remain blocked.
+    for raw, formula, cond in (
+        (
+            "有效订单 = SUM(amount)\n```members only```\n"
+            "total FROM\norders WHERE paid，单位元，按订单，精度2",
+            "有效订单 = SUM(amount)",
+            "```members only```",
+        ),
+        (
+            "有效订单 = SUM(amount)\n```仅统计已付款```\n"
+            "total FROM\norders WHERE paid，单位元，按订单，精度2",
+            "有效订单 = SUM(amount)",
+            "```仅统计已付款```",
+        ),
+        (
+            "有效订单\n```sql\nSUM(amount)\n```\n```members only```\n"
+            "total FROM\norders WHERE paid，单位元，按订单，精度2",
+            "SUM(amount)",
+            "```members only```",
+        ),
+    ):
+        s_after, ans_after = formula_batch(
+            raw, formula=formula, unit="元", grain="按订单", precision="2", conditions=[cond]
+        )
+        assert validate_extract(TARGET, [s_after], ans_after)[1], raw
+
+    # ASCII comma immediately after SQL aggregate is rejected even with retained English prose.
+    for phrase in ("only when payment succeeded", "orders from paying members only"):
+        s_c, ans_c = formula_batch(
+            f"有效订单 = SUM(amount),\n{phrase}，单位元，按订单，精度2",
+            formula="有效订单 = SUM(amount)",
+            unit="元",
+            grain="按订单",
+            precision="2",
+            conditions=[phrase],
+        )
+        assert validate_extract(TARGET, [s_c], ans_c)[1], phrase
+
+
+@pytest.mark.parametrize("punct", ["。", "；"])
+def test_standalone_aggregate_with_terminal_punctuation_enforces_canonical_object(punct):
+    for raw in (f"SUM(amount){punct}", f"`SUM(amount)`{punct}", "```sql\nSUM(amount)\n```"):
+        s, answer = formula_batch(raw, formula="SUM(amount)", object=TARGET)
+        assert not validate_extract(TARGET, [s], answer)[1], raw
+        s_bad, answer_bad = formula_batch(raw, formula="SUM(amount)", object="amount")
+        assert validate_extract(TARGET, [s_bad], answer_bad)[1], raw
+
+
+def test_sql_formula_retains_only_independently_stated_qualifiers():
+    text = f"{TARGET}，`{CASE_SQL}`，金额>=10元，不含样本。"
+    s, answer = formula_batch(
+        text, formula=CASE_SQL, conditions=["金额>=10元"], exceptions=["不含样本"], unit="元"
+    )
+    assert not validate_extract(TARGET, [s], answer)[1]
+    rule = answer["formulas_and_grains"][0]["rule"]
+    for conditions in ([], ["金额>=10元", "score >= 1"]):
+        rule["conditions"] = conditions
+        assert validate_extract(TARGET, [s], answer)[1]
+
+
+def test_standalone_sql_object_and_assertion_require_typed_frozen_evidence():
+    for change in (
+        dict(object="amount_cny"),
+        dict(assertion="金额汇总"),
+        dict(conditions=["status IN (100, 200)"]),
+        dict(exceptions=["category NOT IN ('X', 'Y')"]),
+    ):
+        s, answer = formula_batch(CASE_SQL, **change)
+        s["mentions"][0]["summary_claim"] = "金额汇总"
+        assert validate_extract(TARGET, [s], answer)[1]
+    for change in (
+        dict(normalized_term=None),
+        dict(normalized_term="其他"),
+        dict(statement_type=None),
+        dict(object="金额"),
+    ):
+        s, answer = formula_batch(CASE_SQL)
+        s["mentions"][0].update(change)
+        assert validate_extract(TARGET, [s], answer)[1]
+    s, answer = formula_batch(CASE_SQL, object="金额")
+    s["mentions"][0]["object"] = "金额"
+    assert not validate_extract(TARGET, [s], answer)[1]
+
+
+@pytest.mark.parametrize(
+    "expected,reported", [([], ["amount_cny"]), (["业务范围"], []), (["业务范围"], ["业务范围"])]
+)
+def test_sql_unresolved_subterms_stay_blocking(expected, reported):
+    s, answer = formula_batch(CASE_SQL)
+    s["mentions"][0]["unresolved_terms"] = expected
+    answer["unresolved_subterms"] = [dict(source_id=s["id"], term=t) for t in reported]
+    assert validate_extract(TARGET, [s], answer)[1]
+
+
+FILTER_CELLS = ["group_code = 'G1'", "默认范围(≥90%固定)"]
+
+
+def filter_batch(cells, **changes):
+    text = "| " + " | ".join(cells) + " |"
+    s = source(text, statement_type="filter", normalized_term=TARGET)
+    data = dict(
+        statement_type="filter", object="group_code", conditions=cells, exceptions=[], unit="%"
+    )
+    x = claim(s, **(data | changes))
+    return s, batch(x) | dict(core_definitions=[], filters_and_exclusions=[x])
+
+
+def test_markdown_requires_whole_qualifying_cells_once_in_source_order():
+    s, answer = filter_batch(FILTER_CELLS)
+    rules, issues = validate_extract(TARGET, [s], answer)
+    assert not issues and rules[s["id"]][0].assertion == s["text"]
+    for change in (
+        dict(conditions=FILTER_CELLS[:1]),
+        dict(conditions=FILTER_CELLS[1:]),
+        dict(conditions=[FILTER_CELLS[0], "≥90%固定"]),
+        dict(unit="不适用"),
+        dict(conditions=FILTER_CELLS[::-1]),
+        dict(conditions=FILTER_CELLS * 2),
+        dict(exceptions=FILTER_CELLS[:1]),
+        dict(object="G1"),
+    ):
+        s, answer = filter_batch(FILTER_CELLS, **change)
+        assert validate_extract(TARGET, [s], answer)[1], change
+
+
+def test_unframed_markdown_needs_a_matching_header_and_complete_cells():
+    text = " | ".join(FILTER_CELLS)
+    s = source(text, statement_type="filter", normalized_term=TARGET)
+    s["table_header"] = "字段 | 范围"
+    x = claim(
+        s,
+        statement_type="filter",
+        object="group_code",
+        conditions=FILTER_CELLS,
+        exceptions=[],
+        unit="%",
+    )
+    answer = batch(x) | dict(core_definitions=[], filters_and_exclusions=[x])
+    assert not validate_extract(TARGET, [s], answer)[1]
+    s["table_header"] += " | 说明"
+    assert validate_extract(TARGET, [s], answer)[1]
+
+
+def test_markdown_preserves_escaped_and_inline_pipes_and_negated_cells():
+    cells = [*FILTER_CELLS, r"标签\|类型=甲", "``a|`b``=1"]
+    s, answer = filter_batch([*cells, "不含样本"], conditions=cells, exceptions=["不含样本"])
+    assert not validate_extract(TARGET, [s], answer)[1]
+    for bad in ("不含样本", "`x|y=1", "范围(≥90%"):
+        s, answer = filter_batch([*cells, bad])
+        assert validate_extract(TARGET, [s], answer)[1]
+
+
+@pytest.mark.parametrize(
+    "qualifier,unit",
+    [
+        ("至少90%", "%"),
+        ("仅统计已付款", "不适用"),
+        ("必须为会员", "不适用"),
+        ("members only", "不适用"),
+    ],
+)
+def test_markdown_retains_established_qualifier_vocabulary_cells(qualifier, unit):
+    cells = ["group_code = 'G1'", qualifier]
+    s, answer = filter_batch(cells, conditions=cells, unit=unit)
+    assert not validate_extract(TARGET, [s], answer)[1]
+    s_omit, answer_omit = filter_batch(cells, conditions=[cells[0]], unit=unit)
+    assert validate_extract(TARGET, [s_omit], answer_omit)[1]
+    s_labeled, answer_labeled = filter_batch([TARGET, *cells], conditions=cells, unit=unit)
+    assert not validate_extract(TARGET, [s_labeled], answer_labeled)[1]
+
+
+def test_markdown_inline_code_field_enforces_canonical_filter_object():
+    for expr, field, wrong in (
+        ("`group_code` = 'G1'", "group_code", "G1"),
+        ("``group_code`` = 'G1'", "group_code", "G1"),
+        ("`group_code = 'G1'`", "group_code", "G1"),
+        ("``group_code = 'G1'``", "group_code", "G1"),
+        ("(group_code = 'G1')", "group_code", "G1"),
+        ("day_num <= 30", "day_num", "30"),
+        ("group_code IN ('G1', 'G2')", "group_code", "G1"),
+    ):
+        cells = [expr, "默认范围(≥90%固定)"]
+        s, answer = filter_batch(cells, object=field, conditions=cells, unit="%")
+        assert not validate_extract(TARGET, [s], answer)[1], expr
+        s_bad, answer_bad = filter_batch(cells, object=wrong, conditions=cells, unit="%")
+        assert validate_extract(TARGET, [s_bad], answer_bad)[1], expr
+
+    multi = ["group_code = 'G1'", "day_num <= 30"]
+    for obj in ("G1", "group_code", "day_num"):
+        s_m, ans_m = filter_batch(multi, object=obj, conditions=multi, unit="不适用")
+        assert validate_extract(TARGET, [s_m], ans_m)[1], obj
+
+    for compound in (
+        "(group_code = 'G1') AND (day_num <= 30)",
+        "group_code = 'G1' AND day_num <= 30",
+        "group_code = 'G1' AND day_num ≤ 30",
+        "`group_code = 'G1'` AND `day_num <= 30`",
+        "`group_code = 'G1|G2'` AND `day_num <= 30`",
+        r"`group_code = 'G1\|G2'` AND `day_num <= 30`",
+    ):
+        for obj in ("group_code", "day_num", "G1", "说明"):
+            s_c, ans_c = filter_batch(
+                [compound, "说明"], object=obj, conditions=[compound], unit="不适用"
+            )
+            assert validate_extract(TARGET, [s_c], ans_c)[1], (compound, obj)
+
+    for same_field in (
+        "(group_code = 'G1') OR (group_code = 'G2')",
+        "`group_code = 'G1'` OR `group_code = 'G2'`",
+        "`group_code = 'G1|G2'` OR `group_code = 'G3|G4'`",
+        r"`group_code = 'G1\|G2'` OR `group_code = 'G3\|G4'`",
+    ):
+        s_sf, ans_sf = filter_batch(
+            [same_field, "说明"], object="group_code", conditions=[same_field], unit="不适用"
+        )
+        assert not validate_extract(TARGET, [s_sf], ans_sf)[1], same_field
+        for wrong in ("G1", "说明"):
+            s_sf_bad, ans_sf_bad = filter_batch(
+                [same_field, "说明"], object=wrong, conditions=[same_field], unit="不适用"
+            )
+            assert validate_extract(TARGET, [s_sf_bad], ans_sf_bad)[1], (same_field, wrong)
+
+    s_null, ans_null = filter_batch(
+        ["group_code IS NULL", "说明"], conditions=["group_code IS NULL"], unit="不适用"
+    )
+    assert not validate_extract(TARGET, [s_null], ans_null)[1]
+    s_null_drop, ans_null_drop = filter_batch(
+        ["group_code IS NULL", "说明"], conditions=[], unit="不适用"
+    )
+    assert validate_extract(TARGET, [s_null_drop], ans_null_drop)[1]
+
+
+def test_unframed_markdown_row_with_final_escaped_pipe_passes_strict_parsing():
+    cells = ["group_code = 1", r"标签=甲\|"]
+    text = " | ".join(cells)
+    s = source(text, statement_type="filter", normalized_term=TARGET)
+    s["table_header"] = "| 字段 | 说明 |"
+    x = claim(
+        s,
+        statement_type="filter",
+        object="group_code",
+        conditions=cells,
+        exceptions=[],
+    )
+    answer = batch(x) | dict(core_definitions=[], filters_and_exclusions=[x])
+    assert not validate_extract(TARGET, [s], answer)[1]
+    for header in (None, "| 字段 | 说明 |"):
+        s_unclosed = source(f"| {text}", statement_type="filter", normalized_term=TARGET)
+        if header is not None:
+            s_unclosed["table_header"] = header
+        x_unclosed = claim(
+            s_unclosed,
+            statement_type="filter",
+            object="group_code",
+            conditions=cells,
+            exceptions=[],
+        )
+        answer_unclosed = batch(x_unclosed) | dict(
+            core_definitions=[], filters_and_exclusions=[x_unclosed]
+        )
+        assert validate_extract(TARGET, [s_unclosed], answer_unclosed)[1], header
 
 
 @pytest.mark.parametrize(
@@ -101,6 +909,7 @@ def test_audited_standalone_aggregate(expression):
         ("有效订单，`SUM(amount)`", "SUM(amount)", True),
         ("有效订单： `SUM(amount)`", "SUM(amount)", True),
         ("有效订单\n```sql\nSUM(amount)\n```", "SUM(amount)", True),
+        ("有效订单，SUM(amount); SELECT 1", "SUM(amount)", False),
         ("有效订单，SUM(amount) - cost", "SUM(amount)", False),
         ("有效订单，SUM(amount)>20", "SUM(amount)>20", False),
         ("有效订单，SUM(amount=price)", "SUM(amount=price)", False),
@@ -229,6 +1038,7 @@ def test_grounding_checks_each_mention_context_literal_and_trailing_negation():
     a = source()
     for change in (
         dict(target="订单"),
+        dict(target=f" {TARGET} "),
         dict(business_domain="运营"),
         dict(object="客票"),
         dict(applicable_scope="海外"),

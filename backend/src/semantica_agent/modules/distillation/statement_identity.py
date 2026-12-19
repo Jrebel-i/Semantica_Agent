@@ -8,6 +8,7 @@ from semantica_agent.modules.semantics.scoped import DIALECTS, parse
 
 from .evidence_identity import overlaps
 from .feedback import digest
+from .formula_syntax import split_top_level_assignment
 
 
 def formula_identity(rule):
@@ -165,7 +166,7 @@ def same_metric(rule, asset, scope, assets):
             and not re.search(rf"(?<![0-9.]){re.escape(rule.precision)}(?![0-9.])", description)
         ):
             return False
-    expression = rule.formula.split("=", 1)[-1].strip()
+    _, expression = split_top_level_assignment(rule.formula)
     try:
         return all(
             parse(expression, d, "formula") == parse(p["expression"]["sql"], d, "expression")

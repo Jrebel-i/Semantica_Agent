@@ -126,6 +126,185 @@ def test_same_source_links_only_the_matching_statement_type(kb):
         }
 
 
+@pytest.mark.parametrize(
+    "change", [dict(target="其他"), dict(object="G1"), dict(conditions=["group_code = 'G1'"])]
+)
+def test_independent_filter_read_must_agree_on_target_object_and_qualifiers(change):
+    from test_semantic_extract import FILTER_CELLS, TARGET, filter_batch
+
+    from semantica_agent.modules.distillation.semantic_batches import Batch
+    from semantica_agent.modules.distillation.semantic_pipeline import _extract
+
+    source, answer = filter_batch(FILTER_CELLS)
+    batch = Batch([source], b"map", b"verify")
+    verified, issues = _extract(batch, TARGET, lambda stage, request: answer)
+    assert verified[source["id"]] and not issues
+    other = filter_batch(FILTER_CELLS, **change)[1]
+    verified, issues = _extract(
+        batch, TARGET, lambda stage, request: answer if stage == "map" else other
+    )
+    assert not verified and issues[source["id"]]
+
+
+def test_independent_extract_and_native_plan_block_unicode_multiline_and_omitted_qualifiers():
+    from test_semantic_extract import TARGET, filter_batch, formula_batch
+
+    from semantica_agent.modules.distillation.evidence_identity import Rule
+    from semantica_agent.modules.distillation.native_plan import Claim, NativePlan
+    from semantica_agent.modules.distillation.semantic_batches import Batch
+    from semantica_agent.modules.distillation.semantic_pipeline import _extract
+
+    def eligible_docs():
+        import yaml
+        from native_adp_helpers import MODEL, native_files
+
+        docs = {f["file_path"]: yaml.safe_load(f["yaml_content"]) for f in native_files()}
+        ds = docs[MODEL]["datasets"][0]
+        ds["fields"].append({"name": "amount", "type": "DOUBLE", "expression": {"sql": "amount"}})
+        ds.setdefault(
+            "nonportable_extensions", [{"vendor_name": "SEMANTICA", "data": {"schema_version": 1}}]
+        )[0]["data"]["grain"] = ["按订单"]
+        return docs
+
+    def unbounded_formula(text, **changes):
+        src, ans = formula_batch(text, effective_from=None, effective_to=None, **changes)
+        src["mentions"][0]["effective_from"] = None
+        src["mentions"][0]["effective_to"] = None
+        return src, ans
+
+    # Baseline: clean unrestricted formula passes extract and reaches NativePlan.formal().
+    src_ok, ans_ok = unbounded_formula(
+        "有效订单 = SUM(amount)\n单位元，按订单，精度2",
+        formula="有效订单 = SUM(amount)",
+        unit="元",
+        grain="按订单",
+        precision="2",
+    )
+    verified, issues = _extract(Batch([src_ok], b"m", b"v"), TARGET, lambda s, r: ans_ok)
+    assert verified[src_ok["id"]] and not issues
+    claim_ok = Claim(verified[src_ok["id"]][0])
+    NativePlan(eligible_docs(), [claim_ok], warehouse=True).build()
+    assert claim_ok.destination == "metric"
+
+    # P1-1: Unicode whitespace, invisible format chars, and fullwidth aggregates fail closed.
+    for expr in (
+        "SUM\u00a0(amount)",
+        "SUM\u00a0(a,b)",
+        "SUM（a,b）",
+        "SUM\u200b(amount)",
+        "SUM\ufeff(amount)",
+        "SUM\u2060(amount)",
+    ):
+        src, ans = unbounded_formula(f"{TARGET} = {expr}")
+        verified, issues = _extract(Batch([src], b"m", b"v"), TARGET, lambda s, r, a=ans: a)
+        assert not verified and issues[src["id"]], expr
+        rule = Rule(**ans["formulas_and_grains"][0]["rule"])
+        plan = NativePlan(eligible_docs(), [Claim(rule)], warehouse=True)
+        with pytest.raises(ValueError):
+            plan.build()
+
+    # P1-2: Multiline & comma SQL continuations never reach NativePlan.formal().
+    for text in (
+        "有效订单 = SUM(amount)\n/ COUNT(id)，单位元，按订单，精度2",
+        "有效订单 = SUM(amount)\ntotal FROM orders，单位元，按订单，精度2",
+        "有效订单 = SUM(amount)\n| cost，单位元，按订单，精度2",
+        "有效订单 = SUM(amount)\n\u200b- cost，单位元，按订单，精度2",
+        "有效订单 = SUM(amount)\n\ufeff- cost，单位元，按订单，精度2",
+        "有效订单 = SUM(amount)\n\u2060- cost，单位元，按订单，精度2",
+        "有效订单 = SUM(amount),\ncost FROM orders，单位元，按订单，精度2",
+        "有效订单 = SUM(amount),\ncost\u200b FROM orders，单位元，按订单，精度2",
+        "有效订单 = SUM(amount),\n0 AS cost FROM orders，单位元，按订单，精度2",
+        "有效订单 = SUM(amount)\n－ cost，单位元，按订单，精度2",
+        "有效订单 = SUM(amount)\ntotal FROM orders AS o WHERE o.paid，单位元，按订单，精度2",
+        "有效订单 = SUM(amount)\ntotal FROM `orders` WHERE paid，单位元，按订单，精度2",
+        "有效订单 = SUM(amount),\ncost AS c FROM orders WHERE paid，单位元，按订单，精度2",
+        "有效订单 = SUM(amount),\n0 cost FROM orders，单位元，按订单，精度2",
+        "有效订单 = SUM(amount)\ntotal FROM orders WHERE\npaid，单位元，按订单，精度2",
+        "有效订单 = SUM(amount)\ntotal FROM `订单` WHERE paid，单位元，按订单，精度2",
+        "有效订单 = SUM(amount),\ncost FROM 订单 WHERE paid，单位元，按订单，精度2",
+        "有效订单 = SUM(amount)\ntotal FROM 订单 WHERE (\n"
+        + " AND\n".join(f"flag{i}" for i in range(7))
+        + "\n)\n单位元，按订单，精度2",
+    ):
+        src_ml, ans_ml = unbounded_formula(
+            text,
+            formula="有效订单 = SUM(amount)",
+            unit="元",
+            grain="按订单",
+            precision="2",
+        )
+        verified, issues = _extract(Batch([src_ml], b"m", b"v"), TARGET, lambda s, r, a=ans_ml: a)
+        assert not verified and issues[src_ml["id"]], text
+
+    # P1-3: Non-table prose restrictions cannot be dropped to produce unrestricted formal metrics.
+    for restriction in (
+        "仅统计已付款",
+        "必须为会员",
+        "限会员",
+        "每人限一次",
+        "适用范围为已付款订单",
+        "members only",
+        "仅统计已付款且已发货",
+        "仅统计已付款，且已发货",
+        "only include orders from paying members",
+        "only when payment succeeded",
+        "orders from paying members only",
+        "orders from members only",
+        "only from paying members",
+    ):
+        text = f"有效订单 = SUM(amount)\n{restriction}，单位元，按订单，精度2"
+        for precision in ("2", restriction):
+            src_omit, ans_omit = unbounded_formula(
+                text,
+                formula="有效订单 = SUM(amount)",
+                unit="元",
+                grain="按订单",
+                precision=precision,
+                conditions=[],
+            )
+            verified, issues = _extract(
+                Batch([src_omit], b"m", b"v"), TARGET, lambda s, r, a=ans_omit: a
+            )
+            assert not verified and issues[src_omit["id"]], (restriction, precision)
+        src_keep, ans_keep = unbounded_formula(
+            text,
+            formula="有效订单 = SUM(amount)",
+            unit="元",
+            grain="按订单",
+            precision="2",
+            conditions=[restriction],
+        )
+        verified, issues = _extract(
+            Batch([src_keep], b"m", b"v"), TARGET, lambda s, r, a=ans_keep: a
+        )
+        assert verified[src_keep["id"]] and not issues, restriction
+        with pytest.raises(ValueError):
+            NativePlan(
+                eligible_docs(), [Claim(verified[src_keep["id"]][0])], warehouse=True
+            ).build()
+
+    # P1-2: Triple-backtick inline restrictions cannot be dropped as code fence delimiters.
+    src_tick, ans_tick = unbounded_formula(
+        "有效订单 = SUM(amount)，单位元，按订单，精度2，```仅统计已付款```。",
+        formula="有效订单 = SUM(amount)",
+        unit="元",
+        grain="按订单",
+        precision="2",
+        conditions=[],
+    )
+    verified, issues = _extract(Batch([src_tick], b"m", b"v"), TARGET, lambda s, r: ans_tick)
+    assert not verified and issues[src_tick["id"]]
+
+    # P1-3: Markdown QUALIFIERS cells must be kept verbatim in independent extract.
+    cells = ["group_code = 'G1'", "至少90%"]
+    src_q, ans_full = filter_batch(cells, conditions=cells, unit="%")
+    verified, issues = _extract(Batch([src_q], b"m", b"v"), TARGET, lambda s, r: ans_full)
+    assert verified[src_q["id"]] and not issues
+    _, ans_omit = filter_batch(cells, conditions=[cells[0]], unit="%")
+    verified, issues = _extract(Batch([src_q], b"m", b"v"), TARGET, lambda s, r: ans_omit)
+    assert not verified and issues[src_q["id"]]
+
+
 def test_two_independent_extractions_merge_exact_rules(kb):
     engine, settings, run = prepare(kb, 2)
     client = Local()

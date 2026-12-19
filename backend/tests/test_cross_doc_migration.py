@@ -1489,6 +1489,82 @@ def test_reviews_require_all_grants_and_migration_ownership(warehouse, sources):
         assert response.status_code in (404, 409) and not response.json()["data"]
 
 
+@pytest.mark.parametrize("assigned", [False, True])
+def test_formula_nested_equality_preserves_operands_and_existing_metric_identity(assigned):
+    from types import SimpleNamespace
+
+    from test_semantic_extract import CASE_SQL, TARGET, formula_batch
+
+    from semantica_agent.modules.distillation.evidence_identity import Rule
+    from semantica_agent.modules.distillation.native_plan import NativePlan
+    from semantica_agent.modules.distillation.statement_identity import same_metric
+
+    formula = f"{TARGET} = {CASE_SQL}" if assigned else CASE_SQL
+    _, answer = formula_batch(formula)
+    rule = Rule(**answer["formulas_and_grains"][0]["rule"])
+    plan = NativePlan({}, [], True)
+    metrics = {
+        name: name for name in (TARGET, "amount", "g1", "sum", "status", "amount_cny", "group_code")
+    }
+    assert plan.dependencies(rule, metrics) == ["amount_cny", "group_code", "status"]
+    asset = SimpleNamespace(
+        dataset="sales",
+        payload=dict(unit=rule.unit, description=formula + "\nscope", expression={"sql": CASE_SQL}),
+    )
+    assert same_metric(rule, asset, "scope", {})
+    asset.payload["expression"]["sql"] = CASE_SQL.replace("'G1'", "'G3'")
+    assert not same_metric(rule, asset, "scope", {})
+
+
+@pytest.mark.parametrize(
+    "sql", ["SUM(amount_cny)", "SUM(CASE WHEN group_code = 'G1' THEN amount_cny ELSE 0 END)"]
+)
+def test_formula_unbound_physical_sql_cannot_create_pending_asset(sql):
+    from test_semantic_extract import TARGET, formula_batch
+
+    from semantica_agent.modules.distillation.native_plan import Claim, NativePlan
+
+    source, answer = formula_batch(sql)
+    rules, issues = validate_extract(TARGET, [source], answer)
+    assert not issues
+    claim = Claim(rules[source["id"]][0])
+    plan = NativePlan({}, [claim], True)
+    with pytest.raises(ValueError, match="物理字段"):
+        plan.build()
+    assert not plan.unassigned and not plan.docs and not claim.destination
+
+
+@pytest.mark.parametrize(
+    "peer, blocker", [("g1", "物理字段"), ("amount", "物理字段"), ("status", "指标依赖的有效期")]
+)
+def test_formula_same_batch_only_checks_periods_of_exact_sql_operands(peer, blocker):
+    from test_semantic_extract import CASE_SQL, TARGET, formula_batch
+
+    from semantica_agent.modules.distillation.native_plan import Claim, NativePlan
+
+    source, answer = formula_batch(CASE_SQL)
+    rules, issues = validate_extract(TARGET, [source], answer)
+    assert not issues
+    rule = rules[source["id"]][0]
+    current = Claim(rule.model_copy(update=dict(target="Current", object="Current")))
+    earlier = Claim(
+        rule.model_copy(
+            update=dict(
+                target=peer,
+                object=peer,
+                effective_from=None,
+                effective_to="2024-12-31",
+                assertion=f"{peer}=销售额",
+                formula=f"{peer}=销售额",
+            )
+        )
+    )
+    plan = NativePlan({}, [current, earlier], True)
+    with pytest.raises(ValueError, match=blocker):
+        plan.build()
+    assert not current.destination and not plan.unassigned
+
+
 def test_missing_sql_field_stays_blocked_without_fake_dataset(warehouse, sources):
     from native_adp_helpers import commit_adp, native_files
 
