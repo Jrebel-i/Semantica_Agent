@@ -6,9 +6,16 @@ from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from semantica_agent.modules.documents.statements import restricted
+from semantica_agent.modules.documents.review import is_source_note
+from semantica_agent.modules.documents.statements import STATEMENT_ROLES, restricted, statement_type
 
-from .evidence_identity import Narrative, Statement, conflicts, evidence_fingerprint
+from .evidence_identity import (
+    Narrative,
+    Statement,
+    conflicts,
+    evidence_fingerprint,
+    semantic_fingerprint,
+)
 
 _Key = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^\S+$")]
 _Text = Annotated[str, Field(min_length=1, max_length=2000)]
@@ -129,6 +136,12 @@ _MEASURE = re.compile(
 
 
 def _aligned(mention, rule):
+    declared = statement_type(mention)
+    if declared and (
+        declared != rule.statement_type
+        or mention.get("mention_role") != STATEMENT_ROLES.get(declared)
+    ):
+        return False
     if isinstance(rule, Narrative):
         expected = mention.get("statement_type") or "process"
         return (
@@ -143,8 +156,6 @@ def _aligned(mention, rule):
                 for k in ("business_domain", "applicable_scope")
             )
         )
-    if mention.get("statement_type") in ("process", "reference", "skip", "scenario"):
-        return False
     return all(
         mention.get(key) == getattr(rule, key)
         for key in ("business_domain", "applicable_scope", "effective_from", "effective_to")
@@ -154,16 +165,44 @@ def _aligned(mention, rule):
     )
 
 
+def matching_ids(mentions, rule):
+    # A single untyped legacy mention may support additional extracted clauses.
+    return [
+        m["mention_id"]
+        for m in mentions
+        if _aligned(m, rule)
+        and (
+            len(mentions) == 1
+            or statement_type(m)
+            or _ROLE.get(m.get("mention_role"), rule.statement_type) == rule.statement_type
+        )
+    ]
+
+
 def _context(mentions, rules):
-    if not mentions or any(not any(_aligned(m, r) for m in mentions) for r in rules):
+    if not mentions or any(not m.get("mention_id") for m in mentions):
         return False
+    mention_ids = [m["mention_id"] for m in mentions]
+    if len(set(mention_ids)) != len(mention_ids):
+        return False
+    if any(not matching_ids(mentions, r) for r in rules):
+        return False
+    # One physical anchor may carry multiple mentions. Never collapse distinct
+    # mention_ids into a single rule before verifying independent coverage.
+    unique = {semantic_fingerprint(r): r for r in rules}
+    if len(unique) < len(mentions):
+        return False
+    required = {}
     for m in mentions:
-        kind = _ROLE.get(m.get("mention_role"))
-        if kind == "boundary" and m.get("statement_type") == "exception":
-            kind = "exception"
-        if not m.get("mention_id") or not any(
-            _aligned(m, r) and (not kind or r.statement_type == kind) for r in rules
-        ):
+        kind = statement_type(m) or _ROLE.get(m.get("mention_role"))
+        compatible = frozenset(
+            key
+            for key, r in unique.items()
+            if _aligned(m, r) and (not kind or r.statement_type == kind)
+        )
+        statements = required.setdefault(compatible, set())
+        statements.add(m["mention_id"])
+        if len(statements) > len(compatible):
             return False
     return True
 
@@ -214,12 +253,31 @@ def _qualifiers(rule):
     return True
 
 
-def _formula(rule):
+_AGGREGATE = re.compile(
+    r"(?:SUM|AVG|MIN|MAX|COUNT)\s*\(\s*(?:DISTINCT\s+)?[a-zA-Z_][\w.]*"
+    r"(?:\s*[+\-*/]\s*[a-zA-Z_][\w.]*)?\s*\)",
+    re.I,
+)
+
+
+def _formula(rule, source):
     # Keep the complete expression. Prefixes can silently drop a deduction or denominator.
     formula = rule.formula
-    if not formula or formula not in _clauses(rule.assertion):
+    if not formula or re.search(r"[<>≤≥≠]|!=|==", formula):
         return False
-    if re.search(r"[<>≤≥≠]|!=|==", formula):
+    clauses = _clauses(rule.assertion)
+    if _AGGREGATE.fullmatch(formula):
+        inline = f"`{formula}`"
+        complete = formula in clauses or any(
+            re.fullmatch(re.escape(rule.target) + r"\s*[:：]?\s*" + re.escape(inline), c)
+            or c == inline
+            for c in clauses
+        )
+        return complete and (
+            rule.target in source["text"]
+            or any(m.get("normalized_term") == rule.target for m in source["mentions"])
+        )
+    if formula not in clauses:
         return False
     if "=" in formula:
         name, expression = formula.split("=", 1)
@@ -234,7 +292,17 @@ def _grounded(target, source, claim):
         return (
             rule.target == target
             and claim.quote == text == rule.assertion
-            and not restricted(text, reference=rule.statement_type == "reference")
+            and (
+                (
+                    rule.statement_type == "skip"
+                    and is_source_note([{"text": text}], text.strip().removeprefix("- "))
+                )
+                or not restricted(
+                    text,
+                    reference=rule.statement_type == "reference",
+                    process=rule.statement_type == "process",
+                )
+            )
             and not (rule.applicable_scope and restricted(rule.applicable_scope, reference=True))
             and (rule.statement_type == "scenario") == bool(rule.metric_names)
             and all(name in text for name in rule.metric_names)
@@ -267,7 +335,7 @@ def _grounded(target, source, claim):
         ):
             return False
     if rule.statement_type == "formula":
-        return _formula(rule)
+        return _formula(rule, source)
     return rule.formula is None
 
 

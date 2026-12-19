@@ -76,6 +76,8 @@ def _pending(engine, settings, run, user_id, pending):
                     name: mention.get(name)
                     for name in (
                         "mention_id",
+                        "normalized_term",
+                        "summary_claim",
                         "triage_category",
                         "mention_role",
                         "business_domain",
@@ -121,7 +123,7 @@ def _links(rules, status, reason):
                 rule=r.model_dump(),
                 status=status,
                 reason=reason,
-                mention_ids=[m["mention_id"] for m in mentions if semantic_extract._aligned(m, r)],
+                mention_ids=semantic_extract.matching_ids(mentions, r),
             )
             for r in values
         ]

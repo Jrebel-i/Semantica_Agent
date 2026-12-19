@@ -140,6 +140,90 @@ def audit_statements(text, mentions, checked):
     )
 
 
+def statement(text, kind="definition", category="DEFINITIONAL"):
+    return dict(
+        normalized_term="订单",
+        summary_claim=text,
+        section_id="sec_1",
+        start_line=1,
+        end_line=1,
+        triage_category=category,
+        statement_type=kind,
+        business_domain="机票",
+        applicable_scope="订单",
+    )
+
+
+@pytest.mark.parametrize(
+    "kind,role",
+    [
+        ("formula", "formula"),
+        ("filter", "primary_def"),
+        ("enum", "enum_dict"),
+        ("exception", "boundary_patch"),
+        ("boundary", "boundary_patch"),
+        ("", "primary_def"),
+    ],
+)
+def test_statement_default_role(kind, role):
+    item = statement("SUM(amount)", kind)
+    result = audit_statements(item["summary_claim"], [item], [dict(item, mention_role=role)])
+    assert not result["verification_diffs"]
+    assert (
+        audit_statements("SUM(amount)", [item], [item])["verified_mentions"][0]["mention_role"]
+        == role
+    )
+
+
+def test_statement_route_checks_both_declarations():
+    text = "提交申请"
+    valid = statement(text, "process", "SCENARIO_CONTEXT")
+    for bad in (
+        dict(valid, statement_type="formula"),
+        dict(valid, statement_type="unknown"),
+        dict(valid, mention_role="note"),
+    ):
+        for left, right in ((bad, bad), (valid, bad), (bad, valid)):
+            issues = audit_statements(text, [left], [right])["verification_diffs"]
+            assert {i["code"] for i in issues} == {"INVALID_STATEMENT_ROUTE"}
+    changed = dict(valid, statement_type="scenario")
+    issues = audit_statements(text, [valid], [changed])["verification_diffs"]
+    assert {i["code"] for i in issues} == {"STATEMENT_ROUTE_CHANGED"}
+
+
+@pytest.mark.parametrize("threshold", ["> 10", "> 200", ">=20", "> 20.5", ""])
+def test_statement_qualifiers_ignore_case_but_preserve_thresholds(threshold):
+    text = "NOT active, amount > 20"
+    item = statement("not active, amount >20")
+    assert not audit_statements(text, [item], [item])["verification_diffs"]
+    changed = statement("not active, amount " + threshold)
+    issues = audit_statements(text, [changed], [changed])["verification_diffs"]
+    assert "MISSING_QUALIFIER" in {i["code"] for i in issues}
+
+
+@pytest.mark.parametrize(
+    "text,kind,allowed",
+    [
+        ("1. 提交申请", "process", True),
+        ("2) 审核通过", "process", True),
+        ("3、 如未完成则退出", "process", False),
+        ("1. 审核 2 次", "process", False),
+        ("生成时间：2026-10-01 06:30", "skip", True),
+        ("生成时间：2026-10-01 06:30，次日生效", "skip", False),
+    ],
+)
+def test_statement_narrative_guards_match_across_stages(text, kind, allowed):
+    category = "SKIP_DISTILL" if kind == "skip" else "SCENARIO_CONTEXT"
+    item = statement(text, kind, category)
+    result = audit_statements(text, [item], [item])
+    source, answer = narrative(text, kind)
+    source["mentions"] = [dict(result["verified_mentions"][0], mention_id="m")]
+    answer["core_definitions"][0]["rule"].update(business_domain="机票", applicable_scope="订单")
+    pending = validate_extract("ADP", [source], answer)[1]
+    assert (not result["verification_diffs"]) == allowed
+    assert (not pending) == allowed
+
+
 def test_flow_without_unit_or_grain_is_a_verified_statement():
     source, answer = narrative("支付与结算可能发生在不同日期。")
     try:

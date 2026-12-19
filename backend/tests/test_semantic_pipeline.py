@@ -83,6 +83,49 @@ class Local:
         return reply(payload)
 
 
+def test_same_source_links_only_the_matching_statement_type(kb):
+    client, settings = kb
+    fake = client.app.state.zone_a_migration_client
+    generate = fake.generate_structured_candidates
+
+    def candidates(**kwargs):
+        data = generate(**kwargs)
+        item = data["mentions"][0]
+        item.update(
+            end_line=2,
+            statement_type="definition",
+            summary_claim="有效订单需已出票且非测试单",
+            unresolved_terms=[],
+        )
+        data["mentions"].append(
+            dict(item, statement_type="filter", summary_claim="有效订单非测试单")
+        )
+        return data
+
+    class TwoRules(Local):
+        def complete(self, **kwargs):
+            result = super().complete(**kwargs)
+            claim = result["core_definitions"][0]
+            result["filters_and_exclusions"].append(
+                dict(claim, id="filter", rule=dict(claim["rule"], statement_type="filter"))
+            )
+            result["source_coverage"][0]["rule_ids"].append("filter")
+            return result
+
+    fake.generate_structured_candidates = candidates
+    confirm(client, settings, stage(client))
+    params = scope(client)
+    run = ledger.discover(**params, target="有效订单", task_id="task")
+    result = analyze(params["engine"], settings, run.run_id, client=TwoRules())
+    assert result.phase == "merged"
+    with Session(params["engine"]) as db:
+        evidence = db.scalar(select(ledger.Evidence).filter_by(run_id=run.run_id))
+        assert len(evidence.rules) == len(evidence.mentions) == 2
+        assert {r["rule"]["statement_type"]: r["mention_ids"] for r in evidence.rules} == {
+            m["statement_type"]: [m["mention_id"]] for m in evidence.mentions
+        }
+
+
 def test_two_independent_extractions_merge_exact_rules(kb):
     engine, settings, run = prepare(kb, 2)
     client = Local()

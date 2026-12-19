@@ -15,6 +15,7 @@ from . import legacy_review, notices, references, review
 from .migrator import (
     ANCHOR_RULE,
     COMPACT_RULE,
+    LEGACY_PROMPTS,
     PROMPTS,
     SOURCE_RULE,
     VERIFY_RULE,
@@ -117,10 +118,12 @@ def plan_digest(
     models: list[Model],
     pieces: list[Piece],
 ) -> str:
+    original = source.copy()
+    legacy = original.pop("legacy_classify", False)
     identity = [
         PLAN_VERSION,
-        PROMPTS,
-        source,
+        LEGACY_PROMPTS if legacy else PROMPTS,
+        original,
         parser,
         digest,
         endpoint,
@@ -137,7 +140,7 @@ def plan_digest(
             identity.append(serialize_request(stage, model.name, model.budget, **source).decode())
     state = hashlib.sha256(json.dumps(identity, sort_keys=True).encode())
     # Include per-piece guidance and physical scope without changing old checkpoints.
-    profile = source if source.get("review_protocol") == REVIEW_PROTOCOL else {}
+    profile = original if original.get("review_protocol") == REVIEW_PROTOCOL else {}
     for piece in pieces:
         state.update(
             json.dumps(piece.payload(profile), sort_keys=True, ensure_ascii=False).encode()
@@ -309,54 +312,123 @@ _EXCEPTION = re.compile(
 )
 
 
+_CONTINUATION = re.compile(r"^(?:[=+×÷]|但|除非|除外|例外|否则|however\b|except\b|unless\b)", re.I)
+_GOVERNING = re.compile(
+    r"全部|所有|全体|全表|通用|全局|统一|默认|以下|下文|上述|以上|本文|本节|"
+    r"\b(?:all|global|every|following|above|below|default)\b",
+    re.I,
+)
+
+
+def _exceptions(text):
+    # Different exclusions must not certify each other.
+    signals = set()
+    for clause in re.split(r"[，,。；;：:\n]", text):
+        if match := _EXCEPTION.search(clause):
+            signals.add(clause[match.start() :].strip().casefold())
+    return signals
+
+
+def _window_claims(window, codes):
+    piece, generated, verified = window
+    claims: dict[str, set[str]] = {}
+    confirmed: dict[str, set[str]] = {}
+    covered_lines: set[int] = set()
+    if not generated.get("mentions") and any(row["text"].strip() for row in piece.lines):
+        codes["BOUNDARY_UNCONFIRMED"] = "非空分片缺少提及及跳过分类，无法排除遗漏"
+    first = piece.lines[0]["line_no"]
+    for response, field in (
+        (generated, "candidates"),
+        (generated, "mentions"),
+        (verified, "verified_mentions"),
+    ):
+        items = response.get(field)
+        if not isinstance(items, list):
+            codes["BOUNDARY_UNCONFIRMED"] = "相邻分片缺少候选或核验结果"
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            term = item.get("term" if field == "candidates" else "normalized_term")
+            claim = item.get("summary" if field == "candidates" else "summary_claim")
+            if not all(isinstance(v, str) and v.strip() for v in (term, claim)):
+                codes["BOUNDARY_UNCONFIRMED"] = "相邻分片的陈述不完整"
+                continue
+            term = term.strip().casefold()
+            signals = _exceptions(claim)
+            claims.setdefault(term, set()).update(signals)
+            if field == "verified_mentions":
+                confirmed.setdefault(term, set()).update(signals)
+            anchor = direct_anchor(item)
+            start, end = anchor.get("start_line"), anchor.get("end_line")
+            if type(start) is int and type(end) is int and first <= start <= end:
+                for row in piece.lines[start - first : end - first + 1]:
+                    claims[term].update(_exceptions(row["text"]))
+                    if field == "verified_mentions":
+                        covered_lines.add(row["line_no"])
+    return claims, confirmed, covered_lines
+
+
 def _boundary_issues(
     left: tuple[Piece, Record, Record], right: tuple[Piece, Record, Record]
 ) -> dict[str, str]:
-    """Compare source and both sets of claims, retaining distinct physical occurrences."""
+    """Check non-local restrictions. combine checks occurrence coverage within each piece."""
     codes = {}
     previous, current = left[0], right[0]
     if right[2].get("boundary_status") != "ok":
         codes["BOUNDARY_UNCONFIRMED"] = "核验未确认相邻分片的条件、重复和遗漏"
-    tail = next((row["text"] for row in reversed(previous.lines) if row["text"].strip()), "")
-    head = next((row["text"] for row in current.lines if row["text"].strip()), "")
-    if _EXCEPTION.search(tail.rstrip() + head.lstrip()) or any(
-        _EXCEPTION.search(row["text"]) or row["text"].strip().startswith(("=", "+", "×", "÷"))
-        for piece in (previous, current)
-        for row in piece.lines
+    tail = [r["text"].strip() for r in previous.lines if r["text"].strip()][-2:]
+    head = [r["text"].strip() for r in current.lines if r["text"].strip()][:2]
+    if (
+        any(_EXCEPTION.search(line) for line in tail + head)
+        or (tail and head and _EXCEPTION.search(tail[-1] + head[0]))
+        or (head and _CONTINUATION.match(head[0]))
     ):
         codes["CROSS_BATCH_EXCEPTION"] = "需结合相邻分片核对否定、公式或例外"
 
-    claims: dict[str, set[str]] = {}
-    for piece, generated, verified in (left, right):
-        if not generated.get("mentions") and any(row["text"].strip() for row in piece.lines):
-            codes["BOUNDARY_UNCONFIRMED"] = "非空分片缺少提及及跳过分类，无法排除遗漏"
-        for response, field in (
-            (generated, "candidates"),
-            (generated, "mentions"),
-            (verified, "verified_mentions"),
-        ):
-            items = response.get(field)
-            if not isinstance(items, list):
-                codes["BOUNDARY_UNCONFIRMED"] = "相邻分片缺少候选或核验结果"
+    before, checked_left, covered_left = _window_claims(left, codes)
+    after, checked_right, covered_right = _window_claims(right, codes)
+    if "BOUNDARY_UNCONFIRMED" in codes and (
+        any(before.values())
+        or any(after.values())
+        or any(
+            _EXCEPTION.search(row.get("text", ""))
+            for piece in (previous, current)
+            for row in (*piece.lines, *piece.context)
+        )
+    ):
+        codes["CROSS_BATCH_EXCEPTION"] = "相邻分片的陈述含否定或例外，需复核"
+    # Broadly scoped or unanchored exception lines anywhere in either window can govern
+    # statements in the neighboring window even without sharing an extracted term.
+    all_confirmed_left = set().union(*checked_left.values()) if checked_left else set()
+    all_confirmed_right = set().union(*checked_right.values()) if checked_right else set()
+    for piece, covered in ((previous, covered_left), (current, covered_right)):
+        for row in piece.lines:
+            signals = _exceptions(row["text"])
+            if not signals:
                 continue
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                term = item.get("term" if field == "candidates" else "normalized_term")
-                claim = item.get("summary" if field == "candidates" else "summary_claim")
-                if (
-                    not isinstance(term, str)
-                    or not term.strip()
-                    or not isinstance(claim, str)
-                    or not claim.strip()
-                ):
-                    codes["BOUNDARY_UNCONFIRMED"] = "相邻分片的陈述不完整"
-                    continue
-                claims.setdefault(term.strip(), set()).add(claim.strip())
-                if _EXCEPTION.search(claim):
-                    codes["CROSS_BATCH_EXCEPTION"] = "相邻分片的陈述含否定或例外，需复核"
-    if any(len(values) > 1 for values in claims.values()):
-        codes["MENTION_COVERAGE_MISMATCH"] = "相邻分片同一术语的候选与核验陈述不一致"
+            if row["line_no"] not in covered:
+                codes["CROSS_BATCH_EXCEPTION"] = "相邻分片存在未锚定的否定或例外，需复核"
+                break
+            if _GOVERNING.search(row["text"]) and not signals <= (
+                all_confirmed_left & all_confirmed_right
+            ):
+                codes["CROSS_BATCH_EXCEPTION"] = "相邻分片存在跨片适用的全局否定或例外，需复核"
+                break
+    shared = before.keys() & after.keys()
+    # A governing exception can be on a separate line outside both mention anchors.
+    if shared:
+        for piece, claims in ((previous, before), (current, after)):
+            for row in piece.lines:
+                if signals := _exceptions(row["text"]):
+                    text = row["text"].casefold()
+                    for term in shared:
+                        if term in text:
+                            claims[term].update(signals)
+    for term in shared:
+        required = before[term] | after[term]
+        if not required <= (checked_left.get(term, set()) & checked_right.get(term, set())):
+            codes["CROSS_BATCH_EXCEPTION"] = "相邻分片未共同核实同一术语的否定或例外"
     return codes
 
 
@@ -461,6 +533,12 @@ def combine(
                         or item.get("section_id") != piece.lines[start - first]["section_id"]
                     ):
                         codes["BATCH_ANCHOR_INVALID"] = "证据不在本片原文范围内"
+                        continue
+                    if any(
+                        row["section_id"] != item["section_id"]
+                        for row in piece.lines[start - first : end - first + 1]
+                    ):
+                        codes["ANCHOR_CROSSES_SECTION"] = "证据跨越原文章节"
                         continue
                     if key != "candidates" and not valid_mention(item):
                         codes["INVALID_MENTION"] = "提及缺少术语、陈述或有效分类"
@@ -594,6 +672,22 @@ def smaller_plan(source, lines, sections, parser, content_hash, endpoint, models
 def migration_plan(
     settings, names, source, lines, sections, parser, content_hash, endpoint, frozen, renew_verifier
 ):
+    args = (lines, sections, parser, content_hash, endpoint, frozen, renew_verifier)
+    if frozen:
+        # Only reuse pre-contract requests on an exact digest match.
+        try:
+            old = _migration_plan(settings, names, dict(source, legacy_classify=True), *args)
+        except DualModelCallError:
+            pass
+        else:
+            if old[1][2] == frozen:
+                return old
+    return _migration_plan(settings, names, source, *args)
+
+
+def _migration_plan(
+    settings, names, source, lines, sections, parser, content_hash, endpoint, frozen, renew_verifier
+):
     """Prefer deployment-specific migration limits, preserving exact old receipts."""
     source = source.copy()
     facts = source.pop("reference_checks", [])
@@ -608,7 +702,8 @@ def migration_plan(
         disable_thinking_models=settings.zone_a_disable_thinking_models,
     )
     hints = template_guidance(lines)
-    guided = dict(source, review_guidance={k: GUIDANCE + v + hints for k, v in EXAMPLES.items()})
+    examples = review.LEGACY_EXAMPLES if source.get("legacy_classify") else EXAMPLES
+    guided = dict(source, review_guidance={k: GUIDANCE + v + hints for k, v in examples.items()})
     if frozen and overrides and all(name in baseline for name in names):
         old = [Model(name, baseline[name]) for name in names]
         # The pilot also used the disabled flag on both models. Only accept
@@ -646,7 +741,7 @@ def migration_plan(
             profiles.extend(
                 [
                     dict(source, review_guidance=legacy),
-                    dict(source, review_guidance={k: legacy + v for k, v in EXAMPLES.items()}),
+                    dict(source, review_guidance={k: legacy + v for k, v in examples.items()}),
                 ]
             )
     # Keep compact prompts usable on constrained deployments.

@@ -73,6 +73,61 @@ def batch(*entries):
     )
 
 
+@pytest.mark.parametrize(
+    "expression",
+    ["SUM(amount)", "COUNT(DISTINCT order_id)", "avg(price)", "MAX(a.b)", "MIN(cost + tax)"],
+)
+def test_audited_standalone_aggregate(expression):
+    from test_cross_doc_migration import audit_statements, statement
+
+    item = statement(expression, "formula")
+    item.update(normalized_term=TARGET, applicable_scope="运营订单", effective_from="2025-01-01")
+    result = audit_statements(expression, [item], [item])
+    assert not result["verification_diffs"]
+    s = source(expression)
+    s["mentions"] = [dict(result["verified_mentions"][0], mention_id="m")]
+    field = expression.split("(")[1].removeprefix("DISTINCT ").split(")")[0].split()[0]
+    x = claim(s, object=field, statement_type="formula", formula=expression, exceptions=[])
+    answer = batch(x) | dict(core_definitions=[], formulas_and_grains=[x])
+    assert not validate_extract(TARGET, [s], answer)[1]
+    s["mentions"][0]["normalized_term"] = "其他"
+    assert validate_extract(TARGET, [s], answer)[1]
+
+
+@pytest.mark.parametrize(
+    "text,formula,allowed",
+    [
+        ("有效订单，SUM(amount)", "SUM(amount)", True),
+        ("有效订单，`SUM(amount)`", "SUM(amount)", True),
+        ("有效订单： `SUM(amount)`", "SUM(amount)", True),
+        ("有效订单\n```sql\nSUM(amount)\n```", "SUM(amount)", True),
+        ("有效订单，SUM(amount) - cost", "SUM(amount)", False),
+        ("有效订单，SUM(amount)>20", "SUM(amount)>20", False),
+        ("有效订单，SUM(amount=price)", "SUM(amount=price)", False),
+    ],
+)
+def test_aggregate_requires_complete_expression(text, formula, allowed):
+    s = source(text, mention_role="formula", statement_type="formula")
+    x = claim(s, statement_type="formula", formula=formula, exceptions=[])
+    answer = batch(x) | dict(core_definitions=[], formulas_and_grains=[x])
+    assert (not validate_extract(TARGET, [s], answer)[1]) == allowed
+
+
+@pytest.mark.parametrize("kind", ["definition", "filter"])
+def test_same_anchor_distinct_statements_need_distinct_rules(kind):
+    s = source(statement_type="definition", summary_claim="已出票")
+    s["mentions"].append(
+        dict(s["mentions"][0], mention_id="other", statement_type=kind, summary_claim="非测试单")
+    )
+    x = claim(s)
+    assert validate_extract(TARGET, [s], batch(x))[1]
+    assert validate_extract(TARGET, [s], batch(x, dict(x, id="copy")))[1]
+    if kind == "filter":
+        y = claim(s, "filter", statement_type=kind)
+        answer = batch(x, y) | dict(core_definitions=[x], filters_and_exclusions=[y])
+        assert not validate_extract(TARGET, [s], answer)[1]
+
+
 def test_requires_all_groups_and_exact_source_and_rule_links():
     a, b = source(), source(line=20)
     x, y = claim(a), claim(b, "r2")
@@ -322,3 +377,10 @@ def test_nested_formula_is_not_split_at_argument_commas():
     for bad in ("有效订单=ROUND(实付", "金额>=10万元", "渠道=甲"):
         x["rule"]["formula"] = bad
         assert validate_extract(TARGET, [s], answer)[1]
+
+
+def test_same_anchor_distinct_mention_ids_cannot_collapse_into_one_rule():
+    s = source("有效订单不含税。")
+    s["mentions"].append(dict(s["mentions"][0], mention_id="m2"))
+    x = claim(s, exceptions=["不含税"])
+    assert s["id"] in validate_extract(TARGET, [s], batch(x))[1]

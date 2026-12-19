@@ -3,6 +3,20 @@
 import re
 import unicodedata
 
+STATEMENT_ROLES = {
+    "definition": "primary_def",
+    "formula": "formula",
+    "exception": "boundary_patch",
+    "boundary": "boundary_patch",
+    "enum": "enum_dict",
+    "filter": "primary_def",
+    "process": "context",
+    "scenario": "context",
+    "reference": "context",
+    "skip": "note",
+}
+
+_THRESHOLDS = re.compile(r"([<>]=?|[≤≥≠]|!=|==)\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+)%?)")
 QUALIFIERS = re.compile(
     r"不(?!同(?:日期|时间|阶段|地点|部门|场景|系统|渠道))(?:计入|含|包括|适用|得|能|再|纳入|允许|参与|计算|超过|低于|高于|是|予)?|"
     r"非(?:测试单|会员|订单)?|无需|排除|除外|禁止|仅限|否|勿|无|未|除|禁|仅|只|但|限|例外|特殊|豁免|"
@@ -27,8 +41,26 @@ CITATION = re.compile(
 )
 
 
-def restricted(text, *, reference=False):
+def statement_type(item):
+    # Pre-contract S04 receipts used the localized definition label.
+    value = item.get("statement_type")
+    if value is None:
+        return ""
+    value = str(value).strip()
+    return "definition" if value == "定义" else value
+
+
+def preserves_qualifiers(original, summary):
+    folded = summary.casefold()
+    return all(signal.casefold() in folded for signal in QUALIFIERS.findall(original)) and set(
+        _THRESHOLDS.findall(original)
+    ).issubset(_THRESHOLDS.findall(summary))
+
+
+def restricted(text, *, reference=False, process=False):
     text = unicodedata.normalize("NFKC", text).strip()
+    if process:
+        text = re.sub(r"^\s*\d+[.)、]\s+", "", text, flags=re.M)
     return not text or bool(CAVEAT.search(text)) or (not reference and bool(CITATION.search(text)))
 
 

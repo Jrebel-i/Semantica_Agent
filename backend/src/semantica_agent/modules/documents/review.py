@@ -74,7 +74,7 @@ def canonical_mention(item: Any) -> Any:
     return result
 
 
-EXAMPLES = {
+LEGACY_EXAMPLES = {
     "generate": (
         "\n严格输出如下 JSON 结构（数组可为空），替换示例值。每条 menti"
         "on 必须独立写全 normalized_term、summary_cla"
@@ -105,6 +105,17 @@ EXAMPLES = {
         ':1,"start_offset":null,"end_offset":n'
         'ull}],"boundary_status":"ok"}'
     ),
+}
+
+
+EXAMPLES = {
+    stage: example.replace(
+        '"triage_category":"DEFINITIONAL"',
+        '"triage_category":"DEFINITIONAL","statement_type":"definition",'
+        '"mention_role":"primary_def","business_domain":"业务域","applicable_scope":"适用范围",'
+        '"effective_from":null,"effective_to":null',
+    )
+    for stage, example in LEGACY_EXAMPLES.items()
 }
 
 

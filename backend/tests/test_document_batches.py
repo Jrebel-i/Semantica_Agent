@@ -467,6 +467,95 @@ def test_boundary_compares_both_sources_and_claims(kb, case, code):
     assert diff["previous_range"]["end_offset"] == diff["current_range"]["start_offset"]
 
 
+def window(first, texts, term, claim, index=0):
+    from semantica_agent.modules.documents.batches import Piece
+
+    rows = [dict(line_no=i, section_id="s", text=t) for i, t in enumerate(texts, first)]
+    piece = Piece(rows, [])
+    anchor = dict(section_id="s", start_line=first + index, end_line=first + index)
+    mention = dict(
+        normalized_term=term, summary_claim=claim, triage_category="DEFINITIONAL", **anchor
+    )
+    generated = dict(
+        candidates=[dict(term=term, summary=term, **anchor)],
+        mentions=[mention],
+        pending_verification_items=[],
+    )
+    verified = Batches().verify_structured_candidates(lines=rows, generated_payload=generated)
+    return piece, generated, verified
+
+
+def test_anchor_checks_interior_sections_in_batch_and_audit():
+    from semantica_agent.modules.documents.batches import combine
+    from semantica_agent.modules.documents.migrator import audit_dual_model_outputs
+
+    piece, gen, checked = window(1, ["标题", "正文", "附录"], "标题", "正文")
+    for item in gen["mentions"] + gen["candidates"]:
+        item["end_line"] = 3
+    assert not combine([(piece, gen, checked)])[2]
+    piece.lines[1]["section_id"] = "other"
+    generated, verification, warnings = combine([(piece, gen, checked)])
+    assert warnings and not generated["candidates"] and not verification["verified_mentions"]
+    result = audit_dual_model_outputs(
+        project_id="p",
+        project_type="warehouse",
+        doc_id="d",
+        version_id="v",
+        content_sha256="a" * 64,
+        parser_version="v2",
+        normalized_text="标题\n正文\n附录",
+        lines=piece.lines,
+        sections=[dict(section_id="s")],
+        parser_warnings=[],
+        generated_payload=gen,
+        verification_payload=checked,
+    )
+    assert [d["code"] for d in result["verification_diffs"]] == ["ANCHOR_LINE_OUT_OF_RANGE"] * 2
+
+
+@pytest.mark.parametrize("head", ["正常流程", "否则暂停", "+ 补贴", "however waived"])
+def test_window_local_exception_and_seam(head):
+    from semantica_agent.modules.documents.batches import combine
+
+    left = window(1, ["费用不含税", "正文", "结尾"], "费用", "费用不含税")
+    right = window(4, [head, "确认", "申请"], "流程", "提交申请")
+    issues = combine([left, right])[1]["verification_diffs"]
+    assert {d["code"] for d in issues} == (
+        set() if head == "正常流程" else {"CROSS_BATCH_EXCEPTION"}
+    )
+    right[2]["boundary_status"] = "warning"
+    issues = combine([left, right])[1]["verification_diffs"]
+    assert {"BOUNDARY_UNCONFIRMED", "CROSS_BATCH_EXCEPTION"} <= {d["code"] for d in issues}
+
+
+def test_window_shared_term_requires_governing_exception_but_allows_distinct_claims():
+    from semantica_agent.modules.documents.batches import combine
+
+    right = window(4, ["正文", "流程", "费用按月结算"], "费用", "费用按月结算", 2)
+    left = window(1, ["费用按日计算", "正文", "流程"], "费用", "费用按日计算")
+    assert not combine([left, right])[2]
+    unanchored = window(1, ["费用不含税", "正文", "费用按日计算"], "费用", "费用按日计算", 2)
+    issues = combine([unanchored, right])[1]["verification_diffs"]
+    assert {d["code"] for d in issues} == {"CROSS_BATCH_EXCEPTION"}
+    left = window(1, ["费用不含税", "正文", "流程"], "费用", "费用不含税")
+    issues = combine([left, right])[1]["verification_diffs"]
+    assert {d["code"] for d in issues} == {"CROSS_BATCH_EXCEPTION"}
+    right = window(4, ["正文", "流程", "费用不含税，按月结算"], "费用", "费用不含税，按月结算", 2)
+    assert not combine([left, right])[2]
+
+
+def test_window_broad_or_unanchored_governing_exception_without_shared_term_blocks():
+    from semantica_agent.modules.documents.batches import combine
+
+    right = window(4, ["正文", "流程", "订单按月结算"], "结算", "订单按月结算", 2)
+    broad_left = window(1, ["所有指标均不含测试单", "正文", "结尾"], "口径", "所有指标均不含测试单")
+    issues = combine([broad_left, right])[1]["verification_diffs"]
+    assert {d["code"] for d in issues} == {"CROSS_BATCH_EXCEPTION"}
+    orphan_left = window(1, ["补充例外：不含测试单", "正文", "结尾"], "正文", "正文", 1)
+    issues = combine([orphan_left, right])[1]["verification_diffs"]
+    assert {d["code"] for d in issues} == {"CROSS_BATCH_EXCEPTION"}
+
+
 def test_migration_outlives_initial_job_lease(kb):
     from time import sleep
 
@@ -520,6 +609,40 @@ def test_gateway_allows_slow_reply_and_distinguishes_truncation(monkeypatch):
         )
     assert err.value.code == "MIGRATION_MODEL_OUTPUT_LIMIT"
     assert 49 < observed[0] < 120
+
+
+def test_pre_contract_plan_can_resume_only_its_original_prompt():
+    from types import SimpleNamespace
+
+    from semantica_agent.modules.documents import batches
+    from semantica_agent.request_budget import ModelBudget
+
+    names = ("g", "v")
+    budget = ModelBudget(window=16000, output=1024, margin=512)
+    settings = SimpleNamespace(
+        platform_model_budgets=dict.fromkeys(names, budget),
+        zone_a_model_budgets={},
+        zone_a_navigation_context=False,
+        zone_a_max_batch_bytes=None,
+        zone_a_disable_thinking_models=(),
+    )
+    args = (
+        [dict(line_no=1, text="标题", section_id="s")],
+        [dict(title="标题", start_line=1, level=1)],
+        "v",
+        "sha",
+        "url",
+    )
+    _, historical, _ = batches.migration_plan(
+        settings, names, dict(legacy_classify=True), *args, None, False
+    )
+    _, resumed, _ = batches.migration_plan(settings, names, {}, *args, historical[2], False)
+    _, current, _ = batches.migration_plan(settings, names, {}, *args, None, False)
+    assert historical == resumed and current[2] != historical[2]
+    for phase in ("generate", "verify"):
+        old = batches.serialize_request(phase, "m", budget, **resumed[0])
+        assert b"legacy_classify" not in old and b"enum/filter" not in old
+        assert b"enum/filter" in batches.serialize_request(phase, "m", budget, **current[0])
 
 
 def test_frozen_plan_preserves_original_instructions():
@@ -914,6 +1037,16 @@ def test_new_migration_prompt_separates_context_from_definitions(kb, monkeypatch
         assert "占位符" in prompt and "链接" in prompt
         assert "SKIP_DISTILL" in prompt and "conflicts" in prompt
         assert '{"section_id":' in prompt
+        for field in (
+            "statement_type",
+            "mention_role",
+            "business_domain",
+            "applicable_scope",
+            "effective_from",
+            "effective_to",
+        ):
+            assert f'"{field}":' in prompt
+        assert "enum/filter" in prompt
 
 
 def test_explicit_review_retry_reextracts_current_version_and_fences_old_job(kb):
