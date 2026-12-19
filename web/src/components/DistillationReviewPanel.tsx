@@ -1,3 +1,4 @@
+import { EmptyState } from './ui/EmptyState';
 import { PageHeader } from './ui/PageHeader';
 import { StatusBadge } from './ui/StatusBadge';
 import { WorkbenchTabs } from './WorkbenchTabs';
@@ -15,7 +16,9 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  ChevronRight,
   Files,
+  SlidersHorizontal,
   XCircle,
 } from 'lucide-react';
 import type { components } from '../api/schema.generated';
@@ -141,6 +144,7 @@ function ProposalReviewPanel({
   const {refreshed,selected,choose,drafts,queues,deny}=useReview();
   const key=subView || 'all';
   const cached=queues.get(key);
+  const restoredId = useRef(cached?.id);
   const [older,setOlder]=useState<Draft|null>(null);
   const selectedRef=useRef(selected);
   selectedRef.current=selected;
@@ -153,6 +157,8 @@ function ProposalReviewPanel({
   const [layer,setLayer]=useState(cached?.layer ?? '');
   const [sourceFilter, setSourceFilter] = useState<string>(() => cached?.sourceFilter ?? defaultSourceForSubView(subView));
   const [statusFilter, setStatusFilter] = useState(cached?.statusFilter ?? '');
+  const filtersActive = sourceFilter !== defaultSourceForSubView(subView) || !!layer || !!search;
+  const [showFilters, setShowFilters] = useState(filtersActive);
   const [items, setItems] = useState<DistillationProposalSummary[]>([]);
   const [listLoading, setListLoading] = useState<boolean>(true);
   const [listError, setListError] = useState<ErrorBannerState | null>(null);
@@ -164,14 +170,16 @@ function ProposalReviewPanel({
   const [mobileShowDetail, setMobileShowDetail] = useState<boolean>(false);
   const rowButton=useRef<HTMLButtonElement>(null);
   const backButton=useRef<HTMLButtonElement>(null);
-  const returning=useRef(false);
+  const returning = useRef<string | null>(null);
   useEffect(()=>{
     if(mobileShowDetail) backButton.current?.focus();
-    else if(returning.current){
-      rowButton.current?.focus();
-      returning.current=false;
-    }
   },[mobileShowDetail]);
+  useEffect(()=>{
+    if(!mobileShowDetail && returning.current && !listLoading){
+      rowButton.current?.focus();
+      returning.current = null;
+    }
+  },[mobileShowDetail, selectedId, listLoading]);
   const tabGroup = useId();
   const [activeTab, setActiveTab] = useState<ReviewTabKey>('overview');
   const [detail, setDetail] = useState<DistillationProposalDetail | null>(null);
@@ -291,7 +299,7 @@ function ProposalReviewPanel({
   queryRef.current = { sourceFilter, statusFilter, layer, page, search };
 
   const loadQueue = useCallback(
-    async (preferProposalId?: string | null) => {
+    async () => {
       if (fixedId) return;
       const { generation, signal } = queueGuardRef.current.next();
       const activeQuery = queryRef.current;
@@ -328,18 +336,13 @@ function ProposalReviewPanel({
       setItems(nextItems);
       setListLoading(false);
 
-      setSelection((prevSelection) => {
-        const prevSelected =
-          prevSelection?.projectId === project.project_id ? prevSelection.proposalId : null;
-        if (preferProposalId && nextItems.some((item) => item.proposal_id === preferProposalId)) {
-          return { projectId: project.project_id, proposalId: preferProposalId };
-        }
-        if (prevSelected && nextItems.some((item) => item.proposal_id === prevSelected)) {
-          return { projectId: project.project_id, proposalId: prevSelected };
-        }
-        const prior=queues.get(key)?.id;
-        const firstId = nextItems.find(i=>i.proposal_id===prior)?.proposal_id ?? nextItems[0]?.proposal_id ?? null;
-        return firstId ? { projectId: project.project_id, proposalId: firstId } : null;
+      const prior = restoredId.current;
+      restoredId.current = undefined;
+      setSelection(current => {
+        const id = current?.proposalId ?? prior;
+        return id && nextItems.some(item => item.proposal_id === id)
+          ? { projectId: project.project_id, proposalId: id }
+          : null;
       });
     },
     [denyReview, fixedId, project.project_id, sourceFilter, statusFilter, layer,page,search],
@@ -389,6 +392,7 @@ function ProposalReviewPanel({
       setRationaleDraft(cache.rationaleDraft);
       setSummaryNote(cache.summaryNote);
       setClarificationDraft(cache.clarificationDraft);
+      setTopicBindings(cache.topicBindings ?? []);
     },
     [denyReview, fixedId, project.project_id, subView, syncDraftBuffers],
   );
@@ -501,7 +505,7 @@ function ProposalReviewPanel({
     setDetail(res.data);
     syncDraftBuffers(res.data);
     setActionNotice(`已保存 rev ${res.data.current_revision}（未执行任何 Git 写入）。`);
-    await loadQueue(res.data.proposal_id);
+    await loadQueue();
   };
 
   const handleDecide = async (action: 'approve' | 'reject') => {
@@ -550,7 +554,7 @@ function ProposalReviewPanel({
           : `已批准修订 ${res.data.current_revision}，待提交至 Git。`
         : `已在 rev ${res.data.current_revision} 记录驳回并保留全部证据与差异。`,
     );
-    await loadQueue(res.data.proposal_id);
+    await loadQueue();
   };
 
   const handleCommitApproved = async () => {
@@ -577,7 +581,7 @@ function ProposalReviewPanel({
       if (latest.ok && latest.data) {
         setDetail(latest.data);
       }
-      await loadQueue(detail.proposal_id);
+      await loadQueue();
       return;
     }
     const latest = await getDistillationItem(project.project_id, detail.proposal_id,signal);
@@ -591,7 +595,7 @@ function ProposalReviewPanel({
         ? `命中幂等提交记录：Git commit ${res.data.commit_sha ?? ''}`
         : `已原子提交至 Git (${res.data.commit_sha ?? ''})。${res.data.build_job_id ? '已登记构建任务 '+res.data.build_job_id : '构建状态待核对。'}`,
     );
-    await loadQueue(detail.proposal_id);
+    await loadQueue();
   };
 
   const handleReconcileCommit = async () => {
@@ -626,7 +630,7 @@ function ProposalReviewPanel({
     setActionNotice(
       `已完成 Git 核验补记 (${res.data.commit_sha ?? ''})，等待构建发布。`,
     );
-    await loadQueue(detail.proposal_id);
+    await loadQueue();
   };
 
   const handleReopen = async () => {
@@ -655,7 +659,7 @@ function ProposalReviewPanel({
     syncDraftBuffers(res.data);
     setReviewComment('');
     setActionNotice(`已重开为 rev ${res.data.current_revision}（保留历史审校结论）。`);
-    await loadQueue(res.data.proposal_id);
+    await loadQueue();
   };
 
   const handleCreateProposal = async () => {
@@ -710,7 +714,7 @@ function ProposalReviewPanel({
     setMobileShowDetail(true);
     setActiveTab('overview');
     setActionNotice(`已登记审校提案 ${res.data.proposal_id}。`);
-    await loadQueue(res.data.proposal_id);
+    await loadQueue();
   };
 
   const fileDirty=!!detail && detail.files.some(f=>{
@@ -723,10 +727,10 @@ function ProposalReviewPanel({
   useEffect(()=>{
     if(!detail || detail.proposal_id!==selectedId || older) return;
     if(dirty || reviewComment) drafts.set(detail.proposal_id,{detail,editedYamls,formBuffers,conflictsDraft,pendingDraft,
-      rationaleDraft,summaryNote,clarificationDraft,reviewComment,editMode});
+      rationaleDraft,summaryNote,clarificationDraft,reviewComment,editMode,topicBindings});
     else drafts.delete(detail.proposal_id);
   },[detail,selectedId,older,dirty,drafts,editedYamls,formBuffers,conflictsDraft,pendingDraft,
-    rationaleDraft,summaryNote,clarificationDraft,reviewComment,editMode]);
+    rationaleDraft,summaryNote,clarificationDraft,reviewComment,editMode,topicBindings]);
   useUnsavedChanges(dirty || !!reviewComment || [...drafts.keys()].some(id => id !== selectedId));
   const assetsRequired=detail ? missingApprovalPermission(detail,!!canAlign) : '';
   const scopedDetail = detail?.project_id === project.project_id ? detail : null;
@@ -743,6 +747,7 @@ function ProposalReviewPanel({
   function filterStatus(status: string) {
     setPage(1);
     setStatusFilter(status);
+    setSelection(null);
     setMobileShowDetail(false);
   }
   const header = (
@@ -750,7 +755,7 @@ function ProposalReviewPanel({
       badge={pendingCount > 0 && <StatusBadge tone="amber">{total > items.length ? '本页 ' : ''}{pendingCount} 条待审校</StatusBadge>}
       actions={<>
           <button type="button" data-testid="btn-refresh-distill-queue"
-            onClick={() => void loadQueue(selectedId)} className="wb-btn wb-btn-border">
+            onClick={() => void loadQueue()} className="wb-btn wb-btn-border">
             <RefreshCw size={16} />
             <span>刷新</span>
           </button>
@@ -758,7 +763,7 @@ function ProposalReviewPanel({
             type="button"
             disabled={project.status!=='active' || (!canAlign && project.type==='knowledge_only')}
             data-testid="btn-open-new-proposal"
-            onClick={() => setCreateOpen(true)}
+            onClick={() => { setActionError(null); setCreateOpen(true); }}
             className="wb-btn wb-btn-primary disabled:opacity-50"
           >
             <Plus className="h-3.5 w-3.5" />
@@ -767,7 +772,7 @@ function ProposalReviewPanel({
       </>} />
   );
   const workspace = <>
-      {!fixedId && (
+      {!fixedId && showFilters && (
       <div className="flex flex-wrap items-center gap-3 text-[13px]">
         <label className="flex items-center gap-1.5">
           <span className="text-[var(--muted)]">渠道</span>
@@ -815,110 +820,104 @@ function ProposalReviewPanel({
         <RequestStateView
           state={
             listError.kind === 'error'
-              ? { ...listError, onRetry: () => void loadQueue(selectedId) }
+              ? { ...listError, onRetry: () => void loadQueue() }
               : listError
           }
         />
       ) : (
-        <div className={`grid min-w-0 grid-cols-1 gap-6 [overflow-wrap:anywhere] ${fixedId ? '' : 'min-[721px]:grid-cols-[minmax(290px,34%)_minmax(0,1fr)]'}`}>
-          {!fixedId && <div
-            className={`min-w-0 space-y-2 min-[721px]:border-r min-[721px]:border-[var(--line)] min-[721px]:pr-4 ${mobileShowDetail ? 'max-[720px]:hidden' : ''}`}
+        <div className="min-w-0 [overflow-wrap:anywhere]">
+          {!fixedId && !selectedId && <div
+            className="min-w-0 space-y-2"
             data-testid="distill-queue-list"
           >
-            <div className="flex flex-wrap items-center gap-2 text-xs">
+            {(total > 20 || page > 1) && <div className="flex flex-wrap items-center gap-2 text-xs">
               <button className={field} disabled={listLoading || page===1} onClick={()=>setPage(page-1)}>上一页</button>
               第 {page} 页 · 共 {total} 项
               <button className={field} disabled={listLoading || page*20>=total} onClick={()=>setPage(page+1)}>下一页</button>
-            </div>
+            </div>}
             {listLoading ? (
               <div className="rounded-xl border border-[var(--line)] bg-[var(--paper)] p-4 text-[13px] text-[var(--muted)]">
                 正在加载审校队列…
               </div>
             ) : items.length === 0 ? (
-              <div
-                data-testid="distill-queue-empty"
-                className="rounded-xl border border-dashed border-[var(--line)] bg-[var(--paper)] p-4 text-[13px] text-[var(--muted)]"
-              >
-                当前筛选条件下暂无审校记录。可在 Zone C 保存草案或点击“新建审校提案”。
+              <div data-testid="distill-queue-empty">
+                <EmptyState icon={<Files size={24} />} title="当前筛选条件下暂无审校记录。" description="可在 Zone C 保存草案或点击“新建审校提案”。" />
               </div>
             ) : (
-              items.map((item) => {
-                const active = item.proposal_id === selectedId;
-                const blockers = item.blocking_count ?? item.unresolved_ambiguities_count ?? 0;
-                return (
-                  <button
-                    key={item.proposal_id}
-                    ref={active?rowButton:null}
-                    type="button"
-                    data-testid={`distill-item-${item.proposal_id}`}
-                    onClick={() => {
-                      setSelection({ projectId: project.project_id, proposalId: item.proposal_id });
-                      setMobileShowDetail(true);
-                    }}
-                    aria-pressed={active}
-                    className="w-full rounded-lg p-3 text-left transition-colors hover:bg-[var(--tint2)] aria-pressed:bg-[var(--tint)] aria-pressed:shadow-[inset_3px_0_var(--accent)]"
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <span className="rounded-lg bg-[var(--tint2)] p-2 text-[var(--accent)]"><Files size={17} /></span>
-                      <span className="min-w-0 flex-1 pt-1 text-sm font-bold text-[var(--ink)]">
-                        {item.title}
+              <div className="divide-y divide-[var(--line)] border-t border-[var(--line)]">
+                {items.map((item) => {
+                  const blockers = item.blocking_count ?? item.unresolved_ambiguities_count;
+                  return (
+                    <button
+                      key={item.proposal_id}
+                      ref={returning.current === item.proposal_id ? rowButton : null}
+                      type="button"
+                      data-testid={`distill-item-${item.proposal_id}`}
+                      onClick={() => {
+                        setSelection({ projectId: project.project_id, proposalId: item.proposal_id });
+                        setMobileShowDetail(true);
+                      }}
+                      className="flex w-full items-start gap-3 px-1 py-4 text-left transition-colors hover:bg-[var(--tint2)]"
+                    >
+                      <span className="mt-0.5 shrink-0 rounded-lg bg-[var(--tint2)] p-2 text-[var(--accent)]"><Files size={18} /></span>
+                      <span className="min-w-0 flex-1">
+                        <span className="block text-[15px] font-semibold leading-6 text-[var(--ink)]">{item.title}</span>
+                        <span className="mt-1 flex flex-wrap items-center gap-1.5 text-[13px] text-[var(--muted)]">
+                          <span>{SOURCE_LABELS[item.source] ?? '未知来源'}</span>
+                          <span>·</span>
+                          <span>{item.file_count == null ? '文件数未知' : `${item.file_count} 个文件`}</span>
+                          <span>·</span>
+                          <span data-testid={`distill-blocking-badge-${item.proposal_id}`}>
+                            {blockers == null ? '阻塞数未知' : `${blockers} 项阻塞`}
+                          </span>
+                          {selected.has(item.proposal_id) && <span>· 已选</span>}
+                          {item.commit_status && (
+                            <span
+                              data-testid={`distill-commit-badge-${item.proposal_id}`}
+                              className={`rounded px-1.5 py-0.5 font-mono ${
+                                item.commit_status === 'committed'
+                                  ? 'bg-emerald-500/15 text-emerald-800 dark:text-emerald-200'
+                                  : item.commit_status === 'conflict' ||
+                                      item.commit_status === 'needs_reconcile'
+                                    ? 'bg-red-500/15 text-red-800 dark:text-red-200'
+                                    : 'bg-[var(--tint)] text-[var(--accent)]'
+                              }`}
+                            >
+                              {item.commit_status === 'evidence_only' ? '仅证据' : item.commit_status}
+                            </span>
+                          )}
+                        </span>
                       </span>
-                      <span
-                        data-testid={`distill-status-${item.proposal_id}`}
-                        className="shrink-0"
-                      >
+                      <span data-testid={`distill-status-${item.proposal_id}`} className="mt-1 shrink-0">
                         <StatusBadge tone={item.status === 'pending_review' ? 'amber' : item.status === 'approved' ? 'green' : item.status === 'rejected' ? 'danger' : 'neutral'}>
                           {STATUS_LABELS[item.status] ?? item.status}
                         </StatusBadge>
                       </span>
-                    </div>
-                    <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs text-[var(--muted)]">
-                      <StatusBadge tone="neutral">{SOURCE_LABELS[item.source] ?? '未知来源'}</StatusBadge>
-                      <span className="font-mono">rev {item.current_revision}</span> ·
-                      <span>{item.file_count} 文件{selected.has(item.proposal_id) && " · 已选"}</span>
-                      {item.commit_status && (
-                        <span
-                          data-testid={`distill-commit-badge-${item.proposal_id}`}
-                          className={`rounded px-1.5 py-0.5 font-mono ${
-                            item.commit_status === 'committed'
-                              ? 'bg-emerald-500/15 text-emerald-800 dark:text-emerald-200'
-                              : item.commit_status === 'conflict' ||
-                                  item.commit_status === 'needs_reconcile'
-                                ? 'bg-red-500/15 text-red-800 dark:text-red-200'
-                                : 'bg-[var(--tint)] text-[var(--accent)]'
-                          }`}
-                        >
-                          {item.commit_status === 'evidence_only' ? '仅证据' : item.commit_status}
-                        </span>
-                      )}
-                      {blockers > 0 && (
-                        <span
-                          data-testid={`distill-blocking-badge-${item.proposal_id}`}
-                        >
-                          <StatusBadge tone="amber">{blockers} 项阻塞</StatusBadge>
-                        </span>
-                      )}
-                    </div>
-                  </button>
-                );
-              })
+                      <ChevronRight size={17} className="mt-1.5 shrink-0 text-[var(--muted)]" />
+                    </button>
+                  );
+                })}
+              </div>
             )}
           </div>}
 
-          <div
-            className={`min-w-0 ${fixedId || mobileShowDetail ? '' : 'max-[720px]:hidden'}`}
-            data-testid="distill-detail-panel"
-          >
-            {mobileShowDetail && (
+          {selectedId && <div className="min-w-0" data-testid="distill-detail-panel">
+            {!fixedId && (
               <button
                 type="button"
                 data-testid="btn-mobile-back-to-list"
                 ref={backButton}
-                onClick={() => {returning.current=true;setMobileShowDetail(false);}}
-                className="mb-2 inline-flex items-center gap-1.5 rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1 text-[12px] font-medium min-[721px]:hidden"
+                disabled={submitting}
+                onClick={() => {
+                  if (submitting) return;
+                  returning.current = selectedId;
+                  setSelection(null);
+                  setMobileShowDetail(false);
+                }}
+                className="mb-3 inline-flex items-center gap-1.5 text-[13px] font-medium text-[var(--accent)] enabled:hover:underline disabled:opacity-50"
               >
                 <ArrowLeft className="h-3.5 w-3.5" />
-                <span>返回列表</span>
+                <span>返回审校列表</span>
               </button>
             )}
 
@@ -963,11 +962,11 @@ function ProposalReviewPanel({
                 正在读取修订明细与冻结证据…
               </div>
             ) : !detail || detail.project_id !== project.project_id || !activeView ? (
-              <div className="rounded-xl border border-dashed border-[var(--line)] bg-[var(--paper)] p-5 text-[13px] text-[var(--muted)]">
-                {fixedId ? <button type="button" onClick={() => void loadDetail(fixedId)}>重新加载关联提案</button> : '请从左侧选择一条审校提案查看多文件 Manifest、证据与影响范围。'}
-              </div>
+              <button type="button" className="wb-btn wb-btn-border" onClick={() => void loadDetail(selectedId)}>
+                {fixedId ? '重新加载关联提案' : '重新加载提案'}
+              </button>
             ) : (
-              <div className="space-y-4 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-4">
+              <div className="space-y-4">
                 <div className="flex flex-wrap items-start justify-between gap-2 border-b border-[var(--line)] pb-3">
                   <div>
                     <h3 className="text-[21px] font-semibold">{detail.title}</h3>
@@ -1037,7 +1036,7 @@ function ProposalReviewPanel({
                       setDetail(row);
                       syncDraftBuffers(row);
                       setActionNotice('已保存待审修订 rev '+row.current_revision+'，请重新核对。');
-                      void loadQueue(row.proposal_id);
+                      void loadQueue();
                     }}/>}
                 {hasTopic && <>
                   <TopicReview key={[project.project_id,detail.proposal_id,activeView.evidence_sha256].join('/')}
@@ -1259,7 +1258,7 @@ function ProposalReviewPanel({
                 )}
               </div>
             )}
-          </div>
+          </div>}
         </div>
       )}
 
@@ -1268,7 +1267,11 @@ function ProposalReviewPanel({
     <section data-testid="distillation-review-panel" className="min-w-0 space-y-4">
       {fixedId ? workspace : <>
         {header}
-        <WorkbenchTabs label="提案状态" tabs={{ '': '全部提案', ...STATUS_LABELS }} active={statusFilter} disabled={submitting} select={filterStatus}>
+        <WorkbenchTabs label="提案状态" tabs={{ '': '全部提案', ...STATUS_LABELS }} active={statusFilter} disabled={submitting} select={filterStatus}
+          aside={<button type="button" aria-expanded={showFilters} onClick={() => setShowFilters(!showFilters)}
+            className={`wb-btn mb-2 shrink-0 ${filtersActive ? 'bg-[var(--tint)] text-[var(--accent)]' : 'wb-btn-border'}`}>
+            <SlidersHorizontal size={16} />筛选
+          </button>}>
           {workspace}
         </WorkbenchTabs>
       </>}
@@ -1280,6 +1283,7 @@ function ProposalReviewPanel({
         testId="modal-create-distill-proposal"
       >
         <div className="space-y-3 text-[12px]">
+          {actionError && <RequestStateView state={actionError} />}
           <div className="grid gap-2 sm:grid-cols-2">
             <label>
               <span className="text-[var(--muted)]">渠道</span>

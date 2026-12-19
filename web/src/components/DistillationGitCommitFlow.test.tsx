@@ -142,6 +142,7 @@ describe('DistillationGitCommitFlow (#36)', () => {
       delivery:{job_id:'retry_2',state:'failed',failure:'INDEX_FAILED',current_commit:'prior',current_release:'active_1'}};
     vi.stubGlobal('fetch', async (url:string)=>makeJsonResponse({code:'OK',data:url.endsWith('/items')||url.includes('/items?')?{items:[item]}:item}));
     render(<DistillationReviewPanel project={WAREHOUSE_PROJECT} subView="all" />);
+    await userEvent.click(await screen.findByTestId('distill-item-prop_git_1'));
     expect(await screen.findByText(/INDEX_FAILED/)).toBeVisible();
     expect(screen.getByText(/active_1/)).toBeVisible();
     expect(screen.getByText(/场景随所属本体发布/)).toBeVisible();
@@ -168,6 +169,7 @@ describe('DistillationGitCommitFlow (#36)', () => {
       return makeJsonResponse({code:'OK',data:url.endsWith('/items')||url.includes('/items?')?{items:[detail]}:detail});
     });
     render(<DistillationReviewPanel canAlign project={WAREHOUSE_PROJECT} subView="all" />);
+    await user.click(await screen.findByTestId('distill-item-prop_git_1'));
     await user.click(await screen.findByTestId('tab-review-files'));
     await user.type(screen.getByLabelText('关联文件路径'),path);
     await user.click(screen.getByText('加入现有文件'));
@@ -203,6 +205,7 @@ describe('DistillationGitCommitFlow (#36)', () => {
     });
     vi.stubGlobal('fetch', fetchMock);
     const view = render(<DistillationReviewPanel canAlign project={WAREHOUSE_PROJECT} subView="all" onUnauthorized={onUnauthorized} />);
+    await user.click(await screen.findByTestId('distill-item-prop_git_1'));
     await user.click(await screen.findByTestId('tab-review-files'));
     await user.type(screen.getByLabelText('关联文件路径'), path);
     await user.click(screen.getByText('加入现有文件'));
@@ -404,11 +407,13 @@ describe('DistillationGitCommitFlow (#36)', () => {
     vi.stubGlobal('fetch', fetchMock);
     const user = userEvent.setup();
     render(<DistillationReviewPanel canAlign project={WAREHOUSE_PROJECT} subView="all" />);
+    expect(await screen.findByTestId('distill-commit-badge-prop_git_1')).toHaveTextContent('queued');
+    await user.click(screen.getByTestId('distill-item-prop_git_1'));
 
     await waitFor(() => {
       expect(screen.getByTestId('commit-status-card')).toBeInTheDocument();
     });
-    expect(screen.getByTestId('distill-commit-badge-prop_git_1')).toHaveTextContent('queued');
+
 
     // Type local unsaved edit in Files tab before triggering a conflicting commit
     await user.click(screen.getByTestId('tab-review-files'));

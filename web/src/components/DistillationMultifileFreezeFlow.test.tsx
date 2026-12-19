@@ -397,6 +397,7 @@ describe('DistillationMultifileFreezeFlow (#77)', () => {
       <DistillationReviewPanel project={WAREHOUSE_PROJECT} subView="all" />,
     );
 
+    await user.click(await screen.findByTestId('distill-item-prop_air_multi'));
     // Overview tab initially rendered with 4 tabs & blocker summary
     await waitFor(() => {
       expect(screen.getByTestId('review-tab-panel-overview')).toBeInTheDocument();
@@ -464,12 +465,16 @@ describe('DistillationMultifileFreezeFlow (#77)', () => {
     });
 
     // Mobile back button resets detail drawer while preserving queue filter
+    await user.click(screen.getByRole('button', {name:'返回审校列表'}));
+    await user.click(screen.getByRole('button', {name:'筛选'}));
     await user.selectOptions(screen.getByTestId('select-distill-status-filter'), 'pending_review');
-    await user.click(screen.getByTestId('distill-item-prop_air_multi'));
+    await user.click(await screen.findByTestId('distill-item-prop_air_multi'));
     await waitFor(() => {
       expect(screen.getByTestId('btn-mobile-back-to-list')).toBeInTheDocument();
     });
     await user.click(screen.getByTestId('btn-mobile-back-to-list'));
+    expect(screen.getByTestId('distill-item-prop_air_multi')).toHaveFocus();
+    expect(screen.queryByTestId('distill-detail-panel')).toBeNull();
     expect(
       (screen.getByTestId('select-distill-status-filter') as HTMLSelectElement).value,
     ).toBe('pending_review');
@@ -516,6 +521,7 @@ describe('JOIN review permissions', () => {
     }));
     const user = userEvent.setup();
     render(<DistillationReviewPanel project={WAREHOUSE_PROJECT} subView="all" onUnauthorized={onUnauthorized} />);
+    await user.click(await screen.findByTestId('distill-item-prop_air_multi'));
     await user.click(await screen.findByText('撤销关联证明'));
     await user.type(screen.getByLabelText('撤销原因'), '重复键');
     await user.click(screen.getByText('确认撤销此证明'));

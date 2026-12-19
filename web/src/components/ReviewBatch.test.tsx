@@ -16,17 +16,22 @@ function proposal(id:string,source='manual',rev=1){
 function reply(data:unknown,status=200){
   return new Response(JSON.stringify({code:status===200?'OK':'ERROR',data,message:'test',request_id:'r'}),{status});
 }
-function start(handler:(path:string,body:unknown)=>Response|Promise<Response>,channel='review',props={}){
+async function start(handler:(path:string,body:unknown)=>Response|Promise<Response>,channel='review',props={}){
   vi.stubGlobal('fetch',vi.fn(async(path:string,init?:RequestInit)=>handler(path.startsWith(root)?path.slice(root.length):path,init?.body?JSON.parse(String(init.body)):null)));
   const view=(subView:string)=><DistillationReviewPanel project={project} subView={subView} canRetryFeedback {...props}/>;
   const app=render(view(channel));
-  return {user:userEvent.setup(),visit:(subView:string)=>app.rerender(view(subView))};
+  const user=userEvent.setup();
+  if(channel!=='gaps' && !(channel==='alignment' && 'canAlign' in props && props.canAlign)){
+    const [first]=await screen.findAllByTestId(/^distill-item-/);
+    await user.click(first);
+  }
+  return {user,visit:(subView:string)=>app.rerender(view(subView))};
 }
 afterEach(()=>{vi.unstubAllGlobals();});
 
 it.each(['correction','gaps','conversation','coldstart','b_zone_alignment','migration'])('从 %s 的审校稿按修订读取预算、分流与续扫进度',async source=>{
   const row=proposal('linked',source,2);
-  const {user}=start(path=>{
+  const {user}=await start(path=>{
     if(path.startsWith('items?')) return reply({items:[row],total:1});
     if(path==='items/linked') return reply(row);
     if(path==='synthesis-reviews/linked?expected_revision=2&page=1') return reply({version:2,page:1,total:1,total_pages:1,
@@ -47,7 +52,7 @@ it('只变更证据时沿用原提交，排队不等于已生效',async()=>{
   const row={...proposal('evidence'),status:'approved',commit_status:'evidence_only',
     impact_summary:{evidence_only:true,evidence_changes:[{entity_ref:'metric:gmv',previous_revision:1,removed:['旧依据'],added:['新依据']}]},
     delivery:{state:'queued',current_release:'旧发布',effective:false,job_id:'job'}};
-  const {user}=start(path=>reply(path.startsWith('items?')?{items:[row],total:1}:row));
+  const {user}=await start(path=>reply(path.startsWith('items?')?{items:[row],total:1}:row));
   expect(await screen.findByText(/交付进度 · 构建已排队/)).toBeVisible();
   expect(screen.getByText(/新增依据 · 新依据/)).toBeVisible();
   expect(screen.queryByTestId('btn-commit-approved-revision')).toBeNull();
@@ -60,7 +65,7 @@ it('只变更证据时沿用原提交，排队不等于已生效',async()=>{
 
 it('手工修订有阻塞时禁止批准，单条和批量驳回都需要理由',async()=>{
   const row={...proposal('manual'),blocking_count:1};
-  const {user}=start(path=>reply(path.startsWith('items?')?{items:[row],total:1}:row));
+  const {user}=await start(path=>reply(path.startsWith('items?')?{items:[row],total:1}:row));
   await user.click(await screen.findByLabelText('已审阅整份修订，加入批量'));
   expect(screen.getByTestId('btn-distill-approve')).toBeDisabled();
   expect(screen.getByTestId('btn-distill-reject')).toBeDisabled();
@@ -71,7 +76,7 @@ it('手工修订有阻塞时禁止批准，单条和批量驳回都需要理由'
 
 it('获批后只展示当前发布中对应提案及修订的证据',async()=>{
   const row={...proposal('linked','gaps',3),status:'approved'};
-  const {user}=start(path=>{
+  const {user}=await start(path=>{
     if(path.startsWith('items?')) return reply({items:[row],total:1});
     if(path==='items/linked') return reply(row);
     if(path==='/api/v1/knowledge/dw/zone-c/published') return reply({release_id:'release42',evidence_sha256:'digest',evidence_manifest:[
@@ -89,7 +94,7 @@ it('获批后只展示当前发布中对应提案及修订的证据',async()=>{
 
 it('batch approves reviewed snapshots across pages, retaining the conflicting revision and comment',async()=>{
   const writes:unknown[]=[];
-  const {user}=start((path,body)=>{
+  const {user}=await start((path,body)=>{
     if(path.startsWith('items?')) return reply({items:[proposal(path.includes('page=2')?'b':'a')],total:21});
     if(path==='batch-decision'){
       writes.push(body);
@@ -99,8 +104,9 @@ it('batch approves reviewed snapshots across pages, retaining the conflicting re
     return reply(proposal(path.slice(6)));
   });
   await user.click(await screen.findByLabelText('已审阅整份修订，加入批量'));
+  await user.click(screen.getByRole('button',{name:'返回审校列表'}));
   await user.click(screen.getByText('下一页'));
-  await screen.findByTestId('distill-item-b');
+  await user.click(await screen.findByTestId('distill-item-b'));
   await user.type(await screen.findByTestId('distill-review-comment'),'已核对字段');
   await user.click(screen.getByLabelText('已审阅整份修订，加入批量'));
   await user.click(screen.getByText('批量批准'));
@@ -119,13 +125,14 @@ it('batch approves reviewed snapshots across pages, retaining the conflicting re
 it('restores unsaved edits and filters across channel changes and blocks stale approval',async()=>{
   let rev=1;
   const paths:string[]=[];
-  const {user,visit}=start(path=>{
+  const {user,visit}=await start(path=>{
     paths.push(path);
     if(path.startsWith('items?')) return reply({items:[proposal('a')],total:1});
     if(path==='items/a') return reply(proposal('a','manual',rev));
     return reply({items:[],total:0});
   },'all',{canAlign:true});
   await screen.findByTestId('tab-review-files');
+  await user.click(screen.getByRole('button',{name:'筛选'}));
   await user.selectOptions(screen.getByLabelText('提案层级'),'ontology');
   await user.type(screen.getByLabelText('提案关键词'),'订单{Enter}');
   await user.click(screen.getByLabelText('已审阅整份修订，加入批量'));
@@ -151,7 +158,7 @@ it('restores unsaved edits and filters across channel changes and blocks stale a
 it('compares regeneration before adoption, never approves and can reset the initial draft',async()=>{
   const writes:unknown[]=[];
   let rev=1;
-  const {user}=start((path,body)=>{
+  const {user}=await start((path,body)=>{
     if(path.startsWith('items?')) return reply({items:[proposal('a','correction',rev)],total:1});
     if(path==='items/a') return reply(proposal('a','correction',rev));
     if(!body) return reply(null);
@@ -180,7 +187,7 @@ it('compares regeneration before adoption, never approves and can reset the init
 });
 it('resumes bounded alignment scans and opens both directions without replacing the queue',async()=>{
   const writes:unknown[]=[];
-  const {user}=start((path,body)=>{
+  const {user}=await start((path,body)=>{
     if(path==='alignment') return reply({processed:2,remaining:7,failed:1,items:[]});
     if(path==='alignment/scan'){
       writes.push(body);
@@ -211,14 +218,14 @@ it.each([
 ] as const)('shows delivery based on %s and the current release %s · %s · %s',async(state,current,label,effective)=>{
   const item={...proposal('a'),status:'approved',committed_sha:'new',commit_status:'committed',
     delivery:{current_commit:current,current_release:'rel',effective,state,build_commit:'new',job_id:'j1'}};
-  start(path=>reply(path.startsWith('items?')?{items:[item],total:1}:item));
+  await start(path=>reply(path.startsWith('items?')?{items:[item],total:1}:item));
   expect(await screen.findByText('交付进度 · '+label)).toBeVisible();
   expect(screen.queryByText(/仅交付管理清单/)).toBeNull();
   expect(screen.queryByLabelText('已审阅整份修订，加入批量')).toBeNull();
 });
 it('opens a gap under the question and keeps the same draft through wide and compact views',async()=>{
   const gap={channel:'gaps',item_id:'g1',proposal_id:'a',question:'如何计算订单',status:'RESOLVED',trigger_count:2,elapsed_ms:0};
-  const {user,visit}=start(path=>{
+  const {user,visit}=await start(path=>{
     if(path==='items/a') return reply(proposal('a','gaps'));
     if(path==='gaps/items/g1') return reply(gap);
     return reply({items:[gap],total:1});
@@ -241,7 +248,7 @@ it('opens a gap under the question and keeps the same draft through wide and com
 it('仅审校权限不能批量批准纯证据修订，但能保留选择并填写驳回理由',async()=>{
   const item={...proposal('a'),impact_summary:{evidence_only:true}};
   const writes:unknown[]=[];
-  const {user}=start((path,body)=>{
+  const {user}=await start((path,body)=>{
     if(body) writes.push(body);
     return reply(path.startsWith('items?')?{items:[item],total:1}:item);
   },'all',{canAlign:false,canRetryFeedback:false});
@@ -257,7 +264,7 @@ it('仅审校权限不能批量批准纯证据修订，但能保留选择并填�
 it('limits automated alignment approval and scans to assets managers',async()=>{
   const item={...proposal('a','b_zone_alignment'),alignment_generated:true};
   const paths:string[]=[];
-  const {user}=start(path=>{
+  const {user}=await start(path=>{
     paths.push(path);
     return reply(path.startsWith('items?')?{items:[item],total:1}:item);
   },'alignment');
@@ -269,7 +276,7 @@ it('limits automated alignment approval and scans to assets managers',async()=>{
 });
 it('keeps local YAML and feedback when regeneration fails and disables acceptance while dirty',async()=>{
   const item=proposal('a','conversation');
-  const {user}=start((path,body)=>{
+  const {user}=await start((path,body)=>{
     if(path==='items/a/re-reason')return reply(body?{revision:1,status:'failed',error_code:'TIMEOUT'}:null);
     return reply(path.startsWith('items?')?{items:[item],total:1}:item);
   });
@@ -284,27 +291,28 @@ it('keeps local YAML and feedback when regeneration fails and disables acceptanc
 it('returns focus to the same row and ignores a late decision for a previous proposal',async()=>{
   let finish!:(r:Response)=>void;
   const wait=new Promise<Response>(resolve=>{finish=resolve;});
-  const {user}=start(path=>{
+  const {user}=await start(path=>{
     if(path.startsWith('items?')) return reply({items:[proposal('a'),proposal('b')],total:2});
     if(path.endsWith('decide')) return wait;
     return reply(proposal(path.slice(6)));
   });
   await user.click(await screen.findByTestId('btn-distill-approve'));
-  const trigger=screen.getByTestId('distill-item-b');
-  await user.click(trigger);
+  await user.click(screen.getByRole('button',{name:'返回审校列表'}));
+  const trigger=()=>screen.getByTestId('distill-item-b');
+  await user.click(trigger());
   await screen.findByRole('heading',{name:'定义 b'});
   await user.click(screen.getByTestId('btn-mobile-back-to-list'));
-  expect(trigger).toHaveFocus();
+  expect(trigger()).toHaveFocus();
   finish(reply({...proposal('a'),status:'approved'}));
-  await user.click(trigger);
-  expect(screen.getByRole('heading',{name:'定义 b'})).toBeVisible();
+  await user.click(trigger());
+  expect(await screen.findByRole('heading',{name:'定义 b'})).toBeVisible();
   expect(screen.getByTestId('detail-status')).toHaveTextContent('pending_review');
 });
 
 it('prevents approval when a required check is unresolved but allows a reasoned batch rejection',async()=>{
   const writes:unknown[]=[];
   const item={...proposal('a'),pending_items:[{item_id:'verify',required:true,status:'UNRESOLVED'}]};
-  const {user}=start((path,body)=>{
+  const {user}=await start((path,body)=>{
     if(path.startsWith('items?'))return reply({items:[item],total:1});
     if(path==='batch-decision'){
       writes.push(body);
@@ -323,7 +331,7 @@ it('prevents approval when a required check is unresolved but allows a reasoned 
 it('approves eligible rows without sending or clearing blocked selections',async()=>{
   const writes:unknown[]=[];
   const rows=[proposal('a'),{...proposal('b'),blocking_count:1}];
-  const {user}=start((path,body)=>{
+  const {user}=await start((path,body)=>{
     if(path.startsWith('items?')) return reply({items:rows,total:2});
     if(path==='batch-decision'){
       writes.push(body);
@@ -332,6 +340,7 @@ it('approves eligible rows without sending or clearing blocked selections',async
     return reply(rows.find(row=>path==='items/'+row.proposal_id));
   });
   await user.click(await screen.findByLabelText('已审阅整份修订，加入批量'));
+  await user.click(screen.getByRole('button',{name:'返回审校列表'}));
   await user.click(screen.getByTestId('distill-item-b'));
   await screen.findByRole('heading',{name:'定义 b'});
   await user.click(screen.getByLabelText('已审阅整份修订，加入批量'));
@@ -349,7 +358,7 @@ it('approves eligible rows without sending or clearing blocked selections',async
 it('saves edited YAML and evidence together when saving from evidence',async()=>{
   const writes:unknown[]=[];
   const item=proposal('a');
-  const {user}=start((path,body)=>{
+  const {user}=await start((path,body)=>{
     if(path.startsWith('items?'))return reply({items:[item],total:1});
     if(path.endsWith('/draft')){
       writes.push(body);
@@ -369,7 +378,7 @@ it('saves edited YAML and evidence together when saving from evidence',async()=>
 });
 it('requires a nonblank alignment reason for individual and batch rejection',async()=>{
   const item=proposal('a','b_zone_alignment');
-  const {user}=start(path=>reply(path.startsWith('items?')?{items:[item],total:1}:item));
+  const {user}=await start(path=>reply(path.startsWith('items?')?{items:[item],total:1}:item));
   await user.click(await screen.findByLabelText('已审阅整份修订，加入批量'));
   const comment=screen.getByTestId('distill-review-comment');
   await user.type(comment,'   ');
@@ -387,7 +396,7 @@ it('reads the frozen file in both modes for a historical revision with the same 
       files:[{...item.files[0],structured_doc:{version:'0.3.0.dev0',name:'a',ontology:[{concept:'Order',type:'ValueType',extends:['String'],description:'订单',annotations:{semantica:{schema_version:1,ref:'concept:air__order',display_name:'名称'+rev}}}]}}]};
   }
   const current={...revision(2),revisions:[revision(1),revision(2)]};
-  const {user}=start(path=>{
+  const {user}=await start(path=>{
     if(path.startsWith('items?')) return reply({items:[current],total:1});
     if(path.endsWith('/revisions/1')) return reply(revision(1));
     const {revision_id,revision:rev,...detail}=current;
@@ -411,7 +420,7 @@ it.each(['correction','conversation','coldstart','gaps','b_zone_alignment'])('�
   const item={...proposal('a',source,3),pending_items:[{item_id:'pending',description:'确认范围',status:'UNRESOLVED'}],
     conflicts:[{conflict_id:'c',status:'open',side_a:{source_ref:'a',claim:'包含'},side_b:{source_ref:'b',claim:'排除'}}]};
   const writes:unknown[]=[];
-  const {user}=start((path,body)=>{
+  const {user}=await start((path,body)=>{
     if(path.startsWith('items?')) return reply({items:[item],total:1});
     if(path==='items/a') return reply(item);
     if(path==='synthesis-tasks/preview'){
@@ -436,7 +445,7 @@ it.each(['correction','conversation','coldstart','gaps','b_zone_alignment'])('�
 });
 it('跨篇依据未完成时，单条和批量批准均不可用',async()=>{
   const item={...proposal('a','migration'),synthesis_blocked:true};
-  const {user}=start(path=>reply(path.startsWith('items?')?{items:[item],total:1}:item));
+  const {user}=await start(path=>reply(path.startsWith('items?')?{items:[item],total:1}:item));
   await user.click(await screen.findByLabelText('已审阅整份修订，加入批量'));
   expect(screen.getByTestId('btn-distill-approve')).toBeDisabled();
   expect(screen.getByText('批量批准')).toBeDisabled();

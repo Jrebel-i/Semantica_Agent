@@ -52,10 +52,10 @@ function statusLabel(status: string): string {
   return STATUS_FILTERS.find((s) => s.id === status)?.label ?? status;
 }
 
-function collectMatchingFolderPaths(nodes: ZoneAFolderNode[]): Record<string, boolean> {
+function collectFolderPaths(nodes: ZoneAFolderNode[], matchingOnly: boolean): Record<string, boolean> {
   const expanded: Record<string, boolean> = {};
   const walk = (node: ZoneAFolderNode) => {
-    if (node.matching_count > 0) {
+    if (!matchingOnly || node.matching_count > 0) {
       expanded[node.path] = true;
     }
     for (const child of node.children ?? []) {
@@ -135,6 +135,13 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
   const migrationAllowed = canMigrate && project.status === 'active';
   const migrationVisible = migrationAllowed && documentTab === 'migration';
   const dirtyModels = useRef(false);
+  const documentsPanel = useRef<HTMLDivElement>(null);
+  function selectDocumentTab(next: string) {
+    if (next !== documentTab && dirtyModels.current && !window.confirm('平台模型修改尚未保存，确认放弃修改并关闭？')) return false;
+    setDocumentTab(next);
+    if (next === 'library') documentsPanel.current?.querySelector<HTMLElement>('[role="tab"]')?.focus();
+    return true;
+  }
   const pendingKeys = useRef(new Map<string, string>());
   const migrationProps = { platformAdmin, documentPaths, projectId, documents: selectedDocIds,
     folder: selectedFolder, onAccessLost: revoke, onUnauthorized, pendingKeys: pendingKeys.current };
@@ -210,7 +217,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
           setActiveDocId(current => current ?? firstId);
         }
         if (searchInput.trim()) {
-          const hitExpanded = collectMatchingFolderPaths(res.data.folders);
+          const hitExpanded = collectFolderPaths(res.data.folders, true);
           setExpandedFolders((prev) => ({ ...prev, ...hitExpanded }));
         }
         return;
@@ -661,7 +668,6 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
     <PageHeader title="业务文档" subtitle={`${project.name} · 原文、版本与迁移记录`} actions={
         !migrationVisible && (
         <div className="flex flex-wrap items-center gap-2">
-          {migrationAllowed && <KnowledgeMigration {...migrationProps} />}
           <button
             type="button"
             disabled={isArchived}
@@ -704,8 +710,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
           className={`min-w-0 space-y-4 min-[721px]:border-r min-[721px]:border-[var(--line)] min-[721px]:pr-5 ${mobileReading ? 'max-[720px]:hidden' : ''}`}
           data-testid="zone-a-index-pane"
         >
-          {/* Search & 5-state Filters */}
-          <div className="space-y-3 border-b border-[var(--line)] pb-4">
+          <div className="space-y-2">
             <div className="relative">
               <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-[var(--muted)]" />
               <input
@@ -722,36 +727,32 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
             </div>
 
             {searchInput && <button type="button" className="text-xs underline" onClick={()=>{handleSearchChange('');searchField.current?.focus();}}>清空搜索</button>}
-            <div className="flex flex-wrap gap-1">
-              {STATUS_FILTERS.map((st) => {
-                const active = statusFilter === st.id;
-                return (
-                  <button
-                    key={st.id}
-                    type="button"
-                    data-testid={`zone-a-filter-${st.id}`}
-                    onClick={() => {
-                      setStatusFilter(st.id);
-                      setPage(1);
-                    }}
-                    className={`rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${
-                      active
-                        ? 'bg-[var(--tint)] text-[var(--accent)]'
-                        : 'bg-[var(--rail)] text-[var(--muted)] hover:text-[var(--ink)]'
-                    }`}
-                  >
-                    {st.label}
-                  </button>
-                );
-              })}
-            </div>
+            <select
+              aria-label="核验与迁移状态"
+              data-testid="zone-a-status-filter"
+              value={statusFilter}
+              onChange={(e) => {
+                setStatusFilter(e.target.value);
+                setPage(1);
+              }}
+              className="w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-2 text-[13px]"
+            >
+              {STATUS_FILTERS.map((st) => <option key={st.id} value={st.id}>{st.id === 'ALL' ? '全部核验与迁移状态' : st.label}</option>)}
+            </select>
           </div>
 
           {/* Multi-level Folder Tree */}
-          <div
-            data-testid="zone-a-folder-tree"
-            className="border-b border-[var(--line)] pb-3"
-          >
+          <div data-testid="zone-a-folder-tree">
+            <div className="mb-2 flex items-center justify-between px-1 text-[12px] text-[var(--muted)]">
+              <span>文档 · {treeData?.total ?? treeData?.status_counts.all ?? '…'}</span>
+              {treeData && treeData.folders.length > 0 && (
+                <button
+                  type="button"
+                  className="hover:text-[var(--accent)]"
+                  onClick={() => setExpandedFolders(collectFolderPaths(treeData.folders, false))}
+                >展开全部</button>
+              )}
+            </div>
             <button
               type="button"
               data-testid="select-folder-root"
@@ -771,13 +772,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
               </span>
             </button>
 
-            {treeData && treeData.folders.length > 0 ? (
-              renderFolderTree(treeData.folders)
-            ) : (
-              <div className="px-2 py-2 text-[12px] text-[var(--muted)]">
-                暂无子目录，点击「新建目录」或上传文档时指定目录。
-              </div>
-            )}
+            {treeData && renderFolderTree(treeData.folders)}
           </div>
 
           {/* Paginated Document List */}
@@ -815,13 +810,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
                 }}
               />
             ) : items.length === 0 ? (
-              <RequestStateView
-                state={{
-                  kind: 'empty',
-                  title: '暂无匹配文档',
-                  description: '当前筛选条件下没有文档，可更换目录或上传新文档。',
-                }}
-              />
+              <p className="px-2 py-3 text-[13px] text-[var(--muted)]">暂无匹配文档</p>
             ) : (
               <div className="divide-y divide-[var(--line)]">
                 {items.map((item) => {
@@ -1035,7 +1024,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
                   <h3 className="font-semibold">单篇核验 · 仅处理此版本</h3>
                   <ModelPolicy/>
                   <ModelRecord generate={task?.generate_model} verify={task?.verify_model}/>
-                  {canMigrate && <p>如需补读其他文档，请勾选此篇后打开「知识迁移」进行跨篇合成。</p>}
+                  {migrationAllowed && <p>如需补读其他文档，请勾选此篇后打开「迁移任务」进行跨篇合成。</p>}
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex min-w-0 flex-wrap items-center gap-2 break-all font-mono text-[11px]">
                       <span data-testid="doc-detail-migration-status">
@@ -1403,15 +1392,21 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
       </div>
   );
   return (
-    <div data-testid="zone-a-documents-panel" className="min-w-0 space-y-4 [overflow-wrap:anywhere]">
+    <div ref={documentsPanel} data-testid="zone-a-documents-panel" className="min-w-0 space-y-4 [overflow-wrap:anywhere]">
       {toolbar}
       {migrationAllowed ? (
         <WorkbenchTabs label="业务文档" tabs={{ library: '文档库', migration: '迁移任务' }} active={documentTab}
-          select={next => {
-            if (next !== documentTab && dirtyModels.current && !window.confirm('平台模型修改尚未保存，确认放弃修改并关闭？')) return;
-            setDocumentTab(next);
-          }}>
-          {migrationVisible ? <KnowledgeMigration {...migrationProps} inline={{dirty: dirtyModels}} /> : library}
+          select={selectDocumentTab}>
+          {migrationVisible ? (
+            <div onKeyDown={event => {
+              if (event.key === 'Escape' && !event.defaultPrevented) {
+                event.preventDefault();
+                selectDocumentTab('library');
+              }
+            }}>
+              <KnowledgeMigration {...migrationProps} inline={{dirty: dirtyModels}} />
+            </div>
+          ) : library}
         </WorkbenchTabs>
       ) : library}
 

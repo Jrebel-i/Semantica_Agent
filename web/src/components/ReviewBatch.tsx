@@ -3,6 +3,7 @@ import {createContext,useCallback,useContext,useEffect,useRef,useState,type Reac
 import {apiRequest,type ApiRequestOptions} from '../lib/apiClient';
 import type {DistillationProposalDetail as Detail} from '../lib/distillationApi';
 import {detectBlockingGate,type ConflictRecord,type FormEditBuffer,type PendingItemRecord} from './DistillationReviewTabs';
+import type {Binding} from './KnowledgeTopics';
 import {AccessibleModal} from './AccessibleModal';
 
 export function missingApprovalPermission(detail:Detail, hasAssets:boolean){
@@ -20,6 +21,7 @@ export type Draft={
   detail:Detail;editedYamls:Record<string,string>;formBuffers:Record<string,FormEditBuffer>;
   conflictsDraft:ConflictRecord[];pendingDraft:PendingItemRecord[];rationaleDraft:string;
   clarificationDraft:Record<string,string>;summaryNote:string;reviewComment:string;editMode:'yaml'|'form';
+  topicBindings?:Binding[];
 };
 type Queue={page:number;search:string;layer:string;sourceFilter:string;statusFilter:string;id?:string};
 type State={

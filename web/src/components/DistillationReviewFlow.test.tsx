@@ -50,6 +50,10 @@ describe('DistillationReviewFlow', () => {
       return jsonResponse({code:'OK',message:'ok',request_id:'r',data:url.includes('items?')?{items:[detail],total:1}:detail});
     });
     render(<DistillationReviewPanel project={WAREHOUSE_PROJECT} subView="all" canAlign={false}/>);
+    const row = await screen.findByTestId('distill-item-manual');
+    expect(screen.queryByTestId('distill-detail-panel')).toBeNull();
+    expect(screen.queryByRole('button', {name:'下一页'})).toBeNull();
+    await user.click(row);
     const overview=await screen.findByTestId('tab-review-overview');
     const approve=screen.getByTestId('btn-distill-approve');
     if(evidenceOnly){
@@ -89,6 +93,8 @@ describe('DistillationReviewFlow', () => {
       return jsonResponse({code:'OK',message:'ok',request_id:'r',data:{items:[],total:40}});
     });
     render(<DistillationReviewPanel project={WAREHOUSE_PROJECT} subView="all" />);
+    expect(screen.queryByTestId('select-distill-status-filter')).toBeNull();
+    await user.click(screen.getByRole('button', {name:'筛选'}));
     const select = screen.getByTestId('select-distill-status-filter');
     await waitFor(() => expect(screen.getByRole('button', { name: '下一页' })).toBeEnabled());
     await user.click(screen.getByRole('button', { name: '下一页' }));
@@ -119,6 +125,7 @@ describe('DistillationReviewFlow', () => {
       return ok(url.includes('/items/flow')?detail:{items:[detail]});
     });
     render(<DistillationReviewPanel project={WAREHOUSE_PROJECT} subView={null} />);
+    await user.click(await screen.findByTestId('distill-item-flow'));
     expect(await screen.findByTestId('btn-distill-approve')).toBeDisabled();
     expect(screen.queryByText('替换本段依据')).toBeNull();
     expect(screen.queryByText('原文仅审校可见')).toBeNull();
@@ -290,6 +297,7 @@ describe('DistillationReviewFlow', () => {
 
       const user = userEvent.setup();
       render(<DistillationReviewPanel project={WAREHOUSE_PROJECT} subView="alignment" />);
+      await user.click(await screen.findByTestId('distill-item-prop_align_1'));
 
       await waitFor(() => {
         expect(screen.getByTestId('tab-review-impact')).toBeInTheDocument();
@@ -341,6 +349,73 @@ describe('DistillationReviewFlow', () => {
     },
     15000,
   );
+
+  it('disables returning to the list while a review submission is in flight', async () => {
+    const user = userEvent.setup();
+    let resolveApprove!: (res: Response) => void;
+    const pendingApprove = new Promise<Response>((resolve) => { resolveApprove = resolve; });
+    const baseDetail = {
+      proposal_id: 'prop_delay',
+      project_id: WAREHOUSE_PROJECT.project_id,
+      source: 'manual',
+      status: 'pending_review',
+      title: '延迟审批提案',
+      summary: '验证提交期间禁止返回列表',
+      current_revision: 1,
+      manifest_sha256: 'a'.repeat(64),
+      base_commits: { 'ontology/align.ontology.yaml': 'commit_1' },
+      file_count: 1,
+      file_paths: ['ontology/align.ontology.yaml'],
+      affected_metrics: [],
+      unresolved_ambiguities_count: 0,
+      created_by_user_id: 'usr_admin',
+      created_by_username: 'ops-admin',
+      created_at_utc: '2026-12-18T00:00:00Z',
+      updated_at_utc: '2026-12-18T00:00:00Z',
+      files: [{
+        file_path: 'ontology/align.ontology.yaml',
+        layer: 'ontology',
+        operation: 'update',
+        yaml_content: 'name: original',
+        structured_doc: ontology('订单金额'),
+      }],
+      revisions: [{ revision_no: 1, status: 'pending_review', created_at: '2026-12-18T00:00:00Z' }],
+      evidence_refs: [],
+      field_pairs: [],
+      conflicts: [],
+      pending_items: [],
+      ambiguities: [],
+      clarifications: {},
+      impact_summary: { evidence_only: false, direct_entities: [], impacted_metrics: [], impacted_mappings: [], impacted_scenarios: [] },
+    };
+    let status = 'pending_review';
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/items/prop_delay/decide') && init?.method === 'POST') return pendingApprove;
+      if (url.includes('/items/prop_delay')) {
+        return jsonResponse({ code: 'OK', message: 'ok', request_id: 'r', data: { ...baseDetail, status } });
+      }
+      return jsonResponse({
+        code: 'OK',
+        message: 'ok',
+        request_id: 'r',
+        data: { items: [{ proposal_id: 'prop_delay', project_id: WAREHOUSE_PROJECT.project_id, title: '延迟审批提案', source: 'manual', status, files_count: 1, blocking_count: 0 }], total: 1 },
+      });
+    }));
+
+    render(<DistillationReviewPanel project={WAREHOUSE_PROJECT} subView="all" canAlign />);
+    await user.click(await screen.findByTestId('distill-item-prop_delay'));
+    const backBtn = await screen.findByTestId('btn-mobile-back-to-list');
+    expect(backBtn).toBeEnabled();
+    await user.click(await screen.findByTestId('btn-distill-approve'));
+    expect(backBtn).toBeDisabled();
+    await user.click(backBtn);
+    expect(screen.getByTestId('distill-detail-panel')).toBeVisible();
+    status = 'approved';
+    resolveApprove(jsonResponse({ code: 'OK', message: 'ok', request_id: 'r', data: { ...baseDetail, status: 'approved' } }));
+    await waitFor(() => expect(screen.getByTestId('detail-status')).toHaveTextContent('approved'));
+    expect(backBtn).toBeEnabled();
+  });
 
   it.each([
     ['empty datasets', { datasets: [] }, '', '', false],

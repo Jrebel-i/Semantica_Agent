@@ -1,4 +1,4 @@
-import { Archive, Database, Plus, RefreshCw, RotateCcw, ShieldCheck } from 'lucide-react';
+import { Archive, Plus, RefreshCw, RotateCcw, ShieldCheck } from 'lucide-react';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useDraftDismissal } from './useDraftDismissal';
 import { RequestGenerationGuard } from '../lib/apiClient';
@@ -217,41 +217,32 @@ export function ProjectsPanel({
   return (
     <section data-testid="projects-panel" className="space-y-4 [overflow-wrap:anywhere]">
       {exit.confirmation}
-      <div className="flex flex-wrap items-center justify-between gap-3 py-2">
-        <div>
-          <h2 className="text-[16px] font-semibold">隔离项目空间管理</h2>
-          <p className="mt-1 text-[13px] text-[var(--muted)]">
-            按项目查看检索后端与初始化进度。纯知识项目禁用 DTB 与数仓能力。
-          </p>
-        </div>
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        <button
+          type="button"
+          onClick={() => void onRefresh()}
+          disabled={isLoading}
+          className="wb-btn wb-btn-border"
+        >
+          <RefreshCw className={`h-3.5 w-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+          <span>刷新列表</span>
+        </button>
 
-        <div className="flex flex-wrap items-center gap-2">
+        {canManageProjects && (
           <button
             type="button"
-            onClick={() => void onRefresh()}
-            disabled={isLoading}
-            className="inline-flex items-center gap-1.5 rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-2 text-[13px] font-medium hover:bg-[var(--hover)]"
+            disabled={!!actionBusyId}
+            data-testid="btn-open-create-project"
+            onClick={() => {
+              setFormError(null);
+              setModalOpen(true);
+            }}
+            className="wb-btn wb-btn-primary"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${isLoading ? 'animate-spin' : ''}`} />
-            <span>刷新列表</span>
+            <Plus className="h-4 w-4" />
+            <span>新建隔离项目</span>
           </button>
-
-          {canManageProjects && (
-            <button
-              type="button"
-              disabled={!!actionBusyId}
-              data-testid="btn-open-create-project"
-              onClick={() => {
-                setFormError(null);
-                setModalOpen(true);
-              }}
-              className="inline-flex items-center gap-1.5 rounded-[9px] bg-[var(--primary)] px-3.5 py-2 text-[13px] font-medium text-white hover:bg-[var(--primary-hover)]"
-            >
-              <Plus className="h-4 w-4" />
-              <span>新建隔离项目</span>
-            </button>
-          )}
-        </div>
+        )}
       </div>
 
       {actionBanner && (
@@ -306,24 +297,16 @@ export function ProjectsPanel({
               <article
                 key={proj.project_id}
                 data-testid={`project-card-${proj.project_id}`}
-                className="min-w-0 py-5"
+                className="min-w-0 py-4"
               >
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div className="min-w-0">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0 flex-[1_1_320px]">
                     <div className="flex flex-wrap items-center gap-2">
                       <h3 className="text-[15px] font-semibold">{proj.name}</h3>
-                      <span className="rounded-md border border-[var(--line)] bg-[var(--paper)] px-2 py-0.5 font-mono text-[12px]">
-                        {proj.project_id}
-                      </span>
-                      <span
-                        className={`rounded-full px-2.5 py-0.5 text-[12px] font-medium ${
-                          proj.type === 'warehouse'
-                            ? 'bg-[var(--tint)] text-[var(--accent)]'
-                            : 'bg-[var(--tint2)] text-[var(--ink)]'
-                        }`}
-                      >
+                      <code className="text-xs text-[var(--muted)]">{proj.project_id}</code>
+                      <StatusBadge tone={proj.type === 'warehouse' ? 'green' : 'neutral'}>
                         {TYPE_LABEL[proj.type]}
-                      </span>
+                      </StatusBadge>
                       <span data-testid={`project-status-${proj.project_id}`}>
                         <StatusBadge tone={proj.status === 'active' ? 'green' : proj.status === 'init_failed' ? 'danger'
                           : proj.status === 'archived' ? 'neutral' : 'amber'}>
@@ -331,9 +314,12 @@ export function ProjectsPanel({
                         </StatusBadge>
                       </span>
                     </div>
-                    {proj.description && (
-                      <p className="mt-1 text-[13px] text-[var(--muted)]">{proj.description}</p>
-                    )}
+                    <p className="mt-1 text-[13px] leading-6 text-[var(--muted)]">
+                      {proj.description && <>{proj.description} · </>}
+                      PostgreSQL · {pgStep ? STEP_LABEL[pgStep] : '开通状态未知'}
+                      {proj.type === 'warehouse' && <> · {proj.default_dialect ?? '方言未知'} · DTB {proj.dtb_pull_configured ? '已配置' : '未配置'}</>}
+                      {proj.status === 'init_failed' && <span className="text-[var(--danger)]"> · 请检查存储配置后按原 ID 续建</span>}
+                    </p>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
@@ -390,39 +376,6 @@ export function ProjectsPanel({
                     )}
                   </div>
                 </div>
-
-                <dl className="mt-3 grid gap-2 border-t border-[var(--line)] pt-3 text-[12px] sm:grid-cols-2 lg:grid-cols-4">
-                  <div className="sm:col-span-2">
-                    <dt className="text-[var(--muted)]">检索后端</dt>
-                    <dd className="mt-0.5 font-medium">
-                      PostgreSQL · {pgStep ? STEP_LABEL[pgStep] : '开通状态未知'}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt className="text-[var(--muted)]">数仓与 DTB 配置</dt>
-                    <dd className="mt-0.5 font-medium">
-                      {proj.type === 'warehouse' ? (
-                        <span className="inline-flex items-center gap-1">
-                          <Database className="h-3 w-3 text-[var(--accent)]" />
-                          <span>
-                            {proj.default_dialect ?? 'Doris'} · DTB{' '}
-                            {proj.dtb_pull_configured ? '已配置' : '未配置'}
-                          </span>
-                        </span>
-                      ) : (
-                        <span className="text-[var(--muted)]">无 DTB / 无数仓绑定</span>
-                      )}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt className="text-[var(--muted)]">初始化进度</dt>
-                    <dd className="mt-0.5 text-[var(--muted)]">
-                      {proj.status === 'init_failed'
-                        ? '请联系管理员检查存储配置后按原 ID 续建'
-                        : STATUS_LABEL[proj.status]}
-                    </dd>
-                  </div>
-                </dl>
               </article>
             );
           })}

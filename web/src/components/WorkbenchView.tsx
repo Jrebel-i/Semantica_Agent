@@ -123,8 +123,8 @@ function Panel(props: Props) {
     case 'knowledge':
       if (subView === 'documents' || !subView) return <ZoneADocumentsPanel {...shared} platformAdmin={isPlatformAdmin(session)} canMigrate={ask && canAccessView(session, 'distillation', projectId)} />;
       if (subView === 'warehouse') return <ZoneBWarehousePanel {...shared} canSample={ask && project.status === 'active'} />;
-      return <><ZoneCSemanticsPanel {...shared} initialSubView={subView} />
-        {project.status === 'active' && <StorageDetail {...shared} session={session} />}</>;
+      return <ZoneCSemanticsPanel {...shared} initialSubView={subView}
+        storageDetail={project.status === 'active' && <StorageDetail {...shared} session={session} />} />;
   }
 }
 

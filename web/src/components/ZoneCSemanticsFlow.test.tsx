@@ -569,6 +569,11 @@ it('groups full-repository hits, preserves a pending formula and previews promot
     });
   });
   render(panel());
+  const toggle = screen.getByRole('button', {name: '筛选条件'});
+  expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  expect(screen.queryByLabelText('搜索范围')).toBeNull();
+  await user.click(toggle);
+  expect(toggle).toHaveAttribute('aria-expanded', 'true');
   await user.selectOptions(screen.getByLabelText('搜索范围'), 'repository');
   await user.type(screen.getByLabelText('全库实体检索'), '利润率');
   await user.selectOptions(screen.getByLabelText('绑定状态'), 'pending_binding');
@@ -911,6 +916,7 @@ it('shows a retryable request ID without disclosing denied entity details', asyn
       : empty(),
   );
   render(panel());
+  await user.click(screen.getByLabelText('筛选条件'));
   await user.selectOptions(screen.getByLabelText('搜索范围'), 'repository');
   const error = await screen.findByRole('alert');
   expect(error).toHaveTextContent('entities-403');

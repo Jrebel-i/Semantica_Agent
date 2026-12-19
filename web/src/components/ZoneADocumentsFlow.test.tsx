@@ -476,6 +476,12 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
     expect(screen.getByRole('checkbox',{name:'勾选 air/rules/spec.md'})).toBeVisible();
     expect(screen.getByRole('checkbox',{name:'勾选 air/archive/spec.md'})).toBeVisible();
 
+    const status = screen.getByRole('combobox', {name:'核验与迁移状态'});
+    await user.selectOptions(status, 'pending');
+    expect(status).toHaveValue('pending');
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes('status=pending'))).toBe(true);
+    await user.selectOptions(status, 'ALL');
+
     // Initially child folders under `air` are collapsed; searching expands them, clearing collapses again!
     expect(screen.queryByTestId('select-folder-air/rules')).not.toBeInTheDocument();
     await user.type(screen.getByTestId('zone-a-search-input'), '归档');
@@ -487,8 +493,13 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
       expect(screen.queryByTestId('select-folder-air/archive')).not.toBeInTheDocument();
     });
 
-    // Search outside an empty directory, then restore it as the upload target.
+    // Verify both individual folder toggle and expand-all action.
     await user.click(screen.getByTestId('toggle-folder-air'));
+    expect(screen.getByTestId('select-folder-air/rules')).toBeVisible();
+    await user.click(screen.getByTestId('toggle-folder-air'));
+    expect(screen.queryByTestId('select-folder-air/rules')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', {name:'展开全部'}));
+    expect(screen.getByTestId('select-folder-air/rules')).toBeVisible();
     await user.click(screen.getByTestId('select-folder-air/empty'));
     await user.click(screen.getByTestId('btn-open-upload-docs'));
     expect(screen.getByTestId('input-upload-folder-path')).toHaveValue('air/empty');

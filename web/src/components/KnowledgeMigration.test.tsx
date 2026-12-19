@@ -13,6 +13,10 @@ function reply(data:unknown,status=200){
   return new Response(JSON.stringify({code:status===200?'OK':'STALE',message:'范围已变化',request_id:'test',data}),{status});
 }
 const button=(name:string)=>screen.getByRole('button',{name});
+async function openScope(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(screen.getByRole('tab',{name:'迁移任务'}));
+  await user.click(button('返回范围选择'));
+}
 
 it('shows tasks and model policy inline only with migration permission',async()=>{
   const user=userEvent.setup();
@@ -45,6 +49,7 @@ it('只有平台管理员可以保留凭据修改双模型，改后保留文档�
       writes.push(JSON.parse(String(init.body)));
       return reply({...config,version:5,default_distill_model:'new'});
     }
+    if(url.includes('synthesis-tasks?')) return reply(page);
     if(url.endsWith('/preview')) return reply({...preview,backend:'hidden-route'});
     if(url.endsWith('/synthesis-tasks')) return reply({task_id:'task1'});
     if(url.includes('tasks/task1?')) return reply({...page,items:[run],total:1});
@@ -52,12 +57,12 @@ it('只有平台管理员可以保留凭据修改双模型，改后保留文档�
   });
   const app=render(<ZoneADocumentsPanel project={project} canMigrate/>);
   await user.click(await screen.findByTestId('checkbox-doc-d'));
-  await user.click(button('知识迁移'));
+  await user.click(screen.getByRole('tab',{name:'迁移任务'}));
   expect(screen.getByText(/由平台统一配置/)).toBeVisible();
   expect(requests.some(url=>url.includes('platform-sk'))).toBe(false);
-  await user.keyboard('{Escape}');
+  await user.click(screen.getByRole('tab',{name:'文档库'}));
   app.rerender(<ZoneADocumentsPanel project={project} canMigrate platformAdmin/>);
-  await user.click(button('知识迁移'));
+  await openScope(user);
   await user.selectOptions(screen.getByLabelText('迁移范围'),'documents');
   expect(await screen.findByDisplayValue('old')).toBeVisible();
   await user.click(button('预览范围'));
@@ -68,7 +73,7 @@ it('只有平台管理员可以保留凭据修改双模型，改后保留文档�
   await user.click(button('保存平台模型'));
   expect(writes).toEqual([{expected_version:4,base_url:config.base_url,secret_action:'keep',default_distill_model:'new',default_verify_model:''}]);
   expect(screen.queryByText('开始迁移')).toBeNull();
-  expect(screen.getAllByText('目录/定义.md').some(node=>node.closest('[role="dialog"]'))).toBe(true);
+  expect(screen.getByRole('tabpanel',{name:'迁移任务'})).toHaveTextContent('目录/定义.md');
   await user.click(button('预览范围'));
   await user.click(button('开始迁移'));
   expect(await screen.findByText(/启动时配置.*未知.*实际调用.*未知/)).toBeVisible();
@@ -85,11 +90,14 @@ it('普通操作员遇到模型预算阻塞时只收到处理指引，不读取�
     return reply(page);
   });
   render(<ZoneADocumentsPanel project={project} canMigrate/>);
-  await user.click(button('知识迁移'));
+  await openScope(user);
   await user.click(button('预览范围'));
   expect(await screen.findByRole('alert')).toHaveTextContent(/预算.*联系平台管理员/);
   expect(document.body).not.toHaveTextContent(/private.invalid|internal-route/);
-  expect(requests.filter(url=>!url.includes('zone-a/tree'))).toEqual(['/api/v1/distillation/kb/synthesis-tasks/preview']);
+  expect(requests.filter(url=>!url.includes('zone-a/tree'))).toEqual([
+    '/api/v1/distillation/kb/synthesis-tasks?page=1&page_size=10',
+    '/api/v1/distillation/kb/synthesis-tasks/preview',
+  ]);
 });
 
 it('模型编辑中止旧预览，保存期间不能预览，迟到结果不能用于新配置',async()=>{
@@ -113,7 +121,7 @@ it('模型编辑中止旧预览，保存期间不能预览，迟到结果不能�
     return reply(url.endsWith('/preview')?{...preview,release_id:'fresh'}:page);
   });
   render(<ZoneADocumentsPanel project={project} platformAdmin canMigrate/>);
-  await user.click(button('知识迁移'));
+  await openScope(user);
   expect(button('预览范围')).toBeDisabled();
   await act(async()=>finishLoad(reply(config)));
   await user.click(button('预览范围'));
@@ -145,7 +153,7 @@ it('平台配置版本冲突保留输入，撤权移除模型与预览且不再�
     return reply(page);
   });
   const app=render(<ZoneADocumentsPanel project={project} platformAdmin canMigrate/>);
-  await user.click(button('知识迁移'));
+  await openScope(user);
   expect(await screen.findByText(/未配置推理模型/)).toBeVisible();
   expect(button('预览范围')).toBeDisabled();
   await user.type(screen.getByLabelText('推理模型'),'model-1');
@@ -164,6 +172,7 @@ it('平台配置版本冲突保留输入，撤权移除模型与预览且不再�
   app.rerender(<ZoneADocumentsPanel project={project} canMigrate/>);
   expect(screen.queryByLabelText('推理模型')).toBeNull();
   expect(screen.queryByText('开始迁移')).toBeNull();
+  await user.click(button('返回范围选择'));
   await user.click(button('预览范围'));
   expect(adminRequests).toBe(3);
 });
@@ -184,7 +193,7 @@ it('暂停后按最新动作取消，取消前须确认',async()=>{
     return reply({...page,version:3});
   });
   render(<ZoneADocumentsPanel project={project} canMigrate/>);
-  await user.click(button('知识迁移'));
+  await openScope(user);
   await user.click(button('预览范围'));
   await user.click(button('开始迁移'));
   await user.click(await screen.findByRole('button',{name:/合规订单/}));
@@ -210,7 +219,7 @@ it('不确定批次须明确核对后才能继续，操作以执行详情为准'
     return reply({...page,version:3});
   });
   render(<ZoneADocumentsPanel project={project} canMigrate/>);
-  await user.click(button('知识迁移'));
+  await openScope(user);
   await user.click(button('预览范围'));
   await user.click(button('开始迁移'));
   await user.click(await screen.findByRole('button',{name:/合规订单/}));
@@ -236,7 +245,7 @@ it('发起结果不确定时重试使用相同校验值和幂等标识',async()=
     return reply(page);
   });
   render(<ZoneADocumentsPanel project={project} canMigrate/>);
-  await user.click(button('知识迁移'));
+  await openScope(user);
   await user.click(button('预览范围'));
   await user.click(button('开始迁移'));
   expect(await screen.findByText(/发起结果未确认/)).toBeVisible();
@@ -245,12 +254,12 @@ it('发起结果不确定时重试使用相同校验值和幂等标识',async()=
   expect(writes[0]).toEqual(writes[1]);
 });
 
-it('从业务文档预览目标与取证范围，改变概念后不能提交旧预览，Esc 恢复焦点',async()=>{
+it('从业务文档预览目标与取证范围，改变概念后不能提交旧预览，Esc 返回文档库并恢复焦点',async()=>{
   const user=userEvent.setup();
   vi.stubGlobal('fetch',async(url:string)=>reply(url.endsWith('/preview')?preview:page));
   render(<ZoneADocumentsPanel project={project} canMigrate/>);
-  const trigger=button('知识迁移');
-  await user.click(trigger);
+  const trigger=screen.getByRole('tab',{name:'文档库'});
+  await openScope(user);
   await user.selectOptions(screen.getByLabelText('迁移范围'),'concept');
   await user.type(screen.getByLabelText('指定概念'),'合规订单');
   await user.click(button('预览范围'));
@@ -259,6 +268,7 @@ it('从业务文档预览目标与取证范围，改变概念后不能提交旧�
   await user.type(screen.getByLabelText('指定概念'),'数');
   expect(screen.queryByRole('button',{name:'开始迁移'})).toBeNull();
   await user.keyboard('{Escape}');
+  expect(trigger).toHaveAttribute('aria-selected','true');
   expect(trigger).toHaveFocus();
 });
 
@@ -280,7 +290,7 @@ it('从全量预览进入无提案的概念，续扫提交当前版本，并发�
     return reply({...page,version:3});
   });
   render(<ZoneADocumentsPanel project={project} canMigrate/>);
-  await user.click(button('知识迁移'));
+  await openScope(user);
   await user.click(button('预览范围'));
   await user.click(button('开始迁移'));
   await user.click(await screen.findByRole('button',{name:/合规订单/}));
@@ -314,8 +324,8 @@ it('逐条核实原文版本与行号才能排除，逐级返回后恢复焦点'
     return reply(page);
   });
   render(<ZoneADocumentsPanel project={project} canMigrate/>);
-  await user.click(button('知识迁移'));
-  await user.click(button('迁移任务'));
+  await user.click(screen.getByRole('tab',{name:'迁移任务'}));
+
   await user.click(await screen.findByRole('button',{name:/全量.*task1/}));
   await user.click(await screen.findByRole('button',{name:/合规订单/}));
   expect(screen.queryByLabelText('排除理由')).toBeNull();
@@ -353,8 +363,8 @@ it('过期任务只提供执行编号，明确确认后按最新发布版重分�
     return reply({...page,version:3});
   });
   render(<ZoneADocumentsPanel project={project} canMigrate/>);
-  await user.click(button('知识迁移'));
-  await user.click(button('迁移任务'));
+  await user.click(screen.getByRole('tab',{name:'迁移任务'}));
+
   await user.click(await screen.findByRole('button',{name:/全量.*task1/}));
   expect(await screen.findByText('当前无可用恢复操作')).toBeVisible();
   await user.click(button('用最新版重新分析'));
@@ -373,21 +383,22 @@ it('归档或无权时隐藏入口，撤权后不再展示已选范围',async()=
       reads++;
       return reply({version:2,base_url:'https://private.invalid',bound:true,default_distill_model:'old',default_verify_model:'',model_budgets:[{model:'old',input_limit:100}]});
     }
+    if(url.includes('synthesis-tasks?')) return reply(page);
     return url.endsWith('/preview')?reply(null,403):reply({...page,project_id:'kb',folders:[],status_counts:{all:1},items:[{doc_id:'private',filename:'范围.md'}]});
   });
   const app=render(<ZoneADocumentsPanel project={project}/>);
-  expect(screen.queryByText('知识迁移')).toBeNull();
+  expect(screen.queryByRole('tab',{name:'迁移任务'})).toBeNull();
   app.rerender(<ZoneADocumentsPanel project={{...project,status:'archived'}} canMigrate/>);
-  expect(screen.queryByText('知识迁移')).toBeNull();
+  expect(screen.queryByRole('tab',{name:'迁移任务'})).toBeNull();
   app.rerender(<ZoneADocumentsPanel project={project} canMigrate platformAdmin/>);
   await user.click(await screen.findByTestId('checkbox-doc-private'));
-  await user.click(button('知识迁移'));
+  await openScope(user);
   await waitFor(()=>expect(button('预览范围')).toBeEnabled());
   await user.click(button('预览范围'));
   expect(await screen.findByText(/文档访问权限已变化/)).toBeVisible();
   await user.keyboard('{Escape}');
   app.rerender(<ZoneADocumentsPanel project={project} canMigrate platformAdmin/>);
-  expect(screen.queryByText('知识迁移')).toBeNull();
+  expect(screen.queryByRole('tab',{name:'迁移任务'})).toBeNull();
   expect(screen.queryByText('范围.md')).toBeNull();
   expect(screen.queryByTestId('zone-a-selected-bar')).toBeNull();
   expect(reads).toBe(1);
@@ -406,12 +417,12 @@ it('切项目丢弃旧项目迟到的预览',async()=>{
     return reply(page);
   });
   const app=render(<ZoneADocumentsPanel project={project} canMigrate/>);
-  await user.click(button('知识迁移'));
+  await openScope(user);
   await user.click(button('预览范围'));
   app.rerender(<ZoneADocumentsPanel project={{...project,project_id:'new'}} canMigrate/>);
   expect(signal?.aborted).toBe(true);
   finish(reply(preview));
-  await user.click(button('知识迁移'));
+  await openScope(user);
   expect(screen.queryByText(/release-1/)).toBeNull();
 });
 
@@ -427,7 +438,7 @@ it('增量以已完成任务为基准，无变更不创建任务',async()=>{
     return reply(page);
   });
   render(<ZoneADocumentsPanel project={project} canMigrate/>);
-  await user.click(button('知识迁移'));
+  await openScope(user);
   await user.selectOptions(screen.getByLabelText('迁移范围'),'incremental');
   expect(button('预览范围')).toBeDisabled();
   await user.click(button('选择基准'));
@@ -449,6 +460,7 @@ it('按勾选文档或完整目录限定目标，切换范围不混用选择',as
       writes.push(JSON.parse(String(init.body)));
       return reply(preview);
     }
+    if(url.includes('synthesis-tasks?')) return reply(page);
     return reply({...page,project_id:'kb',status_counts:{all:1},total:1,total_pages:1,
       folders:[{name:'规则',path:'业务/规则',children:[],doc_count:1,matching_count:1}],
       items:[{doc_id:'doc1',filename:'订单.md',folder_path:'业务/规则',migration_status:'synced',latest_version_number:2}]});
@@ -456,7 +468,7 @@ it('按勾选文档或完整目录限定目标，切换范围不混用选择',as
   render(<ZoneADocumentsPanel project={project} canMigrate/>);
   await user.click(await screen.findByTestId('select-folder-业务/规则'));
   await user.click(await screen.findByTestId('checkbox-doc-doc1'));
-  await user.click(button('知识迁移'));
+  await openScope(user);
   for(const mode of ['documents','folder']){
     await user.selectOptions(screen.getByLabelText('迁移范围'),mode);
     await user.click(button('预览范围'));

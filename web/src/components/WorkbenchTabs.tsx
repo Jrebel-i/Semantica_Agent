@@ -1,13 +1,14 @@
 import {useId, type ReactNode} from 'react';
 
-export function WorkbenchTabs({label, tabs, active, select, disabled, testPrefix, children}: {
-  label:string; tabs:Record<string,string>; active:string; select:(id:string)=>void;
-  disabled?:boolean; testPrefix?:string; children:ReactNode;
+export function WorkbenchTabs({label, tabs, active, select, disabled, testPrefix, aside, children}: {
+  label:string; tabs:Record<string,string>; active:string; select:(id:string)=>boolean|void;
+  disabled?:boolean; testPrefix?:string; aside?:ReactNode; children:ReactNode;
 }) {
   const id=useId();
   const keys=Object.keys(tabs);
   return <>
-    <div role="tablist" aria-label={label} className="flex max-w-full gap-6 overflow-x-auto border-b border-[var(--line)] text-[14px]">
+    <div className="flex items-end justify-between gap-3 border-b border-[var(--line)]">
+      <div role="tablist" aria-label={label} className="flex max-w-full gap-6 overflow-x-auto text-[14px]">
       {keys.map((key,index)=><button key={key} type="button" role="tab" id={`${id}-${key}`}
         data-testid={testPrefix && testPrefix+key} aria-selected={key===active} aria-controls={id}
         tabIndex={key===active?0:-1} disabled={disabled} onClick={()=>select(key)}
@@ -17,9 +18,10 @@ export function WorkbenchTabs({label, tabs, active, select, disabled, testPrefix
           if(next===undefined) return;
           event.preventDefault();
           const target=keys[(next+keys.length)%keys.length];
-          document.getElementById(`${id}-${target}`)?.focus();
-          select(target);
+          if(select(target)!==false) document.getElementById(`${id}-${target}`)?.focus();
         }}>{tabs[key]}</button>)}
+      </div>
+      {aside}
     </div>
     <div id={id} role="tabpanel" tabIndex={0} aria-labelledby={`${id}-${active}`} className="min-w-0 space-y-4 [overflow-wrap:anywhere]">{children}</div>
   </>;

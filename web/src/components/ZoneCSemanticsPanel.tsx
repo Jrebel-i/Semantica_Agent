@@ -1,6 +1,6 @@
-import { ArrowLeft, BookOpen, ChevronRight, Ellipsis, FileCode2, FileText, Plus } from 'lucide-react';
+import { ArrowLeft, BookOpen, ChevronRight, Ellipsis, FileCode2, FileText, Plus, Search, SlidersHorizontal } from 'lucide-react';
 import { PageHeader } from './ui/PageHeader';
-import { useId, useLayoutEffect, useRef, useState } from 'react';
+import { type ReactNode, useId, useLayoutEffect, useRef, useState } from 'react';
 import { ScenarioEditor } from './ScenarioEditor';
 import { useSearchParams } from 'react-router-dom';
 import type { ProjectItem } from '../lib/projectsApi';
@@ -26,6 +26,7 @@ import { useSemanticCatalog } from './useSemanticCatalog';
 
 type Props = {
   project: ProjectItem;
+  storageDetail?: ReactNode;
   initialSubView?: string | null;
   onUnauthorized?: (info: { code: string; message: string; requestId: string | null }) => void;
 };
@@ -43,7 +44,7 @@ function scrollers(element: HTMLElement | null) {
   return nodes;
 }
 
-function ProjectSemantics({ project, initialSubView, onUnauthorized }: Props) {
+function ProjectSemantics({ storageDetail, project, initialSubView, onUnauthorized }: Props) {
   const projectId = project.project_id;
   const knowledgeOnly = project.type === 'knowledge_only';
   const archived = project.status === 'archived';
@@ -56,6 +57,7 @@ function ProjectSemantics({ project, initialSubView, onUnauthorized }: Props) {
   }));
   const [names, setNames] = useState<Record<string, string>>({});
   const [more, setMore] = useState(false);
+  const [filterOpen, setFilterOpen] = useState(false);
   const [published, setPublished] = useState(false);
   const [editor, setEditor] = useState<'new' | 'file'>();
   const panelId = useId();
@@ -123,6 +125,7 @@ function ProjectSemantics({ project, initialSubView, onUnauthorized }: Props) {
     if (route !== lastRoute.current) setParams(query, { replace: true });
   }
   function switchTab(tab: View['tab']) {
+    setFilterOpen(false);
     navigate({ current: { ...initialView(new URLSearchParams(), knowledgeOnly), tab }, stack: [] });
     setPublished(false);
   }
@@ -198,6 +201,7 @@ function ProjectSemantics({ project, initialSubView, onUnauthorized }: Props) {
       batch: view.batch || (view.commit ? '' : entity?.batch_id || ''),
     });
   const tabs = (Object.keys(labels) as Tab[]).filter((t) => allowed(t, knowledgeOnly));
+  const showFilters = filterOpen || repository || !!view.binding;
   const folderFiles = files.data?.items.items.filter((f) => fileFolder(f.file_path) === tab);
   const exactModelFiles = view.modelName
     ? folderFiles?.filter(
@@ -262,7 +266,7 @@ function ProjectSemantics({ project, initialSubView, onUnauthorized }: Props) {
               <Ellipsis size={18} />
             </button>
             {more && (
-              <div className="absolute right-0 z-10 mt-2 grid w-44 gap-2 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-2 shadow-md">
+              <div className="absolute right-0 z-10 mt-2 grid w-64 max-w-[85vw] gap-2 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-2 shadow-md">
                 <button className={action} onClick={() => switchTab('scenarios')}>
                   按场景浏览
                 </button>
@@ -285,6 +289,7 @@ function ProjectSemantics({ project, initialSubView, onUnauthorized }: Props) {
                     />
                   </>
                 )}
+                {storageDetail}
               </div>
             )}
           </div>
@@ -415,10 +420,44 @@ function ProjectSemantics({ project, initialSubView, onUnauthorized }: Props) {
                   (detail ? 'max-[720px]:hidden' : '')
                 }
               >
-                <label className="block">
-                  搜索范围
+                <div className="flex items-center gap-2">
+                  <div className="relative min-w-0 flex-1">
+                    <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-[var(--muted)]" />
+                    <input
+                      type="search"
+                      maxLength={120}
+                      className="w-full rounded-full border border-[var(--line)] bg-[var(--paper)] py-2 pl-9 pr-3 text-[13px]"
+                      aria-label={repository ? '全库实体检索' : '已加载文件名筛选'}
+                      placeholder={repository ? '跨文件搜索名称、标识、描述或路径' : '筛选本页文件名'}
+                      value={repository ? view.search : view.filter}
+                      onChange={(e) =>
+                        filter(
+                          repository
+                            ? { search: e.target.value }
+                            : { filter: e.target.value, page, modelName: undefined },
+                        )
+                      }
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    className="wb-icon-btn shrink-0 border border-[var(--line)] aria-expanded:bg-[var(--tint)] aria-expanded:text-[var(--accent)]"
+                    aria-label="筛选条件"
+                    aria-expanded={showFilters}
+                    onClick={() => {
+                      setFilterOpen(!showFilters);
+                      if (showFilters && (repository || view.binding)) {
+                        filter({ repository: false, binding: '', search: '', filter: view.search || view.filter });
+                      }
+                    }}
+                  >
+                    <SlidersHorizontal size={16} />
+                  </button>
+                </div>
+                {showFilters && <div className="grid gap-2">
                   <select
                     className={action + ' w-full bg-[var(--sheet)]'}
+                    aria-label="搜索范围"
                     value={repository ? 'repository' : 'files'}
                     onChange={(e) =>
                       filter({
@@ -432,24 +471,7 @@ function ProjectSemantics({ project, initialSubView, onUnauthorized }: Props) {
                     <option value="files">已加载文件名筛选</option>
                     <option value="repository">全库实体检索</option>
                   </select>
-                </label>
-                <input
-                  type="search"
-                  maxLength={120}
-                  className={action + ' w-full bg-[var(--paper)]'}
-                  aria-label={repository ? '全库实体检索' : '已加载文件名筛选'}
-                  placeholder={repository ? '名称、标识、描述或路径' : '筛选本页文件名'}
-                  value={repository ? view.search : view.filter}
-                  onChange={(e) =>
-                    filter(
-                      repository
-                        ? { search: e.target.value }
-                        : { filter: e.target.value, page, modelName: undefined },
-                    )
-                  }
-                />
-                {repository && !knowledgeOnly && (
-                  <select
+                  {repository && !knowledgeOnly && <select
                     className={action + ' w-full bg-[var(--sheet)]'}
                     aria-label="绑定状态"
                     value={view.binding}
@@ -458,22 +480,29 @@ function ProjectSemantics({ project, initialSubView, onUnauthorized }: Props) {
                     <option value="">全部绑定状态</option>
                     <option value="bound">已绑定</option>
                     {Object.entries(mappingStatuses).map(([key, label]) => (
-                      <option key={key} value={key}>
-                        {label}
-                      </option>
+                      <option key={key} value={key}>{label}</option>
                     ))}
-                  </select>
-                )}
+                  </select>}
+                </div>}
                 {repository && (
                   <button
                     className={action}
-                    onClick={() => filter({ repository: false, search: '', binding: '', filter: '' })}
+                    onClick={() => {
+                      setFilterOpen(false);
+                      filter({ repository: false, search: '', binding: '', filter: '' });
+                    }}
                   >
                     清空并返回文件列表
                   </button>
                 )}
-                {!denied && !repository && files.data?.current_head && (
-                  <p className="text-xs text-[var(--muted)]">最新提交 · {files.data.current_head}</p>
+                {!repository && !loading && (
+                  <div className="flex flex-wrap items-center justify-between gap-1 text-xs text-[var(--muted)]">
+                    <span className="font-medium">模型文件 · {directory?.length ?? 0}</span>
+                    {!denied && files.data?.current_head && (
+                      <span className="max-w-[50%] truncate" title={files.data.current_head}>最新提交 · {files.data.current_head}</span>
+                    )}
+                    {view.filter && <span>已加载文件名筛选</span>}
+                  </div>
                 )}
                 {!repository && view.commit && <p>列表按提交 {view.commit} 筛选，详情始终读取当前文件。</p>}
                 {loading && <p role="status">正在读取…</p>}

@@ -424,6 +424,8 @@ describe('Projects lifecycle and pure-knowledge gating UI', () => {
 
     render(<App />);
 
+    await user.click(await screen.findByRole('button', {name:'更多操作'}));
+
     await waitFor(() => {
       expect(screen.getByTestId('warehouse-binding-detail')).toHaveTextContent('PostgreSQL');
     });
@@ -438,6 +440,7 @@ describe('Projects lifecycle and pure-knowledge gating UI', () => {
     await user.click(screen.getByTestId('header-project-context'));
     await user.click(screen.getByTestId('project-option-kb_gamma'));
 
+    await user.click(await screen.findByRole('button', {name:'更多操作'}));
     await waitFor(() => {
       expect(screen.getByTestId('knowledge-only-gating-card')).toHaveTextContent('kb_gamma');
     });

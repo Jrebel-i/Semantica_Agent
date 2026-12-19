@@ -113,7 +113,10 @@ it.each(['file','search','catalog'])('opens the scoped scenario from %s and rest
     await user.click(screen.getByRole('button',{name:/机票 ADP/}));
   } else {
     if(origin==='file') await user.click(await screen.findByTestId('zone-c-file-'+ontologyPath));
-    else await user.selectOptions(screen.getByLabelText('搜索范围'),'repository');
+    else {
+      await user.click(screen.getByLabelText('筛选条件'));
+      await user.selectOptions(screen.getByLabelText('搜索范围'),'repository');
+    }
     await user.click(await screen.findByRole('button',{name:/机票 ADP/}));
     expect(await screen.findByText('编辑完整文件草稿')).toBeVisible();
   }
