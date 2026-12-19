@@ -97,7 +97,7 @@ def configuration(models):
             for m in models
         ],
         prompt=digest([semantic_extract.MAP_SYSTEM, semantic_reduce._SYSTEM]),
-        rules="semantic-v5",
+        rules="semantic-v6",
         schema=digest(
             [semantic_extract.BatchSemanticExtract.model_json_schema(), Rule.model_json_schema()]
         ),
