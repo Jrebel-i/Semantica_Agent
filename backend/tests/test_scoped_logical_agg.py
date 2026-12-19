@@ -1,0 +1,158 @@
+"""Focused coverage for restricted logical aggregate admission."""
+
+import pytest
+
+from semantica_agent.modules.semantics.native import Invalid, Model
+from semantica_agent.modules.semantics.scoped import check_model, validate_logical_aggregate
+
+FIELDS = ("status", "net_amt", "rate")
+
+
+def semantic_model(expression, *, fields=FIELDS, metric_variants=(), other_fields=()):
+    def make_dataset(name, source, names, metrics):
+        return {
+            "name": name,
+            "source": source,
+            "fields": [
+                {"name": name, "expression": {"sql": name}}
+                for name in names
+            ],
+            "metrics": metrics,
+        }
+
+    metric = {
+        "name": "conditional_net",
+        "expression": {"sql": expression},
+        "nonportable_extensions": [
+            {
+                "vendor_name": "SEMANTICA",
+                "data": {
+                    "schema_version": 1,
+                    "ref": "metric:demo__conditional_net",
+                    "metric_variants": list(metric_variants),
+                },
+            }
+        ],
+    }
+    datasets = [make_dataset("orders", "catalog.schema.orders", fields, [metric])]
+    if other_fields:
+        datasets.append(
+            make_dataset("other_orders", "catalog.schema.other_orders", other_fields, [])
+        )
+    return Model.model_validate(
+        {
+            "version": "0.3.0.dev0",
+            "name": "demo",
+            "datasets": datasets,
+        }
+    )
+
+
+def test_validate_logical_aggregate_accepts_simple_sum():
+    assert validate_logical_aggregate("SUM(net_amt)", FIELDS, "metric.sql") == {"net_amt"}
+
+
+@pytest.mark.parametrize(
+    "expression, operands",
+    [
+        (
+            "SUM(CASE WHEN status IN ('A', 'B') THEN net_amt ELSE 0 END)",
+            {"status", "net_amt"},
+        ),
+        (
+            "SUM(CASE WHEN status IN ('A', 'B') THEN net_amt ELSE 0 END * rate)",
+            {"status", "net_amt", "rate"},
+        ),
+    ],
+)
+def test_validate_logical_aggregate_accepts_restricted_conditional_forms(expression, operands):
+    assert validate_logical_aggregate(expression, FIELDS, "metric.sql") == operands
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "SUM(tbl.net_amt)",
+        "SUM(db.tbl.net_amt)",
+        "SUM(missing_amt)",
+    ],
+)
+def test_validate_logical_aggregate_rejects_qualified_or_undeclared_fields(expression):
+    with pytest.raises(Invalid):
+        validate_logical_aggregate(expression, FIELDS, "metric.sql")
+
+
+def test_validate_logical_aggregate_rejects_field_from_another_dataset():
+    model = semantic_model("SUM(other_amt)", other_fields=("other_amt",))
+    with pytest.raises(Invalid):
+        check_model(model, set())
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "SUM(net_amt) -- comment",
+        "SUM(net_amt) /* comment */",
+        "SUM(net_amt); SELECT 1",
+        "SUM((SELECT net_amt))",
+        "SELECT SUM(net_amt)",
+        "SUM(net_amt) FROM source_table",
+        "SUM(net_amt) WHERE status = 'A'",
+        "SUM(net_amt) JOIN other_table ON status = other_status",
+        "WITH source AS (SELECT net_amt) SELECT SUM(net_amt)",
+        "SUM(net_amt) OVER (PARTITION BY status)",
+        "SUM(unsafe_fn(net_amt))",
+        "SUM(DISTINCT net_amt)",
+        "SUM(DISTINCT CASE WHEN status IN ('A') THEN net_amt ELSE 0 END)",
+        "COUNT(DISTINCT net_amt)",
+        "COUNT(net_amt)",
+        "AVG(net_amt)",
+        "MIN(net_amt)",
+        "MAX(net_amt)",
+        "SUM(`net_amt`)",
+        "SUM(net_amt * rate)",
+        "SUM(CASE WHEN status IN ('A') THEN net_amt ELSE rate END)",
+        "SUM(CASE WHEN status IN ('A') THEN net_amt ELSE 1 END)",
+        "SUM(CASE WHEN status IN ('A') THEN net_amt ELSE NULL END)",
+        "SUM(CASE WHEN status IN ('A') THEN net_amt END)",
+        "SUM(CASE WHEN status IN ('A') THEN net_amt * rate ELSE 0 END)",
+        "SUM(CASE WHEN status IN ('A') THEN net_amt ELSE 0 END / rate)",
+        "SUM(CASE WHEN status IN ('A') THEN net_amt ELSE 0 END * 2)",
+        'SUM(CASE WHEN status = "A" THEN net_amt ELSE 0 END)',
+        "SUM(CASE WHEN status = 'A\\'B' THEN net_amt ELSE 0 END)",
+        "ＳＵＭ(net_amt)",
+        "SUM(net_amt\u200b)",
+    ],
+)
+def test_validate_logical_aggregate_fails_closed_for_unsafe_sql(expression):
+    with pytest.raises(Invalid):
+        validate_logical_aggregate(expression, FIELDS, "metric.sql")
+
+
+def test_check_model_preserves_existing_formula_and_rejects_distinct():
+    check_model(semantic_model("COUNT(net_amt)"), set())
+    check_model(semantic_model("AVG(net_amt)"), set())
+    check_model(semantic_model("SUM(net_amt) / NULLIF(SUM(rate), 0)"), set())
+    for bad in (
+        "SUM(DISTINCT net_amt)",
+        "COUNT(DISTINCT net_amt)",
+        "SUM(net_amt * rate)",
+        "SUM(CASE WHEN status IN ('A') THEN net_amt ELSE rate END)",
+    ):
+        with pytest.raises(Invalid):
+            check_model(semantic_model(bad), set())
+
+
+def test_check_model_accepts_conditional_metric_and_variant():
+    expression = "SUM(CASE WHEN status IN ('A', 'B') THEN net_amt ELSE 0 END * rate)"
+    model = semantic_model(
+        expression,
+        metric_variants=[{"name": "filtered", "sql": expression}],
+    )
+    check_model(model, set())
+
+
+def test_check_model_rejects_unsafe_conditional_metric():
+    model = semantic_model("SUM(CASE WHEN status IN ('A') THEN missing_amt ELSE 0 END)")
+    with pytest.raises(Invalid):
+        check_model(model, set())
