@@ -1,0 +1,989 @@
+"""Read-only proof and admission for SQL-derived metric variants.
+
+This module deliberately stops at an in-memory proof result.  It does not create
+or modify Zone B rows, Ossie documents, or Zone C assets.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import unicodedata
+from collections.abc import Iterable, Mapping, Sequence
+from typing import Any, Self
+
+import sqlglot
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+from sqlglot import exp
+
+from semantica_agent.modules.builds.models import Build, CurrentRelease
+from semantica_agent.modules.warehouse.models import DtbPullBatch, DtbPullConfig, ZoneBTableSnapshot
+
+from .formula_syntax import aggregate_operands, split_top_level_assignment
+
+_IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_TABLE_PART = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SLUG_PART = re.compile(r"[^a-z0-9]+")
+
+
+class _StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class SqlVariantEvidence(_StrictModel):
+    """Physical evidence assembled from a verified SQL-variant extraction."""
+
+    domain: str = Field(min_length=1)
+    metric_name: str = Field(min_length=1)
+    formula: str = Field(min_length=1)
+    source_table: str = ""
+    source_tables: list[str] = Field(default_factory=list)
+    required_filters: list[str] = Field(default_factory=list)
+    filter_predicates: list[str] = Field(default_factory=list)
+    dimension_columns: list[str] = Field(default_factory=list)
+    dimensions: list[str] = Field(default_factory=list)
+    grain_columns: list[str] = Field(default_factory=list)
+    explanatory_notes: list[str] = Field(default_factory=list)
+    logical_field_map: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def normalize_sources(self) -> Self:
+        sources = [self.source_table, *self.source_tables]
+        self.source_tables = list(
+            dict.fromkeys(source.strip() for source in sources if source.strip())
+        )
+        self.source_table = self.source_tables[0] if self.source_tables else ""
+        self.filter_predicates = list(
+            dict.fromkeys([*self.required_filters, *self.filter_predicates])
+        )
+        self.dimension_columns = list(dict.fromkeys([*self.dimension_columns, *self.dimensions]))
+        return self
+
+
+class PinnedTableProof(_StrictModel):
+    """A normalized, queryable table schema from one exact B snapshot."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    table_fqn: str = Field(min_length=1)
+    columns: tuple[str, ...] = Field(default_factory=tuple)
+    grain_candidates: tuple[tuple[str, ...], ...] = Field(default_factory=tuple)
+    query_policy: str = "queryable"
+    snapshot_ref: str | None = None
+    project_id: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def coerce_collections(cls, values: Any) -> Any:
+        if not isinstance(values, Mapping):
+            return values
+        data = dict(values)
+        data["columns"] = tuple(data.get("columns") or ())
+        data["grain_candidates"] = tuple(
+            tuple(candidate) for candidate in (data.get("grain_candidates") or ())
+        )
+        return data
+
+    @model_validator(mode="after")
+    def normalize_schema(self) -> Self:
+        object.__setattr__(self, "table_fqn", _normalize_fqn(self.table_fqn))
+        object.__setattr__(
+            self,
+            "columns",
+            tuple(_normalize_identifier(column) for column in self.columns),
+        )
+        object.__setattr__(
+            self,
+            "grain_candidates",
+            tuple(
+                tuple(_normalize_identifier(column) for column in candidate)
+                for candidate in self.grain_candidates
+            ),
+        )
+        return self
+
+
+class PinnedZoneBCatalog(_StrictModel):
+    """An immutable in-memory view of queryable tables at one imported snapshot."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    b_snapshot_ref: str = Field(min_length=1)
+    snapshot_status: str = "imported"
+    tables: tuple[PinnedTableProof, ...] = Field(default_factory=tuple)
+    project_id: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def coerce_tables(cls, values: Any) -> Any:
+        if not isinstance(values, Mapping):
+            return values
+        data = dict(values)
+        data["tables"] = tuple(data.get("tables") or ())
+        return data
+
+    @model_validator(mode="after")
+    def check_pin(self) -> Self:
+        if self.snapshot_status != "imported":
+            raise ValueError("PinnedZoneBCatalog requires an imported snapshot")
+        if any(table.query_policy != "queryable" for table in self.tables):
+            raise ValueError("PinnedZoneBCatalog only accepts queryable tables")
+        if any(
+            table.snapshot_ref is not None and table.snapshot_ref != self.b_snapshot_ref
+            for table in self.tables
+        ):
+            raise ValueError("PinnedZoneBCatalog table snapshot does not match the catalog pin")
+        if self.project_id is not None and any(
+            table.project_id != self.project_id for table in self.tables
+        ):
+            raise ValueError("PinnedZoneBCatalog table project does not match the catalog project")
+        return self
+
+    @classmethod
+    def from_tables(
+        cls,
+        tables: Iterable[PinnedTableProof | Mapping[str, Any] | ZoneBTableSnapshot],
+        *,
+        b_snapshot_ref: str,
+        snapshot_status: str = "imported",
+        project_id: str | None = None,
+    ) -> Self:
+        """Build a catalog without touching a database or the latest-success pointer."""
+        normalized = []
+        for raw in tables:
+            row_project = _row_value(raw, "project_id")
+            if project_id is not None and row_project not in (None, project_id):
+                continue
+            row_snapshot = _row_value(raw, "snapshot_ref", "batch_id")
+            if row_snapshot is not None and str(row_snapshot) != b_snapshot_ref:
+                continue
+            if _row_value(raw, "snapshot_status") not in (None, "imported"):
+                continue
+            if _row_value(raw, "query_policy") not in (None, "queryable"):
+                continue
+            normalized.append(_table_from_row(raw, b_snapshot_ref, project_id=project_id))
+        return cls(
+            b_snapshot_ref=b_snapshot_ref,
+            snapshot_status=snapshot_status,
+            tables=normalized,
+            project_id=project_id,
+        )
+
+    @classmethod
+    def from_session(cls, db: Session, project_id: str, b_snapshot_ref: str) -> Self:
+        """Load only the requested imported batch and project, with no writes."""
+        with db.no_autoflush:
+            batch_row = db.execute(
+                select(
+                    DtbPullBatch.batch_id,
+                    DtbPullBatch.snapshot_status,
+                    DtbPullBatch.scope_hash,
+                ).where(
+                    DtbPullBatch.project_id == project_id,
+                    DtbPullBatch.batch_id == b_snapshot_ref,
+                    DtbPullBatch.snapshot_status == "imported",
+                )
+            ).first()
+            if batch_row is None:
+                raise ValueError("the requested B snapshot is not imported")
+            _, snapshot_status, batch_scope_hash = batch_row
+
+            freshest_batch_id = db.scalar(
+                select(DtbPullBatch.batch_id)
+                .where(
+                    DtbPullBatch.project_id == project_id,
+                    DtbPullBatch.snapshot_status == "imported",
+                )
+                .order_by(
+                    DtbPullBatch.finished_at.desc().nullslast(),
+                    DtbPullBatch.created_at.desc(),
+                    DtbPullBatch.batch_id.desc(),
+                )
+                .limit(1)
+            )
+            if freshest_batch_id != b_snapshot_ref:
+                raise ValueError("the requested B snapshot is stale")
+
+            release_id = db.scalar(
+                select(CurrentRelease.release_id).where(CurrentRelease.project_id == project_id)
+            )
+            if release_id is not None:
+                published_row = db.execute(
+                    select(Build.b_version).where(
+                        Build.project_id == project_id,
+                        Build.release_id == release_id,
+                        Build.stage == "published",
+                    )
+                ).first()
+                if published_row is not None and published_row[0] != b_snapshot_ref:
+                    raise ValueError("the requested B snapshot is stale")
+
+            config_row = db.execute(
+                select(
+                    DtbPullConfig.baseline_pending,
+                    DtbPullConfig.scope_hash,
+                    DtbPullConfig.approved_scope_hash,
+                ).where(DtbPullConfig.project_id == project_id)
+            ).first()
+            if config_row is not None:
+                baseline_pending, config_scope_hash, approved_scope_hash = config_row
+                if (
+                    baseline_pending
+                    or config_scope_hash != batch_scope_hash
+                    or approved_scope_hash != config_scope_hash
+                ):
+                    raise ValueError(
+                        "the requested B snapshot does not match the current DTB baseline"
+                    )
+
+            rows = [
+                {
+                    "table_fqn": table_fqn,
+                    "columns_json": columns_json,
+                    "grain_candidates_json": grain_candidates_json,
+                    "query_policy": query_policy,
+                    "project_id": row_project_id,
+                    "batch_id": row_batch_id,
+                }
+                for (
+                    table_fqn,
+                    columns_json,
+                    grain_candidates_json,
+                    query_policy,
+                    row_project_id,
+                    row_batch_id,
+                ) in db.execute(
+                    select(
+                        ZoneBTableSnapshot.table_fqn,
+                        ZoneBTableSnapshot.columns_json,
+                        ZoneBTableSnapshot.grain_candidates_json,
+                        ZoneBTableSnapshot.query_policy,
+                        ZoneBTableSnapshot.project_id,
+                        ZoneBTableSnapshot.batch_id,
+                    )
+                    .where(
+                        ZoneBTableSnapshot.project_id == project_id,
+                        ZoneBTableSnapshot.batch_id == b_snapshot_ref,
+                        ZoneBTableSnapshot.query_policy == "queryable",
+                    )
+                    .order_by(ZoneBTableSnapshot.table_fqn)
+                ).all()
+            ]
+            return cls.from_tables(
+                rows,
+                b_snapshot_ref=b_snapshot_ref,
+                snapshot_status=snapshot_status,
+                project_id=project_id,
+            )
+
+    def table_candidates(self, table_ref: str) -> list[PinnedTableProof]:
+        parts = _table_parts(table_ref)
+        if len(parts) == 3:
+            return [table for table in self.tables if _table_parts(table.table_fqn) == parts]
+        if len(parts) == 2:
+            return [
+                table
+                for table in self.tables
+                if _table_parts(table.table_fqn)[1:] == parts
+            ]
+        return []
+
+    def resolve_table(self, table_ref: str) -> PinnedTableProof | AdmissionBlocker:
+        candidates = self.table_candidates(table_ref)
+        if not candidates:
+            return AdmissionBlocker(
+                code="TABLE_NOT_FOUND",
+                message=(
+                    f"no queryable table matches {table_ref!r} "
+                    f"in snapshot {self.b_snapshot_ref}"
+                ),
+                location="source_table",
+            )
+        if len(candidates) > 1:
+            return AdmissionBlocker(
+                code="TABLE_AMBIGUOUS",
+                message=f"table reference {table_ref!r} matches multiple pinned tables",
+                location="source_table",
+            )
+        return candidates[0]
+
+
+class AdmissionBlocker(_StrictModel):
+    code: str = Field(min_length=1)
+    message: str = Field(min_length=1)
+    location: str | None = None
+
+
+class AdmittedSqlVariant(_StrictModel):
+    metric_ref: str
+    source_table_fqn: str
+    formula: str
+    logical_formula: str
+    required_filters: list[str] = Field(default_factory=list)
+    explanatory_notes: list[str] = Field(default_factory=list)
+    logical_fields: dict[str, str] = Field(default_factory=dict)
+    grain_columns: list[str] = Field(default_factory=list)
+
+
+class SqlVariantProofResult(_StrictModel):
+    admitted: AdmittedSqlVariant | None = None
+    blockers: list[AdmissionBlocker] = Field(default_factory=list)
+
+    @property
+    def is_admitted(self) -> bool:
+        return self.admitted is not None and not self.blockers
+
+
+def stable_variant_metric_ref(
+    domain: str,
+    metric_name: str,
+    required_filters: Sequence[str] | None = None,
+) -> str:
+    """Return a deterministic Ossie metric ref that keeps filter variants separate."""
+    domain_slug = _slug_with_digest(domain, prefix="d", max_length=40, digest_length=12)
+    filters = tuple(sorted(_canonical_filter(value) for value in (required_filters or ())))
+    suffix = ""
+    if filters:
+        digest = hashlib.sha256(json.dumps(filters, ensure_ascii=True).encode()).hexdigest()[:16]
+        suffix = "_v" + digest
+    metric_slug = _slug_with_digest(
+        metric_name,
+        prefix="m",
+        max_length=110 - len(suffix),
+        digest_length=12,
+    )
+    return f"metric:{domain_slug}__{metric_slug}{suffix}"
+
+
+def rewrite_physical_to_logical(
+    expression: str,
+    table_fqn: str | None = None,
+    logical_field_map: Mapping[str, str] | None = None,
+) -> str:
+    """Validate a whitelisted aggregate and remove its single-source qualifiers."""
+    if not isinstance(expression, str) or not expression.strip():
+        raise ValueError("SQL expression is empty")
+    _reject_unsafe_sql_text(expression)
+    _, sql = split_top_level_assignment(expression)
+    if not aggregate_operands(sql):
+        raise ValueError("formula is not a whitelisted aggregate")
+    node = _parse_single_sql(sql, reject_queries=True)
+    qualifiers = _column_qualifiers(node)
+    if table_fqn is not None and any(
+        not _qualifier_matches(qualifier, table_fqn) for qualifier in qualifiers
+    ):
+        raise ValueError("formula table qualifier does not match the source table")
+    field_map = {
+        _normalize_identifier(key): value for key, value in (logical_field_map or {}).items()
+    }
+    for value in field_map.values():
+        if not _IDENTIFIER.fullmatch(value):
+            raise ValueError("logical field names must be Ossie identifiers")
+
+    def replace_column(current: exp.Expression) -> exp.Expression:
+        if not isinstance(current, exp.Column):
+            return current
+        physical = _normalize_identifier(current.name)
+        logical = field_map.get(physical, physical)
+        return exp.column(logical)
+
+    return node.transform(replace_column).sql(dialect="presto")
+
+
+def prove_sql_variant(
+    evidence: SqlVariantEvidence | Mapping[str, Any],
+    catalog: PinnedZoneBCatalog,
+) -> SqlVariantProofResult:
+    """Prove a single-source SQL variant against the exact pinned B catalog."""
+    if not isinstance(evidence, SqlVariantEvidence):
+        evidence = SqlVariantEvidence.model_validate(evidence)
+
+    sources = evidence.source_tables
+    resolved_sources: list[PinnedTableProof] = []
+    for source in sources:
+        resolved = catalog.resolve_table(source)
+        if isinstance(resolved, AdmissionBlocker):
+            return SqlVariantProofResult(blockers=[resolved])
+        resolved_sources.append(resolved)
+    distinct_tables = {table.table_fqn for table in resolved_sources}
+    if len(distinct_tables) > 1:
+        return _blocked(
+            "MULTI_SOURCE_UNSUPPORTED",
+            "P0 SQL variants require exactly one distinct physical source table",
+            "source_tables",
+        )
+    collision_blocker = _logical_field_collision(evidence.logical_field_map)
+    if collision_blocker is not None:
+        return SqlVariantProofResult(blockers=[collision_blocker])
+    table = resolved_sources[0] if resolved_sources else None
+    if table is None:
+        return _blocked("TABLE_NOT_FOUND", "a physical source table is required", "source_table")
+
+    try:
+        _reject_unsafe_sql_text(evidence.formula)
+    except ValueError as exc:
+        return _blocked("FORMULA_REJECTED", str(exc), "formula")
+
+    _, formula_sql = split_top_level_assignment(evidence.formula)
+    if not aggregate_operands(formula_sql):
+        return _blocked(
+            "FORMULA_UNSUPPORTED",
+            "formula must be one formula_syntax-whitelisted aggregate",
+            "formula",
+        )
+    try:
+        formula_node = _parse_single_sql(formula_sql, reject_queries=True)
+        formula_qualifiers = _column_qualifiers(formula_node)
+        if any(
+            not _qualifier_matches(qualifier, table.table_fqn)
+            for qualifier in formula_qualifiers
+        ):
+            return _blocked(
+                "TABLE_MISMATCH",
+                "formula table qualifier conflicts with the pinned source table",
+                "formula",
+            )
+        logical_formula = rewrite_physical_to_logical(
+            evidence.formula,
+            table.table_fqn,
+            evidence.logical_field_map,
+        )
+    except ValueError as exc:
+        return _blocked("FORMULA_REJECTED", str(exc), "formula")
+
+    blockers: list[AdmissionBlocker] = []
+    formula_columns = _columns_from_node(formula_node)
+    rewritten_fields: dict[str, str] = {}
+    for column in formula_columns:
+        blocker = _prove_column(table, column, "formula")
+        if blocker:
+            blockers.append(blocker)
+        else:
+            physical = _normalize_identifier(column.name)
+            rewritten_fields[physical] = _logical_name(physical, evidence.logical_field_map)
+
+    rewritten_filters: list[str] = []
+    for predicate in evidence.filter_predicates:
+        try:
+            filter_node = _parse_single_sql(predicate, reject_queries=True)
+        except ValueError as exc:
+            blockers.append(
+                AdmissionBlocker(
+                    code="FILTER_REJECTED", message=str(exc), location="filter"
+                )
+            )
+            continue
+        for column in _columns_from_node(filter_node):
+            blocker = _prove_column(table, column, "filter")
+            if blocker:
+                blockers.append(blocker)
+            else:
+                physical = _normalize_identifier(column.name)
+                rewritten_fields[physical] = _logical_name(physical, evidence.logical_field_map)
+        try:
+            rewritten_filters.append(
+                _rewrite_predicate(predicate, table.table_fqn, evidence.logical_field_map)
+            )
+        except ValueError as exc:
+            blockers.append(
+                AdmissionBlocker(
+                    code="FILTER_REJECTED", message=str(exc), location="filter"
+                )
+            )
+
+    for column_name in evidence.dimension_columns:
+        try:
+            dimension_node = _parse_column_reference(column_name)
+        except ValueError as exc:
+            blockers.append(
+                AdmissionBlocker(
+                    code="COLUMN_NOT_FOUND", message=str(exc), location="dimension"
+                )
+            )
+            continue
+        blocker = _prove_column(table, dimension_node, "dimension")
+        if blocker:
+            blockers.append(blocker)
+        else:
+            physical = _normalize_identifier(dimension_node.name)
+            rewritten_fields[physical] = _logical_name(physical, evidence.logical_field_map)
+
+    grain_physical = [_normalize_identifier(column) for column in evidence.grain_columns]
+    if not grain_physical:
+        blockers.append(
+            AdmissionBlocker(
+                code="GRAIN_UNPROVEN",
+                message="explicit physical grain columns are required",
+                location="grain",
+            )
+        )
+    else:
+        for column_name in evidence.grain_columns:
+            try:
+                grain_node = _parse_column_reference(column_name)
+            except ValueError as exc:
+                blockers.append(
+                    AdmissionBlocker(
+                        code="COLUMN_NOT_FOUND", message=str(exc), location="grain"
+                    )
+                )
+                continue
+            blocker = _prove_column(table, grain_node, "grain")
+            if blocker:
+                blockers.append(blocker)
+            else:
+                physical = _normalize_identifier(grain_node.name)
+                rewritten_fields[physical] = _logical_name(physical, evidence.logical_field_map)
+        grain_set = set(grain_physical)
+        candidates = [
+            {_normalize_identifier(column) for column in candidate}
+            for candidate in table.grain_candidates
+        ]
+        if not any(grain_set == candidate for candidate in candidates):
+            blockers.append(
+                AdmissionBlocker(
+                    code="GRAIN_UNPROVEN",
+                    message=(
+                        "explicit physical grain does not exactly match "
+                        "a pinned grain candidate"
+                    ),
+                    location="grain",
+                )
+            )
+
+    resolved_collision = _resolved_field_collision(rewritten_fields)
+    if resolved_collision is not None:
+        blockers.append(resolved_collision)
+
+    grain = [_logical_name(column, evidence.logical_field_map) for column in grain_physical]
+    blockers = _unique_blockers(blockers)
+    if blockers:
+        return SqlVariantProofResult(blockers=blockers)
+
+    metric_ref = stable_variant_metric_ref(
+        evidence.domain,
+        evidence.metric_name,
+        rewritten_filters,
+    )
+    return SqlVariantProofResult(
+        admitted=AdmittedSqlVariant(
+            metric_ref=metric_ref,
+            source_table_fqn=table.table_fqn,
+            formula=formula_sql,
+            logical_formula=logical_formula,
+            required_filters=rewritten_filters,
+            explanatory_notes=list(evidence.explanatory_notes),
+            logical_fields=rewritten_fields,
+            grain_columns=grain,
+        )
+    )
+
+
+def _blocked(code: str, message: str, location: str) -> SqlVariantProofResult:
+    return SqlVariantProofResult(
+        blockers=[AdmissionBlocker(code=code, message=message, location=location)]
+    )
+
+
+def _row_value(row: Any, *names: str) -> Any:
+    for name in names:
+        if isinstance(row, Mapping) and name in row:
+            return row[name]
+        value = getattr(row, name, None)
+        if value is not None:
+            return value
+    return None
+
+
+def _table_from_row(
+    row: PinnedTableProof | Mapping[str, Any] | ZoneBTableSnapshot,
+    snapshot_ref: str,
+    *,
+    project_id: str | None = None,
+) -> PinnedTableProof:
+    if isinstance(row, PinnedTableProof):
+        updates: dict[str, Any] = {}
+        if row.snapshot_ref is None:
+            updates["snapshot_ref"] = snapshot_ref
+        if project_id is not None and row.project_id is None:
+            updates["project_id"] = project_id
+        return row.model_copy(update=updates) if updates else row
+    raw_columns = _row_value(row, "columns")
+    if raw_columns is None:
+        raw_columns = _json_value(_row_value(row, "columns_json"), [])
+    columns = [
+        item.get("column_name", item.get("name")) if isinstance(item, Mapping) else item
+        for item in raw_columns
+    ]
+    raw_grain = _row_value(row, "grain_candidates")
+    if raw_grain is None:
+        raw_grain = _json_value(_row_value(row, "grain_candidates_json"), [])
+    grain_candidates = _normalize_grain_candidates(raw_grain)
+    return PinnedTableProof(
+        table_fqn=str(_row_value(row, "table_fqn") or ""),
+        columns=[str(column) for column in columns if column is not None],
+        grain_candidates=grain_candidates,
+        query_policy=str(_row_value(row, "query_policy") or "queryable"),
+        snapshot_ref=snapshot_ref,
+        project_id=project_id or _row_value(row, "project_id"),
+    )
+
+
+def _json_value(value: Any, default: Any) -> Any:
+    if value is None:
+        return default
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except (TypeError, ValueError):
+            return default
+    return value
+
+
+def _normalize_grain_candidates(value: Any) -> list[list[str]]:
+    if not isinstance(value, list) or not value:
+        return []
+    if all(isinstance(item, str) for item in value):
+        return [list(value)]
+    result = []
+    for candidate in value:
+        if isinstance(candidate, Mapping):
+            candidate = candidate.get("columns", candidate.get("grain", []))
+        if isinstance(candidate, list) and all(isinstance(item, str) for item in candidate):
+            result.append(list(candidate))
+    return result
+
+
+def _normalize_identifier(value: str) -> str:
+    value = str(value).strip()
+    if "." in value:
+        value = value.rsplit(".", 1)[1]
+    return value.casefold()
+
+
+def _normalize_fqn(value: str) -> str:
+    parts = _table_parts(value)
+    if len(parts) != 3:
+        raise ValueError("pinned table_fqn must have three parts")
+    return ".".join(parts)
+
+
+def _table_parts(value: str) -> tuple[str, ...]:
+    parts = tuple(part.strip().casefold() for part in str(value).split("."))
+    if len(parts) not in (2, 3) or not all(_TABLE_PART.fullmatch(part) for part in parts):
+        return ()
+    return parts
+
+
+def _normalize_table_key(value: str) -> str:
+    return ".".join(_table_parts(value))
+
+
+def _slug(value: str, *, fallback: str) -> str:
+    normalized = (
+        unicodedata.normalize("NFKD", str(value))
+        .encode("ascii", "ignore")
+        .decode()
+        .lower()
+    )
+    slug = _SLUG_PART.sub("_", normalized).strip("_")
+    if not slug:
+        slug = fallback
+    if not slug[0].isalpha():
+        slug = "v_" + slug
+    return slug
+
+
+def _slug_with_digest(
+    value: str,
+    *,
+    prefix: str,
+    max_length: int,
+    digest_length: int,
+) -> str:
+    raw = str(value)
+    base = _slug(raw, fallback=prefix)
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:digest_length]
+    stem_limit = max(1, max_length - 1 - digest_length)
+    stem = base[:stem_limit].rstrip("_") or prefix
+    return f"{stem}_{digest}"
+
+
+def _canonical_filter(value: str) -> str:
+    text = str(value).strip()
+    try:
+        return sqlglot.parse_one(text, read="presto").sql(dialect="presto")
+    except (sqlglot.errors.SqlglotError, RecursionError):
+        return text
+
+
+
+def _parse_single_sql(text: str, *, reject_queries: bool) -> exp.Expression:
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("SQL expression is empty")
+    _reject_unsafe_sql_text(text)
+    try:
+        parsed = [
+            sqlglot.parse_one(text, read=dialect)
+            for dialect in ("doris", "presto", "postgres", "mysql")
+        ]
+    except (sqlglot.errors.SqlglotError, RecursionError) as exc:
+        raise ValueError("SQL expression cannot be parsed") from exc
+    if any(
+        node.transform(_normalize_dialect_ast).dump()
+        != parsed[0].transform(_normalize_dialect_ast).dump()
+        for node in parsed[1:]
+    ):
+        raise ValueError("SQL expression has ambiguous dialect semantics")
+    node = parsed[0]
+    if any(current.comments for current in node.walk()):
+        raise ValueError("SQL comments are not admitted")
+    if any(
+        node.find(node_type)
+        for node_type in (exp.DDL, exp.DML, exp.Command, exp.Anonymous, exp.Window)
+    ):
+        raise ValueError("SQL expression contains an unsafe construct")
+    if reject_queries and (
+        node.find(exp.Subquery) or node.find(exp.Select) or node.find(exp.Union)
+    ):
+        raise ValueError("subqueries and query statements are not admitted")
+    return node
+
+
+def _normalize_dialect_ast(current: exp.Expression) -> exp.Expression:
+    if isinstance(current, exp.Is) and current.args.get("negate"):
+        current.args.pop("negate", None)
+        return exp.Not(this=current)
+    return current
+
+
+def _is_invisible_ignorable(char: str) -> bool:
+    codepoint = ord(char)
+    return (
+        codepoint in {0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x3164, 0xFEFF, 0xFFA0}
+        or 0x180B <= codepoint <= 0x180F
+        or 0x200B <= codepoint <= 0x200F
+        or 0x202A <= codepoint <= 0x202E
+        or 0x2060 <= codepoint <= 0x206F
+        or 0xFE00 <= codepoint <= 0xFE0F
+        or 0xE0000 <= codepoint <= 0xE01EF
+    )
+
+
+def _reject_unsafe_sql_text(text: str) -> None:
+    if unicodedata.normalize("NFKC", text) != text:
+        raise ValueError("SQL compatibility characters are not admitted")
+    for char in text:
+        category = unicodedata.category(char)
+        if (
+            (category in {"Cf", "Cc", "Cs", "Co", "Cn", "Zl", "Zp"} and char not in "\t\r\n")
+            or (char.isspace() and char not in " \t\r\n")
+            or _is_invisible_ignorable(char)
+        ):
+            raise ValueError("SQL invisible and control characters are not admitted")
+    if any(token in text for token in ("--", "/*", "*/")) or ";" in text:
+        raise ValueError("SQL comments and delimiters are not admitted")
+    quote_open = False
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if quote_open:
+            if char == "\\":
+                raise ValueError("backslash escapes inside strings are not admitted")
+            if char == "'":
+                if index + 1 < len(text) and text[index + 1] == "'":
+                    index += 2
+                    continue
+                quote_open = False
+            index += 1
+            continue
+        if char == "'":
+            quote_open = True
+            index += 1
+            continue
+        if char == "#":
+            raise ValueError("SQL comments are not admitted")
+        if char in {";", '"', "`", "\\"}:
+            raise ValueError("SQL delimiters and quoted identifiers are not admitted")
+        index += 1
+    if quote_open:
+        raise ValueError("SQL string literal is not closed")
+
+
+def _validate_filter_ast(node: exp.Expression) -> None:
+    node = node.unnest()
+    if isinstance(node, (exp.And, exp.Or)):
+        _validate_filter_ast(node.this)
+        _validate_filter_ast(node.expression)
+        return
+    if isinstance(node, exp.Not):
+        _validate_filter_ast(node.this)
+        return
+    if isinstance(node, (exp.EQ, exp.NEQ, exp.LT, exp.LTE, exp.GT, exp.GTE)):
+        left, right = node.this.unnest(), node.expression.unnest()
+        if not (
+            (isinstance(left, exp.Column) and _is_filter_literal(right))
+            or (isinstance(right, exp.Column) and _is_filter_literal(left))
+        ):
+            raise ValueError("filters must compare a table column with a literal")
+        return
+    if isinstance(node, exp.In):
+        target = node.this.unnest()
+        if not isinstance(target, exp.Column) or not node.expressions or node.args.get("query"):
+            raise ValueError("IN filters must use a table column and literals")
+        if not all(_is_filter_literal(value.unnest()) for value in node.expressions):
+            raise ValueError("IN filters must use a table column and literals")
+        return
+    if isinstance(node, exp.Is):
+        target = node.this.unnest()
+        if not isinstance(target, exp.Column) or not isinstance(node.expression, exp.Null):
+            raise ValueError("IS filters must compare a table column with NULL")
+        return
+    raise ValueError("filter expression is not admitted")
+
+
+def _is_filter_literal(node: exp.Expression) -> bool:
+    node = node.unnest()
+    return isinstance(node, (exp.Literal, exp.Boolean)) or (
+        isinstance(node, exp.Neg) and isinstance(node.this.unnest(), exp.Literal)
+    )
+
+
+
+
+def _columns_from_node(node: exp.Expression) -> list[exp.Column]:
+    return list(node.find_all(exp.Column))
+
+
+def _column_qualifiers(node: exp.Expression) -> set[str]:
+    result = set()
+    for column in _columns_from_node(node):
+        if len(column.parts) > 1:
+            result.add(".".join(part.name.casefold() for part in column.parts[:-1]))
+    return result
+
+
+def _qualifier_matches(qualifier: str, table_fqn: str) -> bool:
+    table_parts = _table_parts(table_fqn)
+    qualifier_parts = tuple(qualifier.casefold().split("."))
+    return bool(qualifier_parts) and (
+        qualifier_parts == table_parts
+        or qualifier_parts == table_parts[1:]
+        or qualifier_parts == table_parts[-1:]
+    )
+
+
+def _logical_field_collision(field_map: Mapping[str, str]) -> AdmissionBlocker | None:
+    logical_sources: dict[str, str] = {}
+    for physical, logical in field_map.items():
+        normalized_physical = _normalize_identifier(physical)
+        normalized_logical = str(logical).casefold()
+        previous = logical_sources.get(normalized_logical)
+        if previous is not None and previous != normalized_physical:
+            return AdmissionBlocker(
+                code="LOGICAL_FIELD_COLLISION",
+                message=(
+                    f"physical columns {previous!r} and {normalized_physical!r} "
+                    "map to the same logical field"
+                ),
+                location="logical_field_map",
+            )
+        logical_sources[normalized_logical] = normalized_physical
+    return None
+
+
+def _resolved_field_collision(rewritten_fields: Mapping[str, str]) -> AdmissionBlocker | None:
+    logical_sources: dict[str, str] = {}
+    for physical, logical in rewritten_fields.items():
+        normalized_logical = logical.casefold()
+        previous = logical_sources.get(normalized_logical)
+        if previous is not None and previous != physical:
+            return AdmissionBlocker(
+                code="LOGICAL_FIELD_COLLISION",
+                message=(
+                    f"physical columns {previous!r} and {physical!r} "
+                    "resolve to the same logical field"
+                ),
+                location="logical_field_map",
+            )
+        logical_sources[normalized_logical] = physical
+    return None
+
+
+def _logical_name(physical: str, field_map: Mapping[str, str]) -> str:
+    normalized = {_normalize_identifier(key): value for key, value in field_map.items()}
+    return normalized.get(physical, physical)
+
+
+def _prove_column(
+    table: PinnedTableProof,
+    column: exp.Column,
+    location: str,
+) -> AdmissionBlocker | None:
+    if column.table and not _qualifier_matches(
+        ".".join(part.name.casefold() for part in column.parts[:-1]), table.table_fqn
+    ):
+        return AdmissionBlocker(
+            code="TABLE_MISMATCH",
+            message="column qualifier conflicts with the pinned source table",
+            location=location,
+        )
+    name = _normalize_identifier(column.name)
+    matches = [item for item in table.columns if _normalize_identifier(item) == name]
+    if not matches:
+        return AdmissionBlocker(
+            code="COLUMN_NOT_FOUND",
+            message=f"column {column.name!r} is absent from the pinned table",
+            location=location,
+        )
+    if len(matches) > 1:
+        return AdmissionBlocker(
+            code="COLUMN_AMBIGUOUS",
+            message=f"column {column.name!r} has case-insensitive duplicate definitions",
+            location=location,
+        )
+    return None
+
+
+def _parse_column_reference(value: str) -> exp.Column:
+    node = _parse_single_sql(value, reject_queries=True)
+    if not isinstance(node, exp.Column) or not node.name:
+        raise ValueError(f"{value!r} is not a physical column reference")
+    return node
+
+
+def _rewrite_predicate(
+    predicate: str,
+    table_fqn: str,
+    logical_field_map: Mapping[str, str],
+) -> str:
+    node = _parse_single_sql(predicate, reject_queries=True)
+    _validate_filter_ast(node)
+    if any(not _qualifier_matches(qualifier, table_fqn) for qualifier in _column_qualifiers(node)):
+        raise ValueError("filter table qualifier does not match the source table")
+    field_map = {_normalize_identifier(key): value for key, value in logical_field_map.items()}
+
+    def replace_column(current: exp.Expression) -> exp.Expression:
+        if not isinstance(current, exp.Column):
+            return current
+        physical = _normalize_identifier(current.name)
+        logical = field_map.get(physical, physical)
+        if not _IDENTIFIER.fullmatch(logical):
+            raise ValueError("logical field names must be Ossie identifiers")
+        return exp.column(logical)
+
+    return node.transform(replace_column).sql(dialect="presto")
+
+
+def _unique_blockers(blockers: list[AdmissionBlocker]) -> list[AdmissionBlocker]:
+    seen = set()
+    result = []
+    for blocker in blockers:
+        key = (blocker.code, blocker.location, blocker.message)
+        if key not in seen:
+            seen.add(key)
+            result.append(blocker)
+    return result
