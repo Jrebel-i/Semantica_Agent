@@ -201,3 +201,34 @@ def test_conflict_in_one_window_keeps_both_sides(kb):
         items = list(db.scalars(select(ledger.Evidence)))
         assert len(items) == 2
         assert all(i.status == "CONFLICTED" and i.rules for i in items)
+
+
+def test_disable_thinking_propagates_to_synthesis_requests_and_config(kb):
+    from semantica_agent.modules.distillation import semantic_batches, synthesis_records
+
+    engine, settings, run = prepare(kb, 1)
+    default_models = semantic_batches.platform(engine, settings)
+    assert all(
+        "disable_thinking" not in m
+        for m in synthesis_records.configuration(default_models)["models"]
+    )
+
+    settings.zone_a_disable_thinking_models = {"qwen-max"}
+    disabled_models = semantic_batches.platform(engine, settings)
+    assert [m.disable_thinking for m in disabled_models] == [False, True]
+    cfg = synthesis_records.configuration(disabled_models)
+    assert cfg["models"][0].get("disable_thinking") is None
+    assert cfg["models"][1]["disable_thinking"] is True
+
+    envelopes = []
+
+    class Capture(Local):
+        def complete(self, **kw):
+            envelopes.append(json.loads(kw["request"]))
+            return super().complete(**kw)
+
+    result = analyze(engine, settings, run.run_id, client=Capture())
+    assert result.phase == "merged"
+    assert len(envelopes) == 2
+    assert "thinking" not in envelopes[0]
+    assert envelopes[1]["thinking"] == {"type": "disabled"}

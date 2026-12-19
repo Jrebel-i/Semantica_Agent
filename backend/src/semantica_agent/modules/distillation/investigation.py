@@ -200,6 +200,7 @@ class _Platform:
     version: int
     key: str = field(repr=False)
     window: ModelBudget
+    disable_thinking: bool = False
 
 
 def _platform(engine, settings, *, verify=False):
@@ -219,13 +220,26 @@ def _platform(engine, settings, *, verify=False):
         owner_id="platform",
         purpose=PURPOSE_PLATFORM_LLM_SK,
     ).secret
-    return _Platform(url, model, version, key, settings.platform_model_budgets[model])
+    return _Platform(
+        url,
+        model,
+        version,
+        key,
+        settings.platform_model_budgets[model],
+        model in settings.zone_a_disable_thinking_models,
+    )
 
 
 def _ask(client, config, budget, data, attempt):
     _check_data(data, config.key)
     window = config.window
-    request = synthesis.serialize(window, config.model, _SYSTEM, data)
+    request = synthesis.serialize(
+        window,
+        config.model,
+        _SYSTEM,
+        data,
+        disable_thinking=config.disable_thinking,
+    )
     timeout = min(30, budget.left())
     with attempt.model(
         budget.rounds + 1, len(request), window.output_reserve, timeout
@@ -352,7 +366,15 @@ def investigate(
                 raise BudgetError
             before = budget.calls
             try:
-                loaded = len(synthesis.serialize(config.window, config.model, _SYSTEM, data))
+                loaded = len(
+                    synthesis.serialize(
+                        config.window,
+                        config.model,
+                        _SYSTEM,
+                        data,
+                        disable_thinking=config.disable_thinking,
+                    )
+                )
                 pool = synthesis.Round(config.window, loaded=loaded)
             except BudgetError:
                 # Keep one local evidence page for the reviewer. Nothing enters a model request.

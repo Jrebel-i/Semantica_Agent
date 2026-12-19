@@ -7,19 +7,26 @@ from threading import Lock
 from semantica_agent.request_budget import BudgetError, ModelBudget
 
 
-def serialize(window: ModelBudget, model: str, system: str, data: dict) -> bytes:
-    request = json.dumps(
-        dict(
-            model=model,
-            temperature=0,
-            max_tokens=window.output_reserve,
-            messages=[
-                dict(role="system", content=system),
-                dict(role="user", content=json.dumps(data, ensure_ascii=False)),
-            ],
-        ),
-        ensure_ascii=False,
-    ).encode()
+def serialize(
+    window: ModelBudget,
+    model: str,
+    system: str,
+    data: dict,
+    *,
+    disable_thinking: bool = False,
+) -> bytes:
+    body = dict(
+        model=model,
+        temperature=0,
+        max_tokens=window.output_reserve,
+        messages=[
+            dict(role="system", content=system),
+            dict(role="user", content=json.dumps(data, ensure_ascii=False)),
+        ],
+    )
+    if disable_thinking:
+        body["thinking"] = {"type": "disabled"}
+    request = json.dumps(body, ensure_ascii=False).encode()
     window.check_synthesis(request)
     return request
 

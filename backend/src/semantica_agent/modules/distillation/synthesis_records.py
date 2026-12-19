@@ -87,7 +87,15 @@ def digest(value):
 
 def configuration(models):
     return dict(
-        models=[dict(model=m.model, version=m.version, budget=m.window.version) for m in models],
+        models=[
+            dict(
+                model=m.model,
+                version=m.version,
+                budget=m.window.version,
+                **({"disable_thinking": True} if getattr(m, "disable_thinking", False) else {}),
+            )
+            for m in models
+        ],
         prompt=digest([semantic_extract.MAP_SYSTEM, semantic_reduce._SYSTEM]),
         rules="semantic-v4",
         schema=digest(

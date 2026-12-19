@@ -251,7 +251,11 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
                 for key, values in rules.items()
             }
             merged, review = semantic_reduce.reduce_rules(
-                structured, window=model.window, model=model.model, invoke=journal.reduce
+                structured,
+                window=model.window,
+                model=model.model,
+                invoke=journal.reduce,
+                disable_thinking=getattr(model, "disable_thinking", False),
             )
             issues.update(review)
             for key, values in structured.items():

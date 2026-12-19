@@ -53,7 +53,13 @@ def _batch(target, sources, models, limit):
         if minimum > model.window.output_reserve:
             raise BudgetError("输出预留不足以覆盖本批证据")
         requests.append(
-            synthesis.serialize(model.window, model.model, semantic_extract.MAP_SYSTEM, payload)
+            synthesis.serialize(
+                model.window,
+                model.model,
+                semantic_extract.MAP_SYSTEM,
+                payload,
+                disable_thinking=getattr(model, "disable_thinking", False),
+            )
         )
     return Batch(sources, *requests)
 
@@ -132,9 +138,13 @@ class Calls:
         model = self.models[stage == "verify"]
         length = model.window.check_synthesis(request)
         envelope = json.loads(request)
-        if (envelope["model"], envelope["max_tokens"]) != (
+        expected_thinking = (
+            {"type": "disabled"} if getattr(model, "disable_thinking", False) else None
+        )
+        if (envelope["model"], envelope["max_tokens"], envelope.get("thinking")) != (
             model.model,
             model.window.output_reserve,
+            expected_thinking,
         ):
             raise BudgetError("请求与模型配置不一致")
         investigation._check_data(json.loads(envelope["messages"][-1]["content"]), model.key)
@@ -145,7 +155,7 @@ class Calls:
         attempt = synthesis.Attempt(key, ledger)
         reserve = model.window.output_reserve
         try:
-            with attempt.model(1, length, reserve, 30, batches=int(stage == "map")) as timeout:
+            with attempt.model(1, length, reserve, 90, batches=int(stage == "map")) as timeout:
                 response = (self.client or investigation.HttpInvestigator(attempt)).complete(
                     base_url=model.url,
                     model=model.model,

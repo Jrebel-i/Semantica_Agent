@@ -43,7 +43,7 @@ def _groups(keys, rules):
         yield part
 
 
-def _review_group(dimension, keys, rules, window, model, invoke):
+def _review_group(dimension, keys, rules, window, model, invoke, *, disable_thinking=False):
     # A valid response can flag every member. Check that bound even if
     # the gateway would usually return an empty list.
     if len(json.dumps({"review": keys})) > window.output_reserve:
@@ -57,6 +57,7 @@ def _review_group(dimension, keys, rules, window, model, invoke):
             model,
             _SYSTEM,
             payload,
+            disable_thinking=disable_thinking,
         )
     except BudgetError:
         return dict.fromkeys(keys, _LIMIT)
@@ -182,7 +183,12 @@ def _unresolved(rule, definitions):
 
 
 def reduce_rules(
-    by_source: dict[str, list[Rule]], *, window: ModelBudget, model: str, invoke
+    by_source: dict[str, list[Rule]],
+    *,
+    window: ModelBudget,
+    model: str,
+    invoke,
+    disable_thinking: bool = False,
 ) -> tuple[dict[str, Rule], dict[str, str]]:
     """Deduplicate exact rules while retaining every origin for any required readback."""
     rules = {}
@@ -212,7 +218,17 @@ def reduce_rules(
         for dimension, keys in dimensions.items():
             for part in _groups(keys, rules):
                 if len(part) > 1:
-                    review.update(_review_group(dimension, part, rules, window, model, invoke))
+                    review.update(
+                        _review_group(
+                            dimension,
+                            part,
+                            rules,
+                            window,
+                            model,
+                            invoke,
+                            disable_thinking=disable_thinking,
+                        )
+                    )
     definitions = defaultdict(list)
     for key, rule in rules.items():
         if key not in review and rule.statement_type == "definition" and not rule.formula:
