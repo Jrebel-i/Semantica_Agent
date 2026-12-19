@@ -15,6 +15,11 @@ from semantica_agent.modules.distillation.evidence_identity import evidence_fing
 from semantica_agent.modules.distillation.models import DistillationProposal
 from semantica_agent.modules.distillation.semantic_extract import validate_extract
 from semantica_agent.modules.distillation.semantic_pipeline import analyze
+from semantica_agent.modules.documents.statements import (
+    is_observed_distribution_text,
+    narrative_restricted,
+    validate_statement_route,
+)
 from semantica_agent.modules.jobs.models import BackgroundJob
 from semantica_agent.modules.jobs.usecases import claim_job
 
@@ -93,8 +98,216 @@ def test_restricted_statements_never_become_skip_or_process(text):
         }
 
 
-def test_same_anchor_requires_each_distinct_statement():
+def test_shorthand_has_one_structured_route():
+    from semantica_agent.modules.documents.statements import ROUTE_CONTRACT
 
+    assert (
+        "SUM(...) shorthand without a full operand is definition/primary_def/DEFINITIONAL, "
+        "never aggregation or skip."
+    ) in ROUTE_CONTRACT
+
+
+def test_statement_route_matrix_is_closed_and_exact():
+    valid = {
+        "definition": ("primary_def", "DEFINITIONAL"),
+        "formula": ("formula", "DEFINITIONAL"),
+        "enum": ("enum_dict", "DEFINITIONAL"),
+        "filter": ("primary_def", "DEFINITIONAL"),
+        "exception": ("boundary_patch", "DEFINITIONAL"),
+        "boundary": ("boundary_patch", "DISCUSSION_OR_TEMPORAL"),
+        "process": ("context", "SCENARIO_CONTEXT"),
+        "scenario": ("context", "SCENARIO_CONTEXT"),
+        "reference": ("context", "SCENARIO_CONTEXT"),
+        "skip": ("note", "SKIP_DISTILL"),
+    }
+    for statement_type, (role, triage) in valid.items():
+        _, ok = validate_statement_route(
+            dict(statement_type=statement_type, mention_role=role, triage_category=triage),
+            allow_defaults=False,
+        )
+        assert ok, statement_type
+    for role in (
+        "condition",
+        "field_source",
+        "table_reference",
+        "aggregation",
+        "time_semantics",
+        "dimension",
+        "source_ranking",
+    ):
+        assert not validate_statement_route(
+            dict(statement_type="definition", mention_role=role, triage_category="DEFINITIONAL"),
+            allow_defaults=False,
+        )[1]
+    assert not validate_statement_route(
+        dict(statement_type="formula", mention_role="primary_def", triage_category="DEFINITIONAL"),
+        allow_defaults=False,
+    )[1]
+    assert not validate_statement_route(
+        dict(
+            statement_type="filter", mention_role="primary_def", triage_category="SCENARIO_CONTEXT"
+        ),
+        allow_defaults=False,
+    )[1]
+
+
+def test_narrative_guard_allows_metadata_and_verified_distribution_only():
+    assert not narrative_restricted("variant_001.md", statement_type="skip")
+    assert not narrative_restricted("历史口径说明", statement_type="reference")
+    assert not narrative_restricted("查询时填写 <time>", statement_type="process")
+    table = (
+        "| status | frequency | sample date |\n|---|---|---|\n"
+        "| paid | 12 | 2026-01-01 |\n| new | 5 | 2026-02-01 |"
+    )
+    assert is_observed_distribution_text(table)
+    assert not narrative_restricted(table, statement_type="skip")
+    for bad in ("仅限会员", "退款排除", "金额 >= 10", "2026 年起生效"):
+        assert narrative_restricted(
+            f"| status | frequency |\n|---|---|\n| paid | {bad} |",
+            statement_type="skip",
+        )
+
+
+FREQUENCY_TABLE = (
+    "| 来源看板 | 查询次数 | 最近使用 |\n|---|---|---|\n"
+    "| 订单 | 5 | 2026-01-01 |\n| 支付 | 4 | 2026-02-01 |\n"
+    "| 退款 | 3 | 2026-03-01 |\n| 出票 | 1 | 2026-04-01 |"
+)
+
+
+def audit_skip(text, summary):
+    item = dict(
+        statement(summary, "skip", "SKIP_DISTILL"),
+        mention_role="note",
+        end_line=len(text.splitlines()),
+    )
+    return {d["code"] for d in audit_statements(text, [item], [item])["verification_diffs"]}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        FREQUENCY_TABLE.replace("订单", "审核 2 次"),
+        FREQUENCY_TABLE.replace("订单", "仅限会员"),
+        FREQUENCY_TABLE.replace("来源看板", "审核 2 次"),
+        FREQUENCY_TABLE.replace("2026-01-01", "2026-01-01 起"),
+        FREQUENCY_TABLE + "\n按 30% 结算",
+        "| 商品 | frequency | 默认折扣比例 |\n|---|---|---|\n| 订单 | 5 | 10% |",
+        "| 商品 | frequency | 最低购买次数 |\n|---|---|---|\n| 订单 | 5 | 10 |",
+        "| 商品 | 比例(defaultDiscount) |\n|---|---|\n| 订单 | 5 |",
+        "订单 {{amount >= 10}}",
+        "amount<limit>cost",
+        "amount <limit> cost",
+        "金额<limit>成本",
+        "金额 <limit> 成本",
+        "金额 <limit> cost",
+        "(金额) <limit> (成本)",
+        "order.value <limit> order.cost",
+        "parameter <limit> `order.cost`",
+        "parameter <limit> 〔cost〕",
+        "订单参数 <limit> 退款金额",
+        "{{NOT.eligible}}",
+        "订单NOT.eligible",
+        "event_date >= <time>",
+        "field.10",
+        "NOT.eligible",
+        "schema.SUM(amount)",
+        "金额SUM(amount)",
+        "金额AVG(amount)",
+        "金额MIN(a)",
+        "金额MAX(a)",
+        "金额COUNT(a)",
+        "见附表",
+        "参照第六章",
+        "[变体](https://example.org/a.md)",
+        "退款需审批",
+        "退款应审批",
+        "退款应提交审批",
+        "退款应在到账后审批",
+        "退款应接受审批",
+        "退款应允许撤销",
+        "退款应变为待审核状态",
+        "退款应用原支付渠道退回",
+        "退款应用系统默认渠道退回",
+        "退款应用系统余额抵扣",
+        "订单口径为已支付订单",
+        "订单口径：已支付订单",
+        "订单口径 ：已支付订单",
+        "订单口径包括已支付订单",
+        "订单口径说明：包括已支付订单",
+        "订单定义为已支付订单",
+        "订单公式为金额乘以数量",
+        "订单口径变更",
+        "草案",
+        "不无限制",
+    ],
+)
+def test_skip_rejects_substantive_text_in_both_stages(text):
+    assert "RESTRICTED_STATEMENT" in audit_skip(text, text)
+    item, answer = narrative(text, "skip")
+    item["mentions"][0].update(triage_category="SKIP_DISTILL", mention_role="note")
+    assert validate_extract("ADP", [item], answer)[1]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        FREQUENCY_TABLE,
+        "| 商品 | 比例(%) |\n|---|---|\n| 订单 | 5% |",
+        "| 商品 | 比例（％） |\n|---|---|\n| 订单 | 5％ |",
+        "[变体](variant_001.md)",
+        "查询时填写 <time>",
+        "查询时填写 <time> 参数",
+        "供应商对应历史口径说明",
+    ],
+)
+def test_skip_accepts_clean_observations_and_navigation_in_both_stages(text):
+    assert not audit_skip(text, text)
+    item, answer = narrative(text, "skip")
+    item["mentions"][0].update(triage_category="SKIP_DISTILL", mention_role="note")
+    assert not validate_extract("ADP", [item], answer)[1]
+
+
+@pytest.mark.parametrize(
+    "invented",
+    [
+        "审核 2 次",
+        "按 30% 结算",
+        "2026-01-01 起",
+        "退款需审批",
+        "查询 40 次",
+        "次数 5.4",
+        "次数 -5",
+        "次数 5/4",
+        "次数 5 / 4",
+        "计算结果 5 − 4",
+        "计算结果 (5) − (4)",
+        "计算结果 −(5)",
+        "计算结果 `5` − `4`",
+        "【5】 − 【4】",
+        "_(5)_ / _(4)_",
+        "_【2026-01-01】_起",
+        "_(5)_ - _(4)_",
+        "_(5)_ * _(4)_",
+        "_(5)_ ∕ _(4)_",
+        "_(5)_ ⁄ _(4)_",
+        "_(5)_ ∗ _(4)_",
+        "_(5)_ ≧ _(4)_",
+        "(5) · (4)",
+        "(5) 乘以 (4)",
+        "【2026-01-01】起",
+        "5 ^ 4",
+        "次数 −5",
+        "次数 54",
+    ],
+)
+def test_skip_summary_can_only_reuse_exact_observations(invented):
+    summary = "订单 5 2026-01-01 支付 4 2026-02-01 退款 3 2026-03-01 出票 1 2026-04-01"
+    assert not audit_skip(FREQUENCY_TABLE, summary)
+    assert "RESTRICTED_STATEMENT" in audit_skip(FREQUENCY_TABLE, summary + " " + invented)
+
+
+def test_same_anchor_requires_each_distinct_statement():
     claims = ["订单按原价结算。", "订单按月入账。"]
     text = "".join(claims)
     mentions = [
@@ -108,7 +321,6 @@ def test_same_anchor_requires_each_distinct_statement():
         )
         for s in claims
     ]
-
     for checked in (mentions[:1], mentions[1:], mentions[:1] * 2):
         assert "MISSING_STATEMENT" in {
             x["code"] for x in audit_statements(text, mentions, checked)["verification_diffs"]
@@ -127,7 +339,10 @@ def audit_statements(text, mentions, checked):
         content_sha256="a" * 64,
         parser_version="v2",
         normalized_text=text,
-        lines=[dict(text=text, line_no=1, section_id="sec_1")],
+        lines=[
+            dict(text=line, line_no=n, section_id="sec_1")
+            for n, line in enumerate(text.splitlines(), 1)
+        ],
         sections=[dict(section_id="sec_1")],
         parser_warnings=[],
         generated_payload=dict(mentions=mentions, candidates=[]),

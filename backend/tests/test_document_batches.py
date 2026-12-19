@@ -130,7 +130,7 @@ def test_large_table_resumes_only_failed_verification_and_locates_each_source(kb
     )
     task = stage(client, text)
     assert task["status"] == "failed"
-    assert len(task.get("batches", [])) > 4
+    assert len(task.get("batches", [])) > 4, task.get("error_code")
     assert task["batches"][0]["stage"] == "verify_failed"
     url = f"{ZONE}/migration-tasks/{task['task_id']}"
     assert client.post(url + "/confirm", json=dict(manifest_sha256="a" * 64)).status_code == 409
@@ -643,6 +643,56 @@ def test_pre_contract_plan_can_resume_only_its_original_prompt():
         old = batches.serialize_request(phase, "m", budget, **resumed[0])
         assert b"legacy_classify" not in old and b"enum/filter" not in old
         assert b"enum/filter" in batches.serialize_request(phase, "m", budget, **current[0])
+
+
+def test_frozen_guided_navigation_plan_replays_pre_phase_three_prompt():
+    from types import SimpleNamespace
+
+    from semantica_agent.modules.documents import batches, notices, references, review
+    from semantica_agent.request_budget import ModelBudget
+
+    names = ("g", "v")
+    budget = ModelBudget(window=16000, output=1024, margin=512)
+    settings = SimpleNamespace(
+        platform_model_budgets=dict.fromkeys(names, budget),
+        zone_a_model_budgets={},
+        zone_a_navigation_context=False,
+        zone_a_max_batch_bytes=None,
+        zone_a_disable_thinking_models=(),
+    )
+    lines = [dict(line_no=1, text="标题", section_id="s")]
+    args = (lines, [dict(title="标题", start_line=1, level=1)], "v", "sha", "url")
+    source = dict(review_notices=[dict(code="NAVIGATION_PREVIEW", start_line=1)])
+    guidance = {
+        stage: review.LEGACY_GUIDANCE
+        + example
+        + review.template_guidance(lines)
+        + references.RULE
+        + notices.LEGACY_RULE
+        for stage, example in review.LEGACY_EXAMPLES.items()
+    }
+    # Frozen pre-Phase-3 guided plan with legacy_classify=True at 5d4baa0.
+    digest = "801bc8e9fbcb4e48b1d6b5ef13233a6e90eb0fb6810fe13e3888535424314487"
+    _, resumed, _ = batches.migration_plan(settings, names, source, *args, digest, False)
+    assert resumed[2] == digest
+    assert resumed[0]["legacy_classify"] is True
+    assert resumed[0]["review_guidance"] == guidance
+    # Ordinary frozen HEAD (5d4baa0) plans replay identically across all window tiers.
+    for window, expected_digest in (
+        (8000, "afef9e0fbc5a4f63cc6ef58f7fdceaabe42fc4d1e28f6e717b8d3e2e7fb3c7a7"),
+        (16000, "136a7f2ac6fffebcb25e4a2d051346f03dbd1043f69cdf50cec446eb5464fe46"),
+        (64000, "d30bcf8ef34e374c4c3fbdc0e2f6a044f60dfc6e4f920f343fb792b23fda5518"),
+    ):
+        sized = SimpleNamespace(
+            **{
+                **settings.__dict__,
+                "platform_model_budgets": dict.fromkeys(
+                    names, ModelBudget(window=window, output=1024, margin=512)
+                ),
+            }
+        )
+        _, replayed, _ = batches.migration_plan(sized, names, source, *args, expected_digest, False)
+        assert replayed[2] == expected_digest
 
 
 def test_frozen_plan_preserves_original_instructions():
@@ -1939,6 +1989,47 @@ def test_typed_reconciliation_rejects_warning_or_unconfirmed_verifier():
     )
     for verified in (dict(base, status="warning"), dict(base, status="ok", confirmed_proofs=[])):
         assert references.reconcile(piece, gen, verified, facts)["pending_verification_items"]
+
+
+def test_navigation_preview_blocks_structured_and_normative_narrative_routes():
+    from semantica_agent.modules.documents import notices
+
+    for item, expected in (
+        *(
+            (dict(triage_category="SKIP_DISTILL", statement_type=kind), "PREVIEW_AS_DEFINITION")
+            for kind in ("filter", "定义", " formula ", "process", "scenario")
+        ),
+        (dict(triage_category="SKIP_DISTILL", statement_type="formula"), "PREVIEW_AS_DEFINITION"),
+        (
+            dict(
+                triage_category="SCENARIO_CONTEXT",
+                mention_role="context",
+                summary_claim="订单流程",
+            ),
+            "PREVIEW_AS_DEFINITION",
+        ),
+        (
+            dict(
+                triage_category="SKIP_DISTILL",
+                statement_type="skip",
+                mention_role="note",
+                summary_claim="仅限会员",
+            ),
+            "RESTRICTED_STATEMENT",
+        ),
+    ):
+        verification = {
+            "verified_mentions": [dict(start_line=2, end_line=2, **item)],
+            "verification_diffs": [],
+        }
+        notices.guard(verification, [{"code": "NAVIGATION_PREVIEW", "start_line": 2}])
+        assert {row["code"] for row in verification["verification_diffs"]} == {expected}
+
+
+def test_distribution_cells_preserve_escaped_pipes_and_match_code_delimiters():
+    from semantica_agent.modules.documents.statements import _table_cells
+
+    assert _table_cells(r"| ``a|`b`` | 5 | label\|") == ["``a|`b``", "5", r"label\|"]
 
 
 def test_distribution_detector_ignores_rules_and_fenced_tables():

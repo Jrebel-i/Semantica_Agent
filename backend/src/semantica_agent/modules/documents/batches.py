@@ -15,11 +15,10 @@ from . import legacy_review, notices, references, review
 from .migrator import (
     ANCHOR_RULE,
     COMPACT_RULE,
-    LEGACY_PROMPTS,
-    PROMPTS,
     SOURCE_RULE,
     VERIFY_RULE,
     DualModelCallError,
+    migration_prompts,
     serialize_request,
     valid_mention,
 )
@@ -122,7 +121,10 @@ def plan_digest(
     legacy = original.pop("legacy_classify", False)
     identity = [
         PLAN_VERSION,
-        LEGACY_PROMPTS if legacy else PROMPTS,
+        {
+            stage: migration_prompts(model.budget, legacy)[stage]
+            for stage, model in zip(("generate", "verify"), models, strict=True)
+        },
         original,
         parser,
         digest,
@@ -674,14 +676,17 @@ def migration_plan(
 ):
     args = (lines, sections, parser, content_hash, endpoint, frozen, renew_verifier)
     if frozen:
-        # Only reuse pre-contract requests on an exact digest match.
-        try:
-            old = _migration_plan(settings, names, dict(source, legacy_classify=True), *args)
-        except DualModelCallError:
-            pass
-        else:
-            if old[1][2] == frozen:
-                return old
+        # Only reuse pre-contract or immediately preceding HEAD plans on an exact digest match.
+        for legacy_mode in (True, "prior"):
+            try:
+                old = _migration_plan(
+                    settings, names, dict(source, legacy_classify=legacy_mode), *args
+                )
+            except DualModelCallError:
+                pass
+            else:
+                if old[1][2] == frozen:
+                    return old
     return _migration_plan(settings, names, source, *args)
 
 
@@ -702,8 +707,22 @@ def _migration_plan(
         disable_thinking_models=settings.zone_a_disable_thinking_models,
     )
     hints = template_guidance(lines)
-    examples = review.LEGACY_EXAMPLES if source.get("legacy_classify") else EXAMPLES
-    guided = dict(source, review_guidance={k: GUIDANCE + v + hints for k, v in examples.items()})
+    legacy_mode = source.get("legacy_classify")
+    if legacy_mode is True:
+        examples = review.LEGACY_EXAMPLES
+        guidance_text = review.LEGACY_GUIDANCE
+        notice_rule = notices.LEGACY_RULE
+    elif legacy_mode == "prior":
+        examples = review.PRIOR_EXAMPLES
+        guidance_text = review.LEGACY_GUIDANCE
+        notice_rule = notices.LEGACY_RULE
+    else:
+        examples = EXAMPLES
+        guidance_text = GUIDANCE
+        notice_rule = notices.RULE
+    guided = dict(
+        source, review_guidance={k: guidance_text + v + hints for k, v in examples.items()}
+    )
     if frozen and overrides and all(name in baseline for name in names):
         old = [Model(name, baseline[name]) for name in names]
         # The pilot also used the disabled flag on both models. Only accept
@@ -773,7 +792,7 @@ def _migration_plan(
                     review_notices=notes,
                     **({"linked_excerpts": linked} if linked else {}),
                     review_guidance={
-                        k: v + references.RULE + notices.RULE + extra
+                        k: v + references.RULE + notice_rule + extra
                         for k, v in guided["review_guidance"].items()
                     },
                 )

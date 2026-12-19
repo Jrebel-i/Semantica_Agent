@@ -4,12 +4,31 @@ import re
 
 from . import review
 from .references import LINK
+from .statements import narrative_restricted, validate_statement_route
 
-RULE = """
+LEGACY_RULE = """
 review_notices 是程序已记录的提示。只对会使当前候选事实错误或不完整的问题提出阻断，
 不要把提示本身复制到 pending_verification_items 或 verification_diffs。
 NAVIGATION_PREVIEW 所在行仅供导航。保留选择条件、目标、频次及原文明确的限制，
 只按 SCENARIO_CONTEXT 提取导航关系，禁止从预览产生可执行公式或筛选规则。
+不能以预览缺少详情、链接模板不是实体文件、需要读另一篇作为核验差异。
+核验时只判断这条导航关系是否忠实，不要求导航页能独立完成计算。
+DOCUMENT_REVIEW 仅表示文档流程未结束，不能据此推断业务未生效或填充日期。
+参数实参和使用频次的样例不定义固定过滤条件。区分加工时已经内置的条件与查询时
+需要额外应用的条件。列存在不证明字段映射、状态码含义或加工逻辑，静态血缘只说明依赖。
+OBSERVED_DISTRIBUTION 和 SQL_TEMPLATE 仅为信息提示，不能降低阻断级别，也不得复制到
+pending_verification_items 或 verification_diffs。统计频次/分布表记录历史样本，不能证明固定过滤、
+默认值、穷举枚举或互斥性。SQL 模板提示只要求区分显式模板参数与硬编码谓词，须结合文档声明核实，
+不能臆造默认值或压制真实过滤、范围、日期冲突。
+若独立公式不全、引用错误、口径冲突、必需条件缺失或缺乏业务证据仍须列为待核对，
+逐条写明 reason、start_line、end_line，不可降低严重程度。没有未决项方可返回 ok。
+"""
+
+RULE = """
+review_notices 是程序已记录的提示。只对会使当前候选事实错误或不完整的问题提出阻断，
+不要把提示本身复制到 pending_verification_items 或 verification_diffs。
+NAVIGATION_PREVIEW 所在行仅供导航。应路由为 SKIP_DISTILL / skip / note，只有明确引用已批准 Zone C
+主题时才可用 SCENARIO_CONTEXT / reference / context。禁止从预览产生可执行公式或筛选规则。
 不能以预览缺少详情、链接模板不是实体文件、需要读另一篇作为核验差异。
 核验时只判断这条导航关系是否忠实，不要求导航页能独立完成计算。
 DOCUMENT_REVIEW 仅表示文档流程未结束，不能据此推断业务未生效或填充日期。
@@ -128,18 +147,28 @@ def collect(lines, facts, lineage):
 def guard(verification, notes):
     previews = {i["start_line"] for i in notes if i["code"] == "NAVIGATION_PREVIEW"}
     for item in verification["verified_mentions"]:
-        if item.get("triage_category") != "DEFINITIONAL":
+        if not any(item["start_line"] <= n <= item["end_line"] for n in previews):
             continue
-        if any(item["start_line"] <= n <= item["end_line"] for n in previews):
-            verification["verification_diffs"].append(
-                dict(
-                    code="PREVIEW_AS_DEFINITION",
-                    message="导航行被用作独立定义，请核对详情原文。",
-                    start_line=item["start_line"],
-                    end_line=item["end_line"],
-                    severity="warning",
-                )
+        (triage, _role, statement), valid = validate_statement_route(item)
+        if not valid or triage == "DEFINITIONAL" or statement not in ("skip", "reference"):
+            code = "PREVIEW_AS_DEFINITION"
+        elif narrative_restricted(item.get("summary_claim", ""), statement_type=statement):
+            code = "RESTRICTED_STATEMENT"
+        else:
+            continue
+        verification["verification_diffs"].append(
+            dict(
+                code=code,
+                message=(
+                    "导航行被用作独立定义，请核对详情原文。"
+                    if code == "PREVIEW_AS_DEFINITION"
+                    else "导航行含有限定或规范性陈述，请核对详情原文。"
+                ),
+                start_line=item["start_line"],
+                end_line=item["end_line"],
+                severity="warning",
             )
+        )
 
 
 CONTEXT_RULE = """

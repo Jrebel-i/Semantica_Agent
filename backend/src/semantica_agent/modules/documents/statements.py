@@ -15,6 +15,364 @@ STATEMENT_ROLES = {
     "reference": "context",
     "skip": "note",
 }
+TRIAGE_BY_ROLE = {
+    "primary_def": {"DEFINITIONAL", "DISCUSSION_OR_TEMPORAL"},
+    "formula": {"DEFINITIONAL", "DISCUSSION_OR_TEMPORAL"},
+    "boundary_patch": {"DEFINITIONAL", "DISCUSSION_OR_TEMPORAL"},
+    "enum_dict": {"DEFINITIONAL", "DISCUSSION_OR_TEMPORAL"},
+    "context": {"SCENARIO_CONTEXT"},
+    "note": {"SKIP_DISTILL"},
+}
+STRUCTURED_TYPES = frozenset({"definition", "formula", "enum", "filter", "exception", "boundary"})
+NARRATIVE_TYPES = frozenset({"process", "scenario", "reference", "skip"})
+
+ROUTE_CONTRACT = (
+    "Closed route sets only. triage_category is one of DEFINITIONAL, "
+    "DISCUSSION_OR_TEMPORAL, SCENARIO_CONTEXT, SKIP_DISTILL. statement_type is one of "
+    "definition, formula, enum, filter, exception, boundary, process, scenario, reference, skip. "
+    "mention_role is one of primary_def, formula, boundary_patch, enum_dict, context, note. "
+    "Never invent condition, field_source, table_reference, aggregation, time_semantics, "
+    "dimension, or source_ranking. Use DEFINITIONAL, or DISCUSSION_OR_TEMPORAL only for a real "
+    "change or dispute, for definition->primary_def, formula->formula, enum->enum_dict, "
+    "filter->primary_def, exception/boundary->boundary_patch. Fixed and parameterized filters "
+    "such as event_date >= <start_date> are filter/primary_def. Use SCENARIO_CONTEXT for "
+    "process/scenario/reference->context only when it is pure flow, scenario-metric membership, "
+    "or an approved Zone C topic reference. Use SKIP_DISTILL for skip->note for provenance notes, "
+    "physical table or field source listings without business rules, Zone A navigation previews, "
+    "and observed frequency/distribution tables without normative rules. SUM(...) shorthand "
+    "without a full operand is definition/primary_def/DEFINITIONAL, never aggregation or skip. "
+    "Dimension or time semantics attached "
+    "to a metric are definition/primary_def/DEFINITIONAL, or formula/formula/DEFINITIONAL when "
+    "part of a complete formula."
+)
+
+
+def validate_statement_route(item, *, allow_defaults=True):
+    triage = str(item.get("triage_category") or "").strip()
+    statement = statement_type(item)
+    role = item.get("mention_role")
+    if allow_defaults:
+        if not statement:
+            statement = {"SCENARIO_CONTEXT": "process", "SKIP_DISTILL": "skip"}.get(triage, "")
+        if role in (None, ""):
+            role = STATEMENT_ROLES.get(statement, "primary_def")
+    else:
+        if not statement or statement not in STATEMENT_ROLES:
+            return (str(triage or ""), str(role or ""), statement), False
+        if not role or role != STATEMENT_ROLES[statement]:
+            return (str(triage or ""), str(role or ""), statement), False
+    role = str(role or "").strip()
+    valid = (
+        role in TRIAGE_BY_ROLE
+        and (not statement or STATEMENT_ROLES.get(statement) == role)
+        and triage in TRIAGE_BY_ROLE.get(role, set())
+    )
+    return (triage, role, statement), valid
+
+
+_FORMULA_CALL = re.compile(r"(?<![A-Za-z0-9_])(?:SUM|AVG|MIN|MAX|COUNT)\s*\(", re.I)
+_COMPARE_OP = re.compile(r"[=<>≤≥≠]|!=|==")
+_ASCII_QUALIFIERS = re.compile(
+    r"(?<![A-Za-z0-9_])(?:no|not|cannot|never|except\w*|exclud\w*|unless|without|only|if|but|"
+    r"until|before|after|since|effective|valid|must|per|subject to)(?![A-Za-z0-9_])|n't\b",
+    re.I,
+)
+_TECH_TOKEN = re.compile(
+    r"(?<![A-Za-z0-9_])(?:[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+|"
+    r"[A-Za-z_]+_\d+[A-Za-z0-9_]*)(?![A-Za-z0-9_])"
+)
+_PLACEHOLDER = re.compile(
+    r"(?<![\w=<>≤≥≠+\-*/])"
+    r"(?:\{\{[A-Za-z_][\w.-]{0,79}\}\}|\$\{[A-Za-z_][\w.-]{0,79}\}|<[A-Za-z_][\w.-]{0,79}>)"
+    r"(?![\w=<>≤≥≠+\-*/])"
+)
+_OBS_SPAN = re.compile(
+    r"(?<![A-Za-z0-9_.+\-−–—/])"
+    r"(?:\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?"
+    r"|(?:[约~≈]\s*)?[+\-−–—]?\d+(?:[,./\-−–—]\d+)*(?:\s*(?:%|％|次|条|笔|个))?)"
+    r"(?![A-Za-z0-9_.+\-−–—/])"
+)
+_NARRATIVE_SUBSTANTIVE = re.compile(
+    r"需(?!要查阅详情)|"
+    r"(?<![供对响适反效相回接呼])应|"
+    r"口径(?!说明$|概览$|索引$|列表$|导航$)|"
+    r"包括|包含|草案|待定|争议|冲突|分歧|讨论|变更|定义|公式|枚举|边界|"
+    r"(?<![A-Za-z0-9_])(?:draft|enum|boundary|temporal|discussion|filter|definition|formula)(?![A-Za-z0-9_])",
+    re.I,
+)
+_OBS_ARITH_WORD = re.compile(
+    r"乘以|除以|加上|减去|相加|相减|相乘|相除|计算结果|合计|总计|折算|抵扣|起|"
+    r"(?<![A-Za-z0-9_])(?:plus|minus|times|divided|mod)(?![A-Za-z0-9_])",
+    re.I,
+)
+_OBS_SAFE_PUNCT = frozenset("，,。；;：:、")
+_ANGLE_PARAM_INTRO = re.compile(
+    r"(?:填写|输入|指定|传入|替换|占位符|参数|变量|"
+    r"(?<![A-Za-z0-9_.])(?:parameter|placeholder))(?:\s*[:：])?\s*$",
+    re.I,
+)
+_ANGLE_PARAM_TAIL = re.compile(r"^(?:\s*(?:参数|值|区间|日期|时间|占位符))?\s*[。.;；，,]*$")
+
+
+def narrative_restricted(
+    text: str, *, statement_type: str = "", allowed_observation_tokens=None, _check_table=True
+) -> bool:
+    cleaned = unicodedata.normalize("NFKC", text).strip()
+    if not cleaned:
+        return True
+    if statement_type == "skip":
+        if _check_table and extract_observed_distribution_tokens(cleaned)[0]:
+            return False
+        if allowed_observation_tokens:
+            allowed = {unicodedata.normalize("NFKC", t).strip() for t in allowed_observation_tokens}
+
+            def _strip_obs(match):
+                token = match.group(0)
+                if token not in allowed:
+                    return token
+                before = cleaned[: match.start()]
+                after = cleaned[match.end() :]
+                if re.search(r"[/÷*×+\-−–—^=<>≤≥≠][^\w]*$", before) or re.match(
+                    r"[^\w]*(?:[/÷*×+\-−–—^=<>≤≥≠]|起)", after
+                ):
+                    return token
+                return " "
+
+            cleaned = _OBS_SPAN.sub(_strip_obs, cleaned)
+            if _OBS_ARITH_WORD.search(cleaned) or not all(
+                ch.isalpha() or ch.isspace() or ch in _OBS_SAFE_PUNCT for ch in cleaned
+            ):
+                return True
+    if _FORMULA_CALL.search(cleaned):
+        return True
+    if statement_type == "process":
+        cleaned = re.sub(r"^\s*\d+[.)、]\s+", "", cleaned, flags=re.M)
+    if statement_type == "reference":
+        cleaned = re.sub(r"\]\([^\s)]+\)", "]", cleaned)
+    elif statement_type == "skip":
+        cleaned = re.sub(r"\]\((?!//)[^\s()?#:\\]+\.md\)", "]", cleaned)
+    cleaned = _TECH_TOKEN.sub(
+        lambda m: (
+            m.group(0)
+            if QUALIFIERS.search(m.group(0)) or _ASCII_QUALIFIERS.search(m.group(0))
+            else re.sub(r"\d+", "", m.group(0))
+        ),
+        cleaned,
+    )
+    cleaned = re.sub(r"(?<![不否无未非仅])无限制", "", cleaned)
+
+    def _strip_placeholder(match):
+        token = match.group(0)
+        if QUALIFIERS.search(token) or _ASCII_QUALIFIERS.search(token):
+            return token
+        before = cleaned[: match.start()]
+        after = cleaned[match.end() :]
+        if re.search(r"[=<>≤≥≠+\-−–—*/^][^\w]*$", before) or re.match(
+            r"[^\w]*[=<>≤≥≠+\-−–—*/^]", after
+        ):
+            return token
+        if token.startswith("<"):
+            if not _ANGLE_PARAM_TAIL.fullmatch(after):
+                return token
+            if before.strip() and not _ANGLE_PARAM_INTRO.search(before):
+                return token
+        return ""
+
+    cleaned = _PLACEHOLDER.sub(_strip_placeholder, cleaned)
+    return bool(
+        QUALIFIERS.search(cleaned)
+        or _ASCII_QUALIFIERS.search(cleaned)
+        or _COMPARE_OP.search(cleaned)
+        or _FORMULA_CALL.search(cleaned)
+        or re.search(r"[0-9%％]", cleaned)
+        or (statement_type != "reference" and CITATION.search(cleaned))
+        or _NARRATIVE_SUBSTANTIVE.search(cleaned)
+    )
+
+
+def extract_observed_distribution_tokens(text: str) -> tuple[bool, frozenset[str]]:
+    normalized = unicodedata.normalize("NFKC", text)
+    rows = [
+        {"line_no": index, "text": line} for index, line in enumerate(normalized.splitlines(), 1)
+    ]
+    tables = _observed_distribution_tables(rows)
+    covered = {n for t in tables for n in range(t["start_line"], t["end_line"] + 1)}
+    if not tables or any(row["text"].strip() and row["line_no"] not in covered for row in rows):
+        return False, frozenset()
+
+    allowed_tokens = set()
+    for table in tables:
+        start = table["start_line"]
+        headers = _table_cells(rows[start - 1]["text"])
+        numeric_columns = _distribution_columns(headers)
+        if any(
+            narrative_restricted(
+                _DIST_UNIT_SUFFIX.sub("", h) if col in numeric_columns else h,
+                statement_type="skip",
+                _check_table=False,
+            )
+            for col, h in enumerate(headers)
+        ):
+            return False, frozenset()
+        sample_date_columns = {
+            col
+            for col, h in enumerate(headers)
+            if _SAMPLE_DATE_HEADER.fullmatch(h.strip()) and not _RULE_HEADER.search(h)
+        }
+        for row in rows[start + 1 : table["end_line"]]:
+            for col, val in enumerate(_table_cells(row["text"])):
+                stripped = val.strip("`").strip()
+                if (col in numeric_columns and _NUMERIC_CELL.fullmatch(stripped)) or (
+                    col in sample_date_columns and _ISO_DATE_CELL.fullmatch(stripped)
+                ):
+                    allowed_tokens.add(stripped)
+                elif narrative_restricted(val, statement_type="skip", _check_table=False):
+                    return False, frozenset()
+    return True, frozenset(allowed_tokens)
+
+
+def is_observed_distribution_text(text: str) -> bool:
+    return extract_observed_distribution_tokens(text)[0]
+
+
+def _table_cells(text: str) -> list[str]:
+    """Split a Markdown table row on unescaped pipes outside inline code spans."""
+    raw = text.strip()
+    if raw.startswith("|"):
+        raw = raw[1:]
+    if raw.endswith("|") and not raw.endswith("\\|"):
+        raw = raw[:-1]
+    cells: list[str] = []
+    buf: list[str] = []
+    escaped = False
+    code_ticks = 0
+    i = 0
+    while i < len(raw):
+        ch = raw[i]
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and code_ticks == 0:
+            if i + 1 < len(raw) and raw[i + 1] == "|":
+                buf.append("\\|")
+                i += 2
+                continue
+            buf.append(ch)
+            escaped = True
+            i += 1
+            continue
+        if ch == "`":
+            run = 1
+            while i + run < len(raw) and raw[i + run] == "`":
+                run += 1
+            if code_ticks == 0:
+                code_ticks = run
+            elif code_ticks == run:
+                code_ticks = 0
+            buf.append("`" * run)
+            i += run
+            continue
+        if ch == "|" and code_ticks == 0:
+            cells.append("".join(buf).strip())
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    cells.append("".join(buf).strip())
+    return cells
+
+
+_MD_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{0,}:?\s*$")
+_DIST_UNIT_SUFFIX = re.compile(r"\s*[（(](?:%|％|pct|次|条|笔|个)[）)]$", re.I)
+_DISTRIBUTION_HEADER = re.compile(
+    r"^(?:查询|出现|使用|历史|样本|统计|观测|命中)?(?:频次|次数|占比|比例|分布|样本数|频率)"
+    r"(?:\s*[（(](?:%|％|pct|次|条|笔|个)[）)])?$"
+    r"|^(?:observed[ _-]?|sample[ _-]?|query[ _-]?)?"
+    r"(?:frequency|freq|count|counts|ratio|share|pct|percentage|distribution|occurrences)"
+    r"(?:\s*[（(](?:%|％|pct)[）)])?$",
+    re.I,
+)
+_RULE_HEADER = re.compile(
+    r"(?:规则|条件|约束|口径|定义|说明|要求|逻辑|公式|默认|折扣|最低|最高|上限|下限|阈值|"
+    r"\b(?:rule|rules|condition|conditions|constraint|definition|requirement|policy|formula|"
+    r"default|discount|min|max|limit|threshold)\b)",
+    re.I,
+)
+_NUMERIC_CELL = re.compile(
+    r"^(?:[约~≈]\s*)?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:\s*(?:%|％|次|条|笔|个))?$"
+)
+
+
+_SAMPLE_DATE_HEADER = re.compile(
+    r"^(?:最近使用|最后使用|采样时间|统计时间|样本日期|最近查询|更新日期|"
+    r"last[ _-]?used|sample[ _-]?date|observed[ _-]?at)(?:时间|日期)?$",
+    re.I,
+)
+_ISO_DATE_CELL = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?$")
+
+
+def _distribution_columns(headers):
+    return {
+        column
+        for column, header in enumerate(headers)
+        if _DISTRIBUTION_HEADER.fullmatch(header.strip()) and not _RULE_HEADER.search(header)
+    }
+
+
+def _observed_distribution_tables(lines: list[dict]) -> list[dict]:
+    tables = []
+    fence = None
+    index = 0
+    while index + 2 < len(lines):
+        text = lines[index]["text"].strip()
+        if text.startswith(("```", "~~~")):
+            if fence is None:
+                fence = text[:3]
+            elif text.startswith(fence):
+                fence = None
+            index += 1
+            continue
+        if fence or "|" not in text or not _MD_TABLE_SEP_RE.match(lines[index + 1]["text"]):
+            index += 1
+            continue
+        headers = _table_cells(text)
+        separator = _table_cells(lines[index + 1]["text"])
+        if not headers or len(headers) != len(separator):
+            index += 1
+            continue
+        numeric_columns = _distribution_columns(headers)
+        if not numeric_columns:
+            index += 1
+            continue
+        end, numeric, malformed = index + 2, False, False
+        while end < len(lines):
+            row = lines[end]["text"].strip()
+            if not row or "|" not in row or _MD_TABLE_SEP_RE.match(row):
+                break
+            cells = _table_cells(row)
+            if len(cells) != len(headers):
+                malformed = True
+                end += 1
+                continue
+            if any(
+                column < len(cells) and _NUMERIC_CELL.fullmatch(cells[column].strip("`").strip())
+                for column in numeric_columns
+            ):
+                numeric = True
+            end += 1
+        if end > index + 2 and numeric and not malformed:
+            tables.append(
+                {
+                    "start_line": lines[index].get("line_no", index + 1),
+                    "end_line": lines[end - 1].get("line_no", end),
+                }
+            )
+        index = max(index + 1, end)
+    return tables
+
 
 _THRESHOLDS = re.compile(r"([<>]=?|[≤≥≠]|!=|==)\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+)%?)")
 QUALIFIERS = re.compile(
@@ -62,6 +420,10 @@ def restricted(text, *, reference=False, process=False):
     if process:
         text = re.sub(r"^\s*\d+[.)、]\s+", "", text, flags=re.M)
     return not text or bool(CAVEAT.search(text)) or (not reference and bool(CITATION.search(text)))
+
+
+def observed_distribution_tables(lines: list[dict]) -> list[dict]:
+    return _observed_distribution_tables(lines)
 
 
 def statement_key(item):

@@ -113,6 +113,72 @@ def test_aggregate_requires_complete_expression(text, formula, allowed):
     assert (not validate_extract(TARGET, [s], answer)[1]) == allowed
 
 
+@pytest.mark.parametrize(
+    "triage,role",
+    [
+        ("SKIP_DISTILL", "note"),
+        ("SCENARIO_CONTEXT", "context"),
+        *((value, "primary_def") for value in (False, [], "", None, "UNKNOWN")),
+    ],
+)
+def test_untyped_invalid_or_narrative_route_cannot_support_definition(triage, role):
+    item = source(triage_category=triage, mention_role=role)
+    assert validate_extract(TARGET, [item], batch(claim(item)))[1]
+
+
+def test_stage2_narrative_guard_allows_verified_distribution_and_rejects_rules():
+    table = (
+        "| status | frequency | sample date |\n|---|---|---|\n"
+        "| paid | 12 | 2026-01-01 |\n| new | 5 | 2026-02-01 |\n"
+        "| void | 2 | 2026-03-01 |\n| refund | 1 | 2026-04-01 |"
+    )
+    source_item = source(
+        table,
+        statement_type="skip",
+        mention_role="note",
+        triage_category="SKIP_DISTILL",
+        effective_from=None,
+    )
+    answer = batch(
+        {
+            "id": "r1",
+            "source_id": source_item["id"],
+            "quote": table,
+            "rule": {
+                "target": "ADP",
+                "assertion": table,
+                "statement_type": "skip",
+                "business_domain": "机票",
+                "applicable_scope": "运营订单",
+            },
+        }
+    )
+    assert not validate_extract("ADP", [source_item], answer)[1]
+    for bad in ("仅限会员", "退款排除", "金额 >= 10", "2026 年起生效"):
+        source_item = source(
+            f"{table}\n{bad}",
+            statement_type="skip",
+            mention_role="note",
+            triage_category="SKIP_DISTILL",
+            effective_from=None,
+        )
+        answer = batch(
+            {
+                "id": "r1",
+                "source_id": source_item["id"],
+                "quote": source_item["text"],
+                "rule": {
+                    "target": "ADP",
+                    "assertion": source_item["text"],
+                    "statement_type": "skip",
+                    "business_domain": "机票",
+                    "applicable_scope": "运营订单",
+                },
+            }
+        )
+        assert validate_extract("ADP", [source_item], answer)[1]
+
+
 @pytest.mark.parametrize("kind", ["definition", "filter"])
 def test_same_anchor_distinct_statements_need_distinct_rules(kind):
     s = source(statement_type="definition", summary_claim="已出票")
