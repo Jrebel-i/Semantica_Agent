@@ -29,7 +29,11 @@ from .alignment_candidates import candidates
 from .feedback import digest
 from .feedback_router import authorized, reply
 from .models import DistillationProposal, DistillationRevision
-from .usecases import _register_draft, _resolve_frozen_project_context
+from .usecases import (
+    _maybe_auto_approve_in_session,
+    _register_draft,
+    _resolve_frozen_project_context,
+)
 
 
 class AlignmentScan(BaseModel):
@@ -216,7 +220,7 @@ def _pending(db, pid, inputs, queue):
     )
 
 
-def _record(db, actor, request_id, project, view, inputs, work, report):
+def _record(db, actor, request_id, project, view, inputs, work, report, settings):
     candidate, prior, retry, key, patch = work
     item = AlignmentItem(
         target=candidate.target,
@@ -266,6 +270,17 @@ def _record(db, actor, request_id, project, view, inputs, work, report):
     row.failed = failed
     row.updated_at = _utc_now()
     db.add(row)
+    db.flush()
+    if item.proposal_id and not failed:
+        _maybe_auto_approve_in_session(
+            db,
+            project=project,
+            actor=actor,
+            proposal_id=item.proposal_id,
+            request_id=request_id,
+            settings=settings,
+            ts=_utc_now(),
+        )
     report.items.append(item)
     report.processed += 1
 
@@ -324,7 +339,17 @@ def scan(request: Request, project_id: str, payload: AlignmentScan) -> ApiEnvelo
             b_version=inputs["b_version"], remaining=max(0, len(pending) - payload.limit)
         )
         for work in pending[: payload.limit]:
-            _record(db, actor, get_request_id(request), project, view, inputs, work, report)
+            _record(
+                db,
+                actor,
+                get_request_id(request),
+                project,
+                view,
+                inputs,
+                work,
+                report,
+                state.settings,
+            )
         last = db.get(Scan, project_id)
         if report.processed or not last or last.inputs != inputs:
             db.merge(

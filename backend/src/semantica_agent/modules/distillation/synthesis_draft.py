@@ -32,8 +32,10 @@ from .usecases import (
     CreateProposalRequest,
     EvidenceAnchorInput,
     PendingVerificationItemInput,
+    _build_proposal_detail,
     _create_frozen_proposal_record,
     _load_baseline_file_records,
+    _maybe_auto_approve_in_session,
     _unassigned,
     reviewed_files,
     verify_review_evidence,
@@ -631,4 +633,17 @@ def materialize(db, run, *, settings, user_id):
         peer.proposal_id = item.proposal_id
         peer.revision = item.current_revision
     db.flush()
-    return item
+    approved = _maybe_auto_approve_in_session(
+        db,
+        project=project,
+        actor=actor,
+        proposal_id=item.proposal_id,
+        request_id=live.run_id,
+        settings=settings,
+        ts=_utc_now(),
+    )
+    proposal_row = db.get(DistillationProposal, item.proposal_id)
+    if approved and proposal_row is not None:
+        proposal_row.summary = "跨篇迁移，已自动通过"
+        db.flush()
+    return _build_proposal_detail(db, proposal_row) if proposal_row is not None else item

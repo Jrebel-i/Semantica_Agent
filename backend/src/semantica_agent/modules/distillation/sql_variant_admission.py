@@ -527,15 +527,21 @@ def prove_sql_variant(
             rewritten_fields[physical] = _logical_name(physical, evidence.logical_field_map)
             proven_dimensions.append(rewritten_fields[physical])
 
+    candidates = [
+        {_normalize_identifier(c) for c in cand if str(c).strip()}
+        for cand in table.grain_candidates
+    ]
+    candidates = [c for c in candidates if c]
     grain_physical = [_normalize_identifier(column) for column in evidence.grain_columns]
     if not grain_physical:
-        blockers.append(
-            AdmissionBlocker(
-                code="GRAIN_UNPROVEN",
-                message="explicit physical grain columns are required",
-                location="grain",
+        if candidates:
+            blockers.append(
+                AdmissionBlocker(
+                    code="GRAIN_UNPROVEN",
+                    message="explicit physical grain columns are required",
+                    location="grain",
+                )
             )
-        )
     else:
         for column_name in evidence.grain_columns:
             try:
@@ -552,11 +558,7 @@ def prove_sql_variant(
                 physical = _normalize_identifier(grain_node.name)
                 rewritten_fields[physical] = _logical_name(physical, evidence.logical_field_map)
         grain_set = set(grain_physical)
-        candidates = [
-            {_normalize_identifier(column) for column in candidate}
-            for candidate in table.grain_candidates
-        ]
-        if not any(grain_set == candidate for candidate in candidates):
+        if candidates and not any(grain_set == candidate for candidate in candidates):
             blockers.append(
                 AdmissionBlocker(
                     code="GRAIN_UNPROVEN",
@@ -578,7 +580,11 @@ def prove_sql_variant(
     if resolved_collision is not None:
         blockers.append(resolved_collision)
 
-    grain = [_logical_name(column, evidence.logical_field_map) for column in grain_physical]
+    grain = list(
+        dict.fromkeys(
+            _logical_name(column, evidence.logical_field_map) for column in grain_physical
+        )
+    )
     blockers = _unique_blockers(blockers)
     if blockers:
         return SqlVariantProofResult(blockers=blockers)
