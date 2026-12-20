@@ -1,0 +1,413 @@
+import json
+
+from native_adp_helpers import REVIEW, data
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+from test_agent_runners_and_probes import _seed_user
+from test_chat_runs import BODY, events
+from test_chat_runs import setup as setup_chat
+from test_chat_sessions import chat as chat
+from test_document_snapshots import kb as kb
+from test_native_knowledge_topics import decide
+from test_native_knowledge_topics import sources as sources
+from test_semantic_pipeline import Local, prepare
+from test_snapshot_approval import QUEUE
+from test_sql_variant_integration import DOCUMENT, propose, setup_release
+from test_synthesis_checkpoints import dispatch
+from test_zone_b_publication import warehouse as warehouse
+
+from semantica_agent.config import Settings
+from semantica_agent.db.engine import create_session_factory
+from semantica_agent.modules.distillation import investigation
+from semantica_agent.modules.distillation.feedback import Feedback
+from semantica_agent.modules.distillation.models import (
+    DistillationDecision,
+    DistillationProposal,
+    DistillationRevision,
+)
+from semantica_agent.modules.distillation.semantic_pipeline import analyze
+from semantica_agent.modules.distillation.usecases import (
+    CreateProposalRequest,
+    EvidenceAnchorInput,
+    _has_uncommitted_path_overlap,
+    _maybe_auto_approve_in_session,
+)
+from semantica_agent.modules.iam.usecases import _utc_now, resolve_job_actor
+from semantica_agent.modules.jobs.models import BackgroundJob
+from semantica_agent.modules.jobs.usecases import run_claimed_job
+from semantica_agent.modules.projects.models import Project
+from semantica_agent.modules.semantics.models import ZoneCCommitRun, ZoneCFile
+
+
+def test_distillation_manual_approval_defaults_and_environment_override(monkeypatch):
+    monkeypatch.delenv("SEMANTICA_DISTILLATION_REQUIRE_MANUAL_APPROVAL", raising=False)
+    assert Settings().distillation_require_manual_approval is False
+    monkeypatch.setenv("SEMANTICA_DISTILLATION_REQUIRE_MANUAL_APPROVAL", "true")
+    assert Settings().distillation_require_manual_approval is True
+
+
+def test_migrated_settings_factory_defaults_to_manual_and_can_disable(
+    migrated_settings_factory,
+):
+    settings, _ = migrated_settings_factory()
+    assert settings.distillation_require_manual_approval is True
+    disabled, _ = migrated_settings_factory(
+        db_name="disabled.sqlite3", distillation_require_manual_approval=False
+    )
+    assert disabled.distillation_require_manual_approval is False
+
+
+def test_migration_auto_approves_ontology_and_commits_to_zone_c(kb):
+    client, settings = kb
+    settings.distillation_require_manual_approval = False
+    engine, _, run = prepare(kb, 2)
+    job = dispatch(client, run, "auto-ontology")
+    result = analyze(engine, settings, run.run_id, client=Local(), job=job)
+    assert result.proposal_id and result.revision == 1
+    item = data(client.get(f"{QUEUE}/items/{result.proposal_id}"))
+    assert item["status"] == "approved"
+    assert item["commit_status"] == "queued"
+    assert item["commit_job_id"]
+    assert item["summary"] == "跨篇迁移，已自动通过"
+    assert len(item["decisions"]) == 1
+    assert item["decisions"][0]["action"] == "approve"
+    assert item["decisions"][0]["comment"] == "按配置策略自动通过。"
+    with create_session_factory(engine)() as db:
+        commit_job = db.get(BackgroundJob, item["commit_job_id"])
+        assert commit_job is not None
+        assert commit_job.kind == "zone_c_commit"
+        assert commit_job.state == "pending_dispatch"
+        commit_run = db.scalar(
+            select(ZoneCCommitRun).where(ZoneCCommitRun.proposal_id == result.proposal_id)
+        )
+        assert commit_run is not None
+        assert commit_run.status == "queued"
+        assert commit_run.committed_by_user_id is None
+    assert run_claimed_job(engine, item["commit_job_id"], settings=settings) == "succeeded"
+    committed = data(client.get(f"{QUEUE}/items/{result.proposal_id}"))
+    assert committed["committed_sha"] and committed["build_job_id"]
+    with create_session_factory(engine)() as db:
+        zone_c_files = list(db.scalars(select(ZoneCFile)))
+        assert len(zone_c_files) == 1
+        assert zone_c_files[0].file_path.startswith("ontology/")
+
+
+def _setup_empty_grain_warehouse_release(warehouse, sources, document):
+    return setup_release(warehouse, document=document, grain="")
+
+
+def test_migration_auto_approves_sql_variant_and_topic_by_policy_and_commits(warehouse, sources):
+    client, _, factory, _ = warehouse
+    settings = client.app.state.settings
+    settings.distillation_require_manual_approval = False
+    no_grain_doc = DOCUMENT.split("## 物理粒度")[0]
+    context = _setup_empty_grain_warehouse_release(warehouse, sources, no_grain_doc)
+    item = propose(warehouse, context, task="auto-variant")
+    assert item["status"] == "approved"
+    assert item["commit_status"] == "queued"
+    assert item["summary"] == "跨篇迁移，已自动通过"
+    assert item["decisions"][0]["comment"] == "按配置策略自动确认项目知识读者可见并自动通过。"
+    assert run_claimed_job(client.app.state.engine, item["commit_job_id"], settings=settings) == (
+        "succeeded"
+    )
+    with factory() as db:
+        paths = sorted(row.file_path for row in db.scalars(select(ZoneCFile)))
+        assert any(p.startswith("semantic_models/") for p in paths)
+        assert any(p.startswith("knowledge/") and p.endswith(".md") for p in paths)
+
+
+def test_manual_mode_blocks_auto_approval_and_requires_topic_disclosure(warehouse, sources):
+    client, _, factory, _ = warehouse
+    settings = client.app.state.settings
+    assert settings.distillation_require_manual_approval is True
+    no_grain_doc = DOCUMENT.split("## 物理粒度")[0]
+    context = _setup_empty_grain_warehouse_release(warehouse, sources, no_grain_doc)
+    item = propose(warehouse, context, task="manual-variant")
+    assert item["status"] == "pending_review"
+    assert item["commit_job_id"] is None
+    with factory() as db:
+        assert db.scalar(select(ZoneCCommitRun)) is None
+    resp = client.post(
+        f"{REVIEW}/items/{item['proposal_id']}/decide",
+        json=dict(
+            action="approve",
+            expected_revision=item["current_revision"],
+            expected_manifest_sha256=item["manifest_sha256"],
+            expected_evidence_sha256=item["evidence_sha256"],
+            comment="",
+        ),
+    )
+    assert resp.status_code == 409 and resp.json()["code"] == "TOPIC_DISCLOSURE_REQUIRED"
+
+
+def test_auto_approval_keeps_blocked_manual_and_overlapping_proposals_pending(warehouse, sources):
+    client, _, factory, _ = warehouse
+    settings = client.app.state.settings
+    settings.distillation_require_manual_approval = False
+    invalid_grain_doc = DOCUMENT.replace("- EventID", "按订单汇总")
+    context = _setup_empty_grain_warehouse_release(warehouse, sources, invalid_grain_doc)
+    blocked = propose(warehouse, context, task="blocked-variant")
+    assert blocked["status"] == "pending_review"
+    assert blocked["impact_summary"]["review_only_blocker"] is True
+    assert decide(client, blocked).json()["code"] == "DISTILL_REVIEW_ONLY_BLOCKED"
+
+    manual_doc = dict(
+        version="0.3.0.dev0",
+        name="manual_domain",
+        ontology=[
+            dict(
+                concept="ManualConcept",
+                type="ValueType",
+                extends=["String"],
+                description="手工概念",
+                annotations=dict(
+                    semantica=dict(
+                        schema_version=1,
+                        ref="concept:manual_domain__manual_concept",
+                        display_name="手工概念",
+                    )
+                ),
+            )
+        ],
+    )
+    manual = data(
+        client.post(
+            f"{REVIEW}/proposals",
+            json=dict(
+                source="manual",
+                title="手工草稿",
+                summary="人工提交",
+                files=[
+                    dict(
+                        file_path="ontology/manual_domain.ontology.yaml",
+                        operation="create",
+                        structured_doc=manual_doc,
+                    )
+                ],
+                evidence_refs=["manual_ref"],
+            ),
+        )
+    )
+    assert manual["status"] == "pending_review"
+
+    unassigned = data(
+        client.post(
+            f"{REVIEW}/proposals",
+            json=dict(
+                source="manual",
+                title="待归属指标",
+                unassigned_metric=dict(
+                    ref="metric:manual_domain__pending_m",
+                    display_name="待归属指标",
+                    business_formula="收入 - 成本",
+                    pending_reason="尚无归属本体",
+                ),
+                evidence_refs=["ev_unassigned"],
+            ),
+        )
+    )
+    assert unassigned["status"] == "pending_review"
+
+    with factory() as db:
+        project = db.get(Project, "proj_dw")
+        p1 = db.get(DistillationProposal, manual["proposal_id"])
+        p1.source = "migration"
+        p1.status = "approved"
+        p1.approved_revision = 1
+        p1.commit_status = "queued"
+        p1.committed_sha = None
+        db.flush()
+        assert _has_uncommitted_path_overlap(
+            db,
+            project_id=project.project_id,
+            exclude_proposal_id="prop_other",
+            candidate_paths={"ontology/manual_domain.ontology.yaml"},
+        )
+        p1.commit_status = "evidence_only"
+        db.flush()
+        assert not _has_uncommitted_path_overlap(
+            db,
+            project_id=project.project_id,
+            exclude_proposal_id="prop_other",
+            candidate_paths={"ontology/manual_domain.ontology.yaml"},
+        )
+        db.rollback()
+
+
+def test_auto_approval_savepoint_rollback_and_strict_eligibility_gates(kb, monkeypatch):
+    client, settings = kb
+    settings.distillation_require_manual_approval = False
+    engine, _, run = prepare(kb, 2)
+    settings.distillation_require_manual_approval = True
+    job = dispatch(client, run, "manual-first")
+    result = analyze(engine, settings, run.run_id, client=Local(), job=job)
+    pid = result.proposal_id
+    settings.distillation_require_manual_approval = False
+
+    with create_session_factory(engine).begin() as db:
+        proposal = db.get(DistillationProposal, pid)
+        rev = db.scalar(
+            select(DistillationRevision).where(
+                DistillationRevision.proposal_id == pid,
+                DistillationRevision.revision == 1,
+            )
+        )
+        rev.pending_items_json = json.dumps(
+            [
+                dict(
+                    item_id="pnd_advisory",
+                    target_ref="rule:demo__advisory",
+                    description="非必填提示",
+                    required=False,
+                    status="UNRESOLVED",
+                )
+            ]
+        )
+        db.flush()
+        project = db.get(Project, proposal.project_id)
+        actor = resolve_job_actor(db, user_id=run.user_id, job_id=run.run_id)
+        assert not _maybe_auto_approve_in_session(
+            db,
+            project=project,
+            actor=actor,
+            proposal_id=pid,
+            request_id="req-advisory",
+            settings=settings,
+            ts=_utc_now(),
+        )
+        assert proposal.status == "pending_review"
+        rev.pending_items_json = "[]"
+        db.flush()
+
+    from semantica_agent.core.errors import AppError
+    from semantica_agent.modules.distillation import usecases
+
+    original_recheck = usecases._recheck_dependencies
+
+    def boom(*args, **kwargs):
+        raise AppError(status_code=409, code="BASE_COMMIT_STALE", message="simulated stale")
+
+    monkeypatch.setattr(usecases, "_recheck_dependencies", boom)
+    with create_session_factory(engine).begin() as db:
+        proposal = db.get(DistillationProposal, pid)
+        project = db.get(Project, proposal.project_id)
+        actor = resolve_job_actor(db, user_id=run.user_id, job_id=run.run_id)
+        assert not _maybe_auto_approve_in_session(
+            db,
+            project=project,
+            actor=actor,
+            proposal_id=pid,
+            request_id="req-rollback",
+            settings=settings,
+            ts=_utc_now(),
+        )
+        assert proposal.status == "pending_review"
+        assert proposal.commit_job_id is None
+        assert db.scalar(select(DistillationDecision)) is None
+        assert db.scalar(select(ZoneCCommitRun)) is None
+        assert db.scalar(select(BackgroundJob).where(BackgroundJob.kind == "zone_c_commit")) is None
+    monkeypatch.setattr(usecases, "_recheck_dependencies", original_recheck)
+
+
+def test_feedback_worker_auto_approves_authorized_and_falls_back_for_chat_only(chat, monkeypatch):
+    from test_chat_sessions import API, KB
+    from test_personal_model_pool import KEY, PERSONAL_LITELLM_SECRET, SYNC
+
+    from semantica_agent.modules.documents.models import ZoneADocumentVersion
+
+    client, _, path = setup_chat(chat)
+    settings = chat[1]
+    settings.distillation_require_manual_approval = False
+    engine = client.app.state.engine
+    with Session(engine) as db:
+        doc_ver = db.scalar(
+            select(ZoneADocumentVersion).where(ZoneADocumentVersion.project_id == "kb_gamma")
+        )
+        assert doc_ver is not None
+        doc_id, version_id = doc_ver.doc_id, doc_ver.version_id
+
+    def run_correction_for(headers, session_path, file_stem, concept_name):
+        msgs = events(client.post(session_path + "/messages", json=BODY, headers=headers))
+        payload = dict(
+            message_id=msgs[0]["message_id"],
+            reason=f"口径补全-{file_stem}",
+            expected_definition=f"排除退票-{file_stem}",
+        )
+        key = data(client.post(session_path + "/corrections", json=payload, headers=headers))[
+            "item_id"
+        ]
+        anchor = EvidenceAnchorInput(
+            source_type="zone_a",
+            doc_id=doc_id,
+            version_id=version_id,
+            target_ref="orders.md",
+            excerpt="初版",
+        )
+
+        def generate(engine, settings, **kwargs):
+            concept = dict(
+                concept=concept_name,
+                type="ValueType",
+                extends=["String"],
+                description="已出票",
+                annotations=dict(
+                    semantica=dict(
+                        schema_version=1,
+                        ref=f"concept:{file_stem}__{concept_name.lower()}",
+                        display_name=concept_name,
+                    )
+                ),
+            )
+            draft = CreateProposalRequest(
+                source="correction",
+                title=concept_name,
+                evidence_items=[anchor],
+                evidence_refs=[key],
+                files=[
+                    dict(
+                        file_path=f"ontology/{file_stem}.ontology.yaml",
+                        operation="create",
+                        structured_doc=dict(
+                            version="0.3.0.dev0",
+                            name=file_stem,
+                            ontology=[concept],
+                        ),
+                    )
+                ],
+            )
+            return investigation.InvestigationResult("RESOLVED", evidence=[anchor], proposal=draft)
+
+        monkeypatch.setattr(investigation, "investigate", generate)
+        with Session(engine) as db:
+            job_id = db.get(Feedback, key).job_id
+        assert run_claimed_job(engine, job_id, settings=settings) == "succeeded"
+        with Session(engine) as db:
+            pid = db.get(Feedback, key).details["proposal_id"]
+            proposal = db.get(DistillationProposal, pid)
+            return proposal.status, proposal.commit_job_id
+
+    admin_status, admin_job = run_correction_for(None, path, "auto_fb_admin", "AutoOrder")
+    assert admin_status == "approved" and admin_job is not None
+
+    chat_only_headers = _seed_user(
+        settings, user_id="chat_only_u", username="chat_only_u", role_id="user"
+    )
+    assert client.put(
+        "/api/v1/projects/kb_gamma/members",
+        json=dict(expected_version=1, members=[dict(user_id="chat_only_u", role_id="user")]),
+    ).is_success
+    assert (
+        client.put(
+            KEY, json={"api_key": PERSONAL_LITELLM_SECRET}, headers=chat_only_headers
+        ).status_code
+        == 200
+    )
+    assert client.post(SYNC, headers=chat_only_headers).status_code == 200
+    session_id = data(
+        client.post(API, json=dict(KB, title="viewer-chat"), headers=chat_only_headers)
+    )["session_id"]
+    viewer_path = f"{API}/{session_id}"
+    viewer_status, viewer_job = run_correction_for(
+        chat_only_headers, viewer_path, "auto_fb_viewer", "ViewerOrder"
+    )
+    assert viewer_status == "pending_review" and viewer_job is None

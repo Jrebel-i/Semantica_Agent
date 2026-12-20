@@ -34,7 +34,9 @@ def catalog(*, columns=None, grains=None, tables=None):
         PinnedTableProof(
             table_fqn=f"hive.{TABLE}",
             columns=columns or ["order_id", "buyer_group", "net_profit_amt", "biz_date"],
-            grain_candidates=grains or [["order_id"], ["buyer_group", "biz_date"]],
+            grain_candidates=(
+                [["order_id"], ["buyer_group", "biz_date"]] if grains is None else grains
+            ),
         )
     ]
     return PinnedZoneBCatalog.from_tables(rows, b_snapshot_ref=SNAPSHOT)
@@ -187,8 +189,7 @@ def test_missing_and_case_ambiguous_columns_are_blocked(location, columns, formu
         else "COLUMN_NOT_FOUND"
     )
     assert any(
-        blocker.location == location and blocker.code == expected
-        for blocker in result.blockers
+        blocker.location == location and blocker.code == expected for blocker in result.blockers
     )
 
 
@@ -214,6 +215,45 @@ def test_grain_requires_explicit_exact_candidate_and_accepts_any_candidate():
     assert "GRAIN_UNPROVEN" in codes(absent)
     assert second.is_admitted
     assert "GRAIN_UNPROVEN" in codes(wrong)
+
+
+def test_empty_grain_candidates_allow_absent_grain():
+    result = prove_sql_variant(evidence(grain_columns=[]), catalog(grains=[]))
+
+    assert result.is_admitted
+    assert result.admitted.grain_columns == []
+
+
+def test_empty_grain_candidates_accept_and_deduplicate_proven_grain():
+    result = prove_sql_variant(evidence(grain_columns=["ORDER_ID", "order_id"]), catalog(grains=[]))
+
+    assert result.is_admitted
+    assert result.admitted.grain_columns == ["order_id"]
+
+
+@pytest.mark.parametrize(
+    ("columns", "grain_columns", "expected"),
+    [
+        (["net_profit_amt", "order_id"], ["missing_id"], "COLUMN_NOT_FOUND"),
+        (["net_profit_amt", "order_id", "ORDER_ID"], ["order_id"], "COLUMN_AMBIGUOUS"),
+    ],
+)
+def test_empty_grain_candidates_still_prove_explicit_grain(columns, grain_columns, expected):
+    result = prove_sql_variant(
+        evidence(grain_columns=grain_columns), catalog(columns=columns, grains=[])
+    )
+
+    assert expected in codes(result)
+
+
+def test_nonempty_grain_candidates_still_require_exact_grain():
+    absent = prove_sql_variant(evidence(grain_columns=[]), catalog(grains=[["order_id"]]))
+    mismatched = prove_sql_variant(
+        evidence(grain_columns=["biz_date"]), catalog(grains=[["order_id"]])
+    )
+
+    assert "GRAIN_UNPROVEN" in codes(absent)
+    assert "GRAIN_UNPROVEN" in codes(mismatched)
 
 
 def test_multiple_distinct_source_tables_are_p0_blocked():
@@ -577,7 +617,7 @@ def test_safe_filter_boolean_comparisons_are_admitted():
         "buyer_group = '' OR buyer_group = 'A\\%B'",
         "buyer_group = 'A' # comment",
         "buyer_group = order_id",
-        '"buyer_group" = \'A\'',
+        "\"buyer_group\" = 'A'",
         "`buyer_group` = 'A'",
         "LOWER(buyer_group) = 'a'",
         "buyer_group BETWEEN 1 AND 2",
@@ -596,7 +636,7 @@ def test_unsafe_filter_text_and_expressions_are_rejected(predicate):
     [
         "SUM(net_profit_amt); DROP TABLE dw.dm_orders_d",
         "SUM(net_profit_amt) -- comment",
-        "SUM(\"net_profit_amt\")",
+        'SUM("net_profit_amt")',
         "SUM(`net_profit_amt`)",
         "SUM(net_profit_amt\\'x)",
         "a; = SUM(net_profit_amt)",

@@ -125,21 +125,24 @@ def _tables(sections, expression):
 def _grain(sections, fallback):
     has_explicit = "物理粒度" in sections or "粒度" in sections
     lines = sections["物理粒度"] if "物理粒度" in sections else sections.get("粒度", [])
-    if has_explicit and not lines:
-        return []
-    values = [line for _, line in lines if "|" not in line] if has_explicit else [fallback]
-    for _, header, cells in _rows(lines):
-        if len(cells) != 1 or len(header) != 1:
-            return []
-        values.append(cells[0])
+    if has_explicit:
+        if not lines:
+            return [], True
+        values = [line for _, line in lines if "|" not in line]
+        for _, header, cells in _rows(lines):
+            if len(cells) != 1 or len(header) != 1:
+                return [], True
+            values.append(cells[0])
+    else:
+        values = [fallback]
     names = []
     for line in values:
         for value in re.split(r"[,，、]", _BULLET.sub("", line.strip())):
             name = value.strip().strip("`")
             if not re.fullmatch(_IDENTIFIER, name):
-                return []
+                return [], has_explicit
             names.append(name)
-    return list(dict.fromkeys(names))
+    return list(dict.fromkeys(names)), False
 
 
 @dataclass
@@ -203,6 +206,7 @@ class VariantCandidate:
     peers: list[Claim] = field(default_factory=list)
     note_spans: dict[str, list[SourceSpan]] = field(default_factory=lambda: defaultdict(list))
     ambiguous: bool = False
+    explicit_grain_invalid: bool = False
 
     def add_row(self, row, spans):
         evidence = self.evidence
@@ -232,14 +236,15 @@ def _candidate(claim, sections, overrides):
     sources = _tables(sections, expression)
     if not sources:
         return None
+    grain_columns, explicit_grain_invalid = _grain(sections, rule.grain)
     evidence = SqlVariantEvidence(
         domain=rule.business_domain,
         metric_name=rule.target,
         formula=expression,
         source_tables=sources,
-        grain_columns=_grain(sections, rule.grain),
+        grain_columns=grain_columns,
     )
-    return VariantCandidate(claim, evidence, False)
+    return VariantCandidate(claim, evidence, False, explicit_grain_invalid=explicit_grain_invalid)
 
 
 def _sibling_row(peer, rows):
@@ -371,7 +376,8 @@ def variant_dataset(docs, before, admitted):
     if matches:
         path, model, original = matches[0]
         ext = original.get("nonportable_extensions")
-        if not ext or set(ext[0]["data"]["grain"]) != set(admitted.grain_columns):
+        existing_grain = ext[0]["data"]["grain"] if ext else []
+        if admitted.grain_columns and set(existing_grain) != set(admitted.grain_columns):
             raise VariantConflict("GRAIN_CONFLICT", "已有数据集粒度与证据不一致", "grain")
         dataset = dict(
             original,
@@ -391,19 +397,28 @@ def variant_dataset(docs, before, admitted):
             source=admitted.raw_table_fqn,
             fields=[],
             metrics=[],
-            nonportable_extensions=extensions(grain=admitted.grain_columns),
         )
+        if admitted.grain_columns:
+            dataset["nonportable_extensions"] = extensions(grain=admitted.grain_columns)
     existing = {f["name"]: f["expression"]["sql"] for f in dataset["fields"]}
+    existing_physical = {sql.casefold(): name for name, sql in existing.items()}
     for physical, name in fields.items():
         exact = admitted.physical_column_casing[physical]
         if not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{0,47}", name):
             raise VariantConflict("FIELD_CONFLICT", "逻辑字段名称无效", "fields")
-        if name not in existing and path not in before:
-            dataset["fields"].append(dict(name=name, expression=dict(sql=exact)))
-        elif existing.get(name) != exact:
+        if name in existing:
+            if existing[name] != exact:
+                raise VariantConflict(
+                    "FIELD_CONFLICT", f"已有数据集缺少一致的物理列绑定 {name}", "fields"
+                )
+        elif exact.casefold() in existing_physical:
             raise VariantConflict(
-                "FIELD_CONFLICT", f"已有数据集缺少一致的物理列绑定 {name}", "fields"
+                "FIELD_CONFLICT", f"已有数据集已将物理列绑定至其他逻辑字段 {name}", "fields"
             )
+        else:
+            dataset["fields"].append(dict(name=name, expression=dict(sql=exact)))
+            existing[name] = exact
+            existing_physical[exact.casefold()] = name
     return path, model, dataset
 
 

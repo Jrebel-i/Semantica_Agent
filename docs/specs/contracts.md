@@ -106,7 +106,7 @@ S17.5 的证据事件与固定发布回读见下文。
 - 数仓项目在同一文件入口接收 `knowledge/<domain>/<topic_key>.md`。域和主题键各自匹配 `^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$`，按 `knowledge:<domain>__<topic_key>` 定位。首个 `#` 标题供展示。沿用 `yaml_content` 传递 Markdown 原文，`normalized_yaml` 原样返回，`structured_doc` 只作服务端派生的预览。删除旧路径用 `operation=delete`，同批新增新路径并更新全部引用。
 - 概念的 `annotations.semantica`、场景、待绑定指标及正式指标的 SEMANTICA 扩展支持 `knowledge_refs[]`。仅允许 `ref` 和 `purpose`（`background` 或 `explanation`）。整树核对存在性及条目内唯一性。`entities` 支持 `entity_kind=knowledge`，详情列出反向引用。场景列表支持按专题 `target_ref` 过滤。阅读引用不授予 SQL 执行资格。
 - S11 创建提案和修订草稿可传 `topic_bindings[]`。每项传 `knowledge_ref`、`section_anchor`、`content_sha256`，以及非空 `source_evidence_refs[]`，每处填写 `doc_id`、`version_id`、`start_line`、`end_line`。服务端从项目已确认快照核对版本、解析器、章节、原文行和摘要。行号从 1 开始，含首尾。`impact_summary.topic_evidence` 按修订保存证据。仅原有证据与标题路径、段落摘要唯一对应时自动迁移。缺证或有歧义的段落标记 `needs_rebind`，须重绑后送审。
-- 绑定与 `GET /api/v1/distillation/{project_id}/items/{proposal_id}/revisions/{revision}/topic-sources` 需要当前项目 `distill:manage` 与 `knowledge:assets`，原文对照仅返回该版引用的行。含专题的 `decide` 批准须传 `disclosure=confirmed`，缺失或 `cannot_redact` 返回 409。Git 与 S07 复验获批摘要。发布清单 `topics` 固定路径、提交、正文摘要、章节范围和获批提案修订，`zone-c/published?release_id=...` 仅返回固定发布中的公开专题定义。仅专题项目可以没有 B 区快照。MCP 章节精读见 S17.8。
+- 绑定与 `GET /api/v1/distillation/{project_id}/items/{proposal_id}/revisions/{revision}/topic-sources` 需要当前项目 `distill:manage` 与 `knowledge:assets`，原文对照仅返回该版引用的行。含专题的 `decide` 批准须传 `disclosure=confirmed`，缺失或 `cannot_redact` 返回 409。Git 与 S07 复验获批摘要。发布清单 `topics` 固定路径、提交、正文摘要、章节范围和获批提案修订，`zone-c/published?release_id=...` 仅返回固定发布中的公开专题定义。仅专题项目可以没有 B 区快照。MCP 章节精读见 S17.8。配置自动审批时，符合全部证据、依赖和权限校验的生成提案可按策略确认专题披露并原子进入获批与提交队列，人工入口仍要求明确确认。
 
 ### S17.5 同一 Git 提交的证据发布 · #124
 
@@ -131,7 +131,7 @@ S17.5 的证据事件与固定发布回读见下文。
 - 同一术语、同一物理位置的陈述按规范化摘要及出现次数核对，顺序不影响结果。否定、条件、例外和生效限定不可归为背景或跳过。有效期按闭区间比较，不交叠的同名口径可分别登记。匹配规则和场景时采用业务内容及成员集合，复用人工标识。正式指标核对表达式、单位、适用范围、过滤及变体，不能证明绑定的 SQL 公式留在执行阻断项，不写进待绑定条目。
 - 审批重新核对每个结构化目标的冻结语义摘要、专题段落内容及原文版本行范围。单目标重新分析使用同修订、同冻结发布的其他有效目标共同规划，采纳预览时同步推进其余目标的修订号。未采纳前保留原稿和原依据。
 - 本体根 `annotations.semantica.rules[]` 为闭合的非公式规则。必填 `ref=rule:<domain>__<key>`、`display_name`、`description`、`scope`、非空 `concept_refs`，可选 `conditions`、`exceptions`、ISO 日期 `effective_from`、`effective_to`。整树检查标识、概念引用和日期顺序。仅在有明确逻辑字段、既有数据集与映射且通过 B 区校验时新增绑定或正式聚合候选。专题按 S17.4 绑定段落，来源位置不写入 C 区。十个 MCP 工具的输入输出保持不变。
-- 维护者批准的 Plan B P0 例外仅适用于经固定 B 区快照证明的单源 SQL 变体。C 区为空时可直接生成 `semantic_models/` 候选，不虚构本体或映射。成稿和审批均须通过 `analyze()` 的 `sql_eligible` 校验。证明不足时仅生成无文件的只审阻断提案，禁止批准或执行。
+- 维护者批准的 Plan B P0 例外仅适用于经固定 B 区快照证明的单源 SQL 变体。C 区为空时可直接生成 `semantic_models/` 候选，不虚构本体或映射。成稿和审批均须通过 `analyze()` 的 `sql_eligible` 校验。证明不足时仅生成无文件的只审阻断提案，禁止批准或执行。单表固定快照的 `grain_candidates_json=[]` 允许省略数据集粒度扩展（不写 `nonportable_extensions`，单表仍具 `sql_eligible` 资格），固定候选非空时仍须精确匹配。显式空或非法的 `## 物理粒度`、`## 粒度` 始终进入只审阻断。
 
 ### S17.7 来源撤回与逐项恢复 · #126
 
@@ -368,6 +368,8 @@ S15 沿用原入口的权限和数据归属。下表描述新增的交互需求�
 #55 中 `channel` 为 `correction` 或 `gaps`。来源列表以 `keyword`、`status` 筛选，`offset`、`limit` 分页。详情返回服务端触发次数、缺失概念、已检索范围、候选表、专家提示、证据引用和补证状态。重试提交 `expert_hint`，只适用于已结束且尚无草稿的任务。成稿后按 `proposal_id` 进入原有审校和修订接口。
 
 上表保留 §2.8 的通道设计基线。#32 已合入的[队列路由](../../backend/src/semantica_agent/modules/distillation/router.py)在 `/distillation/{project_id}` 下提供 `GET /items`、`POST /proposals`、`GET /items/{proposal_id}` 及同一提案的 `PATCH /draft`、`POST /decide`、`POST /reopen`。按 `source` 区分来源。通道适配复用同一授权与修订用例。客户端以当前 OpenAPI 为准，基线计数不代表已实现的路由数。
+
+`SEMANTICA_DISTILLATION_REQUIRE_MANUAL_APPROVAL` 映射到 `distillation_require_manual_approval`，默认值为 `false`。关闭人工审批要求时，完整校验通过的生成提案会在同一事务中进入 `approved`、`zone_c_commit` outbox 和 `ZoneCCommitRun`。专题按策略确认披露并记录自动审批审计语句。阻断、冲突、歧义、只审阻断、待归属指标、纯证据、手工、重开或编辑提案仍保持 `pending_review`。设置为 `true` 时保留完整人工审校流程。
 
 [跨文件取证与多文件审校](../../init/cross_file_knowledge_and_distillation_design.md)由 S04 提供原文锚点，S11 维护不可变修订与裁决，S06 做整批校验和 Git 写入，S07 固定发布内的依赖，S08 按发布检索。#77、#62 同步核对保存和批准的并发字段、证据与冲突详情、前端类型和错误响应。内部工具与提及索引不改变 §3 的 MCP 输入输出。
 

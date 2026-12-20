@@ -84,23 +84,17 @@ def lock_run(db, rid, *, pid=None, read=False, completing=False, preflight=True)
     pid, proposal_id = prior.project_id, prior.proposal_id
     ids = {proposal_id} if proposal_id else set()
     docs = set()
-    if completing and not proposal_id and prior.frozen.get("project_type") == "warehouse":
-        # Only topic creation needs original lines in the result transaction.
+    if completing and not proposal_id:
         locations = db.execute(
-            select(Evidence.anchor, Evidence.mentions)
+            select(Evidence.anchor)
             .join(Run, Run.run_id == Evidence.run_id)
             .where(Run.project_id == pid, Run.task_id == prior.task_id, Evidence.required.is_(True))
         )
-        has_topic = False
-        for anchor, mentions in locations:
-            docs.add(anchor["doc_id"])
-            has_topic |= any(
-                m.get("statement_type") == "process"
-                or m.get("triage_category") == "SCENARIO_CONTEXT"
-                for m in mentions
-            )
-        if not has_topic:
-            docs.clear()
+        docs.update(
+            anchor["doc_id"]
+            for (anchor,) in locations
+            if isinstance(anchor, dict) and anchor.get("doc_id")
+        )
     if preflight:
         prepare(db, pid, ids, documents=docs)
     lock_scope(db, pid, ids, read=read)

@@ -177,7 +177,7 @@ def test_partition_collision_casing_and_long_variant_name():
         assert re.fullmatch("[a-zA-Z][a-zA-Z0-9_]{0,47}", ref.split("__")[1])
 
 
-def setup_release(warehouse, document=DOCUMENT, formula=FORMULA):
+def setup_release(warehouse, document=DOCUMENT, formula=FORMULA, *, grain="EventID"):
     client, gateway, factory, root = warehouse
     gateway.tables_rows = [
         dict(
@@ -187,7 +187,7 @@ def setup_release(warehouse, document=DOCUMENT, formula=FORMULA):
             table_name=table,
             column_name=name,
             seq_no=i,
-            grain="EventID",
+            grain=grain,
             partition_column_list="DayKey",
             data_type="DECIMAL(18,2)" if name == "Amount" else "VARCHAR",
         )
@@ -1040,3 +1040,109 @@ def test_cross_batch_business_dependency_and_mixed_scenario_with_blocked_variant
     assert [b["code"] for b in mixed_plan.review_blockers] == ["GRAIN_UNPROVEN"]
     assert blocked_sales.destination == "review_blocker"
     assert scenario_claim.destination == "review_blocker"
+
+
+def test_empty_zone_b_grain_candidates_admits_single_table_variant_without_extension(
+    warehouse, sources
+):
+    _, _, factory, _ = warehouse
+    no_grain_doc = DOCUMENT.split("## 物理粒度")[0]
+    context = setup_release(warehouse, document=no_grain_doc, grain="")
+    item = propose(warehouse, context)
+    assert item["status"] == "pending_review"
+    docs = {f["file_path"]: f["structured_doc"] for f in item["files"]}
+    assert not list(validate_tree(docs, "warehouse"))
+    (model,) = [doc for path, doc in docs.items() if path.startswith("semantic_models/")]
+    (dataset,) = model["datasets"]
+    assert "nonportable_extensions" not in dataset
+    with factory() as db:
+        project = db.get(Project, "proj_dw")
+        assets = analyze(
+            db,
+            project,
+            docs,
+            context[0]["b_snapshot_ref"],
+            current_tree=False,
+            include_yaml=False,
+        )
+        assert assets[f"dataset:{model['name']}.{dataset['name']}"].sql_eligible is True
+        metric_ref = dataset["metrics"][0]["nonportable_extensions"][0]["data"]["ref"]
+        assert assets[metric_ref].sql_eligible is True
+
+
+@pytest.mark.parametrize("grain_section", ["## 物理粒度\n", "## 物理粒度\n按订单汇总\n"])
+def test_explicit_invalid_grain_section_still_blocks_when_b_candidates_empty(grain_section):
+    catalog = PinnedZoneBCatalog.from_tables(
+        [
+            dict(
+                table_fqn=TABLE,
+                columns=["Amount", "Category", "EventID", "DayKey"],
+                grain_candidates=[],
+                partition_columns=["DayKey"],
+            )
+        ],
+        b_snapshot_ref="snapshot",
+    )
+    doc = f"## 涉及表\n- `{TABLE}`\n{grain_section}"
+    sales = claim(target="Sales", text="SUM(amount)")
+    plan = NativePlan({}, [sales], True, zone_b_catalog=catalog, document_texts={("a", "v1"): doc})
+    assert plan.build() == []
+    assert [b["code"] for b in plan.review_blockers] == ["GRAIN_UNPROVEN"]
+
+
+def test_existing_dataset_appends_proven_fields_and_preserves_or_enforces_grain():
+    empty_b_catalog = PinnedZoneBCatalog.from_tables(
+        [
+            dict(
+                table_fqn=TABLE,
+                columns=["Amount", "ExtraAmt", "Category", "EventID", "DayKey"],
+                grain_candidates=[],
+                partition_columns=["DayKey"],
+            )
+        ],
+        b_snapshot_ref="snapshot",
+    )
+    model = existing_model()
+    no_grain_doc = f"## 涉及表\n- `{TABLE}`\n"
+    second = claim(target="Extra", text="SUM(ExtraAmt)")
+    plan = NativePlan(
+        {"semantic_models/demo.semantic_model.yaml": model},
+        [second],
+        True,
+        zone_b_catalog=empty_b_catalog,
+        document_texts={("a", "v1"): no_grain_doc},
+    )
+    changes = plan.build()
+    assert len(changes) == 1
+    assert not list(validate_tree(plan.docs, "warehouse"))
+    updated_ds = plan.docs["semantic_models/demo.semantic_model.yaml"]["datasets"][0]
+    assert updated_ds["nonportable_extensions"][0]["data"]["grain"] == ["eventid"]
+    assert any(
+        f["name"] == "extraamt" and f["expression"]["sql"] == "ExtraAmt"
+        for f in updated_ds["fields"]
+    )
+
+    grain_less_model = existing_model()
+    grain_less_model["datasets"][0].pop("nonportable_extensions")
+    explicit_grain_doc = f"## 涉及表\n- `{TABLE}`\n## 物理粒度\n- EventID\n"
+    mismatch_plan = NativePlan(
+        {"semantic_models/demo.semantic_model.yaml": grain_less_model},
+        [claim(target="Extra", text="SUM(Amount)")],
+        True,
+        zone_b_catalog=empty_b_catalog,
+        document_texts={("a", "v1"): explicit_grain_doc},
+    )
+    assert mismatch_plan.build() == []
+    assert [b["code"] for b in mismatch_plan.review_blockers] == ["GRAIN_CONFLICT"]
+
+    renamed_model = existing_model()
+    renamed_model["datasets"][0]["fields"][1]["name"] = "rev"
+    dup_phys_plan = NativePlan(
+        {"semantic_models/demo.semantic_model.yaml": renamed_model},
+        [claim(target="Extra", text="SUM(Amount)")],
+        True,
+        zone_b_catalog=empty_b_catalog,
+        document_texts={("a", "v1"): no_grain_doc},
+    )
+    assert dup_phys_plan.build() == []
+    assert [b["code"] for b in dup_phys_plan.review_blockers] == ["FIELD_CONFLICT"]

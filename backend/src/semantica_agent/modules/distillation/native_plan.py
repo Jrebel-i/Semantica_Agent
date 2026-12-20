@@ -834,6 +834,14 @@ class NativePlan:
                 raise ValueError("同一陈述存在多个 SQL 变体归属")
             routed.update(id(c) for c in group)
             blockers = [_AMBIGUOUS_OWNER] if candidate.ambiguous else []
+            if candidate.explicit_grain_invalid:
+                blockers.append(
+                    AdmissionBlocker(
+                        code="GRAIN_UNPROVEN",
+                        message="explicit physical grain section is empty or invalid",
+                        location="grain",
+                    )
+                )
             if self._has_unsupported_restrictions(rule, candidate.peers, evidence):
                 blockers.append(_RESTRICTIONS)
             if blockers:

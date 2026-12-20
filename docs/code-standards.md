@@ -50,7 +50,7 @@
 
 - **MCP 工具集**：10 个标准 MCP 工具的接口契约见 `init/Semantica Api And Mcp Contracts.md`，接口变更须由维护者批准。
 - **双轨凭据隔离**：个人问数凭据（LiteLLM SK、DTB Dev Key）与平台管理员凭据（Platform SK）严格分离，任何代码改动不得混用这两轨凭据。
-- **C 区唯一可写**：A 区和 B 区只读，C 区（`c_zone/`）通过人工审校批准入库的 Git Commit 写入，程序代码不得直接写 A/B 区。
+- **C 区唯一可写**：A 区和 B 区只读，C 区（`c_zone/`）通过人工审校批准或符合 `distillation_require_manual_approval=false` 的自动审批策略写入 Git Commit，程序代码不得直接写 A/B 区。
 - **项目隔离**　PostgreSQL 检索强制 RLS 及写入策略。运行角色非所有者，不得绕过 RLS。项目作用域在事务内授权，当前权限与固定发布同时校验。真实 PG 复验错项目、漏过滤、连接复用及撤权。MCP 路径强绑定。
 - **已应用的历史迁移文件不可改**：`migrations/versions/` 目录只允许新增文件，不得修改任何既有 revision 文件（含其中的种子数据）。需要补种子用新迁移幂等合并。
 
