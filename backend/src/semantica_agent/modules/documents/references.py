@@ -36,12 +36,19 @@ def _extension(preview, target):
         fragment = cell.strip().strip("`").removesuffix("…").removesuffix("...").strip()
         if not cell.strip().strip("`").endswith(("...", "…")) or not 8 <= len(fragment) <= 256:
             continue
-        if target.count(fragment) != 1:
-            continue
-        before, _, after = target.partition(fragment)
-        tail = after.partition("\n")[0].strip()
-        if tail and not tail.startswith(("…", "...", "|", "`")):
-            return {"extension_line": before.count("\n") + 1}
+        continuations = []
+        pos = 0
+        while True:
+            idx = target.find(fragment, pos)
+            if idx == -1:
+                break
+            after = target[idx + len(fragment) :]
+            tail = after.partition("\n")[0].strip()
+            if tail and not tail.startswith(("…", "...", "|", "`")):
+                continuations.append(target[:idx].count("\n") + 1)
+            pos = idx + len(fragment)
+        if len(continuations) == 1:
+            return {"extension_line": continuations[0]}
     return {}
 
 

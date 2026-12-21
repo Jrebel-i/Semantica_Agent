@@ -13,7 +13,7 @@ from typing import Any, Protocol
 
 from semantica_agent.request_budget import ModelBudget
 
-from .review import feedback, is_clean_overview_boilerplate, is_source_note
+from .review import feedback, is_clean_overview_boilerplate, is_clean_overview_tip, is_source_note
 from .statements import (
     _EXPLICIT_DATE,
     NARRATIVE_TYPES,
@@ -744,12 +744,22 @@ def audit_dual_model_outputs(
                 )
             )
             verified_overview = (
-                statement == "skip"
-                and m_raw.get("start_offset") is None
+                m_raw.get("start_offset") is None
                 and m_raw.get("end_offset") is None
                 and not eff_from
                 and not eff_to
-                and is_clean_overview_boilerplate(lines[start_line - 1 : end_line], summary_claim)
+                and (
+                    (
+                        statement == "skip"
+                        and is_clean_overview_boilerplate(
+                            lines[start_line - 1 : end_line], summary_claim
+                        )
+                    )
+                    or (
+                        statement == "process"
+                        and is_clean_overview_tip(lines[start_line - 1 : end_line], summary_claim)
+                    )
+                )
             )
             clean_skip_evidence = statement == "skip" and (
                 source_note

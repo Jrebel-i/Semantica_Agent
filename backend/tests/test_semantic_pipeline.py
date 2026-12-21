@@ -416,12 +416,14 @@ def test_disable_thinking_propagates_to_synthesis_requests_and_config(kb):
 def test_stage2_prompt_routes_boundaries_and_forbids_extra_fields_without_legacy_contract_terms():
     from semantica_agent.modules.distillation.semantic_extract import MAP_SYSTEM
 
-    assert "exceptions_and_boundaries contains exception or boundary" in MAP_SYSTEM
-    assert "Boundary and exception never belong in core_definitions" in MAP_SYSTEM
+    assert "exceptions_and_boundaries 放 exception、boundary" in MAP_SYSTEM
+    assert "exception 与 boundary 严禁放入 core_definitions" in MAP_SYSTEM
     assert "source_ranking" not in MAP_SYSTEM
     assert "field_source" not in MAP_SYSTEM
     assert "table_reference" not in MAP_SYSTEM
-    assert "Never add null extras" in MAP_SYSTEM
+    assert "即使值为 null 也不允许" in MAP_SYSTEM
+    assert "无关填“不适用”" in MAP_SYSTEM
+    assert "source_coverage 每个输入一项 {source_id,rule_ids}" in MAP_SYSTEM
 
 
 def test_stage2_agreement_canonicalizes_table_whole_cell_and_safe_split():

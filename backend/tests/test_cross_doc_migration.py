@@ -2254,10 +2254,45 @@ def test_overview_boilerplate_and_table_source_line_predicates():
         {"text": "- 选定变体后读对应 `variant_NNN.md` 拿字段映射 / 过滤条件 / 聚合方式"},
     ]
     assert is_clean_overview_boilerplate(tips_block, "\n".join(row["text"] for row in tips_block))
+    assert is_clean_overview_boilerplate(
+        [tips_block[1]],
+        "同一业务指标多个口径变体，编排器按「看板名 → 维度 → 频率 → 反问」降级消歧",
+    )
+    assert is_clean_overview_boilerplate(
+        [{"text": "同一业务指标多个口径变体，编排器按「看板名 → 维度 → 频率 → 反问」降级消歧"}],
+        "同一业务指标多个口径变体，编排器按「看板名 → 维度 → 频率 → 反问」降级消歧",
+    )
     assert not is_clean_overview_boilerplate([{"text": "## 变体对比"}], "## 变体对比")
     assert not is_clean_overview_boilerplate(
         [{"text": "|---|---|---|---|---|---|---|"}], "|---|---|---|---|---|---|---|"
     )
+
+    from semantica_agent.modules.documents import references
+    from semantica_agent.modules.documents.statements import observed_distribution_for_span
+
+    preview_row = (
+        "| [variant_001](variant_001.md) | fp_12345678 | `sum` | SUM(col_a) | "
+        "CASE WHEN grp IN ('G1', 'G2... | dim_a | 10 |"
+    )
+    target_with_dup_trunc = (
+        "## WHERE 过滤条件\n"
+        "| CASE WHEN grp IN ('G1', 'G2', 'G3') THEN 1 END | 筛选 |\n"
+        "## 筛选值分布\n"
+        "| grp | CASE WHEN grp IN ('G1', 'G2... | 10 | 50% |\n"
+    )
+    assert references._extension(preview_row, target_with_dup_trunc) == {"extension_line": 2}
+    target_ambiguous = (
+        "| CASE WHEN grp IN ('G1', 'G2', 'G3') THEN 1 END | A |\n"
+        "| CASE WHEN grp IN ('G1', 'G2', 'G4') THEN 1 END | B |\n"
+    )
+    assert references._extension(preview_row, target_ambiguous) == {}
+
+    obs_doc = [
+        {"line_no": 1, "text": "| 字段 | 值组合 | 出现次数 | 占比 |"},
+        {"line_no": 2, "text": "|---|---|---|---|"},
+        {"line_no": 3, "text": "| grp | grp = 'G1' | 5 | 50% |"},
+    ]
+    assert observed_distribution_for_span(obs_doc, 1, 1)[0]
     assert not is_clean_overview_boilerplate([{"text": "# 指标：仅限国内"}], "# 指标：仅限国内")
     assert not is_clean_overview_boilerplate(
         [{"text": "| 变体 | 指纹 | 聚合 | 表达式 | WHERE(业务) | 可拆维度 |"}],

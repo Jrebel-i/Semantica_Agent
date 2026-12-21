@@ -271,7 +271,29 @@ def is_source_note(rows: list[Record], claim: str) -> bool:
     return False
 
 
+_OVERVIEW_FIXED_TIPS = frozenset(
+    {
+        "同一业务指标多个口径变体，编排器按「看板名 → 维度 → 频率 → 反问」降级消歧",
+        "选定变体后读对应 `variant_NNN.md` 拿字段映射 / 过滤条件 / 聚合方式",
+        "选定变体后读对应 variant_NNN.md 拿字段映射 / 过滤条件 / 聚合方式",
+    }
+)
+
+
+def is_clean_overview_tip(rows: list[Record], claim: str) -> bool:
+    if len(rows) != 1:
+        return False
+    raw = rows[0]["text"].strip()
+    canonical = raw.removeprefix("- ")
+    if canonical not in _OVERVIEW_FIXED_TIPS:
+        return False
+    stripped = claim.strip()
+    return stripped == raw or stripped == canonical
+
+
 def is_clean_overview_boilerplate(rows: list[Record], claim: str) -> bool:
+    if is_clean_overview_tip(rows, claim):
+        return True
     if claim.strip() != "\n".join(row["text"] for row in rows).strip():
         return False
     metric = re.compile(r"^# 指标：(.+)$")
@@ -282,11 +304,7 @@ def is_clean_overview_boilerplate(rows: list[Record], claim: str) -> bool:
         "## 消歧提示",
         "## 指标概览",
     }
-    fixed_tips = {
-        "- 同一业务指标多个口径变体，编排器按「看板名 → 维度 → 频率 → 反问」降级消歧",
-        "- 选定变体后读对应 `variant_NNN.md` 拿字段映射 / 过滤条件 / 聚合方式",
-        "- 选定变体后读对应 variant_NNN.md 拿字段映射 / 过滤条件 / 聚合方式",
-    }
+    fixed_tips = _OVERVIEW_FIXED_TIPS | {f"- {tip}" for tip in _OVERVIEW_FIXED_TIPS}
     comparison_header = (
         "变体",
         "指纹",

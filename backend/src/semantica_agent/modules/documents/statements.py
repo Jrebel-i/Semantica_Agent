@@ -345,6 +345,11 @@ def observed_distribution_for_span(
             sep = lines[table["start_line"]]["text"]
             body = "\n".join(lines[i - 1]["text"] for i in nonempty)
             return extract_observed_distribution_tokens(f"{header}\n{sep}\n{body}")
+        if table["start_line"] <= nonempty[0] and nonempty[-1] <= table["end_line"]:
+            full_table = "\n".join(
+                lines[i - 1]["text"] for i in range(table["start_line"], table["end_line"] + 1)
+            )
+            return extract_observed_distribution_tokens(full_table)
     return False, frozenset()
 
 
