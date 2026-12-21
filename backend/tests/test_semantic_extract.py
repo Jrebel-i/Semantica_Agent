@@ -1458,3 +1458,292 @@ def test_different_scope_variants_and_narrative_ignore_false_intra_batch_conflic
     conflict_answer = batch(c1, c3) | dict(core_definitions=[], formulas_and_grains=[c1, c3])
     _, same_scope_pending = validate_extract(TARGET, [s1, s3], conflict_answer)
     assert set(same_scope_pending) == {s1["id"], s3["id"]}
+
+
+def test_narrative_rule_fields_quarantine_only_the_affected_source():
+    s_good = source("SUM(col_a)", line=12, mention_role="formula", statement_type="formula")
+    s_good["mentions"][0].update(normalized_term=TARGET, applicable_scope="口径A")
+    s_skip = source("# 指标：有效订单", line=1, mention_role="note", statement_type="skip")
+    s_skip["mentions"][0].update(
+        triage_category="SKIP_DISTILL",
+        normalized_term=TARGET,
+        applicable_scope="指标概览标题",
+    )
+    c_good = claim(
+        s_good,
+        "r1",
+        statement_type="formula",
+        object=TARGET,
+        applicable_scope="口径A",
+        formula="SUM(col_a)",
+        exceptions=[],
+    )
+    c_bad_skip = {
+        "id": "r2",
+        "source_id": s_skip["id"],
+        "quote": s_skip["text"],
+        "rule": {
+            "target": TARGET,
+            "business_domain": "交易域",
+            "object": TARGET,
+            "applicable_scope": "指标概览标题",
+            "effective_from": None,
+            "effective_to": None,
+            "statement_type": "skip",
+            "assertion": s_skip["text"],
+            "formula": None,
+            "unit": "不适用",
+            "precision": "不适用",
+            "grain": "不适用",
+            "conditions": [],
+            "exceptions": [],
+        },
+    }
+    answer = {
+        "core_definitions": [c_bad_skip],
+        "formulas_and_grains": [c_good],
+        "filters_and_exclusions": [],
+        "exceptions_and_boundaries": [],
+        "intra_batch_conflicts": [],
+        "unresolved_subterms": [],
+        "source_coverage": [
+            {"source_id": s_good["id"], "rule_ids": ["r1"]},
+            {"source_id": s_skip["id"], "rule_ids": ["r2"]},
+        ],
+    }
+    rules, pending = validate_extract(TARGET, [s_good, s_skip], answer)
+    assert len(rules[s_good["id"]]) == 1
+    assert rules[s_skip["id"]] == []
+    assert pending == {s_skip["id"]: "叙述陈述结构漂移，已隔离并待回读"}
+
+
+def test_stage2_verbatim_nonzero_else_formula_is_grounded():
+    expr = "SUM(CASE WHEN '是' = '是' THEN col_a ELSE col_a - col_b END * rate_col)"
+    s = source(expr, line=12, mention_role="formula", statement_type="formula")
+    s["mentions"][0].update(normalized_term=TARGET, applicable_scope="口径A")
+    c = claim(
+        s,
+        "r1",
+        statement_type="formula",
+        object=TARGET,
+        applicable_scope="口径A",
+        formula=expr,
+        exceptions=[],
+    )
+    answer = batch(c) | dict(core_definitions=[], formulas_and_grains=[c])
+    rules, pending = validate_extract(TARGET, [s], answer)
+    assert not pending
+    assert len(rules[s["id"]]) == 1
+    assert rules[s["id"]][0].formula == expr
+
+
+def test_implicit_definition_subject_accepts_target_and_rejects_invented_label():
+    from semantica_agent.modules.distillation.evidence_identity import parse_statement
+    from semantica_agent.modules.distillation.semantic_extract import canonical_rule_for_agreement
+
+    text = "- 类型: `sum`\n- 聚合: `SUM(...)`"
+    s = source(text, line=183, mention_role="primary_def", statement_type="definition")
+    s["mentions"][0].update(normalized_term=TARGET, applicable_scope="口径A")
+    c_target = claim(
+        s,
+        "r1",
+        statement_type="definition",
+        object=TARGET,
+        applicable_scope="口径A",
+        formula=None,
+        exceptions=[],
+    )
+    rules, pending = validate_extract(TARGET, [s], batch(c_target))
+    assert not pending
+    assert len(rules[s["id"]]) == 1
+    assert canonical_rule_for_agreement(s, rules[s["id"]][0]) is not None
+
+    c_invented = claim(
+        s,
+        "r1",
+        statement_type="definition",
+        object="类型",
+        applicable_scope="口径A",
+        formula=None,
+        exceptions=[],
+    )
+    bad_rules, bad_pending = validate_extract(TARGET, [s], batch(c_invented))
+    assert bad_rules[s["id"]] == []
+    assert s["id"] in bad_pending
+    assert canonical_rule_for_agreement(s, parse_statement(c_invented["rule"])) is None
+
+
+def test_table_formula_and_scope_qualifiers_preserve_strict_boundaries():
+    row_a = (
+        "| 有效订单 | `SUM(col_a)` | `col_b = 'X'` + 最新全量快照 + `dt` 时间范围 | "
+        "指定完成期间内的某产品总利润 |"
+    )
+    s_a = source(row_a, line=70, mention_role="formula", statement_type="formula")
+    s_a["mentions"][0].update(normalized_term=TARGET, applicable_scope="订单体系")
+    c_a = claim(
+        s_a,
+        "r1",
+        statement_type="formula",
+        object=TARGET,
+        applicable_scope="订单体系",
+        formula="SUM(col_a)",
+        conditions=["`col_b = 'X'` + 最新全量快照 + `dt` 时间范围"],
+        exceptions=[],
+    )
+    rules_a, pending_a = validate_extract(
+        TARGET, [s_a], batch(c_a) | dict(core_definitions=[], formulas_and_grains=[c_a])
+    )
+    assert not pending_a
+    assert len(rules_a[s_a["id"]]) == 1
+
+    c_cell_only = claim(
+        s_a,
+        "r1",
+        statement_type="formula",
+        object=TARGET,
+        applicable_scope="订单体系",
+        assertion="SUM(col_a)",
+        formula="SUM(col_a)",
+        conditions=["`col_b = 'X'` + 最新全量快照 + `dt` 时间范围"],
+        exceptions=[],
+    )
+    _, pending_cell_only = validate_extract(
+        TARGET,
+        [s_a],
+        batch(c_cell_only) | dict(core_definitions=[], formulas_and_grains=[c_cell_only]),
+    )
+    assert s_a["id"] in pending_cell_only
+
+    c_plus_split = claim(
+        s_a,
+        "r1",
+        statement_type="formula",
+        object=TARGET,
+        applicable_scope="订单体系",
+        formula="SUM(col_a)",
+        conditions=["`col_b = 'X'`", "最新全量快照", "`dt` 时间范围"],
+        exceptions=[],
+    )
+    _, pending_split = validate_extract(
+        TARGET,
+        [s_a],
+        batch(c_plus_split) | dict(core_definitions=[], formulas_and_grains=[c_plus_split]),
+    )
+    assert s_a["id"] in pending_split
+
+    row_b = "| 看合计利润、明细汇总 | 使用本指标，产品范围为 `A` 和 `B` |"
+    s_b = source(row_b, line=40, mention_role="primary_def", statement_type="filter")
+    s_b["mentions"][0].update(normalized_term="合计利润", applicable_scope="订单体系")
+    c_b = claim(
+        s_b,
+        "r2",
+        target="合计利润",
+        statement_type="filter",
+        object="看合计利润、明细汇总",
+        applicable_scope="订单体系",
+        formula=None,
+        conditions=["使用本指标，产品范围为 `A` 和 `B`"],
+        exceptions=[],
+    )
+    rules_b, pending_b = validate_extract(
+        "合计利润", [s_b], batch(c_b) | dict(core_definitions=[], filters_and_exclusions=[c_b])
+    )
+    assert not pending_b
+    assert len(rules_b[s_b["id"]]) == 1
+
+
+def test_stage2_map_system_contains_narrative_and_table_rules():
+    from semantica_agent.modules.distillation.semantic_extract import MAP_SYSTEM
+
+    assert '"statement_type":"skip"' in MAP_SYSTEM
+    assert "绝不按 + 拆分" in MAP_SYSTEM
+    assert "不得把单个单元格作为 assertion" in MAP_SYSTEM
+
+
+@pytest.mark.parametrize(
+    "title",
+    ["非标收入", "非ABC指标", "销售额（暂）", "销售额(暂)", "有效订单额", "特殊指标"],
+)
+def test_grounded_overview_uses_shared_metric_title_classifier(title):
+    line = f"# 指标：{title}"
+    s = source(line, line=1, mention_role="note", statement_type="skip")
+    s["source_kind"] = "OVERVIEW_BOILERPLATE"
+    s["mentions"][0].update(
+        triage_category="SKIP_DISTILL",
+        normalized_term=title,
+        business_domain="交易域",
+        applicable_scope="指标概览标题",
+        effective_from=None,
+    )
+    c = {
+        "id": "r1",
+        "source_id": s["id"],
+        "quote": line,
+        "rule": {
+            "target": title,
+            "business_domain": "交易域",
+            "applicable_scope": "指标概览标题",
+            "statement_type": "skip",
+            "assertion": line,
+        },
+    }
+    rules, pending = validate_extract(title, [s], batch(c))
+    assert not pending
+    assert len(rules[s["id"]]) == 1
+
+
+@pytest.mark.parametrize("title", ["销售额仅限国内", "销售额退款不计入", "非会员订单", "有效期"])
+def test_grounded_restricted_metric_title_stays_rejected(title):
+    line = f"# 指标：{title}"
+    s = source(line, line=1, mention_role="note", statement_type="skip")
+    s["source_kind"] = "OVERVIEW_BOILERPLATE"
+    s["mentions"][0].update(
+        triage_category="SKIP_DISTILL",
+        normalized_term=title,
+        business_domain="交易域",
+        applicable_scope="指标概览标题",
+        effective_from=None,
+    )
+    c = {
+        "id": "r1",
+        "source_id": s["id"],
+        "quote": line,
+        "rule": {
+            "target": title,
+            "business_domain": "交易域",
+            "applicable_scope": "指标概览标题",
+            "statement_type": "skip",
+            "assertion": line,
+        },
+    }
+    rules, pending = validate_extract(title, [s], batch(c))
+    assert rules[s["id"]] == []
+    assert s["id"] in pending
+
+
+def test_grounded_quote_remains_verbatim_for_overview_titles():
+    line = "# 指标：非标收入"
+    s = source(line, line=1, mention_role="note", statement_type="skip")
+    s["source_kind"] = "OVERVIEW_BOILERPLATE"
+    s["mentions"][0].update(
+        triage_category="SKIP_DISTILL",
+        normalized_term="非标收入",
+        business_domain="交易域",
+        applicable_scope="指标概览标题",
+        effective_from=None,
+    )
+    c = {
+        "id": "r1",
+        "source_id": s["id"],
+        "quote": "指标：非标收入",
+        "rule": {
+            "target": "非标收入",
+            "business_domain": "交易域",
+            "applicable_scope": "指标概览标题",
+            "statement_type": "skip",
+            "assertion": "指标：非标收入",
+        },
+    }
+    rules, pending = validate_extract("非标收入", [s], batch(c))
+    assert rules[s["id"]] == []
+    assert s["id"] in pending

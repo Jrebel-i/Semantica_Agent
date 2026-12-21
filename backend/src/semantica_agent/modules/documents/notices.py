@@ -174,6 +174,19 @@ def guard(verification, notes, lines=None, *, legacy=False):
         and type(i.get("start_line")) is int
         and i.get("code") == "NAVIGATION_PREVIEW"
     }
+
+    def clean_preview(item, start_line, end_line):
+        if lines is None or start_line != end_line or start_line not in previews:
+            return False
+        if item.get("start_offset") is not None or item.get("end_offset") is not None:
+            return False
+        n = start_line
+        if not 1 <= n <= len(lines) or not isinstance(item.get("summary_claim"), str):
+            return False
+        return item["summary_claim"].strip() == lines[n - 1]["text"].strip() and (
+            is_clean_navigation_preview_row(lines[n - 1]["text"], table_header_for_row(lines, n))
+        )
+
     for item in verification["verified_mentions"]:
         if not isinstance(item, dict):
             continue
@@ -187,6 +200,8 @@ def guard(verification, notes, lines=None, *, legacy=False):
             claim = item.get("summary_claim", "")
             if not valid or triage == "DEFINITIONAL" or statement not in ("skip", "reference"):
                 code = "PREVIEW_AS_DEFINITION"
+            elif clean_preview(item, start_line, end_line):
+                continue
             elif narrative_restricted(
                 claim if isinstance(claim, str) else "", statement_type=statement
             ):
@@ -197,22 +212,14 @@ def guard(verification, notes, lines=None, *, legacy=False):
             (triage, role, statement), valid = validate_statement_route(item, allow_defaults=False)
             if (triage, role, statement) != ("SKIP_DISTILL", "note", "skip") or not valid:
                 code = "PREVIEW_AS_DEFINITION"
+            elif clean_preview(item, start_line, end_line):
+                continue
             elif (
                 lines is not None
                 and start_line == end_line in previews
                 and item.get("start_offset") is None
                 and item.get("end_offset") is None
             ):
-                n = start_line
-                if (
-                    1 <= n <= len(lines)
-                    and isinstance(item.get("summary_claim"), str)
-                    and item["summary_claim"].strip() == lines[n - 1]["text"].strip()
-                    and is_clean_navigation_preview_row(
-                        lines[n - 1]["text"], table_header_for_row(lines, n)
-                    )
-                ):
-                    continue
                 code = "RESTRICTED_STATEMENT"
             elif narrative_restricted(
                 item.get("summary_claim", "") if isinstance(item.get("summary_claim"), str) else "",
@@ -337,3 +344,30 @@ def excerpts(session, project_id, lines, facts, notes):
             if len(used) == 2:
                 break
     return out
+
+
+def remove_verbatim_notice_copies(
+    items: list[dict], notes: list[dict], *, text_field: str
+) -> list[dict]:
+    kept = []
+    for item in items:
+        remove = False
+        if isinstance(item, dict) and isinstance(item.get(text_field), str):
+            for note in notes:
+                if not isinstance(note, dict) or not isinstance(note.get("message"), str):
+                    continue
+                if item[text_field].strip() != note["message"].strip():
+                    continue
+                if item.get("start_line") != note.get("start_line"):
+                    continue
+                if note.get("end_line") is not None and item.get("end_line") != note.get(
+                    "end_line"
+                ):
+                    continue
+                if item.get("code") and item.get("code") != note.get("code"):
+                    continue
+                remove = True
+                break
+        if not remove:
+            kept.append(item)
+    return kept

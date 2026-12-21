@@ -4,7 +4,14 @@ import json
 import re
 from typing import Any
 
-from .statements import ROUTE_CONTRACT, extract_observed_distribution_tokens, narrative_restricted
+from .statements import (
+    QUALIFIERS,
+    ROUTE_CONTRACT,
+    exploratory_filter_table_row,
+    extract_observed_distribution_tokens,
+    narrative_restricted,
+    table_header_for_row,
+)
 from .statements import observed_distribution_tables as _shared_observed_distribution_tables
 
 Record = dict[str, Any]
@@ -260,6 +267,76 @@ _OVERVIEW_BANNER = re.compile(
 _SOURCE_SECTION = re.compile(
     r"#{1,6}\s*(?:来源|来源说明|元数据|文档信息|置信度|metadata|provenance|sources?)\s*", re.I
 )
+_CONDITIONAL_RESTRICTION = re.compile(
+    r"(?:需要|仅在|当|若|如果|除非|变化时)[^。\n]{0,96}(?:不另行|不得|不能|禁止|仅限|必须|应当|须)"
+)
+
+
+def _claim_matches(rows: list[Record], claim: str, *, allow_fixed_tip=False) -> bool:
+    if not isinstance(claim, str):
+        return False
+    claim_lines = claim.strip().splitlines()
+    row_lines = "\n".join(row["text"] for row in rows).strip().splitlines()
+    if not row_lines or len(row_lines) != len(claim_lines):
+        return False
+    for raw_line, candidate_line in zip(row_lines, claim_lines, strict=True):
+        raw = raw_line.strip()
+        candidate = candidate_line.strip()
+        allowed = {raw}
+        if _OVERVIEW_BANNER.fullmatch(raw):
+            allowed.add(re.sub(r"^>(?!>)[^\S\r\n]*", "", raw, count=1))
+        if re.fullmatch(r"# 指标：.+", raw):
+            allowed.add(raw[2:])
+        if allow_fixed_tip and raw.startswith("- "):
+            allowed.add(raw[2:])
+        if raw.startswith("- ") and _GENERATED.fullmatch(raw[2:]):
+            allowed.add(raw[2:])
+        if candidate not in allowed:
+            return False
+    return True
+
+
+def _is_clean_metric_title(title: str) -> bool:
+    if not title or "\n" in title or re.search(r"[，,。；;：:！？!?=<>≤≥≠+\-*/%]", title):
+        return False
+    matches = list(QUALIFIERS.finditer(title))
+    consumed = []
+    for match in matches:
+        value = match.group(0)
+        start, end = match.span()
+        if (
+            value == "非"
+            and start == 0
+            and (re.match(r"[A-Za-z][A-Za-z0-9_-]*", title[end:]) or title[end:].startswith("标"))
+        ):
+            consumed.append((start, end))
+            continue
+        if (
+            value == "有效"
+            and start == 0
+            and title[end:]
+            and not title[end:].startswith(("期", "范围", "时间", "日", "状态"))
+        ):
+            consumed.append((start, end))
+            continue
+        if (
+            value == "特殊"
+            and start == 0
+            and title[end:]
+            and not title[end:].startswith(("情况", "除外", "限制", "规则", "条件", "说明"))
+        ):
+            consumed.append((start, end))
+            continue
+        if value == "暂" and title.endswith(("(暂)", "（暂）")) and start == len(title) - 2:
+            consumed.append((start - 1, end + 1))
+            continue
+        return False
+    remainder = title
+    for start, end in reversed(consumed):
+        remainder = remainder[:start] + remainder[end:]
+    return bool(remainder) and not narrative_restricted(
+        remainder, statement_type="skip", _check_table=False
+    )
 
 
 def is_source_note(rows: list[Record], claim: str) -> bool:
@@ -268,15 +345,17 @@ def is_source_note(rows: list[Record], claim: str) -> bool:
         return False
     raw = rows[0]["text"].strip()
     text = raw.removeprefix("- ")
-    if _GENERATED.fullmatch(text) and text == claim.strip():
+    if _GENERATED.fullmatch(text) and _claim_matches(rows, claim, allow_fixed_tip=True):
         return True
     banner = _OVERVIEW_BANNER.fullmatch(raw)
-    if banner and raw == claim.strip():
+    if banner:
         boards = [part.strip().strip("`").strip() for part in banner.group(1).split(",")]
-        return bool(boards) and all(
-            board and not narrative_restricted(board, statement_type="skip", _check_table=False)
+        if not boards or any(
+            not board or narrative_restricted(board, statement_type="skip", _check_table=False)
             for board in boards
-        )
+        ):
+            return False
+        return _claim_matches(rows, claim)
     return False
 
 
@@ -296,14 +375,15 @@ def is_clean_overview_tip(rows: list[Record], claim: str) -> bool:
     canonical = raw.removeprefix("- ")
     if canonical not in _OVERVIEW_FIXED_TIPS:
         return False
-    stripped = claim.strip()
-    return stripped == raw or stripped == canonical
+    return _claim_matches(rows, claim, allow_fixed_tip=True) and all(
+        row["text"].strip().removeprefix("- ") in _OVERVIEW_FIXED_TIPS for row in rows
+    )
 
 
 def is_clean_overview_boilerplate(rows: list[Record], claim: str) -> bool:
     if is_clean_overview_tip(rows, claim):
         return True
-    if claim.strip() != "\n".join(row["text"] for row in rows).strip():
+    if not _claim_matches(rows, claim, allow_fixed_tip=True):
         return False
     metric = re.compile(r"^# 指标：(.+)$")
     headings = {
@@ -330,7 +410,7 @@ def is_clean_overview_boilerplate(rows: list[Record], claim: str) -> bool:
             continue
         match = metric.fullmatch(line)
         if match:
-            if narrative_restricted(match[1], statement_type="skip", _check_table=False):
+            if not _is_clean_metric_title(match[1]):
                 return False
             found = True
             continue
@@ -411,6 +491,7 @@ def template_guidance(lines: list[Record], *, historical=False) -> str:
     tables = observed_distribution_tables(lines)
     distribution_lines = [table["start_line"] for table in tables]
     navigation, provenance, parameters = [], [], []
+    exploratory_filter_lines, conditional_restriction_lines = [], []
     metadata = False
     fence = None
     for n, line in enumerate(lines, 1):
@@ -435,6 +516,11 @@ def template_guidance(lines: list[Record], *, historical=False) -> str:
                 else "固定消歧提示"
             )
             positions[key].append(line_no)
+        if not historical:
+            if exploratory_filter_table_row(text, table_header_for_row(lines, line_no)):
+                exploratory_filter_lines.append(line_no)
+            if _CONDITIONAL_RESTRICTION.search(text):
+                conditional_restriction_lines.append(line_no)
         if text.startswith("#"):
             metadata = bool(_SOURCE_SECTION.fullmatch(text))
         if _LINK.search(text) and ("..." in text or "…" in text):
@@ -459,6 +545,17 @@ def template_guidance(lines: list[Record], *, historical=False) -> str:
                 ranges.append([start, end])
         if ranges:
             positional += f"观测表范围={ranges}。"
+        if exploratory_filter_lines:
+            positional += (
+                f"筛选条件两列表行={exploratory_filter_lines[:100]}: 第二列类型值逐字放入 "
+                "applicable_scope 或 summary_claim，summary_claim 保留第一列完整谓词"
+                "（含 NOT/否定/比较符）。"
+            )
+        if conditional_restriction_lines:
+            positional += (
+                f"条件禁令行={conditional_restriction_lines[:100]}: 含条件和禁令的引用行按 "
+                "boundary/exception + DEFINITIONAL 提取，禁止按 reference。"
+            )
     if distribution_lines:
         positional += f"疑似统计分布表行={distribution_lines[:100]}。"
     if sql_hints["literal_branch_lines"]:

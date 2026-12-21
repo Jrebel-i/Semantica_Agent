@@ -37,7 +37,7 @@ from .formula_syntax import (
     continues_aggregate_sql,
     looks_like_aggregate,
     split_top_level_assignment,
-    valid_aggregate,
+    valid_verbatim_aggregate,
 )
 
 _Key = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^\S+$")]
@@ -135,6 +135,14 @@ MAP_SYSTEM = (
     "每条 rule 与 Narrative 严禁输出任何 schema 未定义的额外键（即使值为 null 也不允许）。"
     "skip/reference/process/scenario 只能输出 Narrative，任何受限陈述都必须保留为 "
     "pending/Rule，绝不降级。"
+    "Narrative 与结构化 Rule 是两套独立 schema。Narrative 只允许 target、assertion、"
+    "statement_type、business_domain、applicable_scope、metric_names，其中 metric_names "
+    "仅用于 scenario。"
+    "skip/reference/process/scenario 禁止输出 object、effective_from、effective_to、formula、unit、"
+    "precision、grain、conditions、exceptions。skip Narrative 的精确 JSON 形状示例如下："
+    '{"target":"<batch target>","assertion":"<source.text verbatim>","statement_type":"skip",'
+    '"business_domain":"<mention business_domain>","applicable_scope":"<mention applicable_scope>"}'
+    "。以下通用 Rule 字段清单仅适用于结构化 statement_type。"
     "先按提及分流。流程背景 process、仅引用 reference、已确认跳过 skip、"
     "明确场景 scenario 也放 core_definitions，"
     "这四类 rule 仅填 target、statement_type、完整原文 assertion、"
@@ -157,6 +165,10 @@ MAP_SYSTEM = (
     "unresolved_subterms 每项 {source_id,term}。"
     "source_coverage 每个输入一项 {source_id,rule_ids}，列全该出处规则编号。"
     "缺证或不适用附 pending_reason 或 exclusion_basis，禁止猜测。"
+    "表格 claim 必须逐字复制完整表格行作为 quote 和 assertion，保留行首与行尾 |。"
+    "公式单元格去掉外侧 inline code 反引号后完整复制到 formula。由 + 连接的条件必须作为一个"
+    "完整单元格保留，"
+    "绝不按 + 拆分。不得把单个单元格作为 assertion。"
     "表格证据必须按行精确锚定，只引用直接支撑断言的连续行，范围、生效日期和例外分别使用各自行的来源。"
     """
 严格遵守以下逐字取证规则，独立核验阶段使用相同规则：
@@ -502,6 +514,8 @@ _LIST_PREFIX = re.compile(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)")
 _TEMPORAL_OR_STATE_VALID = re.compile(r"有效(?:期|范围|时间|日|状态)")
 _COMPOUND_VALID_PREFIX = re.compile(r"有效(?=(?!期|范围|时间|日|状态)[\u4e00-\u9fffA-Za-z0-9_])")
 _DEFINITIONAL_PERIOD = re.compile(r"(?:统计|同一)期间")
+_TABLE_DESCRIPTIVE_PERIOD = re.compile(r"指定完成期间内的")
+_RANGE_SCOPE_QUALIFIER = re.compile(r"(?:产品范围为|适用范围为|范围包括|范围限定为|范围为)")
 _NEGATION_CONTRAST = re.compile(
     r"已包含和未包含(?:部分)?|包含和未包含(?:部分)?|纳入和未纳入(?:部分)?|有和无|含和不含"
 )
@@ -555,13 +569,15 @@ def _strip_target_prefix(part: str, target: str) -> str:
     return stripped
 
 
-def _cell_has_non_subject_qualifier(cell: str, rule) -> bool:
+def _cell_has_non_subject_qualifier(cell: str, rule, *, table_cell=False) -> bool:
     if cell == rule.target:
         return False
     cleaned = _mask_non_restrictive_terms(
         cell, allow_compound_valid=rule.statement_type in ("definition", "boundary")
     )
-    return bool(QUALIFIERS.search(cleaned))
+    if table_cell:
+        cleaned = _TABLE_DESCRIPTIVE_PERIOD.sub("  ", cleaned)
+    return bool(QUALIFIERS.search(cleaned) or _RANGE_SCOPE_QUALIFIER.search(cleaned))
 
 
 def _is_metadata_clause(core: str, rule) -> bool:
@@ -570,30 +586,38 @@ def _is_metadata_clause(core: str, rule) -> bool:
     return bool(_METADATA_CLAUSE.fullmatch(core))
 
 
-def _is_positive_restriction(core: str, rule) -> bool:
+def _is_positive_restriction(core: str, rule, *, table_cell=False) -> bool:
     if _is_metadata_clause(core, rule):
         return False
     cleaned = _mask_non_restrictive_terms(
         core, allow_compound_valid=rule.statement_type in ("definition", "boundary")
     )
-    return bool(_COMPARISON.search(cleaned) or QUALIFIERS.search(cleaned))
+    if table_cell:
+        cleaned = _TABLE_DESCRIPTIVE_PERIOD.sub("  ", cleaned)
+    return bool(
+        _COMPARISON.search(cleaned)
+        or QUALIFIERS.search(cleaned)
+        or _RANGE_SCOPE_QUALIFIER.search(cleaned)
+    )
 
 
-def _qualifier_polarity(cell: str, rule) -> str | None:
+def _qualifier_polarity(cell: str, rule, *, table_cell=False) -> str | None:
     if _has_genuine_negation(cell):
         return "exception"
     cleaned = _mask_non_restrictive_terms(
         cell, allow_compound_valid=rule.statement_type in ("definition", "boundary")
     )
+    if table_cell:
+        cleaned = _TABLE_DESCRIPTIVE_PERIOD.sub("  ", cleaned)
     if _COMPARISON.search(cleaned) or re.search(r"\bIN\s*\(", cell, re.I):
         return "condition"
-    if _cell_has_non_subject_qualifier(cell, rule):
+    if _cell_has_non_subject_qualifier(cell, rule, table_cell=table_cell):
         return "condition"
     return None
 
 
 def _expected_qualifier_layouts(cell: str, rule):
-    whole = _qualifier_polarity(cell, rule)
+    whole = _qualifier_polarity(cell, rule, table_cell=True)
     if whole is None:
         return [([], [])]
     whole_layout = (
@@ -889,11 +913,28 @@ def _formula(rule, source, clauses):
     if name is not None and (name != rule.target or not expression):
         return False
     if looks_like_aggregate(formula):
+        cells = _row_cells(source, rule)
+        if cells is not None:
+            formula_cells = [cell for cell in cells if _formula_clause(rule, cell)]
+            return (
+                len(formula_cells) == 1
+                and ";" not in rule.assertion.replace(formula, "")
+                and not re.search(re.escape(formula) + r"\s*;", source["text"])
+                and any(_formula_clause(rule, c) for c in clauses)
+                and valid_verbatim_aggregate(expression)
+                and _bounded_formula(
+                    formula, formula_cells[0], aggregate=True, expression=expression, rule=rule
+                )
+                and (
+                    rule.target in source["text"]
+                    or any(m.get("normalized_term") == rule.target for m in source["mentions"])
+                )
+            )
         return (
             ";" not in rule.assertion.replace(formula, "")
             and not re.search(re.escape(formula) + r"\s*;", source["text"])
             and any(_formula_clause(rule, c) for c in clauses)
-            and valid_aggregate(expression)
+            and valid_verbatim_aggregate(expression)
             and _bounded_formula(
                 formula, rule.assertion, aggregate=True, expression=expression, rule=rule
             )
@@ -962,7 +1003,21 @@ def _unwrap_inline_code_spans(text: str) -> str:
     )
 
 
+def _is_implicit_target_definition(source, rule) -> bool:
+    if rule.statement_type != "definition" or _literal(rule.target, source["text"]):
+        return False
+    mentions = source.get("mentions", [])
+    return any(
+        m.get("normalized_term") == rule.target
+        and statement_type(m) == "definition"
+        and m.get("mention_role") == "primary_def"
+        for m in mentions
+    ) and not any(m.get("object") for m in mentions)
+
+
 def _canonical_object(rule, source, cells, clauses):
+    if _is_implicit_target_definition(source, rule):
+        return rule.object == rule.target
     mentions = source["mentions"]
     body_clauses = (
         clauses if cells is not None else _clauses(_strip_fence_delimiters(rule.assertion))
@@ -1002,6 +1057,10 @@ def _canonical_object(rule, source, cells, clauses):
 def _canonical_agreement_object(source: dict, rule: Statement, cells, clauses):
     if isinstance(rule, Narrative):
         return rule
+    if _is_implicit_target_definition(source, rule):
+        return (
+            rule.model_copy(update={"object": rule.target}) if rule.object == rule.target else None
+        )
     mention_objects = {m.get("object") for m in source.get("mentions", []) if m.get("object")}
     if len(mention_objects) == 1:
         value = next(iter(mention_objects))
@@ -1167,7 +1226,7 @@ def _grounded(target, source, claim):
                                 [{"text": line} for line in text.splitlines()], text
                             )
                         )
-                        or is_source_note([{"text": text}], text.strip().removeprefix("- "))
+                        or is_source_note([{"text": text}], text)
                     )
                 )
                 or not narrative_restricted(text, statement_type=rule.statement_type)
@@ -1310,18 +1369,82 @@ def _mark_conflicts(batch, indexed, rules, pending):
             pending.setdefault(right, BATCH_CONFLICT)
 
 
+def _quarantine_narrative_drift(answer):
+    if not isinstance(answer, dict):
+        return answer, set()
+    narrative_fields = set(Narrative.model_fields)
+    quarantined_sources = set()
+    for group in _GROUPS:
+        entries = answer.get(group)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            rule = entry.get("rule") if isinstance(entry, dict) else None
+            if (
+                isinstance(rule, dict)
+                and rule.get("statement_type") in NARRATIVE_TYPES
+                and set(rule) - narrative_fields
+                and isinstance(entry.get("source_id"), str)
+            ):
+                quarantined_sources.add(entry["source_id"])
+    if not quarantined_sources:
+        return answer, set()
+    removed_claim_ids = set()
+    temporary = dict(answer)
+    for group in _GROUPS:
+        entries = answer.get(group)
+        if not isinstance(entries, list):
+            continue
+        kept = []
+        for entry in entries:
+            if isinstance(entry, dict) and entry.get("source_id") in quarantined_sources:
+                if isinstance(entry.get("id"), str):
+                    removed_claim_ids.add(entry["id"])
+                continue
+            kept.append(entry)
+        temporary[group] = kept
+    conflicts_raw = answer.get("intra_batch_conflicts")
+    if isinstance(conflicts_raw, list):
+        temporary["intra_batch_conflicts"] = [
+            item
+            for item in conflicts_raw
+            if not (
+                isinstance(item, dict)
+                and (
+                    item.get("left_id") in removed_claim_ids
+                    or item.get("right_id") in removed_claim_ids
+                )
+            )
+        ]
+    coverage_raw = answer.get("source_coverage")
+    if isinstance(coverage_raw, list):
+        temporary["source_coverage"] = [
+            (
+                dict(row, rule_ids=[])
+                if isinstance(row, dict) and row.get("source_id") in quarantined_sources
+                else row
+            )
+            for row in coverage_raw
+        ]
+    return temporary, quarantined_sources
+
+
 def validate_extract(
     target: str, sources: list[dict], answer: dict
 ) -> tuple[dict[str, list[Statement]], dict[str, str]]:
     """Return extracted candidates and blocking notes; never claim verified status."""
+    temporary_answer, quarantined_sources = _quarantine_narrative_drift(answer)
     try:
-        batch = BatchSemanticExtract.model_validate(answer)
+        batch = BatchSemanticExtract.model_validate(temporary_answer)
     except ValueError:
         # Validation paths can contain untrusted object keys even when input is hidden.
         raise ValueError("批次提取响应结构不完整或无效") from None
-    indexed, changed = _index(sources, batch, answer)
+    indexed, changed = _index(sources, batch, temporary_answer)
     rules = {s["id"]: [] for s in sources}
     pending = _review_notes(batch, indexed, sources)
+    for source_id in quarantined_sources:
+        if source_id in rules:
+            pending[source_id] = "叙述陈述结构漂移，已隔离并待回读"
     for source in sources:
         key = source["id"]
         if key not in changed and _complete(target, source, indexed[key]):

@@ -249,3 +249,24 @@ def test_check_model_rejects_unsafe_conditional_metric():
     model = semantic_model("SUM(CASE WHEN status IN ('A') THEN missing_amt ELSE 0 END)")
     with pytest.raises(Invalid):
         check_model(model, set())
+
+
+def test_stage2_verbatim_nonzero_else_stays_blocked_by_scoped_execution_policy():
+    from semantica_agent.modules.distillation.formula_syntax import (
+        aggregate_operands,
+        valid_verbatim_aggregate,
+        verbatim_aggregate_operands,
+    )
+
+    expr = "SUM(CASE WHEN '是' = '是' THEN net_amt ELSE net_amt - fee_amt END * rate)"
+    assert valid_verbatim_aggregate(expr) is True
+    assert verbatim_aggregate_operands(expr) == {"net_amt", "fee_amt", "rate"}
+    assert aggregate_operands(expr) == frozenset()
+    with pytest.raises(Invalid):
+        validate_logical_aggregate(expr, (*FIELDS, "fee_amt"), "sql")
+    with pytest.raises(Invalid):
+        validate_logical_aggregate(
+            "SUM(CASE WHEN status = 'A' THEN net_amt ELSE fee_amt END)",
+            (*FIELDS, "fee_amt"),
+            "sql",
+        )

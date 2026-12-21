@@ -2320,7 +2320,130 @@ def test_overview_boilerplate_and_table_source_line_predicates():
     assert not is_clean_table_source_line("- `a.b.c.d`", "涉及表")
 
 
-def test_preserves_qualifiers_masks_ascii_sql_literals_without_weakening_real_guards():
+def test_track1_extension_rejects_truncated_echo_and_keeps_full_continuation():
+    from semantica_agent.modules.documents.references import _extension
+
+    preview = "| [详情](detail.md) | `CASE WHEN col_a...` |"
+    target = (
+        "| CASE WHEN col_a = 1 THEN metric_a | 业务默认筛选 |\n"
+        "| CASE WHEN col_a... | 794 | 100.0% |"
+    )
+    assert _extension(preview, target) == {"extension_line": 1}
+
+
+def test_track1_extension_ignores_observed_distribution_mirror_and_rejects_cross_line_ambiguity():
+    from semantica_agent.modules.documents.references import _extension
+
+    preview = "| [详情](detail.md) | `CASE WHEN col_a...` |"
+    with_dist_mirror = (
+        "| 条件 | 说明 |\n"
+        "|---|---|\n"
+        "| CASE WHEN col_a = 1 THEN metric_a | 业务默认筛选 |\n\n"
+        "| 字段 | 筛选值 | 查询次数 | 占比 |\n"
+        "|---|---|---|---|\n"
+        "| col_a | CASE WHEN col_a = 1 THEN metric_a | 794 | 100.0% |"
+    )
+    assert _extension(preview, with_dist_mirror) == {"extension_line": 3}
+    ambiguous_two_lines = (
+        "| CASE WHEN col_a = 1 THEN metric_a | 业务默认筛选 |\n"
+        "| CASE WHEN col_a = 1 THEN metric_a | 业务筛选 |"
+    )
+    assert _extension(preview, ambiguous_two_lines) == {}
+
+
+def test_track1_extension_fail_closed_for_same_line_and_conflicting_tails():
+    from semantica_agent.modules.documents.references import _extension
+
+    preview = "| [详情](detail.md) | `CASE WHEN col_a...` |"
+    same_line = "| CASE WHEN col_a = 1 THEN metric_a CASE WHEN col_a = 1 THEN metric_a |"
+    conflicting = (
+        "| CASE WHEN col_a = 1 THEN metric_a | filter_a |\n"
+        "| CASE WHEN col_a = 2 THEN metric_a | filter_b |"
+    )
+    assert _extension(preview, same_line) == {}
+    assert _extension(preview, conflicting) == {}
+
+
+def test_track1_source_note_and_overview_claim_prefixes_are_bounded():
+    from semantica_agent.modules.documents.review import (
+        is_clean_overview_boilerplate,
+        is_source_note,
+    )
+
+    banner = "> 变体 1 个 | 来源看板: `board_a` | 生成: 2026-01-01 09:00"
+    assert is_source_note([{"text": banner}], banner[2:])
+    assert not is_source_note([{"text": banner}], banner.replace("board_a", "board_b"))
+    assert not is_source_note([{"text": banner}], ">> " + banner[2:])
+    rows = [{"text": "# 指标：销售额"}, {"text": ""}, {"text": banner}]
+    claim = "指标：销售额\n\n" + banner[2:]
+    assert is_clean_overview_boilerplate(rows, claim)
+    assert not is_clean_overview_boilerplate(rows, "指标：销售额\n" + banner[2:])
+
+
+def test_track1_metric_title_lexical_forms_are_narrow():
+    from semantica_agent.modules.documents.review import _is_clean_metric_title
+
+    accepted = ("非标收入", "非ABC指标", "有效订单额", "特殊指标", "销售额(暂)", "销售额（暂）")
+    rejected = (
+        "非会员订单",
+        "有效期",
+        "特殊情况除外",
+        "销售额暂不可取数",
+        "销售额仅限国内",
+        "销售额退款不计入",
+        "销售额（暂）仅限国内",
+    )
+    assert all(_is_clean_metric_title(title) for title in accepted)
+    assert not any(_is_clean_metric_title(title) for title in rejected)
+
+
+def test_track1_overview_classifier_rejects_unknown_title_restrictions():
+    from semantica_agent.modules.documents.review import is_clean_overview_boilerplate
+
+    for title in ("销售额仅限国内", "销售额退款不计入", "销售额（暂）仅限国内"):
+        line = f"# 指标：{title}"
+        assert not is_clean_overview_boilerplate([{"text": line}], line)
+
+
+def test_track1_legacy_guard_preserves_route_and_clean_preview_bypass():
+    from semantica_agent.modules.documents import notices
+    from semantica_agent.modules.documents.statements import validate_statement_route
+
+    lines = [
+        {"line_no": 1, "text": "## 导航"},
+        {"line_no": 2, "text": "| 变体 | 表达式 |"},
+        {"line_no": 3, "text": "|---|---|"},
+        {"line_no": 4, "text": "| [详情](detail.md) | SUM(metric_a) |"},
+    ]
+    notes = [{"code": "NAVIGATION_PREVIEW", "start_line": 4, "end_line": 4}]
+    clean = {
+        "start_line": 4,
+        "end_line": 4,
+        "summary_claim": lines[3]["text"],
+        "triage_category": "SKIP_DISTILL",
+        "mention_role": "note",
+        "statement_type": "skip",
+    }
+    checked = {"verified_mentions": [clean], "verification_diffs": []}
+    notices.guard(checked, notes, lines=lines, legacy=True)
+    assert not checked["verification_diffs"]
+    assert validate_statement_route(clean)[1]
+    bad_route = dict(clean, triage_category="DEFINITIONAL")
+    checked = {"verified_mentions": [bad_route], "verification_diffs": []}
+    notices.guard(checked, notes, lines=lines, legacy=True)
+    assert {item["code"] for item in checked["verification_diffs"]} == {"PREVIEW_AS_DEFINITION"}
+
+
+def test_track1_historical_template_guidance_ignores_overview_hints():
+    from semantica_agent.modules.documents.review import template_guidance
+
+    rows = [
+        {"line_no": 1, "text": "# 指标：销售额"},
+        {"line_no": 2, "text": "> 变体 1 个 | 来源看板: `board_a` | 生成: 2026-01-01 09:00"},
+    ]
+    assert "概览标题行" not in template_guidance(rows, historical=True)
+    assert "生成横幅行" not in template_guidance(rows, historical=True)
+
     from semantica_agent.modules.documents.statements import preserves_qualifiers
 
     assert preserves_qualifiers(
@@ -2518,3 +2641,148 @@ def test_observed_header_and_empty_scope_stage2_parity():
         lines = [dict(text=t) for t in bad.splitlines()]
         index = bad.splitlines().index(_OBS_HEADER) + 1
         assert not observed_distribution_for_span(lines, index, index)[0]
+
+
+def test_wave3_exploratory_filter_rows_cover_live_shapes():
+    from semantica_agent.modules.documents.statements import exploratory_filter_table_row
+
+    predicate = "entity_code NOT IN ('PER', '中文实体')"
+    for header in (
+        "| 条件 | 说明 |",
+        "| 条件 | 类型 |",
+        "| 筛选条件 | 说明 |",
+        "| condition | description |",
+        "| filter | kind |",
+    ):
+        assert exploratory_filter_table_row(f"| {predicate} | 业务筛选(不固定) |", header) == (
+            predicate,
+            "业务筛选(不固定)",
+        )
+    assert exploratory_filter_table_row(
+        "| event_time >= STR_TO_TIME('<time>', '%Y-%m-%d %H:%M:%S') | 时间筛选(值仅示例) |",
+        "| condition | type |",
+    )
+    assert exploratory_filter_table_row(
+        "| CASE WHEN region = 'E' THEN 'East' ELSE 'West' END = 'East' | 业务筛选(不固定) |",
+        "| filter | note |",
+    )
+    assert (
+        exploratory_filter_table_row(
+            f"| {predicate} | 业务筛选(不固定) | extra |", "| 条件 | 类型 |"
+        )
+        is None
+    )
+    assert (
+        exploratory_filter_table_row(f"| {predicate} | 业务筛选(固定) |", "| 条件 | 类型 |") is None
+    )
+    assert (
+        exploratory_filter_table_row(
+            "| 这是说明文字 = 这是说明文字 | 业务筛选(不固定) |", "| 条件 | 类型 |"
+        )
+        is None
+    )
+    assert exploratory_filter_table_row(
+        "| CASE WHEN 'day' = 'day' THEN event_time ELSE "
+        "CAST(DATE_TRUNC('EVENT_TIME', 'day') AS DATE) END "
+        "<= STR_TO_TIME('<time>', '%Y-%m-%d %H:%M:%S') | 时间筛选(值仅示例) |",
+        "| 条件 | 说明 |",
+    )
+    for unsafe in (
+        "status = 'unterminated",
+        "(status = 1",
+        "status = 1 UNION SELECT secret",
+        "status = 1; DROP TABLE t",
+        "status = (SELECT secret FROM t)",
+        "status = LOWER('OK')",
+        "COALESCE(status, 'OK') = 'OK'",
+        "CAST(status AS INT) = 1",
+    ):
+        assert (
+            exploratory_filter_table_row(f"| {unsafe} | 业务筛选(不固定) |", "| 条件 | 说明 |")
+            is None
+        )
+
+
+def test_wave3_preserves_mention_qualifiers_blocks_paraphrased_exploratory_predicate():
+    from semantica_agent.modules.documents.migrator import _preserves_mention_qualifiers
+
+    header = "| 条件 | 说明 |"
+    row = "| status = 'OK' | 业务筛选(不固定) |"
+    paraphrased = {
+        "start_line": 4,
+        "end_line": 4,
+        "start_offset": None,
+        "end_offset": None,
+        "summary_claim": "status active orders 业务筛选(不固定)",
+        "applicable_scope": "业务筛选(不固定)",
+    }
+    assert not _preserves_mention_qualifiers(row, header, paraphrased, term=None)
+    changed_literal = dict(paraphrased, summary_claim="status = 'ACTIVE' 业务筛选(不固定)")
+    assert not _preserves_mention_qualifiers(row, header, changed_literal, term=None)
+    exact_split = dict(paraphrased, summary_claim="status = 'OK'")
+    assert _preserves_mention_qualifiers(row, header, exact_split, term=None)
+    long_row = "| entity_code IN ('A', 'B', '中文实体', 'PER-X') | 业务筛选(不固定) |"
+    ellipsized = dict(
+        paraphrased,
+        summary_claim="entity_code IN ('A', ...) 业务筛选(不固定)",
+    )
+    assert _preserves_mention_qualifiers(long_row, header, ellipsized, term=None)
+    ellipsized_empty = dict(
+        paraphrased,
+        summary_claim="entity_code IN (...) 业务筛选(不固定)",
+    )
+    assert _preserves_mention_qualifiers(long_row, header, ellipsized_empty, term=None)
+    wrong_ellipsis = dict(
+        paraphrased,
+        summary_claim="entity_code IN ('WRONG', ...) 业务筛选(不固定)",
+    )
+    assert not _preserves_mention_qualifiers(long_row, header, wrong_ellipsis, term=None)
+    omitted_label = dict(exact_split, applicable_scope="其他范围")
+    assert not _preserves_mention_qualifiers(row, header, omitted_label, term=None)
+
+
+def test_wave3_sql_literal_masking_preserves_qualifiers():
+    from semantica_agent.modules.documents.statements import preserves_qualifiers
+
+    assert preserves_qualifiers(
+        "entity_code NOT IN ('PER', '中文实体')", "entity_code NOT IN ('PER', '中文实体')"
+    )
+    assert not preserves_qualifiers(
+        "entity_code NOT IN ('PER', '中文实体')", "entity_code IN ('PER', '中文实体')"
+    )
+    assert preserves_qualifiers("label LIKE N'仅限中文实体'", "label LIKE N'仅限中文实体'")
+    assert preserves_qualifiers("label = E'中文实体'", "label = E'中文实体'")
+    assert not preserves_qualifiers("label = '仅限中文实体", "label = '中文实体")
+    assert not preserves_qualifiers("label = '仅限中文\n实体'", "label = '中文\n实体")
+
+
+def test_wave3_current_guidance_adds_scenario_and_filter_hints_only():
+    from semantica_agent.modules.documents import review
+
+    lines = [
+        {"line_no": 1, "text": "需要结构占比时读取外层[详情](topic.md)，不另行定义分母。"},
+        {"line_no": 2, "text": "| 条件 | 说明 |"},
+        {"line_no": 3, "text": "| --- | --- |"},
+        {"line_no": 4, "text": "| entity_code = 'A' | 业务筛选(不固定) |"},
+    ]
+    current = review.template_guidance(lines)
+    historical = review.template_guidance(lines, historical=True)
+    assert "条件禁令行=[1]" in current
+    assert "筛选条件两列表行=[4]" in current
+    assert "boundary/exception + DEFINITIONAL" in current
+    assert "条件禁令行" not in historical
+    assert "筛选条件两列表行" not in historical
+
+
+def test_wave3_notice_copy_filter_requires_exact_text_and_location():
+    from semantica_agent.modules.documents.notices import remove_verbatim_notice_copies
+
+    note = {"code": "DOCUMENT_REVIEW", "message": "文档仍处于审核阶段。", "start_line": 2}
+    items = [
+        {"reason": note["message"], "start_line": 2, "code": "DOCUMENT_REVIEW"},
+        {"reason": note["message"] + " 额外分析", "start_line": 2},
+        {"reason": note["message"], "start_line": 3},
+        {"reason": note["message"], "start_line": 2, "code": "SCHEMA"},
+    ]
+    kept = remove_verbatim_notice_copies(items, [note], text_field="reason")
+    assert kept == items[1:]

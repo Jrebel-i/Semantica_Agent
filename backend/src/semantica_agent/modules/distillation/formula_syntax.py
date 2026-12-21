@@ -66,10 +66,11 @@ def looks_like_aggregate(expression: str) -> bool:
 class _Aggregate:
     """Consume the source alongside the AST. SQLGlot can insert THEN or drop a final comma."""
 
-    def __init__(self, tokens):
+    def __init__(self, tokens, *, allow_nonzero_else: bool = False):
         self.tokens = iter(tokens)
         self.current = next(self.tokens, None)
         self.columns = set()
+        self.allow_nonzero_else = allow_nonzero_else
 
     def take(self, expected):
         if self.current != expected:
@@ -101,7 +102,10 @@ class _Aggregate:
             self.take("THEN")
             self.value(branch.args.get("true"))
         self.take("ELSE")
-        self.zero(node.args.get("default"))
+        if self.allow_nonzero_else:
+            self.value(node.args.get("default"))
+        else:
+            self.zero(node.args.get("default"))
         self.take("END")
 
     def value(self, node, *, outer=False):
@@ -262,8 +266,7 @@ def dataset_operands(expression, root):
     return frozenset(checker.columns)
 
 
-def aggregate_operands(expression: str) -> frozenset[str]:
-    """Return exact column identities, or an empty set for unsupported or ambiguous SQL."""
+def _aggregate_operands(expression: str, *, allow_nonzero_else: bool) -> frozenset[str]:
     if len(expression) > 2000 or not _ASCII_AGGREGATE.match(expression.lstrip(" \t\r\n")):
         return frozenset()
     if any(not ch.isascii() and ch.isspace() for ch in expression) or _has_invisible_format(
@@ -288,13 +291,27 @@ def aggregate_operands(expression: str) -> frozenset[str]:
                 if len(shape) >= _MAX_NODES or node.depth > _MAX_DEPTH:
                     return frozenset()
                 shape.append((type(node), node.arg_key))
-            columns = _Aggregate(tokens).check(root)
+            columns = _Aggregate(tokens, allow_nonzero_else=allow_nonzero_else).check(root)
             if previous is not None and previous != (shape, columns):
                 return frozenset()
             previous = shape, columns
-    except (ValueError, RecursionError, OverflowError):
+    except (ValueError, RecursionError, OverflowError, sqlglot.errors.ParseError):
         return frozenset()
     return previous[1] if previous is not None else frozenset()
+
+
+def aggregate_operands(expression: str) -> frozenset[str]:
+    """Return exact column identities, or an empty set for unsupported or ambiguous SQL."""
+    return _aggregate_operands(expression, allow_nonzero_else=False)
+
+
+def verbatim_aggregate_operands(expression: str) -> frozenset[str]:
+    """Return column identities for bounded Stage 2 aggregate evidence."""
+    return _aggregate_operands(expression, allow_nonzero_else=True)
+
+
+def valid_verbatim_aggregate(expression: str) -> bool:
+    return bool(verbatim_aggregate_operands(expression))
 
 
 def is_clean_preview_expression(expression: str) -> bool:

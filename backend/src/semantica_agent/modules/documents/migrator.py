@@ -6,6 +6,7 @@ import hashlib
 import http.client
 import json
 import re
+import unicodedata
 import urllib.error
 import urllib.request
 from collections import Counter, defaultdict
@@ -13,12 +14,14 @@ from typing import Any, Protocol
 
 from semantica_agent.request_budget import ModelBudget
 
+from . import notices
 from .review import feedback, is_clean_overview_boilerplate, is_clean_overview_tip, is_source_note
 from .statements import (
     _EXPLICIT_DATE,
     NARRATIVE_TYPES,
     ROUTE_CONTRACT,
     STATEMENT_ROLES,
+    exploratory_filter_table_row,
     is_clean_field_source_row,
     is_clean_navigation_preview_row,
     is_clean_table_source_line,
@@ -51,6 +54,69 @@ def valid_mention(item: Any) -> bool:
             for k in ("normalized_term", "summary_claim")
         )
     )
+
+
+def _preserves_mention_qualifiers(
+    original: str,
+    header_text: str | None,
+    mention: dict[str, Any],
+    *,
+    term: str | None,
+) -> bool:
+    summary_claim = mention.get("summary_claim")
+    if not isinstance(summary_claim, str):
+        return False
+    single_line = (
+        mention.get("start_line") == mention.get("end_line")
+        and mention.get("start_offset") is None
+        and mention.get("end_offset") is None
+    )
+    pair = exploratory_filter_table_row(original, header_text) if single_line else None
+    if pair is None:
+        return preserves_qualifiers(original, summary_claim, term=term)
+    predicate_cell, type_label = pair
+    applicable_scope = mention.get("applicable_scope")
+    if not isinstance(applicable_scope, str):
+        applicable_scope = ""
+
+    def normalize(value):
+        return re.sub(r"\s+", "", unicodedata.normalize("NFKC", value).strip())
+
+    normalized_label = normalize(type_label)
+    normalized_claim = normalize(summary_claim)
+    normalized_pred = normalize(predicate_cell)
+    if normalized_label in normalized_claim:
+        if not preserves_qualifiers(original, summary_claim, term=term):
+            return False
+        if normalized_pred in normalized_claim:
+            return True
+        if not preserves_qualifiers(predicate_cell, summary_claim, term=term):
+            return False
+        in_match = re.fullmatch(
+            r"((?:NOT\s+)?`?[A-Za-z_][A-Za-z0-9_.]*`?\s+(?:NOT\s+)?IN\s*\()(.+)\)",
+            predicate_cell.strip(),
+            re.I,
+        )
+        if not in_match:
+            return False
+        norm_prefix = normalize(in_match.group(1))
+        norm_body = normalize(in_match.group(2))
+        ellipsis_match = re.search(
+            re.escape(norm_prefix) + r"([^()]*?)(?:\.\.\.|…)\)",
+            normalized_claim,
+            re.I,
+        )
+        if not ellipsis_match:
+            return False
+        kept_prefix = ellipsis_match.group(1)
+        return not kept_prefix or norm_body.startswith(kept_prefix)
+    if normalized_label not in normalize(applicable_scope):
+        return False
+    if normalized_pred != normalize(summary_claim.strip().rstrip("。")):
+        return False
+    if not preserves_qualifiers(predicate_cell, summary_claim, term=term):
+        return False
+    return preserves_qualifiers(original, f"{summary_claim}\n{applicable_scope}", term=term)
 
 
 class DualModelCallError(RuntimeError):
@@ -824,10 +890,20 @@ def audit_dual_model_outputs(
                 and not narrative_invalid
             )
             if not clean_observed and (
-                not preserves_qualifiers(original, summary_claim, term=term_for_qualifiers)
+                not _preserves_mention_qualifiers(
+                    original,
+                    header_text,
+                    {**m_raw, "summary_claim": summary_claim},
+                    term=term_for_qualifiers,
+                )
                 or (
                     prior
-                    and not preserves_qualifiers(original, prior["summary_claim"], term=prior_term)
+                    and not _preserves_mention_qualifiers(
+                        original,
+                        header_text,
+                        prior,
+                        term=prior_term,
+                    )
                 )
             ):
                 verification_diffs.append(
@@ -887,6 +963,16 @@ def audit_dual_model_outputs(
             }
         )
 
+    verification_diffs = notices.remove_verbatim_notice_copies(
+        verification_diffs,
+        review_notices or [],
+        text_field="message",
+    )
+    pending_items = notices.remove_verbatim_notice_copies(
+        pending_items,
+        review_notices or [],
+        text_field="reason",
+    )
     pending_items = feedback(pending_items, pending=True)
     verify_status_raw = str(verification_payload.get("status") or "ok").strip().lower()
     has_warnings = (

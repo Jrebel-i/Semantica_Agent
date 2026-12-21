@@ -902,26 +902,213 @@ def _strip_subject_cell(original: str, term: str | None) -> str:
     return " | ".join(cells[1:])
 
 
+_EXPLORATORY_FILTER_HEADERS = {
+    ("条件", "说明"),
+    ("条件", "类型"),
+    ("筛选条件", "说明"),
+    ("筛选条件", "类型"),
+    ("condition", "note"),
+    ("condition", "description"),
+    ("condition", "type"),
+    ("filter", "type"),
+    ("filter", "note"),
+    ("condition", "kind"),
+    ("filter", "kind"),
+}
+_EXPLORATORY_FILTER_LABELS = {"时间筛选(值仅示例)", "业务筛选(不固定)"}
+_SQL_PREDICATE_OPERATOR = re.compile(
+    r"(?:=|!=|<>|<=|>=|<|>|\bIN\s*\(|\bLIKE\b|\bIS\s+(?:NOT\s+)?NULL\b)",
+    re.I,
+)
+_SQL_PREDICATE_MARKER = re.compile(r";|--|/\*|\*/")
+_SQL_FORBIDDEN_PREDICATE_KW = re.compile(
+    r"\b(?:SELECT|UNION|FROM|JOIN|DROP|INSERT|UPDATE|DELETE|CREATE|ALTER|EXEC|EXECUTE|"
+    r"INTO|HAVING|ORDER|GROUP|LIMIT|OFFSET|WITH|WHERE|WINDOW|QUALIFY|MERGE|GRANT|"
+    r"REVOKE|TRUNCATE)\b",
+    re.I,
+)
+_SQL_PREDICATE_ALLOWED_FUNC_NAMES = frozenset({"str_to_time", "date_trunc"})
+_SQL_PREDICATE_ALLOWED_CAST_TYPES = frozenset({"date", "datetime", "timestamp"})
+_SQL_FUNCTION_ARGS = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\s*\([^()\r\n]*\)")
+_SQL_PREDICATE_START = re.compile(r"^(?:NOT\s+)?(?:[A-Za-z_`(]|CASE\b)", re.I)
+
+
+def _normalize_exploratory_cell(value: str) -> str:
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", value).strip()).casefold()
+
+
+def _mask_sql_function_literals(text: str) -> str:
+    return _SQL_FUNCTION_ARGS.sub(lambda match: re.sub(_SQL_STRING_LIT, "''", match.group(0)), text)
+
+
+def _balanced_sql_delimiters(text: str) -> bool:
+    depth = 0
+    in_quote = False
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if in_quote:
+            if char == "\\" and index + 1 < length:
+                index += 2
+                continue
+            if char == "'":
+                if index + 1 < length and text[index + 1] == "'":
+                    index += 2
+                    continue
+                in_quote = False
+            index += 1
+            continue
+        if char == "'":
+            in_quote = True
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth < 0:
+                return False
+        index += 1
+    return not in_quote and depth == 0
+
+
+def _is_clean_sql_filter_predicate(value: str) -> bool:
+    import sqlglot
+    from sqlglot import exp
+
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or len(value) > 16_384
+        or "\n" in value
+        or "\r" in value
+    ):
+        return False
+    stripped = value.strip()
+    if (
+        _SQL_PREDICATE_MARKER.search(stripped)
+        or not _SQL_PREDICATE_OPERATOR.search(stripped)
+        or not _SQL_PREDICATE_START.match(stripped)
+        or not _balanced_sql_delimiters(stripped)
+    ):
+        return False
+    masked = _mask_sql_function_literals(_mask_sql_predicate_literals(stripped))
+    if _SQL_FORBIDDEN_PREDICATE_KW.search(masked) or any(ord(char) > 127 for char in masked):
+        return False
+    try:
+        parsed = sqlglot.parse(f"SELECT 1 WHERE {stripped}", read="mysql")
+    except sqlglot.errors.ParseError:
+        return False
+    if len(parsed) != 1 or not isinstance(parsed[0], exp.Select):
+        return False
+    where = parsed[0].args.get("where")
+    if not isinstance(where, exp.Where) or where.this is None:
+        return False
+    if any(
+        parsed[0].args.get(clause)
+        for clause in ("from_", "joins", "group", "having", "order", "limit", "offset", "with_")
+    ):
+        return False
+    root = where.this
+    while isinstance(root, exp.Paren):
+        root = root.this
+    if not isinstance(
+        root,
+        (
+            exp.EQ,
+            exp.NEQ,
+            exp.LT,
+            exp.LTE,
+            exp.GT,
+            exp.GTE,
+            exp.In,
+            exp.Like,
+            exp.ILike,
+            exp.Is,
+            exp.Not,
+            exp.And,
+            exp.Or,
+            exp.Between,
+        ),
+    ):
+        return False
+    for node in where.this.walk():
+        if isinstance(node, (exp.Subquery, exp.Query, exp.Command, exp.Window)):
+            return False
+        if isinstance(node, exp.Cast):
+            to_type = node.args.get("to")
+            type_name = (
+                to_type.this.name.casefold()
+                if isinstance(to_type, exp.DataType) and to_type.this
+                else ""
+            )
+            if type_name not in _SQL_PREDICATE_ALLOWED_CAST_TYPES:
+                return False
+            continue
+        if isinstance(node, exp.Func):
+            if isinstance(node, exp.Anonymous):
+                if node.name.casefold() not in _SQL_PREDICATE_ALLOWED_FUNC_NAMES:
+                    return False
+            elif not isinstance(
+                node, (exp.Case, exp.If, exp.StrToTime, exp.TimestampTrunc, exp.DateTrunc)
+            ):
+                return False
+    return True
+
+
+def exploratory_filter_table_row(row_text: str, header_text: str | None) -> tuple[str, str] | None:
+    if (
+        not isinstance(row_text, str)
+        or not isinstance(header_text, str)
+        or "\n" in row_text
+        or "\r" in row_text
+        or "\n" in header_text
+        or "\r" in header_text
+    ):
+        return None
+    headers = table_cells(header_text, strict=True)
+    cells = table_cells(row_text, strict=True)
+    if len(headers) != 2 or len(cells) != 2:
+        return None
+    normalized_headers = tuple(_normalize_exploratory_cell(header) for header in headers)
+    if normalized_headers not in {
+        tuple(_normalize_exploratory_cell(header) for header in pair)
+        for pair in _EXPLORATORY_FILTER_HEADERS
+    }:
+        return None
+    predicate, label = cells
+    normalized_label = unicodedata.normalize("NFKC", label).strip()
+    normalized_label = re.sub(r"\s+", "", normalized_label)
+    if normalized_label not in _EXPLORATORY_FILTER_LABELS:
+        return None
+    if not _is_observed_sql_predicate(predicate) and not _is_clean_sql_filter_predicate(predicate):
+        return None
+    return predicate, normalized_label
+
+
 _SQL_PRED_IDENT = r"(?:`[A-Za-z_][A-Za-z0-9_.]*`|\b[A-Za-z_][A-Za-z0-9_.]*)"
-_SQL_ASCII_LIT = r"'[\x20-\x26\x28-\x7e]*'"
+_SQL_STRING_LIT = r"(?:[eEnN])?'(?:''|\\[^\r\n]|[^'\\\r\n])*'"
 _SQL_LITERAL_IN = re.compile(
     rf"{_SQL_PRED_IDENT}\s+(?:NOT\s+)?IN\s*\(\s*"
-    rf"(?:(?:{_SQL_ASCII_LIT}|-?\d+(?:\.\d+)?)\s*(?:,\s*(?:{_SQL_ASCII_LIT}|-?\d+(?:\.\d+)?)\s*)*)\)",
+    rf"(?:(?:{_SQL_STRING_LIT}|-?\d+(?:\.\d+)?)\s*"
+    rf"(?:,\s*(?:{_SQL_STRING_LIT}|-?\d+(?:\.\d+)?)\s*)*)\)",
     re.I,
 )
 _SQL_LITERAL_COMPARE = re.compile(
-    rf"{_SQL_PRED_IDENT}\s*(?:!=|<>|<=|>=|=|<|>)\s*{_SQL_ASCII_LIT}",
+    rf"{_SQL_PRED_IDENT}\s*(?:!=|<>|<=|>=|=|<|>)\s*{_SQL_STRING_LIT}",
     re.I,
 )
 _SQL_LITERAL_LIKE = re.compile(
-    rf"{_SQL_PRED_IDENT}\s+(?:NOT\s+)?LIKE\s+{_SQL_ASCII_LIT}",
+    rf"{_SQL_PRED_IDENT}\s+(?:NOT\s+)?LIKE\s+{_SQL_STRING_LIT}",
     re.I,
 )
 
 
 def _mask_sql_predicate_literals(text: str) -> str:
     for pattern in (_SQL_LITERAL_IN, _SQL_LITERAL_COMPARE, _SQL_LITERAL_LIKE):
-        text = pattern.sub(lambda match: re.sub(_SQL_ASCII_LIT, "''", match.group(0)), text)
+        text = pattern.sub(
+            lambda match: re.sub(_SQL_STRING_LIT, "''", match.group(0)),
+            text,
+        )
     return text
 
 

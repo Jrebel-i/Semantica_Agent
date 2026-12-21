@@ -695,6 +695,50 @@ def test_frozen_guided_navigation_plan_replays_pre_phase_three_prompt():
         assert replayed[2] == expected_digest
 
 
+def test_historical_profile_keeps_plan_digest_stable_for_overview_hints():
+    from semantica_agent.modules.documents import batches
+    from semantica_agent.request_budget import ModelBudget
+
+    names = ("g", "v")
+    budget = ModelBudget(window=16000, output=1024, margin=512)
+    models = [batches.Model(name, budget) for name in names]
+    lines = [
+        dict(line_no=1, text="# 指标：销售额", section_id="s"),
+        dict(
+            line_no=2,
+            text="> 变体 1 个 | 来源看板: `board_a` | 生成: 2026-01-01 09:00",
+            section_id="s",
+        ),
+    ]
+    sections = [dict(title="销售额", start_line=1, level=1)]
+    first = batches.plan_for_task(
+        {},
+        lines,
+        sections,
+        "v",
+        "sha",
+        "url",
+        models,
+        None,
+        historical_profile=True,
+        navigation_context=True,
+    )
+    replay = batches.plan_for_task(
+        {},
+        lines,
+        sections,
+        "v",
+        "sha",
+        "url",
+        models,
+        first[2],
+        historical_profile=True,
+        navigation_context=True,
+    )
+    assert replay == first
+    assert first[0]["anchor_rule"] == batches.F8A4D1E_SOURCE_RULE
+
+
 def test_frozen_plan_preserves_original_instructions():
     from semantica_agent.modules.documents import batches
     from semantica_agent.request_budget import ModelBudget

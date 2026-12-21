@@ -7,7 +7,7 @@ from sqlalchemy import select
 
 from . import review
 from .models import ZoneADocument, ZoneADocumentVersion
-from .statements import observed_distribution_for_span, table_cells
+from .statements import observed_distribution_for_span, observed_distribution_tables, table_cells
 
 RULE = """
 reference_checks 是只读检查结果，proof 为正整数。仅证明本项目链接目标存在、
@@ -33,24 +33,58 @@ def _extension(preview, target):
     """Only report one physical line with a unique literal continuation."""
     if len(LINK.findall(preview)) != 1:
         return {}
+    target_lines = [
+        {"line_no": index, "text": line} for index, line in enumerate(target.splitlines(), 1)
+    ]
+    dist_lines = {
+        line_no
+        for table in observed_distribution_tables(target_lines)
+        for line_no in range(table["start_line"], table["end_line"] + 1)
+    }
+    extension_result = None
     for cell in table_cells(preview, strict=True):
         fragment = cell.strip().strip("`").removesuffix("…").removesuffix("...").strip()
         if not cell.strip().strip("`").endswith(("...", "…")) or not 8 <= len(fragment) <= 256:
             continue
-        continuations = []
+        valid_matches = []
         pos = 0
         while True:
             idx = target.find(fragment, pos)
             if idx == -1:
                 break
-            after = target[idx + len(fragment) :]
-            tail = after.partition("\n")[0].strip()
-            if tail and not tail.startswith(("…", "...", "|", "`")):
-                continuations.append(target[:idx].count("\n") + 1)
+            line_no = target[:idx].count("\n") + 1
+            if line_no in dist_lines:
+                pos = idx + len(fragment)
+                continue
+            after_line = target[idx + len(fragment) :].partition("\n")[0]
+            pipe = None
+            for position, character in enumerate(after_line):
+                if character != "|":
+                    continue
+                backslashes = 0
+                previous = position - 1
+                while previous >= 0 and after_line[previous] == "\\":
+                    backslashes += 1
+                    previous -= 1
+                if backslashes % 2 == 0:
+                    pipe = position
+                    break
+            raw_tail = (after_line if pipe is None else after_line[:pipe]).strip()
+            cell_tail = raw_tail.rstrip("`").strip()
+            if (
+                raw_tail
+                and cell_tail
+                and not raw_tail.startswith(("...", "…", "|", "`"))
+                and not cell_tail.endswith(("...", "…"))
+            ):
+                valid_matches.append((line_no, cell_tail))
             pos = idx + len(fragment)
-        if len(continuations) == 1:
-            return {"extension_line": continuations[0]}
-    return {}
+        if len(valid_matches) != 1:
+            continue
+        if extension_result is not None:
+            return {}
+        extension_result = {"extension_line": valid_matches[0][0]}
+    return extension_result or {}
 
 
 def _links(session, doc, lines):
