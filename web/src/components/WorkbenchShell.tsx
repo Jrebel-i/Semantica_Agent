@@ -119,8 +119,9 @@ export function WorkbenchShell({ route, session, projects, activeProject, client
   }
 
   function renderLink(item: Destination) {
+    const isProjectsTab = new URLSearchParams(location.search).get('tab') === 'projects';
     const selected = item.view === route.view && (item.view === 'governance'
-      ? item.path.endsWith('?tab=projects') === (location.search === '?tab=projects')
+      ? item.path.endsWith('?tab=projects') === isProjectsTab
       : item.subView === route.subView || (item.subView === 'semantics' && route.subView === 'mapping'));
     return <Link key={item.path} className="workbench-nav" to={item.path} onClick={leaveNav}
       aria-current={selected ? 'page' : undefined}>{item.label}</Link>;

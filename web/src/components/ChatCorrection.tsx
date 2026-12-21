@@ -1,3 +1,4 @@
+import {Flag} from 'lucide-react';
 import type {components} from '../api/schema.generated';
 import {useEffect, useRef, useState} from 'react';
 import {apiRequest, RequestGenerationGuard} from '../lib/apiClient';
@@ -27,9 +28,9 @@ export function ChatCorrection({turn}:{turn:Turn}) {
   const refs = Array.from(new Set(turn.citations.filter(c=>c.zone==='C').map(c=>c.ref)));
   const ready = !pending && !sending && reason.trim() && expected.trim() && (!target || refs.includes(target));
   return <>
-    <button type="button" className="ml-2 text-[var(--accent)] underline" disabled={pending}
-      onClick={()=>setOpen(true)}>就地提纠错</button>
-    {receipt && <p role="status">已登记纠错 {receipt.item_id} · {receipt.auto_draft_triggered?'已触发初稿生成':'未触发新的初稿生成'}</p>}
+    <button type="button" className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-[var(--muted)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--accent)] disabled:opacity-50" disabled={pending}
+      onClick={()=>setOpen(true)}><Flag size={14} aria-hidden="true"/>就地提纠错</button>
+    {receipt && <p role="status" className="w-full text-xs text-[var(--accent)]">已登记纠错 {receipt.item_id} · {receipt.auto_draft_triggered?'已触发初稿生成':'未触发新的初稿生成'}</p>}
     <AccessibleModal open={open} title="对本轮回答提纠错" maxWidthClass="ml-auto max-w-lg" onClose={()=>{if (!sending) setOpen(false);}}>
       <form className="space-y-4" onSubmit={async event=>{
         event.preventDefault();

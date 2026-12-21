@@ -1,4 +1,4 @@
-import { BookOpen } from 'lucide-react';
+import { BookOpen, Layers3 } from 'lucide-react';
 import {EvidenceLocation} from './EvidenceLocation';
 import {QueryCard} from './QueryCard';
 import {ClarificationCard} from './ClarificationCard';
@@ -27,9 +27,14 @@ function ChatTurn({turn,warehouse,readOnly,bound,archived,showEvidence}: {turn:T
     <p className="ml-auto w-fit max-w-[90%] whitespace-pre-wrap rounded-[16px_16px_3px_16px] bg-[var(--tint)] px-4 py-2.5 text-[15px]">{turn.content}</p>
     <ClarificationCard turn={turn}/>
     {!!turn.mounted?.length && <p className="text-[var(--muted)]">本轮已挂载 · {turn.mounted.join('、')}</p>}
-    <div className="flex items-center gap-2 text-[15px]"><span className="wb-brand-mark grid size-[25px] place-items-center rounded-[7px] bg-[var(--primary)] text-white">S</span><strong>Semantica</strong></div>
-    <details className="text-[var(--muted)]">
-      <summary className="w-fit cursor-pointer rounded-full border border-[var(--line)] px-3 py-1">
+    <div className="flex items-center gap-2 text-[15px]">
+      <span className="grid size-[25px] shrink-0 place-items-center rounded-[7px] bg-[var(--primary)] text-white" aria-hidden="true">
+        <Layers3 size={14} strokeWidth={2.4} />
+      </span>
+      <strong>Semantica</strong>
+    </div>
+    <details className="text-xs text-[var(--muted)]">
+      <summary className="inline-flex w-fit cursor-pointer items-center gap-1 rounded-md py-0.5 transition-colors hover:text-[var(--sub)]">
         运行过程 · {turn.tools.size} 次工具调用
       </summary>
       <div className="mt-2 space-y-2 border-l-2 border-[var(--line)] pl-3">
@@ -48,12 +53,18 @@ function ChatTurn({turn,warehouse,readOnly,bound,archived,showEvidence}: {turn:T
     {turn.status==='running' && <p role="status">正在生成…</p>}
     {turn.status==='failed' && <p role="alert">{failures.get(turn.code ?? '') ?? '本轮生成失败，请稍后重试。'}</p>}
     {turn.status==='cancelled' && <p role="status">已停止生成</p>}
-    {(!!turn.citations.length || turn.status==='completed') && <button type="button" title="查看依据" className="flex items-center gap-1 text-[var(--accent)]" onClick={e=>showEvidence(turn.run_id,e.currentTarget)}>
-      <BookOpen size={15}/>查看引用（{turn.citations.length}）
-    </button>}
-    {turn.status==='completed' && !archived && <TicketVote turn={turn}/>}
-    {turn.status==='completed' && !archived && <ChatCorrection turn={turn}/>}
-    {!readOnly && turn.status==='completed' && !turn.is_evaluation && turn.release && turn.sql?.original?.request_type!=='physical_check' && !turn.content.trim().startsWith('独立物理核查') && <ShareMessage messageId={turn.message_id}/>}
+    {(!!turn.citations.length || turn.status==='completed') && (
+      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 pt-1 text-[13px]">
+        <button type="button" title="查看依据"
+          className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-[var(--muted)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--accent)]"
+          onClick={e=>showEvidence(turn.run_id,e.currentTarget)}>
+          <BookOpen size={14} aria-hidden="true"/>查看引用（{turn.citations.length}）
+        </button>
+        {turn.status==='completed' && !archived && <TicketVote turn={turn}/>}
+        {turn.status==='completed' && !archived && <ChatCorrection turn={turn}/>}
+        {!readOnly && turn.status==='completed' && !turn.is_evaluation && turn.release && turn.sql?.original?.request_type!=='physical_check' && !turn.content.trim().startsWith('独立物理核查') && <ShareMessage messageId={turn.message_id}/>}
+      </div>
+    )}
   </article>;
 }
 
@@ -101,8 +112,8 @@ export function EvidenceDrawer({turn,close}:{turn:Turn;close:()=>void}) {
   if (overlay) return <AccessibleModal open title="本轮引用" onClose={close} maxWidthClass="ask-evidence-overlay">{content}</AccessibleModal>;
   return <aside aria-label="本轮引用" className="ask-evidence">
     <div className="sticky top-0 flex h-[63px] items-center justify-between border-b border-[var(--line)] bg-[var(--paper)] px-5">
-      <h2 ref={heading} tabIndex={-1} className="font-semibold">本轮引用</h2>
-      <button type="button" className="text-sm text-[var(--accent)]" onClick={close}>关闭依据</button>
+      <h2 ref={heading} tabIndex={-1} className="font-semibold focus:outline-none [&:focus-visible]:outline-none">本轮引用</h2>
+      <button type="button" className="rounded-lg px-2 py-1 text-xs font-medium text-[var(--muted)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--accent)]" onClick={close}>关闭依据</button>
     </div>
     <div className="p-5">{content}</div>
   </aside>;

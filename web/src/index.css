@@ -149,11 +149,10 @@ button:disabled {
 .ask-dock .wb-composer { padding-block: 10px; }
 .ask-dock .ask-utility { max-height: 14dvh; overflow-y: auto; }
 .ask-home textarea { min-height: 60px; }
-.composeBar select { min-width: 0; max-width: min(35%, 160px); border-color: transparent; background: transparent; padding: 5px 2px; border-radius: 999px; text-overflow: ellipsis; }
+.composeBar select { min-width: 0; max-width: min(100%, 160px); border-color: transparent; background: transparent; padding: 5px 4px; border-radius: 999px; text-overflow: ellipsis; }
 .composeBar select:hover { background: var(--tint2); }
 .composeBar .wb-icon-btn { border: 0; background: transparent; }
 .composeBar .wb-icon-btn:hover { background: var(--tint2); }
-.composeBar > .mr-auto { align-items: center; }
 .composeBar option { background: var(--sheet); color: var(--ink); }
 .ask-example { display: block; min-height: 108px; border: 1px solid var(--line); border-radius: 13px; background: var(--paper); padding: 15px 16px; text-align: left; }
 .ask-example:enabled:hover { border-color: var(--accent); background: var(--tint2); }

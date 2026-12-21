@@ -1,3 +1,4 @@
+import {Share2} from 'lucide-react';
 import {Link, useNavigate} from 'react-router-dom';
 import {resolvePersonalModel, type PersonalModels} from './usePersonalModels';
 import type {ProjectItem} from '../lib/projectsApi';
@@ -21,8 +22,14 @@ export function ShareMessage({messageId}:{messageId?:string}) {
   const manage = !messageId && target.shares?.some(s=>s.project_id===target.project_id && Date.parse(s.expires_at)>Date.now());
   if (target.lifecycle==='archived' && (messageId || (!manage && !open))) return null;
   return <>
-    <button type="button" className={messageId?'ml-2 text-[var(--accent)] underline':control} disabled={chat.pending || chat.rowPending}
-      onClick={()=>setOpen(true)}>{messageId?'分享本轮摘要':manage || target.lifecycle==='archived'?'管理链接':'分享'}</button>
+    <button type="button"
+      className={messageId
+        ? 'inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-[var(--muted)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--accent)] disabled:opacity-50'
+        : 'inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-sm text-[var(--sub)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--ink)] disabled:opacity-50'}
+      disabled={chat.pending || chat.rowPending}
+      onClick={()=>setOpen(true)}>
+      <Share2 size={messageId ? 14 : 15} aria-hidden="true"/>{messageId?'分享本轮摘要':manage || target.lifecycle==='archived'?'管理链接':'分享'}
+    </button>
     {open && <ShareDialog target={target} turns={chat.runs.turns} messageId={messageId} close={()=>setOpen(false)}/>}
   </>;
 }

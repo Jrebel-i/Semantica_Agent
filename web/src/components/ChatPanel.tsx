@@ -181,15 +181,17 @@ function PrivateChat({project, session, models}: ChatPanelProps) {
       <div className="wb-composer min-w-0 bg-[var(--sheet)] p-4" onChange={()=>setNotice('')}>
         <AskModelControls inputRef={inputRef} settingsBtnRef={settingsBtnRef} bound={bound} showFeedback={bound && canConfigure && project.status === 'active'} canSend={canSend} canUpload={canSave} onSend={()=>void save(true)}
           upload={file=>void save(false,file)} models={models} composer={composer} projectId={projectId} disabled={disabled} settingsOpen={settingsOpen}
-          onOpenSettings={()=>setSettingsOpen(true)} settingsIndicator={composer.selected.length > 0 || composer.staleSkills || composer.incompatibleSkills || !!retrySkills}>
+          onOpenSettings={()=>setSettingsOpen(true)} settingsIndicator={composer.selected.length > 0 || composer.staleSkills || composer.incompatibleSkills || !!retrySkills}
+          sendAction={
+            <button type="button" disabled={!canSend} aria-label={sendLabel} title={sendLabel} onClick={()=>void save(true)}
+              className="flex size-9 shrink-0 items-center justify-center rounded-full bg-[var(--primary)] text-[0px] text-white transition-colors enabled:hover:bg-[var(--primary-hover)]">
+              <ArrowUp size={19} aria-hidden="true"/>{sendLabel}
+            </button>
+          }>
           {warehouse && <select disabled={disabled} aria-label="问数方言" value={dialect}
             onChange={event=>setDraft({...draft,dialect:event.target.value==='Doris'?'Doris':'Presto'})}>
             <option>Doris</option><option>Presto</option>
           </select>}
-          <button type="button" disabled={!canSend} aria-label={sendLabel} title={sendLabel} onClick={()=>void save(true)}
-            className="flex size-9 shrink-0 items-center justify-center rounded-full bg-[var(--primary)] text-[0px] text-white enabled:hover:bg-[var(--primary-hover)]">
-            <ArrowUp size={19} aria-hidden="true"/>{sendLabel}
-          </button>
         </AskModelControls>
         {tooLong && <p role="alert">问题最多 512 个字符。</p>}
       </div>

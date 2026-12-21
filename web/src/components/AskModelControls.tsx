@@ -92,7 +92,7 @@ export function SkillControls({composer, projectId}: DraftProps) {
   </>;
 }
 
-export function AskModelControls({models, composer, projectId, bound, showFeedback = bound, upload, onSend, canSend, canUpload, inputRef, settingsBtnRef, children, disabled, settingsOpen, onOpenSettings, settingsIndicator}: DraftProps & {
+export function AskModelControls({models, composer, projectId, bound, showFeedback = bound, upload, onSend, canSend, canUpload, inputRef, settingsBtnRef, children, sendAction, disabled, settingsOpen, onOpenSettings, settingsIndicator}: DraftProps & {
   bound: boolean;
   showFeedback?: boolean;
   models: PersonalModels;
@@ -102,7 +102,8 @@ export function AskModelControls({models, composer, projectId, bound, showFeedba
   canUpload: boolean;
   inputRef: RefObject<HTMLTextAreaElement | null>;
   settingsBtnRef?: RefObject<HTMLButtonElement | null>;
-  children: ReactNode;
+  children?: ReactNode;
+  sendAction?: ReactNode;
   disabled: boolean;
   settingsOpen?: boolean;
   onOpenSettings?: () => void;
@@ -120,8 +121,8 @@ export function AskModelControls({models, composer, projectId, bound, showFeedba
         }}
         onChange={event => setDraft({...draft, text:event.target.value})} />
       <DraftAttachments disabled={disabled} />
-      <div className="composeBar mt-2 flex flex-wrap items-center gap-1 text-[var(--sub)]">
-        <div className="mr-auto flex">
+      <div className="composeBar mt-2 flex items-end gap-1.5 text-[var(--sub)]">
+        <div className="flex shrink-0 items-center">
           {(['添加附件','添加图片'] as const).map((label,i)=>(
             <label key={label} title={label} className="wb-icon-btn cursor-pointer focus-within:ring has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-50">
               {i ? <Image size={17}/> : <Paperclip size={17}/>}
@@ -140,6 +141,7 @@ export function AskModelControls({models, composer, projectId, bound, showFeedba
             {settingsIndicator && <span aria-label="有待处理的问数设置" className="size-1.5 rounded-full bg-[var(--warning)]"/>}
           </button>
         </div>
+        <div className="ml-auto flex min-w-0 flex-1 flex-wrap items-center justify-end gap-1">
           {models.pool?.bound === true && runners.length ? (
             <>
               <select aria-label="问数运行器" disabled={disabled} className="font-medium text-[var(--accent)]" value={runner?.agent_id ?? ''}
@@ -165,9 +167,11 @@ export function AskModelControls({models, composer, projectId, bound, showFeedba
               )}
             </>
           ) : null}
-          {models.pool?.bound === true && runners.length === 0 && <span>暂无可用运行器，请联系管理员。</span>}
-          {!bound && <span className="text-[var(--muted)]">绑定个人密钥后可选模型</span>}
+          {models.pool?.bound === true && runners.length === 0 && <span className="min-w-0 truncate text-xs">暂无可用运行器，请联系管理员。</span>}
+          {!bound && <span className="hidden min-w-0 truncate text-xs text-[var(--muted)] sm:inline" title="绑定个人密钥后可选模型">绑定个人密钥后可选模型</span>}
           {children}
+        </div>
+        {sendAction}
       </div>
       {showFeedback && <ModelFeedback models={models} />}
       {runner && !model && options.length > 0 && (

@@ -1,4 +1,4 @@
-import {Pin} from 'lucide-react';
+import {Archive, ArchiveRestore, MoreHorizontal, Pencil, Pin, Share2, Trash2} from 'lucide-react';
 import {useEffect,useRef,useState} from 'react';
 import type {components} from '../api/schema.generated';
 import {AccessibleModal} from './AccessibleModal';
@@ -6,6 +6,9 @@ import {useChatSessions} from './ChatSessions';
 import {ShareDialog} from './ChatShares';
 
 type Item = components['schemas']['ChatSessionItem'];
+
+const menuItemClass =
+  'flex w-full items-center gap-2.5 px-3 py-2 text-left text-[13px] text-[var(--ink)] transition-colors hover:bg-[var(--hover)]';
 
 export function SessionRow({row,open}:{row:Item;open:(id:string)=>void}) {
   const chat = useChatSessions();
@@ -28,8 +31,8 @@ export function SessionRow({row,open}:{row:Item;open:(id:string)=>void}) {
     }
     const rect = trigger.current?.getBoundingClientRect();
     if (rect) {
-      const width = 168;
-      const estimatedHeight = 148;
+      const width = 192;
+      const estimatedHeight = active ? 248 : 172;
       const left = Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8));
       const top = rect.bottom + estimatedHeight + 8 > window.innerHeight
         ? Math.max(8, rect.top - estimatedHeight - 4)
@@ -48,31 +51,53 @@ export function SessionRow({row,open}:{row:Item;open:(id:string)=>void}) {
       window.removeEventListener('resize', dismiss);
     };
   }, [menu]);
+  const isCurrent = chat.current?.session_id===sid;
   return <div className="relative" onBlur={e=>{if (!e.currentTarget.contains(e.relatedTarget)) setMenu(false);}}>
-    <div className="flex items-center rounded-lg hover:bg-[var(--hover)]" onKeyDown={e=>{
+    <div className={`group flex items-center rounded-lg transition-colors ${isCurrent ? 'bg-[var(--tint)]' : 'hover:bg-[var(--hover)]'}`} onKeyDown={e=>{
       if (menu && e.key==='Escape') { e.preventDefault(); closeMenu(); }
     }}>
-      <button type="button" title={row.title} aria-pressed={chat.current?.session_id===sid} disabled={chat.pending || chat.rowPending}
-        className="flex min-w-0 flex-1 items-center gap-1 rounded-lg px-2 py-1.5 text-left aria-pressed:bg-[var(--tint)]"
+      <button type="button" title={row.title} aria-pressed={isCurrent} disabled={chat.pending || chat.rowPending}
+        className="flex min-w-0 flex-1 items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-[13.5px] aria-pressed:font-medium aria-pressed:text-[var(--accent)]"
         onClick={()=>open(sid)}>
         {row.pinned && <Pin size={13} className="shrink-0 text-[var(--accent)]" aria-label="已置顶"/>}
         <span className="truncate">{row.title}</span>
       </button>
-      {chat.writable && !chat.runs.blocked && <button ref={trigger} aria-expanded={menu} aria-label={row.title+'的会话操作'}
-        disabled={busy} className="rounded-lg px-2 py-1 hover:bg-[var(--tint)]" onClick={toggleMenu}>…</button>}
+      {chat.writable && !chat.runs.blocked && <button ref={trigger} type="button" aria-expanded={menu} aria-label={row.title+'的会话操作'}
+        disabled={busy} className="mr-0.5 flex size-7 shrink-0 items-center justify-center rounded-md text-[var(--muted)] transition-colors hover:bg-[var(--tint)] hover:text-[var(--ink)]" onClick={toggleMenu}>
+        <MoreHorizontal size={15} aria-hidden="true"/>
+      </button>}
     </div>
     {menu && <div role="group" aria-label="会话操作" style={{top: pos.top, left: pos.left}}
-      className="wb-session-popup fixed z-40 grid w-[168px] grid-cols-2 gap-1 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-2 [&>button]:rounded-lg [&>button]:py-2 [&>button:hover]:bg-[var(--hover)]"
+      className="wb-session-popup fixed z-40 flex w-[192px] flex-col overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--sheet)] py-1"
       onKeyDown={e=>{if (e.key==='Escape') {e.preventDefault();closeMenu();}}}
       onClick={closeMenu}>
+      <div className="truncate border-b border-[var(--line)] px-3 py-1.5 text-xs text-[var(--muted)]" title={row.title}>
+        {row.title}
+      </div>
       {active && <>
-        <button onClick={()=>void chat.changeFor(sid,{pinned:!row.pinned})}>{row.pinned?'取消置顶':'置顶'}</button>
-        <button onClick={()=>setDialog('share')}>分享</button>
-        <button onClick={()=>{setName(row.title);setDialog('rename');}}>改名</button>
+        <button type="button" className={menuItemClass} onClick={()=>void chat.changeFor(sid,{pinned:!row.pinned})}>
+          <Pin size={14} className="shrink-0 text-[var(--muted)]" aria-hidden="true"/>{row.pinned?'取消置顶':'置顶'}
+        </button>
+        <button type="button" className={menuItemClass} onClick={()=>setDialog('share')}>
+          <Share2 size={14} className="shrink-0 text-[var(--muted)]" aria-hidden="true"/>分享
+        </button>
+        <button type="button" className={menuItemClass} onClick={()=>{setName(row.title);setDialog('rename');}}>
+          <Pencil size={14} className="shrink-0 text-[var(--muted)]" aria-hidden="true"/>改名
+        </button>
       </>}
-      {!active && <button onClick={()=>setDialog('share')}>管理链接</button>}
-      <button onClick={()=>void chat.changeFor(sid,{lifecycle:active?'archived':'active'})}>{active?'归档':'恢复'}</button>
-      <button className="text-red-700 dark:text-red-300" onClick={()=>setDialog('delete')}>删除</button>
+      {!active && <button type="button" className={menuItemClass} onClick={()=>setDialog('share')}>
+        <Share2 size={14} className="shrink-0 text-[var(--muted)]" aria-hidden="true"/>管理链接
+      </button>}
+      <button type="button" className={menuItemClass} onClick={()=>void chat.changeFor(sid,{lifecycle:active?'archived':'active'})}>
+        {active
+          ? <Archive size={14} className="shrink-0 text-[var(--muted)]" aria-hidden="true"/>
+          : <ArchiveRestore size={14} className="shrink-0 text-[var(--muted)]" aria-hidden="true"/>}
+        {active?'归档':'恢复'}
+      </button>
+      <div className="my-1 border-t border-[var(--line)]"/>
+      <button type="button" className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-[13px] text-[var(--danger)] transition-colors hover:bg-[var(--rose)]" onClick={()=>setDialog('delete')}>
+        <Trash2 size={14} className="shrink-0" aria-hidden="true"/>删除
+      </button>
     </div>}
     {dialog==='share' && <ShareDialog target={row} close={()=>setDialog(null)}/>}
     <AccessibleModal open={dialog==='rename'||dialog==='delete'} title={dialog==='rename'?'会话改名':'永久删除会话？'}
