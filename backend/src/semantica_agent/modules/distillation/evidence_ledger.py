@@ -283,6 +283,8 @@ def gather_many(engine, settings, *, user_id, frozen, targets):
             source_kind=source_kind,
             table_header=mention.get("_table_header"),
             section_title=mention.get("_section_title"),
+            next_line=mention.get("_next_line"),
+            source_titles=mention.get("_source_titles"),
         )
         if (
             status == "EXCLUDED"
@@ -293,6 +295,7 @@ def gather_many(engine, settings, *, user_id, frozen, targets):
                 "OBSERVED_DISTRIBUTION",
                 "FIELD_SOURCE",
                 "OVERVIEW_BOILERPLATE",
+                "VARIANT_BOILERPLATE",
             )
             and mention.get("triage_category") in ("SCENARIO_CONTEXT", "SKIP_DISTILL")
         ):

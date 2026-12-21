@@ -7,11 +7,15 @@ from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 
-from semantica_agent.modules.documents.review import is_clean_overview_boilerplate
+from semantica_agent.modules.documents.review import (
+    is_clean_overview_boilerplate,
+    is_clean_variant_boilerplate,
+)
 from semantica_agent.modules.documents.statements import (
     is_clean_field_source_row,
     is_clean_navigation_preview_row,
     is_clean_table_source_line,
+    is_metric_title_scope,
     is_observed_distribution_header,
     is_observed_distribution_rows,
     is_verified_provenance_text,
@@ -95,8 +99,24 @@ def _specific(value: object) -> bool:
     return _known(value) and value.strip() != "不适用"
 
 
+def _summary_matches(summary: str, text: str, source_kind: str | None) -> bool:
+    summary, text = summary.strip(), text.strip()
+    return summary == text or (
+        source_kind == "OVERVIEW_BOILERPLATE"
+        and text.startswith("# ")
+        and summary == text[2:].strip()
+    )
+
+
 def classify(
-    mention: dict, text: str, *, source_kind=None, table_header=None, section_title=None
+    mention: dict,
+    text: str,
+    *,
+    source_kind=None,
+    table_header=None,
+    section_title=None,
+    next_line=None,
+    source_titles=None,
 ) -> tuple[str, str]:
     """Only an unambiguous S04 background/skip pair can leave the denominator."""
     if (
@@ -107,6 +127,7 @@ def classify(
             "OBSERVED_DISTRIBUTION",
             "FIELD_SOURCE",
             "OVERVIEW_BOILERPLATE",
+            "VARIANT_BOILERPLATE",
         )
         and _known(text)
         and (
@@ -130,6 +151,10 @@ def classify(
             source_kind != "OVERVIEW_BOILERPLATE"
             or is_clean_overview_boilerplate([{"text": line} for line in text.splitlines()], text)
         )
+        and (
+            source_kind != "VARIANT_BOILERPLATE"
+            or is_clean_variant_boilerplate([{"text": text}], text, next_line=next_line)
+        )
         and mention.get("triage_category") == "SKIP_DISTILL"
         and mention.get("mention_role") == "note"
         and mention.get("statement_type") == "skip"
@@ -144,12 +169,21 @@ def classify(
             )
         )
         and isinstance(mention.get("summary_claim"), str)
-        and mention["summary_claim"].strip() == text.strip()
+        and _summary_matches(mention["summary_claim"], text, source_kind)
         and (
             mention.get("applicable_scope") in (None, "")
             or (
                 isinstance(mention.get("applicable_scope"), str)
-                and not restricted(mention["applicable_scope"], reference=True)
+                and (
+                    not restricted(mention["applicable_scope"], reference=True)
+                    or (
+                        source_kind in ("FIELD_SOURCE", "VARIANT_BOILERPLATE")
+                        and is_metric_title_scope(
+                            mention["applicable_scope"],
+                            source_titles=frozenset(source_titles or ()),
+                        )
+                    )
+                )
             )
         )
     ):
@@ -162,6 +196,8 @@ def classify(
             if source_kind == "FIELD_SOURCE"
             else "经核验的指标概览模板说明，不生成结构化规则"
             if source_kind == "OVERVIEW_BOILERPLATE"
+            else "经核验的口径变体固定结构，不生成结构化规则"
+            if source_kind == "VARIANT_BOILERPLATE"
             else "经核验的来源与置信度元信息，不生成结构化规则"
         )
         return "EXCLUDED", reason

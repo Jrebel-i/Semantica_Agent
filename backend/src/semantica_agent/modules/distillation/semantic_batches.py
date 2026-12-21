@@ -39,11 +39,11 @@ class Batch:
     verify: bytes
 
 
+_WIRE_SOURCE_FIELDS = frozenset({"id", "anchor", "text", "mentions"})
+
+
 def _batch(target, sources, models, limit):
-    wire_sources = [
-        {k: v for k, v in s.items() if k not in ("source_kind", "table_header", "section_title")}
-        for s in sources
-    ]
+    wire_sources = [{k: v for k, v in s.items() if k in _WIRE_SOURCE_FIELDS} for s in sources]
     payload = dict(target=target, sources=wire_sources)
     if len(encoded(wire_sources)) > limit:
         raise BudgetError("证据超出本批上限")

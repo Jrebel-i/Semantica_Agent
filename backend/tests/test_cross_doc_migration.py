@@ -2635,6 +2635,16 @@ def test_observed_header_and_empty_scope_stage2_parity():
         classify(item, _OBS_HEADER, source_kind="OBSERVED_DISTRIBUTION", table_header=_OBS_HEADER)[
             0
         ]
+        == "EXCLUDED"
+    )
+    restricted_scope_item = dict(item, applicable_scope="仅限国内")
+    assert (
+        classify(
+            restricted_scope_item,
+            _OBS_HEADER,
+            source_kind="OBSERVED_DISTRIBUTION",
+            table_header=_OBS_HEADER,
+        )[0]
         == "PENDING"
     )
     for bad in (doc.replace("a IN ('G1')", "仅限国内"), "```\n" + doc + "\n```"):
@@ -2721,24 +2731,73 @@ def test_wave3_preserves_mention_qualifiers_blocks_paraphrased_exploratory_predi
     assert not _preserves_mention_qualifiers(row, header, changed_literal, term=None)
     exact_split = dict(paraphrased, summary_claim="status = 'OK'")
     assert _preserves_mention_qualifiers(row, header, exact_split, term=None)
-    long_row = "| entity_code IN ('A', 'B', '中文实体', 'PER-X') | 业务筛选(不固定) |"
-    ellipsized = dict(
-        paraphrased,
-        summary_claim="entity_code IN ('A', ...) 业务筛选(不固定)",
+    short_in_row = "| entity_code IN ('A', 'B', '中文实体', 'PER-X') | 业务筛选(不固定) |"
+    for shortened in (
+        "entity_code IN ('A', ...) 业务筛选(不固定)",
+        "entity_code IN (...) 业务筛选(不固定)",
+        "entity_code IN ('WRONG', ...) 业务筛选(不固定)",
+    ):
+        attempt = dict(paraphrased, summary_claim=shortened)
+        assert not _preserves_mention_qualifiers(short_in_row, header, attempt, term=None)
+    many_values = ", ".join(f"'CODE_{i:03d}'" for i in range(60))
+    long_in_row = f"| entity_code IN ({many_values}) | 业务筛选(不固定) |"
+    assert _preserves_mention_qualifiers(
+        long_in_row,
+        header,
+        dict(
+            paraphrased,
+            summary_claim=(
+                "entity_code IN ('CODE_000', 'CODE_001', 'CODE_002', ...) 业务筛选(不固定)"
+            ),
+        ),
+        term=None,
     )
-    assert _preserves_mention_qualifiers(long_row, header, ellipsized, term=None)
-    ellipsized_empty = dict(
-        paraphrased,
-        summary_claim="entity_code IN (...) 业务筛选(不固定)",
+    assert _preserves_mention_qualifiers(
+        long_in_row,
+        header,
+        dict(
+            paraphrased,
+            summary_claim="entity_code IN ('CODE_000', 'CODE_001', 'CODE_002', …) 业务筛选(不固定)",
+        ),
+        term=None,
     )
-    assert _preserves_mention_qualifiers(long_row, header, ellipsized_empty, term=None)
-    wrong_ellipsis = dict(
-        paraphrased,
-        summary_claim="entity_code IN ('WRONG', ...) 业务筛选(不固定)",
+    assert not _preserves_mention_qualifiers(
+        long_in_row,
+        header,
+        dict(paraphrased, summary_claim="entity_code IN ('CODE_000', ...) 业务筛选(不固定)"),
+        term=None,
     )
-    assert not _preserves_mention_qualifiers(long_row, header, wrong_ellipsis, term=None)
     omitted_label = dict(exact_split, applicable_scope="其他范围")
     assert not _preserves_mention_qualifiers(row, header, omitted_label, term=None)
+    table_lines = [
+        {"line_no": 1, "section_id": "sec_1", "text": "| 条件 | 类型 |"},
+        {"line_no": 2, "section_id": "sec_1", "text": "|---|---|"},
+        {"line_no": 3, "section_id": "sec_1", "text": "| col IN (1, 2, 3, 4) | 业务筛选(不固定) |"},
+    ]
+    multiline_bypass = {
+        "start_line": 2,
+        "end_line": 3,
+        "start_offset": None,
+        "end_offset": None,
+        "summary_claim": "col IN (1, 2, 3, ...) 业务筛选(不固定)",
+        "applicable_scope": "业务筛选(不固定)",
+        "statement_type": "filter",
+    }
+    assert not _preserves_mention_qualifiers(
+        "|---|---|\n| col IN (1, 2, 3, 4) | 业务筛选(不固定) |",
+        None,
+        multiline_bypass,
+        term=None,
+        lines=table_lines,
+    )
+    offset_bypass = dict(multiline_bypass, start_line=3, end_line=3, start_offset=2, end_offset=17)
+    assert not _preserves_mention_qualifiers(
+        "col IN (1, 2, 3",
+        "| 条件 | 类型 |",
+        offset_bypass,
+        term=None,
+        lines=table_lines,
+    )
 
 
 def test_wave3_sql_literal_masking_preserves_qualifiers():
@@ -2786,3 +2845,407 @@ def test_wave3_notice_copy_filter_requires_exact_text_and_location():
     ]
     kept = remove_verbatim_notice_copies(items, [note], text_field="reason")
     assert kept == items[1:]
+
+
+_VARIANT_LINES = (
+    "## 筛选值分布（多值组合 = 口径不固定，编排器需验证）",
+    "## 来源（查询次数累计，消歧③频率排序数据源）",
+    "| 维度 | 可拆 | 来源 | 限制 |",
+)
+
+
+def _wave4_mention(text, line=1, kind="skip", scope="", **values):
+    role, category = {
+        "skip": ("note", "SKIP_DISTILL"),
+        "reference": ("context", "SCENARIO_CONTEXT"),
+        "filter": ("primary_def", "DEFINITIONAL"),
+    }[kind]
+    return dict(
+        statement(text, kind, category),
+        start_line=line,
+        end_line=line,
+        applicable_scope=scope,
+        mention_role=role,
+        **values,
+    )
+
+
+def _audit_codes(doc, item, generated=None):
+    audit = audit_statements(doc, [item] if generated is None else generated, [item])
+    return {diff["code"] for diff in audit["verification_diffs"]}
+
+
+@pytest.mark.parametrize("text", _VARIANT_LINES)
+def test_variant_fixed_structure_verbatim_skip(text):
+    doc = text + "\n|:---|---:|:---:|---|"
+    item = _wave4_mention(text)
+    assert not _audit_codes(doc, item)
+    for change in (
+        dict(summary_claim=text[1:]),
+        dict(start_offset=0, end_offset=len(text)),
+        dict(effective_from="2025-01-01"),
+        dict(conditions=["条件"]),
+        dict(applicable_scope="仅限样例"),
+        dict(end_line=2),
+    ):
+        assert _audit_codes(doc, dict(item, **change))
+
+
+def test_variant_header_requires_exact_separator_and_heading():
+    from semantica_agent.modules.documents.review import is_clean_variant_boilerplate
+
+    first, second, header = _VARIANT_LINES
+    for text in (
+        first[3:],
+        second + "，仅限样例",
+        first.replace("需", "必须"),
+        header + " 备注 |",
+        first + "\nx = 1",
+    ):
+        assert not is_clean_variant_boilerplate(
+            [dict(text=text)], text, next_line="|---|---|---|---|"
+        )
+    for separator in (None, "", "|---|---|---|", "|---|---|---|--|", "| A | B | C | D |"):
+        assert not is_clean_variant_boilerplate([dict(text=header)], header, next_line=separator)
+
+
+@pytest.mark.parametrize(
+    "header", ["| 项目 | 口径 |", "| 项目 | 内容 |", "| 属性 | 说明 |", "| 项 | 值 |"]
+)
+def test_property_source_schema_and_scope(header):
+    from semantica_agent.modules.documents.statements import is_clean_field_source_row
+
+    for key, value in (
+        ("数据表", "db.table_a"),
+        ("数据表", "cat.db.table_a"),
+        ("物理字段", "col_2"),
+    ):
+        for ref in (value, f"`{value}`"):
+            row = f"| {key} | {ref} |"
+            assert is_clean_field_source_row(row, header)
+            doc = f"# 指标：特殊样本\n{header}\n|---|---|\n{row}"
+            assert not _audit_codes(doc, _wave4_mention(row, 4, scope="特殊样本"))
+            for scope in ("仅限样例", "特殊样本除外", "特殊其他"):
+                assert "RESTRICTED_STATEMENT" in _audit_codes(
+                    doc, _wave4_mention(row, 4, scope=scope)
+                )
+    _check_exact_skip(doc, 4, 4, "FIELD_SOURCE", header)
+
+
+def test_property_source_rejects_malformed_rows_and_rules():
+    from semantica_agent.modules.documents.statements import is_clean_field_source_row
+
+    header = "| 项目 | 口径 |"
+    for value in (
+        "a",
+        "a.b.c.d",
+        "db.SELECT",
+        "db.only",
+        "db.a WHERE x = 1",
+        "db.a,db.b",
+        "`db.a",
+        "``db.a``",
+    ):
+        assert not is_clean_field_source_row(f"| 数据表 | {value} |", header)
+    for value in ("db.col", "SUM(col)", "col（仅限样本）", "col`", "not", "Like", "valid", "a | b"):
+        assert not is_clean_field_source_row(f"| 物理字段 | {value} |", header)
+    row = "| 数据表 | db.table_a |"
+    for invalid in (None, "| 项目 | 说明 |", header + "\r", header + " 备注 |"):
+        assert not is_clean_field_source_row(row, invalid)
+    assert not is_clean_field_source_row(row + "\n", header)
+    assert is_clean_field_source_row("| col | db.tbl |", "| 字段 | 表 |")
+    assert is_clean_field_source_row("| col | db.tbl | 展示 |", "| 字段 | 表 | 用途 |")
+
+
+@pytest.mark.parametrize("subject", ["特殊样本", "特殊样本占总量多少？"])
+def test_special_reference_requires_unambiguous_source_and_clean_cells(subject):
+    row = f"| {subject} | 使用[结构](../detail.md)中的占比规则 |"
+    item = _wave4_mention(row, 2, "reference", "特殊样本")
+    doc = "# 特殊样本\n" + row
+    assert not _audit_codes(doc, item)
+    for heading in ("# 普通样本", "## 特殊样本", "特殊样本", "# 特殊其他"):
+        assert "RESTRICTED_STATEMENT" in _audit_codes(heading + "\n" + row, item)
+    for prefix in ("~~~\n# 特殊样本\n~~~", "# 特殊样本\n# 特殊其他"):
+        n = len(prefix.splitlines()) + 1
+        assert _audit_codes(prefix + "\n" + row, dict(item, start_line=n, end_line=n))
+    for bad in (
+        row.replace("使用", "仅在指定条件下使用"),
+        row.replace("[结构](../detail.md)", "结构"),
+        row.replace(subject, "特殊样本除外"),
+    ):
+        changed = dict(item, summary_claim=bad)
+        assert _audit_codes(doc, changed)
+        assert _audit_codes(doc.replace(row, bad), changed)
+    assert _audit_codes(doc, dict(item, applicable_scope="特殊样本，仅限示例"))
+
+
+@pytest.mark.parametrize(
+    "suffix", ["情况", "处理", "例外", "规则", "条件", "说明", "样本除外", "样本≥100", "only"]
+)
+def test_special_metric_rule_suffix_rejected(suffix):
+    title = "特殊" + suffix
+    item = _wave4_mention("见[示例](a.md)", 2, "reference", title)
+    assert _audit_codes(f"# 指标：{title}\n见[示例](a.md)", item)
+
+
+_DEFAULT_LABEL = "业务默认筛选(≥90%固定)"
+_VARIABLE_LABEL = "业务筛选(不固定)"
+_TIME_LABEL = "时间筛选(值仅示例)"
+
+
+def _filter_document(predicate, label):
+    return f"| 条件 | 类型 |\n|---|---|\n| {predicate} | {label} |"
+
+
+def test_time_filter_punctuation_preserves_sql_arguments():
+    predicate = "col_date <= STR_TO_TIME('<time>', '%Y-%m-%d %H:%M:%S')"
+    doc = _filter_document(predicate, _TIME_LABEL)
+    for label in ("时间筛选，值仅示例", "时间筛选（值仅示例）", "时间筛选, 值仅示例"):
+        for claim in (f"{predicate}，{label}。", f"{label}；{predicate}"):
+            assert not _audit_codes(doc, _wave4_mention(claim, 3, "filter"))
+    for label in ("时间筛选", "时间筛选，值示例", "时间筛选，值仅", "时间筛选，值不仅是示例"):
+        assert "MISSING_QUALIFIER" in _audit_codes(
+            doc, _wave4_mention(predicate, 3, "filter", label)
+        )
+
+
+def test_default_filter_layouts_and_label_semantics():
+    from semantica_agent.modules.documents.statements import exploratory_filter_table_row
+
+    sql = "NOT col_type IN ('A B', 'C')"
+    doc = _filter_document(sql, _DEFAULT_LABEL)
+    for claim, scope in (
+        (sql, _DEFAULT_LABEL),
+        (_DEFAULT_LABEL, sql),
+        (sql + "," + _DEFAULT_LABEL, ""),
+        (sql + "；业务默认筛选，≥90%固定", "样例"),
+    ):
+        assert not _audit_codes(doc, _wave4_mention(claim, 3, "filter", scope))
+    for old, new in (
+        ("默认", ""),
+        ("≥90%", ""),
+        ("≥", ">"),
+        ("≥", "≤"),
+        ("90", "80"),
+        ("%", ""),
+        ("固定", "不固定"),
+    ):
+        bad = _DEFAULT_LABEL.replace(old, new)
+        assert exploratory_filter_table_row(f"| {sql} | {bad} |", "| 条件 | 类型 |") is None
+        assert "MISSING_QUALIFIER" in _audit_codes(doc, _wave4_mention(sql, 3, "filter", bad))
+    for claim, scope in (
+        (sql[4:], _DEFAULT_LABEL),
+        (sql.replace("A B", "AB"), _DEFAULT_LABEL),
+        (sql + "，业务默认筛选", "≥90%固定"),
+        (sql + "," + _DEFAULT_LABEL, "仅限示例"),
+    ):
+        assert "MISSING_QUALIFIER" in _audit_codes(doc, _wave4_mention(claim, 3, "filter", scope))
+    for size in (128, 129):
+        predicate = "x = '" + "a" * (size - 6) + "'"
+        codes = _audit_codes(
+            _filter_document(predicate, _DEFAULT_LABEL),
+            _wave4_mention(_DEFAULT_LABEL, 3, "filter", predicate),
+        )
+        assert ("MISSING_QUALIFIER" in codes) == (size > 128)
+
+
+_LONG_VALUES = r"'A, B', 'C''D', 'E\'F'"
+
+
+@pytest.mark.parametrize(
+    "prefix,tail",
+    [
+        ("col IN (", ")"),
+        ("NOT col IN (", ")"),
+        ("NOT col NOT IN (", ")"),
+        ("col NOT IN (", ")"),
+        ("CASE WHEN col IN (", ") THEN 1 ELSE 0 END"),
+        ("CASE WHEN NOT col IN (", ") THEN 'yes' END"),
+        ("CASE WHEN col NOT IN (", ") THEN 1 ELSE 0 END >= 1"),
+    ],
+)
+def test_long_filter_canonical_abbreviation_and_independent_audit(prefix, tail):
+    from semantica_agent.modules.documents import statements
+
+    sql = prefix + _LONG_VALUES + ", '" + "z" * 500 + "'" + tail
+    expected = prefix + _LONG_VALUES + ", ..." + tail
+    doc = _filter_document(sql, _VARIABLE_LABEL)
+    item = _wave4_mention(expected, 3, "filter", _VARIABLE_LABEL)
+    assert not _audit_codes(doc, item)
+    assert statements.exploratory_filter_abbreviation(sql) == expected
+    assert not _audit_codes(doc, dict(item, summary_claim=sql))
+    for bad in {
+        expected.replace("col", "other"),
+        expected.replace("A, B", "A,B"),
+        prefix + "..." + tail,
+        prefix + "'A, ..." + tail,
+        "第68行所列全部取值",
+        expected.replace(" ELSE 0", ""),
+        expected.replace(" THEN 1", " THEN 0"),
+        expected.replace(" >= 1", ""),
+        expected.split(" THEN")[0],
+        expected.replace("NOT ", ""),
+    } - {expected}:
+        changed = dict(item, summary_claim=bad)
+        assert "MISSING_QUALIFIER" in _audit_codes(doc, changed)
+        assert "MISSING_STATEMENT" in _audit_codes(doc, item, [changed])
+    for label in (_TIME_LABEL, _DEFAULT_LABEL):
+        assert "MISSING_QUALIFIER" in _audit_codes(
+            _filter_document(sql, label), dict(item, applicable_scope=label)
+        )
+    assert "MISSING_QUALIFIER" in _audit_codes(
+        doc, item, [dict(item, summary_claim=expected.replace("A, B", "A,  B"))]
+    )
+
+
+def test_long_filter_abbreviation_rejects_invalid_or_unsupported_shapes():
+    from semantica_agent.modules.documents.statements import exploratory_filter_abbreviation
+
+    sql = "col IN (1, -2, 3, '" + "x" * 500 + "')"
+    assert exploratory_filter_abbreviation(sql) == "col IN (1, -2, 3, ...)"
+    negative = sql.replace("3,", "-3,").replace("')", "', -4)")
+    assert exploratory_filter_abbreviation(negative) == "col IN (1, -2, -3, ...)"
+    for bad in (
+        sql.replace("1,", "1,,"),
+        "NOT NOT " + sql,
+        sql + " FOR UPDATE",
+        sql[:-1],
+        sql + " -- note",
+        sql + " OR y = 1",
+        sql + "; SELECT 1",
+        sql.replace("1, ", ""),
+        sql.replace("3,", "NULL,"),
+        sql.replace("3,", "3+4,"),
+        sql.replace("1,", "SELECT 1,"),
+        sql[:-2] + "...",
+        sql.replace("x" * 500, "x"),
+        f"CASE WHEN {sql} THEN 1 WHEN a = 1 THEN 2 END",
+        f"CASE WHEN {sql} THEN col END",
+        f"CASE WHEN {sql} THEN CASE WHEN a = 1 THEN 1 END END",
+    ):
+        assert exploratory_filter_abbreviation(bad) is None
+
+
+def test_short_filter_typed_mentions_require_full_predicate():
+    sql = "col IN (1, 2, 3, 4)"
+    doc = _filter_document(sql, _VARIABLE_LABEL)
+    for partial in ("col IN (...)", "col IN (1, ...)", "col IN (1, 2, 3, ...)"):
+        for claim in (partial, f"{partial} {_VARIABLE_LABEL}"):
+            assert "MISSING_QUALIFIER" in _audit_codes(
+                doc, _wave4_mention(claim, 3, "filter", _VARIABLE_LABEL)
+            )
+    item = _wave4_mention(sql, 3, "filter", _VARIABLE_LABEL)
+    assert not _audit_codes(doc, item)
+    for changed in (dict(start_offset=0, end_offset=len(doc.splitlines()[-1])), dict(start_line=2)):
+        assert "MISSING_QUALIFIER" in _audit_codes(doc, dict(item, **changed))
+
+
+def test_special_title_scopes_only_for_verified_metadata_or_reference():
+    title = "特殊样本"
+    for text, kind in ((_VARIANT_LINES[0], "skip"), ("见[结构](a.md)", "reference")):
+        item = _wave4_mention(text, 2, kind, title)
+        doc = f"# 指标: {title}\n{text}"
+        assert not _audit_codes(doc, item)
+        for values in (
+            dict(exceptions=["例外"]),
+            dict(unresolved_terms=["未决"]),
+            dict(effective_to="2025-02-01"),
+        ):
+            assert "RESTRICTED_STATEMENT" in _audit_codes(doc, dict(item, **values))
+    assert _audit_codes(f"# {title}\n普通说明", _wave4_mention("普通说明", 2, scope=title))
+
+
+def test_wave4_guidance_positions_ignore_fences_and_workflow():
+    from semantica_agent.modules.documents.review import template_guidance
+
+    sql = "col IN ('A', 'B', 'C', '" + "x" * 500 + "')"
+    rows = [
+        "# 示例",
+        "本文为示例引用的指标文档；组合关系见[详情](../a.md)。",
+        "本文为组件内部细项，结构关系见[详情](b.md)",
+        "本文为仅限样例内部细项，结构关系见[详情](b.md)",
+        *_VARIANT_LINES,
+        "|---|---|---|---|",
+        "先分别汇总数值，再相除",
+        "每个组件必须先独立计算",
+        "不得直接相加各项比率",
+        "无需逐项查表",
+        "先提交申请，再进入审核",
+        "| 项目 | 口径 |",
+        "|---|---|",
+        "| 数据表 | db.table_a |",
+        *_filter_document(sql, _VARIABLE_LABEL).splitlines(),
+        f"| x = 1 | {_DEFAULT_LABEL} |",
+        "本文为组件内部细项，结构关系见[详情](b.md)",
+    ]
+    lines = [dict(text=t) for t in [*rows, "```", *rows, "```"]]
+    hints = template_guidance(lines)
+    assert "跨文档关系行=[2, 3]" in hints and "reference/context/SCENARIO_CONTEXT" in hints
+    assert "疑似导航预览行=[]" in hints and "变体固定结构行=[5, 6, 7]" in hints
+    assert "计算顺序或约束行=[9, 10, 11, 12]" in hints
+    assert "process/context" in hints and "boundary/boundary_patch/DEFINITIONAL" in hints
+    assert "物理来源行=[16]" in hints and "筛选条件两列表行=[19, 20]" in hints
+    assert "长列表行=[19]" in hints and ", ..." in hints and sql not in hints
+    assert template_guidance(lines, historical=True) == ""
+    assert len(hints.encode()) < 4096
+
+
+def test_wave4_historical_request_bytes_and_guidance_identity():
+    from hashlib import sha256
+
+    from semantica_agent.modules.documents import batches, migrator, review
+    from semantica_agent.request_budget import ModelBudget
+
+    lines = [
+        dict(text=t)
+        for t in ["先汇总再相除", "| 条件 | 类型 |", "|---|---|", "| x = 'A' | 业务筛选(不固定) |"]
+    ]
+    budget = ModelBudget(window=16384, output=1024, margin=512)
+    old = review.template_guidance(lines, historical=True)
+    current = review.template_guidance(lines)
+    for stage, digest in (
+        ("generate", "9e6d181efb7493968a9cdd82c0856e24f1d8892bda4643d5c57863d59c0876cb"),
+        ("verify", "059fd2958a13e0b9ffd046ed2226c8daa9db46ba9a1b543ffbbb967cbb68b197"),
+    ):
+        request = migrator.serialize_request(
+            stage, "model", budget, review_guidance=old, lines=lines
+        )
+        assert sha256(request).hexdigest() == digest
+        budget.check(
+            migrator.serialize_request(stage, "model", budget, review_guidance=current, lines=lines)
+        )
+
+    def identity(hints):
+        source = dict(review_guidance=dict(generate=hints, verify=hints))
+        return batches.plan_digest(
+            source, "v1", "digest", "local", [batches.Model("model", budget)] * 2, []
+        )
+
+    assert identity(old) != identity(current)
+
+
+def test_previous_rendered_guidance_replays_under_frozen_plan():
+    from semantica_agent.modules.documents import batches, review
+    from semantica_agent.request_budget import ModelBudget
+
+    lines = [dict(line_no=1, section_id="s", text="先汇总再相除")]
+    budget = ModelBudget(window=16384, output=1024, margin=512)
+    models = [batches.Model(name, budget) for name in ("g", "v")]
+    sections = [dict(title="示例", start_line=1, level=1)]
+    args = (lines, sections, "v1", "digest", "local", models)
+    previous = {stage: review.GUIDANCE + example for stage, example in review.EXAMPLES.items()}
+    source = dict(review_guidance=previous)
+    frozen = batches.plan_for_task(source, *args, None)
+    assert batches.plan_for_task(source, *args, frozen[2]) == frozen
+    current = {stage: text + review.template_guidance(lines) for stage, text in previous.items()}
+    assert batches.plan_for_task(dict(review_guidance=current), *args, None)[2] != frozen[2]
+
+
+def test_wave4_hints_do_not_override_dual_audit():
+    row = "本文为样本内部细项，结构关系见[结构](a.md)"
+    item = _wave4_mention(row, 1, "reference")
+    assert "MISSING_STATEMENT" in _audit_codes(row, item, [])
+    assert "STATEMENT_ROUTE_CHANGED" in _audit_codes(row, item, [_wave4_mention(row)])
+    assert "INVALID_STATEMENT_ROUTE" in _audit_codes(
+        row, dict(item, statement_type="process", triage_category="DEFINITIONAL")
+    )

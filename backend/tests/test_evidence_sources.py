@@ -58,13 +58,243 @@ def test_keeps_each_original_occurrence_in_the_sealed_scope(kb):
         list(read(params | {"frozen": params["frozen"] | {"manifest_digest": "altered"}}))
 
 
+def test_two_column_field_source_is_tagged_with_its_frozen_header(kb):
+    from test_document_migration import _FakeDualModelClient
+
+    header = "| 字段 | 来源表 |"
+    row = "| col_a | db.tbl_a |"
+
+    class FieldSourceClient(_FakeDualModelClient):
+        def generate_structured_candidates(self, **kwargs):
+            result = super().generate_structured_candidates(**kwargs)
+            result["mentions"][0].update(
+                start_line=5,
+                end_line=5,
+                normalized_term="col_a",
+                summary_claim=row,
+                triage_category="SKIP_DISTILL",
+                mention_role="note",
+                statement_type="skip",
+                unresolved_terms=[],
+            )
+            return result
+
+    client, settings = kb
+    client.app.state.zone_a_migration_client = FieldSourceClient()
+    publish_version(client, settings, f"\n{header}\n| --- | --- |\n{row}")
+    (item,) = read(scope(client), "col_a")
+    mention, _, text = item
+    assert text == row
+    assert mention["_source_kind"] == "FIELD_SOURCE"
+    assert mention["_table_header"] == header
+
+
+def test_s04_variant_boilerplate_and_corroborated_special_scope_survive_s16(kb):
+    from test_document_migration import _FakeDualModelClient
+
+    from semantica_agent.modules.distillation import evidence_ledger
+
+    md = (
+        "# 指标：特殊样本\n"
+        "| 项目 | 口径 |\n"
+        "| --- | --- |\n"
+        "| 物理字段 | `col_a` |\n"
+        "## 筛选值分布（多值组合 = 口径不固定，编排器需验证）\n"
+        "## 来源（查询次数累计，消歧③频率排序数据源）\n"
+        "| 维度 | 可拆 | 来源 | 限制 |\n"
+        "| --- | --- | --- | --- |\n"
+        "见[结构](a.md)\n"
+        "| 特殊样本 | 使用[结构](../detail.md)中的占比规则 |\n"
+    )
+    skip_rows = [
+        (4, "| 物理字段 | `col_a` |", "特殊样本"),
+        (5, "## 筛选值分布（多值组合 = 口径不固定，编排器需验证）", "指标变体"),
+        (6, "## 来源（查询次数累计，消歧③频率排序数据源）", "指标变体"),
+        (7, "| 维度 | 可拆 | 来源 | 限制 |", "指标变体"),
+    ]
+    ref_rows = [
+        (9, "见[结构](a.md)", "特殊样本"),
+        (10, "| 特殊样本 | 使用[结构](../detail.md)中的占比规则 |", "特殊样本"),
+    ]
+
+    class VariantClient(_FakeDualModelClient):
+        def generate_structured_candidates(self, **kwargs):
+            section_by_line = {row["line_no"]: row["section_id"] for row in kwargs["lines"]}
+            return {
+                "candidates": [
+                    {
+                        "term": "特殊样本",
+                        "section_id": section_by_line[ln],
+                        "start_line": ln,
+                        "end_line": ln,
+                        "summary": txt,
+                    }
+                    for ln, txt, _ in (*skip_rows, *ref_rows)
+                ],
+                "mentions": [
+                    *[
+                        {
+                            "section_id": section_by_line[ln],
+                            "start_line": ln,
+                            "end_line": ln,
+                            "normalized_term": "特殊样本",
+                            "triage_category": "SKIP_DISTILL",
+                            "mention_role": "note",
+                            "statement_type": "skip",
+                            "summary_claim": txt,
+                            "business_domain": "交易域",
+                            "applicable_scope": scope_text,
+                            "effective_from": None,
+                            "effective_to": None,
+                            "unresolved_terms": [],
+                        }
+                        for ln, txt, scope_text in skip_rows
+                    ],
+                    *[
+                        {
+                            "section_id": section_by_line[ln],
+                            "start_line": ln,
+                            "end_line": ln,
+                            "normalized_term": "特殊样本",
+                            "triage_category": "SCENARIO_CONTEXT",
+                            "mention_role": "context",
+                            "statement_type": "reference",
+                            "summary_claim": txt,
+                            "business_domain": "交易域",
+                            "applicable_scope": scope_text,
+                            "effective_from": None,
+                            "effective_to": None,
+                            "unresolved_terms": [],
+                        }
+                        for ln, txt, scope_text in ref_rows
+                    ],
+                ],
+                "pending_verification_items": [],
+            }
+
+    client, settings = kb
+    client.app.state.zone_a_migration_client = VariantClient()
+    resp = client.post(
+        ZONE + "/documents",
+        files=[("files", ("variant_special.md", md.encode(), "text/markdown"))],
+    )
+    item = resp.json()["data"]["items"][0]
+    task = client.post(f"{ZONE}/migration-tasks/{item['task_id']}/run").json()["data"]
+    assert task["status"] == "migrating" and task["stage"] == "staged_candidate"
+    confirm(client, settings, task)
+    params = scope(client)
+    groups = evidence_ledger.gather_many(
+        params["engine"],
+        params["settings"],
+        user_id=params["user_id"],
+        frozen=params["frozen"],
+        targets=["特殊样本"],
+    )
+    items = list(groups["特殊样本"].values())
+    excluded = [entry for entry in items if entry.status == "EXCLUDED"]
+    pending_refs = [entry for entry in items if entry.status == "PENDING"]
+    assert len(excluded) == 4 and len(pending_refs) == 2
+
+    from semantica_agent.modules.distillation import semantic_extract, semantic_pipeline
+
+    run = evidence_ledger.discover(**params, target="特殊样本", task_id="task_r2")
+    pending_payload = [
+        dict(
+            id=entry.fingerprint,
+            anchor=entry.anchor,
+            mentions=entry.mentions,
+        )
+        for entry in pending_refs
+    ]
+    sources = list(
+        semantic_pipeline._pending(
+            params["engine"], params["settings"], run, params["user_id"], pending_payload
+        )
+    )
+    assert len(sources) == 2 and all(s.get("source_titles") == ["特殊样本"] for s in sources)
+    claims = [
+        {
+            "id": f"r{idx}",
+            "source_id": s["id"],
+            "quote": s["text"],
+            "rule": {
+                "target": "特殊样本",
+                "business_domain": "交易域",
+                "applicable_scope": "特殊样本",
+                "statement_type": "reference",
+                "assertion": s["text"],
+            },
+        }
+        for idx, s in enumerate(sources, 1)
+    ]
+    answer = {
+        "core_definitions": claims,
+        "formulas_and_grains": [],
+        "filters_and_exclusions": [],
+        "exceptions_and_boundaries": [],
+        "intra_batch_conflicts": [],
+        "unresolved_subterms": [],
+        "source_coverage": [{"source_id": c["source_id"], "rule_ids": [c["id"]]} for c in claims],
+    }
+    rules, pending = semantic_extract.validate_extract("特殊样本", sources, answer)
+    assert not pending and all(len(rules[s["id"]]) == 1 for s in sources)
+
+    from semantica_agent.modules.documents.migrator import audit_dual_model_outputs
+
+    offset_lines = [
+        {"line_no": 1, "section_id": "sec_1", "text": "# 指标：特殊样本"},
+        {"line_no": 2, "section_id": "sec_1", "text": "见[结构](a.md)。"},
+    ]
+    offset_mention = {
+        "section_id": "sec_1",
+        "start_line": 2,
+        "end_line": 2,
+        "start_offset": 0,
+        "end_offset": 11,
+        "normalized_term": "特殊样本",
+        "triage_category": "SCENARIO_CONTEXT",
+        "mention_role": "context",
+        "statement_type": "reference",
+        "summary_claim": "见[结构](a.md)",
+        "business_domain": "交易域",
+        "applicable_scope": "特殊样本",
+        "effective_from": None,
+        "effective_to": None,
+        "unresolved_terms": [],
+    }
+    audited = audit_dual_model_outputs(
+        project_id="proj_kb",
+        project_type="knowledge_only",
+        doc_id="doc_r2",
+        version_id="ver_r2",
+        content_sha256="sha_r2",
+        parser_version="zone_a_parser_v2",
+        normalized_text="\n".join(row["text"] for row in offset_lines),
+        lines=offset_lines,
+        sections=[{"section_id": "sec_1", "title": "特殊样本", "start_line": 1, "level": 1}],
+        parser_warnings=[],
+        generated_payload={
+            "candidates": [],
+            "mentions": [offset_mention],
+            "pending_verification_items": [],
+        },
+        verification_payload={
+            "status": "ok",
+            "verified_mentions": [offset_mention],
+            "verification_diffs": [],
+            "pending_verification_items": [],
+        },
+    )
+    assert "RESTRICTED_STATEMENT" in {d["code"] for d in audited["verification_diffs"]}
+
+
 def test_offsets_reconstruct_exact_unicode_line(kb):
     from test_document_batches import Batches
 
     from semantica_agent.request_budget import ModelBudget
 
     client, settings = kb
-    settings.platform_model_budgets["qwen-max"] = ModelBudget(window=5500, output=1024, margin=512)
+    settings.platform_model_budgets["qwen-max"] = ModelBudget(window=8192, output=1024, margin=512)
 
     class OffsetBatches(Batches):
         def generate_structured_candidates(self, **kwargs):

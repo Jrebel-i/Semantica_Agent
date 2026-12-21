@@ -447,6 +447,41 @@ def _is_clean_where_preview(value: str) -> bool:
     return bool(re.fullmatch(_SIMPLE_TEST, last, re.I) and _quoted_segments_clean(last))
 
 
+_PROPERTY_SOURCE_HEADERS = frozenset(
+    {("项目", "口径"), ("项目", "内容"), ("属性", "说明"), ("项", "值")}
+)
+_PROPERTY_TABLE_KEYS = frozenset({"数据表"})
+_PROPERTY_FIELD_KEYS = frozenset({"物理字段"})
+_PROPERTY_SQL_KEYWORDS = frozenset(
+    "SELECT WHERE AND OR CASE WHEN THEN ELSE END IN NULL AS FROM JOIN NOT IS LIKE".split()
+)
+
+
+def is_property_source_header(header_text: str | None) -> bool:
+    return bool(
+        header_text and tuple(table_cells(header_text, strict=True)) in _PROPERTY_SOURCE_HEADERS
+    )
+
+
+def _is_clean_property_source_row(headers: list[str], cells: list[str]) -> bool:
+    if tuple(headers) not in _PROPERTY_SOURCE_HEADERS or len(cells) != 2:
+        return False
+    key, value = cells
+    if key in _PROPERTY_TABLE_KEYS:
+        pattern = rf"{_PREVIEW_IDENT}(?:\.{_PREVIEW_IDENT}){{1,2}}"
+    elif key in _PROPERTY_FIELD_KEYS:
+        pattern = _PREVIEW_IDENT
+    else:
+        return False
+    match = re.fullmatch(rf"(?:`({pattern})`|({pattern}))", value)
+    return bool(match) and all(
+        part.upper() not in _PROPERTY_SQL_KEYWORDS
+        and not QUALIFIERS.search(part)
+        and not _ASCII_QUALIFIERS.search(part)
+        for part in (match[1] or match[2]).split(".")
+    )
+
+
 def is_clean_field_source_row(row_text: str, header_text: str | None) -> bool:
     if not header_text or "\n" in header_text or "|" not in header_text:
         return False
@@ -454,6 +489,10 @@ def is_clean_field_source_row(row_text: str, header_text: str | None) -> bool:
     cells = _table_cells(row_text, strict=True)
     if len(headers) != len(cells) or len(headers) not in {2, 3}:
         return False
+    if tuple(headers) in _PROPERTY_SOURCE_HEADERS:
+        return not re.search(r"[\r\n]", header_text + row_text) and _is_clean_property_source_row(
+            headers, cells
+        )
     normalized = [header.strip().casefold() for header in headers]
     if not (
         normalized[0] in {"字段", "field", "column"}
@@ -902,6 +941,72 @@ def _strip_subject_cell(original: str, term: str | None) -> str:
     return " | ".join(cells[1:])
 
 
+_SPECIAL_METRIC = r"特殊[\u4e00-\u9fffA-Za-z_]{2,32}"
+_SPECIAL_RULE = re.compile(
+    r"情况|情形|处理|例外|除外|限制|规则|条件|说明|要求|约束|场景|情境|时期|期间|范围|适用|豁免|计算方式|计算方法|口径|政策|规定|操作"
+)
+
+
+def is_clean_special_metric_title(value: str) -> bool:
+    title = value.strip()
+    return bool(
+        re.fullmatch(_SPECIAL_METRIC, title)
+        and not _SPECIAL_RULE.search(title[2:])
+        and QUALIFIERS.findall(title) == ["特殊"]
+        and not _ASCII_QUALIFIERS.search(title)
+        and not narrative_restricted(title[2:], statement_type="skip", _check_table=False)
+    )
+
+
+def _corroborated_special_titles(lines: list[dict]) -> frozenset[str]:
+    headings = set()
+    fence = None
+    for row in lines:
+        text = row["text"]
+        if fence:
+            if re.fullmatch(rf"[ \t]*{fence[0]}{{{len(fence)},}}[ \t]*", text):
+                fence = None
+            continue
+        opening = re.match(r"[ \t]*(`{3,}|~{3,})", text)
+        if opening:
+            fence = opening[1]
+            continue
+        heading = re.fullmatch(rf"#[ \t]+(?:指标[：:][ \t]*)?({_SPECIAL_METRIC})[ \t]*", text)
+        if heading:
+            headings.add(heading[1])
+        elif re.match(r"#[ \t]+\S", text):
+            return frozenset()
+    if len(headings) != 1 or not is_clean_special_metric_title(next(iter(headings))):
+        return frozenset()
+    return frozenset(headings)
+
+
+def is_metric_title_scope(scope: str, *, source_titles: frozenset[str]) -> bool:
+    return (
+        len(source_titles) == 1 and scope in source_titles and is_clean_special_metric_title(scope)
+    )
+
+
+def mask_special_metric_subject(text: str, *, source_title: str) -> str:
+    if not is_clean_special_metric_title(source_title) or re.search(r"[\r\n]", text):
+        return text
+    cells = table_cells(text, strict=True)
+    if (
+        len(cells) != 2
+        or "`" in cells[1]
+        or not re.search(r"(?<![!\\])\[[^\]\r\n]+\]\((?!//)[^\s()?#:\\]+\.md\)", cells[1])
+    ):
+        return text
+    match = re.fullmatch(
+        rf"{re.escape(source_title)}(占[\u4e00-\u9fffA-Za-z_]{{1,24}}多少[？?]?)?", cells[0]
+    )
+    if not match or (
+        match[1] and narrative_restricted(match[1], statement_type="reference", _check_table=False)
+    ):
+        return text
+    return text.replace(source_title, source_title[2:], 1)
+
+
 _EXPLORATORY_FILTER_HEADERS = {
     ("条件", "说明"),
     ("条件", "类型"),
@@ -915,7 +1020,9 @@ _EXPLORATORY_FILTER_HEADERS = {
     ("condition", "kind"),
     ("filter", "kind"),
 }
-_EXPLORATORY_FILTER_LABELS = {"时间筛选(值仅示例)", "业务筛选(不固定)"}
+_EXPLORATORY_FILTER_LABELS = frozenset(
+    {"时间筛选(值仅示例)", "业务筛选(不固定)", "业务默认筛选(≥90%固定)"}
+)
 _SQL_PREDICATE_OPERATOR = re.compile(
     r"(?:=|!=|<>|<=|>=|<|>|\bIN\s*\(|\bLIKE\b|\bIS\s+(?:NOT\s+)?NULL\b)",
     re.I,
@@ -971,7 +1078,209 @@ def _balanced_sql_delimiters(text: str) -> bool:
     return not in_quote and depth == 0
 
 
+_SQL_WHERE_PREFIX = "SELECT 1 WHERE "
+
+
+def _validated_filter_ast(value: str, *, allow_root_case: bool = False):
+    import sqlglot
+    from sqlglot import exp
+
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or len(value) > 16_384
+        or "\n" in value
+        or "\r" in value
+    ):
+        return None
+    stripped = value.strip()
+    if (
+        _SQL_PREDICATE_MARKER.search(stripped)
+        or not _SQL_PREDICATE_OPERATOR.search(stripped)
+        or not _SQL_PREDICATE_START.match(stripped)
+        or not _balanced_sql_delimiters(stripped)
+    ):
+        return None
+    masked = _mask_sql_function_literals(_mask_sql_predicate_literals(stripped))
+    if _SQL_FORBIDDEN_PREDICATE_KW.search(masked) or any(ord(char) > 127 for char in masked):
+        return None
+    try:
+        parsed = sqlglot.parse(_SQL_WHERE_PREFIX + stripped, read="mysql")
+    except (sqlglot.errors.SqlglotError, RecursionError):
+        return None
+    if len(parsed) != 1 or not isinstance(parsed[0], exp.Select):
+        return None
+    where = parsed[0].args.get("where")
+    if not isinstance(where, exp.Where) or where.this is None:
+        return None
+    if any(value for key, value in parsed[0].args.items() if key not in {"expressions", "where"}):
+        return None
+    root = where.this
+    while isinstance(root, exp.Paren):
+        root = root.this
+    if not (allow_root_case and isinstance(root, exp.Case)) and not isinstance(
+        root,
+        (
+            exp.EQ,
+            exp.NEQ,
+            exp.LT,
+            exp.LTE,
+            exp.GT,
+            exp.GTE,
+            exp.In,
+            exp.Like,
+            exp.ILike,
+            exp.Is,
+            exp.Not,
+            exp.And,
+            exp.Or,
+            exp.Between,
+        ),
+    ):
+        return None
+    for node in parsed[0].walk():
+        if node.comments or (
+            node is not parsed[0]
+            and isinstance(node, (exp.Subquery, exp.Query, exp.Command, exp.Window))
+        ):
+            return None
+        if isinstance(node, exp.Cast):
+            to_type = node.args.get("to")
+            type_name = (
+                to_type.this.name.casefold()
+                if isinstance(to_type, exp.DataType) and to_type.this
+                else ""
+            )
+            if type_name not in _SQL_PREDICATE_ALLOWED_CAST_TYPES:
+                return None
+            continue
+        if isinstance(node, exp.Func):
+            if isinstance(node, exp.Anonymous):
+                if node.name.casefold() not in _SQL_PREDICATE_ALLOWED_FUNC_NAMES:
+                    return None
+            elif not isinstance(
+                node,
+                (
+                    exp.And,
+                    exp.Or,
+                    exp.Case,
+                    exp.If,
+                    exp.StrToTime,
+                    exp.TimestampTrunc,
+                    exp.DateTrunc,
+                ),
+            ):
+                return None
+    return root
+
+
 def _is_clean_sql_filter_predicate(value: str) -> bool:
+    return _validated_filter_ast(value) is not None
+
+
+def _literal_in_list(predicate: str):
+    from sqlglot import exp
+
+    def literal(node):
+        return isinstance(node, exp.Literal) or (
+            isinstance(node, exp.Neg) and isinstance(node.this, exp.Literal) and node.this.is_number
+        )
+
+    node = _validated_filter_ast(predicate, allow_root_case=True)
+    if isinstance(node, (exp.EQ, exp.NEQ, exp.LT, exp.LTE, exp.GT, exp.GTE)):
+        if not isinstance(node.this, exp.Case) or not literal(node.expression):
+            return None
+        node = node.this
+    if isinstance(node, exp.Case):
+        branches = node.args.get("ifs", [])
+        default = node.args.get("default")
+        if (
+            node.this is not None
+            or len(branches) != 1
+            or not literal(branches[0].args.get("true"))
+            or (default is not None and not literal(default))
+        ):
+            return None
+        node = branches[0].this
+    if isinstance(node, exp.Not):
+        node = node.this
+        if isinstance(node, exp.Not) and re.match(
+            rf"\s*(?:CASE\s+WHEN\s+)?NOT\s+{_SQL_PRED_IDENT}\s+NOT\s+IN\s*\(", predicate, re.I
+        ):
+            node = node.this
+    if (
+        not isinstance(node, exp.In)
+        or not isinstance(node.this, exp.Column)
+        or len(node.expressions) < 4
+        or not all(literal(item) for item in node.expressions)
+    ):
+        return None
+    return node
+
+
+def exploratory_filter_abbreviation(predicate: str) -> str | None:
+    if len(predicate) <= 500 or "..." in predicate or "…" in predicate:
+        return None
+    membership = _literal_in_list(predicate)
+    if membership is None or not _SQL_LITERAL_IN.search(predicate):
+        return None
+
+    from sqlglot import exp
+
+    def token_end(item):
+        token = item.this if isinstance(item, exp.Neg) else item
+        return token.meta.get("end")
+
+    ends = [token_end(membership.expressions[index]) for index in (2, -1)]
+    if None in ends:
+        return None
+    offset = len(predicate) - len(predicate.lstrip()) - len(_SQL_WHERE_PREFIX) + 1
+    start, end = (pos + offset for pos in ends)
+    if not predicate[start:].lstrip().startswith(",") or not predicate[end:].lstrip().startswith(
+        ")"
+    ):
+        return None
+    result = predicate[:start] + ", ..." + predicate[end:]
+    return result if preserves_qualifiers(predicate, result) else None
+
+
+def exploratory_filter_table_row(row_text: str, header_text: str | None) -> tuple[str, str] | None:
+    if (
+        not isinstance(row_text, str)
+        or not isinstance(header_text, str)
+        or "\n" in row_text
+        or "\r" in row_text
+        or "\n" in header_text
+        or "\r" in header_text
+    ):
+        return None
+    headers = table_cells(header_text, strict=True)
+    cells = table_cells(row_text, strict=True)
+    if len(headers) != 2 or len(cells) != 2:
+        return None
+    normalized_headers = tuple(_normalize_exploratory_cell(header) for header in headers)
+    if normalized_headers not in {
+        tuple(_normalize_exploratory_cell(header) for header in pair)
+        for pair in _EXPLORATORY_FILTER_HEADERS
+    }:
+        return None
+    predicate, label = cells
+    normalized_label = unicodedata.normalize("NFKC", label).strip()
+    normalized_label = re.sub(r"\s+", "", normalized_label)
+    if normalized_label not in _EXPLORATORY_FILTER_LABELS:
+        return None
+    if (
+        not _is_observed_sql_predicate(predicate)
+        and _validated_filter_ast(predicate, allow_root_case=True) is None
+    ):
+        return None
+    return predicate, normalized_label
+
+
+_WAVE3_EXPLORATORY_FILTER_LABELS = frozenset({"时间筛选(值仅示例)", "业务筛选(不固定)"})
+
+
+def _wave3_is_clean_sql_filter_predicate(value: str) -> bool:
     import sqlglot
     from sqlglot import exp
 
@@ -1055,7 +1364,9 @@ def _is_clean_sql_filter_predicate(value: str) -> bool:
     return True
 
 
-def exploratory_filter_table_row(row_text: str, header_text: str | None) -> tuple[str, str] | None:
+def wave3_exploratory_filter_table_row(
+    row_text: str, header_text: str | None
+) -> tuple[str, str] | None:
     if (
         not isinstance(row_text, str)
         or not isinstance(header_text, str)
@@ -1076,11 +1387,12 @@ def exploratory_filter_table_row(row_text: str, header_text: str | None) -> tupl
     }:
         return None
     predicate, label = cells
-    normalized_label = unicodedata.normalize("NFKC", label).strip()
-    normalized_label = re.sub(r"\s+", "", normalized_label)
-    if normalized_label not in _EXPLORATORY_FILTER_LABELS:
+    normalized_label = re.sub(r"\s+", "", unicodedata.normalize("NFKC", label).strip())
+    if normalized_label not in _WAVE3_EXPLORATORY_FILTER_LABELS:
         return None
-    if not _is_observed_sql_predicate(predicate) and not _is_clean_sql_filter_predicate(predicate):
+    if not _is_observed_sql_predicate(predicate) and not _wave3_is_clean_sql_filter_predicate(
+        predicate
+    ):
         return None
     return predicate, normalized_label
 

@@ -7,7 +7,13 @@ from sqlalchemy import select
 
 from . import review
 from .models import ZoneADocument, ZoneADocumentVersion
-from .statements import observed_distribution_for_span, observed_distribution_tables, table_cells
+from .parser import _MD_TABLE_SEP_RE
+from .statements import (
+    exploratory_filter_table_row,
+    observed_distribution_for_span,
+    observed_distribution_tables,
+    table_cells,
+)
 
 RULE = """
 reference_checks 是只读检查结果，proof 为正整数。仅证明本项目链接目标存在、
@@ -29,8 +35,142 @@ PARAM = re.compile(r"\{\{[\w.-]{1,80}\}\}|\$\{[\w.-]{1,80}\}")
 TABLE = re.compile(r"(?<![\w.])[A-Za-z_]\w*(?:\.[A-Za-z_]\w*){1,2}(?![\w.])")
 
 
-def _extension(preview, target):
-    """Only report one physical line with a unique literal continuation."""
+def _preview_parts(cell):
+    parts = []
+    quote = None
+    start = 0
+    index = 0
+    length = len(cell)
+    while index < length:
+        char = cell[index]
+        if quote:
+            if char == "\\" and quote in ("'", '"'):
+                if index + 1 >= length:
+                    return [], False
+                index += 2
+                continue
+            if char == quote:
+                if quote == "'" and index + 1 < length and cell[index + 1] == "'":
+                    index += 2
+                    continue
+                quote = None
+        elif char in "'\"`":
+            quote = char
+        elif char == ";":
+            parts.append(cell[start:index].strip())
+            start = index + 1
+        index += 1
+    if quote and quote != "'":
+        return [], False
+    tail = cell[start:].lstrip() if quote == "'" else cell[start:].strip()
+    return [*parts, tail], quote == "'"
+
+
+def _target_cells(line):
+    start = 0
+    for match in re.finditer(r"\\.|\|", line):
+        if match[0] == "|":
+            yield line[start : match.start()].strip()
+            start = match.end()
+    yield line[start:].strip()
+
+
+def _valid_continuation_quotes(
+    cell: str, index: int, fragment: str, require_close_single_quote: bool
+) -> bool:
+    scan_start, scan_end = 0, len(cell)
+    if (
+        len(cell) >= 2
+        and cell[0] == "`"
+        and cell[-1] == "`"
+        and "`" not in cell[1:-1]
+        and index >= 1
+    ):
+        scan_start, scan_end = 1, len(cell) - 1
+    boundary_end = index + len(fragment)
+    if boundary_end > scan_end:
+        return False
+    if (
+        not require_close_single_quote
+        and fragment.endswith("'")
+        and boundary_end < scan_end
+        and cell[boundary_end] == "'"
+    ):
+        return False
+    quote = None
+    closed_open_single = False
+    checked_index = False
+    pos = scan_start
+    while pos < scan_end:
+        if not checked_index and pos >= index:
+            if pos > index or quote is not None:
+                return False
+            checked_index = True
+        char = cell[pos]
+        if quote:
+            if char == "\\" and quote in ("'", '"'):
+                if pos + 1 >= scan_end:
+                    return False
+                pos += 2
+                continue
+            if char == quote:
+                if quote == "'" and pos + 1 < scan_end and cell[pos + 1] == "'":
+                    pos += 2
+                    continue
+                if quote == "'" and pos >= boundary_end:
+                    closed_open_single = True
+                quote = None
+        elif char in "'\"`":
+            quote = char
+        pos += 1
+    if not checked_index or quote is not None:
+        return False
+    return (not require_close_single_quote) or closed_open_single
+
+
+def _continues(cell, fragment, *, require_close_single_quote=False):
+    pos = 0
+    hits = 0
+    valid = False
+    while (index := cell.find(fragment, pos)) != -1:
+        hits += 1
+        if hits > 1:
+            return False
+        pos = index + 1
+        raw_tail = cell[index + len(fragment) :].strip()
+        cell_tail = raw_tail.rstrip("`").strip()
+        if (
+            cell_tail
+            and not raw_tail.startswith(("...", "…", "|", "`"))
+            and not cell_tail.endswith(("...", "…"))
+            and _valid_continuation_quotes(cell, index, fragment, require_close_single_quote)
+        ):
+            valid = True
+    return valid
+
+
+def _header_by_line(lines: list[dict]) -> dict[int, str | None]:
+    headers: dict[int, str | None] = {}
+    current_header: str | None = None
+    for index, row in enumerate(lines):
+        text = row["text"]
+        if "|" not in text:
+            current_header = None
+            headers[row["line_no"]] = None
+            continue
+        if _MD_TABLE_SEP_RE.match(text):
+            current_header = (
+                lines[index - 1]["text"] if index >= 1 and "|" in lines[index - 1]["text"] else None
+            )
+            headers[row["line_no"]] = None
+            continue
+        headers[row["line_no"]] = current_header
+    return headers
+
+
+def _wave3_extension(preview, target):
+    if not isinstance(preview, str) or not isinstance(target, str):
+        return {}
     if len(LINK.findall(preview)) != 1:
         return {}
     target_lines = [
@@ -87,6 +227,95 @@ def _extension(preview, target):
     return extension_result or {}
 
 
+def _extension(preview, target):
+    if not isinstance(preview, str) or not isinstance(target, str):
+        return {}
+    links = LINK.findall(preview)
+    if (
+        len(links) != 1
+        or links[0].startswith("/")
+        or preview.count("](") != 1
+        or not re.search(r"\[[^\]\n]+\]\(", preview)
+    ):
+        return {}
+    cell_specs: list[tuple[list[str], str, bool]] = []
+    for cell in table_cells(preview, strict=True):
+        value = cell.strip()
+        if value.startswith("`") and value.endswith("`"):
+            value = value.strip("`").strip()
+        if not value.endswith(("...", "…")):
+            continue
+        fragment = value[:-1] if value.endswith("…") else value[:-3]
+        parts, open_single = _preview_parts(fragment)
+        if not parts or not 8 <= len(parts[-1]) <= 256:
+            return {}
+        leading = [part for part in parts[:-1] if part]
+        if any(not 4 <= len(part) <= 256 for part in leading):
+            return {}
+        cell_specs.append((leading, parts[-1], open_single))
+    if not cell_specs:
+        return {}
+    target_lines = [
+        {"line_no": index, "text": line} for index, line in enumerate(target.splitlines(), 1)
+    ]
+    dist_lines = {
+        line_no
+        for table in observed_distribution_tables(target_lines)
+        for line_no in range(table["start_line"], table["end_line"] + 1)
+    }
+    complete_hits: dict[str, set[int]] = {
+        part: set() for leading, _, _ in cell_specs for part in leading
+    }
+    prefix_flags: dict[str, bool] = {}
+    for _, prefix, open_single in cell_specs:
+        prefix_flags[prefix] = prefix_flags.get(prefix, False) or open_single
+    prefix_hits: dict[str, set[int]] = {prefix: set() for prefix in prefix_flags}
+    for row in target_lines:
+        line_no = row["line_no"]
+        if line_no in dist_lines:
+            continue
+        for cell in _target_cells(row["text"]):
+            literal = cell.strip("`").strip()
+            if literal.endswith(("...", "…")):
+                continue
+            if cell in complete_hits or literal in complete_hits:
+                for matched in complete_hits.keys() & {cell, literal}:
+                    complete_hits[matched].add(line_no)
+            for prefix, open_single in prefix_flags.items():
+                if _continues(cell, prefix, require_close_single_quote=open_single):
+                    prefix_hits[prefix].add(line_no)
+    if any(not hits for hits in complete_hits.values()) or any(
+        not hits for hits in prefix_hits.values()
+    ):
+        return {}
+    headers = _header_by_line(target_lines)
+    exploratory_cache: dict[int, bool] = {}
+
+    def _is_exploratory_line(line_no: int) -> bool:
+        if line_no not in exploratory_cache:
+            exploratory_cache[line_no] = (
+                exploratory_filter_table_row(target_lines[line_no - 1]["text"], headers[line_no])
+                is not None
+            )
+        return exploratory_cache[line_no]
+
+    all_lines: set[int] = set()
+    for leading, prefix, _ in cell_specs:
+        cell_lines = set(prefix_hits[prefix])
+        for part in leading:
+            cell_lines.update(complete_hits[part])
+        if len(cell_lines) > 1 and not all(_is_exploratory_line(n) for n in cell_lines):
+            return {}
+        all_lines.update(cell_lines)
+    if len(all_lines) > 1:
+        non_exploratory = [n for n in all_lines if not _is_exploratory_line(n)]
+        if len(non_exploratory) > 1:
+            return {}
+    if len(all_lines) == 1:
+        return {"extension_line": next(iter(all_lines))}
+    return {"extension_lines": sorted(all_lines)}
+
+
 def _links(session, doc, lines):
     paths = {}
     for line in lines:
@@ -114,16 +343,18 @@ def _links(session, doc, lines):
             )
         ).one_or_none()
         if row:
-            yield dict(
+            base = dict(
                 reason="link_exists",
                 line=number,
                 path=posixpath.join(folder, name),
                 version=row.version_id,
-                **_extension(lines[number - 1]["text"], row.normalized_text),
             )
+            current_ext = _extension(lines[number - 1]["text"], row.normalized_text)
+            wave3_ext = _wave3_extension(lines[number - 1]["text"], row.normalized_text)
+            yield base | current_ext, base | wave3_ext, row.version_id, row.normalized_text
 
 
-def checks(session, settings, doc, project_type, lines):
+def checks_with_wave3(session, settings, doc, project_type, lines):
     if not isinstance(lines, list) or any(
         not isinstance(r, dict)
         or not isinstance(r.get("text"), str)
@@ -131,20 +362,25 @@ def checks(session, settings, doc, project_type, lines):
         or r["line_no"] != n
         for n, r in enumerate(lines, 1)
     ):
-        return []
-    facts = list(_links(session, doc, lines))
+        return [], None, {}
+    link_entries = list(_links(session, doc, lines))
+    facts = [entry[0] for entry in link_entries]
+    wave3_links = [entry[1] for entry in link_entries]
+    target_bodies = {entry[2]: entry[3] for entry in link_entries if isinstance(entry[3], str)}
+    wave3_differs = wave3_links != facts
+    rest = []
     for row in lines:
         markers = PARAM.findall(row["text"])
         markers.extend(re.findall(r"<[a-zA-Z_][a-zA-Z_0-9.-]{0,79}>", row["text"]))
         for marker in markers:
-            facts.append(dict(reason="parameter_marker", line=row["line_no"], marker=marker))
-            if len(facts) >= 20:
+            rest.append(dict(reason="parameter_marker", line=row["line_no"], marker=marker))
+            if len(facts) + len(rest) >= 20:
                 break
-        if len(facts) >= 20:
+        if len(facts) + len(rest) >= 20:
             break
     if formulas := review.formula_context(lines):
         fact = formulas[0]
-        facts.append(
+        rest.append(
             dict(
                 reason="aggregate_shorthand",
                 line=fact["shorthand_line"],
@@ -157,7 +393,7 @@ def checks(session, settings, doc, project_type, lines):
             )
         )
     for table in review.observed_distribution_tables(lines)[:8]:
-        facts.append(
+        rest.append(
             dict(
                 reason="observed_distribution",
                 line=table["start_line"],
@@ -177,7 +413,7 @@ def checks(session, settings, doc, project_type, lines):
         for table, column, batch in migration_columns(
             session, settings, doc.project_id, tables, words
         ):
-            facts.append(
+            rest.append(
                 dict(
                     reason="column_exists",
                     line=tables[table],
@@ -186,9 +422,19 @@ def checks(session, settings, doc, project_type, lines):
                     batch=batch,
                 )
             )
-            if len(facts) >= 32:
+            if len(facts) + len(rest) >= 32:
                 break
-    return [dict(item, proof=i) for i, item in enumerate(facts, 1)]
+    current = [dict(item, proof=i) for i, item in enumerate([*facts, *rest], 1)]
+    wave3 = (
+        [dict(item, proof=i) for i, item in enumerate([*wave3_links, *rest], 1)]
+        if wave3_differs
+        else None
+    )
+    return current, wave3, target_bodies
+
+
+def checks(session, settings, doc, project_type, lines):
+    return checks_with_wave3(session, settings, doc, project_type, lines)[0]
 
 
 def in_lines(fact, lines):

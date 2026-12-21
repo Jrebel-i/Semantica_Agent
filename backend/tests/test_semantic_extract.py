@@ -3,7 +3,11 @@
 import pytest
 
 from semantica_agent.modules.distillation.evidence_identity import Rule, evidence_fingerprint
-from semantica_agent.modules.distillation.semantic_extract import validate_extract
+from semantica_agent.modules.distillation.semantic_extract import (
+    canonical_rule_for_agreement,
+    stage2_agreement_key,
+    validate_extract,
+)
 
 TARGET = "有效订单"
 
@@ -1460,6 +1464,72 @@ def test_different_scope_variants_and_narrative_ignore_false_intra_batch_conflic
     assert set(same_scope_pending) == {s1["id"], s3["id"]}
 
 
+def test_only_null_lowercase_note_is_compatible():
+    s = source()
+    answer = batch(claim(s))
+    assert not validate_extract(TARGET, [s], answer | {"filters_and_exclusions_note": None})[1]
+    for extra in (
+        {"narratives": [claim(s)]},
+        {"narratives": None},
+        {"Bad_note": None},
+        {"a_note": ""},
+        {"a_note": []},
+        {"a_note": False},
+    ):
+        with pytest.raises(ValueError):
+            validate_extract(TARGET, [s], answer | extra)
+
+
+@pytest.mark.parametrize("defect", ["flat", "missing", "extra", "quote"])
+def test_malformed_claim_quarantines_whole_source_across_groups(defect):
+    good, bad = source(), source("说明甲", line=3)
+    x, y = claim(good), claim(bad, "r2")
+    z = claim(bad, "r3", statement_type="filter")
+    answer = batch(x, y, z) | dict(
+        core_definitions=[x, y],
+        filters_and_exclusions=[z],
+        intra_batch_conflicts=[
+            dict(left_id="r1", right_id="r3", difference="差异", reason="待核对")
+        ],
+    )
+    if defect == "flat":
+        answer["core_definitions"][1] = y["rule"]
+    elif defect == "missing":
+        del y["rule"]["unit"]
+    elif defect == "extra":
+        y["rule"]["other"] = None
+    else:
+        y["quote"] = "改写"
+    rules, pending = validate_extract(TARGET, [good, bad], answer)
+    assert rules == {good["id"]: [Rule(**x["rule"])], bad["id"]: []}
+    assert pending == {bad["id"]: "响应结构无效，已隔离并待回读"}
+    assert answer["source_coverage"][1]["rule_ids"] == ["r2", "r3"]
+
+
+def test_local_drift_cannot_hide_broken_batch_or_ambiguous_assertion():
+    a, b = source(), source(line=3)
+    x, y = claim(a), claim(b, "r2")
+    answer = batch(x, y)
+    for entry in (
+        y["rule"],
+        dict(y["rule"], assertion="改写"),
+        dict(y["rule"], source_id="unknown"),
+    ):
+        with pytest.raises(ValueError):
+            validate_extract(TARGET, [a, b], answer | dict(core_definitions=[x, entry]))
+    y["rule"]["extra"] = None
+    for broken in (
+        dict(
+            source_coverage=[answer["source_coverage"][0], dict(source_id=b["id"], rule_ids=None)]
+        ),
+        dict(filters_and_exclusions={}),
+        dict(intra_batch_conflicts=[dict(left_id="r2")]),
+        dict(unresolved_subterms=[{}]),
+    ):
+        with pytest.raises(ValueError):
+            validate_extract(TARGET, [a, b], answer | broken)
+
+
 def test_narrative_rule_fields_quarantine_only_the_affected_source():
     s_good = source("SUM(col_a)", line=12, mention_role="formula", statement_type="formula")
     s_good["mentions"][0].update(normalized_term=TARGET, applicable_scope="口径A")
@@ -1537,9 +1607,321 @@ def test_stage2_verbatim_nonzero_else_formula_is_grounded():
     assert rules[s["id"]][0].formula == expr
 
 
+@pytest.mark.parametrize(
+    "kind,role,group",
+    [
+        ("definition", "primary_def", "core_definitions"),
+        ("enum", "enum_dict", "filters_and_exclusions"),
+        ("boundary", "boundary_patch", "exceptions_and_boundaries"),
+        ("exception", "boundary_patch", "exceptions_and_boundaries"),
+    ],
+)
+def test_two_column_object_is_the_undecorated_label(kind, role, group):
+    s = source(
+        "| **`属性甲`** | 按对应字段筛选或分组 |",
+        statement_type=kind,
+        mention_role=role,
+        normalized_term=TARGET,
+    )
+    for obj in ("属性甲", TARGET, "对应字段"):
+        x = claim(s, statement_type=kind, object=obj, exceptions=[])
+        answer = batch(x) | {"core_definitions": [], group: [x]}
+        _, pending = validate_extract(TARGET, [s], answer)
+        assert bool(pending) == (obj != "属性甲")
+        assert (stage2_agreement_key(s, Rule(**x["rule"])) is None) == bool(pending)
+
+
+def test_quarantine_rejects_duplicate_claim_ids_and_corrupted_coverage():
+    good, bad = source(), source("说明甲", line=3)
+    x = claim(good, "r1")
+    y_dup = claim(bad, "r1")
+    y_dup["rule"]["extra"] = None
+    dup_answer = batch(x, y_dup)
+    with pytest.raises(ValueError):
+        validate_extract(TARGET, [good, bad], dup_answer)
+
+    y_bad = claim(bad, "r2")
+    y_bad["rule"]["extra"] = None
+    for corrupted_ids in (["r1"], ["r2", "r1"], ["r2", "r999"]):
+        corrupt = batch(x, y_bad) | dict(
+            source_coverage=[
+                dict(source_id=good["id"], rule_ids=["r1"]),
+                dict(source_id=bad["id"], rule_ids=corrupted_ids),
+            ]
+        )
+        with pytest.raises(ValueError):
+            validate_extract(TARGET, [good, bad], corrupt)
+
+    flat_a, flat_b = source("说明甲", line=3), source("说明乙", line=4)
+    ca, cb = claim(flat_a, "r1"), claim(flat_b, "r2")
+    shared_unknown = batch(ca, cb) | dict(
+        core_definitions=[ca["rule"], cb["rule"]],
+        source_coverage=[
+            dict(source_id=flat_a["id"], rule_ids=["r1"]),
+            dict(source_id=flat_b["id"], rule_ids=["r1"]),
+        ],
+    )
+    with pytest.raises(ValueError):
+        validate_extract(TARGET, [flat_a, flat_b], shared_unknown)
+
+    explicit_none = dict(claim(bad, "r2"), id=None)
+    none_answer = batch(x, y_bad) | dict(
+        core_definitions=[x, explicit_none],
+        source_coverage=[
+            dict(source_id=good["id"], rule_ids=["r1"]),
+            dict(source_id=bad["id"], rule_ids=["r2"]),
+        ],
+    )
+    with pytest.raises(ValueError):
+        validate_extract(TARGET, [good, bad], none_answer)
+
+
+def test_structural_objects_cannot_be_overridden_by_mentions_and_filters_require_unique_field():
+    prop = source("| 属性甲 | 说明乙 |", statement_type="definition", normalized_term=TARGET)
+    prop["mentions"][0]["object"] = "说明乙"
+    c_prop = claim(prop, statement_type="definition", object="说明乙", exceptions=[])
+    assert validate_extract(TARGET, [prop], batch(c_prop))[1]
+
+    agg, agg_answer = formula_batch(
+        "| 汇总方式 | `SUM(col_a)` |", formula="SUM(col_a)", object="汇总方式"
+    )
+    agg["mentions"][0]["object"] = "汇总方式"
+    assert validate_extract(TARGET, [agg], agg_answer)[1]
+
+    for pred, obj in (
+        ("a = 1 AND b = 2", "a"),
+        ("a = 1 AND b LIKE 'X%'", "a"),
+        ("a = 1 AND b BETWEEN 1 AND 2", "a"),
+        ("a = 1 AND LOWER(b) = 2", "a"),
+        ("a = b", "a"),
+        ("db1.t.id = db2.t.id", "t.id"),
+        ("/* note */ a = 1", "a"),
+        ("1 = a AND 2 = b", "a"),
+        ("a = 1 且 b ≥ 2", "a"),
+        ("a = 1 且 b /* note */ = 2", "a"),
+        ("a = 1 且 (b) = 2", "a"),
+        ("a = 1 且 b IS TRUE", "a"),
+        ("a = 1 且 b IS /*note*/ NULL", "a"),
+        ("a = 1 且 /*note*/", "a"),
+        ("a = 1 且 -- note", "a"),
+        ("a = 1 且 同时b ≥ 2", "a"),
+        ("a = 1 FOR SHARE", "a"),
+        ("a = 1 ORDER BY b", "a"),
+    ):
+        for raw in (f"| 类别 | {pred} |", pred):
+            multi = source(raw, statement_type="filter", normalized_term=TARGET)
+            multi["mentions"][0]["object"] = obj
+            c_multi = claim(
+                multi, statement_type="filter", object=obj, conditions=[pred], exceptions=[]
+            )
+            assert validate_extract(
+                TARGET,
+                [multi],
+                batch(c_multi) | dict(core_definitions=[], filters_and_exclusions=[c_multi]),
+            )[1], (raw, obj)
+
+    for row, cond in (
+        ("| 类别 | col_a LIKE 'X%' |", "col_a LIKE 'X%'"),
+        ("| **`属性甲`** | 按对应字段筛选或分组 |", "按对应字段筛选或分组"),
+    ):
+        flt = source(row, statement_type="filter", normalized_term=TARGET)
+        for obj in ("类别", "属性甲", "col_a", TARGET):
+            c_flt = claim(
+                flt, statement_type="filter", object=obj, conditions=[cond], exceptions=[]
+            )
+            assert validate_extract(
+                TARGET,
+                [flt],
+                batch(c_flt) | dict(core_definitions=[], filters_and_exclusions=[c_flt]),
+            )[1]
+
+
+def test_equivalent_assignment_and_expression_across_two_sources_do_not_conflict():
+    text = f"{TARGET} = SUM(col_a)"
+    s1 = source(text, line=10, mention_role="formula", statement_type="formula")
+    s2 = source(text, line=20, mention_role="formula", statement_type="formula")
+    c1 = claim(
+        s1,
+        "r1",
+        statement_type="formula",
+        object=TARGET,
+        formula=text,
+        exceptions=[],
+    )
+    c2 = claim(
+        s2,
+        "r2",
+        statement_type="formula",
+        object=TARGET,
+        formula="SUM(col_a)",
+        exceptions=[],
+    )
+    answer = batch(c1, c2) | dict(core_definitions=[], formulas_and_grains=[c1, c2])
+    rules, pending = validate_extract(TARGET, [s1, s2], answer)
+    assert not pending
+    assert len(rules[s1["id"]]) == 1 and len(rules[s2["id"]]) == 1
+
+
+def test_variant_boilerplate_and_corroborated_special_scope_ground_in_stage2():
+    for text, next_line in (
+        ("## 筛选值分布（多值组合 = 口径不固定，编排器需验证）", None),
+        ("## 来源（查询次数累计，消歧③频率排序数据源）", None),
+        ("| 维度 | 可拆 | 来源 | 限制 |", "|---|---|---|---|"),
+    ):
+        s = source(text, line=10, mention_role="note", statement_type="skip")
+        s["source_kind"] = "VARIANT_BOILERPLATE"
+        if next_line is not None:
+            s["next_line"] = next_line
+        s["mentions"][0].update(
+            triage_category="SKIP_DISTILL",
+            normalized_term=TARGET,
+            business_domain="交易域",
+            applicable_scope="指标变体",
+            effective_from=None,
+        )
+        c = {
+            "id": "r1",
+            "source_id": s["id"],
+            "quote": text,
+            "rule": {
+                "target": TARGET,
+                "business_domain": "交易域",
+                "applicable_scope": "指标变体",
+                "statement_type": "skip",
+                "assertion": text,
+            },
+        }
+        rules, pending = validate_extract(TARGET, [s], batch(c))
+        assert not pending and len(rules[s["id"]]) == 1
+        if next_line is not None:
+            s_bad = dict(s, next_line="not a separator")
+            assert validate_extract(TARGET, [s_bad], batch(c))[1]
+
+    prop_text = "| 物理字段 | `col_a` |"
+    s_prop = source(prop_text, line=5, mention_role="note", statement_type="skip")
+    s_prop["source_kind"] = "FIELD_SOURCE"
+    s_prop["table_header"] = "| 项目 | 口径 |"
+    s_prop["source_titles"] = ["特殊样本"]
+    s_prop["mentions"][0].update(
+        triage_category="SKIP_DISTILL",
+        normalized_term="特殊样本",
+        business_domain="交易域",
+        applicable_scope="特殊样本",
+        effective_from=None,
+    )
+    c_prop = {
+        "id": "r1",
+        "source_id": s_prop["id"],
+        "quote": prop_text,
+        "rule": {
+            "target": "特殊样本",
+            "business_domain": "交易域",
+            "applicable_scope": "特殊样本",
+            "statement_type": "skip",
+            "assertion": prop_text,
+        },
+    }
+    rules_ok, pending_ok = validate_extract("特殊样本", [s_prop], batch(c_prop))
+    assert not pending_ok and len(rules_ok[s_prop["id"]]) == 1
+    s_uncorroborated = dict(s_prop, source_titles=[])
+    assert validate_extract("特殊样本", [s_uncorroborated], batch(c_prop))[1]
+
+    for ref_text in ("见[结构](a.md)", "| 特殊样本 | 使用[结构](../detail.md)中的占比规则 |"):
+        s_ref = source(ref_text, line=8, mention_role="context", statement_type="reference")
+        s_ref["source_titles"] = ["特殊样本"]
+        s_ref["mentions"][0].update(
+            triage_category="SCENARIO_CONTEXT",
+            normalized_term="特殊样本",
+            business_domain="交易域",
+            applicable_scope="特殊样本",
+            effective_from=None,
+        )
+        c_ref = {
+            "id": "r1",
+            "source_id": s_ref["id"],
+            "quote": ref_text,
+            "rule": {
+                "target": "特殊样本",
+                "business_domain": "交易域",
+                "applicable_scope": "特殊样本",
+                "statement_type": "reference",
+                "assertion": ref_text,
+            },
+        }
+        ref_rules, ref_pending = validate_extract("特殊样本", [s_ref], batch(c_ref))
+        assert not ref_pending and len(ref_rules[s_ref["id"]]) == 1
+        assert validate_extract("特殊样本", [dict(s_ref, source_titles=[])], batch(c_ref))[1]
+
+    import json
+    from types import SimpleNamespace
+
+    from semantica_agent.modules.distillation import semantic_batches
+    from semantica_agent.request_budget import ModelBudget
+
+    models = [
+        SimpleNamespace(model="g", window=ModelBudget(window=32768, output=1024, margin=512)),
+        SimpleNamespace(model="v", window=ModelBudget(window=32768, output=1024, margin=512)),
+    ]
+    probe = dict(s_prop, sentinel_internal_field="never_leak")
+    packed = semantic_batches._batch("特殊样本", [probe], models, 12_000)
+    for req in (packed.generate, packed.verify):
+        wire_src = json.loads(json.loads(req)["messages"][1]["content"])["sources"][0]
+        assert set(wire_src.keys()) == {"id", "anchor", "text", "mentions"}
+
+
+@pytest.mark.parametrize("obj", [TARGET, "汇总方式", "col_a"])
+def test_two_column_aggregate_uses_target_in_both_passes(obj):
+    s, answer = formula_batch("| 汇总方式 | `SUM(col_a)` |", formula="SUM(col_a)", object=obj)
+    rule = Rule(**answer["formulas_and_grains"][0]["rule"])
+    assert bool(validate_extract(TARGET, [s], answer)[1]) == (obj != TARGET)
+    assert (stage2_agreement_key(s, rule) is None) == (obj != TARGET)
+
+
+def test_two_distinct_aggregate_cells_cannot_ground_one_formula():
+    s, answer = formula_batch("| SUM(col_b) | SUM(col_a) |", formula="SUM(col_a)")
+    assert validate_extract(TARGET, [s], answer)[1]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_assignment_and_expression_have_one_verified_formula(reverse):
+    from semantica_agent.modules.distillation.semantic_batches import Batch
+    from semantica_agent.modules.distillation.semantic_pipeline import _extract
+
+    expression = "SUM(col_a)"
+    text = f"{TARGET} = {expression}"
+    s, full = formula_batch(text)
+    _, rhs = formula_batch(text, formula=expression)
+    verified, issues = _extract(
+        Batch([s], b"map", b"verify"),
+        TARGET,
+        lambda stage, request: full if (stage == "map") == reverse else rhs,
+    )
+    assert not issues
+    (rule,) = verified[s["id"]]
+    assert rule.formula == text and rule.assertion == text
+
+
+@pytest.mark.parametrize(
+    "surface",
+    [
+        "其他 = SUM(col_a)",
+        f"{TARGET} =",
+        f"{TARGET} = prefix + SUM(col_a)",
+        f"{TARGET} = SUM(col_a) + suffix",
+        f"{TARGET} = SUM(col_a);",
+        f"{TARGET} = SUM(col_a) -- end",
+        f"{TARGET} = SUM(col_a)\nFROM tbl_a",
+        f"{TARGET} = SUM(col_a), col_b",
+    ],
+)
+def test_assignment_is_never_truncated(surface):
+    for formula in (surface, "SUM(col_a)", f"{TARGET} = SUM(col_a)"):
+        s, answer = formula_batch(surface, formula=formula)
+        assert validate_extract(TARGET, [s], answer)[1]
+
+
 def test_implicit_definition_subject_accepts_target_and_rejects_invented_label():
     from semantica_agent.modules.distillation.evidence_identity import parse_statement
-    from semantica_agent.modules.distillation.semantic_extract import canonical_rule_for_agreement
 
     text = "- 类型: `sum`\n- 聚合: `SUM(...)`"
     s = source(text, line=183, mention_role="primary_def", statement_type="definition")
@@ -1632,30 +2014,102 @@ def test_table_formula_and_scope_qualifiers_preserve_strict_boundaries():
     assert s_a["id"] in pending_split
 
     row_b = "| 看合计利润、明细汇总 | 使用本指标，产品范围为 `A` 和 `B` |"
-    s_b = source(row_b, line=40, mention_role="primary_def", statement_type="filter")
+    s_b = source(row_b, line=40, mention_role="primary_def", statement_type="definition")
     s_b["mentions"][0].update(normalized_term="合计利润", applicable_scope="订单体系")
     c_b = claim(
         s_b,
         "r2",
         target="合计利润",
-        statement_type="filter",
+        statement_type="definition",
         object="看合计利润、明细汇总",
         applicable_scope="订单体系",
         formula=None,
         conditions=["使用本指标，产品范围为 `A` 和 `B`"],
         exceptions=[],
     )
-    rules_b, pending_b = validate_extract(
-        "合计利润", [s_b], batch(c_b) | dict(core_definitions=[], filters_and_exclusions=[c_b])
-    )
+    rules_b, pending_b = validate_extract("合计利润", [s_b], batch(c_b))
     assert not pending_b
     assert len(rules_b[s_b["id"]]) == 1
+
+
+@pytest.mark.parametrize("tag", ["(值仅示例)", "（值仅示例）"])
+def test_example_metadata_does_not_hide_real_table_condition(tag):
+    for tail in ("", "，仅工作日"):
+        text = f"| 时间筛选{tag}{tail} | `col_a = 1` |"
+        s = source(text, statement_type="filter")
+        x = claim(
+            s, statement_type="filter", object="col_a", conditions=["`col_a = 1`"], exceptions=[]
+        )
+        answer = batch(x) | dict(core_definitions=[], filters_and_exclusions=[x])
+        if tail:
+            assert validate_extract(TARGET, [s], answer)[1]
+            x["rule"]["conditions"].insert(0, "仅工作日")
+        rules, pending = validate_extract(TARGET, [s], answer)
+        assert not pending
+        canonical = canonical_rule_for_agreement(s, rules[s["id"]][0])
+        assert canonical.assertion == x["quote"] == text
+        assert canonical.conditions == x["rule"]["conditions"]
+
+
+@pytest.mark.parametrize(
+    "text,obj",
+    [
+        ("- 依赖字段: `col_a`\n- 时间过滤：继承外层 WHERE 的时间范围条件", TARGET),
+    ],
+)
+def test_descriptive_metadata_keeps_raw_evidence(text, obj):
+    s = source(text, normalized_term=TARGET, statement_type="definition")
+    x = claim(s, object=obj, exceptions=[])
+    rules, pending = validate_extract(TARGET, [s], batch(x))
+    assert not pending
+    rule = canonical_rule_for_agreement(s, rules[s["id"]][0])
+    assert rule.assertion == text and not rule.conditions and not rule.exceptions
+
+
+@pytest.mark.parametrize(
+    "restriction",
+    [
+        "仅计入某主体的某金额",
+        "不计入某主体的某金额",
+        "通过才计入某主体的某金额",
+        "若通过计入某主体的某金额",
+        "审核通过后计入金额",
+        "退款成功时计入金额",
+        "退款计入订单金额。",
+        "计入已支付且已发货的订单",
+        "退款经业务规则调整后计入订单的金额",
+        "计入支付且审核通过的订单",
+        "计入状态为A的订单",
+        "计入工作日的订单",
+        "计入周末的订单金额",
+        "计入上月的销售收入",
+        "计入2025年的营业收入",
+        "col_a > 0 计入某主体的某金额",
+        "时间过滤：仅在满足某条件时使用",
+        "时间过滤：不包含某范围",
+        "时间过滤：继承外层 WHERE 的时间范围条件且仅工作日",
+        "依赖字段: `col_a`，不含甲类",
+        "时间筛选(值仅示例)，自2026年起生效",
+    ],
+)
+def test_operational_metadata_still_requires_qualifiers(restriction):
+    s = source(f"| 属性 | {restriction} |", statement_type="definition", normalized_term=TARGET)
+    x = claim(s, object="属性", exceptions=[])
+    assert validate_extract(TARGET, [s], batch(x))[1]
+    x["rule"]["exceptions" if "不" in restriction else "conditions"] = [restriction]
+    assert not validate_extract(TARGET, [s], batch(x))[1]
+    if restriction.startswith("计入"):
+        s_prose = source(restriction, statement_type="definition", normalized_term=TARGET)
+        x_prose = claim(s_prose, object=TARGET, exceptions=[])
+        assert validate_extract(TARGET, [s_prose], batch(x_prose))[1]
 
 
 def test_stage2_map_system_contains_narrative_and_table_rules():
     from semantica_agent.modules.distillation.semantic_extract import MAP_SYSTEM
 
-    assert '"statement_type":"skip"' in MAP_SYSTEM
+    for kind in ("skip", "reference", "process", "scenario"):
+        assert f'"statement_type":"{kind}"' in MAP_SYSTEM
+        assert f'"id":"claim-{kind}","source_id":"source-{kind}","quote":' in MAP_SYSTEM
     assert "绝不按 + 拆分" in MAP_SYSTEM
     assert "不得把单个单元格作为 assertion" in MAP_SYSTEM
 

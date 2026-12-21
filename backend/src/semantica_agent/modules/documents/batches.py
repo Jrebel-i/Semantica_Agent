@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass
 from typing import Any
@@ -25,7 +26,13 @@ from .migrator import (
 )
 from .parser import _MD_TABLE_SEP_RE
 from .review import EXAMPLES, GUIDANCE, direct_anchor, feedback, template_guidance
-from .statements import statement_key
+from .statements import (
+    exploratory_filter_table_row,
+    extract_observed_distribution_tokens,
+    observed_distribution_tables,
+    statement_key,
+    table_header_for_row,
+)
 
 Record = dict[str, Any]
 PLAN_VERSION = "physical-v1"
@@ -362,7 +369,49 @@ def _exceptions(text):
     return signals
 
 
-def _window_claims(window, codes):
+_DISTRIBUTION_HEADING = re.compile(r"##\s*筛选值分布\(多值组合\s*=\s*口径不固定,编排器需验证\)\s*")
+
+
+def _ignored_boundary_lines(piece: Piece) -> set[int]:
+    ignored = set()
+    first = piece.lines[0]["line_no"]
+    for table in observed_distribution_tables(piece.lines):
+        span = "\n".join(
+            row["text"]
+            for row in piece.lines[table["start_line"] - first : table["end_line"] - first + 1]
+        )
+        if not extract_observed_distribution_tokens(span)[0]:
+            continue
+        ignored.update(range(table["start_line"], table["end_line"] + 1))
+        index = table["start_line"] - first - 1
+        while index >= 0 and not piece.lines[index]["text"].strip():
+            index -= 1
+        if index >= 0:
+            row = piece.lines[index]
+            if _DISTRIBUTION_HEADING.fullmatch(unicodedata.normalize("NFKC", row["text"])):
+                ignored.add(row["line_no"])
+    return ignored
+
+
+def _boundary_text(piece: Piece, ignored: set[int], *, tail: bool) -> list[str]:
+    rows = reversed(piece.lines) if tail else iter(piece.lines)
+    texts = []
+    for row in rows:
+        text = row["text"].strip()
+        if not text or row["line_no"] in ignored:
+            continue
+        if "|" in text and _EXCEPTION.search(text):
+            local_line = row["line_no"] - piece.lines[0]["line_no"] + 1
+            header = table_header_for_row(piece.lines, local_line)
+            if exploratory_filter_table_row(row["text"], header) is not None:
+                continue
+        texts.append(text)
+        if len(texts) == 2:
+            break
+    return texts[::-1] if tail else texts
+
+
+def _window_claims(window, codes, ignored):
     piece, generated, verified = window
     claims: dict[str, set[str]] = {}
     confirmed: dict[str, set[str]] = {}
@@ -396,7 +445,8 @@ def _window_claims(window, codes):
             start, end = anchor.get("start_line"), anchor.get("end_line")
             if type(start) is int and type(end) is int and first <= start <= end:
                 for row in piece.lines[start - first : end - first + 1]:
-                    claims[term].update(_exceptions(row["text"]))
+                    if row["line_no"] not in ignored:
+                        claims[term].update(_exceptions(row["text"]))
                     if field == "verified_mentions":
                         covered_lines.add(row["line_no"])
     return claims, confirmed, covered_lines
@@ -410,8 +460,10 @@ def _boundary_issues(
     previous, current = left[0], right[0]
     if right[2].get("boundary_status") != "ok":
         codes["BOUNDARY_UNCONFIRMED"] = "核验未确认相邻分片的条件、重复和遗漏"
-    tail = [r["text"].strip() for r in previous.lines if r["text"].strip()][-2:]
-    head = [r["text"].strip() for r in current.lines if r["text"].strip()][:2]
+    ignored_left = _ignored_boundary_lines(previous)
+    ignored_right = _ignored_boundary_lines(current)
+    tail = _boundary_text(previous, ignored_left, tail=True)
+    head = _boundary_text(current, ignored_right, tail=False)
     if (
         any(_EXCEPTION.search(line) for line in tail + head)
         or (tail and head and _EXCEPTION.search(tail[-1] + head[0]))
@@ -419,15 +471,20 @@ def _boundary_issues(
     ):
         codes["CROSS_BATCH_EXCEPTION"] = "需结合相邻分片核对否定、公式或例外"
 
-    before, checked_left, covered_left = _window_claims(left, codes)
-    after, checked_right, covered_right = _window_claims(right, codes)
+    before, checked_left, covered_left = _window_claims(left, codes, ignored_left)
+    after, checked_right, covered_right = _window_claims(right, codes, ignored_right)
+    windows = (
+        (previous, ignored_left, covered_left, before),
+        (current, ignored_right, covered_right, after),
+    )
     if "BOUNDARY_UNCONFIRMED" in codes and (
         any(before.values())
         or any(after.values())
         or any(
             _EXCEPTION.search(row.get("text", ""))
-            for piece in (previous, current)
+            for piece, ignored, _, _ in windows
             for row in (*piece.lines, *piece.context)
+            if row.get("line_no") not in ignored
         )
     ):
         codes["CROSS_BATCH_EXCEPTION"] = "相邻分片的陈述含否定或例外，需复核"
@@ -435,8 +492,10 @@ def _boundary_issues(
     # statements in the neighboring window even without sharing an extracted term.
     all_confirmed_left = set().union(*checked_left.values()) if checked_left else set()
     all_confirmed_right = set().union(*checked_right.values()) if checked_right else set()
-    for piece, covered in ((previous, covered_left), (current, covered_right)):
+    for piece, ignored, covered, _ in windows:
         for row in piece.lines:
+            if row["line_no"] in ignored:
+                continue
             signals = _exceptions(row["text"])
             if not signals:
                 continue
@@ -451,8 +510,10 @@ def _boundary_issues(
     shared = before.keys() & after.keys()
     # A governing exception can be on a separate line outside both mention anchors.
     if shared:
-        for piece, claims in ((previous, before), (current, after)):
+        for piece, ignored, _, claims in windows:
             for row in piece.lines:
+                if row["line_no"] in ignored:
+                    continue
                 if signals := _exceptions(row["text"]):
                     text = row["text"].casefold()
                     for term in shared:
@@ -506,6 +567,28 @@ def _blank_gap(lines: list[Record]) -> bool:
         and not row["text"].strip(" \t\r")
         for row in lines
     )
+
+
+def _covers_candidates(piece: Piece, candidates, mentions: Counter) -> bool:
+    identities = {key[:3] for key in mentions}
+    spans = {(int(start), int(end)) for start, end, _ in identities}
+    first = piece.lines[0]["line_no"]
+    for start, end, term in candidates:
+        if start == end:
+            if (str(start), str(end), term) not in identities:
+                return False
+            continue
+        required = {
+            row["line_no"]
+            for row in piece.lines[start - first : end - first + 1]
+            if row["text"].strip() and not _MD_TABLE_SEP_RE.fullmatch(row["text"])
+        }
+        for left, right in spans:
+            if start <= left <= right <= end:
+                required.difference_update(range(left, right + 1))
+        if required:
+            return False
+    return True
 
 
 def combine(
@@ -591,7 +674,7 @@ def combine(
                         item.get("term" if key == "candidates" else "normalized_term") or ""
                     ).strip()
                     if key == "candidates":
-                        candidates.add((str(start), str(end), term))
+                        candidates.add((start, end, term))
                     summary = item.get("summary" if key == "candidates" else "summary_claim")
                     identity = statement_key(
                         dict(item, normalized_term=term, summary_claim=str(summary))
@@ -606,7 +689,7 @@ def combine(
         if (
             len(coverage) != 2
             or coverage[0] != coverage[1]
-            or (len(results) > 1 and not candidates.issubset(k[:3] for k in coverage[0]))
+            or (len(results) > 1 and not _covers_candidates(piece, candidates, coverage[0]))
         ):
             codes["MENTION_COVERAGE_MISMATCH"] = "生成与核验的提及覆盖不一致"
         if codes:
@@ -758,6 +841,20 @@ def migration_plan(
 ):
     args = (lines, sections, parser, content_hash, endpoint, frozen, renew_verifier)
     if frozen:
+        try:
+            wave3 = _migration_plan(
+                settings,
+                names,
+                source,
+                *args,
+                historical_profile=False,
+                guidance_policy="wave3",
+            )
+        except DualModelCallError:
+            pass
+        else:
+            if wave3[1][2] == frozen:
+                return wave3
         # Only reuse pre-contract or immediately preceding HEAD plans on an exact digest match.
         for legacy_mode in (None, True, "prior"):
             try:
@@ -789,12 +886,29 @@ def _migration_plan(
     renew_verifier,
     *,
     historical_profile=False,
+    guidance_policy="current",
 ):
     """Prefer deployment-specific migration limits, preserving exact old receipts."""
     source = source.copy()
     facts = source.pop("reference_checks", [])
     notes = source.pop("review_notices", [])
     linked = source.pop("linked_excerpts", [])
+    wave3_replay = source.pop("_wave3_replay", None)
+    if guidance_policy == "wave3" or historical_profile:
+        if wave3_replay is not None:
+            facts = wave3_replay["reference_checks"]
+            notes = wave3_replay["review_notices"]
+            linked = wave3_replay["linked_excerpts"]
+        else:
+            facts = [
+                {key: value for key, value in fact.items() if key != "extension_lines"}
+                for fact in facts
+            ]
+            notes = [
+                note
+                for note in notes
+                if not (note.get("code") == "NAVIGATION_PREVIEW" and "extension_lines" in note)
+            ]
     baseline = settings.platform_model_budgets
     overrides = settings.zone_a_model_budgets
     args = (source, lines, sections, parser, content_hash, endpoint)
@@ -807,7 +921,7 @@ def _migration_plan(
         max_batch_bytes=settings.zone_a_max_batch_bytes,
         disable_thinking_models=settings.zone_a_disable_thinking_models,
     )
-    hints = template_guidance(lines, historical=historical_profile)
+    hints = template_guidance(lines, historical=historical_profile, policy=guidance_policy)
     legacy_mode = source.get("legacy_classify")
     if legacy_mode is True:
         examples = review.LEGACY_EXAMPLES

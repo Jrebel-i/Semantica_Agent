@@ -74,6 +74,10 @@ def _pending(engine, settings, run, user_id, pending):
                 source["table_header"] = mention["_table_header"]
             if mention.get("_section_title"):
                 source["section_title"] = mention["_section_title"]
+            if mention.get("_next_line") is not None:
+                source["next_line"] = mention["_next_line"]
+            if mention.get("_source_titles"):
+                source["source_titles"] = mention["_source_titles"]
             if mention.get("triage_category") == "SKIP_DISTILL" and not mention.get(
                 "statement_type"
             ):

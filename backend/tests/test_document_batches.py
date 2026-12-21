@@ -118,7 +118,7 @@ def test_large_table_resumes_only_failed_verification_and_locates_each_source(kb
     from semantica_agent.request_budget import ModelBudget
 
     client, settings = kb
-    settings.platform_model_budgets["qwen-max"] = ModelBudget(window=5500, output=1024, margin=512)
+    settings.platform_model_budgets["qwen-max"] = ModelBudget(window=8000, output=1024, margin=512)
     gateway = client.app.state.zone_a_migration_client = Batches()
     gateway.fail_verify = True
     text = (
@@ -199,7 +199,7 @@ def test_document_gate_never_publishes_partial_results(kb, case, code):
 
     client, settings = kb
     baseline = confirm(client, settings, stage(client))
-    settings.platform_model_budgets["qwen-max"] = ModelBudget(window=5500, output=1024, margin=512)
+    settings.platform_model_budgets["qwen-max"] = ModelBudget(window=7000, output=1024, margin=512)
 
     class BadBatch(Batches):
         def verify_structured_candidates(self, **kwargs):
@@ -265,7 +265,7 @@ def test_page_and_paragraph_offsets_survive_historical_import(kb, kind):
     from semantica_agent.request_budget import ModelBudget
 
     client, settings = kb
-    settings.platform_model_budgets["qwen-max"] = ModelBudget(window=5500, output=1024, margin=512)
+    settings.platform_model_budgets["qwen-max"] = ModelBudget(window=7000, output=1024, margin=512)
     client.app.state.zone_a_migration_client = Batches()
     text = "净结算金额以清分账单为准。" * 100
     if kind == "pdf":
@@ -292,7 +292,7 @@ def test_oversize_generation_never_sent_to_verifier(kb):
     from semantica_agent.request_budget import ModelBudget
 
     client, settings = kb
-    settings.platform_model_budgets["qwen-max"] = ModelBudget(window=5500, output=1024, margin=512)
+    settings.platform_model_budgets["qwen-max"] = ModelBudget(window=7000, output=1024, margin=512)
 
     class Large(Batches):
         def generate_structured_candidates(self, **kwargs):
@@ -303,7 +303,7 @@ def test_oversize_generation_never_sent_to_verifier(kb):
     gateway = client.app.state.zone_a_migration_client = Large()
     task = stage(client)
     assert task["error_code"] == "MODEL_WINDOW_EXCEEDED" and task["failure_stage"] == "verify"
-    assert not gateway.verify_calls
+    assert gateway.generate_calls and not gateway.verify_calls
 
 
 def test_truncated_generation_does_not_become_a_reusable_success(kb):
@@ -427,7 +427,7 @@ def test_boundary_compares_both_sources_and_claims(kb, case, code):
     from semantica_agent.request_budget import ModelBudget
 
     client, settings = kb
-    settings.platform_model_budgets["qwen-max"] = ModelBudget(window=5500, output=1024, margin=512)
+    settings.platform_model_budgets["qwen-max"] = ModelBudget(window=7000, output=1024, margin=512)
 
     class Boundary(Batches):
         def generate_structured_candidates(self, **kwargs):
@@ -1532,7 +1532,7 @@ def test_disjoint_review_ranges_must_account_for_each_source_line(kb, case):
     from semantica_agent.request_budget import ModelBudget
 
     client, settings = kb
-    settings.platform_model_budgets["qwen-max"] = ModelBudget(window=5500, output=1024, margin=512)
+    settings.platform_model_budgets["qwen-max"] = ModelBudget(window=7000, output=1024, margin=512)
 
     class Ranges(Batches):
         def verify_structured_candidates(self, **kwargs):
@@ -2068,6 +2068,579 @@ def test_navigation_preview_blocks_structured_and_normative_narrative_routes():
         }
         notices.guard(verification, [{"code": "NAVIGATION_PREVIEW", "start_line": 2}])
         assert {row["code"] for row in verification["verification_diffs"]} == {expected}
+
+
+@pytest.mark.parametrize(
+    "spans,passes",
+    [
+        ([(2, 2), (3, 3), (6, 6)], True),
+        ([(2, 6)], True),
+        ([(2, 3), (3, 6)], True),
+        ([(2, 2), (6, 6)], False),
+        ([(1, 3), (6, 6)], False),
+        ([(2, 3), (6, 7)], False),
+        ([(1, 7)], False),
+        ([(1, 1)], False),
+        ([], False),
+    ],
+)
+def test_multiline_candidate_requires_contained_mention_coverage(spans, passes):
+    from semantica_agent.modules.documents.batches import combine
+
+    left = window(1, ["intro"], "intro", "intro")
+    right = window(
+        2, ["intro", "alpha", "| a | b |", "|---|---|", "   ", "beta", "end"], "group_a", "claim"
+    )
+    _, generated, verified = right
+    generated["candidates"][0].update(start_line=3, end_line=7)
+    generated["mentions"] = [
+        dict(
+            generated["mentions"][0],
+            normalized_term=f"metric_{start}",
+            start_line=start + 1,
+            end_line=end + 1,
+        )
+        for start, end in spans
+    ]
+    verified["verified_mentions"] = generated["mentions"].copy()
+    issues = combine([left, right])[1]["verification_diffs"]
+    if passes:
+        assert not issues
+    else:
+        assert "MENTION_COVERAGE_MISMATCH" in {issue["code"] for issue in issues}
+
+
+@pytest.mark.parametrize("change", ["term", "summary", "count"])
+def test_exact_mention_identity_remains_required(change):
+    from semantica_agent.modules.documents.batches import combine
+
+    left = window(1, ["alpha"], "alpha", "alpha")
+    right = window(2, ["beta", "gamma"], "beta", "beta")
+    _, generated, verified = right
+    if change == "term":
+        generated["candidates"][0]["term"] = "other"
+    else:
+        generated["candidates"][0]["end_line"] = 3
+        generated["mentions"][0]["end_line"] = 3
+        mention = generated["mentions"][0]
+        verified["verified_mentions"] = (
+            [dict(mention, summary_claim="other")] if change == "summary" else [mention, mention]
+        )
+    assert "MENTION_COVERAGE_MISMATCH" in {
+        d["code"] for d in combine([left, right])[1]["verification_diffs"]
+    }
+
+
+_DISTRIBUTION = ["| 筛选值 | 频次 |", "|---|---|", "| col_g NOT IN (1) | 3 |"]
+_DIST_HEADING = "## 筛选值分布（多值组合 = 口径不固定，编排器需验证）"
+
+
+@pytest.mark.parametrize(
+    "heading", [_DIST_HEADING, "##筛选值分布(多值组合=口径不固定,编排器需验证)"]
+)
+def test_observed_boundary_ignores_raw_text_only(heading):
+    from semantica_agent.modules.documents.batches import combine
+
+    left = window(1, ["col_g"], "col_g", "alpha")
+    right = window(2, [heading, "", *_DISTRIBUTION], "col_g", "beta", 4)
+    assert not combine([left, right])[2]
+    right[2]["boundary_status"] = "warning"
+    assert [d["code"] for d in combine([left, right])[1]["verification_diffs"]] == [
+        "BOUNDARY_UNCONFIRMED"
+    ]
+    right[2]["boundary_status"] = "ok"
+    right[1]["candidates"][0]["summary"] = "col_g NOT IN (1)"
+    assert {d["code"] for d in combine([left, right])[1]["verification_diffs"]} == {
+        "CROSS_BATCH_EXCEPTION"
+    }
+
+
+@pytest.mark.parametrize(
+    "rule", ["WHERE col_g NOT IN (1)", "所有规则不得排除 group_a", "但需核实", "## 例外"]
+)
+def test_observed_boundary_still_checks_adjacent_rules(rule):
+    from semantica_agent.modules.documents.batches import combine
+
+    left = window(1, ["alpha"], "alpha", "alpha")
+    right = window(2, [_DIST_HEADING, *_DISTRIBUTION, "", rule], "beta", "beta", 5)
+    assert {d["code"] for d in combine([left, right])[1]["verification_diffs"]} == {
+        "CROSS_BATCH_EXCEPTION"
+    }
+
+
+def test_exploratory_filter_exemption_is_limited_to_raw_seam():
+    from semantica_agent.modules.documents.batches import combine
+
+    left = window(1, ["intro"], "alpha", "alpha")
+    rows = ["| 条件 | 说明 |", "|---|---|", "| col_g NOT IN ('A') | 业务筛选(不固定) |"]
+    middle = window(2, rows, "col_g", "sample", 2)
+    right = window(5, ["beta"], "beta", "beta")
+    assert not combine([left, middle, right])[2]
+    shared = window(5, ["col_g"], "col_g", "sample")
+    assert {d["code"] for d in combine([middle, shared])[1]["verification_diffs"]} == {
+        "CROSS_BATCH_EXCEPTION"
+    }
+    unanchored = window(2, rows, "col_g", "sample")
+    assert {d["code"] for d in combine([unanchored, right])[1]["verification_diffs"]} == {
+        "CROSS_BATCH_EXCEPTION"
+    }
+    middle[0].lines[-1]["text"] = "| col_g NOT IN ('A') | 业务筛选(固定) |"
+    assert {d["code"] for d in combine([middle, right])[1]["verification_diffs"]} == {
+        "CROSS_BATCH_EXCEPTION"
+    }
+
+
+@pytest.mark.parametrize(
+    "cells,target,expected",
+    [
+        ("`SUM(col_a…`", "```sql\nSUM(col_a)\n```", {"extension_line": 2}),
+        ("SUM(col_a...", "SUM(col_a) + SUM(col_a)", {}),
+        (
+            "SUM(col_a...",
+            "| 条件 | 说明 |\n|---|---|\n"
+            "| col_a = 'V1' | 业务筛选(不固定) |\n"
+            "| col_a = 'V2' | 业务筛选(不固定) |",
+            {},
+        ),
+        ("`col_a` = 1; SUM(col_a…", "`col_a` = 1\nSUM(col_a)", {}),
+        ("abc1; 12345678…", "abc1\n123456789", {}),
+        ("x" * 257 + "; SUM(col_a…", "x" * 257 + "\nSUM(col_a)", {}),
+        (
+            "SUM(col_a... | CASE WHEN col_g…",
+            "| CASE WHEN col_g = 1 |\nSUM(col_a)",
+            {},
+        ),
+        (
+            "SUM(col_a... | col_b = 'V1'...",
+            "SUM(col_a)\n| 条件 | 说明 |\n|---|---|\n"
+            "| col_b = 'V1' AND col_g = 1 | 业务筛选(不固定) |",
+            {"extension_lines": [1, 4]},
+        ),
+        (
+            "CASE WHEN col_g IN ('G1', 'G2...",
+            "| 条件 | 说明 |\n|---|---|\n"
+            "| CASE WHEN col_g IN ('G1', 'G2') THEN 'W' ELSE 'E' END = 'E' | 业务筛选(不固定) |\n"
+            "| CASE WHEN col_g IN ('G1', 'G2') THEN 'W' ELSE 'E' END = 'W' | 业务筛选(不固定) |",
+            {"extension_lines": [3, 4]},
+        ),
+        (
+            "col_a = 'V1'; col_a = 'V2...",
+            "| 条件 | 说明 |\n|---|---|\n"
+            "| col_a = 'V1' | 业务筛选(不固定) |\n"
+            "| col_a = 'V2-A' | 业务筛选(不固定) |\n"
+            "| col_a = 'V2-B' | 业务筛选(不固定) |",
+            {"extension_lines": [3, 4, 5]},
+        ),
+        (
+            "SUM(col_a... | SUM(col_b…",
+            "SUM(col_a) + SUM(col_b)",
+            {"extension_line": 1},
+        ),
+        (
+            "col_a = 'V1'; col_a = 'V2'...",
+            "| `col_a = 'V1'` |\n| col_a = 'V2' AND col_g |",
+            {},
+        ),
+        (
+            "col_a = 'A;B'; col_g IN…",
+            "| 条件 | 说明 |\n|---|---|\n"
+            "| col_a = 'A;B' | 业务筛选(不固定) |\n"
+            "| col_g IN (1) | 业务筛选(不固定) |",
+            {"extension_lines": [3, 4]},
+        ),
+        ("col_a = 'A;B'; col_g IN…", "col_a = 'A;B'\ncol_g IN (1)", {}),
+        ('col_a = "A;B"…', 'col_a = "A;B" AND col_g', {"extension_line": 1}),
+        ("col_a = `A;B`…", "col_a = `A;B` AND col_g", {"extension_line": 1}),
+        ("SUM(col_a...", r"| SUM(col_a\|x |", {"extension_line": 1}),
+        ("SUM(col_a...", r"| SUM(col_a | next |", {}),
+        ("SUM(col_a...", "| `SUM(col_a` | next |", {}),
+        ("SUM(col_a...", "| `SUM(col_a)...` |", {}),
+        ("SUM(col_a...", "SUM(col_a…echo", {}),
+        ("SUM(col_a)", "SUM(col_a)", {}),
+        ("col_g NOT...", "\n".join(_DISTRIBUTION), {}),
+        ("col_g NOT IN (1); SUM(col_a…", "\n".join([*_DISTRIBUTION, "SUM(col_a)"]), {}),
+        ("abc; SUM(col_a…", "abc\nSUM(col_a)", {}),
+        ("col_a = 1; SUM(col_a…", "| col_a = 1... |\nSUM(col_a)", {}),
+        ("col_a = 1; SUM(col_a…", "col_a = 10\nSUM(col_a)", {}),
+        ("col_a = 1; SUM(col_a…", "col_a = 1\nSUM(col_a", {}),
+        ("SUM(col_a... | short…", "SUM(col_a)\nshorter", {}),
+        ("SUM(col_a... | SUM(col_b…", "SUM(col_a)\nSUM(col_b...", {}),
+        ("SUM(col_a... | " + "x" * 257 + "…", "SUM(col_a)\n" + "x" * 258, {}),
+    ],
+)
+def test_literal_preview_extensions(cells, target, expected):
+    from semantica_agent.modules.documents.references import _extension
+
+    assert _extension(f"| [detail](detail.md) | {cells} |", target) == expected
+
+
+@pytest.mark.parametrize("quote", ['"', "`"])
+def test_unbalanced_preview_invalidates_other_resolved_cells(quote):
+    from semantica_agent.modules.documents.references import _extension
+
+    fragment = f"col_a = 'V1'; col_a = {quote}V2"
+    assert (
+        _extension(
+            f"| [detail](detail.md) | SUM(col_a… | {fragment}... |",
+            f"SUM(col_a)\n{fragment}{quote}",
+        )
+        == {}
+    )
+    assert (
+        _extension(
+            "| [detail](detail.md) | SUM(col_a… | col_a = 'V1'; col_a = 'V2... |",
+            "SUM(col_a)\ncol_a = 'V1'\ncol_a = 'V2_NO_CLOSE",
+        )
+        == {}
+    )
+    for preview_frag, target_expr in (
+        ("col_a = 'V2...", "col_a = 'V2abc''"),
+        ("col_a = 'V2...", r"col_a = 'V2abc\'"),
+        ("col_a = 'V2...", "col_a = 'V2a' AND col_b = 'open"),
+        (r"col_a = 'abc\...", r"col_a = 'abc\'"),
+        ("col_a = 'abc'...", "col_a = 'abc''def"),
+        ("col_a = 'abc'...", "col_a = 'abc''def'"),
+        ("col_a = 'abc ...", "col_a = 'abcdef'"),
+        ("col_a = 'V2...", "'unclosed col_a = 'V2-A'"),
+        ("SUM(col_a...", r"msg = 'abc\SUM(col_a)'"),
+    ):
+        assert (
+            _extension(
+                f"| [detail](detail.md) | {preview_frag} |",
+                f"| 条件 | 说明 |\n|---|---|\n| {target_expr} | 业务筛选(不固定) |",
+            )
+            == {}
+        )
+    assert _extension("| [detail](detail.md) | aaaaaaaa... |", "aaaaaaaaaX") == {}
+
+
+def test_distribution_shaped_table_with_normative_row_still_flags_boundary():
+    from semantica_agent.modules.documents.batches import combine
+
+    left = window(1, ["alpha"], "alpha", "alpha")
+    normative_table = ["| 条件 | 频次 |", "|---|---|", "| 所有订单不得计入退款 | 3 |"]
+    right = window(2, normative_table, "beta", "beta", 2)
+    assert {d["code"] for d in combine([left, right])[1]["verification_diffs"]} == {
+        "CROSS_BATCH_EXCEPTION"
+    }
+
+
+def test_multi_piece_single_line_candidate_requires_exact_term_and_span():
+    from semantica_agent.modules.documents.batches import combine
+
+    left = window(1, ["alpha"], "alpha", "alpha")
+    right = window(2, ["beta", "gamma"], "beta", "beta")
+    right[1]["candidates"].append(
+        dict(
+            term="gamma",
+            summary="gamma",
+            section_id=right[1]["candidates"][0]["section_id"],
+            start_line=3,
+            end_line=3,
+        )
+    )
+    assert {d["code"] for d in combine([left, right])[1]["verification_diffs"]} == {
+        "MENTION_COVERAGE_MISMATCH"
+    }
+
+
+@pytest.mark.parametrize(
+    "link",
+    ["detail", "[a](a.md) [b](b.md)", "[a](https://example.org/a.md)", "[a](//example.org/a.md)"],
+)
+def test_preview_requires_one_local_link(link):
+    from semantica_agent.modules.documents.references import _extension
+
+    assert _extension(f"| {link} | SUM(col_a… |", "SUM(col_a)") == {}
+
+
+@pytest.mark.parametrize(
+    "location,expected,display",
+    [
+        ({"extension_line": 3}, {"extension_line": 3}, "3"),
+        ({"extension_lines": [3]}, {"extension_line": 3}, "3"),
+        ({"extension_lines": [2, 5]}, {"extension_lines": [2, 5]}, "2, 5"),
+    ],
+)
+def test_clean_navigation_locations(location, expected, display):
+    from semantica_agent.modules.documents import notices
+
+    row = "| [detail](detail.md) | CASE WHEN col_g... |"
+    lines = _indexed_lines(f"## 导航\n| 变体 | 表达式 |\n|---|---|\n{row}")
+    fact = dict(reason="link_exists", line=4, path="detail.md", **location)
+    notes = notices.collect(lines, [fact], [])
+    assert notes == [
+        dict(
+            code="NAVIGATION_PREVIEW",
+            start_line=4,
+            end_line=4,
+            target_path="detail.md",
+            message=(
+                f"已定位详情文档 detail.md第 {display} 行。本行仅供选择口径，不能直接用于计算。"
+            ),
+            **expected,
+        )
+    ]
+    mention = dict(
+        start_line=4,
+        end_line=4,
+        summary_claim=row,
+        triage_category="SKIP_DISTILL",
+        mention_role="note",
+        statement_type="skip",
+    )
+    verification = dict(
+        verified_mentions=[mention], verification_diffs=[], pending_verification_items=[]
+    )
+    notices.guard(verification, notes, lines)
+    assert verification["verification_diffs"] == verification["pending_verification_items"] == []
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        {},
+        {"extension_line": True},
+        {"extension_line": 0},
+        {"extension_line": "2"},
+        *(
+            {"extension_lines": value}
+            for value in ([], [0], [-1], [True], [2, 2], [3, 1], [1, "2"], (1, 2), None)
+        ),
+    ],
+)
+def test_truncated_navigation_requires_valid_locations(location):
+    from semantica_agent.modules.documents import notices
+
+    lines = _indexed_lines("## 导航\n| [detail](detail.md) | SUM(col_a… |")
+    fact = dict(reason="link_exists", line=2, path="detail.md", **location)
+    assert notices.collect(lines, [fact], []) == []
+
+
+def test_wave3_frozen_plan_replays_bit_exact_through_migration_plan():
+    from types import SimpleNamespace
+
+    from semantica_agent.modules.documents import batches, notices
+    from semantica_agent.request_budget import ModelBudget
+
+    budget = ModelBudget(window=65536, output=1024, margin=512)
+    settings = SimpleNamespace(
+        platform_model_budgets={"g": budget, "v": budget},
+        zone_a_model_budgets={},
+        zone_a_navigation_context=True,
+        zone_a_max_batch_bytes=None,
+        zone_a_disable_thinking_models=(),
+    )
+    l_calc = [{"line_no": 1, "section_id": "s1", "text": "先汇总再相除"}]
+    s_calc = [{"title": "口径", "start_line": 1, "level": 1}]
+    l_filter = [
+        {"line_no": 1, "section_id": "s1", "text": "| 条件 | 类型 |"},
+        {"line_no": 2, "section_id": "s1", "text": "|---|---|"},
+        {"line_no": 3, "section_id": "s1", "text": "| x = 'A' | 业务筛选(不固定) |"},
+    ]
+    s_filter = [{"title": "筛选", "start_line": 1, "level": 1}]
+    l_nav = [
+        {"line_no": 1, "section_id": "s1", "text": "## 导航"},
+        {"line_no": 2, "section_id": "s1", "text": "| 变体 | 表达式 | WHERE |"},
+        {"line_no": 3, "section_id": "s1", "text": "|---|---|---|"},
+        {
+            "line_no": 4,
+            "section_id": "s1",
+            "text": "| [detail](detail.md) | SUM(col_a... | col_b = 'V1'... |",
+        },
+    ]
+    s_nav = [{"title": "导航", "start_line": 1, "level": 1}]
+    w3_facts = [
+        {"proof": 1, "reason": "link_exists", "line": 4, "path": "detail.md", "version": "v1"}
+    ]
+    w3_notes = notices.collect(l_nav, w3_facts, [])
+    w4_facts = [
+        {
+            "proof": 1,
+            "reason": "link_exists",
+            "line": 4,
+            "path": "detail.md",
+            "version": "v1",
+            "extension_lines": [1, 4],
+        }
+    ]
+    w4_notes = notices.collect(l_nav, w4_facts, [])
+    excerpt = [
+        {
+            "line": 4,
+            "version": "v1",
+            "start_line": 1,
+            "end_line": 2,
+            "text": "## 详情\nSUM(col_a)",
+        }
+    ]
+    nav_source = {
+        "reference_checks": w4_facts,
+        "review_notices": w4_notes,
+        "linked_excerpts": [],
+        "_wave3_replay": {
+            "reference_checks": w3_facts,
+            "review_notices": w3_notes,
+            "linked_excerpts": excerpt,
+        },
+    }
+    cases = [
+        (
+            {},
+            l_calc,
+            s_calc,
+            "sha1",
+            "315a7c2ad49e38fa446a914113e6cf3ac0601c48e70f950048cb1b7c5e931b8d",
+        ),
+        (
+            {},
+            l_filter,
+            s_filter,
+            "sha2",
+            "a718f695129ce826c1d645b2dcd532a5f38dea56a3c93801681824374dc153bc",
+        ),
+        (
+            nav_source,
+            l_nav,
+            s_nav,
+            "sha3",
+            "4dbedb49fa01b7c2545a490224de343e4ab95ab9afc31d5dea81648d60ebbb1c",
+        ),
+        (
+            {},
+            [{"line_no": 1, "section_id": "s1", "text": "# 指标：特殊金额（暂）"}],
+            [{"title": "特殊金额", "start_line": 1, "level": 1}],
+            "special_tmp",
+            "6a99d5da0361e2a5174aa56550e7e3533f0d6483d92dea8a8e879fcf7118d651",
+        ),
+        (
+            {},
+            [{"line_no": 1, "section_id": "s1", "text": "# 指标：特殊处理量"}],
+            [{"title": "特殊处理量", "start_line": 1, "level": 1}],
+            "special_proc",
+            "c410b1279106b9f23a682143fd1dac632312c730e8f70072c81f47f9b577bfa1",
+        ),
+        (
+            {},
+            [
+                {"line_no": 1, "section_id": "s1", "text": "| 条件 | 类型 |"},
+                {"line_no": 2, "section_id": "s1", "text": "|---|---|"},
+                {
+                    "line_no": 3,
+                    "section_id": "s1",
+                    "text": "| CASE WHEN x IN (1,2,3,4) THEN 1 ELSE 0 END | 业务筛选(不固定) |",
+                },
+            ],
+            [{"title": "筛选", "start_line": 1, "level": 1}],
+            "root_case",
+            "722704580eab922fc6a13906344228eee05b43507f5411fa8cf37ede57f6bb6a",
+        ),
+        (
+            {},
+            [
+                {"line_no": 1, "section_id": "s1", "text": "| 条件 | 类型 |"},
+                {"line_no": 2, "section_id": "s1", "text": "|---|---|"},
+                {
+                    "line_no": 3,
+                    "section_id": "s1",
+                    "text": "| col_b = 'V1' AND col_g = 1 | 业务筛选(不固定) |",
+                },
+            ],
+            [{"title": "筛选", "start_line": 1, "level": 1}],
+            "compound_and",
+            "0d239de5f852bb2efdc1a834a815460b26a4bdd89c217a125f83f93f38f0f710",
+        ),
+        (
+            {},
+            [
+                {"line_no": 1, "section_id": "s1", "text": "| 条件 | 类型 |"},
+                {"line_no": 2, "section_id": "s1", "text": "|---|---|"},
+                {
+                    "line_no": 3,
+                    "section_id": "s1",
+                    "text": "| x = 1 # comment | 业务筛选(不固定) |",
+                },
+            ],
+            [{"title": "筛选", "start_line": 1, "level": 1}],
+            "hash_comment",
+            "20043a6ed406a6353090ad0ad586da101055dd90ff22dd221be7b7e63740ab2c",
+        ),
+        (
+            {},
+            [
+                {"line_no": 1, "section_id": "s1", "text": "| 条件 | 类型 |"},
+                {"line_no": 2, "section_id": "s1", "text": "|---|---|"},
+                {
+                    "line_no": 3,
+                    "section_id": "s1",
+                    "text": "| x = 1 FOR SHARE | 业务筛选(不固定) |",
+                },
+            ],
+            [{"title": "筛选", "start_line": 1, "level": 1}],
+            "for_share",
+            "a025a9c47b4fc534b09dbbadc3eed3ec066a319c2fb789a77ed17b63364c0218",
+        ),
+    ]
+    for src, lines, sections, sha, wave3_digest in cases:
+        _, (live_src, _, live), _ = batches.migration_plan(
+            settings, ("g", "v"), src, lines, sections, "v1", sha, "http://local", None, False
+        )
+        assert live != wave3_digest
+        _, (replayed_src, _, replayed), _ = batches.migration_plan(
+            settings,
+            ("g", "v"),
+            src,
+            lines,
+            sections,
+            "v1",
+            sha,
+            "http://local",
+            wave3_digest,
+            False,
+        )
+        assert replayed == wave3_digest
+        if sha == "sha3":
+            assert not live_src.get("linked_excerpts")
+            assert replayed_src.get("linked_excerpts") == excerpt
+        mismatch = batches.migration_plan(
+            settings,
+            ("g", "v"),
+            src,
+            lines,
+            sections,
+            "v1",
+            sha,
+            "http://local",
+            "0" * 64,
+            False,
+        )[1][2]
+        assert mismatch == live
+
+
+def test_excerpts_reuse_prefetched_bodies_without_extra_queries():
+    from semantica_agent.modules.documents import notices
+
+    class _NoQuerySession:
+        calls = 0
+
+        def scalar(self, *_args, **_kwargs):
+            self.calls += 1
+            raise AssertionError("should reuse prefetched body")
+
+    lines = _indexed_lines("规则详见[详情](detail.md)中的指标汇总")
+    facts = [dict(reason="link_exists", line=1, path="detail.md", version="v1")]
+    bodies = {"v1": "## 指标汇总\n内容行一\n内容行二"}
+    session = _NoQuerySession()
+    result = notices.excerpts(session, "proj_1", lines, facts, [], bodies=bodies)
+    assert session.calls == 0
+    assert len(result) == 1 and "内容行一" in result[0]["text"]
+
+
+def test_extension_requires_text_inputs():
+    from semantica_agent.modules.documents.references import _extension
+
+    assert _extension(None, "SUM(col_a)") == {}
+    assert _extension("| [detail](detail.md) | SUM(col_a… |", None) == {}
 
 
 def test_distribution_cells_preserve_escaped_pipes_and_match_code_delimiters():

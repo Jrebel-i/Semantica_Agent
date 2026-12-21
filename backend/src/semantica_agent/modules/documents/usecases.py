@@ -1263,14 +1263,16 @@ def list_zone_a_migration_tasks(
 
 
 def _migration_source(session, settings, doc, version, project_type, lines):
-    facts = references.checks(session, settings, doc, project_type, lines)
+    facts, wave3_facts, target_bodies = references.checks_with_wave3(
+        session, settings, doc, project_type, lines
+    )
     lineage = []
     if project_type == "warehouse":
         from ..warehouse.usecases import migration_lineage
 
         lineage = migration_lineage(session, settings, doc.project_id, facts)
     notes = notices.collect(lines, facts, lineage)
-    return dict(
+    result = dict(
         project_id=doc.project_id,
         project_type=project_type,
         doc_id=doc.doc_id,
@@ -1278,8 +1280,25 @@ def _migration_source(session, settings, doc, version, project_type, lines):
         filename=doc.filename,
         reference_checks=facts,
         review_notices=notes,
-        linked_excerpts=notices.excerpts(session, doc.project_id, lines, facts, notes),
+        linked_excerpts=notices.excerpts(
+            session, doc.project_id, lines, facts, notes, bodies=target_bodies
+        ),
     )
+    if wave3_facts is not None:
+        wave3_notes = notices.collect(lines, wave3_facts, lineage)
+        result["_wave3_replay"] = dict(
+            reference_checks=wave3_facts,
+            review_notices=wave3_notes,
+            linked_excerpts=notices.excerpts(
+                session,
+                doc.project_id,
+                lines,
+                wave3_facts,
+                wave3_notes,
+                bodies=target_bodies,
+            ),
+        )
+    return result
 
 
 def _window_replacement(session, settings, task, doc, version, project_type):

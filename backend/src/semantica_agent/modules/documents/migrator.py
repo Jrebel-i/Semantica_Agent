@@ -15,16 +15,28 @@ from typing import Any, Protocol
 from semantica_agent.request_budget import ModelBudget
 
 from . import notices
-from .review import feedback, is_clean_overview_boilerplate, is_clean_overview_tip, is_source_note
+from .review import (
+    feedback,
+    is_clean_overview_boilerplate,
+    is_clean_overview_tip,
+    is_clean_variant_boilerplate,
+    is_source_note,
+)
 from .statements import (
     _EXPLICIT_DATE,
+    _EXPLORATORY_FILTER_LABELS,
     NARRATIVE_TYPES,
     ROUTE_CONTRACT,
     STATEMENT_ROLES,
+    _corroborated_special_titles,
+    exploratory_filter_abbreviation,
     exploratory_filter_table_row,
     is_clean_field_source_row,
     is_clean_navigation_preview_row,
     is_clean_table_source_line,
+    is_metric_title_scope,
+    is_property_source_header,
+    mask_special_metric_subject,
     narrative_restricted,
     observed_distribution_for_span,
     preserves_qualifiers,
@@ -56,22 +68,69 @@ def valid_mention(item: Any) -> bool:
     )
 
 
+_EXPLORATORY_LABEL_FORMS = {
+    label: (label, label.replace("(", ",").removesuffix(")"))
+    for label in _EXPLORATORY_FILTER_LABELS
+}
+
+
+def _matches_filter_label(candidate: str, source_label: str) -> bool:
+    normalized = re.sub(r"\s+", "", unicodedata.normalize("NFKC", candidate))
+    return normalized in _EXPLORATORY_LABEL_FORMS[source_label]
+
+
+def _split_filter_claim(claim: str, source_label: str) -> tuple[str, str] | None:
+    claim = claim.strip().removesuffix("。").rstrip()
+    for match in re.finditer(r"[,，;；]|[ \t]+", claim):
+        if match.start() <= 128 and _matches_filter_label(claim[: match.start()], source_label):
+            return claim[match.end() :].strip(), claim[: match.start()]
+        if len(claim) - match.end() <= 128 and _matches_filter_label(
+            claim[match.end() :], source_label
+        ):
+            return claim[: match.start()].strip(), claim[match.end() :]
+    return None
+
+
 def _preserves_mention_qualifiers(
     original: str,
     header_text: str | None,
     mention: dict[str, Any],
     *,
     term: str | None,
+    lines: list[dict[str, Any]] | None = None,
 ) -> bool:
     summary_claim = mention.get("summary_claim")
     if not isinstance(summary_claim, str):
         return False
+    start_line = mention.get("start_line")
+    end_line = mention.get("end_line")
     single_line = (
-        mention.get("start_line") == mention.get("end_line")
+        start_line == end_line
         and mention.get("start_offset") is None
         and mention.get("end_offset") is None
     )
-    pair = exploratory_filter_table_row(original, header_text) if single_line else None
+    if not single_line:
+        contains_exploratory = False
+        if (
+            lines
+            and type(start_line) is int
+            and type(end_line) is int
+            and 1 <= start_line <= end_line <= len(lines)
+        ):
+            for ln in range(start_line, end_line + 1):
+                row_header = table_header_for_row(lines, ln)
+                if exploratory_filter_table_row(lines[ln - 1]["text"], row_header) is not None:
+                    contains_exploratory = True
+                    break
+        else:
+            for row_text in original.splitlines():
+                if exploratory_filter_table_row(row_text, header_text) is not None:
+                    contains_exploratory = True
+                    break
+        if contains_exploratory:
+            return False
+        return preserves_qualifiers(original, summary_claim, term=term)
+    pair = exploratory_filter_table_row(original, header_text)
     if pair is None:
         return preserves_qualifiers(original, summary_claim, term=term)
     predicate_cell, type_label = pair
@@ -79,44 +138,37 @@ def _preserves_mention_qualifiers(
     if not isinstance(applicable_scope, str):
         applicable_scope = ""
 
-    def normalize(value):
-        return re.sub(r"\s+", "", unicodedata.normalize("NFKC", value).strip())
-
-    normalized_label = normalize(type_label)
-    normalized_claim = normalize(summary_claim)
-    normalized_pred = normalize(predicate_cell)
-    if normalized_label in normalized_claim:
-        if not preserves_qualifiers(original, summary_claim, term=term):
+    scope = applicable_scope.strip()
+    claim = summary_claim.strip().removesuffix("。").rstrip()
+    combined = _split_filter_claim(summary_claim, type_label)
+    if combined:
+        candidate, _ = combined
+        if (
+            scope
+            and not _matches_filter_label(scope, type_label)
+            and restricted(scope, reference=True)
+        ):
             return False
-        if normalized_pred in normalized_claim:
-            return True
-        if not preserves_qualifiers(predicate_cell, summary_claim, term=term):
-            return False
-        in_match = re.fullmatch(
-            r"((?:NOT\s+)?`?[A-Za-z_][A-Za-z0-9_.]*`?\s+(?:NOT\s+)?IN\s*\()(.+)\)",
-            predicate_cell.strip(),
-            re.I,
-        )
-        if not in_match:
-            return False
-        norm_prefix = normalize(in_match.group(1))
-        norm_body = normalize(in_match.group(2))
-        ellipsis_match = re.search(
-            re.escape(norm_prefix) + r"([^()]*?)(?:\.\.\.|…)\)",
-            normalized_claim,
-            re.I,
-        )
-        if not ellipsis_match:
-            return False
-        kept_prefix = ellipsis_match.group(1)
-        return not kept_prefix or norm_body.startswith(kept_prefix)
-    if normalized_label not in normalize(applicable_scope):
+    elif _matches_filter_label(scope, type_label):
+        candidate = claim
+    elif len(scope) <= 128 and _matches_filter_label(claim, type_label):
+        candidate = scope
+    else:
         return False
-    if normalized_pred != normalize(summary_claim.strip().rstrip("。")):
+    abbreviated = (
+        exploratory_filter_abbreviation(predicate_cell)
+        if type_label == "业务筛选(不固定)"
+        else None
+    )
+    if candidate != predicate_cell and not (
+        type_label == "业务筛选(不固定)"
+        and abbreviated is not None
+        and candidate in (abbreviated, abbreviated.replace(", ...", ", …"))
+    ):
         return False
-    if not preserves_qualifiers(predicate_cell, summary_claim, term=term):
-        return False
-    return preserves_qualifiers(original, f"{summary_claim}\n{applicable_scope}", term=term)
+    return preserves_qualifiers(predicate_cell, candidate, term=term) and preserves_qualifiers(
+        original, f"{claim}\n{scope}", term=term
+    )
 
 
 class DualModelCallError(RuntimeError):
@@ -473,6 +525,19 @@ def _canonicalize_narrative_dates(item, lines):
     claim = item.get("summary_claim")
     if not isinstance(claim, str):
         return item
+    if start == end and (
+        is_clean_variant_boilerplate(
+            [lines[start - 1]],
+            claim,
+            next_line=lines[start]["text"] if start < len(lines) else None,
+        )
+        or is_property_source_header(table_header_for_row(lines, start))
+        or (
+            route[2] == "reference"
+            and ("特殊" in original or "特殊" in str(item.get("applicable_scope")))
+        )
+    ):
+        return item
     if not _EXPLICIT_DATE.search(original) and not _EXPLICIT_DATE.search(claim):
         return dict(item, effective_from=None, effective_to=None)
     return item
@@ -525,6 +590,7 @@ def audit_dual_model_outputs(
         if isinstance(s, dict) and s.get("section_id")
     }
     prov_lines = provenance_section_lines(lines)
+    corroborated_titles = _corroborated_special_titles(lines)
 
     valid_section_ids = {
         str(s.get("section_id")) for s in sections if isinstance(s, dict) and s.get("section_id")
@@ -798,14 +864,41 @@ def audit_dual_model_outputs(
                     and all(index in prov_lines for index in nonempty_in_span)
                     and summary_claim == original.strip()
                 )
-            verified_field_source = (
-                statement == "skip"
-                and start_line == end_line
+            whole_line = (
+                start_line == end_line
                 and m_raw.get("start_offset") is None
                 and m_raw.get("end_offset") is None
+            )
+            scope_valid = not scope or not restricted(scope, reference=True)
+            title_scope = (
+                whole_line
+                and not scope_valid
+                and is_metric_title_scope(scope, source_titles=corroborated_titles)
+            )
+            verified_variant_boilerplate = (
+                (statement, role, triage) == ("skip", "note", "SKIP_DISTILL")
+                and whole_line
+                and not eff_from
+                and not eff_to
+                and (scope_valid or title_scope)
+                and m_raw["summary_claim"] == original.strip()
+                and is_clean_variant_boilerplate(
+                    [lines[start_line - 1]],
+                    summary_claim,
+                    next_line=lines[start_line]["text"] if start_line < len(lines) else None,
+                )
+            )
+            verified_field_source = (
+                statement == "skip"
+                and whole_line
                 and summary_claim == original.strip()
                 and (
-                    is_clean_field_source_row(original, header_text)
+                    (
+                        is_clean_field_source_row(original, header_text)
+                        and (
+                            scope_valid or title_scope or not is_property_source_header(header_text)
+                        )
+                    )
                     or is_clean_table_source_line(original, section_titles.get(sec_id))
                 )
             )
@@ -827,40 +920,54 @@ def audit_dual_model_outputs(
                     )
                 )
             )
-            clean_skip_evidence = statement == "skip" and (
-                source_note
-                or verified_preview
+            verified_structure = (
+                verified_preview
                 or verified_provenance
                 or verified_field_source
                 or verified_overview
-                or (is_obs and summary_claim == original.strip())
+                or verified_variant_boilerplate
             )
-            narrative_invalid = not source_note and (
-                (
-                    not verified_preview
-                    and not verified_provenance
-                    and not verified_field_source
-                    and not verified_overview
-                    and not is_obs
-                    and narrative_restricted(original, statement_type=statement, _check_table=False)
-                )
-                or (
-                    not verified_preview
-                    and not verified_provenance
-                    and not verified_field_source
-                    and not verified_overview
-                    and not (is_obs and summary_claim == original.strip())
-                    and narrative_restricted(
-                        summary_claim,
-                        statement_type=statement,
-                        allowed_observation_tokens=obs_tokens,
-                        _check_table=False,
+            clean_skip_evidence = statement == "skip" and (
+                source_note or verified_structure or (is_obs and summary_claim == original.strip())
+            )
+            source_check, summary_check = original, summary_claim
+            if (
+                whole_line
+                and (statement, role, triage) == ("reference", "context", "SCENARIO_CONTEXT")
+                and corroborated_titles
+            ):
+                title = next(iter(corroborated_titles))
+                source_check = mask_special_metric_subject(original, source_title=title)
+                if source_check != original:
+                    summary_check = mask_special_metric_subject(summary_claim, source_title=title)
+            narrative_invalid = (
+                not source_note
+                and not verified_structure
+                and (
+                    (
+                        not is_obs
+                        and narrative_restricted(
+                            source_check, statement_type=statement, _check_table=False
+                        )
+                    )
+                    or (
+                        not (is_obs and summary_claim == original.strip())
+                        and narrative_restricted(
+                            summary_check,
+                            statement_type=statement,
+                            allowed_observation_tokens=obs_tokens,
+                            _check_table=False,
+                        )
                     )
                 )
             )
             if statement in ("process", "skip", "scenario", "reference") and (
                 narrative_invalid
-                or (not clean_skip_evidence and scope and restricted(scope, reference=True))
+                or (
+                    not clean_skip_evidence
+                    and not scope_valid
+                    and not (statement == "reference" and title_scope)
+                )
                 or eff_from
                 or eff_to
                 or m_raw.get("conditions")
@@ -895,6 +1002,7 @@ def audit_dual_model_outputs(
                     header_text,
                     {**m_raw, "summary_claim": summary_claim},
                     term=term_for_qualifiers,
+                    lines=lines,
                 )
                 or (
                     prior
@@ -903,6 +1011,7 @@ def audit_dual_model_outputs(
                         header_text,
                         prior,
                         term=prior_term,
+                        lines=lines,
                     )
                 )
             ):

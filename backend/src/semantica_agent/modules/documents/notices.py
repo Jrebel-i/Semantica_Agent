@@ -60,6 +60,21 @@ _REVIEW = re.compile(
 )
 
 
+def _extension_lines(target):
+    if "extension_lines" in target:
+        lines = target["extension_lines"]
+        if "extension_line" in target or not isinstance(lines, list):
+            return []
+    else:
+        lines = [target.get("extension_line")]
+    previous = 0
+    for number in lines:
+        if type(number) is not int or number <= previous:
+            return []
+        previous = number
+    return lines
+
+
 def collect(lines, facts, lineage):
     """Require a real local target, navigation heading and Markdown table row."""
     notes = []
@@ -101,19 +116,20 @@ def collect(lines, facts, lineage):
             nav = bool(_NAV.search(text))
         if nav and n in links and text.startswith("|") and len(LINK.findall(text)) == 1:
             target = links[n]
-            if ("…" in text or "..." in text) and not target.get("extension_line"):
+            numbers = _extension_lines(target)
+            if ("…" in text or "..." in text) and not numbers:
                 continue
-            loc = f"第 {target['extension_line']} 行" if target.get("extension_line") else ""
+            loc = f"第 {', '.join(map(str, numbers))} 行" if numbers else ""
             add(
                 "NAVIGATION_PREVIEW",
                 n,
                 f"已定位详情文档 {target['path']}{loc}。本行仅供选择口径，不能直接用于计算。",
             )
-            notes[-1].update(
-                end_line=n,
-                target_path=target["path"],
-                extension_line=target.get("extension_line"),
-            )
+            notes[-1].update(end_line=n, target_path=target["path"])
+            if len(numbers) > 1:
+                notes[-1]["extension_lines"] = numbers
+            else:
+                notes[-1]["extension_line"] = numbers[0] if numbers else None
     markers = [f for f in facts if f["reason"] == "parameter_marker"]
     if markers:
         add(
@@ -267,7 +283,7 @@ def _tokens(text):
     return terms
 
 
-def excerpts(session, project_id, lines, facts, notes):
+def excerpts(session, project_id, lines, facts, notes, *, bodies: dict[str, str] | None = None):
     from sqlalchemy import select
 
     from .models import ZoneADocumentVersion
@@ -286,12 +302,18 @@ def excerpts(session, project_id, lines, facts, notes):
                 anchors[row["line_no"]] = _tokens(re.sub(r"\[[^\]]*\]\([^)]*\)", "", row["text"]))
         if not anchors:
             continue
-        body = session.scalar(
-            select(ZoneADocumentVersion.normalized_text).where(
-                ZoneADocumentVersion.project_id == project_id,
-                ZoneADocumentVersion.version_id == fact["version"],
+        version_id = fact["version"]
+        if bodies is not None and version_id in bodies:
+            body = bodies[version_id]
+        else:
+            body = session.scalar(
+                select(ZoneADocumentVersion.normalized_text).where(
+                    ZoneADocumentVersion.project_id == project_id,
+                    ZoneADocumentVersion.version_id == version_id,
+                )
             )
-        )
+            if bodies is not None:
+                bodies[version_id] = body or ""
         if not body:
             continue
         rows = body.split("\n")

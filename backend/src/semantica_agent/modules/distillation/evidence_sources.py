@@ -10,13 +10,17 @@ from semantica_agent.core.errors import AppError
 from semantica_agent.modules.builds.models import Build, CurrentRelease
 from semantica_agent.modules.documents import notices, references
 from semantica_agent.modules.documents.parser import ParsedLine, scan_sensitive_content
-from semantica_agent.modules.documents.review import is_clean_overview_boilerplate
+from semantica_agent.modules.documents.review import (
+    is_clean_overview_boilerplate,
+    is_clean_variant_boilerplate,
+)
 from semantica_agent.modules.documents.snapshots import (
     _last_event,
     current_snapshot_ref,
     verified_payload,
 )
 from semantica_agent.modules.documents.statements import (
+    _corroborated_special_titles,
     is_clean_field_source_row,
     is_clean_navigation_preview_row,
     is_clean_table_source_line,
@@ -176,6 +180,7 @@ def iter_sources(engine, settings, *, user_id, frozen, target, mention_ids=None,
     data = None
     preview_lines: set[int] = set()
     prov_lines: set[int] = set()
+    corroborated_titles: list[str] = []
     for mention in sorted(
         items,
         key=lambda m: (
@@ -208,6 +213,7 @@ def iter_sources(engine, settings, *, user_id, frozen, target, mention_ids=None,
                     if isinstance(s, dict) and s.get("section_id")
                 }
                 prov_lines = provenance_section_lines(data["lines"])
+                corroborated_titles = sorted(_corroborated_special_titles(data["lines"]))
                 doc_path = (meta.get("file_path") or "").removeprefix("quick_base/")
                 folder = posixpath.dirname(doc_path) if doc_path else ""
                 link_paths: dict[str, int] = {}
@@ -265,10 +271,15 @@ def iter_sources(engine, settings, *, user_id, frozen, target, mention_ids=None,
         anchor, text = _original(mention, meta, data)
         source_kind = None
         header_text = None
+        next_line = None
         section_title = section_titles.get(anchor["section_id"])
         if anchor.get("start_offset") is None and anchor.get("end_offset") is None:
             header_text = table_header_for_row(data["lines"], anchor["start_line"])
             span_rows = data["lines"][anchor["start_line"] - 1 : anchor["end_line"]]
+            if anchor["start_line"] == anchor["end_line"] and anchor["start_line"] < len(
+                data["lines"]
+            ):
+                next_line = data["lines"][anchor["start_line"]]["text"]
             nonempty_span = [
                 line
                 for line in range(anchor["start_line"], anchor["end_line"] + 1)
@@ -287,6 +298,10 @@ def iter_sources(engine, settings, *, user_id, frozen, target, mention_ids=None,
                 source_kind = "FIELD_SOURCE"
             elif is_clean_overview_boilerplate(span_rows, text):
                 source_kind = "OVERVIEW_BOILERPLATE"
+            elif anchor["start_line"] == anchor["end_line"] and is_clean_variant_boilerplate(
+                span_rows, text, next_line=next_line
+            ):
+                source_kind = "VARIANT_BOILERPLATE"
             elif observed_distribution_for_span(
                 data["lines"], anchor["start_line"], anchor["end_line"]
             )[0]:
@@ -305,9 +320,32 @@ def iter_sources(engine, settings, *, user_id, frozen, target, mention_ids=None,
                     else None
                 ),
                 _section_title=section_title if source_kind == "FIELD_SOURCE" else None,
+                _next_line=next_line if source_kind == "VARIANT_BOILERPLATE" else None,
+                _source_titles=(
+                    corroborated_titles
+                    if source_kind in ("FIELD_SOURCE", "VARIANT_BOILERPLATE")
+                    and corroborated_titles
+                    else None
+                ),
             )
-        elif header_text and anchor["start_line"] == anchor["end_line"]:
-            mention = dict(mention, _table_header=header_text)
+        elif anchor["start_line"] == anchor["end_line"]:
+            extra: dict = {}
+            if header_text:
+                extra["_table_header"] = header_text
+            if (
+                corroborated_titles
+                and anchor.get("start_offset") is None
+                and anchor.get("end_offset") is None
+                and (
+                    mention.get("statement_type"),
+                    mention.get("mention_role"),
+                    mention.get("triage_category"),
+                )
+                == ("reference", "context", "SCENARIO_CONTEXT")
+            ):
+                extra["_source_titles"] = corroborated_titles
+            if extra:
+                mention = dict(mention, **extra)
         yield mention, anchor, text
     with Session(engine) as db:
         reauthorize(db, user_id=user_id, frozen=frozen, settings=settings)
