@@ -7,7 +7,11 @@ from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 
+from semantica_agent.modules.documents.review import is_clean_overview_boilerplate
 from semantica_agent.modules.documents.statements import (
+    is_clean_field_source_row,
+    is_clean_navigation_preview_row,
+    is_clean_table_source_line,
     is_observed_distribution_rows,
     is_verified_provenance_text,
     restricted,
@@ -90,15 +94,37 @@ def _specific(value: object) -> bool:
     return _known(value) and value.strip() != "不适用"
 
 
-def classify(mention: dict, text: str, *, source_kind=None, table_header=None) -> tuple[str, str]:
+def classify(
+    mention: dict, text: str, *, source_kind=None, table_header=None, section_title=None
+) -> tuple[str, str]:
     """Only an unambiguous S04 background/skip pair can leave the denominator."""
     if (
-        source_kind in ("NAVIGATION_PREVIEW", "PROVENANCE", "OBSERVED_DISTRIBUTION")
+        source_kind
+        in (
+            "NAVIGATION_PREVIEW",
+            "PROVENANCE",
+            "OBSERVED_DISTRIBUTION",
+            "FIELD_SOURCE",
+            "OVERVIEW_BOILERPLATE",
+        )
         and _known(text)
+        and (
+            source_kind != "NAVIGATION_PREVIEW"
+            or is_clean_navigation_preview_row(text, table_header)
+        )
         and (source_kind != "PROVENANCE" or is_verified_provenance_text(text))
         and (
             source_kind != "OBSERVED_DISTRIBUTION"
             or is_observed_distribution_rows(text, table_header)
+        )
+        and (
+            source_kind != "FIELD_SOURCE"
+            or is_clean_field_source_row(text, table_header)
+            or is_clean_table_source_line(text, section_title)
+        )
+        and (
+            source_kind != "OVERVIEW_BOILERPLATE"
+            or is_clean_overview_boilerplate([{"text": line} for line in text.splitlines()], text)
         )
         and mention.get("triage_category") == "SKIP_DISTILL"
         and mention.get("mention_role") == "note"
@@ -128,6 +154,10 @@ def classify(mention: dict, text: str, *, source_kind=None, table_header=None) -
             if source_kind == "NAVIGATION_PREVIEW"
             else "经核验的观测频次或分布样本，不生成结构化规则"
             if source_kind == "OBSERVED_DISTRIBUTION"
+            else "经核验的物理字段或来源表清单，不生成结构化规则"
+            if source_kind == "FIELD_SOURCE"
+            else "经核验的指标概览模板说明，不生成结构化规则"
+            if source_kind == "OVERVIEW_BOILERPLATE"
             else "经核验的来源与置信度元信息，不生成结构化规则"
         )
         return "EXCLUDED", reason

@@ -29,6 +29,8 @@ from .statements import statement_key
 Record = dict[str, Any]
 PLAN_VERSION = "physical-v1"
 REVIEW_PROTOCOL = "physical-scope-v1"
+PREFLIGHT_BOUNDED_VERIFY = "bounded-verify-v1"
+PREFLIGHT_VERIFY_RESERVE_CAP = 24_576
 EMPTY = {"candidates": [], "mentions": [], "pending_verification_items": []}
 
 
@@ -236,10 +238,13 @@ def plan(
         generate.check("generate", payload)
         # Leave room for candidate JSON. Check the actual serialized output again
         # immediately before verification, including JSON string escaping.
+        verify_reserve = min(generate.budget.output, verify.budget.window // 4)
+        if source.get("preflight_policy") == PREFLIGHT_BOUNDED_VERIFY:
+            verify_reserve = min(verify_reserve, PREFLIGHT_VERIFY_RESERVE_CAP)
         verify.check(
             "verify",
             dict(**payload, generated_payload=EMPTY),
-            min(generate.budget.output, verify.budget.window // 4),
+            verify_reserve,
         )
 
     headings = {s["start_line"]: s["level"] for s in sections if s["title"] != "正文"}
@@ -620,18 +625,51 @@ def plan_for_task(
     verifier = models[1].name
     verifier_only = verifier in disable_thinking_models and verifier != models[0].name
     if frozen_digest:
+        historical_source = dict(source)
+        historical_source.pop("preflight_policy", None)
         historical = [
-            source,
-            dict(source, anchor_rule=ANCHOR_RULE),
-            dict(source, anchor_rule=COMPACT_RULE),
-            dict(source, anchor_rule=VERIFY_RULE),
+            historical_source,
+            dict(historical_source, anchor_rule=ANCHOR_RULE),
+            dict(historical_source, anchor_rule=COMPACT_RULE),
+            dict(historical_source, anchor_rule=VERIFY_RULE),
+            dict(historical_source, preflight_policy=PREFLIGHT_BOUNDED_VERIFY),
+            dict(
+                historical_source,
+                anchor_rule=ANCHOR_RULE,
+                preflight_policy=PREFLIGHT_BOUNDED_VERIFY,
+            ),
+            dict(
+                historical_source,
+                anchor_rule=COMPACT_RULE,
+                preflight_policy=PREFLIGHT_BOUNDED_VERIFY,
+            ),
+            dict(
+                historical_source,
+                anchor_rule=VERIFY_RULE,
+                preflight_policy=PREFLIGHT_BOUNDED_VERIFY,
+            ),
         ]
         if verifier_only:
             historical.append(
-                dict(source, anchor_rule=VERIFY_RULE, disable_thinking_models=[verifier])
+                dict(
+                    historical_source,
+                    anchor_rule=VERIFY_RULE,
+                    disable_thinking_models=[verifier],
+                )
+            )
+            historical.append(
+                dict(
+                    historical_source,
+                    anchor_rule=VERIFY_RULE,
+                    disable_thinking_models=[verifier],
+                    preflight_policy=PREFLIGHT_BOUNDED_VERIFY,
+                )
             )
         for prior in historical:
-            previous = plan(prior, lines, sections, *models)
+            try:
+                previous = plan(prior, lines, sections, *models)
+            except DualModelCallError:
+                continue
             digest = plan_digest(prior, parser, content_hash, endpoint, models, previous)
             if digest == frozen_digest:
                 if renew_verifier and len(previous) == 1:
@@ -648,7 +686,11 @@ def plan_for_task(
                         )
                 return prior, previous, digest
     disabled = sorted({model.name for model in models}.intersection(disable_thinking_models))
-    source = dict(source, anchor_rule=SOURCE_RULE if navigation_context else VERIFY_RULE)
+    source = dict(
+        source,
+        anchor_rule=SOURCE_RULE if navigation_context else VERIFY_RULE,
+        preflight_policy=PREFLIGHT_BOUNDED_VERIFY,
+    )
     if max_batch_bytes:
         source["max_batch_bytes"] = max_batch_bytes
     if disabled:

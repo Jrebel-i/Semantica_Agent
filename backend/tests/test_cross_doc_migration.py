@@ -2011,3 +2011,296 @@ def test_preserves_qualifiers_exempts_only_exact_structured_table_subject_cell()
     assert "MISSING_QUALIFIER" in {
         d["code"] for d in audit_statements(table, [skipped], [skipped])["verification_diffs"]
     }
+
+
+def test_untruncated_navigation_preview_and_pending_filter_guards():
+    from semantica_agent.modules.documents import notices
+    from semantica_agent.modules.documents.migrator import audit_dual_model_outputs
+
+    doc_lines = [
+        {"line_no": 1, "section_id": "sec_1", "text": "# 指标：测试利润"},
+        {"line_no": 2, "section_id": "sec_2", "text": "## 变体对比（消歧用，一次读全）"},
+        {
+            "line_no": 3,
+            "section_id": "sec_2",
+            "text": "| 变体 | 指纹 | 聚合 | 表达式 | WHERE(业务) | 可拆维度 | 查询次数 |",
+        },
+        {"line_no": 4, "section_id": "sec_2", "text": "|---|---|---|---|---|---|---|"},
+        {
+            "line_no": 5,
+            "section_id": "sec_2",
+            "text": (
+                "| [variant_001](variant_001.md) | fp_12345678 | `sum` | "
+                "SUM(col_a) | — | dim_a | 4 |"
+            ),
+        },
+    ]
+    sections = [
+        {
+            "section_id": "sec_1",
+            "title": "指标：测试利润",
+            "level": 1,
+            "start_line": 1,
+            "end_line": 1,
+        },
+        {
+            "section_id": "sec_2",
+            "title": "变体对比（消歧用，一次读全）",
+            "level": 2,
+            "start_line": 2,
+            "end_line": 5,
+        },
+    ]
+    notes = [
+        {
+            "code": "NAVIGATION_PREVIEW",
+            "start_line": 5,
+            "end_line": 5,
+            "target_path": "variant_001.md",
+            "extension_line": None,
+            "message": "已定位详情文档 variant_001.md。",
+        }
+    ]
+    verbatim_row = doc_lines[4]["text"]
+    mention = {
+        "normalized_term": "测试利润",
+        "triage_category": "SKIP_DISTILL",
+        "mention_role": "note",
+        "statement_type": "skip",
+        "summary_claim": verbatim_row,
+        "section_id": "sec_2",
+        "start_line": 5,
+        "end_line": 5,
+        "business_domain": "测试域",
+        "applicable_scope": "测试范围",
+        "effective_from": None,
+        "effective_to": None,
+    }
+    verification = {
+        "status": "ok",
+        "verified_mentions": [mention],
+        "verification_diffs": [
+            {"code": "MODEL_REVIEW", "start_line": 5, "end_line": 5, "message": "预览行待核对"}
+        ],
+        "pending_verification_items": [
+            {"start_line": 5, "end_line": 5, "reason": "导航预览待查详情"}
+        ],
+    }
+    notices.guard(verification, notes, lines=doc_lines)
+    assert [d["code"] for d in verification["verification_diffs"]] == ["MODEL_REVIEW"]
+
+    audited = audit_dual_model_outputs(
+        project_id="proj_test",
+        project_type="warehouse",
+        doc_id="doc_1",
+        version_id="ver_1",
+        content_sha256="a" * 64,
+        parser_version="zone_a_parser_v2",
+        normalized_text="\n".join(row["text"] for row in doc_lines),
+        lines=doc_lines,
+        sections=sections,
+        parser_warnings=[],
+        generated_payload={
+            "candidates": [],
+            "mentions": [mention],
+            "pending_verification_items": [],
+        },
+        verification_payload=verification,
+        review_notices=notes,
+    )
+    assert audited["final_status"] == "migrating"
+    assert not audited["verification_diffs"]
+    assert not audited["pending_verification_items"]
+
+    paraphrased = dict(mention, summary_claim="variant_001 求和 col_a")
+    bad_ver = {
+        "status": "ok",
+        "verified_mentions": [paraphrased],
+        "verification_diffs": [],
+        "pending_verification_items": [],
+    }
+    notices.guard(bad_ver, notes, lines=doc_lines)
+    assert any(d["code"] == "RESTRICTED_STATEMENT" for d in bad_ver["verification_diffs"])
+
+    multi_line_pending = {
+        "status": "ok",
+        "verified_mentions": [mention],
+        "verification_diffs": [],
+        "pending_verification_items": [
+            {"start_line": 4, "end_line": 5, "reason": "跨行待核对项必须保留"}
+        ],
+    }
+    kept = audit_dual_model_outputs(
+        project_id="proj_test",
+        project_type="warehouse",
+        doc_id="doc_1",
+        version_id="ver_1",
+        content_sha256="a" * 64,
+        parser_version="zone_a_parser_v2",
+        normalized_text="\n".join(row["text"] for row in doc_lines),
+        lines=doc_lines,
+        sections=sections,
+        parser_warnings=[],
+        generated_payload={
+            "candidates": [],
+            "mentions": [mention],
+            "pending_verification_items": [],
+        },
+        verification_payload=multi_line_pending,
+        review_notices=notes,
+    )
+    assert len(kept["pending_verification_items"]) == 1
+
+    server_diff = {
+        "status": "ok",
+        "verified_mentions": [mention],
+        "verification_diffs": [
+            {
+                "code": "RESTRICTED_STATEMENT",
+                "start_line": 5,
+                "end_line": 5,
+                "message": "导航行含有限定陈述",
+            }
+        ],
+        "pending_verification_items": [],
+    }
+    kept_diff = audit_dual_model_outputs(
+        project_id="proj_test",
+        project_type="warehouse",
+        doc_id="doc_1",
+        version_id="ver_1",
+        content_sha256="a" * 64,
+        parser_version="zone_a_parser_v2",
+        normalized_text="\n".join(row["text"] for row in doc_lines),
+        lines=doc_lines,
+        sections=sections,
+        parser_warnings=[],
+        generated_payload={
+            "candidates": [],
+            "mentions": [mention],
+            "pending_verification_items": [],
+        },
+        verification_payload=server_diff,
+        review_notices=notes,
+    )
+    assert any(d["code"] == "RESTRICTED_STATEMENT" for d in kept_diff["verification_diffs"])
+
+    obs_lines = [
+        {"line_no": 1, "section_id": "sec_1", "text": "| 字段 | 值组合 | 出现次数 | 占比 |"},
+        {"line_no": 2, "section_id": "sec_1", "text": "|---|---|---|---|"},
+        {
+            "line_no": 3,
+            "section_id": "sec_1",
+            "text": "| status | status NOT IN ('A', 'B') | 12 | 50% |",
+        },
+    ]
+    obs_sections = [
+        {"section_id": "sec_1", "title": "筛选值分布", "level": 2, "start_line": 1, "end_line": 3}
+    ]
+    obs_paraphrase = {
+        "normalized_term": "筛选值分布",
+        "triage_category": "SKIP_DISTILL",
+        "mention_role": "note",
+        "statement_type": "skip",
+        "summary_claim": "观测样本",
+        "section_id": "sec_1",
+        "start_line": 3,
+        "end_line": 3,
+        "business_domain": "测试域",
+        "applicable_scope": "测试范围",
+        "effective_from": None,
+        "effective_to": None,
+    }
+    obs_audit = audit_dual_model_outputs(
+        project_id="proj_test",
+        project_type="warehouse",
+        doc_id="doc_2",
+        version_id="ver_1",
+        content_sha256="b" * 64,
+        parser_version="zone_a_parser_v2",
+        normalized_text="\n".join(row["text"] for row in obs_lines),
+        lines=obs_lines,
+        sections=obs_sections,
+        parser_warnings=[],
+        generated_payload={
+            "candidates": [],
+            "mentions": [obs_paraphrase],
+            "pending_verification_items": [],
+        },
+        verification_payload={
+            "status": "ok",
+            "verified_mentions": [obs_paraphrase],
+            "verification_diffs": [],
+            "pending_verification_items": [],
+        },
+    )
+    assert obs_audit["final_status"] == "verify_warning"
+    assert any(d["code"] == "MISSING_QUALIFIER" for d in obs_audit["verification_diffs"])
+
+
+def test_overview_boilerplate_and_table_source_line_predicates():
+    from semantica_agent.modules.documents.review import is_clean_overview_boilerplate
+    from semantica_agent.modules.documents.statements import is_clean_table_source_line
+
+    clean_block = [
+        {"text": "## 变体对比（消歧用，一次读全）"},
+        {"text": "| 变体 | 指纹 | 聚合 | 表达式 | WHERE(业务) | 可拆维度 | 查询次数 |"},
+        {"text": "|---|---|---|---|---|---|---|"},
+    ]
+    assert is_clean_overview_boilerplate(clean_block, "\n".join(row["text"] for row in clean_block))
+    tips_block = [
+        {"text": "## 消歧提示"},
+        {"text": "- 同一业务指标多个口径变体，编排器按「看板名 → 维度 → 频率 → 反问」降级消歧"},
+        {"text": "- 选定变体后读对应 `variant_NNN.md` 拿字段映射 / 过滤条件 / 聚合方式"},
+    ]
+    assert is_clean_overview_boilerplate(tips_block, "\n".join(row["text"] for row in tips_block))
+    assert not is_clean_overview_boilerplate([{"text": "## 变体对比"}], "## 变体对比")
+    assert not is_clean_overview_boilerplate(
+        [{"text": "|---|---|---|---|---|---|---|"}], "|---|---|---|---|---|---|---|"
+    )
+    assert not is_clean_overview_boilerplate([{"text": "# 指标：仅限国内"}], "# 指标：仅限国内")
+    assert not is_clean_overview_boilerplate(
+        [{"text": "| 变体 | 指纹 | 聚合 | 表达式 | WHERE(业务) | 可拆维度 |"}],
+        "| 变体 | 指纹 | 聚合 | 表达式 | WHERE(业务) | 可拆维度 |",
+    )
+    assert not is_clean_overview_boilerplate(
+        [{"text": "- 同一业务指标多个口径变体，编排器仅限管理员消歧"}],
+        "- 同一业务指标多个口径变体，编排器仅限管理员消歧",
+    )
+
+    assert is_clean_table_source_line("- `db.tbl_a`", "涉及表")
+    assert is_clean_table_source_line("- catalog.schema.tbl_a", "## 涉及表")
+    assert not is_clean_table_source_line("- `db.tbl_a`", "说明")
+    assert not is_clean_table_source_line("- `db.tbl_a` 仅用于展示", "涉及表")
+    assert not is_clean_table_source_line("- `db.*`", "涉及表")
+    assert not is_clean_table_source_line("- `tbl_a`", "涉及表")
+    assert not is_clean_table_source_line("- `a.b.c.d`", "涉及表")
+
+
+def test_preserves_qualifiers_masks_ascii_sql_literals_without_weakening_real_guards():
+    from semantica_agent.modules.documents.statements import preserves_qualifiers
+
+    assert preserves_qualifiers(
+        "| country_pair IN ('NO-CN', 'IF-XX', 'PER-XX') | 业务筛选 |",
+        "country_pair 业务筛选",
+    )
+    assert not preserves_qualifiers(
+        "| country_pair NOT IN ('NO-CN', 'IF-XX') | 业务筛选 |",
+        "country_pair IN ('NO-CN', 'IF-XX') 业务筛选",
+    )
+    assert not preserves_qualifiers(
+        "| col_a IS NOT NULL | 必填 |",
+        "col_a IS NULL 必填",
+    )
+    assert not preserves_qualifiers(
+        "| country_pair IN ('NO-CN') | 仅限国内，不含退票 |",
+        "country_pair 仅限国内",
+    )
+    assert not preserves_qualifiers(
+        "| amount >= 100 | 2026-01-01 起生效 |",
+        "amount >= 100",
+    )
+    assert not preserves_qualifiers(
+        "| status = 'OK' | only active orders except refunds |",
+        "status active orders",
+    )

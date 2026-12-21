@@ -2116,3 +2116,62 @@ def test_small_window_live_prompts_include_route_guard_without_mutating_frozen_r
                 assert "业务常见说法或同义表达映射表" in payload
                 assert ("逐字保持 normalized_term" in payload) is (phase == "verify")
             budget.check(payload.encode())
+
+
+def test_bounded_verify_policy_fits_large_doc_in_single_batch_and_replays_historical_digest():
+    from semantica_agent.modules.documents import batches, migrator
+    from semantica_agent.request_budget import ModelBudget
+
+    gen = batches.Model("gen-large", ModelBudget(window=1_000_000, output=393_216, margin=8_192))
+    ver = batches.Model("ver-large", ModelBudget(window=262_144, output=131_072, margin=8_192))
+    lines = [{"line_no": 1, "text": "# 口径变体：测试指标", "section_id": "sec_1"}]
+    for idx in range(2, 92):
+        lines.append(
+            {
+                "line_no": idx,
+                "text": f"| col_pair IN ({', '.join(f"'AA-{n:03d}'" for n in range(55))}) | 筛选 |",
+                "section_id": "sec_1",
+            }
+        )
+    sections = [{"title": "口径变体：测试指标", "start_line": 1, "level": 1}]
+    base_source = {"project_id": "p", "doc_id": "d", "version_id": "v", "title": "测试"}
+
+    legacy_source = dict(base_source, anchor_rule=migrator.VERIFY_RULE)
+    legacy_pieces = batches.plan(legacy_source, lines, sections, gen, ver)
+    legacy_digest = batches.plan_digest(
+        legacy_source, "zone_a_parser_v2", "sha", "http://llm", [gen, ver], legacy_pieces
+    )
+    assert len(legacy_pieces) > 1
+
+    new_source, new_pieces, new_digest = batches.plan_for_task(
+        base_source, lines, sections, "zone_a_parser_v2", "sha", "http://llm", [gen, ver], None
+    )
+    assert new_source["preflight_policy"] == batches.PREFLIGHT_BOUNDED_VERIFY
+    assert len(new_pieces) == 1
+    assert new_digest != legacy_digest
+
+    replayed_legacy = batches.plan_for_task(
+        base_source,
+        lines,
+        sections,
+        "zone_a_parser_v2",
+        "sha",
+        "http://llm",
+        [gen, ver],
+        legacy_digest,
+    )
+    assert replayed_legacy[2] == legacy_digest
+    assert len(replayed_legacy[1]) == len(legacy_pieces)
+
+    replayed_new = batches.plan_for_task(
+        base_source,
+        lines,
+        sections,
+        "zone_a_parser_v2",
+        "sha",
+        "http://llm",
+        [gen, ver],
+        new_digest,
+    )
+    assert replayed_new[2] == new_digest
+    assert len(replayed_new[1]) == 1

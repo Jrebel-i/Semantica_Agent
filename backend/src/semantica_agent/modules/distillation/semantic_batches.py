@@ -41,7 +41,8 @@ class Batch:
 
 def _batch(target, sources, models, limit):
     wire_sources = [
-        {k: v for k, v in s.items() if k not in ("source_kind", "table_header")} for s in sources
+        {k: v for k, v in s.items() if k not in ("source_kind", "table_header", "section_title")}
+        for s in sources
     ]
     payload = dict(target=target, sources=wire_sources)
     if len(encoded(wire_sources)) > limit:

@@ -101,8 +101,16 @@ GUIDANCE = (
 5. 未解决的冲突 (conflicts)、实质歧义、遗漏及影响结果的缺失条件逐条报告。
    待核对项包含 reason 和定位，差异包含 message 和定位。不要重复列出已满足的检查。
    确认不存在问题时才返回空列表。
-   skip/note/SKIP_DISTILL 对来源字段清单、导航预览和来源与置信度说明必须逐字复制原文行。
-   禁止改写或补充用途解释。观测分布表摘要只引用表内原始数值和日期，不追加解释词。
+   skip/note/SKIP_DISTILL 对来源字段清单、导航预览、指标概览标题、变体数量横幅、概览对比表头、
+   消歧提示、来源与置信度说明、涉及字段表行和涉及表清单行必须逐字复制原文，绝不改写或补充解释。
+   “## 涉及字段”下的干净表行和“## 涉及表”下的干净清单行必须逐字提取为 skip/note/SKIP_DISTILL，
+   避免生成侧省略与核验侧遗漏告警不一致。
+   “## 聚合方式”下的“- 类型: `sum`”和“- 聚合: `SUM(...)`”归为 definition/primary_def/DEFINITIONAL，
+   不得标为 skip/note；完整聚合表达式如 SUM(amount) 仍是 formula/formula/DEFINITIONAL。
+   statement_type=reference 只能配 SCENARIO_CONTEXT + context，
+   绝不能配 DEFINITIONAL 或 primary_def。
+   clean NAVIGATION_PREVIEW 行（含截断 WHERE 预览）与 OBSERVED_DISTRIBUTION 提示不得复制到
+   pending_verification_items 或 verification_diffs。
    process/scenario/reference/skip 的 effective_from 和 effective_to 必须为 null。
    表格按行精确锚定，每条提及只覆盖直接支撑断言的连续行，范围、生效日期和例外分别锚定所在行。
 """
@@ -267,7 +275,27 @@ def is_clean_overview_boilerplate(rows: list[Record], claim: str) -> bool:
     if claim.strip() != "\n".join(row["text"] for row in rows).strip():
         return False
     metric = re.compile(r"^# 指标：(.+)$")
-    headings = {"## 变体对比", "## 消歧规则", "## 指标概览"}
+    headings = {
+        "## 变体对比",
+        "## 变体对比（消歧用，一次读全）",
+        "## 消歧规则",
+        "## 消歧提示",
+        "## 指标概览",
+    }
+    fixed_tips = {
+        "- 同一业务指标多个口径变体，编排器按「看板名 → 维度 → 频率 → 反问」降级消歧",
+        "- 选定变体后读对应 `variant_NNN.md` 拿字段映射 / 过滤条件 / 聚合方式",
+        "- 选定变体后读对应 variant_NNN.md 拿字段映射 / 过滤条件 / 聚合方式",
+    }
+    comparison_header = (
+        "变体",
+        "指纹",
+        "聚合",
+        "表达式",
+        "WHERE(业务)",
+        "可拆维度",
+        "查询次数",
+    )
     found = False
     for row in rows:
         line = row["text"].strip()
@@ -281,6 +309,17 @@ def is_clean_overview_boilerplate(rows: list[Record], claim: str) -> bool:
             continue
         if line in headings:
             continue
+        if line in fixed_tips:
+            found = True
+            continue
+        if line.startswith("|") and line.endswith("|"):
+            cells = [cell.strip() for cell in line[1:-1].split("|")]
+            normalized_cells = [cell.replace("WHERE（业务）", "WHERE(业务)") for cell in cells]
+            if tuple(normalized_cells) == comparison_header:
+                found = True
+                continue
+            if len(cells) == 7 and all(re.fullmatch(r":?-{3,}:?", cell) for cell in cells):
+                continue
         if _OVERVIEW_BANNER.fullmatch(line) and is_source_note([row], line):
             found = True
             continue

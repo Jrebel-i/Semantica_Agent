@@ -208,3 +208,93 @@ def test_only_incompatible_assertions_sharing_a_window_and_subject_conflict():
     ):
         right = Rule(**(RULE | change))
         assert not conflicts(left, right) and not conflicts(right, left)
+
+
+def test_classify_excludes_verified_field_source_overview_and_untruncated_preview_only():
+    nav_header = "| 变体 | 指纹 | 聚合 | 表达式 | WHERE(业务) | 可拆维度 | 查询次数 |"
+    nav_row = "| [variant_001](variant_001.md) | fp_12345678 | `sum` | SUM(col_a) | — | dim_a | 4 |"
+    skip_base = {
+        "triage_category": "SKIP_DISTILL",
+        "mention_role": "note",
+        "statement_type": "skip",
+        "business_domain": "测试域",
+        "applicable_scope": "测试范围",
+        "effective_from": None,
+        "effective_to": None,
+    }
+    assert (
+        classify(
+            skip_base | {"summary_claim": nav_row},
+            nav_row,
+            source_kind="NAVIGATION_PREVIEW",
+            table_header=nav_header,
+        )[0]
+        == "EXCLUDED"
+    )
+    assert (
+        classify(
+            skip_base | {"summary_claim": "改写后的导航行"},
+            nav_row,
+            source_kind="NAVIGATION_PREVIEW",
+            table_header=nav_header,
+        )[0]
+        == "PENDING"
+    )
+
+    field_header = "| 字段 | 来源表 | 用途 |"
+    field_row = "| col_a | db.tbl_a | — |"
+    assert (
+        classify(
+            skip_base | {"summary_claim": field_row},
+            field_row,
+            source_kind="FIELD_SOURCE",
+            table_header=field_header,
+        )[0]
+        == "EXCLUDED"
+    )
+    assert (
+        classify(
+            skip_base | {"summary_claim": "- `db.tbl_a`"},
+            "- `db.tbl_a`",
+            source_kind="FIELD_SOURCE",
+            section_title="涉及表",
+        )[0]
+        == "EXCLUDED"
+    )
+    assert (
+        classify(
+            skip_base | {"summary_claim": "- `db.tbl_a` 仅限国内"},
+            "- `db.tbl_a` 仅限国内",
+            source_kind="FIELD_SOURCE",
+            section_title="涉及表",
+        )[0]
+        == "PENDING"
+    )
+
+    overview_text = (
+        "## 消歧提示\n- 同一业务指标多个口径变体，编排器按「看板名 → 维度 → 频率 → 反问」降级消歧"
+    )
+    assert (
+        classify(
+            skip_base | {"summary_claim": overview_text},
+            overview_text,
+            source_kind="OVERVIEW_BOILERPLATE",
+        )[0]
+        == "EXCLUDED"
+    )
+    assert (
+        classify(
+            skip_base | {"summary_claim": "# 指标：仅限国内"},
+            "# 指标：仅限国内",
+            source_kind="OVERVIEW_BOILERPLATE",
+        )[0]
+        == "PENDING"
+    )
+    assert (
+        classify(
+            skip_base | {"summary_claim": overview_text, "effective_from": "2026-01-01"},
+            overview_text,
+            source_kind="OVERVIEW_BOILERPLATE",
+        )[0]
+        == "PENDING"
+    )

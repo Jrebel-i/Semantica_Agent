@@ -10,13 +10,16 @@ from semantica_agent.core.errors import AppError
 from semantica_agent.modules.builds.models import Build, CurrentRelease
 from semantica_agent.modules.documents import notices, references
 from semantica_agent.modules.documents.parser import ParsedLine, scan_sensitive_content
+from semantica_agent.modules.documents.review import is_clean_overview_boilerplate
 from semantica_agent.modules.documents.snapshots import (
     _last_event,
     current_snapshot_ref,
     verified_payload,
 )
 from semantica_agent.modules.documents.statements import (
+    is_clean_field_source_row,
     is_clean_navigation_preview_row,
+    is_clean_table_source_line,
     observed_distribution_for_span,
     provenance_section_lines,
     table_header_for_row,
@@ -169,6 +172,7 @@ def iter_sources(engine, settings, *, user_id, frozen, target, mention_ids=None,
             frozen_by_path[fpath] = (fdoc_id, fmeta)
     frozen_texts: dict[str, str] = {}
     originals = {}
+    section_titles: dict[str, str] = {}
     data = None
     preview_lines: set[int] = set()
     prov_lines: set[int] = set()
@@ -198,6 +202,11 @@ def iter_sources(engine, settings, *, user_id, frozen, target, mention_ids=None,
                     db, pid, doc_id, meta["version_id"], meta["snapshot_sha256"]
                 )
                 originals = {m["mention_id"]: m for m in data["mentions"]}
+                section_titles = {
+                    s["section_id"]: s.get("title", "")
+                    for s in (data.get("sections") or [])
+                    if isinstance(s, dict) and s.get("section_id")
+                }
                 prov_lines = provenance_section_lines(data["lines"])
                 doc_path = (meta.get("file_path") or "").removeprefix("quick_base/")
                 folder = posixpath.dirname(doc_path) if doc_path else ""
@@ -245,7 +254,7 @@ def iter_sources(engine, settings, *, user_id, frozen, target, mention_ids=None,
                 preview_lines = {
                     note["start_line"]
                     for note in notices.collect(data["lines"], link_facts, [])
-                    if note.get("code") == "NAVIGATION_PREVIEW" and note.get("extension_line")
+                    if note.get("code") == "NAVIGATION_PREVIEW"
                 }
         original = originals.get(mention["mention_id"])
         if (
@@ -256,8 +265,10 @@ def iter_sources(engine, settings, *, user_id, frozen, target, mention_ids=None,
         anchor, text = _original(mention, meta, data)
         source_kind = None
         header_text = None
+        section_title = section_titles.get(anchor["section_id"])
         if anchor.get("start_offset") is None and anchor.get("end_offset") is None:
             header_text = table_header_for_row(data["lines"], anchor["start_line"])
+            span_rows = data["lines"][anchor["start_line"] - 1 : anchor["end_line"]]
             nonempty_span = [
                 line
                 for line in range(anchor["start_line"], anchor["end_line"] + 1)
@@ -269,6 +280,13 @@ def iter_sources(engine, settings, *, user_id, frozen, target, mention_ids=None,
                 source_kind = "NAVIGATION_PREVIEW"
             elif nonempty_span and all(line in prov_lines for line in nonempty_span):
                 source_kind = "PROVENANCE"
+            elif anchor["start_line"] == anchor["end_line"] and (
+                is_clean_field_source_row(text, header_text)
+                or is_clean_table_source_line(text, section_title)
+            ):
+                source_kind = "FIELD_SOURCE"
+            elif is_clean_overview_boilerplate(span_rows, text):
+                source_kind = "OVERVIEW_BOILERPLATE"
             elif observed_distribution_for_span(
                 data["lines"], anchor["start_line"], anchor["end_line"]
             )[0]:
@@ -279,9 +297,11 @@ def iter_sources(engine, settings, *, user_id, frozen, target, mention_ids=None,
                 _source_kind=source_kind,
                 _table_header=(
                     header_text
-                    if source_kind in ("NAVIGATION_PREVIEW", "OBSERVED_DISTRIBUTION")
+                    if source_kind
+                    in ("NAVIGATION_PREVIEW", "OBSERVED_DISTRIBUTION", "FIELD_SOURCE")
                     else None
                 ),
+                _section_title=section_title if source_kind == "FIELD_SOURCE" else None,
             )
         elif header_text and anchor["start_line"] == anchor["end_line"]:
             mention = dict(mention, _table_header=header_text)

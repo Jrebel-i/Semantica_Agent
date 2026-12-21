@@ -1291,6 +1291,73 @@ def test_markdown_bullet_restriction_strips_list_prefix_and_keeps_rule_strict():
     assert s["id"] in validate_extract("平台识别", [s], ans_missing)[1]
 
 
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("包含和未包含部分", False),
+        ("纳入和未纳入", False),
+        ("有和无", False),
+        ("不含税", True),
+        ("不能归属到Y", True),
+        ("未退款", True),
+        ("非测试单", True),
+        ("禁止临时方案", True),
+    ],
+)
+def test_negation_detection_masks_only_positive_contrast_pairs(text, expected):
+    from semantica_agent.modules.distillation.semantic_extract import _has_genuine_negation
+
+    assert _has_genuine_negation(text) is expected
+
+
+def test_valid_compound_subject_is_not_a_restriction_but_a_real_clause_is():
+    from semantica_agent.modules.distillation.semantic_extract import _is_positive_restriction
+
+    rule = claim(source("有效订单利润"), target="有效订单利润")["rule"]
+    from semantica_agent.modules.distillation.evidence_identity import Rule
+
+    parsed = Rule(**rule)
+    assert not _is_positive_restriction("有效订单利润", parsed)
+    assert _is_positive_restriction("有效期", parsed)
+    assert _is_positive_restriction("有效订单仅限国内", parsed)
+    assert _is_positive_restriction("有效订单利润需满足条件", parsed)
+
+
+def test_table_cell_accepts_whole_or_safe_top_level_split_but_requires_both_polarities():
+    from semantica_agent.modules.distillation.evidence_identity import Rule
+    from semantica_agent.modules.distillation.semantic_extract import _qualifiers
+
+    cell = "在整体中作为方案A呈现，不能归属到方案B"
+    s, answer = filter_batch(
+        [cell], conditions=["在整体中作为方案A呈现"], exceptions=["不能归属到方案B"]
+    )
+    rule = Rule(**answer["filters_and_exclusions"][0]["rule"])
+    assert _qualifiers(rule, [cell], [cell])
+    whole = rule.model_copy(update={"conditions": [], "exceptions": [cell]})
+    assert _qualifiers(whole, [cell], [cell])
+    missing = rule.model_copy(update={"conditions": [], "exceptions": ["不能归属到方案B"]})
+    assert not _qualifiers(missing, [cell], [cell])
+
+    quoted_cell = "status = 'A,B'"
+    _, quoted_ans = filter_batch([quoted_cell], conditions=[quoted_cell], exceptions=[])
+    quoted_rule = Rule(**quoted_ans["filters_and_exclusions"][0]["rule"])
+    assert _qualifiers(quoted_rule, [quoted_cell], [quoted_cell])
+    bad_split = quoted_rule.model_copy(update={"conditions": ["status = 'A", "B'"]})
+    assert not _qualifiers(bad_split, [quoted_cell], [quoted_cell])
+
+
+def test_statistics_period_definition_does_not_require_bare_period_as_condition():
+    text = "- **统计期间**：各来源按自己的业务时间统计同一期间，不把全部来源统一改用订单完成时间。"
+    s = source(text, normalized_term="统计期间")
+    x = claim(s, target="统计期间", object="统计期间", conditions=[], exceptions=[])
+    answer = batch(x)
+    assert validate_extract("统计期间", [s], answer)[1]
+    x["rule"]["exceptions"] = ["不把全部来源统一改用订单完成时间"]
+    s["mentions"][0]["object"] = "统计期间"
+    answer = batch(x)
+    assert not validate_extract("统计期间", [s], answer)[1]
+
+
 def test_definition_table_cell_compound_valid_noun_not_forced_as_condition():
     text = "| 整体利润 | 主利润、有效净利、平台利润三类合计 |"
     s = source(text, statement_type="definition", normalized_term="整体利润")
@@ -1309,3 +1376,30 @@ def test_definition_table_cell_compound_valid_noun_not_forced_as_condition():
         group = "filters_and_exclusions" if stype == "filter" else "core_definitions"
         ans = batch(xb) | {"core_definitions": [], group: [xb]}
         assert sb["id"] in validate_extract("整体利润", [sb], ans)[1], bad_text
+
+
+def test_descriptive_two_clause_table_cell_requires_no_spurious_conditions():
+    text = "| 指标总利润 | 当前看板中的订单主利润，对应 `db.tbl_a.profit_amt` |"
+    s = source(text, statement_type="definition", normalized_term="指标总利润")
+    s["table_header"] = "| 名称 | 说明 |"
+    x = claim(s, target="指标总利润", object="指标总利润", conditions=[], exceptions=[])
+    assert not validate_extract("指标总利润", [s], batch(x))[1]
+
+
+def test_truncated_negation_and_period_with_threshold_remain_strictly_enforced():
+    neg_text = "- 规则：不能归属到方案B。"
+    s_neg = source(neg_text, statement_type="boundary", mention_role="boundary_patch")
+    x_neg = claim(
+        s_neg,
+        statement_type="boundary",
+        object="规则",
+        conditions=[],
+        exceptions=["不能"],
+    )
+    ans_neg = batch(x_neg) | {"core_definitions": [], "exceptions_and_boundaries": [x_neg]}
+    assert s_neg["id"] in validate_extract(TARGET, [s_neg], ans_neg)[1]
+
+    period_text = "统计期间金额 >= 100 时计入。"
+    s_per = source(period_text, statement_type="definition", normalized_term="统计期间")
+    x_per = claim(s_per, target="统计期间", object="统计期间", conditions=[], exceptions=[])
+    assert s_per["id"] in validate_extract("统计期间", [s_per], batch(x_per))[1]

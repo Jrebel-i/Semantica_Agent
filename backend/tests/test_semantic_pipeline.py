@@ -411,3 +411,65 @@ def test_disable_thinking_propagates_to_synthesis_requests_and_config(kb):
     assert len(envelopes) == 2
     assert "thinking" not in envelopes[0]
     assert envelopes[1]["thinking"] == {"type": "disabled"}
+
+
+def test_stage2_prompt_routes_boundaries_and_forbids_extra_fields_without_legacy_contract_terms():
+    from semantica_agent.modules.distillation.semantic_extract import MAP_SYSTEM
+
+    assert "exceptions_and_boundaries contains exception or boundary" in MAP_SYSTEM
+    assert "Boundary and exception never belong in core_definitions" in MAP_SYSTEM
+    assert "source_ranking" not in MAP_SYSTEM
+    assert "field_source" not in MAP_SYSTEM
+    assert "table_reference" not in MAP_SYSTEM
+    assert "Never add null extras" in MAP_SYSTEM
+
+
+def test_stage2_agreement_canonicalizes_table_whole_cell_and_safe_split():
+    from test_semantic_extract import TARGET, filter_batch
+
+    from semantica_agent.modules.distillation.semantic_batches import Batch
+    from semantica_agent.modules.distillation.semantic_pipeline import _extract
+
+    cell = "group_code = 'G1',不能归属到方案B"
+    source, split_answer = filter_batch(
+        [cell],
+        conditions=["group_code = 'G1'"],
+        exceptions=["不能归属到方案B"],
+        unit="不适用",
+    )
+    whole_answer = filter_batch([cell], conditions=[], exceptions=[cell], unit="不适用")[1]
+    verified, issues = _extract(
+        Batch([source], b"map", b"verify"),
+        TARGET,
+        lambda stage, request: split_answer if stage == "map" else whole_answer,
+    )
+    assert not issues
+    rule = verified[source["id"]][0]
+    assert rule.conditions == []
+    assert rule.exceptions == [cell]
+
+
+def test_stage2_agreement_key_keeps_all_strict_rule_dimensions():
+    from test_semantic_extract import FILTER_CELLS, filter_batch
+
+    from semantica_agent.modules.distillation.evidence_identity import Rule
+    from semantica_agent.modules.distillation.semantic_extract import stage2_agreement_key
+
+    source, answer = filter_batch(FILTER_CELLS)
+    rule = Rule(**answer["filters_and_exclusions"][0]["rule"])
+    base = stage2_agreement_key(source, rule)
+    for field, value in (
+        ("target", "指标X"),
+        ("business_domain", "业务域"),
+        ("applicable_scope", "其他范围"),
+        ("effective_from", "2026-01-01"),
+        ("effective_to", "2026-12-31"),
+        ("statement_type", "enum"),
+        ("assertion", "其他原文"),
+        ("formula", "指标X=SUM(amount)"),
+        ("unit", "元"),
+        ("precision", "2"),
+        ("grain", "按日"),
+    ):
+        changed = rule.model_copy(update={field: value})
+        assert stage2_agreement_key(source, changed) != base

@@ -37,9 +37,11 @@ ROUTE_CONTRACT = (
     "filter->primary_def, exception/boundary->boundary_patch. Fixed and parameterized filters "
     "such as event_date >= <start_date> are filter/primary_def. Use SCENARIO_CONTEXT for "
     "process/scenario/reference->context only when it is pure flow, scenario-metric membership, "
-    "or an approved Zone C topic reference. Use SKIP_DISTILL for skip->note for provenance notes, "
-    "physical table or field source listings without business rules, Zone A navigation previews, "
-    "and observed frequency/distribution tables without normative rules. SUM(...) shorthand "
+    "or an approved Zone C topic reference. reference only pairs with SCENARIO_CONTEXT + context. "
+    "Use SKIP_DISTILL for skip->note for provenance notes, physical table or field source "
+    "listings without business rules, Zone A navigation previews, and observed "
+    "frequency/distribution tables without normative rules. Clean 涉及字段/涉及表 source rows "
+    "are verbatim skip/note/SKIP_DISTILL. SUM(...) shorthand "
     "without a full operand is definition/primary_def/DEFINITIONAL, never aggregation or skip. "
     "Dimension or time semantics attached "
     "to a metric are definition/primary_def/DEFINITIONAL, or formula/formula/DEFINITIONAL when "
@@ -424,6 +426,26 @@ def is_clean_field_source_row(row_text: str, header_text: str | None) -> bool:
         len(cells) == 2
         or cells[2] in {"", "—", "-"}
         or not narrative_restricted(cells[2], statement_type="skip", _check_table=False)
+    )
+
+
+def is_clean_table_source_line(row_text: str, section_title: str | None) -> bool:
+    if not isinstance(section_title, str):
+        return False
+    title = unicodedata.normalize("NFKC", section_title).strip()
+    title = re.sub(r"^#+\s*", "", title).strip()
+    if title != "涉及表" or not isinstance(row_text, str) or "\n" in row_text or "\r" in row_text:
+        return False
+    match = re.fullmatch(r"\s*[-*+]\s+(?:(`([^`\n]+)`)|([^\s]+))\s*", row_text)
+    if not match:
+        return False
+    token = match.group(2) or match.group(3)
+    parts = token.split(".")
+    return len(parts) in {2, 3} and all(
+        re.fullmatch(_PREVIEW_IDENT, part)
+        and not QUALIFIERS.search(part)
+        and not _ASCII_QUALIFIERS.search(part)
+        for part in parts
     )
 
 
@@ -823,8 +845,31 @@ def _strip_subject_cell(original: str, term: str | None) -> str:
     return " | ".join(cells[1:])
 
 
+_SQL_PRED_IDENT = r"(?:`[A-Za-z_][A-Za-z0-9_.]*`|\b[A-Za-z_][A-Za-z0-9_.]*)"
+_SQL_ASCII_LIT = r"'[\x20-\x26\x28-\x7e]*'"
+_SQL_LITERAL_IN = re.compile(
+    rf"{_SQL_PRED_IDENT}\s+(?:NOT\s+)?IN\s*\(\s*"
+    rf"(?:(?:{_SQL_ASCII_LIT}|-?\d+(?:\.\d+)?)\s*(?:,\s*(?:{_SQL_ASCII_LIT}|-?\d+(?:\.\d+)?)\s*)*)\)",
+    re.I,
+)
+_SQL_LITERAL_COMPARE = re.compile(
+    rf"{_SQL_PRED_IDENT}\s*(?:!=|<>|<=|>=|=|<|>)\s*{_SQL_ASCII_LIT}",
+    re.I,
+)
+_SQL_LITERAL_LIKE = re.compile(
+    rf"{_SQL_PRED_IDENT}\s+(?:NOT\s+)?LIKE\s+{_SQL_ASCII_LIT}",
+    re.I,
+)
+
+
+def _mask_sql_predicate_literals(text: str) -> str:
+    for pattern in (_SQL_LITERAL_IN, _SQL_LITERAL_COMPARE, _SQL_LITERAL_LIKE):
+        text = pattern.sub(lambda match: re.sub(_SQL_ASCII_LIT, "''", match.group(0)), text)
+    return text
+
+
 def preserves_qualifiers(original, summary, *, term: str | None = None):
-    source = _strip_subject_cell(original, term)
+    source = _mask_sql_predicate_literals(_strip_subject_cell(original, term))
     folded = summary.casefold()
     return all(signal.casefold() in folded for signal in QUALIFIERS.findall(source)) and set(
         _THRESHOLDS.findall(source)

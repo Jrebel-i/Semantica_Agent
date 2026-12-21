@@ -1,6 +1,7 @@
 """Two independent, bounded reads of each source group followed by one reduction layer."""
 
 import http.client
+from collections import Counter
 
 from sqlalchemy import select
 
@@ -71,6 +72,8 @@ def _pending(engine, settings, run, user_id, pending):
                 source["source_kind"] = mention["_source_kind"]
             if mention.get("_table_header"):
                 source["table_header"] = mention["_table_header"]
+            if mention.get("_section_title"):
+                source["section_title"] = mention["_section_title"]
             if mention.get("triage_category") == "SKIP_DISTILL" and not mention.get(
                 "statement_type"
             ):
@@ -102,11 +105,23 @@ def _extract(batch, target, calls):
         key = src["id"]
         if key in issues and issues[key] != semantic_extract.BATCH_CONFLICT:
             continue
-        left = {semantic_fingerprint(r): r for r in primary[key]}
-        if not left or set(left) != {semantic_fingerprint(r) for r in checked[key]}:
+        left_keys = [semantic_extract.stage2_agreement_key(src, r) for r in primary[key]]
+        right_keys = [semantic_extract.stage2_agreement_key(src, r) for r in checked[key]]
+        if (
+            not left_keys
+            or None in left_keys
+            or None in right_keys
+            or Counter(left_keys) != Counter(right_keys)
+        ):
             issues[key] = "独立核验未能复现全部规则"
         else:
-            verified[key] = list(left.values())
+            canonical = [
+                semantic_extract.canonical_rule_for_agreement(src, r) for r in primary[key]
+            ]
+            if any(rule is None for rule in canonical):
+                issues[key] = "独立核验未能复现全部规则"
+            else:
+                verified[key] = canonical
     return verified, issues
 
 

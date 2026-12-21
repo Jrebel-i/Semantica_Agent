@@ -1,5 +1,6 @@
 """Validate a single untrusted Map response against frozen S04 evidence."""
 
+import json
 import re
 import unicodedata
 from itertools import combinations
@@ -7,13 +8,14 @@ from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from semantica_agent.modules.documents.review import is_source_note
+from semantica_agent.modules.documents.review import is_clean_overview_boilerplate, is_source_note
 from semantica_agent.modules.documents.statements import (
     NARRATIVE_TYPES,
     QUALIFIERS,
-    ROUTE_CONTRACT,
     STATEMENT_ROLES,
+    is_clean_field_source_row,
     is_clean_navigation_preview_row,
+    is_clean_table_source_line,
     is_observed_distribution_rows,
     is_verified_provenance_text,
     narrative_restricted,
@@ -129,72 +131,31 @@ MAP_SYSTEM = (
     "enum_candidates、narrative_items、process_scenarios_references 等额外键）："
     "core_definitions、formulas_and_grains、filters_and_exclusions、"
     "exceptions_and_boundaries、intra_batch_conflicts、unresolved_subterms、source_coverage。"
-    + ROUTE_CONTRACT
-    + " skip/reference/process/scenario 只能输出 Narrative，任何受限陈述都必须保留为 "
-    "pending/Rule，绝不降级。"
-    "先按提及分流。流程背景 process、仅引用 reference、已确认跳过 skip、"
-    "明确场景 scenario 也放 core_definitions，"
-    "这四类 rule 仅填 target、statement_type、完整原文 assertion、"
-    "照抄 business_domain 和 applicable_scope，"
-    "scenario 另填原文中的 metric_names 数组。不得将否定、例外、生效条件或公式降级。"
-    "其余结构化规则按以下要求输出。"
-    "core_definitions 放 definition，formulas_and_grains 放 formula，"
-    "filters_and_exclusions 放 filter、enum，exceptions_and_boundaries 放 exception、boundary。"
-    "每条 {id,source_id,quote,rule}，id 为批内唯一短编号，source_id 为输入 id，"
-    "rule 必填 target、business_domain、object、applicable_scope、"
-    "effective_from、effective_to、statement_type、assertion、formula、unit、precision、"
-    "grain、conditions、exceptions。域、范围和日期照抄对应提及，日期为 YYYY-MM-DD 或 null。"
-    "statement_type 按组别取值，多条陈述分别提取并覆盖整段。"
-    "仅 statement_type 为 formula 时照录公式，其他所有类别"
-    "（definition/filter/enum/exception/boundary）的 formula 必须为 null。"
-    "单位、精度、粒度照抄，无关填“不适用”。"
-    "conditions 和 exceptions 是按原文顺序排列的逐字条件与例外数组，否定归入 exceptions，无则[]。"
-    "intra_batch_conflicts 每项 {left_id,right_id,difference,reason}，关联两条规则编号。"
-    "unresolved_subterms 每项 {source_id,term}。"
-    "source_coverage 每个输入一项 {source_id,rule_ids}，列全该出处规则编号。"
-    "缺证或不适用附 pending_reason 或 exclusion_basis，禁止猜测。"
-    "表格证据必须按行精确锚定，只引用直接支撑断言的连续行，范围、生效日期和例外分别使用各自行的来源。"
-    """
-严格遵守以下逐字取证规则，独立核验阶段使用相同规则：
-
-1. 每条 rule.target 必须逐字复制输入顶层 target，包括空格、后缀和大小写。
-   禁止缩写、改名、替换为字段名或自行推断其他目标。
-
-2. quote 必须逐字复制对应 source.text 全文。
-   assertion 必须是同一 source.text 中连续、完整的原文陈述。
-   单条陈述必须完整逐字复制整个 source.text 作为 assertion（包括行首列表符号如 "- "、"1. " 等，
-   严禁删去行首符号或截断）。summary_claim 仅供理解，
-   禁止将其作为原文、断言或公式依据，禁止补写解释性文字。
-
-3. object 优先逐字复制明确提供的提及对象。
-   无明确对象且原文为独立 SQL 聚合公式时，object 逐字复制输入 target，
-   不使用 SQL 操作数字段。简单字段筛选使用原文等式左侧字段名。
-   其他情况（含 definition 等非公式陈述）的 object 必须逐字取自 source.text，
-   仅填核心业务主体词（不带外侧装饰性中英文引号；若行首为 "- **主体**：..." 形式取主体本身），
-   不得填写 source.text 中未出现的标题或改写名称，无法确定则标记待核实。
-
-4. 独立 SQL 聚合公式必须完整逐字复制到 assertion 和 formula。
-   保留 CASE WHEN、比较符、IN、NOT IN、全部枚举值、括号和引号。
-   公式内部谓词由完整 formula 承载，不重复拆入 conditions 或 exceptions。
-   公式外的业务条件和例外仍须独立保留。
-
-5. Markdown 表格按完整原文行输出 quote 和 assertion，禁止只摘取其中单个单元格。
-   按从左到右顺序，将每个含业务限定（比较符、等式、IN、IS NULL、范围词或否定）的完整单元格逐字复制到
-   conditions 或 exceptions，去掉单元格外侧空白和分隔竖线；
-   含否定或例外的单元格归入 exceptions，其余含业务限定的单元格归入 conditions。
-   非表格正文同样遵循：不含否定或排除词（如不、未、无、非、除、排除、禁止、但）的
-   条件陈述放入 conditions，不要误放入 exceptions。
-   保留括号、比较符、百分比、单位、范围词和否定，不得省略任何含限定的单元格。
-   例如整行 "| field = 'X' | 默认范围(≥90%) |"：quote 和 assertion 均为该完整行，
-   conditions 须按顺序同时包含 ["field = 'X'", "默认范围(≥90%)"]，unit 填“%”。
-
-6. unresolved_subterms 仅记录未核实的业务子概念。
-   必须保留输入 unresolved_terms 中的全部项目。
-   SQL 物理列名、表名、函数名、关键字、枚举字面值本身不是业务子概念。
-   不得仅因物理绑定未知而添加未核实子概念。
-   输入为空且无其他真实未决业务子概念时返回 []。
-   有真实未决项或无法判断时必须保留并标记待核实。
-"""
+    "Stage 2 routing contract. Never emit fields outside BatchSemanticExtract, Rule, or Narrative. "
+    "Never add null extras.\n\n"
+    "Top-level routing is fixed. core_definitions contains definition, process, reference, "
+    "scenario, or skip. formulas_and_grains contains formula. filters_and_exclusions "
+    "contains filter or enum. exceptions_and_boundaries contains exception or boundary. "
+    "Boundary and exception never belong in core_definitions.\n\n"
+    "Each claim has only id, source_id, quote, and rule. Rule has only target, "
+    "business_domain, object, applicable_scope, effective_from, effective_to, "
+    "statement_type, assertion, formula, unit, precision, grain, conditions, and "
+    "exceptions. Narrative has only target, assertion, statement_type, "
+    "business_domain, applicable_scope, and metric_names. Use exact schema fields.\n\n"
+    "quote must equal source.text exactly. assertion must be the exact source.text for a "
+    "single claim, preserving leading '- ', '* ', numbered prefixes such as '1. ' and "
+    "'4. ', bold labels such as '- **主题**：...', and complete Markdown table pipes "
+    "'| ... |'.\n\n"
+    "Object selection is deterministic. Prefer one explicit frozen mention object. For a "
+    "standalone SQL aggregate formula, copy the top-level target verbatim and never use "
+    "an applicable scope or SQL column operand. For a simple filter, use the left-hand "
+    "field name. Then use a Markdown leading subject label or table column-zero subject "
+    "cell verbatim. For other prose, use the literal core subject phrase in source.text. "
+    "Never copy applicable scope and never invent an abstract target absent from source.text.\n\n"
+    "Preserve source-derived conditions and exceptions verbatim and in order. A whole "
+    "qualifying table cell is the default representation. A safe top-level split on "
+    "'，,。；;' is allowed only when every piece is a contiguous source substring with "
+    "its original polarity and no qualifying clause is omitted.\n"
 )
 
 _ROLE = {
@@ -211,7 +172,7 @@ _COMPARISON = re.compile(
     r"[=<>≤≥≠]|[!<>]=|\b(?:IS\s+(?:NOT\s+)?NULL|(?:NOT\s+)?IN\s*\()|"
     r"至多|至少|不少于|大于|小于|高于|低于|超过|等于|以内|以上|以下|"
     r"仅限|限于|限定|上限|下限|仅|只|必须|须|应当|方可|方能|满足|满(?=\s*\d)|"
-    r"如果|若|倘若|一旦|条件|否则|另有|期间|有效期|临时|暂|试行|扣减|免单|"
+    r"如果|若|倘若|一旦|条件|否则|另有|有效期|临时|暂|试行|扣减|免单|"
     r"当[^。；\n]{1,64}时|直到|\b(?:only|must|if|until|before|after|since|subject to)\b",
     re.I,
 )
@@ -484,6 +445,49 @@ def _formula_clause(rule, clause):
 
 _LIST_PREFIX = re.compile(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)")
 _TEMPORAL_OR_STATE_VALID = re.compile(r"有效(?:期|范围|时间|日|状态)")
+_COMPOUND_VALID_PREFIX = re.compile(r"有效(?=(?!期|范围|时间|日|状态)[\u4e00-\u9fffA-Za-z0-9_])")
+_DEFINITIONAL_PERIOD = re.compile(r"(?:统计|同一)期间")
+_NEGATION_CONTRAST = re.compile(
+    r"已包含和未包含(?:部分)?|包含和未包含(?:部分)?|纳入和未纳入(?:部分)?|有和无|含和不含"
+)
+
+
+def _has_genuine_negation(text: str) -> bool:
+    masked = _NEGATION_CONTRAST.sub(lambda match: " " * len(match.group()), text)
+    return bool(_NEGATION.search(masked))
+
+
+def _mask_non_restrictive_terms(text: str, *, allow_compound_valid: bool = True) -> str:
+    cleaned = _COMPOUND_VALID_PREFIX.sub("  ", text) if allow_compound_valid else text
+    return _DEFINITIONAL_PERIOD.sub(lambda match: match.group()[:-2] + "  ", cleaned)
+
+
+def _split_top_level_cell_clauses(cell: str) -> list[str]:
+    start = 0
+    stack = []
+    quoted = False
+    parts = []
+    for index, char in enumerate(cell):
+        if char == "'":
+            quoted = not quoted
+        elif quoted:
+            continue
+        elif char in "(（":
+            stack.append(")" if char == "(" else "）")
+        elif char in ")）":
+            if not stack or stack.pop() != char:
+                return []
+        elif not stack and char in "，,。；;":
+            part = cell[start:index].strip()
+            if part:
+                parts.append(part)
+            start = index + 1
+    if stack or quoted:
+        return []
+    tail = cell[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
 
 
 def _strip_target_prefix(part: str, target: str) -> str:
@@ -499,22 +503,10 @@ def _strip_target_prefix(part: str, target: str) -> str:
 def _cell_has_non_subject_qualifier(cell: str, rule) -> bool:
     if cell == rule.target:
         return False
-    found = QUALIFIERS.findall(cell)
-    if not found:
-        return False
-    if (
-        rule.statement_type == "definition"
-        and all(q == "有效" for q in found)
-        and not _TEMPORAL_OR_STATE_VALID.search(cell)
-        and re.sub(r"有效|\s+", "", cell)
-        and all(
-            m.end() < len(cell)
-            and (cell[m.end()].isalnum() or "\u4e00" <= cell[m.end()] <= "\u9fff")
-            for m in re.finditer(r"有效", cell)
-        )
-    ):
-        return False
-    return True
+    cleaned = _mask_non_restrictive_terms(
+        cell, allow_compound_valid=rule.statement_type in ("definition", "boundary")
+    )
+    return bool(QUALIFIERS.search(cleaned))
 
 
 def _is_metadata_clause(core: str, rule) -> bool:
@@ -524,30 +516,65 @@ def _is_metadata_clause(core: str, rule) -> bool:
 
 
 def _is_positive_restriction(core: str, rule) -> bool:
-    return not _is_metadata_clause(core, rule) and bool(
-        _COMPARISON.search(core) or QUALIFIERS.search(core)
+    if _is_metadata_clause(core, rule):
+        return False
+    cleaned = _mask_non_restrictive_terms(
+        core, allow_compound_valid=rule.statement_type in ("definition", "boundary")
     )
+    return bool(_COMPARISON.search(cleaned) or QUALIFIERS.search(cleaned))
+
+
+def _qualifier_polarity(cell: str, rule) -> str | None:
+    if _has_genuine_negation(cell):
+        return "exception"
+    cleaned = _mask_non_restrictive_terms(
+        cell, allow_compound_valid=rule.statement_type in ("definition", "boundary")
+    )
+    if _COMPARISON.search(cleaned) or re.search(r"\bIN\s*\(", cell, re.I):
+        return "condition"
+    if _cell_has_non_subject_qualifier(cell, rule):
+        return "condition"
+    return None
+
+
+def _expected_qualifier_layouts(cell: str, rule):
+    whole = _qualifier_polarity(cell, rule)
+    if whole is None:
+        return [([], [])]
+    whole_layout = (
+        [cell] if whole == "condition" else [],
+        [cell] if whole == "exception" else [],
+    )
+    layouts = [whole_layout]
+    pieces = _split_top_level_cell_clauses(cell)
+    if len(pieces) > 1 and all(piece in cell for piece in pieces):
+        conditions, exceptions = [], []
+        for piece in pieces:
+            if _has_genuine_negation(piece):
+                exceptions.append(piece)
+            elif not _is_metadata_clause(piece, rule):
+                conditions.append(piece)
+        split_layout = (conditions, exceptions)
+        if (conditions or exceptions) and split_layout != whole_layout:
+            layouts.append(split_layout)
+    return layouts
 
 
 def _qualifiers(rule, cells, clauses):
     if cells is not None:
-        conditions, exceptions = [], []
+        expected = [([], [])]
         for cell in cells:
             if _formula_clause(rule, cell):
                 continue
-            if _NEGATION.search(cell):
-                exceptions.append(cell)
-            elif (
-                _COMPARISON.search(cell)
-                or re.search(r"\bIN\s*\(", cell, re.I)
-                or _cell_has_non_subject_qualifier(cell, rule)
-            ):
-                conditions.append(cell)
-        return (
-            len(set(conditions + exceptions)) == len(conditions + exceptions)
-            and rule.conditions == conditions
-            and rule.exceptions == exceptions
-        )
+            expected = [
+                (conditions + next_conditions, exceptions + next_exceptions)
+                for conditions, exceptions in expected
+                for next_conditions, next_exceptions in _expected_qualifier_layouts(cell, rule)
+            ]
+        actual = (rule.conditions, rule.exceptions)
+        return len(set(rule.conditions + rule.exceptions)) == len(
+            rule.conditions + rule.exceptions
+        ) and any(actual == layout for layout in expected)
     segments = [
         seg
         for seg in _restriction_segments(_strip_fence_delimiters(rule.assertion))
@@ -580,7 +607,7 @@ def _qualifiers(rule, cells, clauses):
                 idx += 1
                 continue
             core = _strip_target_prefix(part, rule.target) if idx == 0 else part
-            negated = bool(core and _NEGATION.search(core))
+            negated = bool(core and _has_genuine_negation(core))
             positive = not negated and _is_positive_restriction(core, rule)
             if not negated and not positive:
                 idx += 1
@@ -592,7 +619,7 @@ def _qualifiers(rule, cells, clauses):
                 _, next_end, next_part = spans[idx + 1]
                 if (
                     _formula_clause(rule, next_part)
-                    or _NEGATION.search(next_part)
+                    or _has_genuine_negation(next_part)
                     or _is_positive_restriction(next_part, rule)
                 ):
                     break
@@ -669,7 +696,7 @@ def _is_retained_restriction(text: str, rule) -> bool:
     if _ENGLISH_SQL_DISALLOWED.search(inner) or re.search(r"\b(?:FROM|WHERE)\b", inner):
         return False
     if not inner.isascii():
-        return bool(code) and bool(_NEGATION.search(inner) or QUALIFIERS.search(inner))
+        return bool(code) and bool(_has_genuine_negation(inner) or QUALIFIERS.search(inner))
     if re.search(r"\bfrom\b", inner, re.I) and re.search(r"\bwhere\b", inner, re.I):
         return False
     if not re.match(r"^[A-Za-z]", inner) or not re.search(r"\s", inner):
@@ -917,6 +944,132 @@ def _canonical_object(rule, source, cells, clauses):
     )
 
 
+def _canonical_agreement_object(source: dict, rule: Statement, cells, clauses):
+    if isinstance(rule, Narrative):
+        return rule
+    mention_objects = {m.get("object") for m in source.get("mentions", []) if m.get("object")}
+    if len(mention_objects) == 1:
+        value = next(iter(mention_objects))
+        return rule.model_copy(update={"object": value}) if rule.object == value else None
+    body_clauses = (
+        clauses if cells is not None else _clauses(_strip_fence_delimiters(rule.assertion))
+    )
+    substantive = [c for c in body_clauses if c]
+    if (
+        rule.statement_type == "formula"
+        and looks_like_aggregate(rule.formula)
+        and len(substantive) == 1
+        and substantive[0] in (rule.formula, f"`{rule.formula}`")
+        and split_top_level_assignment(rule.formula)[0] is None
+    ):
+        return (
+            rule.model_copy(update={"object": rule.target}) if rule.object == rule.target else None
+        )
+    if rule.statement_type == "filter" and not mention_objects:
+        fields = set()
+        for clause in clauses:
+            masked = _STRING_LITERAL.sub(" '' ", _unwrap_filter_clause(clause))
+            candidate = _unwrap_inline_code_spans(masked)
+            fields.update(match[2] or match[3] for match in _FILTER_FIELD.finditer(candidate))
+        if len(fields) == 1:
+            value = next(iter(fields))
+            return rule.model_copy(update={"object": value}) if rule.object == value else None
+        if len(fields) > 1:
+            return None
+    labels = []
+    leading = re.match(r"^\s*(?:[-*]\s+)?(?:\*\*)?([^*：:]+)(?:\*\*)?\s*[：:]", source["text"])
+    if leading:
+        labels.append(leading.group(1).strip(" \t\"'“”‘’`"))
+    if cells:
+        labels.append(cells[0].strip(" \t\"'“”‘’`"))
+    for label in labels:
+        wrappers = {label, f"**{label}**", f"`{label}`", f'"{label}"', f"“{label}”"}
+        if rule.object in wrappers:
+            return rule.model_copy(update={"object": label})
+    return rule
+
+
+def _canonical_qualifier_values(rule, cells):
+    if cells is None:
+        return (
+            [value.rstrip("，,。；;") for value in rule.conditions],
+            [value.rstrip("，,。；;") for value in rule.exceptions],
+        )
+    conditions, exceptions = [], []
+    for cell in cells:
+        if _formula_clause(rule, cell):
+            continue
+        whole_conditions, whole_exceptions = _expected_qualifier_layouts(cell, rule)[0]
+        conditions.extend(whole_conditions)
+        exceptions.extend(whole_exceptions)
+    return conditions, exceptions
+
+
+def canonical_rule_for_agreement(source: dict, rule: Statement) -> Statement | None:
+    if isinstance(rule, Narrative):
+        return rule
+    cells = _row_cells(source, rule)
+    clauses = []
+    for part in cells if cells is not None else [rule.assertion]:
+        clauses.extend(_clauses(part))
+    canonical = _canonical_agreement_object(source, rule, cells, clauses)
+    if canonical is None:
+        return None
+    if cells is not None:
+        expected = [([], [])]
+        for cell in cells:
+            if _formula_clause(canonical, cell):
+                continue
+            expected = [
+                (left + next_left, right + next_right)
+                for left, right in expected
+                for next_left, next_right in _expected_qualifier_layouts(cell, canonical)
+            ]
+        if (canonical.conditions, canonical.exceptions) not in expected:
+            return None
+    conditions, exceptions = _canonical_qualifier_values(canonical, cells)
+    return canonical.model_copy(update={"conditions": conditions, "exceptions": exceptions})
+
+
+def stage2_agreement_key(source: dict, rule: Statement) -> str | None:
+    canonical = canonical_rule_for_agreement(source, rule)
+    if canonical is None:
+        return None
+    if isinstance(canonical, Narrative):
+        payload = {
+            field: getattr(canonical, field)
+            for field in (
+                "target",
+                "business_domain",
+                "applicable_scope",
+                "statement_type",
+                "assertion",
+                "metric_names",
+            )
+        }
+    else:
+        payload = {
+            field: getattr(canonical, field)
+            for field in (
+                "target",
+                "business_domain",
+                "object",
+                "applicable_scope",
+                "effective_from",
+                "effective_to",
+                "statement_type",
+                "assertion",
+                "formula",
+                "unit",
+                "precision",
+                "grain",
+                "conditions",
+                "exceptions",
+            )
+        }
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
 def _grounded(target, source, claim):
     rule = claim.rule
     text = source["text"]
@@ -939,6 +1092,19 @@ def _grounded(target, source, claim):
                         or (
                             source.get("source_kind") == "OBSERVED_DISTRIBUTION"
                             and is_observed_distribution_rows(text, source.get("table_header"))
+                        )
+                        or (
+                            source.get("source_kind") == "FIELD_SOURCE"
+                            and (
+                                is_clean_field_source_row(text, source.get("table_header"))
+                                or is_clean_table_source_line(text, source.get("section_title"))
+                            )
+                        )
+                        or (
+                            source.get("source_kind") == "OVERVIEW_BOILERPLATE"
+                            and is_clean_overview_boilerplate(
+                                [{"text": line} for line in text.splitlines()], text
+                            )
                         )
                         or is_source_note([{"text": text}], text.strip().removeprefix("- "))
                     )

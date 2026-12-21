@@ -40,9 +40,10 @@ DOCUMENT_REVIEW 仅表示文档流程未结束，不能据此推断业务未生�
 参数实参和使用频次的样例不定义固定过滤条件。区分加工时已经内置的条件与查询时
 需要额外应用的条件。列存在不证明字段映射、状态码含义或加工逻辑，静态血缘只说明依赖。
 OBSERVED_DISTRIBUTION 和 SQL_TEMPLATE 仅为信息提示，不能降低阻断级别，也不得复制到
-pending_verification_items 或 verification_diffs。统计频次/分布表记录观测样本，不能证明固定过滤、
-默认值、穷举枚举或互斥性。SQL 模板提示只要求区分显式模板参数与硬编码谓词，须结合文档声明核实，
-不能臆造默认值或压制真实过滤、范围、日期冲突。
+pending_verification_items 或 verification_diffs。clean NAVIGATION_PREVIEW 行（含截断
+WHERE 预览单元格）不得产生 pending_verification_items 或 verification_diffs。统计频次/分布表
+记录观测样本，不能证明固定过滤、默认值、穷举枚举或互斥性。SQL 模板提示只要求区分显式模板参数与
+硬编码谓词，须结合文档声明核实，不能臆造默认值或压制真实过滤、范围、日期冲突。
 若独立公式不全、引用错误、口径冲突、必需条件缺失或缺乏业务证据仍须列为待核对，
 逐条写明 reason、start_line、end_line，不可降低严重程度。没有未决项方可返回 ok。
 """
@@ -169,14 +170,6 @@ def guard(verification, notes, lines=None, *, legacy=False):
         and type(i.get("start_line")) is int
         and i.get("code") == "NAVIGATION_PREVIEW"
     }
-    extended_previews = {
-        i["start_line"]
-        for i in notes
-        if isinstance(i, dict)
-        and type(i.get("start_line")) is int
-        and i.get("code") == "NAVIGATION_PREVIEW"
-        and i.get("extension_line")
-    }
     for item in verification["verified_mentions"]:
         if not isinstance(item, dict):
             continue
@@ -202,7 +195,7 @@ def guard(verification, notes, lines=None, *, legacy=False):
                 code = "PREVIEW_AS_DEFINITION"
             elif (
                 lines is not None
-                and start_line == end_line in extended_previews
+                and start_line == end_line in previews
                 and item.get("start_offset") is None
                 and item.get("end_offset") is None
             ):

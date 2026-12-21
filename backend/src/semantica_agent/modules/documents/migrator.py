@@ -22,6 +22,7 @@ from .statements import (
     extract_observed_distribution_tokens,
     is_clean_field_source_row,
     is_clean_navigation_preview_row,
+    is_clean_table_source_line,
     narrative_restricted,
     observed_distribution_for_span,
     preserves_qualifiers,
@@ -193,6 +194,7 @@ SOURCE_RULE = (
 
 def serialize_request(stage: str, model: str, budget: ModelBudget, **data: Any) -> bytes:
     data.pop("max_batch_bytes", None)
+    data.pop("preflight_policy", None)
     retry_low_effort = data.pop("retry_low_effort", False)
     disabled = data.pop("disable_thinking_models", ())
     guidance = data.pop("review_guidance", "")
@@ -444,7 +446,11 @@ def audit_dual_model_outputs(
         if isinstance(n, dict)
         and type(n.get("start_line")) is int
         and n.get("code") == "NAVIGATION_PREVIEW"
-        and n.get("extension_line")
+    }
+    section_titles = {
+        s["section_id"]: s.get("title", "")
+        for s in sections
+        if isinstance(s, dict) and s.get("section_id")
     }
     prov_lines = provenance_section_lines(lines)
 
@@ -454,8 +460,25 @@ def audit_dual_model_outputs(
     default_sec = str(sections[0].get("section_id", "sec_1")) if sections else "sec_1"
     lower_source = normalized_text.lower()
 
+    def _is_clean_preview_anchor(item: dict[str, Any]) -> bool:
+        return (
+            type(item.get("start_line")) is int
+            and type(item.get("end_line")) is int
+            and item["start_line"] == item["end_line"] in preview_lines
+            and item.get("start_offset") is None
+            and item.get("end_offset") is None
+            and 1 <= item["start_line"] <= len(lines)
+            and is_clean_navigation_preview_row(
+                lines[item["start_line"] - 1]["text"],
+                table_header_for_row(lines, item["start_line"]),
+            )
+        )
+
     verification_diffs: list[dict[str, Any]] = [
-        dict(d) for d in _list(verification_payload, "verification_diffs") if isinstance(d, dict)
+        dict(d)
+        for d in _list(verification_payload, "verification_diffs")
+        if isinstance(d, dict)
+        and not (d.get("code") in (None, "", "MODEL_REVIEW") and _is_clean_preview_anchor(d))
     ]
     pending_items: list[dict[str, Any]] = []
     for raw_pending in [
@@ -715,7 +738,10 @@ def audit_dual_model_outputs(
                 and m_raw.get("start_offset") is None
                 and m_raw.get("end_offset") is None
                 and summary_claim == original.strip()
-                and is_clean_field_source_row(original, header_text)
+                and (
+                    is_clean_field_source_row(original, header_text)
+                    or is_clean_table_source_line(original, section_titles.get(sec_id))
+                )
             )
             verified_overview = (
                 statement == "skip"
@@ -780,9 +806,19 @@ def audit_dual_model_outputs(
                 if not prior or previous[2] in NARRATIVE_TYPES
                 else str(prior.get("normalized_term") or "").strip()[:256]
             )
-            if not preserves_qualifiers(original, summary_claim, term=term_for_qualifiers) or (
-                prior
-                and not preserves_qualifiers(original, prior["summary_claim"], term=prior_term)
+            clean_observed = (
+                statement == "skip"
+                and is_obs
+                and summary_claim == original.strip()
+                and (not prior or prior["summary_claim"].strip() == original.strip())
+                and not narrative_invalid
+            )
+            if not clean_observed and (
+                not preserves_qualifiers(original, summary_claim, term=term_for_qualifiers)
+                or (
+                    prior
+                    and not preserves_qualifiers(original, prior["summary_claim"], term=prior_term)
+                )
             ):
                 verification_diffs.append(
                     dict(
@@ -841,6 +877,7 @@ def audit_dual_model_outputs(
             }
         )
 
+    pending_items = [item for item in pending_items if not _is_clean_preview_anchor(item)]
     pending_items = feedback(pending_items, pending=True)
     verify_status_raw = str(verification_payload.get("status") or "ok").strip().lower()
     has_warnings = (
