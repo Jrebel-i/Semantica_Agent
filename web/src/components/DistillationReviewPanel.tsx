@@ -169,10 +169,10 @@ function ProposalReviewPanel({
   const selectedId = fixedId ?? (selection?.projectId === project.project_id ? selection.proposalId : null);
   const [mobileShowDetail, setMobileShowDetail] = useState<boolean>(false);
   const rowButton=useRef<HTMLButtonElement>(null);
-  const backButton=useRef<HTMLButtonElement>(null);
+  const detailPanelRef=useRef<HTMLDivElement>(null);
   const returning = useRef<string | null>(null);
   useEffect(()=>{
-    if(mobileShowDetail) backButton.current?.focus();
+    if(mobileShowDetail) detailPanelRef.current?.focus({ preventScroll: true });
   },[mobileShowDetail]);
   useEffect(()=>{
     if(!mobileShowDetail && returning.current && !listLoading){
@@ -773,7 +773,7 @@ function ProposalReviewPanel({
   );
   const workspace = <>
       {!fixedId && showFilters && (
-      <div className="flex flex-wrap items-center gap-3 text-[13px]">
+      <div className="flex flex-wrap items-center gap-3 rounded-xl border border-[var(--line)] bg-[var(--rail)]/55 px-3.5 py-2.5 text-[13px]">
         <label className="flex items-center gap-1.5">
           <span className="text-[var(--muted)]">渠道</span>
           <select
@@ -901,24 +901,33 @@ function ProposalReviewPanel({
             )}
           </div>}
 
-          {selectedId && <div className="min-w-0" data-testid="distill-detail-panel">
+          {selectedId && <div ref={detailPanelRef} tabIndex={-1} className="min-w-0 focus:outline-none [&:focus-visible]:outline-none" data-testid="distill-detail-panel">
             {!fixedId && (
-              <button
-                type="button"
-                data-testid="btn-mobile-back-to-list"
-                ref={backButton}
-                disabled={submitting}
-                onClick={() => {
-                  if (submitting) return;
-                  returning.current = selectedId;
-                  setSelection(null);
-                  setMobileShowDetail(false);
-                }}
-                className="mb-3 inline-flex items-center gap-1.5 text-[13px] font-medium text-[var(--accent)] enabled:hover:underline disabled:opacity-50"
-              >
-                <ArrowLeft className="h-3.5 w-3.5" />
-                <span>返回审校列表</span>
-              </button>
+              <div className="mb-3 flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  data-testid="btn-mobile-back-to-list"
+                  disabled={submitting}
+                  onClick={() => {
+                    if (submitting) return;
+                    returning.current = selectedId;
+                    setSelection(null);
+                    setMobileShowDetail(false);
+                  }}
+                  className="-ml-1.5 inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-[13px] font-medium text-[var(--sub)] transition-colors enabled:hover:bg-[var(--hover)] enabled:hover:text-[var(--accent)] disabled:opacity-50"
+                >
+                  <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>返回审校列表</span>
+                </button>
+                <button
+                  type="button"
+                  aria-expanded={showFilters}
+                  onClick={() => setShowFilters(!showFilters)}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12.5px] transition-colors ${filtersActive ? 'bg-[var(--tint)] font-medium text-[var(--accent)]' : 'text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--ink)]'}`}
+                >
+                  <SlidersHorizontal size={14} aria-hidden="true" />筛选
+                </button>
+              </div>
             )}
 
             {actionNotice && (
@@ -967,26 +976,31 @@ function ProposalReviewPanel({
               </button>
             ) : (
               <div className="space-y-4">
-                <div className="flex flex-wrap items-start justify-between gap-2 border-b border-[var(--line)] pb-3">
-                  <div>
-                    <h3 className="text-[21px] font-semibold">{detail.title}</h3>
-                    <p className="mt-1 text-[12px] text-[var(--muted)]">
-                      ID: <span className="font-mono">{detail.proposal_id}</span> · 渠道：
-                      <span>{SOURCE_LABELS[detail.source] ?? '未知来源'}</span> · 修订：
-                      <span data-testid="detail-current-revision" className="font-mono font-semibold">
+                <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[var(--line)] pb-4">
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <h3 className="text-[22px] font-semibold tracking-tight text-[var(--ink)]">{detail.title}</h3>
+                      <StatusBadge tone={detail.status === 'pending_review' ? 'amber' : detail.status === 'approved' ? 'green' : detail.status === 'rejected' ? 'danger' : 'neutral'}>
+                        {STATUS_LABELS[detail.status] ?? detail.status}
+                      </StatusBadge>
+                    </div>
+                    <p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px] text-[var(--muted)]">
+                      <span>{SOURCE_LABELS[detail.source] ?? '未知来源'}</span>
+                      <span>·</span>
+                      <span data-testid="detail-current-revision" className="font-mono font-medium text-[var(--sub)]">
                         rev {detail.current_revision}
-                      </span>{' '}
-                      · 状态：
-                      <span data-testid="detail-status" className="font-semibold">
-                        {detail.status}
                       </span>
+                      <span>·</span>
+                      <span className="font-mono">{detail.proposal_id}</span>
+                      <span>·</span>
+                      <span data-testid="detail-status" className="font-mono">{detail.status}</span>
                     </p>
                   </div>
-                  <div className="text-right font-mono text-[11px] text-[var(--muted)]">
-                    <div data-testid="detail-manifest-sha">
+                  <div className="shrink-0 text-right text-[11px] text-[var(--muted)]">
+                    <div data-testid="detail-manifest-sha" className="font-mono">
                       manifest: {activeView.manifest_sha256.slice(0, 16)}…
                     </div>
-                    <div>提交人：{detail.created_by_username}</div>
+                    <div className="mt-0.5">提交人：{detail.created_by_username}</div>
                   </div>
                 </div>
 
@@ -1265,7 +1279,7 @@ function ProposalReviewPanel({
     </>;
   return (
     <section data-testid="distillation-review-panel" className="min-w-0 space-y-4">
-      {fixedId ? workspace : <>
+      {fixedId || selectedId ? workspace : <>
         {header}
         <WorkbenchTabs label="提案状态" tabs={{ '': '全部提案', ...STATUS_LABELS }} active={statusFilter} disabled={submitting} select={filterStatus}
           aside={<button type="button" aria-expanded={showFilters} onClick={() => setShowFilters(!showFilters)}

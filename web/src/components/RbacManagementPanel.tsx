@@ -647,10 +647,10 @@ function Directory({
             }
           />
         ) : (
-          <fieldset disabled={savingMembers || !!grantBusyUserId} className="min-w-0 space-y-3">
-            <div className="flex flex-wrap items-end gap-2 rounded-xl border border-[var(--line)] bg-[var(--rail)] p-3">
-              <div className="min-w-[180px] flex-1">
-                <label htmlFor="add-member-user" className="block text-[12px] text-[var(--muted)]">
+          <fieldset disabled={savingMembers || !!grantBusyUserId} className="min-w-0 space-y-3.5">
+            <div className="grid grid-cols-1 gap-2.5 rounded-xl bg-[var(--rail)]/80 p-3.5 sm:grid-cols-[minmax(0,1fr)_minmax(180px,auto)_auto] sm:items-end">
+              <div>
+                <label htmlFor="add-member-user" className="block text-[12px] font-medium text-[var(--sub)]">
                   添加成员
                 </label>
                 <select
@@ -658,7 +658,7 @@ function Directory({
                   data-testid="select-add-member-user"
                   value={addUserId}
                   onChange={(e) => setAddUserId(e.target.value)}
-                  className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1.5 text-[13px]"
+                  className="mt-1 h-[36px] w-full rounded-[8px] border border-[var(--line)] bg-[var(--sheet)] px-2.5 text-[13px] focus:border-[var(--accent)] focus:outline-none"
                 >
                   <option value="">选择用户…</option>
                   {users
@@ -673,8 +673,8 @@ function Directory({
                     ))}
                 </select>
               </div>
-              <div className="min-w-[150px]">
-                <label htmlFor="add-member-role" className="block text-[12px] text-[var(--muted)]">
+              <div>
+                <label htmlFor="add-member-role" className="block text-[12px] font-medium text-[var(--sub)]">
                   项目内角色
                 </label>
                 <select
@@ -682,7 +682,7 @@ function Directory({
                   data-testid="select-add-member-role"
                   value={addRoleId}
                   onChange={(e) => setAddRoleId(e.target.value)}
-                  className="mt-1 w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1.5 text-[13px]"
+                  className="mt-1 h-[36px] w-full rounded-[8px] border border-[var(--line)] bg-[var(--sheet)] px-2.5 text-[13px] focus:border-[var(--accent)] focus:outline-none"
                 >
                   {assignableRoles.map((r) => (
                     <option key={r.role_id} value={r.role_id}>
@@ -696,39 +696,45 @@ function Directory({
                 data-testid="btn-add-member-draft"
                 onClick={handleAddDraftMember}
                 disabled={!addUserId}
-                className="inline-flex items-center gap-1 rounded-[9px] border border-[var(--line)] bg-[var(--sheet)] px-3 py-1.5 text-[13px] font-medium hover:bg-[var(--hover)] disabled:opacity-50"
+                className="inline-flex h-[36px] shrink-0 items-center justify-center gap-1.5 rounded-[8px] border border-[var(--line)] bg-[var(--sheet)] px-3.5 text-[13px] font-medium text-[var(--ink)] transition-colors hover:bg-[var(--hover)] disabled:opacity-50"
               >
-                <UserPlus className="h-3.5 w-3.5" />
+                <UserPlus className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>加入草稿</span>
               </button>
             </div>
 
-            <div className="space-y-2" data-testid="members-draft-list">
+            <div data-testid="members-draft-list">
               {draftMembers.length === 0 ? (
-                <p className="text-[13px] text-[var(--muted)]">当前项目暂无成员记录。</p>
+                <p className="rounded-xl border border-dashed border-[var(--line)] py-6 text-center text-[13px] text-[var(--muted)]">当前项目暂无成员记录。</p>
               ) : (
-                draftMembers.map((member) => {
+                <div className="divide-y divide-[var(--line)] overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--sheet)]">
+                {draftMembers.map((member) => {
                   const isProtectedHigherRole =
                     !adminFlag && (member.user_id===session?.user.user_id || !assignableRoles.some((r) => r.role_id === member.role_id));
                   return (
                     <div
                       key={member.user_id}
                       data-testid={`member-row-${member.user_id}`}
-                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--paper)] px-3 py-2"
+                      className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 transition-colors hover:bg-[var(--tint2)]/50"
                     >
-                      <div className="min-w-0">
-                        <span className="font-medium text-[13px]">{member.display_name}</span>
-                        <span className="ml-2 font-mono text-[12px] text-[var(--muted)]">
-                          @{member.username}
+                      <div className="flex min-w-0 items-center gap-3">
+                        <span className="grid size-8 shrink-0 place-items-center rounded-full bg-[var(--tint)] text-xs font-semibold text-[var(--accent)]" aria-hidden="true">
+                          {(member.display_name || member.username)?.[0]}
                         </span>
+                        <div className="min-w-0">
+                          <div className="truncate text-[13.5px] font-medium text-[var(--ink)]">{member.display_name}</div>
+                          <div className="truncate font-mono text-[11.5px] text-[var(--muted)]">
+                            @{member.username}
+                          </div>
+                        </div>
                       </div>
-                      <div className="flex items-center gap-2">
+                      <div className="flex shrink-0 items-center gap-2">
                         {isProtectedHigherRole ? (
                           <span
                             data-testid={`member-protected-${member.user_id}`}
-                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--line)] bg-[var(--rail)] px-2.5 py-1 text-[12px] text-[var(--muted)]"
+                            className="inline-flex items-center gap-1 rounded-lg bg-[var(--rail)] px-2.5 py-1 text-[12px] text-[var(--muted)]"
                           >
-                            <Lock className="h-3 w-3" />
+                            <Lock className="h-3 w-3" aria-hidden="true" />
                             <span>{member.role_id}（不可降权/移除）</span>
                           </span>
                         ) : (
@@ -747,7 +753,7 @@ function Directory({
                                   ),
                                 );
                               }}
-                              className="rounded-lg border border-[var(--line)] bg-[var(--sheet)] px-2 py-1 text-[12px]"
+                              className="h-[32px] rounded-[8px] border border-[var(--line)] bg-[var(--paper)] px-2.5 text-[12.5px] focus:border-[var(--accent)] focus:outline-none"
                             >
                               {assignableRoles.map((r) => (
                                 <option key={r.role_id} value={r.role_id}>
@@ -764,16 +770,17 @@ function Directory({
                                 )
                               }
                               aria-label={`移除 ${member.display_name}`}
-                              className="rounded-lg p-1.5 text-[var(--muted)] hover:bg-red-500/10 hover:text-red-700"
+                              className="rounded-lg p-1.5 text-[var(--muted)] transition-colors hover:bg-[var(--rose)] hover:text-[var(--danger)]"
                             >
-                              <Trash2 className="h-3.5 w-3.5" />
+                              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                             </button>
                           </>
                         )}
                       </div>
                     </div>
                   );
-                })
+                })}
+                </div>
               )}
             </div>
 
@@ -797,28 +804,43 @@ function Directory({
         data-testid="pending-admissions-section"
         className="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-5"
       >
-        <div className="flex items-center gap-2">
-          <Clock className="h-4 w-4 text-[var(--accent)]" />
-          <div>
-            <h2 className="text-[16px] font-semibold">钉钉准入审批与账号撤权</h2>
-            <p className="text-[12px] text-[var(--muted)]">
-              {adminFlag ? '全局目录' : '可管理项目的待准入用户'} · 钉钉首次登记为普通成员（user），待准入时没有项目访问权。批准后须重新登录。撤销会使旧会话立即失效，重新授权须重选角色和项目并重新登录。
-              {dirty && '请先保存项目成员草稿，再调整平台准入。'}
-            </p>
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex min-w-0 flex-1 items-start gap-2.5">
+            <Clock className="mt-1 h-4 w-4 shrink-0 text-[var(--accent)]" aria-hidden="true" />
+            <div>
+              <h2 className="text-[16px] font-semibold">钉钉准入审批与账号撤权</h2>
+              <p className="mt-0.5 text-[12px] leading-5 text-[var(--muted)]">
+                {adminFlag ? '全局目录' : '可管理项目的待准入用户'} · 钉钉首次登记为普通成员（user），待准入时没有项目访问权。批准后须重新登录。撤销会使旧会话立即失效，重新授权须重选角色和项目并重新登录。
+                {dirty && '请先保存项目成员草稿，再调整平台准入。'}
+              </p>
+            </div>
           </div>
+          <button
+            type="button"
+            disabled={rolesLoading || !!grantBusyUserId}
+            onClick={() => void loadRolesAndUsers()}
+            className="wb-btn wb-btn-border shrink-0"
+          >
+            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>刷新全局目录</span>
+          </button>
         </div>
 
-        <button type="button" disabled={rolesLoading || !!grantBusyUserId} onClick={()=>void loadRolesAndUsers()}>刷新全局目录</button>
-        {rolesError && <div role="alert">{rolesError} <button onClick={()=>void loadRolesAndUsers()}>刷新目录</button></div>}
-        {rolesLoading ? <p role="status">正在读取全局目录…</p> : rolesError ? null : approvalUsers.length === 0 ? (
+        {rolesError && (
+          <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--rose)] px-3.5 py-2.5 text-[13px] text-[var(--danger)]">
+            <span>{rolesError}</span>
+            <button type="button" className="font-medium underline" onClick={() => void loadRolesAndUsers()}>刷新目录</button>
+          </div>
+        )}
+        {rolesLoading ? <p role="status" className="text-[13px] text-[var(--muted)]">正在读取全局目录…</p> : rolesError ? null : approvalUsers.length === 0 ? (
           <div
             data-testid="pending-admissions-empty"
-            className="rounded-xl border border-dashed border-[var(--line)] px-4 py-4 text-[13px] text-[var(--muted)]"
+            className="rounded-xl border border-dashed border-[var(--line)] px-4 py-5 text-center text-[13px] text-[var(--muted)]"
           >
             当前没有需要审批的钉钉成员。
           </div>
         ) : (
-          <div className="space-y-3">
+          <div className="divide-y divide-[var(--line)] overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--sheet)]">
             {approvalUsers.map((u) => {
               const revoked = u.status === 'disabled';
               const draft = getApprovalDraft(u);
@@ -827,31 +849,36 @@ function Directory({
                 <div
                   key={u.user_id}
                   data-testid={`pending-user-row-${u.user_id}`}
-                  className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3.5"
+                  className="space-y-3 p-4"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <span className="font-medium text-[14px]">{u.display_name}</span>
-                      <span className="ml-2 font-mono text-[12px] text-[var(--muted)]">
-                        @{u.username}
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <span className="grid size-8 shrink-0 place-items-center rounded-full bg-[var(--tint)] text-xs font-semibold text-[var(--accent)]" aria-hidden="true">
+                        {(u.display_name || u.username)?.[0]}
                       </span>
-                      {u.dingtalk_corp_id && (
-                        <span className="ml-2 rounded bg-[var(--rail)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--muted)]">
-                          corp: {u.dingtalk_corp_id}
+                      <div className="min-w-0">
+                        <span className="font-medium text-[14px]">{u.display_name}</span>
+                        <span className="ml-2 font-mono text-[12px] text-[var(--muted)]">
+                          @{u.username}
                         </span>
-                      )}
+                        {u.dingtalk_corp_id && (
+                          <span className="ml-2 rounded bg-[var(--rail)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--muted)]">
+                            corp: {u.dingtalk_corp_id}
+                          </span>
+                        )}
+                      </div>
                     </div>
-                    <span className="rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-200">
+                    <span className={revoked ? 'wb-chip wb-chip-bad' : u.status === 'active' ? 'wb-chip' : 'wb-chip wb-chip-amber'}>
                       {revoked ? '已撤销' : u.status === 'active' ? '在用' : '待准入'}
                     </span>
                   </div>
 
-                  {approvalDrafts[u.user_id] && <button className="text-xs underline" onClick={()=>setApprovalDrafts(prev=>{
+                  {approvalDrafts[u.user_id] && <button type="button" className="text-xs font-medium text-[var(--accent)] hover:underline" onClick={()=>setApprovalDrafts(prev=>{
                     const next={...prev};delete next[u.user_id];return next;
                   })}>重置授权草稿</button>}
                   <div className="flex flex-wrap items-center gap-3">
-                    <label className="text-[12px]">
-                      <span className="text-[var(--muted)]">授予角色：</span>
+                    <label className="inline-flex items-center gap-1.5 text-[12px]">
+                      <span className="text-[var(--muted)]">授予角色</span>
                       <select
                         data-testid={`select-approve-role-${u.user_id}`}
                         value={draft.roleId}
@@ -862,7 +889,7 @@ function Directory({
                             [u.user_id]: { ...draft, roleId: nextRoleId },
                           }));
                         }}
-                        className="ml-1 rounded-[9px] border border-[var(--line)] bg-[var(--sheet)] px-2.5 py-1 text-[12px]"
+                        className="h-[32px] rounded-[8px] border border-[var(--line)] bg-[var(--paper)] px-2.5 text-[12px]"
                       >
                         {!draft.roleId && <option value="" disabled>请选择角色</option>}
                         {assignableRoles.map((r) => (
@@ -874,13 +901,13 @@ function Directory({
                     </label>
 
                     <div className="flex flex-wrap items-center gap-2 text-[12px]">
-                      <span className="text-[var(--muted)]">授权项目：</span>
+                      <span className="text-[var(--muted)]">授权项目</span>
                       {manageableProjects.map((proj) => {
                         const checked = draft.projectIds.includes(proj.project_id);
                         return (
                           <label
                             key={proj.project_id}
-                            className="inline-flex items-center gap-1 rounded-md border border-[var(--line)] bg-[var(--sheet)] px-2 py-1"
+                            className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1 hover:border-[var(--accent)]"
                           >
                             <input
                               type="checkbox"
@@ -896,7 +923,7 @@ function Directory({
                                 }));
                               }}
                             />
-                            <span className="font-mono text-[11px]">{proj.project_id}</span>
+                            <span className="font-mono text-[11.5px]">{proj.project_id}</span>
                           </label>
                         );
                       })}
@@ -907,9 +934,9 @@ function Directory({
                       disabled={dirty || !!grantBusyUserId || savingMembers || (!adminFlag && u.authorized_projects.some(id=>!manageableProjects.some(p=>p.project_id===id))) || (u.status !== 'active' && !draft.projectIds.length) || !assignableRoles.some(r => r.role_id === draft.roleId)}
                       data-testid={`btn-approve-user-${u.user_id}`}
                       onClick={() => setReview({user:u,...draft,revoke:false})}
-                      className="ml-auto inline-flex items-center gap-1.5 rounded-[9px] bg-[var(--primary)] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-60"
+                      className="ml-auto inline-flex h-[32px] items-center gap-1.5 rounded-[8px] bg-[var(--primary)] px-3 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-60"
                     >
-                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
                       <span>{busy ? '处理中…' : revoked ? '重新批准准入' : u.status === 'active' ? '核对授权' : '批准准入'}</span>
                     </button>
                   </div>
@@ -920,35 +947,52 @@ function Directory({
         )}
 
         {adminFlag && !rolesError && !rolesLoading && manageableActiveUsers.length > 0 && (
-          <div className="space-y-2 border-t border-[var(--line)] pt-3">
+          <div className="space-y-2 border-t border-[var(--line)] pt-4">
             <div className="text-[12px] font-medium text-[var(--muted)]">已准入活跃账号</div>
-            <div className="divide-y divide-[var(--line)] rounded-xl border border-[var(--line)] bg-[var(--paper)]">
+            <div className="divide-y divide-[var(--line)] overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--sheet)]">
               {manageableActiveUsers.map((u) => (
                 <div
                   key={u.user_id}
                   data-testid={`active-user-row-${u.user_id}`}
-                  className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-[13px]"
+                  className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-[13px] transition-colors hover:bg-[var(--tint2)]/50"
                 >
-                  <div>
-                    <span className="font-medium">{u.display_name}</span>
-                    <span className="ml-2 font-mono text-[12px] text-[var(--muted)]">
-                      @{u.username} · {u.role_name} · 项目：{u.authorized_projects.join(', ') || '无'}
+                  <div className="flex min-w-0 items-center gap-3">
+                    <span className="grid size-8 shrink-0 place-items-center rounded-full bg-[var(--tint)] text-xs font-semibold text-[var(--accent)]" aria-hidden="true">
+                      {(u.display_name || u.username)?.[0]}
                     </span>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium text-[var(--ink)]">{u.display_name}</span>
+                        <span className="font-mono text-[11.5px] text-[var(--muted)]">@{u.username}</span>
+                      </div>
+                      <div className="text-[12px] text-[var(--muted)]">
+                        {u.role_name} · 项目：{u.authorized_projects.join(', ') || '无'}
+                      </div>
+                    </div>
                   </div>
-                  <button type="button" disabled={!!editingUser && editingUser!==u.user_id} onClick={() => {
-                    setEditingUser(editingUser === u.user_id ? '' : u.user_id);
-                    setApprovalDrafts(prev => { const next = {...prev}; delete next[u.user_id]; return next; });
-                  }}>{editingUser === u.user_id ? '取消修改' : '修改授权'}</button>
-                  <button
-                    type="button"
-                    disabled={dirty || !!grantBusyUserId || savingMembers}
-                    data-testid={`btn-revoke-user-${u.user_id}`}
-                    onClick={() => setReview({user:u,roleId:u.role_id,projectIds:[],revoke:true})}
-                    className="inline-flex items-center gap-1 rounded-[9px] border border-red-500/35 px-2.5 py-1 text-[12px] text-red-700 hover:bg-red-500/10 dark:text-red-300"
-                  >
-                    <UserX className="h-3.5 w-3.5" />
-                    <span>撤销准入</span>
-                  </button>
+                  <div className="flex shrink-0 items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={!!editingUser && editingUser!==u.user_id}
+                      onClick={() => {
+                        setEditingUser(editingUser === u.user_id ? '' : u.user_id);
+                        setApprovalDrafts(prev => { const next = {...prev}; delete next[u.user_id]; return next; });
+                      }}
+                      className="rounded-lg px-2.5 py-1 text-[12px] font-medium text-[var(--accent)] transition-colors hover:bg-[var(--tint)] disabled:opacity-50"
+                    >
+                      {editingUser === u.user_id ? '取消修改' : '修改授权'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={dirty || !!grantBusyUserId || savingMembers}
+                      data-testid={`btn-revoke-user-${u.user_id}`}
+                      onClick={() => setReview({user:u,roleId:u.role_id,projectIds:[],revoke:true})}
+                      className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[12px] font-medium text-[var(--danger)] transition-colors hover:bg-[var(--rose)] disabled:opacity-50"
+                    >
+                      <UserX className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>撤销准入</span>
+                    </button>
+                  </div>
                 </div>
               ))}
             </div>

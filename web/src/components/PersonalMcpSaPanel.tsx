@@ -440,7 +440,7 @@ function ServiceAccounts({
             setPage(1);
           }}
           placeholder="搜索 client_id、项目或范围…"
-          className="min-w-[200px] flex-1 rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-[13px]"
+          className="h-[36px] min-w-[200px] flex-1 rounded-[9px] border border-[var(--line)] bg-[var(--sheet)] px-3 text-[13px] focus:border-[var(--accent)] focus:outline-none"
         />
         <select
           aria-label="状态筛选"
@@ -450,7 +450,7 @@ function ServiceAccounts({
             setStatusFilter(e.target.value as StatusFilter);
             setPage(1);
           }}
-          className="rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-[13px]"
+          className="h-[36px] rounded-[9px] border border-[var(--line)] bg-[var(--sheet)] px-3 text-[13px] focus:border-[var(--accent)] focus:outline-none"
         >
           <option value="all">全部状态</option>
           <option value="active">仅有效</option>
@@ -598,13 +598,13 @@ function ServiceAccounts({
       {!loading && data && !activeTemplateProject && <p role="status">暂无可接入的授权项目，请核对项目状态和问数权限。</p>}
       {activeTemplateProject && <section
         data-testid="mcp-cli-template-card"
-        className="min-w-0 space-y-4 rounded-[13px] border border-[var(--line)] bg-[var(--sheet)] p-3.5 sm:p-5"
+        className="min-w-0 space-y-4 rounded-[13px] border border-[var(--line)] bg-[var(--sheet)] p-4 sm:p-5"
       >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h3 className="text-[17px] font-semibold">项目 MCP · Streamable HTTP</h3>
-            <p className="mt-0.5 text-[12px] text-[var(--muted)]">
-              项目地址 · <code className="select-all text-sm text-[var(--accent)] [overflow-wrap:anywhere]">{cliEndpointPath}</code>
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0 space-y-1">
+            <h3 className="text-[16px] font-semibold text-[var(--ink)]">项目 MCP · Streamable HTTP</h3>
+            <p className="text-[12.5px] text-[var(--muted)]">
+              项目地址 · <code className="select-all font-mono text-[13px] text-[var(--accent)] [overflow-wrap:anywhere]">{cliEndpointPath}</code>
             </p>
           </div>
           {issuableProjects.length > 0 && (
@@ -613,7 +613,7 @@ function ServiceAccounts({
               data-testid="select-cli-template-project"
               value={activeTemplateProject?.project_id ?? ''}
               onChange={(e) => setSelectedTemplateProjectId(e.target.value)}
-              className="max-w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2 py-1.5 text-sm"
+              className="h-[34px] max-w-full rounded-[8px] border border-[var(--line)] bg-[var(--paper)] px-2.5 text-[13px] focus:border-[var(--accent)] focus:outline-none"
             >
               {issuableProjects.map((proj) => (
                 <option key={proj.project_id} value={proj.project_id}>
@@ -624,33 +624,36 @@ function ServiceAccounts({
           )}
         </div>
 
-        <pre className="overflow-x-auto rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3 font-mono text-[12px] text-[var(--ink)]">
-          <code data-testid="mcp-cli-command-template" className="break-all whitespace-pre-wrap">
-            {cliCommandTemplate}
-          </code>
-        </pre>
-
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="min-w-0 flex-1 basis-64 text-[13px] text-[var(--muted)]">
-            <h4 className="mb-1 font-medium text-[var(--ink)]">验证连接</h4>
-            <ol className="list-decimal space-y-1 pl-5 [overflow-wrap:anywhere]">
-              <li>在支持变量替换的客户端设置 <code>SEMANTICA_MCP_TOKEN</code>。</li>
-              <li>验证账号后连接该地址，依次调用 initialize、notifications/initialized 和 tools/list 检查连接。</li>
-            </ol>
+        <div className="overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--rail)]">
+          <div className="flex items-center justify-between gap-2 border-b border-[var(--line)] px-3.5 py-2">
+            <span className="font-mono text-[11.5px] text-[var(--muted)]">mcp.json 配置模板</span>
+            <button
+              type="button"
+              data-testid="btn-copy-cli-template"
+              onClick={() => {
+                void copyToClipboard(cliCommandTemplate).then(ok => {
+                  setBanner(ok ? {kind:'ok', text:'已复制配置模板，仅含变量占位符。'} : {kind:'error', text:'复制失败，请手动复制模板。'});
+                });
+              }}
+              className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[12px] font-medium text-[var(--sub)] transition-colors hover:bg-[var(--sheet)] hover:text-[var(--accent)]"
+            >
+              <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>复制模板</span>
+            </button>
           </div>
-          <button
-            type="button"
-            data-testid="btn-copy-cli-template"
-            onClick={() => {
-              void copyToClipboard(cliCommandTemplate).then(ok => {
-                setBanner(ok ? {kind:'ok', text:'已复制配置模板，仅含变量占位符。'} : {kind:'error', text:'复制失败，请手动复制模板。'});
-              });
-            }}
-            className="inline-flex items-center gap-1.5 rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-[12px] font-medium hover:bg-[var(--hover)]"
-          >
-            <Copy className="h-3.5 w-3.5" />
-            <span>复制模板</span>
-          </button>
+          <pre className="overflow-x-auto p-3.5 font-mono text-[12px] leading-relaxed text-[var(--ink)]">
+            <code data-testid="mcp-cli-command-template" className="break-all whitespace-pre-wrap">
+              {cliCommandTemplate}
+            </code>
+          </pre>
+        </div>
+
+        <div className="rounded-xl bg-[var(--tint2)]/70 px-3.5 py-2.5 text-[12.5px] text-[var(--sub)]">
+          <h4 className="mb-1 font-medium text-[var(--ink)]">验证连接</h4>
+          <ol className="list-decimal space-y-1 pl-5 [overflow-wrap:anywhere]">
+            <li>在支持变量替换的客户端设置 <code className="rounded bg-[var(--sheet)] px-1 py-0.5 font-mono text-[11.5px] text-[var(--ink)]">SEMANTICA_MCP_TOKEN</code>。</li>
+            <li>验证账号后连接该地址，依次调用 initialize、notifications/initialized 和 tools/list 检查连接。</li>
+          </ol>
         </div>
       </section>}
 

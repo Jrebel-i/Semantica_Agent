@@ -357,15 +357,15 @@ export function PersonalSkillsPanel({ onUnauthorized, onImported }: PersonalSkil
   return (
     <section data-testid="personal-skills-section" className="space-y-4">
       {/* Header Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-4">
-        <div>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0 flex-1">
           <h2 className="text-[17px] font-semibold">个人 Skill 技能包管理</h2>
-          <p className="mt-0.5 text-[12px] text-[var(--muted)]">
+          <p className="mt-1 text-[13px] text-[var(--muted)]">
             个人技能按登录账号严格隔离，仅当前用户可见与挂载；启停状态在下次问数或新建会话轮次时固定生效。
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
           <button
             type="button"
             data-testid="btn-open-create-skill"

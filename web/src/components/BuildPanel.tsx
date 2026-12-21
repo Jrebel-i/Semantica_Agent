@@ -3,7 +3,8 @@ import { Link } from 'react-router-dom';
 import { buildWorkbenchPath } from '../lib/routes';
 import { AssetImpacts } from './AssetImpacts';
 import { BuildImpact } from './BuildDiffPanel';
-import { ArrowRight, Files, Layers, Send } from 'lucide-react';
+import { ArrowRight, Files, Layers, RefreshCw, Send } from 'lucide-react';
+import { EmptyState } from './ui/EmptyState';
 import { PageHeader } from './ui/PageHeader';
 import { StatusBadge } from './ui/StatusBadge';
 import { useEffect, useRef, useState } from 'react';
@@ -16,8 +17,8 @@ import { DocumentPolicy, policyLabel } from './DocumentPolicy';
 import { AccessibleModal } from './AccessibleModal';
 import { RequestStateView, type RequestViewState } from './RequestStateView';
 
-const secondary = 'rounded-lg border border-[var(--line)] px-3 py-1.5 hover:bg-[var(--hover)] disabled:opacity-50';
-const primary = 'rounded-lg bg-[var(--primary)] px-3 py-1.5 text-white hover:bg-[var(--primary-hover)] disabled:opacity-50';
+const secondary = 'wb-btn wb-btn-border disabled:opacity-50';
+const primary = 'wb-btn wb-btn-primary disabled:opacity-50';
 const stages: Record<string, string> = {
   queued: '排队中', graph: '写入图索引', vectors: '写入向量索引',
   missing_index: '索引缺失，需重新构建',
@@ -295,7 +296,7 @@ export function BuildPanel({ project, canGovernDocuments, canDebug, onUnauthoriz
               }} />
           )}
           <button className={secondary} disabled={submitting} onClick={() => setRequest({ page: history.page })}>
-            刷新构建记录
+            <RefreshCw size={14} aria-hidden="true" />刷新构建记录
           </button>
           <button className={secondary} disabled={locked} onClick={() => openConfirmation('full')}>全量构建</button>
           <button className={primary} disabled={locked || !history.current}
@@ -326,7 +327,10 @@ export function BuildPanel({ project, canGovernDocuments, canDebug, onUnauthoriz
         )}
       </div>
       {!warehouse && history.report && <BuildImpact report={history.report} />}
-      {history.items.length === 0 && <p className="text-[var(--muted)]">暂无构建记录</p>}
+      {history.items.length === 0 && (
+        <EmptyState icon={<Layers size={24} />} title="暂无构建记录"
+          description="首次发布请点击右上角「全量构建」生成图索引与向量索引，通过校验后自动切换为生效版本。" />
+      )}
       {history.items.map(job => (
         <article key={job.job_id} ref={focusId === job.job_id ? target : undefined} tabIndex={-1}
           className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-4 focus:outline-[var(--accent)]">

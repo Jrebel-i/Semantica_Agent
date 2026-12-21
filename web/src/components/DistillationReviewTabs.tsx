@@ -254,38 +254,38 @@ export function OverviewTab({
         </Notice>
       )}
 
-      <div className="grid gap-2.5 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-3 sm:grid-cols-2">
-        <div>
-          <span className="text-[var(--muted)]">整树 C 基准 (base_c_commit)：</span>
-          <span data-testid="frozen-base-c-commit" className="font-mono text-[var(--ink)]">
+      <div className="grid gap-3 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-4 text-[13px] sm:grid-cols-2">
+        <div className="space-y-0.5">
+          <div className="text-[11px] text-[var(--muted)]">整树 C 基准 (base_c_commit)</div>
+          <div data-testid="frozen-base-c-commit" className="font-mono text-xs text-[var(--ink)]">
             {activeView.base_c_commit ?? '未冻结'}
-          </span>
+          </div>
         </div>
-        <div>
-          <span className="text-[var(--muted)]">清单版本与摘要：</span>
-          <span className="font-mono text-[var(--ink)]">
+        <div className="space-y-0.5">
+          <div className="text-[11px] text-[var(--muted)]">清单版本与摘要</div>
+          <div className="font-mono text-xs text-[var(--ink)]">
             {activeView.manifest_version ?? 'v1'} · {activeView.manifest_sha256.slice(0, 14)}…
-          </span>
+          </div>
         </div>
-        <div>
-          <span className="text-[var(--muted)]">A 区冻结快照：</span>
-          <span data-testid="frozen-a-snapshot" className="font-mono text-[var(--ink)]">
+        <div className="space-y-0.5">
+          <div className="text-[11px] text-[var(--muted)]">A 区冻结快照</div>
+          <div data-testid="frozen-a-snapshot" className="font-mono text-xs text-[var(--ink)]">
             {activeView.a_snapshot_ref ?? 'a_snap_empty'}
-          </span>
+          </div>
         </div>
         {!isKnowledgeOnly && (
-          <div>
-            <span className="text-[var(--muted)]">B 区冻结快照：</span>
-            <span data-testid="frozen-b-snapshot" className="font-mono text-[var(--ink)]">
+          <div className="space-y-0.5">
+            <div className="text-[11px] text-[var(--muted)]">B 区冻结快照</div>
+            <div data-testid="frozen-b-snapshot" className="font-mono text-xs text-[var(--ink)]">
               {activeView.b_snapshot_ref ?? 'b_snap_empty'}
-            </span>
+            </div>
           </div>
         )}
-        <div className="sm:col-span-2">
-          <span className="text-[var(--muted)]">证据摘要 (evidence_sha256)：</span>
-          <span data-testid="frozen-evidence-sha" className="font-mono text-[var(--ink)]">
+        <div className="space-y-0.5 sm:col-span-2">
+          <div className="text-[11px] text-[var(--muted)]">证据摘要 (evidence_sha256)</div>
+          <div data-testid="frozen-evidence-sha" className="font-mono text-xs text-[var(--ink)]">
             {activeView.evidence_sha256 ? `${activeView.evidence_sha256.slice(0, 20)}…` : '待补全'}
-          </span>
+          </div>
         </div>
       </div>
 
@@ -302,13 +302,13 @@ export function OverviewTab({
           Boolean(detail.committed_sha)) && (
           <div
             data-testid="commit-status-card"
-            className="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-3"
+            className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-4"
           >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <div className="font-semibold text-[var(--ink)]">
-                  Git 原子提交与构建状态：
-                  <span data-testid="commit-status-value" className="ml-1 font-mono">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="min-w-0 flex-1 space-y-2">
+                <div className="flex flex-wrap items-center gap-2 font-semibold text-[var(--ink)]">
+                  <span>Git 原子提交与构建状态</span>
+                  <span data-testid="commit-status-value" className="font-mono">
                     <StatusBadge tone={detail.commit_status === 'committed' ? 'green' : detail.commit_status === 'conflict' ? 'danger' : 'amber'}>
                       {detail.commit_status ?? 'not_committed'}
                     </StatusBadge>

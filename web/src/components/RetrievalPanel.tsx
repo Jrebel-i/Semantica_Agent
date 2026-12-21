@@ -22,7 +22,7 @@ const channelLabels = new Map<string, string>([
 ]);
 const zones = [['C', '已审语义'], ['A', '业务文档'], ['B', '数仓元数据']] as const;
 const publishedKinds = new Set(['concept', 'metric', 'binding', 'scenario', 'pending_metric']);
-const field = 'min-w-0 rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2';
+const field = 'min-w-0 rounded-[9px] border border-[var(--line)] bg-[var(--sheet)] px-3 py-1.5 text-sm focus:border-[var(--accent)] focus:outline-none';
 
 function formatScore(value: number | null) {
   return value === null ? '—' : Number(value.toFixed(5)).toString();
@@ -161,48 +161,78 @@ export function RetrievalPanel({ project, canReadAssets, onUnauthorized }: {
 
   return (
     <section className="space-y-5 text-sm [overflow-wrap:anywhere]">
-      <PageHeader title="检索调试" />
-      <form className="min-w-0 space-y-4 border-y border-[var(--line)] py-4"
+      <PageHeader title="检索调试"
+        badge={results && <span className="wb-chip font-mono">PostgreSQL · {results.release_id.slice(0, 8)}</span>} />
+      <form className="min-w-0 space-y-3.5 border-b border-[var(--line)] pb-5"
         onSubmit={event => {
           event.preventDefault();
           search(new FormData(event.currentTarget));
         }}>
-        <div className="flex flex-wrap items-center gap-3">
-          <label className="flex min-w-0 grow flex-wrap items-center gap-2">指定发布号
-            <input className={`${field} grow font-mono`} placeholder="留空使用当前生效发布" value={release}
-              pattern="[0-9a-f]{32}" title="32 位小写十六进制发布号" onChange={event => setRelease(event.target.value)} />
-          </label>
-          {release && <button type="button" className="text-[var(--accent)]" onClick={() => setRelease('')}>使用当前生效发布</button>}
-        </div>
-        <p className="text-xs text-[var(--muted)]">历史依据固定原发布，读取时重新核验当前权限。归档或关闭召回后，历史文档仍按授权阅读。</p>
-        <div className="flex flex-wrap gap-3">
-          <input className={field + ' grow basis-64'} aria-label="检索内容" maxLength={512} value={query}
-            onChange={event => setQuery(event.target.value)} placeholder="输入业务问题或资产名称" />
-          <label className="flex items-center gap-2">结果上限
-            <input className={field + ' w-20'} type="number" name="limit" defaultValue={8} min={1} max={20} required />
-          </label>
-          <button className="flex items-center gap-2 rounded-lg bg-[var(--primary)] px-4 py-2 text-white hover:bg-[var(--primary-hover)]"
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="relative min-w-[220px] flex-1">
+            <Search size={16} className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-[var(--muted)]" aria-hidden="true" />
+            <input
+              className="h-[42px] w-full rounded-[10px] border border-[var(--line)] bg-[var(--sheet)] pl-10 pr-3.5 text-sm placeholder:text-[var(--muted)] focus:border-[var(--accent)] focus:outline-none"
+              aria-label="检索内容" maxLength={512} value={query}
+              onChange={event => setQuery(event.target.value)} placeholder="输入业务问题或资产名称" />
+          </div>
+          <button className="inline-flex h-[42px] shrink-0 items-center gap-2 rounded-[10px] bg-[var(--primary)] px-5 text-sm font-medium text-white transition-colors hover:bg-[var(--primary-hover)] disabled:opacity-50"
             disabled={!query.trim() || loading}>
-            <Search size={16} />{loading ? '检索中…' : '检索'}
+            <Search size={16} aria-hidden="true" />{loading ? '检索中…' : '检索'}
           </button>
         </div>
-        <div className="flex flex-wrap gap-x-5 gap-y-2">
+
+        <div className="flex flex-wrap items-center justify-between gap-x-5 gap-y-2.5 text-[13px]">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+            <span className="text-[var(--muted)]">检索来源</span>
+            {sources.map(([key, name]) => (
+              <label key={key} className="inline-flex cursor-pointer items-center gap-1.5 text-[var(--ink)]">
+                <input type="checkbox" defaultChecked name={key} />
+                <span>{key} 区 · {name}</span>
+              </label>
+            ))}
+          </div>
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+            <label className="inline-flex cursor-pointer items-center gap-1.5 text-[var(--ink)]">
+              <input type="checkbox" name="rerank" defaultChecked />
+              <span>重排</span>
+            </label>
+            <label className="inline-flex items-center gap-2 text-[var(--muted)]">
+              <span>结果上限</span>
+              <input className={field + ' w-[68px] text-center text-[var(--ink)]'} type="number" name="limit" defaultValue={8} min={1} max={20} required />
+            </label>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[13px]">
           <span className="text-[var(--muted)]">召回方式</span>
           {channels.map(([key, name]) => (
-            <label key={key}><input type="checkbox" defaultChecked name={key} /> {name}</label>
+            <label key={key} className="inline-flex cursor-pointer items-center gap-1.5 text-[var(--sub)]">
+              <input type="checkbox" defaultChecked name={key} />
+              <span>{name}</span>
+            </label>
           ))}
-          <label><input type="checkbox" name="rerank" defaultChecked /> 重排</label>
         </div>
-        <div className="flex flex-wrap gap-x-5 gap-y-2">
-          <span className="text-[var(--muted)]">检索来源</span>
-          {sources.map(([key, name]) => (
-            <label key={key}><input type="checkbox" defaultChecked name={key} /> {key} 区 · {name}</label>
-          ))}
+
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-[10px] bg-[var(--rail)]/70 px-3.5 py-2 text-[12px]">
+          <label className="flex min-w-[220px] flex-1 flex-wrap items-center gap-2 text-[var(--sub)]">
+            <span className="shrink-0 font-medium">指定发布号</span>
+            <input className={`${field} min-w-[180px] flex-1 font-mono text-[12px]`} placeholder="留空使用当前生效发布" value={release}
+              pattern="[0-9a-f]{32}" title="32 位小写十六进制发布号" onChange={event => setRelease(event.target.value)} />
+          </label>
+          {release && (
+            <button type="button" className="shrink-0 rounded-md px-2 py-1 font-medium text-[var(--accent)] hover:bg-[var(--tint)]" onClick={() => setRelease('')}>
+              使用当前生效发布
+            </button>
+          )}
+          <span className="w-full text-[11.5px] text-[var(--muted)]">
+            历史依据固定原发布，读取时重新核验当前权限。归档或关闭召回后，历史文档仍按授权阅读。
+          </span>
         </div>
       </form>
       {error && (
-        <div role="alert" className="flex flex-wrap justify-between gap-2 rounded-lg bg-amber-500/10 p-3">
-          {error.message}
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--warm)] px-4 py-3 text-[var(--warning)]">
+          <span>{error.message}</span>
           {error.retry && (
             <button className="font-semibold underline" onClick={() => error.retry && void request(error.retry)}>
               重新检索
@@ -218,68 +248,74 @@ export function RetrievalPanel({ project, canReadAssets, onUnauthorized }: {
         <div className="space-y-3">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <h2 className="text-base font-semibold">「{results.request.query}」· {results.hits.length} 条结果</h2>
-            <span className="text-xs text-[var(--muted)]">{results.request.release_id ? '指定发布' : '检索时生效发布'} · {results.release_id}</span>
-            {!results.request.release_id && <button className="text-[var(--accent)] underline" onClick={() => {
-              setRelease(results.release_id);
-              setResults(prev => prev ? { ...prev, request: { ...prev.request, release_id: prev.release_id } } : prev);
-            }}>固定此发布</button>}
+            <div className="flex flex-wrap items-center gap-3 text-xs text-[var(--muted)]">
+              <span className="font-mono">{results.request.release_id ? '指定发布' : '检索时生效发布'} · {results.release_id}</span>
+              {!results.request.release_id && <button className="font-medium text-[var(--accent)] hover:underline" onClick={() => {
+                setRelease(results.release_id);
+                setResults(prev => prev ? { ...prev, request: { ...prev.request, release_id: prev.release_id } } : prev);
+              }}>固定此发布</button>}
+            </div>
           </div>
-          <div className="flex flex-wrap gap-x-5 gap-y-1 rounded-lg bg-[var(--rail)] px-3 py-2 text-[13px]">
+          <div className="flex flex-wrap gap-x-5 gap-y-1 rounded-[10px] bg-[var(--rail)] px-3.5 py-2 text-[13px] text-[var(--sub)]">
             <span>实际后端 · {results.storage_backend === 'postgresql' ? 'PostgreSQL' : '未提供'}</span>
             <span>实际通道 · {results.channels
               ? results.channels.map(key => channelLabels.get(key) ?? '其他通道').join('、') || '无'
               : '未提供'}</span>
           </div>
           {results.degraded.length > 0 && (
-            <p role="status" className="rounded-lg bg-amber-500/10 p-3">检索降级 · {results.degraded.join('；')}</p>
+            <p role="status" className="rounded-xl bg-[var(--warm)] px-4 py-3 text-[var(--warning)]">检索降级 · {results.degraded.join('；')}</p>
           )}
-          {results.a_recall_enabled === false && <p className="rounded-lg bg-[var(--tint)] p-3">A 区在线召回已关闭，业务文档未参与检索。</p>}
+          {results.a_recall_enabled === false && <p className="rounded-xl bg-[var(--tint)] px-4 py-3 text-[var(--accent)]">A 区在线召回已关闭，业务文档未参与检索。</p>}
           {!results.hits.length && !results.degraded.length && !(results.a_recall_enabled === false && results.request.zones.every(zone => zone === 'A')) && <p role="status">未命中，请尝试缩短关键词或调整检索范围。</p>}
           {results.hits.map(hit => (
-            <article key={hit.ref} className="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-4">
+            <article key={hit.ref} className="space-y-2.5 rounded-[13px] border border-[var(--line)] bg-[var(--sheet)] p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="text-base font-semibold">{hit.title}</h3>
-                <span className="rounded-md bg-[var(--tint)] px-2 py-1 text-xs text-[var(--accent)]">
+                <h3 className="text-[15px] font-semibold text-[var(--ink)]">{hit.title}</h3>
+                <span className="wb-chip">
                   {hit.zone} 区 · {hit.supplemental ? '补充出处' : '直接命中'}
                 </span>
               </div>
               <p className="text-xs text-[var(--muted)]">{hit.kind} · {hit.zone==='C' ? hit.source_path ? <EvidenceLocation item={hit}/> : '仅摘要' : hit.source}</p>
-              <p>{hit.snippet}</p>
+              <p className="leading-6 text-[var(--ink)]">{hit.snippet}</p>
               {hit.zone === 'C' && (
-                <p className="font-medium text-[var(--accent)]">
+                <p className="text-[13px] font-medium text-[var(--accent)]">
                   已审业务定义{project.type === 'warehouse' && (hit.sql_eligible ? ' · 有效绑定' : ' · 路径待核验，仅供解释')}
                 </p>
               )}
-              {hit.reasons.length > 0 && <p className="bg-amber-500/10 p-2">{hit.reasons.join('；')}</p>}
-              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line)] pt-2 text-[13px]">
-                <span>得分 {formatScore(hit.score)} · 重排分 {formatScore(hit.rerank_score)}</span>
-                {canReadAssets && ((project.type === 'warehouse' && hit.zone === 'C' && hit.source_path && !hit.reasons.length && publishedKinds.has(hit.kind)) ||
-                  (hit.zone === 'A' && documentCitation(hit.source))) && (
-                  <button className="font-medium text-[var(--accent)] underline" onClick={() => void openAsset(hit)}>打开同版资产</button>
-                )}
-                <button className="font-semibold text-[var(--accent)] hover:underline"
-                  aria-label={results.hits.some(other => other !== hit && other.title === hit.title)
-                    ? '查看来源 · ' + hit.title + ' · ' + (hit.zone==='C' ? hit.anchor ?? hit.ref : hit.source)
-                    : '查看来源 · ' + hit.title}
-                  onClick={() => void request({
-                    ...results.request, release_id: results.release_id,
-                    evidence_ref: hit.ref,
-                  })}>
-                  查看来源
-                </button>
+              {hit.reasons.length > 0 && <p className="rounded-lg bg-[var(--warm)] px-3 py-2 text-[13px] text-[var(--warning)]">{hit.reasons.join('；')}</p>}
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line)] pt-2.5 text-[13px] text-[var(--sub)]">
+                <span className="font-mono text-xs">得分 {formatScore(hit.score)} · 重排分 {formatScore(hit.rerank_score)}</span>
+                <div className="flex flex-wrap items-center gap-3">
+                  {canReadAssets && ((project.type === 'warehouse' && hit.zone === 'C' && hit.source_path && !hit.reasons.length && publishedKinds.has(hit.kind)) ||
+                    (hit.zone === 'A' && documentCitation(hit.source))) && (
+                    <button className="font-medium text-[var(--accent)] hover:underline" onClick={() => void openAsset(hit)}>打开同版资产</button>
+                  )}
+                  <button className="font-semibold text-[var(--accent)] hover:underline"
+                    aria-label={results.hits.some(other => other !== hit && other.title === hit.title)
+                      ? '查看来源 · ' + hit.title + ' · ' + (hit.zone==='C' ? hit.anchor ?? hit.ref : hit.source)
+                      : '查看来源 · ' + hit.title}
+                    onClick={() => void request({
+                      ...results.request, release_id: results.release_id,
+                      evidence_ref: hit.ref,
+                    })}>
+                    查看来源
+                  </button>
+                </div>
               </div>
               {source?.ref === hit.ref && (
-                <pre className="max-h-80 overflow-auto whitespace-pre-wrap rounded-lg bg-[var(--rail)] p-3" role="status">
+                <pre className="max-h-80 overflow-auto whitespace-pre-wrap rounded-lg border border-[var(--line)] bg-[var(--rail)] p-3 font-mono text-xs" role="status">
                   {source.text ?? '正在读取原文…'}
                 </pre>
               )}
-              <details className="space-y-1 text-[13px] text-[var(--muted)]">
-                <summary className="cursor-pointer">检索路径与得分</summary>
-                <p>{hit.ref}</p>
-                {hit.paths.map(path => <p key={path}>{path}</p>)}
-                {Object.entries(hit.scores).map(([key, score]) => (
-                  <p key={key}>{channelLabels.get(key) ?? '其他通道'} · {formatScore(score)} · 第 {hit.ranks[key]} 名</p>
-                ))}
+              <details className="space-y-1 text-[12.5px] text-[var(--muted)]">
+                <summary className="w-fit cursor-pointer hover:text-[var(--accent)]">检索路径与得分</summary>
+                <div className="mt-1.5 space-y-1 rounded-lg bg-[var(--rail)]/70 p-2.5 font-mono text-xs">
+                  <p>{hit.ref}</p>
+                  {hit.paths.map(path => <p key={path}>{path}</p>)}
+                  {Object.entries(hit.scores).map(([key, score]) => (
+                    <p key={key}>{channelLabels.get(key) ?? '其他通道'} · {formatScore(score)} · 第 {hit.ranks[key]} 名</p>
+                  ))}
+                </div>
               </details>
             </article>
           ))}

@@ -194,10 +194,10 @@ export function PersonalEnvVarsPanel({ onUnauthorized }: PersonalEnvVarsPanelPro
 
   return (
     <section data-testid="personal-env-vars-section" className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--line)] bg-[var(--sheet)] p-4">
-        <div>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0 flex-1">
           <h2 className="text-[17px] font-semibold">个人环境变量配置</h2>
-          <p className="mt-0.5 text-[12px] text-[var(--muted)]">
+          <p className="mt-1 text-[13px] text-[var(--muted)]">
             敏感变量使用 AES-GCM 加密保存，编辑时不回显旧明文且仅支持替换；系统保留变量（如{' '}
             <span className="font-mono">
               {reservedPrefixes.slice(0, 4).join(', ') || 'SEMANTICA_, AUTH_'}
@@ -210,7 +210,7 @@ export function PersonalEnvVarsPanel({ onUnauthorized }: PersonalEnvVarsPanelPro
           type="button"
           data-testid="btn-open-add-env"
           onClick={openAddModal}
-          className="inline-flex items-center gap-1.5 rounded-[9px] bg-[var(--primary)] px-3.5 py-1.5 text-[13px] font-medium text-white hover:bg-[var(--primary-hover)]"
+          className="inline-flex shrink-0 items-center gap-1.5 rounded-[9px] bg-[var(--primary)] px-3.5 py-2 text-[13px] font-medium text-white hover:bg-[var(--primary-hover)]"
         >
           <Plus className="h-3.5 w-3.5" />
           <span>新增变量</span>

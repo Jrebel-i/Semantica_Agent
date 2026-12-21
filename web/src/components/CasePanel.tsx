@@ -1,3 +1,6 @@
+import {ClipboardCheck, Plus, Upload} from 'lucide-react';
+import {EmptyState} from './ui/EmptyState';
+import {StatusBadge} from './ui/StatusBadge';
 import {useDraftDismissal} from './useDraftDismissal';
 import {CaseImport} from './CaseImport';
 import {GoldForm} from './GoldForm';
@@ -12,8 +15,8 @@ type Page=components['schemas']['EvalCasePage'];
 type Props={onRelease?:(id:string|null)=>void;onEligibility?:(eligible:boolean)=>void;onDenied?:(id:string|null)=>void;selection?:{ids:string[];change:(ids:string[],row?:Item)=>void};project:components['schemas']['ProjectItem'];onUnauthorized?:ApiRequestOptions['onUnauthorized']};
 type Action='approve'|'disable'|'enable'|'edit';
 const labels={pending_review:'待审未启用',approved:'已启用',disabled:'已停用'};
-const control='rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 disabled:opacity-50';
-const primary='rounded-lg bg-[var(--primary)] px-3 py-2 text-white disabled:opacity-50';
+const control='h-[36px] rounded-[9px] border border-[var(--line)] bg-[var(--sheet)] px-3 text-[13px] transition-colors hover:bg-[var(--hover)] disabled:opacity-50';
+const primary='inline-flex h-[36px] items-center gap-1.5 rounded-[9px] bg-[var(--primary)] px-3.5 text-[13px] font-medium text-white transition-colors hover:bg-[var(--primary-hover)] disabled:opacity-50';
 
 export function CasePanel(props:Props){
   return <CaseList key={props.project.project_id} {...props}/>;
@@ -144,12 +147,20 @@ function CaseList({project,onUnauthorized,selection,onDenied,onEligibility,onRel
 
   const trace=requestId?' request_id: '+requestId:'';
   if(denied) return <p role="alert">无权操作当前项目题库。{trace}</p>;
-  return <section className="space-y-3 text-sm [overflow-wrap:anywhere]">
-    <h2 className="text-base font-semibold">题库管理 · {project.name}</h2>
-    <p className="text-[var(--muted)]">新题待审、未运行，审定后启用。题库状态不代表评测结果，停用不影响历史报告。</p>
+  return <section className="space-y-4 text-sm [overflow-wrap:anywhere]">
+    <div className="flex flex-wrap items-start justify-between gap-3">
+      <div className="min-w-0 flex-1">
+        <h2 className="text-[16px] font-semibold">题库管理 · {project.name}</h2>
+        <p className="mt-0.5 text-[13px] text-[var(--muted)]">新题待审、未运行，审定后启用。题库状态不代表评测结果，停用不影响历史报告。</p>
+      </div>
+      {page && writable && <div className="flex shrink-0 flex-wrap items-center gap-2">
+        <button className={primary} onClick={()=>{setCreating('single');setNotice('');}}><Plus size={14} aria-hidden="true"/>新增题目</button>
+        <button className={control+' inline-flex items-center gap-1.5'} onClick={()=>{setCreating('batch');setNotice('');}}><Upload size={14} aria-hidden="true"/>批量导入</button>
+      </div>}
+    </div>
     <form onSubmit={e=>{e.preventDefault();setQuery({...query,page:'1',keyword:keyword.trim()});}}>
-      <fieldset className="flex min-w-0 flex-wrap gap-2" disabled={writing}>
-        <input className={control+' min-w-0 grow'} type="search" aria-label="搜索题库" placeholder="搜索问题或题号"
+      <fieldset className="flex min-w-0 flex-wrap items-center gap-2" disabled={writing}>
+        <input className={control+' min-w-[200px] flex-1'} type="search" aria-label="搜索题库" placeholder="搜索问题或题号"
           value={keyword} maxLength={160} onChange={e=>setKeyword(e.target.value)}/>
         <select ref={filter} className={control} aria-label="题目状态" value={query.status}
           onChange={e=>setQuery({...query,page:'1',keyword:keyword.trim(),status:e.target.value})}>
@@ -160,13 +171,9 @@ function CaseList({project,onUnauthorized,selection,onDenied,onEligibility,onRel
         <button className={control} type="button" onClick={()=>setQuery({...query})}>刷新题库</button>
       </fieldset>
     </form>
-    {notice && <p role="status">{notice}</p>}
+    {notice && <p role="status" className="rounded-xl bg-[var(--tint)] px-3.5 py-2.5 text-[13px] text-[var(--accent)]">{notice}</p>}
     {page && writable && !query.keyword && !query.status && page.total_pages<=1 && !page.items.some(row=>row.status==='approved') &&
-      <p>未运行 · 请先审定并启用题目。</p>}
-    {page && writable && <div className="flex flex-wrap gap-2">
-      <button className={primary} onClick={()=>{setCreating('single');setNotice('');}}>新增题目</button>
-      <button className={control} onClick={()=>{setCreating('batch');setNotice('');}}>批量导入</button>
-    </div>}
+      <p className="text-[13px] text-[var(--muted)]">未运行 · 请先审定并启用题目。</p>}
     {creating && writable && <CaseImport base={base} project={project} batch={creating==='batch'}
       onUnauthorized={onUnauthorized} onClose={()=>setCreating(null)}
       onDenied={deny}
@@ -176,27 +183,38 @@ function CaseList({project,onUnauthorized,selection,onDenied,onEligibility,onRel
         setNotice('已新增 '+count+' 题，待审未启用。');
         setQuery({...query,page:'1',keyword:'',status:''});
       }}/>}
-    {loading && <p role="status">正在读取题库…</p>}
-    {!item && problem && <p role="alert">{problem}{trace}</p>}
+    {loading && <p role="status" className="text-[13px] text-[var(--muted)]">正在读取题库…</p>}
+    {!item && problem && <p role="alert" className="rounded-xl bg-[var(--rose)] px-3.5 py-2.5 text-[13px] text-[var(--danger)]">{problem}{trace}</p>}
     {page && <>
-      {!page.items.length && <p role="status">没有符合条件的题目。</p>}
+      {!page.items.length && (
+        <div role="status">
+          <EmptyState icon={<ClipboardCheck size={24} />} title="没有符合条件的题目。"
+            description={writable ? '点击右上角「新增题目」或「批量导入」创建评测用例，也可从历史工单转入。' : '当前筛选条件下暂无评测用例。'} />
+        </div>
+      )}
+      {page.items.length > 0 && <div className="space-y-2">
       {page.items.map(row=><div key={row.case_id} className="flex items-center gap-3">
         {selection && row.status==='approved' && <input className="size-4 shrink-0 accent-[var(--primary)]" type="checkbox"
           aria-label={'选择 '+row.case_id} checked={selection.ids.includes(row.case_id)}
           disabled={selection.ids.length>=100 && !selection.ids.includes(row.case_id)}
           onChange={e=>selection.change(e.target.checked?[...selection.ids,row.case_id]:selection.ids.filter(id=>id!==row.case_id),row)}/>}
-        <button className="flex w-full flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-4 text-left hover:bg-[var(--hover)]"
+        <button className="flex w-full flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--line)] bg-[var(--sheet)] px-4 py-3.5 text-left transition-colors hover:bg-[var(--tint2)]/60"
         onClick={()=>{setItem(row);setNotice('');}}>
-        <span className="min-w-0">
+        <span className="min-w-0 flex-1">
           <span className="text-xs text-[var(--muted)]">{row.case_id} · 修订 {row.revision} · {row.ticket_id?'工单 '+row.ticket_id:'人工录入'}</span>
-          <strong className="mt-1 block text-[15px]">{row.gold.question}</strong>
+          <strong className="mt-1 block text-[15px] font-medium text-[var(--ink)]">{row.gold.question}</strong>
         </span>
-        <span className="text-[var(--accent)]">{labels[row.status]} ›</span>
+        <StatusBadge tone={row.status==='approved'?'green':row.status==='pending_review'?'amber':'neutral'}>
+          {labels[row.status]} ›
+        </StatusBadge>
       </button></div>)}
-      <div className="flex flex-wrap items-center gap-3 text-xs">
-        共 {page.total} 题{page.total_pages>0 && ' · 第 '+page.page+' / '+page.total_pages+' 页'}
-        <button className={control} disabled={page.page<=1} onClick={()=>setQuery({...query,page:String(page.page-1)})}>上一页</button>
-        <button className={control} disabled={page.page>=page.total_pages} onClick={()=>setQuery({...query,page:String(page.page+1)})}>下一页</button>
+      </div>}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--line)] pt-3 text-xs text-[var(--muted)]">
+        <span>共 {page.total} 题{page.total_pages>0 && ' · 第 '+page.page+' / '+page.total_pages+' 页'}</span>
+        <div className="flex items-center gap-2">
+          <button className={control} disabled={page.page<=1} onClick={()=>setQuery({...query,page:String(page.page-1)})}>上一页</button>
+          <button className={control} disabled={page.page>=page.total_pages} onClick={()=>setQuery({...query,page:String(page.page+1)})}>下一页</button>
+        </div>
       </div>
     </>}
     <AccessibleModal open={!!item} title="核对题目金标" maxWidthClass="max-w-2xl" onClose={exit.dismiss}>

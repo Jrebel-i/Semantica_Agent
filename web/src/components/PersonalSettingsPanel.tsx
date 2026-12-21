@@ -46,18 +46,18 @@ export function PersonalSettingsPanel(props: Props) {
     state?.section === 'credentials' ? 'credentials' : typeof initialAgent === 'string' ? 'models' : state?.skills ? 'skills' : 'account',
   );
   const pageDirty = usePageDirty();
-  function switchSection(next: Section) {
+  function switchSection(next: Section, moveFocus = false) {
     if (section === next) return;
     if (pageDirty() && !window.confirm('切换栏目将放弃未保存的更改，继续吗？')) return;
     setSection(next);
-    document.getElementById(`settings-${next}`)?.focus();
+    if (moveFocus) document.getElementById(`settings-${next}`)?.focus();
   }
   function returnToAsk() {
     navigate(buildWorkbenchPath({ projectId, view: 'ask' }));
   }
-  const back = <><ArrowLeft size={16} />返回问数</>;
+  const back = <><ArrowLeft size={16} aria-hidden="true" />返回问数</>;
   return <div data-testid="personal-settings-panel" className="mx-auto min-w-0 space-y-5 text-[var(--ink)] [overflow-wrap:anywhere]">
-    <h1 className="text-[26px] font-semibold">个人设置</h1>
+    <h1 className="text-[26px] font-semibold tracking-tight">个人设置</h1>
     <div data-testid="settings-mobile-bar" className="flex items-center justify-between gap-2 min-[721px]:hidden">
       <button data-testid="btn-settings-return-workbench" onClick={returnToAsk} className={control + ' flex items-center gap-1'}>{back}</button>
       <select aria-label="切换设置页面" data-testid="settings-mobile-select" className={control}
@@ -66,22 +66,22 @@ export function PersonalSettingsPanel(props: Props) {
       </select>
     </div>
     <div className="hidden items-center justify-between gap-3 border-b border-[var(--line)] min-[721px]:flex">
-      <div role="tablist" aria-label="个人设置栏目" className="flex min-w-0 gap-4 overflow-x-auto whitespace-nowrap max-[720px]:hidden">
+      <div role="tablist" aria-label="个人设置栏目" className="flex min-w-0 gap-6 overflow-x-auto whitespace-nowrap max-[720px]:hidden">
         {tabs.map(([id, label], index) => <button key={id} id={`settings-${id}`} role="tab"
           data-testid={`settings-tab-${id}`} aria-controls="personal-section" aria-selected={section === id}
-          tabIndex={section === id ? 0 : -1} onClick={() => switchSection(id)}
-          className="border-b-2 border-transparent px-1 py-3 text-sm text-[var(--muted)] outline-offset-[-3px] aria-selected:border-[var(--accent)] aria-selected:font-semibold aria-selected:text-[var(--accent)]"
+          tabIndex={section === id ? 0 : -1} onClick={() => switchSection(id, false)}
+          className="border-b-[2.5px] border-transparent px-0.5 py-2.5 text-[14px] text-[var(--muted)] outline-offset-[-3px] transition-colors hover:text-[var(--ink)] aria-selected:border-[var(--accent)] aria-selected:font-semibold aria-selected:text-[var(--accent)]"
           onKeyDown={event => {
             const count = tabs.length;
             const next = { ArrowRight: (index + 1) % count, ArrowLeft: (index + count - 1) % count,
               Home: 0, End: count - 1 }[event.key];
             if (next === undefined) return;
             event.preventDefault();
-            switchSection(tabs[next][0]);
+            switchSection(tabs[next][0], true);
           }}>{label}</button>)}
       </div>
       <button data-testid="btn-settings-return-desktop" onClick={returnToAsk}
-        className="hidden shrink-0 items-center gap-1 text-sm text-[var(--accent)] min-[721px]:flex">{back}</button>
+        className="hidden shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-sm text-[var(--sub)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--accent)] min-[721px]:flex">{back}</button>
     </div>
     <div id="personal-section" role="tabpanel" aria-labelledby={`settings-${section}`} tabIndex={0}>
       {section === 'account' && session && <Account session={session} onLogout={props.onLogout} />}
