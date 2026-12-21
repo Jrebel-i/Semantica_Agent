@@ -29,7 +29,7 @@ pending_verification_items 或 verification_diffs。统计频次/分布表记录
 逐条写明 reason、start_line、end_line，不可降低严重程度。没有未决项方可返回 ok。
 """
 
-RULE = """
+F8A4D1E_RULE = """
 review_notices 是程序已记录的提示。只对会使当前候选事实错误或不完整的问题提出阻断，
 不要把提示本身复制到 pending_verification_items 或 verification_diffs。
 NAVIGATION_PREVIEW 所在行仅供导航，必须路由为 SKIP_DISTILL / skip / note 并逐字复制原文行，
@@ -47,6 +47,10 @@ WHERE 预览单元格）不得产生 pending_verification_items 或 verification
 若独立公式不全、引用错误、口径冲突、必需条件缺失或缺乏业务证据仍须列为待核对，
 逐条写明 reason、start_line、end_line，不可降低严重程度。没有未决项方可返回 ok。
 """
+RULE = (
+    F8A4D1E_RULE + "\n概览标题、横幅、固定提示与观测表数据行逐行原样 skip/note/SKIP_DISTILL"
+    "（start_line=end_line），表头不并入数据，独立业务规则与限定照常核验。\n"
+)
 _NAV = re.compile(
     r"导航|消歧|目录|索引|概览|索引页|\b(?:index|navigation|overview|directory)\b", re.I
 )

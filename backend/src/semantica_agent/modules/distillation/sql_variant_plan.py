@@ -3,16 +3,16 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import sqlglot
 from sqlglot import exp
 
 from semantica_agent.modules.semantics.extensions import rule_has_expression
 from semantica_agent.modules.semantics.native import Invalid, check_scalars
-from semantica_agent.modules.semantics.scoped import _check_dataset_expression, predicate
 from semantica_agent.modules.semantics.topics import parse_topic
 
 from .feedback import digest
@@ -24,14 +24,13 @@ if TYPE_CHECKING:
     from .native_plan import Claim
 
 _IDENTIFIER = r"[A-Za-z_][A-Za-z0-9_]*"
-_TABLE = re.compile(rf"{_IDENTIFIER}(?:\.{_IDENTIFIER}){{1,2}}(?![.\w])", re.ASCII)
 _BULLET = re.compile(r"^(?:[-*+] |\d+[.)] )\s*")
 _PLACEHOLDER = re.compile(r"<[^<>\s]+>|\bSTR_TO_TIME\b", re.I)
 _EXAMPLE_NOTE = re.compile(
     r"^(?:(?:时间|日期)?(?:筛选|过滤|条件)?[（(])?(?:值)?仅(?:为)?示例[）)]?$"
     r"|^[（(]?示例[）)]?$"
 )
-_NEGATED_EXAMPLE = re.compile(r"(?:并非|不是|非|不)")
+_EXPLORATORY_NOTE = re.compile(r"(?:业务筛选\(不固定\)|\(不固定\)|不固定)")
 _PREDICATES = {"条件", "过滤条件", "筛选条件", "谓词", "predicate", "filter", "where", "where条件"}
 _NOTES = {"说明", "备注", "描述", "note", "description"}
 _FIELDS = {"字段", "字段名", "列名", "物理字段", "field", "column"}
@@ -106,11 +105,12 @@ def _column(header, cells, names, default):
 def _tables(sections, expression):
     sources = []
     for _, line in sections.get("涉及表", ()):
-        if _BULLET.match(line) and (match := _TABLE.match(_BULLET.sub("", line).replace("`", ""))):
-            sources.append(match[0])
+        if _BULLET.match(line):
+            value = _BULLET.sub("", line).strip().strip("`")
+            sources.append(value or "-")
     for _, header, row in _rows(sections.get("涉及字段", ())):
         table = _column(header, row, _TABLES, 1 if not header else None)
-        if _TABLE.fullmatch(table):
+        if table not in ("", "—", "-"):
             sources.append(table)
     try:
         tree = sqlglot.parse_one(expression, read="doris")
@@ -152,6 +152,7 @@ class VariantRow:
     predicate: str = ""
     notes: list[str] = field(default_factory=list)
     dimension: str = ""
+    filter_kind: Literal["note_only", "example", "exploratory", "required"] = "note_only"
 
 
 def _filter_row(number, header, cells):
@@ -166,14 +167,19 @@ def _filter_row(number, header, cells):
     notes = (
         [v for h, v in zip(header, cells, strict=False) if h in _NOTES] if header else cells[1:2]
     )
-    if _PLACEHOLDER.search(predicate) or any(
-        not _NEGATED_EXAMPLE.search(note) and _EXAMPLE_NOTE.fullmatch(note.strip())
-        for note in notes
-    ):
-        return result
-    if predicate not in ("", "—", "-"):
-        result.predicate = predicate
     result.notes = [note for note in notes if note not in ("", "—", "-")]
+    if predicate in ("", "—", "-"):
+        return result
+    result.predicate = predicate
+    normalized = [re.sub(r"\s+", "", unicodedata.normalize("NFKC", note)) for note in result.notes]
+    if normalized and all(_EXPLORATORY_NOTE.fullmatch(note) for note in normalized):
+        result.filter_kind = "exploratory"
+    elif _PLACEHOLDER.search(predicate) or (
+        normalized and all(_EXAMPLE_NOTE.fullmatch(note) for note in normalized)
+    ):
+        result.filter_kind = "example"
+    else:
+        result.filter_kind = "required"
     return result
 
 
@@ -208,10 +214,19 @@ class VariantCandidate:
     ambiguous: bool = False
     explicit_grain_invalid: bool = False
 
-    def add_row(self, row, spans):
+    rows: list[tuple[VariantRow, list[SourceSpan], Claim | None]] = field(default_factory=list)
+
+    def add_row(self, row, spans, peer=None):
+        self.rows.append((row, spans, peer))
+        if row.filter_kind == "example":
+            return
         evidence = self.evidence
         if not self.override:
-            if row.predicate and row.predicate not in evidence.required_filters:
+            if (
+                row.predicate
+                and row.filter_kind == "required"
+                and row.predicate not in evidence.required_filters
+            ):
                 evidence.required_filters.append(row.predicate)
                 evidence.filter_predicates.append(row.predicate)
             if row.dimension and row.dimension not in evidence.dimension_columns:
@@ -261,6 +276,11 @@ def _sibling_row(peer, rows):
         row
         for row in rows
         if bool(row.dimension) == (kind != "filter")
+        and (
+            row.filter_kind not in ("exploratory", "example")
+            or row.line in anchors
+            or row.cells == cells
+        )
         and (
             row.cells == cells
             or row.predicate == value
@@ -313,7 +333,7 @@ def document_variants(claims, text, lines, overrides, *, all_targets=None):
         owner = owners[0]
         owner.peers.append(peer)
         spans = [lines[row.line]] if row.line and row.line in lines else []
-        owner.add_row(row, spans)
+        owner.add_row(row, spans or list(peer.spans()), peer)
     for row in rows:
         if row.line in attributed or not (row.predicate or row.dimension or row.notes):
             continue
@@ -354,16 +374,6 @@ def variant_dataset(docs, before, admitted):
     """Return a detached dataset so a failed proof never leaves a partial change."""
     table = admitted.source_table_fqn
     fields = admitted.logical_fields | admitted.partition_fields
-    logical = set(fields.values())
-    try:
-        _check_dataset_expression(admitted.logical_formula, logical, "expression.sql")
-    except Invalid as exc:
-        raise VariantConflict("FORMULA_REJECTED", str(exc), exc.path) from exc
-    for text in admitted.required_filters:
-        try:
-            predicate(text, logical, "required_filters", window=True)
-        except Invalid as exc:
-            raise VariantConflict("FILTER_REJECTED", str(exc), exc.path) from exc
     matches = [
         (path, model, ds)
         for path, model in docs.items()

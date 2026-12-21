@@ -97,3 +97,42 @@ def test_unknown_model_usage_keeps_reserved_amount_and_blocks_replay():
     with attempt.tool(1):
         pass
     assert store.items["job/tool/1"]["settled"] == dict(input_tokens=0, output_tokens=0)
+
+
+def test_opt_in_synthesis_profile_preserves_legacy_version_and_validates_bounds():
+    import hashlib
+
+    legacy = ModelBudget(window=200000, output=32000, margin=1000)
+    expected_legacy = hashlib.sha256(
+        b"s16-v1:utf8_bytes:40000:8000:"
+        b'{"window":200000,"output":32000,"margin":1000,"target_input":40000}'
+    ).hexdigest()
+    assert legacy.version == expected_legacy
+    assert not legacy.configured_synthesis
+    assert legacy.response_byte_limit == 65_536
+    assert legacy.reduce_payload_limit == 12_000
+
+    configured = ModelBudget(
+        window=262144,
+        output=65536,
+        margin=8192,
+        target_input=64000,
+        synthesis_output=16000,
+        synthesis_response_bytes=131072,
+        synthesis_reduce_bytes=48000,
+    )
+    assert configured.configured_synthesis
+    assert configured.output_reserve == 16000
+    assert configured.response_byte_limit == 131072
+    assert configured.reduce_payload_limit == 48000
+    assert configured.input_limit == 64000
+    assert configured.version != legacy.version
+
+    with pytest.raises(ValueError):
+        ModelBudget(window=200000, output=8000, margin=1000, synthesis_output=16000)
+    with pytest.raises(ValueError):
+        ModelBudget(window=200000, output=65536, margin=1000, synthesis_output=32001)
+    with pytest.raises(ValueError):
+        ModelBudget(window=200000, output=65536, margin=1000, synthesis_response_bytes=1_048_577)
+    with pytest.raises(ValueError):
+        ModelBudget(window=200000, output=65536, margin=1000, synthesis_reduce_bytes=64_001)

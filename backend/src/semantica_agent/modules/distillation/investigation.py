@@ -92,8 +92,9 @@ def _deadline(conn, timeout):
 class HttpInvestigator:
     """Only the configured gateway receives Platform SK. Never follow redirects."""
 
-    def __init__(self, attempt=None):
+    def __init__(self, attempt=None, *, wire_limit: int = 65_536):
         self.attempt = attempt
+        self.wire_limit = wire_limit
 
     def complete(self, *, base_url, model, api_key, request, timeout):
         url = urlsplit(base_url)
@@ -126,8 +127,8 @@ class HttpInvestigator:
                         raise TimeoutError
                     if response.status != 200:
                         raise ValueError
-                    raw = response.read(65537)
-                    if len(raw) > 65536:
+                    raw = response.read(self.wire_limit + 1)
+                    if len(raw) > self.wire_limit:
                         raise BudgetError
                     doc = json.loads(raw)
                     if self.attempt:
@@ -201,9 +202,10 @@ class _Platform:
     key: str = field(repr=False)
     window: ModelBudget
     disable_thinking: bool = False
+    wire_limit: int = 65_536
 
 
-def _platform(engine, settings, *, verify=False):
+def _platform(engine, settings, *, verify=False, stage2=False):
     with create_session_factory(engine)() as db:
         cfg = db.get(PlatformModelConfig, "default")
         if not cfg:
@@ -220,13 +222,26 @@ def _platform(engine, settings, *, verify=False):
         owner_id="platform",
         purpose=PURPOSE_PLATFORM_LLM_SK,
     ).secret
+    budget = settings.platform_model_budgets[model]
+    effective_budget = (
+        budget
+        if stage2
+        else budget.model_copy(
+            update={
+                "synthesis_output": None,
+                "synthesis_response_bytes": None,
+                "synthesis_reduce_bytes": None,
+            }
+        )
+    )
     return _Platform(
         url,
         model,
         version,
         key,
-        settings.platform_model_budgets[model],
+        effective_budget,
         model in settings.zone_a_disable_thinking_models,
+        max(65_536, 2 * budget.response_byte_limit) if stage2 else 65_536,
     )
 
 

@@ -186,6 +186,11 @@ def test_partition_collision_casing_and_long_variant_name():
 
 def setup_release(warehouse, document=DOCUMENT, formula=FORMULA, *, grain="EventID"):
     client, gateway, factory, root = warehouse
+    for name, budget in list(client.app.state.settings.platform_model_budgets.items()):
+        if budget.window < 48000:
+            client.app.state.settings.platform_model_budgets[name] = budget.model_copy(
+                update={"window": 48000}
+            )
     gateway.tables_rows = [
         dict(
             gateway.tables_rows[0],
@@ -381,8 +386,6 @@ def test_materialize_native_candidate_and_manual_approval(warehouse, sources):
     "code,document",
     [
         ("GRAIN_UNPROVEN", DOCUMENT.replace("- EventID", "按事件")),
-        ("TABLE_NOT_FOUND", DOCUMENT.replace("demo.events", "demo.absent")),
-        ("COLUMN_NOT_FOUND", DOCUMENT.replace("category =", "absent =")),
         ("MULTI_SOURCE_UNSUPPORTED", DOCUMENT.replace("- `", "- demo.other\n- `")),
         ("FILTER_REJECTED", DOCUMENT.replace("category = 'A' |", "category = 'A'; |")),
     ],
@@ -428,6 +431,22 @@ def test_review_only_stays_blocked_and_can_be_rejected(warehouse, sources, code,
         assert db.scalar(select(ZoneCFile)) is None
 
 
+def test_metadata_missing_physical_binding_creates_pending_metric(warehouse, sources):
+    context = setup_release(warehouse, DOCUMENT.replace("demo.events", "demo.absent"))
+    item = propose(warehouse, context)
+    assert item["files"]
+    assert not item["impact_summary"].get("review_only_blocker")
+    assert any(file["file_path"].startswith("ontology/") for file in item["files"])
+    assert any(file["file_path"].startswith("knowledge/") for file in item["files"])
+
+
+def test_metadata_missing_formula_column_creates_pending_metric(warehouse, sources):
+    context = setup_release(warehouse, DOCUMENT.replace("category =", "absent ="))
+    item = propose(warehouse, context)
+    assert item["files"]
+    assert not item["impact_summary"].get("review_only_blocker")
+
+
 def test_review_blocker_rejects_files_batch_and_direct_route_check(warehouse, sources):
     client = warehouse[0]
     item = propose(warehouse, setup_release(warehouse, DOCUMENT.replace("- EventID", "未知")))
@@ -461,7 +480,7 @@ def test_review_blocker_rejects_files_batch_and_direct_route_check(warehouse, so
 
 def test_blocker_digest_and_rejected_duplicate(warehouse, sources):
     client = warehouse[0]
-    context = setup_release(warehouse, DOCUMENT.replace("category =", "missing = 'A' AND absent ="))
+    context = setup_release(warehouse, DOCUMENT.replace("category =", "unsafe = 'A'; AND absent ="))
     item = propose(warehouse, context)
     pid = item["proposal_id"]
     assert len(item["pending_items"]) == 1
@@ -1000,8 +1019,7 @@ def test_empty_grain_section_negated_example_and_missing_lines_provenance():
     (model,) = [doc for path, doc in plan.docs.items() if path.startswith("semantic_models/")]
     (metric,) = model["datasets"][0]["metrics"]
     assert metric["nonportable_extensions"][0]["data"]["required_filters"] == ["category = 'A'"]
-    assert not any(path.startswith("knowledge/") for path in plan.docs)
-    assert not plan.bindings
+    assert plan.bindings
 
 
 def test_cross_batch_business_dependency_and_mixed_scenario_with_blocked_variant():
@@ -1153,3 +1171,85 @@ def test_existing_dataset_appends_proven_fields_and_preserves_or_enforces_grain(
     )
     assert dup_phys_plan.build() == []
     assert [b["code"] for b in dup_phys_plan.review_blockers] == ["FIELD_CONFLICT"]
+
+
+def test_unbound_fallback_scope_reuse_coexistence_and_legacy_one_part_scope():
+    missing_doc = "## 涉及表\n- `hive.demo.missing_events`\n"
+
+    def make_claim(scope_name, *, doc="a", text="SUM(Amount)", start=None, end=None):
+        c = claim(doc=doc, text=text)
+        c.statement = c.statement.model_copy(
+            update=dict(applicable_scope=scope_name, effective_from=start, effective_to=end)
+        )
+        return c
+
+    first = make_claim("变体A")
+    plan1 = NativePlan(
+        {},
+        [first],
+        True,
+        zone_b_catalog=pinned(),
+        document_texts={("a", "v1"): missing_doc},
+    )
+    assert plan1.build()
+    assert not list(validate_tree(plan1.docs, "warehouse"))
+    (ont_path,) = [p for p in plan1.docs if p.startswith("ontology/")]
+    (pm1,) = plan1.docs[ont_path]["annotations"]["semantica"]["pending_metrics"]
+    assert pm1["scope"].split(" · ") == [
+        "统计",
+        "事件",
+        "变体A",
+        "不适用",
+        "不适用",
+        "起始不限",
+        "截止不限",
+    ]
+
+    same_again = make_claim("变体A")
+    plan_reuse = NativePlan(
+        plan1.docs,
+        [same_again],
+        True,
+        zone_b_catalog=pinned(),
+        document_texts={("a", "v1"): missing_doc},
+    )
+    assert plan_reuse.build() == []
+    assert same_again.destination == "reuse" and same_again.ref == pm1["ref"]
+
+    other_scope = make_claim("变体B", doc="b", text="SUM(OtherAmount)")
+    plan_coexist = NativePlan(
+        plan1.docs,
+        [other_scope],
+        True,
+        zone_b_catalog=pinned(),
+        document_texts={("b", "v1"): missing_doc},
+    )
+    assert plan_coexist.build()
+    assert not list(validate_tree(plan_coexist.docs, "warehouse"))
+    pms = plan_coexist.docs[ont_path]["annotations"]["semantica"]["pending_metrics"]
+    assert len(pms) == 2 and pms[0]["ref"] != pms[1]["ref"]
+
+    legacy_docs = json.loads(json.dumps(plan1.docs))
+    legacy_docs[ont_path]["annotations"]["semantica"]["pending_metrics"][0]["scope"] = "变体A"
+    legacy_other = make_claim("变体B", doc="b", text="SUM(OtherAmount)")
+    legacy_plan = NativePlan(
+        legacy_docs,
+        [legacy_other],
+        True,
+        zone_b_catalog=pinned(),
+        document_texts={("b", "v1"): missing_doc},
+    )
+    assert legacy_plan.build()
+    assert len(legacy_plan.docs[ont_path]["annotations"]["semantica"]["pending_metrics"]) == 2
+
+    dated_docs = json.loads(json.dumps(plan1.docs))
+    dated_docs[ont_path]["annotations"]["semantica"]["pending_metrics"][0]["scope"] = (
+        "统计 · 事件 · 变体A · 不适用 · 不适用 · 2024-01-01 · 2024-12-31"
+    )
+    next_year = make_claim("变体A", start="2025-01-01", end="2025-12-31")
+    date_plan = NativePlan(dated_docs, [next_year], True, zone_b_catalog=pinned())
+    assert date_plan._metric_matches(next_year.statement) == []
+    overlap = make_claim("变体A", start="2024-06-01", end="2025-06-01")
+    assert len(date_plan._metric_matches(overlap.statement)) == 1
+    diff_scope_overlap = make_claim("变体B", start="2024-06-01", end="2025-06-01")
+    assert date_plan._metric_matches(diff_scope_overlap.statement) == []

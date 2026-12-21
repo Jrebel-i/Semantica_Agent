@@ -33,6 +33,7 @@ from semantica_agent.modules.documents.models import (
     ZoneADocument,
     ZoneADocumentVersion,
     ZoneAFolder,
+    ZoneAMigrationBatch,
     ZoneAMigrationTask,
 )
 from semantica_agent.modules.documents.parser import (
@@ -1261,6 +1262,80 @@ def list_zone_a_migration_tasks(
     )
 
 
+def _migration_source(session, settings, doc, version, project_type, lines):
+    facts = references.checks(session, settings, doc, project_type, lines)
+    lineage = []
+    if project_type == "warehouse":
+        from ..warehouse.usecases import migration_lineage
+
+        lineage = migration_lineage(session, settings, doc.project_id, facts)
+    notes = notices.collect(lines, facts, lineage)
+    return dict(
+        project_id=doc.project_id,
+        project_type=project_type,
+        doc_id=doc.doc_id,
+        version_id=version.version_id,
+        filename=doc.filename,
+        reference_checks=facts,
+        review_notices=notes,
+        linked_excerpts=notices.excerpts(session, doc.project_id, lines, facts, notes),
+    )
+
+
+def _window_replacement(session, settings, task, doc, version, project_type):
+    batch = task.batches[0]
+    receipt = _safe_json_obj(batch.generated_json, None)
+    lines = _safe_json_obj(version.lines_json, [])
+    config = session.get(PlatformModelConfig, "default")
+    if not (
+        settings
+        and config
+        and config.base_url
+        and config.default_distill_model
+        and task.batch_plan_sha256
+        and task.outstanding_call_id is None
+        and task.verification_payload_json is None
+        and _safe_json_obj(task.completed_stages_json, None) == ["generated"]
+        and batch.number == 1
+        and batch.stage == "verify_failed"
+        and batch.verified_json is None
+        and isinstance(receipt, dict)
+        and not receipt.get("truncated")
+        and all(
+            isinstance(receipt.get(k), list) and all(isinstance(i, dict) for i in receipt[k])
+            for k in batches.EMPTY
+        )
+        and all(batches.valid_mention(m) for m in receipt["mentions"])
+        and lines
+        and _safe_json_obj(batch.anchor_json, None) == batches.Piece(lines, []).anchor()
+        and "\n".join(r["text"] for r in lines) == version.normalized_text
+    ):
+        return None
+    source = _migration_source(session, settings, doc, version, project_type, lines)
+    names = (
+        config.default_distill_model.strip(),
+        (config.default_verify_model or config.default_distill_model).strip(),
+    )
+    try:
+        _, (_, pieces, digest), _ = batches.migration_plan(
+            settings,
+            names,
+            source,
+            lines,
+            _safe_json_obj(version.sections_json, None),
+            version.parser_version,
+            version.content_sha256,
+            config.base_url.strip(),
+            None,
+            False,
+        )
+    except DualModelCallError:
+        return None
+    if len(pieces) > 1 and digest != task.batch_plan_sha256:
+        return names, pieces, digest
+    return None
+
+
 def retry_zone_a_migration_task(
     engine: Engine,
     project_id: str,
@@ -1278,7 +1353,7 @@ def retry_zone_a_migration_task(
     ts = _utc_now(now)
     session_factory = create_session_factory(engine)
     with session_factory() as session:
-        _require_zone_a_project(session, project_id, require_writable=True)
+        project = _require_zone_a_project(session, project_id, require_writable=True)
         task = session.get(ZoneAMigrationTask, task_id, with_for_update=True)
         if task is None or task.project_id != project_id:
             raise AppError(
@@ -1319,8 +1394,25 @@ def retry_zone_a_migration_task(
             )
         if task.stale_ignored:
             raise AppError(status_code=409, code="TASK_NOT_RETRYABLE", message="请使用最新任务")
-        if task.status == "verify_warning" and not uncertain:
+        window_failure = (
+            task.status == "failed"
+            and task.failure_stage == "verify"
+            and task.error_code == "MODEL_WINDOW_EXCEEDED"
+            and len(task.batches) == 1
+        )
+        if window_failure or (task.status == "verify_warning" and not uncertain):
             doc = session.get(ZoneADocument, task.doc_id, with_for_update=True)
+            if window_failure and (
+                not doc
+                or doc.latest_version_id != version.version_id
+                or doc.project_id != project_id
+                or version.doc_id != doc.doc_id
+                or version.project_id != project_id
+                or doc.published_version_id == version.version_id
+            ):
+                raise AppError(
+                    status_code=409, code="TASK_NOT_RETRYABLE", message="版本已变更或已发布"
+                )
             if doc and doc.latest_version_id == version.version_id:
                 if (
                     doc.latest_task_id != task_id
@@ -1351,6 +1443,24 @@ def retry_zone_a_migration_task(
                     created_at=ts,
                     updated_at=ts,
                 )
+                if window_failure:
+                    replacement = _window_replacement(
+                        session, settings, task, doc, version, project.project_type
+                    )
+                    if not replacement:
+                        raise AppError(
+                            status_code=409,
+                            code="TASK_NOT_RETRYABLE",
+                            message="缺少完整生成记录或无法安全缩小分片",
+                        )
+                    names, pieces, fresh.batch_plan_sha256 = replacement
+                    fresh.generate_model, fresh.verify_model = names
+                    fresh.batches = [
+                        ZoneAMigrationBatch(
+                            number=i, stage="pending", anchor_json=json.dumps(piece.anchor())
+                        )
+                        for i, piece in enumerate(pieces, 1)
+                    ]
                 task.stale_ignored = True
                 task.stage = "stale_ignored"
                 doc.latest_task_id = new_id
@@ -1579,7 +1689,6 @@ def execute_zone_a_migration_task(
         doc_id = doc.doc_id
         version_id = version.version_id
         version_number = int(version.version_number)
-        filename = doc.filename
         frozen_digest = task.batch_plan_sha256
         renew_verifier = (
             task.stage == "generated"
@@ -1594,14 +1703,7 @@ def execute_zone_a_migration_task(
         normalized_text = version.normalized_text
         raw_lines = _safe_json_obj(version.lines_json, [])
         raw_sections = _safe_json_obj(version.sections_json, None)
-        facts = references.checks(session, settings, doc, project_type, raw_lines)
-        lineage = []
-        if project_type == "warehouse":
-            from ..warehouse.usecases import migration_lineage
-
-            lineage = migration_lineage(session, settings, project_id, facts)
-        notes = notices.collect(raw_lines, facts, lineage)
-        linked = notices.excerpts(session, project_id, raw_lines, facts, notes)
+        source = _migration_source(session, settings, doc, version, project_type, raw_lines)
         parser_warnings = _safe_json_obj(version.parser_warnings_json, None)
         model_cfg = session.get(PlatformModelConfig, "default")
         base_url = (model_cfg.base_url if model_cfg else "").strip()
@@ -1661,13 +1763,6 @@ def execute_zone_a_migration_task(
             message="Platform model gateway base_url must be configured by admin before migration",
         )
 
-    source = dict(
-        project_id=project_id,
-        project_type=project_type,
-        doc_id=doc_id,
-        version_id=version_id,
-        filename=filename,
-    )
     number = None
     try:
         if not isinstance(parser_warnings, list) or not all(
@@ -1680,9 +1775,6 @@ def execute_zone_a_migration_task(
             raise DualModelCallError(
                 stage="plan", code="SOURCE_INCOMPLETE", message="原文和行索引不符"
             )
-        source["reference_checks"] = facts
-        source["review_notices"] = notes
-        source["linked_excerpts"] = linked
         models, plan, recover = batches.migration_plan(
             settings,
             (gen_model, ver_model),

@@ -70,6 +70,45 @@ def _note_identity(topic):
     )
 
 
+def _unbound_identity(link, asset, assets, topics, anchor):
+    ref, _, section = link["paragraph"].partition("#")
+    topic = assets.get(ref)
+    if (
+        not asset
+        or asset.kind != "pending_metric"
+        or not topic
+        or topic.kind != "knowledge"
+        or asset.payload.get("knowledge_refs") != [dict(ref=ref, purpose="explanation")]
+        or link["fingerprint"] != semantic_fingerprint(parse_statement(link["rule"]))
+    ):
+        raise invalid()
+    sections = {s["section_anchor"]: s["content_sha256"] for s in topic.payload["sections"]}
+    bindings = {t["section_anchor"]: t for t in topics if t["knowledge_ref"] == ref}
+    if sections.get(section) != link["paragraph_sha256"]:
+        raise invalid()
+    if link["destination"] != "reuse":
+        if sections.keys() != bindings.keys() or any(
+            t.get("needs_rebind") or t["content_sha256"] != sections[key]
+            for key, t in bindings.items()
+        ):
+            raise invalid()
+        if not any(
+            _span_key(s) == _span_key(anchor) for s in bindings[section]["source_evidence_refs"]
+        ):
+            raise invalid()
+    return digest(
+        asset.ref,
+        asset_identity(asset),
+        asset.payload,
+        link["unbound_variant"],
+        link["fingerprint"],
+        _span_key(anchor),
+        ref,
+        topic.payload["content_sha256"],
+        {k: _note_identity(v) for k, v in bindings.items()},
+    )
+
+
 def check_routes(db, proposal, runs):
     """An edited draft must still implement its verified statements at approval time."""
     revision = db.scalar(
@@ -116,6 +155,11 @@ def check_routes(db, proposal, runs):
                         t["knowledge_ref"] in refs and _note_identity(t) == note for t in topics
                     ):
                         raise invalid()
+            elif "unbound_variant" in link or "unbound_identity" in link:
+                if not link.get("unbound_variant") or link.get(
+                    "unbound_identity"
+                ) != _unbound_identity(link, asset, assets, topics, row.anchor):
+                    raise invalid()
             elif destination in ("skip", "unassigned"):
                 continue
             if not asset or asset_identity(asset) != link.get("asset_identity"):
@@ -255,7 +299,7 @@ def _freeze_metric_route(link, assets, variant_refs, bound, anchor):
     if metric.ref not in variant_refs:
         return
     for knowledge in metric.payload.get("knowledge_refs", []):
-        if topic := bound.get(knowledge["ref"]):
+        if topic := bound.get((knowledge["ref"], "p1")):
             link["note_identity"] = _note_identity(topic.model_dump())
             if not any(
                 _span_key(s.model_dump()) == _span_key(anchor) for s in topic.source_evidence_refs
@@ -265,7 +309,8 @@ def _freeze_metric_route(link, assets, variant_refs, bound, anchor):
 
 def _record_routes(db, runs, claims, user_id, plan):
     assets = build_assets(plan.docs, include_yaml=False)
-    bound = {binding.knowledge_ref: binding for binding in plan.bindings}
+    bound = {(binding.knowledge_ref, binding.section_anchor): binding for binding in plan.bindings}
+    topics = [binding.model_dump() for binding in bound.values()]
     for run in runs:
         run.version += 1
         rows = db.scalars(select(Evidence).filter_by(run_id=run.run_id, status="MERGED"))
@@ -292,7 +337,7 @@ def _record_routes(db, runs, claims, user_id, plan):
                         **(
                             {"concept_identities": concept_identities} if concept_identities else {}
                         ),
-                        topic_binding_required=c.paragraph.partition("#")[0] in bound,
+                        topic_binding_required=tuple(c.paragraph.split("#", 1)) in bound,
                         destination=c.destination,
                         target_ref=c.ref,
                         paragraph=c.paragraph,
@@ -302,6 +347,14 @@ def _record_routes(db, runs, claims, user_id, plan):
                         alternatives=c.other,
                     )
                 )
+                route = links[-1]
+                route.pop("unbound_variant", None)
+                route.pop("unbound_identity", None)
+                if c.ref in plan.unbound_variant_refs:
+                    route["unbound_variant"] = c.unbound_evidence
+                    route["unbound_identity"] = _unbound_identity(
+                        route, assets[c.ref], assets, topics, row.anchor
+                    )
                 _freeze_metric_route(links[-1], assets, plan.sql_variant_refs, bound, row.anchor)
                 if status == "CONFLICTED":
                     row.status = status
@@ -481,6 +534,7 @@ def materialize(db, run, *, settings, user_id):
         plan.unassigned.clear()
         plan.physical.clear()
         plan.sql_variant_refs.clear()
+        plan.unbound_variant_refs.clear()
         plan.field_pairs.clear()
         changes = []
     _record_routes(db, runs, claims, user_id, plan)
@@ -603,6 +657,22 @@ def materialize(db, run, *, settings, user_id):
             peer.proposal_id = proposal.proposal_id
             peer.revision = proposal.current_revision
         db.flush()
+        if (
+            proposal.current_revision == 1
+            and proposal.status == "pending_review"
+            and not plan.review_blockers
+        ):
+            if _maybe_auto_approve_in_session(
+                db,
+                project=project,
+                actor=actor,
+                proposal_id=proposal.proposal_id,
+                request_id=live.run_id,
+                settings=settings,
+                ts=_utc_now(),
+            ):
+                proposal.summary = "跨篇迁移，已自动通过"
+                db.flush()
         return None
     title = next(
         (c.statement.target for c in claims.values() if c.destination == "topic"), runs[0].target

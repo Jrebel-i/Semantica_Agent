@@ -233,6 +233,11 @@ _OBS_SQL_TRUNCATED = re.compile(
     re.I,
 )
 _PREVIEW_IDENT = r"[A-Za-z_][A-Za-z0-9_]*"
+_OBS_SQL_OR_TRUNCATED = re.compile(
+    rf"^{_PREVIEW_IDENT}\s+(?:NOT\s+)?IN\s*\(\s*{_SQL_LIT}(?:\s*,\s*{_SQL_LIT})*\s*\)"
+    rf"\s+OR\s+{_PREVIEW_IDENT}(?:\.\.\.|…)$",
+    re.I | re.ASCII,
+)
 _PREVIEW_OP = r"(?:<>|!=|<=|>=|=|<|>)"
 _PREVIEW_LIT = r"(?:'[\w .:-]+'|-?\d+(?:\.\d+)?)"
 _PREVIEW_IN = rf"\s+(?:NOT\s+)?IN\s*\(\s*{_PREVIEW_LIT}(?:\s*,\s*{_PREVIEW_LIT})*\s*\)"
@@ -265,11 +270,25 @@ def _is_observed_case_truncated(cell: str) -> bool:
     )
 
 
+def _is_observed_or_truncated(cell: str) -> bool:
+    return bool(
+        _OBS_SQL_OR_TRUNCATED.fullmatch(cell)
+        and not re.search(
+            r"\b(?:ELSE|END|AND|SELECT|UNION|WHERE|FROM|JOIN|HAVING|LIMIT|AS|IN)\b(?=\.{3}|…)|--|/\*|\*/|;",
+            cell,
+            re.I,
+        )
+        and len(re.findall(r"\bOR\b", cell, re.I)) == 1
+        and not _FORMULA_CALL.search(cell)
+        and _quoted_segments_clean(cell)
+    )
+
+
 def _is_observed_sql_predicate(cell: str) -> bool:
     stripped = unicodedata.normalize("NFKC", cell).strip().strip("`").strip()
     if not stripped:
         return False
-    if _is_observed_case_truncated(stripped):
+    if _is_observed_case_truncated(stripped) or _is_observed_or_truncated(stripped):
         return True
     if stripped.endswith(("...", "…")):
         body = stripped.rstrip(".…").strip()
@@ -291,6 +310,8 @@ def extract_observed_distribution_tokens(text: str) -> tuple[bool, frozenset[str
     for table in tables:
         start = table["start_line"]
         headers = _table_cells(rows[start - 1]["text"])
+        if not headers or any(_RULE_HEADER.search(h) for h in headers):
+            return False, frozenset()
         numeric_columns = _distribution_columns(headers)
         if any(
             narrative_restricted(
@@ -310,7 +331,10 @@ def extract_observed_distribution_tokens(text: str) -> tuple[bool, frozenset[str
             col for col, h in enumerate(headers) if _OBS_FILTER_VALUE_HEADER.fullmatch(h.strip())
         }
         for row in rows[start + 1 : table["end_line"]]:
-            for col, val in enumerate(_table_cells(row["text"])):
+            cells = _table_cells(row["text"])
+            if len(cells) != len(headers):
+                return False, frozenset()
+            for col, val in enumerate(cells):
                 stripped = val.strip("`").strip()
                 if not stripped or stripped in {"—", "-"}:
                     continue
@@ -332,9 +356,6 @@ def observed_distribution_for_span(
     if not (1 <= start_line <= end_line <= len(lines)):
         return False, frozenset()
     original = "\n".join(row["text"] for row in lines[start_line - 1 : end_line])
-    direct = extract_observed_distribution_tokens(original)
-    if direct[0]:
-        return direct
     nonempty = [i for i in range(start_line, end_line + 1) if lines[i - 1]["text"].strip()]
     if not nonempty:
         return False, frozenset()
@@ -345,7 +366,9 @@ def observed_distribution_for_span(
             sep = lines[table["start_line"]]["text"]
             body = "\n".join(lines[i - 1]["text"] for i in nonempty)
             return extract_observed_distribution_tokens(f"{header}\n{sep}\n{body}")
-        if table["start_line"] <= nonempty[0] and nonempty[-1] <= table["end_line"]:
+        if start_line == table["start_line"] and end_line <= table["end_line"]:
+            if end_line >= data_start:
+                return extract_observed_distribution_tokens(original)
             full_table = "\n".join(
                 lines[i - 1]["text"] for i in range(table["start_line"], table["end_line"] + 1)
             )
@@ -353,7 +376,28 @@ def observed_distribution_for_span(
     return False, frozenset()
 
 
+def is_observed_distribution_header(text: str) -> bool:
+    if not isinstance(text, str) or "\n" in text or "\r" in text:
+        return False
+    headers = _table_cells(text)
+    return bool(
+        headers
+        and _distribution_columns(headers)
+        and not any(_RULE_HEADER.search(header) for header in headers)
+    )
+
+
 def is_observed_distribution_rows(text: str, header_text: str | None = None) -> bool:
+    if header_text and "\n" in header_text:
+        header, separator = header_text.split("\n", 1)
+        cells = table_cells(header)
+        return bool(
+            text in (header, header_text)
+            and _MD_TABLE_SEP_RE.fullmatch(separator)
+            and len(cells) == len(table_cells(separator))
+            and _distribution_columns(cells)
+            and not any(_RULE_HEADER.search(h) for h in cells)
+        )
     if extract_observed_distribution_tokens(text)[0]:
         return True
     if not header_text or "\n" in header_text or "\r" in header_text or "|" not in header_text:
@@ -455,7 +499,10 @@ def is_clean_table_source_line(row_text: str, section_title: str | None) -> bool
 
 
 def is_clean_navigation_preview_row(row_text: str, header_text: str | None = None) -> bool:
-    from semantica_agent.modules.distillation.formula_syntax import aggregate_operands
+    from semantica_agent.modules.distillation.formula_syntax import (
+        aggregate_operands,
+        is_clean_preview_expression,
+    )
 
     cells = _table_cells(row_text)
     if header_text is None:
@@ -489,7 +536,12 @@ def is_clean_navigation_preview_row(row_text: str, header_text: str | None = Non
                 if not _is_clean_where_preview(inner):
                     return False
                 continue
-            if aggregate_operands(inner):
+            if re.fullmatch(
+                r"表达式|公式|计算式|计算表达式|expression|formula", headers[column], re.I
+            ):
+                if is_clean_preview_expression(inner):
+                    continue
+            elif aggregate_operands(inner):
                 continue
             if inner.endswith(("...", "…")) and _SQL_PREVIEW_START.match(inner):
                 continue

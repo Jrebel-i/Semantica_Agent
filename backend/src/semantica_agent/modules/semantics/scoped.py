@@ -92,20 +92,38 @@ def _check_unqualified_column(node, declared, path):
         raise Invalid(path, "逻辑聚合只能引用未限定的数据集逻辑字段")
 
 
+def _literal_comparison(node, left, right, path):
+    if left.is_string and right.is_string and isinstance(node, (exp.EQ, exp.NEQ)):
+        return False, True
+    if all(
+        item.is_number and re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", item.this) for item in (left, right)
+    ):
+        return False, True
+    raise Invalid(path, "条件聚合常量比较类型或运算符无效")
+
+
 def _check_conditional_predicate(node, declared, path):
     node = node.unnest()
-    if isinstance(node, (exp.And, exp.Or)):
-        _check_conditional_predicate(node.this, declared, path)
-        _check_conditional_predicate(node.expression, declared, path)
-        return
+    if isinstance(node, exp.And):
+        left = _check_conditional_predicate(node.this, declared, path)
+        right = _check_conditional_predicate(node.expression, declared, path)
+        return left[0] or right[0], left[1] or right[1]
+    if isinstance(node, exp.Or):
+        left = _check_conditional_predicate(node.this, declared, path)
+        right = _check_conditional_predicate(node.expression, declared, path)
+        if left[1] or right[1]:
+            raise Invalid(path, "常量比较只能出现在条件聚合的正向合取中")
+        return left[0] or right[0], False
     if isinstance(node, exp.Not):
-        _check_conditional_predicate(node.this, declared, path)
-        return
+        result = _check_conditional_predicate(node.this, declared, path)
+        if result[1]:
+            raise Invalid(path, "常量比较不能出现在条件聚合的否定中")
+        return result[0], False
     if isinstance(node, exp.Is):
         if not isinstance(node.expression, exp.Null):
             raise Invalid(path, "条件聚合仅支持 IS NULL / IS NOT NULL")
         _check_unqualified_column(node.this, declared, path)
-        return
+        return True, False
     if isinstance(node, exp.In):
         if node.args.get("query") is not None or not node.expressions:
             raise Invalid(path, "条件聚合 IN 仅支持常量值列表")
@@ -114,15 +132,17 @@ def _check_conditional_predicate(node, declared, path):
             item = item.unnest()
             if not (isinstance(item, exp.Literal) and (item.is_string or item.is_number)):
                 raise Invalid(path, "条件聚合 IN 仅支持常量值列表")
-        return
+        return True, False
     if isinstance(node, (exp.EQ, exp.NEQ, exp.LT, exp.LTE, exp.GT, exp.GTE)):
         left, right = node.this.unnest(), node.expression.unnest()
         if isinstance(left, exp.Column) and isinstance(right, exp.Literal):
             _check_unqualified_column(left, declared, path)
-            return
+            return True, False
         if isinstance(right, exp.Column) and isinstance(left, exp.Literal):
             _check_unqualified_column(right, declared, path)
-            return
+            return True, False
+        if isinstance(left, exp.Literal) and isinstance(right, exp.Literal):
+            return _literal_comparison(node, left, right, path)
         raise Invalid(path, "条件聚合比较仅支持逻辑字段与常量比较")
     raise Invalid(path, "不支持的条件聚合谓词")
 
@@ -167,7 +187,9 @@ def _check_aggregate_arg(node, declared, path):
         if not ifs or node.args.get("default") is None:
             raise Invalid(path, "条件聚合 CASE 必须包含 WHEN 和 ELSE 0")
         for branch in ifs:
-            _check_conditional_predicate(branch.this, declared, path)
+            has_field, has_constant = _check_conditional_predicate(branch.this, declared, path)
+            if has_constant and not has_field:
+                raise Invalid(path, "常量比较必须与逻辑字段条件共同出现")
             _check_aggregate_arg(branch.args.get("true"), declared, path)
         if not _is_zero_literal(node.args["default"]):
             raise Invalid(path, "条件聚合 ELSE 分支必须显式为 0")

@@ -215,6 +215,36 @@ def test_check_model_accepts_conditional_metric_and_variant():
     check_model(model, set())
 
 
+@pytest.mark.parametrize("constant", ["'是' = '是'", "'是' = '否'", "1 = 0", "2 >= 1"])
+def test_bi_constant_requires_positive_field_guard(constant):
+    text = (
+        "SUM(CASE WHEN (status = 'A' OR status = 'B') AND "
+        f"{constant} THEN net_amt ELSE 0 END * rate)"
+    )
+    assert validate_logical_aggregate(text, FIELDS, "sql") == {"status", "net_amt", "rate"}
+    check_model(semantic_model(text), set())
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "1 = 1",
+        "'是' = '是'",
+        "status = 'A' OR 1 = 1",
+        "status = 'A' AND NOT (1 = 0)",
+        "status = 'A' AND '1' = 1",
+        "status = 'A' AND 'a' < 'b'",
+        "status = 'A' AND NULL = NULL",
+        "status = 'A' AND LOWER('A') = 'a'",
+    ],
+)
+def test_reject_unguarded_or_coerced_constants(condition):
+    with pytest.raises(Invalid):
+        validate_logical_aggregate(
+            f"SUM(CASE WHEN {condition} THEN net_amt ELSE 0 END)", FIELDS, "sql"
+        )
+
+
 def test_check_model_rejects_unsafe_conditional_metric():
     model = semantic_model("SUM(CASE WHEN status IN ('A') THEN missing_amt ELSE 0 END)")
     with pytest.raises(Invalid):

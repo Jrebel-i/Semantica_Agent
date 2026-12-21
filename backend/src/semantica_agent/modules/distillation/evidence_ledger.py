@@ -176,6 +176,14 @@ def coverage(db, run_id, *, before_routing=False):
                 allowed.add("review_blocker")
                 if kind in ("filter", "definition", "boundary"):
                     allowed.add("metric")
+                variant = link.get("unbound_variant")
+                if (
+                    isinstance(variant, dict)
+                    and variant.get("definition")
+                    and link.get("unbound_identity")
+                ):
+                    allowed.add("pending_metrics")
+
                 if link.get("destination") not in allowed or not link.get("reason"):
                     blocked = True
                 elif link.get("target_ref") or destination in ("skip", "review_blocker"):

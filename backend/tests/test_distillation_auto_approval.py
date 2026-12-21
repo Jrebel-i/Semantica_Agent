@@ -1,5 +1,6 @@
 import json
 
+import pytest
 from native_adp_helpers import REVIEW, data
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -452,3 +453,45 @@ def test_feedback_worker_auto_approves_authorized_and_falls_back_for_chat_only(c
         chat_only_headers, viewer_path, "auto_fb_viewer", "ViewerOrder"
     )
     assert viewer_status == "pending_review" and viewer_job is None
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["missing_table", "missing_formula_column", "exploratory_and_literal_admitted"],
+)
+def test_unbound_fallback_and_precision_variants_auto_approve_and_commit(warehouse, sources, kind):
+    from test_sql_variant_integration import FILTER, FORMULA, TABLE
+
+    client, _, factory, _ = warehouse
+    settings = client.app.state.settings
+    settings.distillation_require_manual_approval = False
+    base_doc = DOCUMENT.split("## 物理粒度")[0]
+    formula = FORMULA
+    if kind == "missing_table":
+        doc = base_doc.replace(TABLE, "hive.demo.missing_events").replace(
+            "demo.events", "demo.missing_events"
+        )
+    elif kind == "missing_formula_column":
+        formula = FORMULA.replace("amount", "missing_amount")
+        doc = base_doc.replace("Amount", "MissingAmount")
+    else:
+        formula = "SUM(CASE WHEN category IN ('A') AND '是' = '是' THEN amount ELSE 0 END)"
+        extra = "| CASE WHEN category = 'A' THEN 'X' ELSE 'Y' END = 'X' | 业务筛选(不固定) |"
+        doc = base_doc.replace(FILTER, f"{FILTER}\n{extra}")
+
+    context = setup_release(warehouse, document=doc, formula=formula, grain="")
+    item = propose(warehouse, context, task=f"auto-{kind}", formula=formula)
+    assert item["status"] == "approved"
+    assert item["commit_status"] == "queued"
+    assert not item["impact_summary"].get("review_only_blocker")
+    assert run_claimed_job(client.app.state.engine, item["commit_job_id"], settings=settings) == (
+        "succeeded"
+    )
+    with factory() as db:
+        paths = sorted(row.file_path for row in db.scalars(select(ZoneCFile)))
+        if kind == "exploratory_and_literal_admitted":
+            assert any(p.startswith("semantic_models/") for p in paths)
+        else:
+            assert any(p.startswith("ontology/") for p in paths)
+            assert any(p.startswith("knowledge/") and p.endswith(".md") for p in paths)
+            assert not any(p.startswith("semantic_models/") for p in paths)

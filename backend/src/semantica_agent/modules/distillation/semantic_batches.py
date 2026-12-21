@@ -48,10 +48,19 @@ def _batch(target, sources, models, limit):
     if len(encoded(wire_sources)) > limit:
         raise BudgetError("证据超出本批上限")
     # The response must at least reproduce the quotation and one rule per location.
+    estimated_response_bytes = 200 + sum(
+        max(1, len(s["mentions"])) * (550 + 2 * len(encoded(s["text"]))) for s in sources
+    )
     minimum = 200 + sum(550 + 2 * len(encoded(s["text"])) for s in sources)
     requests = []
     for model in models:
-        if minimum > model.window.output_reserve:
+        if model.window.configured_synthesis:
+            pack_cap = min(
+                model.window.response_byte_limit, max(16_000, model.window.output_reserve)
+            )
+            if estimated_response_bytes > pack_cap:
+                raise BudgetError("模型响应超过配置的字节上限")
+        elif minimum > model.window.output_reserve:
             raise BudgetError("输出预留不足以覆盖本批证据")
         requests.append(
             synthesis.serialize(
@@ -98,8 +107,8 @@ def plan(target, sources, models):
 
 def platform(engine, settings):
     return (
-        investigation._platform(engine, settings),
-        investigation._platform(engine, settings, verify=True),
+        investigation._platform(engine, settings, stage2=True),
+        investigation._platform(engine, settings, verify=True, stage2=True),
     )
 
 
@@ -157,7 +166,10 @@ class Calls:
         reserve = model.window.output_reserve
         try:
             with attempt.model(1, length, reserve, 90, batches=int(stage == "map")) as timeout:
-                response = (self.client or investigation.HttpInvestigator(attempt)).complete(
+                response = (
+                    self.client
+                    or investigation.HttpInvestigator(attempt, wire_limit=model.wire_limit)
+                ).complete(
                     base_url=model.url,
                     model=model.model,
                     api_key=model.key,
@@ -166,8 +178,10 @@ class Calls:
                 )
                 self.received = True
                 attempt.account(response, length, reserve)
-                if not isinstance(response, dict) or len(encoded(response)) > reserve:
-                    raise BudgetError("响应超出预留")
+                if not isinstance(response, dict):
+                    raise ValueError("模型响应结构无效")
+                if len(encoded(response)) > model.window.response_byte_limit:
+                    raise BudgetError("模型响应超过配置的字节上限")
                 investigation._check_data(response, model.key)
                 ledger.left()
                 return response

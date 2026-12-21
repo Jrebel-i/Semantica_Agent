@@ -1,5 +1,6 @@
 """Reduce verified statements against the frozen native tree, without writing Zone C."""
 
+import json
 import re
 from collections import defaultdict
 from copy import deepcopy
@@ -10,10 +11,15 @@ from pydantic import ValidationError
 from semantica_agent.modules.semantics.batch_validator import BatchFileChangeInput
 from semantica_agent.modules.semantics.ledger import bind_concept
 from semantica_agent.modules.semantics.mapping_types import build_assets
-from semantica_agent.modules.semantics.native import PendingMetric
+from semantica_agent.modules.semantics.native import (
+    Invalid,
+    PendingMetric,
+    _check_business_text,
+    check_scalars,
+)
 from semantica_agent.modules.semantics.topics import parse_topic, sha
 
-from .evidence_identity import Rule, Statement, overlaps
+from .evidence_identity import Rule, Statement, overlaps, semantic_fingerprint
 from .feedback import digest
 from .formula_syntax import aggregate_operands, looks_like_aggregate, split_top_level_assignment
 from .sql_variant_admission import (
@@ -48,6 +54,16 @@ _RESTRICTIONS = AdmissionBlocker(
     message="SQL 变体含未支持的业务条件、例外、有效期或精度约束，须人工审校",
     location="restrictions",
 )
+_UNBOUND_BUSINESS_FORMULA = "按业务文档所述口径计算，具体计算依据见关联专题。"
+_UNBOUND_PENDING_REASON = "固定快照缺少所需物理绑定，待补充绑定后方可取数。"
+_MISSING_PHYSICAL = frozenset(
+    {
+        ("TABLE_NOT_FOUND", "source_table"),
+        ("COLUMN_NOT_FOUND", "formula"),
+        ("COLUMN_NOT_FOUND", "filter"),
+    }
+)
+
 _SAFE_MESSAGES = {
     _AMBIGUOUS_OWNER.code: _AMBIGUOUS_OWNER.message,
     _RESTRICTIONS.code: _RESTRICTIONS.message,
@@ -69,6 +85,7 @@ class Claim:
     paragraph: str = ""
     paragraph_sha256: str = ""
     other: list = field(default_factory=list)
+    unbound_evidence: dict = field(default_factory=dict)
 
     def route(self, destination, ref, reason):
         self.destination, self.ref, self.reason = destination, ref, reason
@@ -166,6 +183,7 @@ class NativePlan:
         self.review_blockers: list[dict] = []
         self.field_pairs: list[dict] = []
         self.sql_variant_refs: set[str] = set()
+        self.unbound_variant_refs: set[str] = set()
         self.before = docs
         self.docs = deepcopy(docs)
         self.claims = claims
@@ -475,13 +493,40 @@ class NativePlan:
             raise ValueError("公式不能引用自身")
         return sorted(found)
 
+    def _asset_applicable_scope(self, asset, rule):
+        if asset.kind == "pending_metric":
+            raw = (asset.payload.get("scope") or "").strip()
+            if not raw:
+                return None
+            parts = raw.split(" · ")
+            if len(parts) == 7:
+                return parts[2] if parts[0] == rule.business_domain else None
+            return raw
+        desc = asset.payload.get("description", "")
+        last_parts = desc.split("\n")[-1].split(" · ")
+        if len(last_parts) == 7 and last_parts[0] == rule.business_domain:
+            return last_parts[2]
+        parts = desc.split(" · ")
+        if len(parts) >= 2 and parts[0] == rule.object:
+            return parts[1]
+        return None
+
+    def _metric_matches(self, rule):
+        candidates = self.matches(rule, {"metric", "pending_metric"})
+        result = []
+        for asset in candidates:
+            asset_scope = self._asset_applicable_scope(asset, rule)
+            if asset_scope is None or asset_scope == rule.applicable_scope:
+                result.append(asset)
+        return result
+
     def metric(self, claim, metrics):
         r = claim.statement
         if not self.warehouse or not r.formula or r.formula not in r.assertion:
             raise ValueError("公式缺少数仓项目或原文依据")
         domain = r.business_domain
         _, owner = self.owner(domain)
-        existing = self.matches(r, {"metric", "pending_metric"})
+        existing = self._metric_matches(r)
         deps = self.dependencies(r, metrics)
         if existing:
             if len(existing) == 1:
@@ -611,19 +656,22 @@ class NativePlan:
     def plan_metrics(self, domain, group, formulas):
         versions = defaultdict(list)
         for key, claims in formulas.items():
+            scopes = {c.statement.applicable_scope for c in claims}
             for c in claims:
                 r = c.statement
-                matches = self.matches(r, {"metric", "pending_metric"})
+                matches = self._metric_matches(r)
                 suffix = (
                     digest(key, r.effective_from, r.effective_to)
                     if r.effective_from or r.effective_to
                     else digest(key)
                 )
-                ref = (
-                    matches[0].ref
-                    if len(matches) == 1
-                    else f"metric:{_domain(domain)}__m{suffix[:20]}"
-                )
+                legacy = f"metric:{_domain(domain)}__m{suffix[:20]}"
+                if len(matches) == 1:
+                    ref = matches[0].ref
+                elif len(scopes) > 1 or legacy in self.assets:
+                    ref = f"metric:{_domain(domain)}__m{digest(suffix, r.applicable_scope)[:20]}"
+                else:
+                    ref = legacy
                 versions[key].append((c, ref))
         for key, items in versions.items():
             for c, ref in items:
@@ -632,6 +680,7 @@ class NativePlan:
                     (other, other_ref)
                     for other, other_ref in items
                     if other is not c
+                    and r.applicable_scope == other.statement.applicable_scope
                     and formula_identity(other.statement) != formula_identity(r)
                     and overlaps(
                         r.effective_from,
@@ -677,6 +726,163 @@ class NativePlan:
                 ):
                     raise ValueError("场景引用多个时期的同名指标，须明确有效期")
                 self.scenario(c, {key: values[0][1] for key, values in versions.items()})
+
+    def _is_missing_physical_only(self, proof):
+        blockers = {(item.code, item.location) for item in proof.blockers}
+        return bool(blockers) and blockers <= _MISSING_PHYSICAL
+
+    def _ensure_unbound_owner(self, rule):
+        path, owner = self.owner(rule.business_domain)
+        if owner is not None:
+            return owner
+        name = _domain(rule.business_domain)
+        path = f"ontology/{name}.ontology.yaml"
+        if path in self.docs or rule.object in ("", "不适用"):
+            raise VariantConflict("OWNER_CONFLICT", "缺少唯一业务概念", "ontology")
+        for value in (rule.object, rule.business_domain):
+            try:
+                check_scalars(value)
+                _check_business_text("ontology", value)
+            except Invalid as exc:
+                raise VariantConflict("OWNER_CONFLICT", str(exc), "ontology") from exc
+        key = digest(rule.object)[:20]
+        concept = native_concept("C" + key, f"concept:{name}__c{key}", rule.object, rule.object)
+        self.docs[path] = self.owners[path] = dict(
+            version="0.3.0.dev0", name=name, description=rule.business_domain, ontology=[concept]
+        )
+        return self.docs[path]
+
+    def _mount_unbound_variant(self, candidate, ref, filters, missing_table):
+        rule = candidate.claim.statement
+        evidence = candidate.evidence
+        group = [candidate.claim, *candidate.peers]
+        definition = dict(
+            formula_fingerprint=semantic_fingerprint(rule),
+            formula=evidence.formula,
+            filters=sorted(filters),
+            sources=sorted(evidence.source_tables),
+            grain=evidence.grain_columns,
+            raw_filters=evidence.filter_predicates,
+        )
+        topic_path = f"knowledge/{_domain(rule.business_domain)}/t{digest(ref, definition)[:20]}.md"
+        reason = (
+            "固定快照缺少来源表，待补充绑定后方可取数。"
+            if missing_table
+            else _UNBOUND_PENDING_REASON
+        )
+        paragraphs = {"formula": reason}
+        spans = defaultdict(list)
+        spans["formula"].extend(candidate.claim.spans())
+        roles = {id(candidate.claim): "formula"}
+        explanations = {
+            "required": "计算时须应用业务文档规定的固定筛选条件。",
+            "exploratory": "探索性筛选仅供分析参考，不作为固定条件。",
+            "dimension": "文档列出的拆解维度尚待核验。",
+            "note_only": "筛选范围另有业务说明，详见原文依据。",
+            "example": "示例条件不作为固定筛选。",
+        }
+        rows = []
+        for row, origins, peer in candidate.rows:
+            role = "dimension" if row.dimension else row.filter_kind
+            rows.append(dict(kind=role, cells=row.cells, spans=[s.model_dump() for s in origins]))
+            if peer:
+                roles[id(peer)] = role
+                spans[role].extend(peer.spans())
+            spans[role].extend(origins)
+        for role, text in explanations.items():
+            if spans[role]:
+                paragraphs[role] = text
+        topic = parse_topic(
+            topic_path, f"# {rule.target}\n\n" + "\n\n".join(paragraphs.values()) + "\n"
+        )
+        sections = dict(zip(paragraphs, topic["sections"], strict=True))
+        entry = dict(
+            ref=ref,
+            display_name=rule.target,
+            business_formula=_UNBOUND_BUSINESS_FORMULA,
+            pending_reason=reason,
+            knowledge_refs=[dict(ref=topic["ref"], purpose="explanation")],
+            depends_on_metrics=[],
+        )
+        scope_candidates = [_scope(rule)]
+        if rule.grain != "不适用":
+            scope_candidates.append(_scope(rule.model_copy(update={"grain": "不适用"})))
+        for candidate_scope in scope_candidates:
+            try:
+                check_scalars(candidate_scope)
+                _check_business_text("scope", candidate_scope)
+            except Invalid:
+                continue
+            entry["scope"] = candidate_scope
+            break
+        if rule.unit and rule.unit != "不适用":
+            try:
+                check_scalars(rule.unit)
+                _check_business_text("unit", rule.unit)
+            except Invalid:
+                pass
+            else:
+                entry["unit"] = rule.unit
+        try:
+            validated = PendingMetric.model_validate(entry)
+            check_scalars(entry)
+            for key, value in validated.model_dump(exclude_none=True).items():
+                _check_business_text(key, json.dumps(value, ensure_ascii=False))
+        except (Invalid, ValidationError) as exc:
+            raise VariantConflict("PENDING_REJECTED", str(exc), "pending_metrics") from exc
+        if ref in self.sql_variant_refs or (
+            ref in self.assets and self.assets[ref].kind != "pending_metric"
+        ):
+            raise VariantConflict("METRIC_CONFLICT", "指标标识已占用", "metrics")
+        owner = self._ensure_unbound_owner(rule)
+        pending = _extension(owner).setdefault("pending_metrics", [])
+        existing = next((item for item in pending if item["ref"] == ref), None)
+        if (existing is not None and existing != entry) or (ref in self.assets and not existing):
+            raise VariantConflict(
+                "METRIC_CONFLICT", "同一业务变体待绑定定义不一致", "pending_metrics"
+            )
+        if self.docs.get(topic_path, topic) != topic or (existing and topic_path not in self.docs):
+            raise VariantConflict("TOPIC_CONFLICT", "已有专题与说明不一致", "knowledge_refs")
+        if not existing:
+            pending.append(entry)
+        if topic_path not in self.docs:
+            self.docs[topic_path] = topic
+
+            for role, section in sections.items():
+                anchor = section["section_anchor"]
+                previous = next(
+                    (
+                        b
+                        for b in self.bindings
+                        if b.knowledge_ref == topic["ref"] and b.section_anchor == anchor
+                    ),
+                    None,
+                )
+                if previous:
+                    self.bindings.remove(previous)
+                    spans[role].extend(previous.source_evidence_refs)
+                unique = {tuple(s.model_dump().values()): s for s in spans[role]}
+                self.bindings.append(
+                    TopicBinding(
+                        knowledge_ref=topic["ref"],
+                        section_anchor=anchor,
+                        content_sha256=section["content_sha256"],
+                        source_evidence_refs=[unique[k] for k in sorted(unique)],
+                    )
+                )
+        for claim in group:
+            role = roles[id(claim)]
+            section = sections[role]
+            claim.unbound_evidence = dict(definition=definition, rows=rows, role=role)
+            claim.paragraph = topic["ref"] + "#" + section["section_anchor"]
+            claim.paragraph_sha256 = section["content_sha256"]
+            claim.route(
+                "reuse" if ref in self.assets else "pending_metrics",
+                ref,
+                "固定快照缺少物理绑定，保留业务证据待后续绑定",
+            )
+        self.unbound_variant_refs.add(ref)
+        self.variant_domains[ref] = rule.business_domain
 
     def _review_variant(self, group, evidence, blockers, ref=None):
         ref = ref or stable_variant_metric_ref(
@@ -774,7 +980,8 @@ class NativePlan:
         for c in group:
             c.route("metric", ref, "已核实冻结快照的物理来源、粒度和逻辑字段，待人工审校")
 
-    def _has_unsupported_restrictions(self, rule, peers, evidence):
+    def _has_unsupported_restrictions(self, candidate):
+        rule, peers, evidence = candidate.claim.statement, candidate.peers, candidate.evidence
         if (
             rule.conditions
             or rule.exceptions
@@ -792,7 +999,15 @@ class NativePlan:
             if s.exceptions or s.effective_from or s.effective_to or s.precision != "不适用":
                 return True
             if s.statement_type == "filter":
+                excluded = {
+                    value.strip().strip("`")
+                    for row, _, owner in candidate.rows
+                    if owner is peer and row.filter_kind in ("exploratory", "example")
+                    for value in (row.predicate, *row.notes)
+                }
                 for cond in s.conditions:
+                    if cond.strip().strip("`") in excluded:
+                        continue
                     normalized = re.sub(r"\s+", " ", cond.strip().strip("`")).casefold()
                     if normalized and normalized not in accounted:
                         return True
@@ -826,6 +1041,7 @@ class NativePlan:
                     "review_blocker", "", f"[{_AMBIGUOUS_OWNER.code}] {_AMBIGUOUS_OWNER.message}"
                 )
                 routed.add(id(peer))
+        verified = []
         for candidate in candidates:
             rule = candidate.claim.statement
             evidence = candidate.evidence
@@ -842,27 +1058,66 @@ class NativePlan:
                         location="grain",
                     )
                 )
-            if self._has_unsupported_restrictions(rule, candidate.peers, evidence):
+            if self._has_unsupported_restrictions(candidate):
                 blockers.append(_RESTRICTIONS)
             if blockers:
                 self._review_variant(group, evidence, blockers)
                 continue
             proof = prove_sql_variant(evidence, self.zone_b_catalog)
-            if not proof.is_admitted:
+            if proof.is_admitted or self._is_missing_physical_only(proof):
+                verified.append((candidate, proof))
+            else:
                 self._review_variant(group, evidence, proof.blockers)
-                continue
-            try:
-                self._mount_variant(group, proof.admitted, candidate.note_spans)
-            except VariantConflict as exc:
-                blocker = AdmissionBlocker(code=exc.code, message=str(exc), location=exc.location)
-                self._review_variant(group, evidence, [blocker], proof.admitted.metric_ref)
-        if self.sql_variant_refs:
-            self.assets = build_assets(self.docs, include_yaml=False)
-            for ref in sorted(self.sql_variant_refs):
-                asset = self.assets[ref]
-                for name in _aliases(asset):
-                    if not any(existing.ref == ref for existing in self.names[name]):
-                        self.names[name].append(asset)
+        by_legacy_ref = defaultdict(list)
+        for candidate, proof in verified:
+            ev = candidate.evidence
+            filters = proof.admitted.required_filters if proof.admitted else proof.rewritten_filters
+            legacy = stable_variant_metric_ref(ev.domain, ev.metric_name, filters)
+            by_legacy_ref[legacy].append((candidate, proof, filters))
+        for legacy, items in sorted(by_legacy_ref.items()):
+            scopes = {c.claim.statement.applicable_scope for c, _, _ in items}
+            for candidate, proof, filters in sorted(
+                items, key=lambda v: v[0].claim.statement.applicable_scope
+            ):
+                rule = candidate.claim.statement
+                group = [candidate.claim, *candidate.peers]
+                scoped = stable_variant_metric_ref(
+                    rule.business_domain, rule.target, filters, variant_scope=rule.applicable_scope
+                )
+                prior = self.assets.get(legacy)
+                ref = legacy
+                if scoped in self.assets or len(scopes) > 1:
+                    ref = scoped
+                if prior:
+                    prior_scope = self._asset_applicable_scope(prior, rule)
+                    ref = scoped if prior_scope and prior_scope != rule.applicable_scope else legacy
+                try:
+                    if proof.admitted:
+                        if ref in self.unbound_variant_refs:
+                            raise VariantConflict("METRIC_CONFLICT", "指标标识已占用", "metrics")
+                        self._mount_variant(
+                            group,
+                            proof.admitted.model_copy(update={"metric_ref": ref}),
+                            candidate.note_spans,
+                        )
+                    else:
+                        self._mount_unbound_variant(
+                            candidate,
+                            ref,
+                            filters,
+                            any(b.code == "TABLE_NOT_FOUND" for b in proof.blockers),
+                        )
+                except VariantConflict as exc:
+                    blocker = AdmissionBlocker(
+                        code=exc.code, message=str(exc), location=exc.location
+                    )
+                    self._review_variant(group, candidate.evidence, [blocker], ref)
+        self.assets = build_assets(self.docs, include_yaml=False)
+        for ref in sorted(self.sql_variant_refs | self.unbound_variant_refs):
+            asset = self.assets[ref]
+            for name in _aliases(asset):
+                if not any(existing.ref == ref for existing in self.names[name]):
+                    self.names[name].append(asset)
         return routed
 
     def build(self):
@@ -885,6 +1140,12 @@ class NativePlan:
             self.unassigned.clear()
             self.physical.clear()
             self.sql_variant_refs.clear()
+            self.unbound_variant_refs.clear()
+            self.variant_domains.clear()
+            self.owners = {
+                path: doc for path, doc in self.docs.items() if path.startswith("ontology/")
+            }
+            self.assets = build_assets(self.docs, include_yaml=False)
             self.field_pairs.clear()
             return []
         for c in self.claims:

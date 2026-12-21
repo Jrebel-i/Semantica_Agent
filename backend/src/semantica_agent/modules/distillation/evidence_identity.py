@@ -12,6 +12,7 @@ from semantica_agent.modules.documents.statements import (
     is_clean_field_source_row,
     is_clean_navigation_preview_row,
     is_clean_table_source_line,
+    is_observed_distribution_header,
     is_observed_distribution_rows,
     is_verified_provenance_text,
     restricted,
@@ -115,7 +116,10 @@ def classify(
         and (source_kind != "PROVENANCE" or is_verified_provenance_text(text))
         and (
             source_kind != "OBSERVED_DISTRIBUTION"
-            or is_observed_distribution_rows(text, table_header)
+            or (
+                is_observed_distribution_rows(text, table_header)
+                or (is_observed_distribution_header(text) and table_header == text)
+            )
         )
         and (
             source_kind != "FIELD_SOURCE"
@@ -142,7 +146,7 @@ def classify(
         and isinstance(mention.get("summary_claim"), str)
         and mention["summary_claim"].strip() == text.strip()
         and (
-            mention.get("applicable_scope") is None
+            mention.get("applicable_scope") in (None, "")
             or (
                 isinstance(mention.get("applicable_scope"), str)
                 and not restricted(mention["applicable_scope"], reference=True)

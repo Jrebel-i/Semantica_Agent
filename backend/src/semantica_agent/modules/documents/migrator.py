@@ -19,7 +19,6 @@ from .statements import (
     NARRATIVE_TYPES,
     ROUTE_CONTRACT,
     STATEMENT_ROLES,
-    extract_observed_distribution_tokens,
     is_clean_field_source_row,
     is_clean_navigation_preview_row,
     is_clean_table_source_line,
@@ -182,7 +181,7 @@ VERIFY_RULE = (
 
 
 # Version both stages together so a retry cannot silently reuse different instructions.
-SOURCE_RULE = (
+F8A4D1E_SOURCE_RULE = (
     " Extract only claims in these lines. Treat navigation, links, identifiers and "
     "provenance as SCENARIO_CONTEXT, grouped by subject. Never infer definitions from "
     "linked files. Preserve every explicit rule, formula, condition, scope and exception "
@@ -192,7 +191,14 @@ SOURCE_RULE = (
 )
 
 
+SOURCE_RULE = F8A4D1E_SOURCE_RULE.replace(
+    "Treat navigation, links, identifiers and provenance as SCENARIO_CONTEXT, grouped by subject.",
+    "Copy clean navigation previews and provenance verbatim per line as SKIP_DISTILL/skip/note.",
+)
+
+
 def serialize_request(stage: str, model: str, budget: ModelBudget, **data: Any) -> bytes:
+    data.pop("table_policy", None)
     data.pop("max_batch_bytes", None)
     data.pop("preflight_policy", None)
     retry_low_effort = data.pop("retry_low_effort", False)
@@ -205,9 +211,9 @@ def serialize_request(stage: str, model: str, budget: ModelBudget, **data: Any) 
     rule = data.pop("anchor_rule", None)
     if rule == VERIFY_RULE and stage == "generate":
         rule = COMPACT_RULE
-    if rule == SOURCE_RULE:
+    if rule in (SOURCE_RULE, F8A4D1E_SOURCE_RULE):
         base = COMPACT_RULE if stage == "generate" else VERIFY_RULE
-        instruction = instruction.removesuffix(RULES) + base + SOURCE_RULE
+        instruction = instruction.removesuffix(RULES) + base + rule
     elif rule in (ANCHOR_RULE, COMPACT_RULE, VERIFY_RULE):
         instruction = instruction.removesuffix(RULES) + rule
     body = {
@@ -475,10 +481,7 @@ def audit_dual_model_outputs(
         )
 
     verification_diffs: list[dict[str, Any]] = [
-        dict(d)
-        for d in _list(verification_payload, "verification_diffs")
-        if isinstance(d, dict)
-        and not (d.get("code") in (None, "", "MODEL_REVIEW") and _is_clean_preview_anchor(d))
+        dict(d) for d in _list(verification_payload, "verification_diffs") if isinstance(d, dict)
     ]
     pending_items: list[dict[str, Any]] = []
     for raw_pending in [
@@ -702,7 +705,7 @@ def audit_dual_model_outputs(
                 (
                     observed_distribution_for_span(lines, start_line, end_line)
                     if m_raw.get("start_offset") is None and m_raw.get("end_offset") is None
-                    else extract_observed_distribution_tokens(original)
+                    else (False, frozenset())
                 )
                 if statement == "skip"
                 else (False, frozenset())
@@ -717,10 +720,7 @@ def audit_dual_model_outputs(
             ]
             if statement == "skip" and start_line == end_line in preview_lines:
                 verified_preview = (
-                    m_raw.get("start_offset") is None
-                    and m_raw.get("end_offset") is None
-                    and summary_claim == original.strip()
-                    and is_clean_navigation_preview_row(original, header_text)
+                    _is_clean_preview_anchor(m_raw) and summary_claim == original.strip()
                 )
             if (
                 statement == "skip"
@@ -887,7 +887,6 @@ def audit_dual_model_outputs(
             }
         )
 
-    pending_items = [item for item in pending_items if not _is_clean_preview_anchor(item)]
     pending_items = feedback(pending_items, pending=True)
     verify_status_raw = str(verification_payload.get("status") or "ok").strip().lower()
     has_warnings = (

@@ -432,7 +432,15 @@ def test_phase4_navigation_preview_and_provenance_align_across_stages():
             d["code"] == "INCOMPLETE_RESPONSE" for d in malformed_audit["verification_diffs"]
         )
     # Stage 2 classify + validate_extract agree on clean preview vs dirty preview.
-    assert classify(clean_skip, clean_row, source_kind="NAVIGATION_PREVIEW")[0] == "EXCLUDED"
+    assert (
+        classify(
+            clean_skip,
+            clean_row,
+            source_kind="NAVIGATION_PREVIEW",
+            table_header=nav_lines[1]["text"],
+        )[0]
+        == "EXCLUDED"
+    )
     src_clean, ans_clean = narrative(clean_row, "skip")
     src_clean.update(source_kind="NAVIGATION_PREVIEW", table_header=nav_lines[1]["text"])
     src_clean["mentions"][0].update(triage_category="SKIP_DISTILL", mention_role="note")
@@ -2108,9 +2116,9 @@ def test_untruncated_navigation_preview_and_pending_filter_guards():
         verification_payload=verification,
         review_notices=notes,
     )
-    assert audited["final_status"] == "migrating"
-    assert not audited["verification_diffs"]
-    assert not audited["pending_verification_items"]
+    assert audited["final_status"] == "verify_warning"
+    assert audited["verification_diffs"] == verification["verification_diffs"]
+    assert audited["pending_verification_items"] == verification["pending_verification_items"]
 
     paraphrased = dict(mention, summary_claim="variant_001 求和 col_a")
     bad_ver = {
@@ -2339,3 +2347,174 @@ def test_preserves_qualifiers_masks_ascii_sql_literals_without_weakening_real_gu
         "| status = 'OK' | only active orders except refunds |",
         "status active orders",
     )
+
+
+def _check_exact_skip(document, first, last, kind, header=None, notes=None):
+    from semantica_agent.modules.distillation.evidence_identity import classify
+    from semantica_agent.modules.documents import notices
+
+    lines = [
+        dict(text=line, line_no=n, section_id="sec_1")
+        for n, line in enumerate(document.splitlines(), 1)
+    ]
+    text = "\n".join(document.splitlines()[first - 1 : last])
+    item = dict(
+        statement(text, "skip", "SKIP_DISTILL"),
+        mention_role="note",
+        start_line=first,
+        end_line=last,
+        applicable_scope="",
+    )
+    checked = dict(verified_mentions=[item], verification_diffs=[])
+    notices.guard(checked, notes or [], lines)
+    assert not checked["verification_diffs"]
+    audit = audit_statements(document, [item], [item], review_notices=notes)
+    assert audit["final_status"] == "migrating", audit["verification_diffs"]
+    assert (
+        classify(audit["verified_mentions"][0], text, source_kind=kind, table_header=header)[0]
+        == "EXCLUDED"
+    )
+    assert (
+        classify(
+            dict(item, applicable_scope="仅限国内"), text, source_kind=kind, table_header=header
+        )[0]
+        == "PENDING"
+    )
+    source, answer = narrative(text, "skip")
+    source.update(source_kind=kind, table_header=header)
+    source["mentions"][0].update(triage_category="SKIP_DISTILL", mention_role="note")
+    assert not validate_extract("ADP", [source], answer)[1]
+
+
+def test_overview_exact_title_and_banner_across_stages():
+    from semantica_agent.modules.documents import review
+
+    doc = (
+        "# 指标：销售额\n\n> 变体 2 个 | 来源看板: `dashboard_a`, `dashboard_b` | "
+        "生成: 2026-01-01 09:00"
+    )
+    for start, end in ((1, 1), (3, 3), (1, 3)):
+        _check_exact_skip(doc, start, end, "OVERVIEW_BOILERPLATE")
+    hints = review.template_guidance(
+        [dict(text=t) for t in (doc + "\n```\n" + doc + "\n```").splitlines()]
+    )
+    assert "概览标题行=[1]" in hints and "生成横幅行=[3]" in hints and "dashboard_a" not in hints
+
+
+def test_overview_paraphrase_and_normative_names_stay_blocked():
+    from semantica_agent.modules.documents.review import is_clean_overview_boilerplate
+
+    banner = "> 变体 1 个 | 来源看板: `dashboard_a` | 生成: 2026-01-01 09:00"
+    for summary in (banner.replace("dashboard_a", "dashboard_b"), banner[:-6]):
+        assert not is_clean_overview_boilerplate([dict(text=banner)], summary)
+    for text in ("# 指标：销售额仅限国内", "# 指标：销售额退款不计入"):
+        assert not is_clean_overview_boilerplate([dict(text=text)], text)
+
+
+@pytest.mark.parametrize("suffix", ["", " * 100"])
+def test_navigation_ratio_expression_across_stages(suffix):
+    from semantica_agent.modules.documents import notices
+
+    header = "| 变体 | 表达式 |"
+    doc = (
+        f"## 导航\n{header}\n|---|---|\n| [详情](detail.md) | "
+        f"SUM(sales_amount) / NULLIF(SUM(order_count), 0){suffix} |"
+    )
+    notes = notices.collect(
+        [dict(text=t) for t in doc.splitlines()],
+        [dict(reason="link_exists", line=4, path="detail.md")],
+        [],
+    )
+    assert notes[0]["code"] == "NAVIGATION_PREVIEW"
+    _check_exact_skip(doc, 4, 4, "NAVIGATION_PREVIEW", header, notes)
+
+
+def test_navigation_ratio_rejects_unsafe_expression():
+    from semantica_agent.modules.documents.statements import is_clean_navigation_preview_row
+
+    expr = "SUM(sales_amount) / SUM(order_count)"
+    for column in ("WHERE", "摘要", "维度", "filter"):
+        assert not is_clean_navigation_preview_row(
+            f"| [详情](detail.md) | {expr} |", f"| 变体 | {column} |"
+        )
+    for tail in (
+        " -- comment",
+        " /* comment */",
+        " 仅限国内",
+        " UNION SELECT 1",
+        "; SELECT 1",
+        " + (SELECT 1)",
+        " + unsupported()",
+        ",",
+    ):
+        assert not is_clean_navigation_preview_row(
+            f"| [详情](detail.md) | {expr}{tail} |", "| 变体 | 公式 |"
+        )
+
+
+_OBS_HEADER = "| 值组合 | 出现次数 |"
+_OBS_PREFIX = _OBS_HEADER + "\n|---|---|"
+
+
+@pytest.mark.parametrize("ellipsis", ["...", "…"])
+def test_observed_truncated_or_predicate(ellipsis):
+    row = f"| `region_group IN ('G1', 'G2') OR supplier_g{ellipsis}` | 15 |"
+    _check_exact_skip(f"{_OBS_PREFIX}\n{row}", 3, 3, "OBSERVED_DISTRIBUTION", _OBS_HEADER)
+
+
+def test_observed_truncated_or_negative_matrix():
+    from semantica_agent.modules.documents.statements import extract_observed_distribution_tokens
+
+    for tail in (
+        "OR b = 1",
+        "AND supplier_g...",
+        "OR ...",
+        "OR SELECT...",
+        "OR supplier_g... 仅限国内",
+        "OR x... OR y...",
+        "OR x....",
+        "OR x/*comment*/...",
+    ):
+        assert not extract_observed_distribution_tokens(
+            f"{_OBS_PREFIX}\n| a IN ('G1') {tail} | 4 |"
+        )[0]
+    for header, value in (("WHERE", "G1"), ("值组合", "仅限国内")):
+        assert not extract_observed_distribution_tokens(
+            _OBS_PREFIX.replace("值组合", header) + f"\n| a IN ('{value}') OR supplier_g... | 4 |"
+        )[0]
+
+
+def test_observed_multirow_verbatim_and_lossy_summary():
+    rows = [f"| region_group NOT IN ('G{i}') OR supplier_g... | {i} |" for i in range(1, 68)]
+    doc = "\n".join([_OBS_PREFIX, *rows])
+    items = [
+        dict(statement(row, "skip", "SKIP_DISTILL"), mention_role="note", start_line=n, end_line=n)
+        for n, row in enumerate(rows, 3)
+    ]
+    assert not audit_statements(doc, items, items)["verification_diffs"]
+    lost = dict(items[0], end_line=69, summary_claim="观测样本")
+    assert "MISSING_QUALIFIER" in {
+        d["code"] for d in audit_statements(doc, [lost], [lost])["verification_diffs"]
+    }
+
+
+def test_observed_header_and_empty_scope_stage2_parity():
+    from semantica_agent.modules.distillation.evidence_identity import classify
+    from semantica_agent.modules.documents.statements import observed_distribution_for_span
+
+    doc = _OBS_PREFIX + "\n| a IN ('G1') | 3 |"
+    for end in (1, 2):
+        _check_exact_skip(doc, 1, end, "OBSERVED_DISTRIBUTION", _OBS_PREFIX)
+    item = dict(
+        statement(_OBS_HEADER, "skip", "SKIP_DISTILL"), mention_role="note", applicable_scope=""
+    )
+    assert (
+        classify(item, _OBS_HEADER, source_kind="OBSERVED_DISTRIBUTION", table_header=_OBS_HEADER)[
+            0
+        ]
+        == "PENDING"
+    )
+    for bad in (doc.replace("a IN ('G1')", "仅限国内"), "```\n" + doc + "\n```"):
+        lines = [dict(text=t) for t in bad.splitlines()]
+        index = bad.splitlines().index(_OBS_HEADER) + 1
+        assert not observed_distribution_for_span(lines, index, index)[0]

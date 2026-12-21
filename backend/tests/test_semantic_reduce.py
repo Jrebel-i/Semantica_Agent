@@ -242,3 +242,18 @@ def test_disjoint_numeric_bounds_fail_within_and_across_rules():
     assert set(reduce({"a": [a], "b": [b]})[1]) == {"a", "b"}
     assert reduce({"a": [claim(conditions=["金额≥10", "金额<5"])]})[1]
     assert not reduce({"a": [claim(conditions=["金额≥10", "金额≤10"])]})[1]
+
+
+def test_configured_reduce_partition_allows_larger_connected_group():
+    sources = {str(i): [claim(conditions=[f"城市{i}"])] for i in range(32)}
+    expanded = ModelBudget(
+        window=262144,
+        output=65536,
+        margin=8192,
+        target_input=64000,
+        synthesis_output=16000,
+        synthesis_response_bytes=131072,
+        synthesis_reduce_bytes=48000,
+    )
+    rules, blocked = reduce(sources, window=expanded, invoke=lambda *_: {"review": []})
+    assert not blocked and len(rules) == 32

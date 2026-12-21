@@ -1403,3 +1403,58 @@ def test_truncated_negation_and_period_with_threshold_remain_strictly_enforced()
     s_per = source(period_text, statement_type="definition", normalized_term="统计期间")
     x_per = claim(s_per, target="统计期间", object="统计期间", conditions=[], exceptions=[])
     assert s_per["id"] in validate_extract("统计期间", [s_per], batch(x_per))[1]
+
+
+def test_different_scope_variants_and_narrative_ignore_false_intra_batch_conflicts():
+    s1 = source("SUM(amount_a * rate)", line=12, mention_role="formula", statement_type="formula")
+    s1["mentions"][0].update(normalized_term=TARGET, applicable_scope="口径变体A")
+    s2 = source("SUM(amount_b * rate)", line=22, mention_role="formula", statement_type="formula")
+    s2["mentions"][0].update(normalized_term=TARGET, applicable_scope="口径变体B")
+    c1 = claim(
+        s1,
+        "r1",
+        statement_type="formula",
+        object=TARGET,
+        applicable_scope="口径变体A",
+        formula="SUM(amount_a * rate)",
+        exceptions=[],
+    )
+    c2 = claim(
+        s2,
+        "r2",
+        statement_type="formula",
+        object=TARGET,
+        applicable_scope="口径变体B",
+        formula="SUM(amount_b * rate)",
+        exceptions=[],
+    )
+    answer = batch(c1, c2) | dict(
+        core_definitions=[],
+        formulas_and_grains=[c1, c2],
+        intra_batch_conflicts=[
+            dict(
+                left_id="r1",
+                right_id="r2",
+                difference="formula differs",
+                reason="different variant",
+            )
+        ],
+    )
+    rules, pending = validate_extract(TARGET, [s1, s2], answer)
+    assert not pending
+    assert len(rules[s1["id"]]) == 1 and len(rules[s2["id"]]) == 1
+
+    s3 = source("SUM(amount_b * rate)", line=32, mention_role="formula", statement_type="formula")
+    s3["mentions"][0].update(normalized_term=TARGET, applicable_scope="口径变体A")
+    c3 = claim(
+        s3,
+        "r3",
+        statement_type="formula",
+        object=TARGET,
+        applicable_scope="口径变体A",
+        formula="SUM(amount_b * rate)",
+        exceptions=[],
+    )
+    conflict_answer = batch(c1, c3) | dict(core_definitions=[], formulas_and_grains=[c1, c3])
+    _, same_scope_pending = validate_extract(TARGET, [s1, s3], conflict_answer)
+    assert set(same_scope_pending) == {s1["id"], s3["id"]}

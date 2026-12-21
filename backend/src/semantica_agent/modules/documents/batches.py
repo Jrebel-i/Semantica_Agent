@@ -15,6 +15,7 @@ from . import legacy_review, notices, references, review
 from .migrator import (
     ANCHOR_RULE,
     COMPACT_RULE,
+    F8A4D1E_SOURCE_RULE,
     SOURCE_RULE,
     VERIFY_RULE,
     DualModelCallError,
@@ -131,12 +132,25 @@ def plan_digest(
         parser,
         digest,
         endpoint,
-        [(model.name, model.budget.model_dump(exclude={"target_input"})) for model in models],
+        [
+            (
+                model.name,
+                model.budget.model_dump(
+                    exclude={
+                        "target_input",
+                        "synthesis_output",
+                        "synthesis_response_bytes",
+                        "synthesis_reduce_bytes",
+                    }
+                ),
+            )
+            for model in models
+        ],
     ]
     # Preserve existing digests. For new options bind the exact effective instructions
     # and request flags, including the stage-specific base prompt.
     if (
-        source.get("anchor_rule") == SOURCE_RULE
+        source.get("anchor_rule") in (SOURCE_RULE, F8A4D1E_SOURCE_RULE)
         or "disable_thinking_models" in source
         or "max_batch_bytes" in source
     ):
@@ -253,6 +267,8 @@ def plan(
     pieces = []
     start = 0
     while start < len(lines):
+        if source.get("table_policy") and start and _MD_TABLE_SEP_RE.match(lines[start]["text"]):
+            header = lines[start - 1] if "|" in lines[start - 1]["text"] else None
         context = _context(lines, headings, start, breadcrumbs, header, 0)
 
         def whole(count, start=start, context=context):
@@ -267,6 +283,16 @@ def plan(
                 section = next((n for n in cuts if n + 1 in headings), None)
                 paragraph = next((n for n in cuts if not lines[n - 1]["text"].strip()), None)
                 end = section or paragraph or end
+                if source.get("table_policy") == "group-v1":
+                    for i in (end - 2, end - 1):
+                        if (
+                            start < i < len(lines) - 2
+                            and "|" in lines[i]["text"]
+                            and _MD_TABLE_SEP_RE.match(lines[i + 1]["text"])
+                            and "|" in lines[i + 2]["text"]
+                        ):
+                            end = i
+                            break
             pieces.append(whole(end - start))
         else:
             line = lines[start]
@@ -620,10 +646,13 @@ def plan_for_task(
     navigation_context=False,
     disable_thinking_models=(),
     max_batch_bytes=None,
+    historical_profile=False,
 ):
     """Only resume an exact historical plan. New tasks use compact output."""
     verifier = models[1].name
     verifier_only = verifier in disable_thinking_models and verifier != models[0].name
+    disabled = sorted({model.name for model in models}.intersection(disable_thinking_models))
+    navigation_rule = F8A4D1E_SOURCE_RULE if historical_profile else SOURCE_RULE
     if frozen_digest:
         historical_source = dict(source)
         historical_source.pop("preflight_policy", None)
@@ -665,6 +694,18 @@ def plan_for_task(
                     preflight_policy=PREFLIGHT_BOUNDED_VERIFY,
                 )
             )
+        if max_batch_bytes or navigation_context or disabled:
+            for rule in (navigation_rule, VERIFY_RULE):
+                for flags in (disabled, []):
+                    prior = dict(
+                        historical_source,
+                        anchor_rule=rule,
+                        preflight_policy=PREFLIGHT_BOUNDED_VERIFY,
+                    )
+                    if flags:
+                        prior["disable_thinking_models"] = flags
+                    if prior not in historical:
+                        historical.append(prior)
         for prior in historical:
             try:
                 previous = plan(prior, lines, sections, *models)
@@ -685,10 +726,9 @@ def plan_for_task(
                             plan_digest(revised, parser, content_hash, endpoint, models, previous),
                         )
                 return prior, previous, digest
-    disabled = sorted({model.name for model in models}.intersection(disable_thinking_models))
     source = dict(
         source,
-        anchor_rule=SOURCE_RULE if navigation_context else VERIFY_RULE,
+        anchor_rule=navigation_rule if navigation_context else VERIFY_RULE,
         preflight_policy=PREFLIGHT_BOUNDED_VERIFY,
     )
     if max_batch_bytes:
@@ -719,10 +759,14 @@ def migration_plan(
     args = (lines, sections, parser, content_hash, endpoint, frozen, renew_verifier)
     if frozen:
         # Only reuse pre-contract or immediately preceding HEAD plans on an exact digest match.
-        for legacy_mode in (True, "prior"):
+        for legacy_mode in (None, True, "prior"):
             try:
                 old = _migration_plan(
-                    settings, names, dict(source, legacy_classify=legacy_mode), *args
+                    settings,
+                    names,
+                    dict(source, legacy_classify=legacy_mode) if legacy_mode else source,
+                    *args,
+                    historical_profile=True,
                 )
             except DualModelCallError:
                 pass
@@ -733,7 +777,18 @@ def migration_plan(
 
 
 def _migration_plan(
-    settings, names, source, lines, sections, parser, content_hash, endpoint, frozen, renew_verifier
+    settings,
+    names,
+    source,
+    lines,
+    sections,
+    parser,
+    content_hash,
+    endpoint,
+    frozen,
+    renew_verifier,
+    *,
+    historical_profile=False,
 ):
     """Prefer deployment-specific migration limits, preserving exact old receipts."""
     source = source.copy()
@@ -743,12 +798,16 @@ def _migration_plan(
     baseline = settings.platform_model_budgets
     overrides = settings.zone_a_model_budgets
     args = (source, lines, sections, parser, content_hash, endpoint)
+    historical_profile = historical_profile or bool(source.get("legacy_classify"))
+    if not historical_profile and settings.zone_a_max_batch_bytes:
+        source["table_policy"] = "group-v1"
     opts = dict(
+        historical_profile=historical_profile,
         navigation_context=settings.zone_a_navigation_context,
         max_batch_bytes=settings.zone_a_max_batch_bytes,
         disable_thinking_models=settings.zone_a_disable_thinking_models,
     )
-    hints = template_guidance(lines)
+    hints = template_guidance(lines, historical=historical_profile)
     legacy_mode = source.get("legacy_classify")
     if legacy_mode is True:
         examples = review.LEGACY_EXAMPLES
@@ -758,6 +817,10 @@ def _migration_plan(
         examples = review.PRIOR_EXAMPLES
         guidance_text = review.LEGACY_GUIDANCE
         notice_rule = notices.LEGACY_RULE
+    elif historical_profile:
+        examples = review.F8A4D1E_EXAMPLES
+        guidance_text = review.F8A4D1E_GUIDANCE
+        notice_rule = notices.F8A4D1E_RULE
     else:
         examples = EXAMPLES
         guidance_text = GUIDANCE

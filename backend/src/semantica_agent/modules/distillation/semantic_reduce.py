@@ -46,10 +46,11 @@ def _groups(keys, rules):
 def _review_group(dimension, keys, rules, window, model, invoke, *, disable_thinking=False):
     # A valid response can flag every member. Check that bound even if
     # the gateway would usually return an empty list.
-    if len(json.dumps({"review": keys})) > window.output_reserve:
+    review_bytes = len(json.dumps({"review": keys}).encode())
+    if review_bytes > window.output_reserve or review_bytes > window.response_byte_limit:
         return dict.fromkeys(keys, _LIMIT)
     payload = dict(dimension=dimension, rules={key: rules[key].model_dump() for key in keys})
-    if len(json.dumps(payload, ensure_ascii=False).encode()) > 12_000:
+    if len(json.dumps(payload, ensure_ascii=False).encode()) > window.reduce_payload_limit:
         return dict.fromkeys(keys, _LIMIT)
     try:
         request = serialize(

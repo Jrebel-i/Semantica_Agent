@@ -297,6 +297,47 @@ def aggregate_operands(expression: str) -> frozenset[str]:
     return previous[1] if previous is not None else frozenset()
 
 
+def is_clean_preview_expression(expression: str) -> bool:
+    """Return whether an expression is a bounded, dialect-stable dataset formula."""
+    if not isinstance(expression, str):
+        return False
+    if aggregate_operands(expression):
+        return True
+    if len(expression) > 2000 or not expression.strip():
+        return False
+    if any(not ch.isascii() and ch.isspace() for ch in expression) or _has_invisible_format(
+        expression
+    ):
+        return False
+    tokens = expression_tokens(expression)
+    depth = 0
+    for token in tokens:
+        depth += (token == "(") - (token == ")")
+        if not 0 <= depth <= _MAX_DEPTH or token in (";", "'"):
+            return False
+    if depth:
+        return False
+    previous = None
+    try:
+        for dialect in DIALECTS:
+            root = parse(expression, dialect, "formula")
+            shape = []
+            for node in root.walk():
+                if len(shape) >= _MAX_NODES or node.depth > _MAX_DEPTH:
+                    return False
+                shape.append((type(node), node.arg_key))
+            operands = dataset_operands(expression, root)
+            if not operands:
+                return False
+            current = shape, operands
+            if previous is not None and previous != current:
+                return False
+            previous = current
+    except (ValueError, RecursionError, OverflowError, sqlglot.errors.ParseError):
+        return False
+    return previous is not None
+
+
 def valid_aggregate(expression: str) -> bool:
     return bool(aggregate_operands(expression))
 

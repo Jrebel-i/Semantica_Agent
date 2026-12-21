@@ -291,6 +291,9 @@ def iter_sources(engine, settings, *, user_id, frozen, target, mention_ids=None,
                 data["lines"], anchor["start_line"], anchor["end_line"]
             )[0]:
                 source_kind = "OBSERVED_DISTRIBUTION"
+                if header_text is None and len(span_rows) <= 2:
+                    start = anchor["start_line"] - 1
+                    header_text = "\n".join(r["text"] for r in data["lines"][start : start + 2])
         if source_kind:
             mention = dict(
                 mention,

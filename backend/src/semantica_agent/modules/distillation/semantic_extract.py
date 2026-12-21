@@ -16,6 +16,7 @@ from semantica_agent.modules.documents.statements import (
     is_clean_field_source_row,
     is_clean_navigation_preview_row,
     is_clean_table_source_line,
+    is_observed_distribution_header,
     is_observed_distribution_rows,
     is_verified_provenance_text,
     narrative_restricted,
@@ -200,6 +201,15 @@ MAP_SYSTEM = (
    不得仅因物理绑定未知而添加未核实子概念。
    输入为空且无其他真实未决业务子概念时返回 []。
    有真实未决项或无法判断时必须保留并标记待核实。
+
+intra_batch_conflicts 仅报告同一业务主体在相交有效期内的真实口径分歧。
+比较前必须核对双方 target、business_domain、object、applicable_scope、statement_type 和 conditions。
+适用范围不同的指标变体应分别保留，不得仅因名称相同、公式不同、使用不同物理字段或来自不同文档而报告冲突。
+不同文档本身也不构成免除冲突的理由。同一主体、同一适用范围、相同条件且有效期交叠时，断言、公式、单位、精度、粒度或例外确有不一致，必须列出双方规则编号、具体差异和待核实原因。
+有效期按闭区间比较，null 表示对应端无界。
+process、reference、scenario、skip 不与结构化规则组成口径冲突。
+禁止改写适用范围、条件或有效期来制造或消除冲突。
+没有符合条件的冲突时返回 []。
 """
 )
 
@@ -1136,7 +1146,13 @@ def _grounded(target, source, claim):
                         )
                         or (
                             source.get("source_kind") == "OBSERVED_DISTRIBUTION"
-                            and is_observed_distribution_rows(text, source.get("table_header"))
+                            and (
+                                is_observed_distribution_rows(text, source.get("table_header"))
+                                or (
+                                    is_observed_distribution_header(text)
+                                    and source.get("table_header") == text
+                                )
+                            )
                         )
                         or (
                             source.get("source_kind") == "FIELD_SOURCE"
@@ -1245,17 +1261,47 @@ BATCH_CONFLICT = "批内规则有效期交叠且断言不一致"
 
 
 def _mark_conflicts(batch, indexed, rules, pending):
-    ids = {c.id: key for key, claims in indexed.items() for c in claims}
+    claims_by_id = {
+        claim.id: (source_id, claim.rule)
+        for source_id, claims in indexed.items()
+        for claim in claims
+    }
     for item in batch.intra_batch_conflicts:
         if (
             item.left_id == item.right_id
-            or item.left_id not in ids
-            or item.right_id not in ids
+            or item.left_id not in claims_by_id
+            or item.right_id not in claims_by_id
             or not item.difference.strip()
             or not item.reason.strip()
         ):
             raise ValueError("冲突缺少双方依据")
-        pending[ids[item.left_id]] = pending[ids[item.right_id]] = BATCH_CONFLICT
+        left_source, left_rule = claims_by_id[item.left_id]
+        right_source, right_rule = claims_by_id[item.right_id]
+        if (
+            left_source not in rules
+            or right_source not in rules
+            or not rules[left_source]
+            or not rules[right_source]
+            or isinstance(left_rule, Narrative)
+            or isinstance(right_rule, Narrative)
+            or any(
+                getattr(left_rule, field) != getattr(right_rule, field)
+                for field in ("target", "business_domain", "object", "applicable_scope")
+            )
+        ):
+            continue
+        if conflicts(left_rule, right_rule):
+            pending.setdefault(left_source, BATCH_CONFLICT)
+            pending.setdefault(right_source, BATCH_CONFLICT)
+        elif (
+            left_rule.model_copy(update={"effective_from": None, "effective_to": None}).model_dump()
+            != right_rule.model_copy(
+                update={"effective_from": None, "effective_to": None}
+            ).model_dump()
+        ):
+            reason = "模型提示同一语境口径差异，需回读核实"
+            pending.setdefault(left_source, reason)
+            pending.setdefault(right_source, reason)
     # Do not rely on a model declaring the disagreement.
     candidates = ((key, r) for key, entries in rules.items() for r in entries)
     for (left, a), (right, b) in combinations(candidates, 2):

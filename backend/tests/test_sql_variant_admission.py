@@ -238,9 +238,12 @@ def test_missing_and_case_ambiguous_columns_are_blocked(location, columns, formu
         if len(columns) != len({column.casefold() for column in columns})
         else "COLUMN_NOT_FOUND"
     )
-    assert any(
-        blocker.location == location and blocker.code == expected for blocker in result.blockers
-    )
+    if location == "dimension" and expected == "COLUMN_NOT_FOUND":
+        assert result.is_admitted
+    else:
+        assert any(
+            blocker.location == location and blocker.code == expected for blocker in result.blockers
+        )
 
 
 def test_grain_requires_explicit_exact_candidate_and_accepts_any_candidate():
@@ -330,7 +333,7 @@ def test_multiple_distinct_source_tables_are_p0_blocked():
     )
 
     assert codes(both_resolved) == ["MULTI_SOURCE_UNSUPPORTED"]
-    assert codes(missing_second) == ["TABLE_NOT_FOUND"]
+    assert codes(missing_second) == ["MULTI_SOURCE_UNSUPPORTED"]
 
 
 @pytest.mark.parametrize(

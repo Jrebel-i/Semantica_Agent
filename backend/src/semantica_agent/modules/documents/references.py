@@ -7,6 +7,7 @@ from sqlalchemy import select
 
 from . import review
 from .models import ZoneADocument, ZoneADocumentVersion
+from .statements import observed_distribution_for_span, table_cells
 
 RULE = """
 reference_checks 是只读检查结果，proof 为正整数。仅证明本项目链接目标存在、
@@ -32,7 +33,7 @@ def _extension(preview, target):
     """Only report one physical line with a unique literal continuation."""
     if len(LINK.findall(preview)) != 1:
         return {}
-    for cell in preview.split("|"):
+    for cell in table_cells(preview, strict=True):
         fragment = cell.strip().strip("`").removesuffix("…").removesuffix("...").strip()
         if not cell.strip().strip("`").endswith(("...", "…")) or not 8 <= len(fragment) <= 256:
             continue
@@ -175,6 +176,19 @@ def _valid_fact(fact, line_texts, all_texts):
     reason = fact.get("reason")
     if type(proof) is not int or proof < 1 or not isinstance(reason, str) or not reason:
         return False
+    if reason == "observed_distribution":
+        start = fact.get("line")
+        end = fact.get("end_line", start)
+        if type(start) is not int or type(end) is not int:
+            return False
+        rows = [
+            {"line_no": number - start + 1, "text": all_texts[number]}
+            for number in range(start, end + 1)
+            if number in all_texts
+        ]
+        return (
+            len(rows) == end - start + 1 and observed_distribution_for_span(rows, 1, len(rows))[0]
+        )
     if reason != "aggregate_shorthand":
         return True
     shorthand_line = fact.get("shorthand_line")

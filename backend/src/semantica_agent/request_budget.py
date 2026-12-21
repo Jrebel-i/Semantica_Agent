@@ -2,7 +2,7 @@
 
 from hashlib import sha256
 
-from pydantic import BaseModel, ConfigDict, PositiveInt
+from pydantic import BaseModel, ConfigDict, PositiveInt, model_validator
 
 
 class BudgetError(ValueError):
@@ -27,10 +27,44 @@ class ModelBudget(BaseModel):
         return len(request)
 
     target_input: PositiveInt = 40_000
+    synthesis_output: PositiveInt | None = None
+    synthesis_response_bytes: PositiveInt | None = None
+    synthesis_reduce_bytes: PositiveInt | None = None
+
+    @model_validator(mode="after")
+    def validate_synthesis_limits(self):
+        if self.synthesis_output is not None and self.synthesis_output > self.output:
+            raise ValueError("synthesis_output cannot exceed output")
+        if self.synthesis_output is not None and self.synthesis_output > 32_000:
+            raise ValueError("synthesis_output exceeds the attempt limit")
+        if self.synthesis_response_bytes is not None and self.synthesis_response_bytes > 1_048_576:
+            raise ValueError("synthesis_response_bytes exceeds the memory limit")
+        if self.synthesis_reduce_bytes is not None and self.synthesis_reduce_bytes > 64_000:
+            raise ValueError("synthesis_reduce_bytes exceeds the request limit")
+        return self
+
+    @property
+    def configured_synthesis(self) -> bool:
+        return any(
+            value is not None
+            for value in (
+                self.synthesis_output,
+                self.synthesis_response_bytes,
+                self.synthesis_reduce_bytes,
+            )
+        )
 
     @property
     def output_reserve(self) -> int:
-        return min(8_000, self.output)
+        return min(self.output, self.synthesis_output or 8_000)
+
+    @property
+    def response_byte_limit(self) -> int:
+        return self.synthesis_response_bytes or 65_536
+
+    @property
+    def reduce_payload_limit(self) -> int:
+        return self.synthesis_reduce_bytes or 12_000
 
     @property
     def input_limit(self) -> int:
@@ -40,8 +74,15 @@ class ModelBudget(BaseModel):
 
     @property
     def version(self) -> str:
+        if self.configured_synthesis:
+            policy = (
+                f"s16-v2:utf8_bytes:{self.input_limit}:{self.output_reserve}:"
+                f"{self.response_byte_limit}:{self.reduce_payload_limit}:"
+            )
+            return sha256((policy + self.model_dump_json()).encode()).hexdigest()
+        legacy = self.model_dump_json(include={"window", "output", "margin", "target_input"})
         policy = f"s16-v1:utf8_bytes:{self.input_limit}:{self.output_reserve}:"
-        return sha256((policy + self.model_dump_json()).encode()).hexdigest()
+        return sha256((policy + legacy).encode()).hexdigest()
 
     def check_synthesis(self, request: bytes) -> int:
         if not request or len(request) > self.input_limit:

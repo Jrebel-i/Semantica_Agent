@@ -21,19 +21,20 @@ class Crash(Local):
         return super().complete(**kwargs)
 
 
-def test_semantic_v7_rejects_v6_checkpoint_before_model_calls(kb):
+@pytest.mark.parametrize("stale_rules", ["semantic-v6", "semantic-v7"])
+def test_semantic_v8_rejects_stale_checkpoint_before_model_calls(kb, stale_rules):
     from semantica_agent.modules.distillation.semantic_batches import platform
     from semantica_agent.modules.distillation.synthesis_records import configuration
 
     engine, settings, run = prepare(kb)
     config = configuration(platform(engine, settings))
-    assert config["rules"] == "semantic-v7"
+    assert config["rules"] == "semantic-v8"
     with Session(engine) as db, db.begin():
-        db.get(Run, run.run_id).config = dict(config, rules="semantic-v6")
+        db.get(Run, run.run_id).config = dict(config, rules=stale_rules)
     client = Local()
     result = analyze(engine, settings, run.run_id, client=client)
     assert result.phase == "blocked" and not client.requests
-    assert not result.proposal_id and result.config["rules"] == "semantic-v6"
+    assert not result.proposal_id and result.config["rules"] == stale_rules
 
 
 def test_crash_does_not_replay_verified_map_or_silently_rebill(kb):
