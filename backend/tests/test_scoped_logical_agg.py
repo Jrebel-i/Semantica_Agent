@@ -3,7 +3,11 @@
 import pytest
 
 from semantica_agent.modules.semantics.native import Invalid, Model
-from semantica_agent.modules.semantics.scoped import check_model, validate_logical_aggregate
+from semantica_agent.modules.semantics.scoped import (
+    check_model,
+    formula,
+    validate_logical_aggregate,
+)
 
 FIELDS = ("status", "net_amt", "rate")
 
@@ -13,10 +17,7 @@ def semantic_model(expression, *, fields=FIELDS, metric_variants=(), other_field
         return {
             "name": name,
             "source": source,
-            "fields": [
-                {"name": name, "expression": {"sql": name}}
-                for name in names
-            ],
+            "fields": [{"name": name, "expression": {"sql": name}} for name in names],
             "metrics": metrics,
         }
 
@@ -50,6 +51,54 @@ def semantic_model(expression, *, fields=FIELDS, metric_variants=(), other_field
 
 def test_validate_logical_aggregate_accepts_simple_sum():
     assert validate_logical_aggregate("SUM(net_amt)", FIELDS, "metric.sql") == {"net_amt"}
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "COUNT(net_amt)",
+        "AVG(net_amt)",
+        "MIN(net_amt)",
+        "MAX(net_amt)",
+        "SUM(CASE WHEN status IN ('A') THEN net_amt * rate ELSE 0 END)",
+        "SUM(CASE WHEN status IN ('A') THEN net_amt ELSE 0 END / rate)",
+        "SUM(CASE WHEN status IN ('A') THEN net_amt ELSE 0 END * 2)",
+        "SUM(CASE WHEN status IS NULL THEN net_amt ELSE 0 END + rate + net_amt * rate)",
+        "SUM(CASE WHEN status IS NOT NULL THEN COALESCE(-net_amt, -0) ELSE 0.0 END)",
+        "SUM(net_amt * rate)",
+        "SUM(net_amt + rate)",
+        "SUM(net_amt / NULLIF(rate, 0))",
+        "AVG(COALESCE(net_amt * rate, 0))",
+        "MIN(CASE WHEN status IN ('A', 'B') THEN net_amt + rate ELSE 0 END)",
+        "MAX(NULLIF(net_amt, 0))",
+        "COUNT(COALESCE(net_amt, 0))",
+    ],
+)
+def test_extended_aggregate(expression):
+    expected = {field for field in FIELDS if field in expression}
+    assert validate_logical_aggregate(expression, FIELDS, "sql") == expected
+    check_model(semantic_model(expression), set())
+
+
+def test_dataset_and_derived_expressions_stay_separate():
+    names = {("ds", "metric"): "ref"}
+    assert formula("AGG(ds.metric)", names, None, "sql") == {"ref"}
+    for text in (
+        "SUM(net_amt) + SUM(rate)",
+        "COALESCE(SUM(rate), 0)",
+        "ROUND((SUM(net_amt) - SUM(rate)) / NULLIF(SUM(rate), 0), 2)",
+        "SUM(CASE WHEN status = 'X' THEN net_amt ELSE 0 END) + COUNT(rate)",
+    ):
+        assert formula(text, names, FIELDS, "sql") == set()
+        with pytest.raises(Invalid):
+            formula(text, names, None, "sql")
+        with pytest.raises(Invalid):
+            validate_logical_aggregate(text, FIELDS, "sql")
+    with pytest.raises(Invalid):
+        formula("AGG(ds.m1 + ds.m2)", names, None, "sql")
+    for text in ("SUM(rate) + net_amt", "SUM(rate) + SUM(1)", "AGG(ds.metric)", "1"):
+        with pytest.raises(Invalid):
+            formula(text, names, FIELDS, "sql")
 
 
 @pytest.mark.parametrize(
@@ -91,6 +140,26 @@ def test_validate_logical_aggregate_rejects_field_from_another_dataset():
 @pytest.mark.parametrize(
     "expression",
     [
+        "COUNT(*)",
+        "SUM(*)",
+        "SUM(1)",
+        "SUM(AGG(ds.metric))",
+        "SUM(net_amt + SUM(rate))",
+        "SUM(net_amt + missing)",
+        "SUM(net_amt + 'X')",
+        "SUM(net_amt) FILTER (WHERE rate = 1)",
+        "SUM(ROUND(rate, 2))",
+        "SUM(IFNULL(rate, 0))",
+        "SUM(CAST(rate AS DOUBLE))",
+        "SUM(rate % net_amt)",
+        "SUM(NULLIF(rate, net_amt))",
+        "SUM(NULLIF(rate, 1))",
+        "SUM(NULLIF(rate, 0, 1))",
+        "SUM(COALESCE(rate, 1))",
+        "SUM(COALESCE(rate, 0, 1))",
+        "SUM(COALESCE(rate, '0'))",
+        "SUM(COALESCE(rate, 0,))",
+        "SUM(rate,) ",
         "SUM(net_amt) -- comment",
         "SUM(net_amt) /* comment */",
         "SUM(net_amt); SELECT 1",
@@ -105,19 +174,11 @@ def test_validate_logical_aggregate_rejects_field_from_another_dataset():
         "SUM(DISTINCT net_amt)",
         "SUM(DISTINCT CASE WHEN status IN ('A') THEN net_amt ELSE 0 END)",
         "COUNT(DISTINCT net_amt)",
-        "COUNT(net_amt)",
-        "AVG(net_amt)",
-        "MIN(net_amt)",
-        "MAX(net_amt)",
         "SUM(`net_amt`)",
-        "SUM(net_amt * rate)",
         "SUM(CASE WHEN status IN ('A') THEN net_amt ELSE rate END)",
         "SUM(CASE WHEN status IN ('A') THEN net_amt ELSE 1 END)",
         "SUM(CASE WHEN status IN ('A') THEN net_amt ELSE NULL END)",
         "SUM(CASE WHEN status IN ('A') THEN net_amt END)",
-        "SUM(CASE WHEN status IN ('A') THEN net_amt * rate ELSE 0 END)",
-        "SUM(CASE WHEN status IN ('A') THEN net_amt ELSE 0 END / rate)",
-        "SUM(CASE WHEN status IN ('A') THEN net_amt ELSE 0 END * 2)",
         'SUM(CASE WHEN status = "A" THEN net_amt ELSE 0 END)',
         "SUM(CASE WHEN status = 'A\\'B' THEN net_amt ELSE 0 END)",
         "ＳＵＭ(net_amt)",
@@ -127,6 +188,8 @@ def test_validate_logical_aggregate_rejects_field_from_another_dataset():
 def test_validate_logical_aggregate_fails_closed_for_unsafe_sql(expression):
     with pytest.raises(Invalid):
         validate_logical_aggregate(expression, FIELDS, "metric.sql")
+    with pytest.raises(Invalid):
+        formula(expression, {}, FIELDS, "sql")
 
 
 def test_check_model_preserves_existing_formula_and_rejects_distinct():
@@ -136,7 +199,7 @@ def test_check_model_preserves_existing_formula_and_rejects_distinct():
     for bad in (
         "SUM(DISTINCT net_amt)",
         "COUNT(DISTINCT net_amt)",
-        "SUM(net_amt * rate)",
+        "ROUND(SUM(net_amt), SUM(rate))",
         "SUM(CASE WHEN status IN ('A') THEN net_amt ELSE rate END)",
     ):
         with pytest.raises(Invalid):

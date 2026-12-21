@@ -19,6 +19,11 @@ ALLOWED_REDIS_SCHEMES = frozenset({"redis", "rediss"})
 DEV_DEFAULT_DATABASE_URL = "sqlite:///./semantica_dev.sqlite3"
 DEV_DEFAULT_REDIS_URL = "redis://127.0.0.1:6379/0"
 DEV_DEFAULT_AUTH_SECRET = "dev-only-change-before-staging-or-prod-32bytes"
+ZONE_A_ACTIVE_CALL_GRACE_SECONDS = 60
+
+
+def zone_a_active_horizon_seconds(timeout_seconds: int) -> int:
+    return timeout_seconds + ZONE_A_ACTIVE_CALL_GRACE_SECONDS
 
 
 class RunnerImage(BaseModel):
@@ -115,6 +120,7 @@ class Settings(BaseSettings):
     zone_a_model_budgets: dict[str, ModelBudget] = Field(default_factory=dict)
     zone_a_retry_low_effort_models: set[str] = Field(default_factory=set)
     zone_a_navigation_context: bool = False
+    zone_a_migration_timeout_seconds: int = Field(default=180, ge=30, le=900)
     zone_a_disable_thinking_models: set[str] = Field(default_factory=set)
     zone_a_max_batch_bytes: int | None = Field(default=None, ge=1024)
     zone_a_max_upload_bytes: int = Field(default=10 * 1024 * 1024, ge=1024, le=100 * 1024 * 1024)

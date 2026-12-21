@@ -217,7 +217,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.state.model_capability_prober = HttpLiteLlmModelProber()
     app.state.personal_model_gateway = ModelGateway()
-    app.state.zone_a_migration_client = HttpPlatformDualModelClient()
+    app.state.zone_a_migration_client = HttpPlatformDualModelClient(
+        timeout_seconds=resolved_settings.zone_a_migration_timeout_seconds
+    )
 
     register_request_context_middleware(app, resolved_settings.resolved_build_id)
     register_exception_handlers(app)

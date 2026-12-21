@@ -13,13 +13,14 @@ from typing import Any, Protocol
 
 from semantica_agent.request_budget import ModelBudget
 
-from .review import feedback, is_source_note
+from .review import feedback, is_clean_overview_boilerplate, is_source_note
 from .statements import (
     _EXPLICIT_DATE,
     NARRATIVE_TYPES,
     ROUTE_CONTRACT,
     STATEMENT_ROLES,
     extract_observed_distribution_tokens,
+    is_clean_field_source_row,
     is_clean_navigation_preview_row,
     narrative_restricted,
     observed_distribution_for_span,
@@ -708,16 +709,44 @@ def audit_dual_model_outputs(
                     and all(index in prov_lines for index in nonempty_in_span)
                     and summary_claim == original.strip()
                 )
+            verified_field_source = (
+                statement == "skip"
+                and start_line == end_line
+                and m_raw.get("start_offset") is None
+                and m_raw.get("end_offset") is None
+                and summary_claim == original.strip()
+                and is_clean_field_source_row(original, header_text)
+            )
+            verified_overview = (
+                statement == "skip"
+                and m_raw.get("start_offset") is None
+                and m_raw.get("end_offset") is None
+                and not eff_from
+                and not eff_to
+                and is_clean_overview_boilerplate(lines[start_line - 1 : end_line], summary_claim)
+            )
+            clean_skip_evidence = statement == "skip" and (
+                source_note
+                or verified_preview
+                or verified_provenance
+                or verified_field_source
+                or verified_overview
+                or (is_obs and summary_claim == original.strip())
+            )
             narrative_invalid = not source_note and (
                 (
                     not verified_preview
                     and not verified_provenance
+                    and not verified_field_source
+                    and not verified_overview
                     and not is_obs
                     and narrative_restricted(original, statement_type=statement, _check_table=False)
                 )
                 or (
                     not verified_preview
                     and not verified_provenance
+                    and not verified_field_source
+                    and not verified_overview
                     and not (is_obs and summary_claim == original.strip())
                     and narrative_restricted(
                         summary_claim,
@@ -729,7 +758,7 @@ def audit_dual_model_outputs(
             )
             if statement in ("process", "skip", "scenario", "reference") and (
                 narrative_invalid
-                or (scope and restricted(scope, reference=True))
+                or (not clean_skip_evidence and scope and restricted(scope, reference=True))
                 or eff_from
                 or eff_to
                 or m_raw.get("conditions")

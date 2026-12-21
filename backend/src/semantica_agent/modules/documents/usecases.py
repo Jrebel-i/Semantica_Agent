@@ -15,7 +15,7 @@ from sqlalchemy import Engine, delete, func, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, defer, selectinload
 
-from semantica_agent.config import Settings
+from semantica_agent.config import Settings, zone_a_active_horizon_seconds
 from semantica_agent.core.envelope import PaginatedData
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory
@@ -942,6 +942,7 @@ def get_zone_a_document_detail(
     version_id: str | None = None,
     section_id: str | None = None,
     start_line: int | None = None,
+    settings: Settings | None = None,
     end_line: int | None = None,
 ) -> ZoneADocumentDetailData:
     """Read an immutable versioned original with deterministic line & section anchors."""
@@ -1107,7 +1108,12 @@ def get_zone_a_document_detail(
         highlighted_range=highlighted,
         outbound_hints=outbound_hints if isinstance(outbound_hints, list) else [],
         parser_warnings=parser_warnings if isinstance(parser_warnings, list) else [],
-        latest_task=_serialize_task(version_task) if version_task is not None else None,
+        latest_task=_serialize_task(
+            version_task,
+            timeout_seconds=(settings.zone_a_migration_timeout_seconds if settings else 180),
+        )
+        if version_task is not None
+        else None,
         structured_candidates=candidates_list if isinstance(candidates_list, list) else [],
         business_questions=ver_payload.get("business_questions"),
         review_notices=ver_payload.get("review_notices", []),
@@ -1160,18 +1166,22 @@ def _safe_json_obj(raw: str | None, fallback: Any) -> Any:
         return fallback
 
 
-def _call_is_active(task: ZoneAMigrationTask, now: datetime) -> bool:
+def _call_is_active(task: ZoneAMigrationTask, now: datetime, *, timeout_seconds: int = 180) -> bool:
     # Allow a full gateway timeout plus a grace period for a lost worker.
     # Legacy calls have no plan and already require operator reconciliation.
     return bool(
         task.outstanding_call_id
         and task.batch_plan_sha256
         and task.stage in {"generating", "verifying"}
-        and now < _utc_now(task.updated_at) + timedelta(seconds=120)
+        and now
+        < _utc_now(task.updated_at)
+        + timedelta(seconds=zone_a_active_horizon_seconds(timeout_seconds))
     )
 
 
-def _serialize_task(row: ZoneAMigrationTask) -> ZoneAMigrationTaskItem:
+def _serialize_task(
+    row: ZoneAMigrationTask, *, timeout_seconds: int = 180
+) -> ZoneAMigrationTaskItem:
     completed = _safe_json_obj(row.completed_stages_json, [])
     return ZoneAMigrationTaskItem(
         task_id=row.task_id,
@@ -1183,7 +1193,9 @@ def _serialize_task(row: ZoneAMigrationTask) -> ZoneAMigrationTaskItem:
         stage=row.stage,
         attempt_count=int(row.attempt_count),
         failure_stage=row.failure_stage,
-        outstanding_call_id=None if _call_is_active(row, _utc_now()) else row.outstanding_call_id,
+        outstanding_call_id=None
+        if _call_is_active(row, _utc_now(), timeout_seconds=timeout_seconds)
+        else row.outstanding_call_id,
         batches=[
             BatchProgress(number=b.number, stage=b.stage, **json.loads(b.anchor_json))
             for b in row.batches
@@ -1211,6 +1223,7 @@ def list_zone_a_migration_tasks(
     doc_id: str | None = None,
     page: int = 1,
     page_size: int = 10,
+    settings: Settings | None = None,
 ) -> PaginatedData[ZoneAMigrationTaskItem]:
     """Return paginated Zone A migration tasks scoped to `project_id`."""
     require_permission(actor, "knowledge:assets", project_id=project_id)
@@ -1238,8 +1251,9 @@ def list_zone_a_migration_tasks(
         )
         rows = session.scalars(stmt).all()
     total_pages = ceil(total / page_size) if total > 0 else 0
+    timeout_seconds = settings.zone_a_migration_timeout_seconds if settings is not None else 180
     return PaginatedData(
-        items=[_serialize_task(r) for r in rows],
+        items=[_serialize_task(r, timeout_seconds=timeout_seconds) for r in rows],
         page=page,
         page_size=page_size,
         total=total,
@@ -1256,9 +1270,11 @@ def retry_zone_a_migration_task(
     reconciled_call_id: str | None = None,
     request_id: str,
     now: datetime | None = None,
+    settings: Settings | None = None,
 ) -> ZoneAMigrationTaskItem:
     """Retry a failed/verify_warning migration task while preserving history."""
     require_permission(actor, "knowledge:assets", project_id=project_id)
+    timeout_seconds = settings.zone_a_migration_timeout_seconds if settings is not None else 180
     ts = _utc_now(now)
     session_factory = create_session_factory(engine)
     with session_factory() as session:
@@ -1277,7 +1293,7 @@ def retry_zone_a_migration_task(
                 code="DOC_VERSION_NOT_FOUND",
                 message="Document version for migration task is missing",
             )
-        if _call_is_active(task, ts):
+        if _call_is_active(task, ts, timeout_seconds=timeout_seconds):
             raise AppError(status_code=409, code="MODEL_CALL_ACTIVE", message="模型调用尚在进行")
         if reconciled_call_id is not None and reconciled_call_id != task.outstanding_call_id:
             raise AppError(
@@ -1287,7 +1303,7 @@ def retry_zone_a_migration_task(
             session, task, version, user_id=actor.user.user_id, now=ts, repair=True
         ):
             session.commit()
-            return _serialize_task(task)
+            return _serialize_task(task, timeout_seconds=timeout_seconds)
         uncertain = task.outstanding_call_id is not None
         if uncertain and reconciled_call_id != task.outstanding_call_id:
             raise AppError(
@@ -1357,7 +1373,7 @@ def retry_zone_a_migration_task(
                     reason_code=task_id,
                 )
                 session.commit()
-                return _serialize_task(fresh)
+                return _serialize_task(fresh, timeout_seconds=timeout_seconds)
         completed = _safe_json_obj(task.completed_stages_json, [])
         has_generated = isinstance(completed, list) and "generated" in completed
         if (
@@ -1428,7 +1444,7 @@ def retry_zone_a_migration_task(
             doc.updated_at = ts
         _ensure_migration_job(session, task, version, user_id=actor.user.user_id, now=ts)
         session.commit()
-        return _serialize_task(task)
+        return _serialize_task(task, timeout_seconds=timeout_seconds)
 
 
 def update_zone_a_document_flags(
@@ -1524,6 +1540,7 @@ def execute_zone_a_migration_task(
 ) -> ZoneAMigrationTaskItem:
     """Execute staged dual-model migration with checkpoint resume and stale-task protection."""
     require_permission(actor, "knowledge:assets", project_id=project_id)
+    timeout_seconds = settings.zone_a_migration_timeout_seconds
     ts = _utc_now(now)
     session_factory = create_session_factory(engine)
 
@@ -1541,7 +1558,7 @@ def execute_zone_a_migration_task(
             or task.status in {"failed", "verify_warning"}
             or task.stage in {"generating", "verifying"}
         ):
-            return _serialize_task(task)
+            return _serialize_task(task, timeout_seconds=timeout_seconds)
         # Old checkpoints do not prove that the verifier returned its own
         # mention list. Reuse generation only and verify the original again.
         version = session.get(ZoneADocumentVersion, task.version_id)
@@ -1606,7 +1623,7 @@ def execute_zone_a_migration_task(
             _require_zone_a_project(session, project_id, require_writable=True)
             t_fail = session.get(ZoneAMigrationTask, task_id, with_for_update=True)
             if _completed(t_fail) or t_fail.attempt_count != attempt or t_fail.outstanding_call_id:
-                return _serialize_task(t_fail)
+                return _serialize_task(t_fail, timeout_seconds=timeout_seconds)
             v_fail = session.get(ZoneADocumentVersion, version_id)
             d_fail = session.get(ZoneADocument, doc_id)
             if t_fail is not None:
@@ -1629,7 +1646,7 @@ def execute_zone_a_migration_task(
             _require_zone_a_project(session, project_id, require_writable=True)
             t_fail = session.get(ZoneAMigrationTask, task_id, with_for_update=True)
             if _completed(t_fail) or t_fail.attempt_count != attempt or t_fail.outstanding_call_id:
-                return _serialize_task(t_fail)
+                return _serialize_task(t_fail, timeout_seconds=timeout_seconds)
             if t_fail is not None:
                 t_fail.status = "failed"
                 t_fail.stage = "failed"
@@ -1799,7 +1816,7 @@ def execute_zone_a_migration_task(
             _require_zone_a_project(session, project_id, require_writable=True)
             row = session.get(ZoneAMigrationTask, task_id, with_for_update=True)
             if isinstance(exc, Superseded) or _completed(row) or row.attempt_count != attempt:
-                return _serialize_task(row)
+                return _serialize_task(row, timeout_seconds=timeout_seconds)
             row.status = row.stage = "failed"
             row.failure_stage = exc.stage
             row.error_code = exc.code
@@ -1815,7 +1832,7 @@ def execute_zone_a_migration_task(
             if doc.latest_version_id == version_id:
                 doc.migration_status = "failed"
             session.commit()
-            return _serialize_task(row)
+            return _serialize_task(row, timeout_seconds=timeout_seconds)
 
     notices.guard(
         raw_verify,
@@ -1861,13 +1878,13 @@ def execute_zone_a_migration_task(
         _require_zone_a_project(session, project_id, require_writable=True)
         t_row = session.get(ZoneAMigrationTask, task_id, with_for_update=True)
         if _completed(t_row):
-            return _serialize_task(t_row)
+            return _serialize_task(t_row, timeout_seconds=timeout_seconds)
         v_row = session.get(ZoneADocumentVersion, version_id)
         d_row = session.get(ZoneADocument, doc_id, with_for_update=True)
         assert t_row is not None and v_row is not None and d_row is not None
 
         if v_row.snapshot_sha256 or t_row.attempt_count != attempt or t_row.status != "migrating":
-            return _serialize_task(t_row)
+            return _serialize_task(t_row, timeout_seconds=timeout_seconds)
         # Replace mentions strictly for this version
         session.execute(
             delete(ZoneAConceptMention).where(
@@ -1962,7 +1979,7 @@ def execute_zone_a_migration_task(
             reason_code=f"{project_id}:{doc_id}:v{version_number}:stale={is_stale}",
         )
         session.commit()
-        return _serialize_task(t_row)
+        return _serialize_task(t_row, timeout_seconds=timeout_seconds)
 
 
 def confirm_zone_a_snapshot(

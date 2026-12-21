@@ -86,7 +86,8 @@ _ASCII_QUALIFIERS = re.compile(
 )
 _TECH_TOKEN = re.compile(
     r"(?<![A-Za-z0-9_-])(?:[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+|"
-    r"[A-Za-z_]+_\d+[A-Za-z0-9_]*|[A-Z]{2,}[A-Z0-9]*(?:-[A-Z0-9]+){2,})(?![A-Za-z0-9_-])"
+    r"(?=[A-Za-z0-9_]*_)(?=[A-Za-z0-9_]*[0-9])[A-Za-z_][A-Za-z0-9_]*|"
+    r"[A-Z]{2,}[A-Z0-9]*(?:-[A-Z0-9]+){2,})(?![A-Za-z0-9_-])"
 )
 _EXPLICIT_DATE = re.compile(r"\d{4}[-年/.]\d{1,2}(?:[-月/.]\d{1,2}日?)?")
 _PLACEHOLDER = re.compile(
@@ -122,12 +123,25 @@ _ANGLE_PARAM_INTRO = re.compile(
 _ANGLE_PARAM_TAIL = re.compile(r"^(?:\s*(?:参数|值|区间|日期|时间|占位符))?\s*[。.;；，,]*$")
 
 
+_EMPTY_PLACEHOLDER = re.compile(r"^[（(]\s*未检测\s*[）)]$")
+
+
+def _is_empty_placeholder_row(text: str) -> bool:
+    if "|" not in text or "未检测" not in text:
+        return False
+    cells = _table_cells(text, strict=True)
+    values = [cell for cell in cells if cell not in {"", "—", "-"}]
+    return bool(values) and all(_EMPTY_PLACEHOLDER.fullmatch(cell) for cell in values)
+
+
 def narrative_restricted(
     text: str, *, statement_type: str = "", allowed_observation_tokens=None, _check_table=True
 ) -> bool:
     cleaned = unicodedata.normalize("NFKC", text).strip()
     if not cleaned:
         return True
+    if statement_type == "skip" and _is_empty_placeholder_row(cleaned):
+        return False
     if statement_type == "skip":
         if _check_table and extract_observed_distribution_tokens(cleaned)[0]:
             return False
@@ -216,12 +230,45 @@ _OBS_SQL_TRUNCATED = re.compile(
     rf"(?:{_SQL_LIT}\s*,\s*)*(?:'[^'\n]*|{_SQL_LIT})?$",
     re.I,
 )
+_PREVIEW_IDENT = r"[A-Za-z_][A-Za-z0-9_]*"
+_PREVIEW_OP = r"(?:<>|!=|<=|>=|=|<|>)"
+_PREVIEW_LIT = r"(?:'[\w .:-]+'|-?\d+(?:\.\d+)?)"
+_PREVIEW_IN = rf"\s+(?:NOT\s+)?IN\s*\(\s*{_PREVIEW_LIT}(?:\s*,\s*{_PREVIEW_LIT})*\s*\)"
+_PREVIEW_IN_TRUNCATED = (
+    rf"\s+(?:NOT\s+)?IN\s*\(\s*(?:{_PREVIEW_LIT}\s*,\s*)*(?:'[\w .:-]*|{_PREVIEW_LIT})?"
+)
+_SIMPLE_TEST = rf"{_PREVIEW_IDENT}(?:\s*{_PREVIEW_OP}\s*{_PREVIEW_LIT}|{_PREVIEW_IN})"
+_OBS_SQL_CASE_TRUNCATED = re.compile(
+    rf"CASE\s+WHEN\s+(?:{_SIMPLE_TEST}\s+THEN\s+'[\w .:-]+"
+    rf"|{_PREVIEW_IDENT}{_PREVIEW_IN_TRUNCATED})(?:\.\.\.|…)",
+    re.I,
+)
+_PREVIEW_FORBIDDEN = re.compile(r"\b(?:ELSE|END|AND|OR|SELECT|UNION)\b|--|/\*|\*/", re.I)
+
+
+def _quoted_segments_clean(cell: str) -> bool:
+    parts = cell.split("'")
+    for segment in parts[1::2]:
+        if QUALIFIERS.search(segment) or _ASCII_QUALIFIERS.search(segment):
+            return False
+    return True
+
+
+def _is_observed_case_truncated(cell: str) -> bool:
+    return bool(
+        _OBS_SQL_CASE_TRUNCATED.fullmatch(cell)
+        and not _PREVIEW_FORBIDDEN.search(cell)
+        and not _FORMULA_CALL.search(cell)
+        and _quoted_segments_clean(cell)
+    )
 
 
 def _is_observed_sql_predicate(cell: str) -> bool:
     stripped = unicodedata.normalize("NFKC", cell).strip().strip("`").strip()
     if not stripped:
         return False
+    if _is_observed_case_truncated(stripped):
+        return True
     if stripped.endswith(("...", "…")):
         body = stripped.rstrip(".…").strip()
         return bool(body and _OBS_SQL_TRUNCATED.fullmatch(body))
@@ -328,7 +375,61 @@ _SQL_PREVIEW_START = re.compile(
 )
 
 
+def _is_clean_where_preview(value: str) -> bool:
+    if _PREVIEW_FORBIDDEN.search(value) or _FORMULA_CALL.search(value):
+        return False
+    if _is_observed_case_truncated(value):
+        return True
+    parts = [part.strip() for part in value.split(";")]
+    if not all(
+        re.fullmatch(_SIMPLE_TEST, part, re.I) and _quoted_segments_clean(part)
+        for part in parts[:-1]
+    ):
+        return False
+    last = parts[-1]
+    if last.endswith(("...", "…")):
+        last = last[:-3] if last.endswith("...") else last[:-1]
+        if re.fullmatch(rf"{_PREVIEW_IDENT}\s*{_PREVIEW_OP}\s*'[\w .:-]*", last):
+            return _quoted_segments_clean(last)
+        if _OBS_SQL_TRUNCATED.fullmatch(last) and re.fullmatch(r"[\w'.,() :-]+", last):
+            return _quoted_segments_clean(last)
+    return bool(re.fullmatch(_SIMPLE_TEST, last, re.I) and _quoted_segments_clean(last))
+
+
+def is_clean_field_source_row(row_text: str, header_text: str | None) -> bool:
+    if not header_text or "\n" in header_text or "|" not in header_text:
+        return False
+    headers = _table_cells(header_text, strict=True)
+    cells = _table_cells(row_text, strict=True)
+    if len(headers) != len(cells) or len(headers) not in {2, 3}:
+        return False
+    normalized = [header.strip().casefold() for header in headers]
+    if not (
+        normalized[0] in {"字段", "field", "column"}
+        and normalized[1] in {"表", "来源表", "source table", "source_table", "table"}
+        and (len(normalized) == 2 or normalized[2] in {"用途", "usage", "note", "备注"})
+    ):
+        return False
+    field_cell = cells[0].strip("`").strip()
+    table_cell = cells[1].strip("`").strip()
+    parts = table_cell.split(".")
+    if len(parts) not in {2, 3} or any(
+        not re.fullmatch(_PREVIEW_IDENT, part)
+        or QUALIFIERS.search(part)
+        or _ASCII_QUALIFIERS.search(part)
+        for part in [field_cell, *parts]
+    ):
+        return False
+    return (
+        len(cells) == 2
+        or cells[2] in {"", "—", "-"}
+        or not narrative_restricted(cells[2], statement_type="skip", _check_table=False)
+    )
+
+
 def is_clean_navigation_preview_row(row_text: str, header_text: str | None = None) -> bool:
+    from semantica_agent.modules.distillation.formula_syntax import aggregate_operands
+
     cells = _table_cells(row_text)
     if header_text is None:
         return False
@@ -356,13 +457,15 @@ def is_clean_navigation_preview_row(row_text: str, header_text: str | None = Non
                 return False
             continue
         inner = stripped.strip("`").strip()
-        if (
-            column in preview_columns
-            and inner.endswith(("...", "…"))
-            and len(inner.rstrip(".…").strip()) > 0
-            and _SQL_PREVIEW_START.match(inner.rstrip(".…").strip())
-        ):
-            continue
+        if column in preview_columns:
+            if re.fullmatch(r"WHERE(?:\([^)]*\))?", headers[column], re.I):
+                if not _is_clean_where_preview(inner):
+                    return False
+                continue
+            if aggregate_operands(inner):
+                continue
+            if inner.endswith(("...", "…")) and _SQL_PREVIEW_START.match(inner):
+                continue
         if (
             column in id_columns
             and identifier.fullmatch(inner)

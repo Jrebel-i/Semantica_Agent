@@ -15,7 +15,7 @@ from sqlalchemy import ColumnElement, Engine, and_, func, or_, select, true, upd
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from semantica_agent.config import Settings
+from semantica_agent.config import Settings, zone_a_active_horizon_seconds
 from semantica_agent.core.envelope import PaginatedData
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory
@@ -618,6 +618,9 @@ def run_claimed_job(
         lease_seconds = max(lease_seconds, 120)
     if row.kind == "evaluation.case":
         lease_seconds = max(lease_seconds, 360)
+    if row.kind == "zone_a.migrate" and settings is not None:
+        horizon = zone_a_active_horizon_seconds(settings.zone_a_migration_timeout_seconds)
+        lease_seconds = max(lease_seconds, horizon)
     claimed = claim_job(engine, job_id, lease_seconds=lease_seconds, now=now_fn())
     if claimed is None:
         return "not_claimed"

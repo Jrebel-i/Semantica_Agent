@@ -163,6 +163,7 @@ def get_knowledge_zone_a_document(
         project_id,
         doc_id,
         actor=actor,
+        settings=request.app.state.settings,
         version_id=version_id,
         section_id=section_id,
         start_line=start_line,
@@ -199,6 +200,7 @@ def get_knowledge_zone_a_migration_tasks(
         doc_id=doc_id,
         page=page,
         page_size=page_size,
+        settings=request.app.state.settings,
     )
     return make_envelope(
         code="OK",
@@ -229,6 +231,7 @@ def post_retry_zone_a_migration_task(
         actor=actor,
         reconciled_call_id=reconciled_call_id,
         request_id=request_id,
+        settings=request.app.state.settings,
     )
     return make_envelope(
         code="OK",

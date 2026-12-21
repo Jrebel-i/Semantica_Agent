@@ -591,6 +591,99 @@ def test_phase4_hyphenated_id_narrative_dates_skip_verbatim_and_row_anchors():
     }
 
 
+@pytest.mark.parametrize("name", ["c2u_rate", "b2c_rate", "v2_col", "col_2"])
+def test_digits_only_in_technical_identifiers(name):
+    assert not narrative_restricted(name, statement_type="skip")
+    for suffix in (" 仅限会员", " only", " = 1", " 2026-01-01", " 5%", " 2"):
+        assert narrative_restricted(name + suffix, statement_type="skip")
+
+
+def test_undetected_placeholder_requires_an_empty_row():
+    for row in ("| (未检测) | — | — | — |", "| （ 未检测 ） | | - |"):
+        assert not narrative_restricted(row, statement_type="skip", _check_table=False)
+        assert narrative_restricted(row, statement_type="process")
+    for row in ("(未检测)", "| (未检测) | 仅限会员 |", "| (未检测) | 说明 |"):
+        assert narrative_restricted(row, statement_type="skip")
+
+
+def test_preview_predicates_require_exact_context():
+    from semantica_agent.modules.documents.statements import is_clean_navigation_preview_row
+
+    def preview(value, header="WHERE(预览)"):
+        return is_clean_navigation_preview_row(f"| {value} |", f"| {header} |")
+
+    def observed(value):
+        return is_observed_distribution_text(f"| 值组合 | 查询次数 |\n|---|---|\n| {value} | 1 |")
+
+    for value in ("SUM(col_a)", "SUM(col_a / NULLIF(col_b, 0))", "SUM(col_a..."):
+        assert preview(value, "表达式") and not preview(value)
+    for value in ("a = 'X'; b = 'Y...", "a IN ('X', 'Y'); b = 'Z'", "a = 1; b IN ('Y…"):
+        assert preview(value) and preview(value, "WHERE")
+        assert not preview(value, "备注")
+    for predicate in ("flag = 'X'", "flag IN (1, 2)", "flag NOT IN ('X', 'Y')"):
+        value = f"CASE WHEN {predicate} THEN 'abc…"
+        assert observed(value) and preview(value)
+    for value in (
+        "CASE WHEN flag IN ('A-1', 'B...",
+        "CASE WHEN flag IN ('Group 1', 'Group 2...",
+    ):
+        assert observed(value) and preview(value)
+    assert preview("code = 'ACME Travel'; flag = 'B...")
+    for value in (
+        "a = 'X...; b = 1",
+        "a = 1; b = 2 AND flag = 1",
+        "a = 1; SELECT col_a",
+        "a = 1; 仅限会员",
+        "a = 1; b = 2 --...",
+        "CASE WHEN flag = 1 THEN 'abc",
+        "CASE WHEN flag = 1 THEN 'abc ELSE 0 END...",
+        "CASE WHEN flag = 1 OR b = 2 THEN 'abc...",
+        "CASE WHEN flag IN (SELECT col_a) THEN 'abc...",
+        "CASE WHEN SUM(flag) = 1 THEN 'abc...",
+        "CASE WHEN flag = 1 THEN 'abc --...",
+        "CASE WHEN flag = 1 THEN '仅限会员...",
+    ):
+        assert not observed(value) and not preview(value), value
+
+
+def test_scope_exception_requires_exact_skip_evidence():
+    from semantica_agent.modules.documents.review import is_clean_overview_boilerplate
+    from semantica_agent.modules.documents.statements import is_clean_field_source_row
+
+    header = "| 字段 | 来源表 | 用途 |"
+    row = "| c2u_rate | cat.db.tbl | — |"
+    assert is_clean_field_source_row(row, header)
+    assert is_clean_field_source_row("| `c2u_rate` | `db.tbl` | — |", header)
+    assert is_clean_field_source_row("| col_a | db.tbl | 展示 |", header)
+    for bad in ("| a.b | db.tbl | - |", "| a | tbl | - |", "| a | db.tbl | 仅限会员 |"):
+        assert not is_clean_field_source_row(bad, header)
+    assert not is_clean_field_source_row(row, "| 字段 | 来源表 | 条件 |")
+    banner = "> 变体 2 个 | 来源看板：`demo` | 生成：2026-01-01 12:00"
+    overview = f"# 指标：示例\n\n{banner}\n## 变体对比\n## 消歧规则\n## 指标概览"
+    for text in ("# 指标：仅限国内", "# 指标：X，退款不计入", "## 变体对比", overview + "\n正文"):
+        assert not is_clean_overview_boilerplate([dict(text=s) for s in text.splitlines()], text)
+    for doc, claim, start in (
+        (header + "\n|---|---|---|\n" + row, row, 3),
+        (overview, overview, 1),
+    ):
+        item = dict(
+            statement(claim, "skip", "SKIP_DISTILL"),
+            mention_role="note",
+            applicable_scope="口径1",
+            start_line=start,
+            end_line=len(doc.splitlines()),
+        )
+        assert not audit_statements(doc, [item], [item])["verification_diffs"]
+        for change in (
+            dict(summary_claim=claim + "改写"),
+            dict(conditions=["限制"]),
+            dict(exceptions=["例外"]),
+            dict(unresolved_terms=["待核实"]),
+        ):
+            bad = item | change
+            assert audit_statements(doc, [bad], [bad])["verification_diffs"], change
+
+
 def test_phase4b_observed_distribution_rows_filter_values_and_overview_banner():
     from semantica_agent.modules.distillation.evidence_identity import classify
     from semantica_agent.modules.documents.review import is_source_note
@@ -1873,8 +1966,7 @@ def test_preserves_qualifiers_exempts_only_exact_structured_table_subject_cell()
 
     row = "| 有效净利 | `app.demo_metrics` | `biz_date` | 已定义渠道来源；其他维度未确认完整支持 |"
     claim = (
-        "数据源为 app.demo_metrics，业务时间为 biz_date，"
-        "已定义渠道来源；其他维度未确认完整支持。"
+        "数据源为 app.demo_metrics，业务时间为 biz_date，已定义渠道来源；其他维度未确认完整支持。"
     )
     assert not preserves_qualifiers(row, claim)
     assert preserves_qualifiers(row, claim, term="有效净利")
@@ -1884,9 +1976,7 @@ def test_preserves_qualifiers_exempts_only_exact_structured_table_subject_cell()
         row, "数据源为 app.demo_metrics，业务时间为 biz_date，已定义渠道来源。", term="有效净利"
     )
     # Repeated qualifier in a later cell is still enforced even when stripped from cell 0.
-    assert not preserves_qualifiers(
-        "| 有效净利 | 需在有效期内统计 |", "按期统计", term="有效净利"
-    )
+    assert not preserves_qualifiers("| 有效净利 | 需在有效期内统计 |", "按期统计", term="有效净利")
     # Predicates, thresholds, sentence punctuation, partial matches, and prose stay enforced.
     assert not preserves_qualifiers(
         "| 有效状态 != 'void' | 正式订单 |", "正式订单", term="有效状态 != 'void'"
@@ -1902,11 +1992,7 @@ def test_preserves_qualifiers_exempts_only_exact_structured_table_subject_cell()
     assert not preserves_qualifiers("有效净利统计范围未确认。", "统计范围未确认。", term="有效净利")
 
     # End-to-end Stage 1 audit: structured mention passes; narrative/skip mention does not.
-    table = (
-        "| 指标 | 数据源 | 业务时间 | 筛选能力 |\n"
-        "| --- | --- | --- | --- |\n"
-        f"{row}"
-    )
+    table = f"| 指标 | 数据源 | 业务时间 | 筛选能力 |\n| --- | --- | --- | --- |\n{row}"
     structured = dict(
         statement(claim, "definition"),
         normalized_term="有效净利",

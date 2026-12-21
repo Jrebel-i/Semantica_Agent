@@ -12,6 +12,7 @@ from semantica_agent.modules.query.syntax import check_function_token
 from .native import Invalid, unique
 
 DIALECTS = ("doris", "presto")
+_ROOTS = (exp.Sum, exp.Avg, exp.Min, exp.Max, exp.Count)
 
 
 def parse(text, dialect, path):
@@ -127,66 +128,80 @@ def _check_conditional_predicate(node, declared, path):
 
 
 def _is_zero_literal(node) -> bool:
+    if isinstance(node, exp.Neg):
+        node = node.this
+    return (
+        isinstance(node, exp.Literal)
+        and node.is_number
+        and bool(re.fullmatch(r"0(?:\.0+)?", node.this))
+    )
+
+
+def _check_aggregate_arg(node, declared, path):
+    if node is None:
+        raise Invalid(path, "条件聚合 THEN 分支缺少值")
     node = node.unnest()
+    if isinstance(node, exp.Column):
+        _check_unqualified_column(node, declared, path)
+        return
     if isinstance(node, exp.Literal) and node.is_number:
-        try:
-            return float(node.this) == 0.0
-        except ValueError:
-            return False
-    return False
-
-
-def _check_case_node(node, declared, path):
-    if not isinstance(node, exp.Case) or node.this is not None:
-        raise Invalid(path, "条件聚合仅支持标准 CASE WHEN ... THEN ... ELSE 0 END")
-    ifs = list(node.args.get("ifs") or ())
-    if not ifs:
-        raise Invalid(path, "条件聚合 CASE 至少须包含一个 WHEN 分支")
-    for branch in ifs:
-        _check_conditional_predicate(branch.this, declared, path)
-        true_val = branch.args.get("true")
-        if true_val is None:
-            raise Invalid(path, "条件聚合 THEN 分支缺少值")
-        if not _is_zero_literal(true_val):
-            _check_unqualified_column(true_val, declared, path)
-    default = node.args.get("default")
-    if default is None or not _is_zero_literal(default):
-        raise Invalid(path, "条件聚合 ELSE 分支必须显式为 0")
-
-
-def _check_sum_body(node, declared, path):
-    inner = node.unnest()
-    if isinstance(inner, exp.Column):
-        _check_unqualified_column(inner, declared, path)
         return
-    if isinstance(inner, exp.Case):
-        _check_case_node(inner, declared, path)
+    if isinstance(node, exp.Neg):
+        return _check_aggregate_arg(node.this, declared, path)
+    if type(node) in (exp.Add, exp.Sub, exp.Mul, exp.Div):
+        _check_aggregate_arg(node.this, declared, path)
+        _check_aggregate_arg(node.expression, declared, path)
         return
-    if isinstance(inner, exp.Mul):
-        left, right = inner.this.unnest(), inner.expression.unnest()
-        if isinstance(left, exp.Case) and isinstance(right, exp.Column):
-            _check_case_node(left, declared, path)
-            _check_unqualified_column(right, declared, path)
-            return
-        if isinstance(right, exp.Case) and isinstance(left, exp.Column):
-            _check_case_node(right, declared, path)
-            _check_unqualified_column(left, declared, path)
-            return
-    raise Invalid(path, "受限逻辑聚合仅支持 SUM(字段) 或 SUM(CASE WHEN ... END [* 逻辑字段])")
+    if isinstance(node, exp.Nullif):
+        if node.expression is None or node.expressions or not _is_zero_literal(node.expression):
+            raise Invalid(path, "NULLIF 仅支持第二个参数为 0")
+        return _check_aggregate_arg(node.this, declared, path)
+    if isinstance(node, exp.Coalesce):
+        if len(node.expressions) != 1 or not _is_zero_literal(node.expressions[0]):
+            raise Invalid(path, "COALESCE 仅支持第二个参数为 0")
+        return _check_aggregate_arg(node.this, declared, path)
+    if isinstance(node, exp.Case):
+        if node.this is not None:
+            raise Invalid(path, "条件聚合仅支持标准 CASE WHEN ... THEN ... ELSE 0 END")
+        ifs = list(node.args.get("ifs") or ())
+        if not ifs or node.args.get("default") is None:
+            raise Invalid(path, "条件聚合 CASE 必须包含 WHEN 和 ELSE 0")
+        for branch in ifs:
+            _check_conditional_predicate(branch.this, declared, path)
+            _check_aggregate_arg(branch.args.get("true"), declared, path)
+        if not _is_zero_literal(node.args["default"]):
+            raise Invalid(path, "条件聚合 ELSE 分支必须显式为 0")
+        return
+    raise Invalid(path, "受限逻辑聚合包含不支持的值表达式")
+
+
+def _check_aggregate_node(node, declared, path):
+    if list(node.iter_expressions()) != [node.this] or not node.find(exp.Column):
+        raise Invalid(path, "聚合必须包含一个引用数据集字段的参数")
+    _check_aggregate_arg(node.this, declared, path)
+
+
+def _canonical_ast(node):
+    for division in node.find_all(exp.Div):
+        division.set("typed", True)
+        division.set("safe", False)
+    return node.sql(dialect="postgres")
 
 
 def validate_logical_aggregate(text, fields, path):
-    """Validate one restricted single-root SUM aggregate over one logical dataset."""
+    """Validate one restricted single-root aggregate over one logical dataset."""
+    return _validate_dataset_metric_expression(text, fields, path, single=True)
+
+
+def _validate_dataset_lexical(text, path):
     if not isinstance(text, str) or not text.strip() or len(text) > 2000:
         raise Invalid(path, "不支持的逻辑聚合表达式")
     if unicodedata.normalize("NFKC", text) != text:
         raise Invalid(path, "逻辑聚合不得使用兼容字符")
     if any(
-        unicodedata.category(char) in {"Cf", "Cc"} and char not in "\t\r\n"
-        for char in text
+        unicodedata.category(char) in {"Cf", "Cc", "Mn"} and char not in "\t\r\n" for char in text
     ):
         raise Invalid(path, "逻辑聚合不得包含隐形或控制字符")
-
     quote = False
     index = 0
     while index < len(text):
@@ -203,67 +218,50 @@ def validate_logical_aggregate(text, fields, path):
             continue
         if char == "'":
             quote = True
-            index += 1
-            continue
-        if char in {'"', "`"}:
+        elif char in {'"', "`"}:
             raise Invalid(path, "逻辑聚合不得使用引号或反引号标识符")
-        if text.startswith(("--", "/*", "*/"), index) or char == ";":
+        elif text.startswith(("--", "/*", "*/"), index) or char == ";":
             raise Invalid(path, "逻辑聚合不得包含注释或多条语句")
         index += 1
     if quote:
         raise Invalid(path, "逻辑聚合字符串未闭合")
 
-    from semantica_agent.modules.distillation.formula_syntax import (
-        aggregate_operands,
-        valid_aggregate,
-    )
 
-    if not valid_aggregate(text):
-        raise Invalid(path, "逻辑聚合须为白名单内的单根聚合")
-    operands = aggregate_operands(text)
+def _validate_dataset_metric_expression(text, fields, path, *, single=False):
+    from semantica_agent.modules.distillation.formula_syntax import dataset_operands
+
+    _validate_dataset_lexical(text, path)
     declared = {name for name in fields if isinstance(name, str)}
-    declared_folded = {name.casefold() for name in declared}
-    if any("." in operand for operand in operands):
-        raise Invalid(path, "逻辑聚合只能引用未限定的数据集逻辑字段")
-    if operands - declared_folded:
-        raise Invalid(path, "逻辑聚合引用了未声明的本数据集逻辑字段")
-
     canonical = set()
     for dialect in DIALECTS:
         node = parse(text, dialect, path)
-        if any(current.comments for current in node.walk()):
-            raise Invalid(path, "逻辑聚合不得包含注释")
-        if not isinstance(node, exp.Sum) or list(node.iter_expressions()) != [node.this]:
-            raise Invalid(path, "受限逻辑聚合仅支持单根 SUM 表达式")
-        if node.find(exp.Distinct) or node.find(exp.Window):
-            raise Invalid(path, "逻辑聚合不支持 DISTINCT 或窗口函数")
-        _check_sum_body(node.this, declared, path)
-        columns = list(node.find_all(exp.Column))
-        if not columns or any(
-            len(column.parts) != 1
-            or column.table
-            or column.db
-            or column.catalog
-            or column.this.quoted
-            or column.name not in declared
-            for column in columns
-        ):
-            raise Invalid(path, "逻辑聚合只能引用未限定的数据集逻辑字段")
-        canonical.add(node.sql(dialect="postgres"))
+        if single and not isinstance(node, _ROOTS):
+            raise Invalid(path, "受限逻辑聚合须为单根聚合")
+        if node.find(exp.Distinct, exp.Window, exp.Filter):
+            raise Invalid(path, "逻辑聚合不支持 DISTINCT、窗口或 FILTER")
+        try:
+            operands = dataset_operands(text, node)
+            canonical.add(_canonical_ast(node))
+        except (ValueError, RecursionError, OverflowError) as exc:
+            raise Invalid(path, "指标包含不支持的表达式") from exc
+        aggregates = list(node.find_all(*_ROOTS))
+        if not aggregates:
+            raise Invalid(path, "缺少合法聚合输入")
+        for aggregate in aggregates:
+            _check_aggregate_node(aggregate, declared, path)
     if len(canonical) != 1:
-        raise Invalid(path, "逻辑聚合在不同方言下解析不一致")
-    return operands
+        raise Invalid(path, "指标在不同方言下解析不一致")
+    return operands if single else set()
 
 
 def _check_dataset_expression(text, fields, path):
-    if re.search(r"\bCASE\b", text, re.I):
-        validate_logical_aggregate(text, fields, path)
-    else:
-        formula(text, {}, fields, path)
+    _validate_dataset_metric_expression(text, fields, path)
 
 
 def formula(text, names, fields, path):
     """Allow arithmetic over aggregates, with explicit null and rounding semantics."""
+    if fields is not None:
+        return _validate_dataset_metric_expression(text, fields, path)
     if not re.fullmatch(r"[a-zA-Z_0-9.,()+*/\s-]+", text):
         raise Invalid(path, "不支持的指标表达式")
     refs = set()
@@ -397,7 +395,6 @@ def check_model(model, refs):
                     formula(v.sql, names, fields, f"{ext}.metric_variants[{j}].sql")
                 else:
                     _check_dataset_expression(v.sql, fields, f"{ext}.metric_variants[{j}].sql")
-
 
 
 def check_dimensions(items):

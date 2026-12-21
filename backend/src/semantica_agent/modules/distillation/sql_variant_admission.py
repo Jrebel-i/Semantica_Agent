@@ -392,6 +392,8 @@ def rewrite_physical_to_logical(
     if not aggregate_operands(sql):
         raise ValueError("formula is not a whitelisted aggregate")
     node = _parse_single_sql(sql, reject_queries=True)
+    if node.find(exp.Distinct):
+        raise ValueError("DISTINCT is not supported in dataset metrics")
     qualifiers = _column_qualifiers(node)
     if table_fqn is not None and any(
         not _qualifier_matches(qualifier, table_fqn) for qualifier in qualifiers
@@ -788,10 +790,13 @@ def _parse_single_sql(text: str, *, reject_queries: bool) -> exp.Expression:
         node.find(exp.Subquery) or node.find(exp.Select) or node.find(exp.Union)
     ):
         raise ValueError("subqueries and query statements are not admitted")
-    return node
+    return parsed[1]
 
 
 def _normalize_dialect_ast(current: exp.Expression) -> exp.Expression:
+    if isinstance(current, exp.Div):
+        current.set("typed", True)
+        current.set("safe", False)
     if isinstance(current, exp.Is) and current.args.get("negate"):
         current.args.pop("negate", None)
         return exp.Not(this=current)

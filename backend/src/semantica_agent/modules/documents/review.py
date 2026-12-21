@@ -263,6 +263,31 @@ def is_source_note(rows: list[Record], claim: str) -> bool:
     return False
 
 
+def is_clean_overview_boilerplate(rows: list[Record], claim: str) -> bool:
+    if claim.strip() != "\n".join(row["text"] for row in rows).strip():
+        return False
+    metric = re.compile(r"^# 指标：(.+)$")
+    headings = {"## 变体对比", "## 消歧规则", "## 指标概览"}
+    found = False
+    for row in rows:
+        line = row["text"].strip()
+        if not line:
+            continue
+        match = metric.fullmatch(line)
+        if match:
+            if narrative_restricted(match[1], statement_type="skip", _check_table=False):
+                return False
+            found = True
+            continue
+        if line in headings:
+            continue
+        if _OVERVIEW_BANNER.fullmatch(line) and is_source_note([row], line):
+            found = True
+            continue
+        return False
+    return found
+
+
 def _is_sql_parameter_line(text: str) -> bool:
     for match in _SQL_PARAMETER.finditer(text):
         token = match.group(0)

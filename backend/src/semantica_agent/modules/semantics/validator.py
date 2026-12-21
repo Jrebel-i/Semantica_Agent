@@ -315,7 +315,7 @@ def _valid_predicate(text: str) -> bool:
 
 
 def numeric_aggregate_fields(sql_text: str) -> set[str]:
-    """Check numeric inputs of SUM and AVG, excluding conditional predicates."""
+    """Check value-position inputs of numeric aggregate expressions."""
     if aggregate := _SINGLE_SUM.fullmatch(sql_text):
         return {aggregate[1]}
     try:
@@ -328,7 +328,11 @@ def numeric_aggregate_fields(sql_text: str) -> set[str]:
 
     cleaned = _STRING_LITERAL_RE.sub(" ", sql_text)
     fields = set()
-    for aggregate in tree.find_all(exp.Sum, exp.Avg):
+    for aggregate in tree.find_all(exp.Sum, exp.Avg, exp.Min, exp.Max, exp.Count):
+        if isinstance(aggregate, (exp.Min, exp.Max, exp.Count)) and not aggregate.find(
+            exp.Add, exp.Sub, exp.Mul, exp.Div, exp.Neg, exp.Nullif, exp.Coalesce, exp.Case, exp.If
+        ):
+            continue
         for node in aggregate.walk(prune=condition):
             if condition(node):
                 continue

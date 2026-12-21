@@ -58,6 +58,56 @@ def codes(result):
     return [blocker.code for blocker in result.blockers]
 
 
+@pytest.mark.parametrize("prefix", ["", "db.tbl."])
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SUM(col_a * col_b)",
+        "SUM(col_a + col_b)",
+        "SUM(CASE WHEN flag = 'X' THEN col_a ELSE 0 END + col_b + col_c * col_d)",
+        "SUM(col_a / NULLIF(col_b, 0))",
+        "AVG(COALESCE(col_a * col_b, 0))",
+    ],
+)
+def test_single_table_variant_round_trip(sql, prefix):
+    from semantica_agent.modules.semantics.scoped import formula
+
+    fields = ["flag", "col_a", "col_b", "col_c", "col_d"]
+    physical = re.sub(r"\b(flag|col_[a-d])\b", prefix + r"\1", sql)
+    table = PinnedTableProof(table_fqn="cat.db.tbl", columns=fields, grain_candidates=[["flag"]])
+    source = evidence(physical, source_table="db.tbl", grain_columns=["flag"])
+    result = prove_sql_variant(source, catalog(tables=[table]))
+    assert result.is_admitted, result.blockers
+    assert result.admitted.logical_formula == sql
+    assert formula(sql, {}, fields, "sql") == set()
+
+
+@pytest.mark.parametrize("sql", ["SUM(DISTINCT col_a)", "COUNT(DISTINCT col_a)"])
+def test_distinct_evidence_cannot_be_rewritten(sql):
+    with pytest.raises(ValueError):
+        rewrite_physical_to_logical(sql)
+    assert not prove_sql_variant(evidence(sql), catalog(columns=["col_a"], grains=[])).is_admitted
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SUM(CASE WHEN flag = 'X' THEN col_a ELSE 1 END)",
+        "SUM(CASE WHEN flag = 'X' THEN col_a ELSE col_b END)",
+        "SUM(CASE WHEN flag = 'X' THEN col_a END)",
+    ],
+)
+def test_conditional_case_requires_explicit_zero_else(sql):
+    with pytest.raises(ValueError):
+        rewrite_physical_to_logical(sql)
+    result = prove_sql_variant(
+        evidence(sql),
+        catalog(columns=["flag", "col_a", "col_b"], grains=[]),
+    )
+    assert not result.is_admitted
+    assert "FORMULA_UNSUPPORTED" in codes(result)
+
+
 def test_sum_formula_is_admitted_with_default_logical_names():
     result = prove_sql_variant(evidence(), catalog())
 

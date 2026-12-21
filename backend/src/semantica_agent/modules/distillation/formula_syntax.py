@@ -6,7 +6,7 @@ import unicodedata
 import sqlglot
 from sqlglot import exp
 
-from semantica_agent.modules.semantics.scoped import DIALECTS, parse
+from semantica_agent.modules.semantics.scoped import DIALECTS, _is_zero_literal, parse
 
 _AGGREGATE = re.compile(r"(?<![a-z0-9_])(?:SUM|COUNT|AVG|MIN|MAX)\s*\(", re.I)
 _ASCII_AGGREGATE = re.compile(
@@ -84,6 +84,11 @@ class _Aggregate:
             raise ValueError
         self.take(node.sql())
 
+    def zero(self, node):
+        if not _is_zero_literal(node):
+            raise ValueError
+        self.literal(node)
+
     def case(self, node):
         if node.this is not None or not node.args.get("ifs"):
             raise ValueError
@@ -96,11 +101,27 @@ class _Aggregate:
             self.take("THEN")
             self.value(branch.args.get("true"))
         self.take("ELSE")
-        self.value(node.args.get("default"))
+        self.zero(node.args.get("default"))
         self.take("END")
 
-    def value(self, node):
-        if isinstance(node, exp.Column):
+    def value(self, node, *, outer=False):
+        if outer and type(node) in _ROOTS:
+            self.aggregate(node)
+        elif outer and isinstance(node, exp.Round):
+            self.take("ROUND")
+            self.take("(")
+            self.value(node.this, outer=True)
+            if (precision := node.args.get("decimals")) is not None:
+                if not (
+                    isinstance(precision, exp.Literal)
+                    and precision.is_number
+                    and re.fullmatch(r"\d+", precision.this)
+                ):
+                    raise ValueError
+                self.take(",")
+                self.literal(precision)
+            self.take(")")
+        elif not outer and isinstance(node, exp.Column):
             parts = []
             for part in node.parts:
                 if not isinstance(part, exp.Identifier) or part.quoted:
@@ -112,18 +133,30 @@ class _Aggregate:
             self.columns.add(".".join(parts))
         elif isinstance(node, exp.Literal) and node.is_number:
             self.literal(node)
-        elif isinstance(node, exp.Case):
+        elif not outer and isinstance(node, exp.Case):
             self.case(node)
+        elif isinstance(node, (exp.Nullif, exp.Coalesce)):
+            self.take(node.key.upper())
+            self.take("(")
+            self.value(node.this, outer=outer)
+            self.take(",")
+            if isinstance(node, exp.Nullif) and not node.expressions:
+                self.zero(node.expression)
+            elif isinstance(node, exp.Coalesce) and len(node.expressions) == 1:
+                self.zero(node.expressions[0])
+            else:
+                raise ValueError
+            self.take(")")
         elif type(node) in _ARITHMETIC:
-            self.value(node.this)
+            self.value(node.this, outer=outer)
             self.take(_ARITHMETIC[type(node)])
-            self.value(node.expression)
+            self.value(node.expression, outer=outer)
         elif isinstance(node, exp.Neg):
             self.take("-")
-            self.value(node.this)
+            self.value(node.this, outer=outer)
         elif isinstance(node, exp.Paren):
             self.take("(")
-            self.value(node.this)
+            self.value(node.this, outer=outer)
             self.take(")")
         else:
             raise ValueError
@@ -153,6 +186,13 @@ class _Aggregate:
         else:
             negated = isinstance(node, exp.Not)
             member = node.this if negated else node
+            if isinstance(member, exp.Is) and isinstance(member.expression, exp.Null):
+                self.value(member.this)
+                self.take("IS")
+                if negated or member.args.get("negate"):
+                    self.take("NOT")
+                self.take("NULL")
+                return
             if not isinstance(member, exp.In) or not member.expressions:
                 raise ValueError
             self.value(member.this)
@@ -166,7 +206,7 @@ class _Aggregate:
                 self.literal(literal)
             self.take(")")
 
-    def check(self, root):
+    def aggregate(self, root):
         if type(root) not in _ROOTS:
             raise ValueError
         self.take(root.key.upper())
@@ -180,9 +220,46 @@ class _Aggregate:
         else:
             self.value(argument)
         self.take(")")
+
+    def check(self, root):
+        self.aggregate(root)
         if self.current is not None or not self.columns:
             raise ValueError
         return frozenset(self.columns)
+
+
+def expression_tokens(expression: str) -> list[str]:
+    return [
+        t if t.startswith("'") else "<>" if t == "!=" else t.upper()
+        for t in _TOKEN.findall(expression)
+    ]
+
+
+def dataset_operands(expression, root):
+    if (
+        len(expression) > 2000
+        or any(not ch.isascii() and ch.isspace() for ch in expression)
+        or _has_invisible_format(expression)
+    ):
+        raise ValueError
+    tokens = expression_tokens(expression)
+    depth = 0
+    for token in tokens:
+        depth += (token == "(") - (token == ")")
+        if not 0 <= depth <= _MAX_DEPTH or token in (";", "'"):
+            raise ValueError
+    if depth:
+        raise ValueError
+    nodes = 0
+    for current in root.walk():
+        nodes += 1
+        if nodes >= _MAX_NODES or current.depth > _MAX_DEPTH:
+            raise ValueError
+    checker = _Aggregate(tokens)
+    checker.value(root, outer=True)
+    if checker.current is not None or not checker.columns:
+        raise ValueError
+    return frozenset(checker.columns)
 
 
 def aggregate_operands(expression: str) -> frozenset[str]:
@@ -193,10 +270,7 @@ def aggregate_operands(expression: str) -> frozenset[str]:
         expression
     ):
         return frozenset()
-    tokens = [
-        t if t.startswith("'") else "<>" if t == "!=" else t.upper()
-        for t in _TOKEN.findall(expression)
-    ]
+    tokens = expression_tokens(expression)
     depth = 0
     for token in tokens:
         depth += (token == "(") - (token == ")")
