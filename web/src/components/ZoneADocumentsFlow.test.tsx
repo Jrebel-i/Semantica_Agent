@@ -482,12 +482,18 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
     expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes('status=pending'))).toBe(true);
     await user.selectOptions(status, 'ALL');
 
-    // Initially child folders under `air` are collapsed; searching expands them, clearing collapses again!
+    // Small tree auto-expands folders with documents on initial load; collapsing `air` hides
+    // both its subfolders and nested files. Searching expands matches and clearing restores
+    // the pre-search collapsed state.
+    expect(screen.getByTestId('select-folder-air/rules')).toBeVisible();
+    await user.click(screen.getByTestId('toggle-folder-air'));
     expect(screen.queryByTestId('select-folder-air/rules')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('doc-row-doc_1')).not.toBeInTheDocument();
     await user.type(screen.getByTestId('zone-a-search-input'), '归档');
     await waitFor(() => {
       expect(screen.getByTestId('select-folder-air/archive')).toBeInTheDocument();
     });
+    expect(screen.queryByTestId('select-folder-air/rules')).not.toBeInTheDocument();
     await user.clear(screen.getByTestId('zone-a-search-input'));
     await waitFor(() => {
       expect(screen.queryByTestId('select-folder-air/archive')).not.toBeInTheDocument();
@@ -500,6 +506,8 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
     expect(screen.queryByTestId('select-folder-air/rules')).not.toBeInTheDocument();
     await user.click(screen.getByRole('button', {name:'展开全部'}));
     expect(screen.getByTestId('select-folder-air/rules')).toBeVisible();
+    expect(screen.getByTestId('select-folder-air/empty')).toBeVisible();
+    expect(screen.getByRole('button', { name: '上传至此目录' })).toBeVisible();
     await user.click(screen.getByTestId('select-folder-air/empty'));
     await user.click(screen.getByTestId('btn-open-upload-docs'));
     expect(screen.getByTestId('input-upload-folder-path')).toHaveValue('air/empty');
@@ -569,5 +577,328 @@ describe('Zone A Documents multi-folder tree, search, upload, version reader, an
     await waitFor(() => {
       expect(screen.queryByTestId('zone-a-selected-bar')).not.toBeInTheDocument();
     });
+  }, 20_000);
+
+  it('nests deep 5-level folders inline without repeating paths and lazily paginates >50-doc sibling folders', async () => {
+    const user = userEvent.setup();
+    const project = {
+      project_id: 'proj_big',
+      name: '机票数仓大库',
+      status: 'active',
+      type: 'warehouse',
+    } as ProjectItem;
+    const deepPath = 'business-scenarios/air/operating-analysis/profitability/order-profit-components';
+    const deepDocs = [
+      {
+        doc_id: 'doc_ndc',
+        project_id: 'proj_big',
+        folder_path: deepPath,
+        filename: 'NDC航段奖励.md',
+        title: 'NDC航段奖励',
+        file_format: 'markdown',
+        latest_version_id: 'v_ndc',
+        latest_version_number: 1,
+        published_version_id: null,
+        migration_status: 'verify_warning',
+        is_deprecated: false,
+        is_frozen: false,
+        latest_task_id: null,
+        updated_at_utc: '2026-12-21T00:00:00Z',
+      },
+      {
+        doc_id: 'doc_vcc',
+        project_id: 'proj_big',
+        folder_path: deepPath,
+        filename: 'VCC后返.md',
+        title: 'VCC后返',
+        file_format: 'markdown',
+        latest_version_id: 'v_vcc',
+        latest_version_number: 1,
+        published_version_id: null,
+        migration_status: 'synced',
+        is_deprecated: false,
+        is_frozen: false,
+        latest_task_id: null,
+        updated_at_utc: '2026-12-21T00:00:00Z',
+      },
+    ];
+    const metricPage1 = [
+      {
+        ...deepDocs[0],
+        doc_id: 'doc_m1',
+        folder_path: 'metric-semantics',
+        filename: '机票GMV口径.md',
+        title: '机票GMV口径',
+        migration_status: 'pending',
+      },
+    ];
+    const metricPage2 = [
+      {
+        ...deepDocs[0],
+        doc_id: 'doc_m51',
+        folder_path: 'metric-semantics',
+        filename: '航司结算毛利.md',
+        title: '航司结算毛利',
+        migration_status: 'synced',
+      },
+    ];
+    const treeFolders = [
+      {
+        path: 'business-scenarios',
+        name: 'business-scenarios',
+        doc_count: 2,
+        matching_count: 2,
+        children: [
+          {
+            path: 'business-scenarios/air',
+            name: 'air',
+            doc_count: 2,
+            matching_count: 2,
+            children: [
+              {
+                path: 'business-scenarios/air/operating-analysis',
+                name: 'operating-analysis',
+                doc_count: 2,
+                matching_count: 2,
+                children: [
+                  {
+                    path: 'business-scenarios/air/operating-analysis/profitability',
+                    name: 'profitability',
+                    doc_count: 2,
+                    matching_count: 2,
+                    children: [
+                      {
+                        path: deepPath,
+                        name: 'order-profit-components',
+                        doc_count: 2,
+                        matching_count: 2,
+                        children: [],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+      {
+        path: 'metric-semantics',
+        name: 'metric-semantics',
+        doc_count: 131,
+        matching_count: 131,
+        children: [],
+      },
+    ];
+
+    const treeQueries: string[] = [];
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      const url = String(input);
+      const ok = (data: unknown) => jsonResponse({ code: 'OK', message: 'ok', request_id: 'r_big', data });
+      if (url.includes('/zone-a/tree')) {
+        const parsed = new URL(url, 'http://localhost');
+        const fp = parsed.searchParams.get('folder_path') || '';
+        const pg = Number(parsed.searchParams.get('page') || '1');
+        treeQueries.push(`${fp}@${pg}`);
+        if (fp === 'metric-semantics') {
+          return ok({
+            project_id: 'proj_big',
+            project_type: 'warehouse',
+            folders: treeFolders,
+            status_counts: { all: 133, synced: 100, migrating: 0, verify_warning: 1, pending: 32, failed: 0 },
+            items: pg === 2 ? metricPage2 : metricPage1,
+            page: pg,
+            page_size: 50,
+            total: 131,
+            total_pages: 3,
+          });
+        }
+        return ok({
+          project_id: 'proj_big',
+          project_type: 'warehouse',
+          folders: treeFolders,
+          status_counts: { all: 133, synced: 100, migrating: 0, verify_warning: 1, pending: 32, failed: 0 },
+          items: [...deepDocs, ...metricPage1],
+          page: pg,
+          page_size: 50,
+          total: 133,
+          total_pages: 3,
+        });
+      }
+      const docId = url.split('/').at(-1)?.split('?')[0] ?? 'doc_ndc';
+      const active = [...deepDocs, ...metricPage1, ...metricPage2].find((d) => d.doc_id === docId) ?? deepDocs[0];
+      const version = {
+        version_id: active.latest_version_id,
+        version_number: 1,
+        content_sha256: 'sha_big',
+        migration_status: active.migration_status,
+      };
+      return ok({
+        ...active,
+        active_version: version,
+        versions: [version],
+        sections: [],
+        lines: [{ line_no: 1, text: `# ${active.title}` }],
+        mentions: [],
+        verification_diffs: [],
+      });
+    });
+
+    render(<ZoneADocumentsPanel project={project} />);
+
+    // Deep active branch auto-expands and nests clean filenames inline; sibling 131-doc folder starts folded
+    const ndcBtn = await screen.findByTestId('open-doc-doc_ndc');
+    expect(ndcBtn.querySelector('span > span')?.textContent).toBe('NDC航段奖励.md');
+    expect(screen.getByTestId('doc-row-doc_vcc')).toBeVisible();
+    expect(screen.queryByTestId('doc-row-doc_m1')).not.toBeInTheDocument();
+    // No global bottom root pager when all docs live inside folders
+    expect(screen.queryByTestId('zone-a-page-indicator')).not.toBeInTheDocument();
+
+    // Expanding metric-semantics lazily fetches page 1 of that folder and renders inline pagination
+    await user.click(screen.getByTestId('toggle-folder-metric-semantics'));
+    expect(await screen.findByTestId('doc-row-doc_m1')).toBeVisible();
+    expect(treeQueries).toContain('metric-semantics@1');
+    expect(screen.getByText('1 / 3')).toBeVisible();
+    // Previously expanded deep branch remains visible without vanishing
+    expect(screen.getByTestId('doc-row-doc_ndc')).toBeVisible();
+
+    // Inline pagination inside metric-semantics advances to page 2 cleanly
+    await user.click(screen.getByRole('button', { name: '下一页' }));
+    expect(await screen.findByTestId('doc-row-doc_m51')).toBeVisible();
+    expect(treeQueries).toContain('metric-semantics@2');
+    expect(screen.getByText('2 / 3')).toBeVisible();
+  });
+
+  it('renders Markdown by default with toggle to raw lines and hides boilerplate/SHA details until expanded', async () => {
+    const user = userEvent.setup();
+    const project = {
+      project_id: 'proj_md',
+      name: '指标文档库',
+      status: 'active',
+      type: 'warehouse',
+    } as ProjectItem;
+    const item = {
+      doc_id: 'doc_usd',
+      project_id: 'proj_md',
+      folder_path: 'metric-semantics/air',
+      filename: 'variant_001.md',
+      title: '口径变体：美元GMV',
+      file_format: 'markdown',
+      latest_version_id: 'ver_77596cfe',
+      latest_version_number: 1,
+      published_version_id: 'ver_77596cfe',
+      migration_status: 'synced',
+      is_deprecated: false,
+      is_frozen: false,
+      latest_task_id: 'tsk_usd',
+      updated_at_utc: '2026-12-21T00:00:00Z',
+    };
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      const url = String(input);
+      const ok = (data: unknown) => jsonResponse({ code: 'OK', message: 'ok', request_id: 'r_md', data });
+      if (url.includes('/zone-a/tree')) {
+        return ok({
+          project_id: 'proj_md',
+          project_type: 'warehouse',
+          folders: [
+            {
+              path: 'metric-semantics',
+              name: 'metric-semantics',
+              doc_count: 1,
+              matching_count: 1,
+              children: [
+                {
+                  path: 'metric-semantics/air',
+                  name: 'air',
+                  doc_count: 1,
+                  matching_count: 1,
+                  children: [],
+                },
+              ],
+            },
+          ],
+          status_counts: { all: 1, synced: 1, migrating: 0, verify_warning: 0, pending: 0, failed: 0 },
+          items: [item],
+          page: 1,
+          page_size: 50,
+          total: 1,
+          total_pages: 1,
+        });
+      }
+      return ok({
+        ...item,
+        effective_version_id: 'ver_77596cfe',
+        active_version: {
+          version_id: 'ver_77596cfe',
+          version_number: 1,
+          content_sha256: '4ce8554b29e50000111122223333444455556666777788889999aaaabbbbcccc',
+          snapshot_sha256: '8a6cf67d6a1156c2b1c2f7ab9ded25eb6c455b2e4820f7fb55e96f41984bfbc6',
+          file_format: 'markdown',
+          file_size_bytes: 512,
+          parser_version: 'zone_a_parser_v2',
+          migration_status: 'synced',
+          created_at_utc: '2026-12-21T00:00:00Z',
+        },
+        versions: [
+          {
+            version_id: 'ver_77596cfe',
+            version_number: 1,
+            content_sha256: '4ce8554b29e50000111122223333444455556666777788889999aaaabbbbcccc',
+            file_format: 'markdown',
+            file_size_bytes: 512,
+            parser_version: 'zone_a_parser_v2',
+            migration_status: 'synced',
+            created_at_utc: '2026-12-21T00:00:00Z',
+          },
+        ],
+        sections: [
+          { section_id: 'sec_1', title: '口径变体：美元GMV', level: 1, start_line: 1, end_line: 2, occurrence: 1 },
+          { section_id: 'sec_2', title: '身份', level: 2, start_line: 3, end_line: 5, occurrence: 1 },
+        ],
+        lines: [
+          { line_no: 1, text: '# 口径变体：美元GMV', section_id: 'sec_1' },
+          { line_no: 2, text: '', section_id: 'sec_1' },
+          { line_no: 3, text: '## 身份', section_id: 'sec_2' },
+          { line_no: 4, text: '- fingerprint: `fp_cbf69831`', section_id: 'sec_2' },
+          { line_no: 5, text: '- variant_id: `001`', section_id: 'sec_2' },
+        ],
+        latest_task: {
+          task_id: 'tsk_usd',
+          project_id: 'proj_md',
+          doc_id: 'doc_usd',
+          version_id: 'ver_77596cfe',
+          status: 'synced',
+          stage: 'import_confirmed',
+          generate_model: 'deepseek-v4.1-flash',
+          verify_model: 'glm-5.3-flash',
+          batches: [{ number: 1, start_line: 1, end_line: 5, stage: 'verified', context: [] }],
+        },
+        mentions: [],
+        verification_diffs: [],
+      });
+    });
+
+    render(<ZoneADocumentsPanel project={project} />);
+
+    // Default renders formatted Markdown without raw # prefix or boilerplate ModelPolicy/SHA noise
+    const mdArticle = await screen.findByTestId('zone-a-markdown-article');
+    expect(mdArticle.querySelector('h1')).toHaveTextContent('口径变体：美元GMV');
+    expect(mdArticle.querySelector('code')).toHaveTextContent('fp_cbf69831');
+    expect(screen.getByTestId('btn-view-markdown')).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.queryByText(/后台只用平台凭据/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/8a6cf67d6a1156c2/)).not.toBeInTheDocument();
+
+    // Expanding 核验详情 reveals snapshot SHA-256 and model record on demand
+    await user.click(screen.getByTestId('btn-toggle-migration-details'));
+    expect(screen.getByTestId('zone-a-migration-details')).toHaveTextContent('8a6cf67d6a1156c2');
+    expect(screen.getByTestId('zone-a-migration-details')).toHaveTextContent('deepseek-v4.1-flash');
+
+    // Switching to 原文 displays numbered raw lines, and switching back returns to Markdown
+    await user.click(screen.getByTestId('btn-view-raw'));
+    const rawArticle = screen.getByTestId('zone-a-raw-article');
+    expect(rawArticle).toHaveTextContent('# 口径变体：美元GMV');
+    expect(rawArticle).toHaveTextContent('L4');
+    await user.click(screen.getByTestId('btn-view-markdown'));
+    expect(screen.getByTestId('zone-a-markdown-article')).toBeVisible();
   });
 });

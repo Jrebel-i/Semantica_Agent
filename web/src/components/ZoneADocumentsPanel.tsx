@@ -1,4 +1,4 @@
-import { ModelPolicy, ModelRecord } from './MigrationModels';
+import { ModelRecord } from './MigrationModels';
 import { migrationIssue } from './useMigration';
 import { PageHeader } from './ui/PageHeader';
 import { StatusBadge } from './ui/StatusBadge';
@@ -9,14 +9,18 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Code2,
+  Eye,
   FileText,
   Folder,
   FolderOpen,
   FolderPlus,
+  ListTree,
+  Lock,
   Search,
   Upload,
 } from 'lucide-react';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { RequestGenerationGuard } from '../lib/apiClient';
 import {
   confirmZoneAImport,
@@ -30,6 +34,7 @@ import {
   uploadZoneADocuments,
   type ZoneABatchUploadData,
   type ZoneADocumentDetailData,
+  type ZoneADocumentListItem,
   type ZoneAFolderNode,
   type ZoneATreeData,
   type ZoneAMigrationTaskItem,
@@ -38,6 +43,21 @@ import type { ProjectItem } from '../lib/projectsApi';
 import { DocumentBatchProgress, SourceLine, type SourceRange } from './DocumentBatchProgress';
 import { AccessibleModal } from './AccessibleModal';
 import { RequestStateView } from './RequestStateView';
+import {
+  areAllFoldersExpanded,
+  collectAllFolderPaths,
+  collectFolderPathSet,
+  defaultExpandedFolders,
+  directFolderCount,
+  expandPathMap,
+  extractCompleteFolderDocs,
+  folderNeedsFetch,
+  groupDocumentsByFolder,
+  shouldShowRootPager,
+  ZONE_A_TREE_PAGE_SIZE,
+} from './zoneATree';
+import { isMarkdownDocument } from './zoneAMarkdown';
+import { ZoneAMarkdownView } from './ZoneAMarkdownView';
 
 const STATUS_FILTERS: ReadonlyArray<{ id: string; label: string }> = [
   { id: 'ALL', label: '全部' },
@@ -52,20 +72,20 @@ function statusLabel(status: string): string {
   return STATUS_FILTERS.find((s) => s.id === status)?.label ?? status;
 }
 
-function collectFolderPaths(nodes: ZoneAFolderNode[], matchingOnly: boolean): Record<string, boolean> {
-  const expanded: Record<string, boolean> = {};
-  const walk = (node: ZoneAFolderNode) => {
-    if (!matchingOnly || node.matching_count > 0) {
-      expanded[node.path] = true;
-    }
-    for (const child of node.children ?? []) {
-      walk(child);
-    }
-  };
-  for (const n of nodes) {
-    walk(n);
-  }
-  return expanded;
+function statusTone(status: string): 'green' | 'amber' | 'danger' | 'neutral' {
+  if (status === 'synced') return 'green';
+  if (status === 'failed') return 'danger';
+  if (status === 'verify_warning' || status === 'pending') return 'amber';
+  return 'neutral';
+}
+
+interface FolderPageState {
+  items: ZoneADocumentListItem[];
+  page: number;
+  total: number;
+  totalPages: number;
+  loading: boolean;
+  error?: string;
 }
 
 interface ZoneADocumentsPanelProps {
@@ -96,6 +116,9 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
   const [page, setPage] = useState(1);
 
   const [expandedFolders, setExpandedFolders] = useState<Record<string, boolean>>({});
+  const treeInitializedRef = useRef(false);
+  const [folderPages, setFolderPages] = useState<Record<string, FolderPageState>>({});
+  const folderGuardsRef = useRef(new Map<string, RequestGenerationGuard>());
   const preSearchExpandedRef = useRef<Record<string, boolean> | null>(null);
   const searchOrigin = useRef<{folder:string;page:number;status:string;doc:string|null;version:string|null;section:string|null;tab:typeof readerTab;range:SourceRange|null} | null>(null);
   const searchField = useRef<HTMLInputElement>(null);
@@ -124,6 +147,8 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
     requestId: string | null;
   } | null>(null);
   const [readerTab, setReaderTab] = useState<'original' | 'candidates' | 'diffs'>('original');
+  const [readerFormat, setReaderFormat] = useState<'auto' | 'markdown' | 'raw'>('auto');
+  const [migrationDetailsOpen, setMigrationDetailsOpen] = useState(false);
   const [jumpRange, setJumpRange] = useState<SourceRange | null>(null);
   const [taskActionPending, setTaskActionPending] = useState(false);
   const [taskActionError, setTaskActionError] = useState<string | null>(null);
@@ -171,20 +196,103 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
     const tree = treeGuardRef.current;
     const detail = detailGuardRef.current;
     const action = actionGuardRef.current;
+    const folderGuards = folderGuardsRef.current;
     return () => {
       tree.abort();
       detail.abort();
       action.abort();
+      for (const guard of folderGuards.values()) {
+        guard.abort();
+      }
+      folderGuards.clear();
     };
   }, []);
 
   useEffect(() => {
     const line = firstHighlightedLine.current;
     (line?.querySelector('mark') ?? line)?.scrollIntoView?.({ block: 'nearest' });
-  }, [docDetail?.lines, readerTab]);
+  }, [docDetail?.lines, readerTab, readerFormat, jumpRange]);
 
   const [treeRevision,setTreeRevision] = useState(0);
   const refreshTree = () => setTreeRevision(n => n + 1);
+  const clearFolderPages = useCallback(() => {
+    for (const guard of folderGuardsRef.current.values()) {
+      guard.abort();
+    }
+    folderGuardsRef.current.clear();
+    setFolderPages({});
+  }, []);
+
+  useEffect(() => {
+    clearFolderPages();
+  }, [clearFolderPages, projectId, statusFilter, searchInput, treeRevision]);
+
+  const loadFolderDocs = useCallback(
+    async (folderPath: string, targetPage = 1) => {
+      let guard = folderGuardsRef.current.get(folderPath);
+      if (!guard) {
+        guard = new RequestGenerationGuard();
+        folderGuardsRef.current.set(folderPath, guard);
+      }
+      const { generation, signal } = guard.next();
+      setFolderPages((prev) => ({
+        ...prev,
+        [folderPath]: {
+          items: prev[folderPath]?.items ?? [],
+          page: targetPage,
+          total: prev[folderPath]?.total ?? 0,
+          totalPages: prev[folderPath]?.totalPages ?? 1,
+          loading: true,
+        },
+      }));
+      const res = await fetchZoneATree(
+        projectId,
+        {
+          folderPath,
+          status: statusFilter,
+          search: searchInput,
+          page: targetPage,
+          pageSize: ZONE_A_TREE_PAGE_SIZE,
+        },
+        signal,
+      );
+      if (!guard.isCurrent(generation) || res.aborted) {
+        return;
+      }
+      if (res.kind === 'forbidden' || res.kind === 'unauthorized') revoke();
+      if (res.kind === 'unauthorized') {
+        onUnauthorized?.({ code: res.code, message: res.message, requestId: res.requestId });
+        return;
+      }
+      if (res.ok && res.data && res.data.project_id === projectId) {
+        const directItems = (res.data.items ?? []).filter((item) => item.folder_path === folderPath);
+        setFolderPages((prev) => ({
+          ...prev,
+          [folderPath]: {
+            items: directItems,
+            page: res.data!.page ?? targetPage,
+            total: res.data!.total ?? directItems.length,
+            totalPages: res.data!.total_pages ?? 1,
+            loading: false,
+          },
+        }));
+        return;
+      }
+      setFolderPages((prev) => ({
+        ...prev,
+        [folderPath]: {
+          items: [],
+          page: targetPage,
+          total: 0,
+          totalPages: 1,
+          loading: false,
+          error: res.message || '目录加载失败',
+        },
+      }));
+    },
+    [onUnauthorized, projectId, revoke, searchInput, statusFilter],
+  );
+
   const loadTree = useCallback(
     async () => {
       const { generation, signal } = treeGuardRef.current.next();
@@ -197,7 +305,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
           status: statusFilter,
           search: searchInput,
           page,
-          pageSize: 6,
+          pageSize: ZONE_A_TREE_PAGE_SIZE,
         },
         signal,
       );
@@ -212,13 +320,36 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
       }
       if (res.ok && res.data && Array.isArray(res.data.folders) && res.data.project_id === projectId) {
         setTreeData(res.data);
+        const totalDocs = res.data.total ?? res.data.status_counts?.all ?? res.data.items.length;
+        const completeFolders = extractCompleteFolderDocs(res.data.folders, res.data.items ?? [], {
+          selectedFolder,
+          total: res.data.total ?? res.data.items.length,
+          useMatching: Boolean(searchInput.trim() || statusFilter !== 'ALL'),
+        });
+        if (Object.keys(completeFolders).length > 0) {
+          setFolderPages((prev) => {
+            const next = { ...prev };
+            for (const [folderPath, folderItems] of Object.entries(completeFolders)) {
+              next[folderPath] = {
+                items: folderItems,
+                page: 1,
+                total: folderItems.length,
+                totalPages: 1,
+                loading: false,
+              };
+            }
+            return next;
+          });
+        }
         const firstId = res.data.items?.[0]?.doc_id;
         if (firstId && !returnedToList.current && (typeof window === 'undefined' || window.innerWidth > 720)) {
           setActiveDocId(current => current ?? firstId);
         }
         if (searchInput.trim()) {
-          const hitExpanded = collectFolderPaths(res.data.folders, true);
-          setExpandedFolders((prev) => ({ ...prev, ...hitExpanded }));
+          setExpandedFolders(collectAllFolderPaths(res.data.folders, true));
+        } else if (!treeInitializedRef.current) {
+          treeInitializedRef.current = true;
+          setExpandedFolders(defaultExpandedFolders(res.data.folders, res.data.items, totalDocs));
         }
         return;
       }
@@ -333,6 +464,8 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
     setSelectedSectionId(null);
     setJumpRange(null);
     setReaderTab('original');
+    setReaderFormat('auto');
+    setMigrationDetailsOpen(false);
     setTaskActionError(null);
     setMobileReading(true);
   };
@@ -343,6 +476,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
     setSelectedSectionId(null);
     setJumpRange(range ?? { start_line: startLine, end_line: endLine });
     setReaderTab('original');
+    setReaderFormat('raw');
   };
 
   // A completed write can affect the active list even after its reader has changed.
@@ -544,7 +678,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
     setNewFolderInput('');
     setSelectedFolder(createdPath);
     setPage(1);
-    setExpandedFolders((prev) => ({ ...prev, [createdPath]: true }));
+    setExpandedFolders((prev) => ({ ...prev, ...expandPathMap([createdPath]) }));
     refreshTree();
   };
 
@@ -574,7 +708,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
     setSelectedFolder(res.data.folder_path);
     setPage(1);
     if (res.data.folder_path) {
-      setExpandedFolders((prev) => ({ ...prev, [res.data!.folder_path]: true }));
+      setExpandedFolders((prev) => ({ ...prev, ...expandPathMap([res.data!.folder_path]) }));
     }
     refreshTree();
 
@@ -588,6 +722,8 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
       setSelectedVersionId(firstDoc.version_id ?? null);
       setJumpRange(null);
       setReaderTab('original');
+      setReaderFormat('auto');
+      setMigrationDetailsOpen(false);
       setSelectedSectionId(null);
     }
   };
@@ -596,19 +732,204 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
     setExpandedFolders((prev) => ({ ...prev, [path]: !prev[path] }));
   };
 
-  const renderFolderTree = (nodes: ZoneAFolderNode[], depth = 0) => (
+  const items = useMemo(() => treeData?.items ?? [], [treeData]);
+  const folders = useMemo(() => treeData?.folders ?? [], [treeData]);
+  const isFiltering = Boolean(searchInput.trim() || statusFilter !== 'ALL');
+  const effectiveTotal = treeData?.total ?? items.length;
+  const knownFolderPaths = useMemo(() => collectFolderPathSet(folders), [folders]);
+  const { byFolder: treeItemsByFolder, rootItems } = useMemo(
+    () => groupDocumentsByFolder(items, knownFolderPaths),
+    [items, knownFolderPaths],
+  );
+  const allFoldersExpanded = useMemo(
+    () => areAllFoldersExpanded(folders, expandedFolders),
+    [folders, expandedFolders],
+  );
+
+  // Auto-load direct files for expanded folders that are outside the current paginated items window.
+  useEffect(() => {
+    if (!treeData || treeLoading) return;
+    const needed: ZoneAFolderNode[] = [];
+    const walk = (node: ZoneAFolderNode) => {
+      if (!expandedFolders[node.path]) return;
+      const needs = folderNeedsFetch(node, {
+        selectedFolder,
+        total: effectiveTotal,
+        loadedCount: items.length,
+        useMatching: isFiltering,
+        cached: Object.prototype.hasOwnProperty.call(folderPages, node.path),
+      });
+      if (needs) needed.push(node);
+      for (const child of node.children ?? []) {
+        walk(child);
+      }
+    };
+    for (const node of folders) walk(node);
+    if (!needed.length) return;
+    const autoTargets =
+      needed.length <= 3
+        ? needed
+        : needed.filter((node) => node.path === selectedFolder || node.path === docDetail?.folder_path).slice(0, 3);
+    for (const node of autoTargets) {
+      void loadFolderDocs(node.path, 1);
+    }
+  }, [
+    docDetail?.folder_path,
+    effectiveTotal,
+    expandedFolders,
+    folderPages,
+    folders,
+    isFiltering,
+    items.length,
+    loadFolderDocs,
+    selectedFolder,
+    treeData,
+    treeLoading,
+  ]);
+
+  const openUploadForFolder = (targetFolder: string) => {
+    setUploadFolderInput(targetFolder);
+    setPickedFiles([]);
+    setUploadError(null);
+    setUploadResult(null);
+    setUploadModalOpen(true);
+  };
+
+  const renderDocRow = (item: ZoneADocumentListItem, showFolderHint = false) => {
+    const path = item.folder_path ? `${item.folder_path}/${item.filename}` : item.filename;
+    const checked = selectedDocIds.includes(item.doc_id);
+    const isActive = activeDocId === item.doc_id;
+    return (
+      <div
+        key={item.doc_id}
+        data-testid={`doc-row-${item.doc_id}`}
+        className={`group relative flex items-center gap-1.5 overflow-hidden rounded-[7px] px-2 py-[8px] text-[13px] transition-colors ${
+          isActive
+            ? 'bg-[var(--tint)] text-[var(--accent)] before:absolute before:inset-y-0 before:left-0 before:w-[3px] before:bg-[var(--accent)]'
+            : 'hover:bg-[var(--tint2)]'
+        }`}
+      >
+        <input
+          type="checkbox"
+          aria-label={`勾选 ${path}`}
+          disabled={item.is_deprecated && !checked}
+          data-testid={`checkbox-doc-${item.doc_id}`}
+          checked={checked}
+          onChange={() =>
+            setDocumentPaths((prev) => {
+              const next = { ...prev };
+              if (checked) delete next[item.doc_id];
+              else next[item.doc_id] = path;
+              return next;
+            })
+          }
+          className="h-3.5 w-3.5 shrink-0 cursor-pointer accent-[var(--primary)] opacity-50 transition-opacity checked:opacity-100 group-hover:opacity-100 focus-visible:opacity-100"
+        />
+        <button
+          type="button"
+          data-testid={`open-doc-${item.doc_id}`}
+          title={`${path} · v${item.latest_version_number} · ${statusLabel(item.migration_status)}${item.is_frozen ? ' · 已冻结' : ''}`}
+          onClick={(event) => {
+            opener.current = event.currentTarget;
+            handleOpenDocument(item.doc_id);
+          }}
+          className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+        >
+          <FileText
+            aria-hidden="true"
+            className={`h-3.5 w-3.5 shrink-0 ${
+              isActive ? 'text-[var(--accent)]' : 'text-[var(--muted)]'
+            }`}
+          />
+          <span className="min-w-0 flex-1 truncate">
+            <span className={isActive ? 'font-semibold text-[var(--accent)]' : 'text-[var(--ink)]'}>
+              {item.filename}
+            </span>
+            {showFolderHint && item.folder_path && (
+              <span className="ml-1.5 text-[11px] text-[var(--muted)]">{item.folder_path}</span>
+            )}
+            {!showFolderHint && item.folder_path && (
+              <span className="sr-only"> ({item.folder_path})</span>
+            )}
+          </span>
+          {item.is_frozen && (
+            <Lock aria-label="已冻结" className="h-3 w-3 shrink-0 text-[var(--muted)]" />
+          )}
+          {item.is_deprecated && (
+            <span
+              data-testid={`badge-deprecated-${item.doc_id}`}
+              title="已废弃，不能选作迁移目标"
+              className="shrink-0 text-[11px] font-medium text-[var(--warning)]"
+            >
+              已废弃
+            </span>
+          )}
+          {item.migration_status === 'synced' ? (
+            <span data-testid={`badge-status-${item.doc_id}`} className="sr-only">
+              v{item.latest_version_number} · 已同步
+            </span>
+          ) : (
+            <span
+              data-testid={`badge-status-${item.doc_id}`}
+              className={`shrink-0 text-[11px] font-medium ${
+                item.migration_status === 'failed'
+                  ? 'text-[var(--danger)]'
+                  : item.migration_status === 'migrating'
+                    ? 'text-[var(--accent)]'
+                    : 'text-[var(--warning)]'
+              }`}
+            >
+              {statusLabel(item.migration_status)}
+            </span>
+          )}
+        </button>
+      </div>
+    );
+  };
+
+  const renderFolderTree = (nodes: ZoneAFolderNode[]) => (
     <div className="space-y-0.5">
       {nodes.map((node) => {
-        const isExpanded = Boolean(expandedFolders[node.path]);
-        const hasChildren = (node.children?.length ?? 0) > 0;
+        const displayCount = isFiltering ? node.matching_count : node.doc_count;
         const isSelected = selectedFolder === node.path;
+        if (isFiltering && displayCount === 0 && !isSelected) {
+          return null;
+        }
+        const isExpanded = Boolean(expandedFolders[node.path]);
+        const childFolders = node.children ?? [];
+        const directCount = directFolderCount(node, isFiltering);
+        const cachedFolder = folderPages[node.path];
+        const useSelectedTreeItems = isSelected;
+        const folderDocs = useSelectedTreeItems
+          ? (treeItemsByFolder.get(node.path) ?? [])
+          : cachedFolder
+            ? cachedFolder.items
+            : (treeItemsByFolder.get(node.path) ?? []);
+        const needsManualLoad =
+          !useSelectedTreeItems &&
+          !cachedFolder &&
+          folderNeedsFetch(node, {
+            selectedFolder,
+            total: effectiveTotal,
+            loadedCount: items.length,
+            useMatching: isFiltering,
+            cached: false,
+          });
+        const inlineTotalPages = useSelectedTreeItems
+          ? (treeData?.total_pages ?? 1)
+          : (cachedFolder?.totalPages ?? 1);
+        const inlinePage = useSelectedTreeItems ? page : (cachedFolder?.page ?? 1);
+        const showInlinePager = childFolders.length === 0 && inlineTotalPages > 1;
+        const isEmptyLeaf = !isFiltering && childFolders.length === 0 && directCount === 0 && folderDocs.length === 0;
+
         return (
           <div key={node.path}>
             <div
-              className={`flex items-center gap-1 rounded-lg px-2 py-1 text-[13px] ${
-                isSelected ? 'bg-[var(--tint)] font-semibold text-[var(--accent)]' : 'hover:bg-[var(--hover)]'
+              className={`flex items-center gap-1 rounded-[7px] px-1 py-1.5 text-[13.5px] transition-colors ${
+                isSelected
+                  ? 'bg-[var(--tint2)] text-[var(--accent)]'
+                  : 'text-[var(--ink)] hover:bg-[var(--tint2)]'
               }`}
-              style={{ paddingLeft: `${8 + depth * 14}px` }}
             >
               <button
                 type="button"
@@ -616,16 +937,12 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
                 aria-label={isExpanded ? `收起 ${node.path}` : `展开 ${node.path}`}
                 aria-expanded={isExpanded}
                 onClick={() => toggleExpandFolder(node.path)}
-                className="rounded p-0.5 text-[var(--muted)] hover:text-[var(--ink)]"
+                className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--ink)]"
               >
-                {hasChildren ? (
-                  isExpanded ? (
-                    <ChevronDown className="h-3.5 w-3.5" />
-                  ) : (
-                    <ChevronRight className="h-3.5 w-3.5" />
-                  )
+                {isExpanded ? (
+                  <ChevronDown className="h-3.5 w-3.5" />
                 ) : (
-                  <span className="inline-block w-3.5" />
+                  <ChevronRight className="h-3.5 w-3.5" />
                 )}
               </button>
 
@@ -634,35 +951,170 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
                 aria-pressed={isSelected}
                 aria-label={node.path}
                 data-testid={`select-folder-${node.path}`}
+                title={node.path}
                 onClick={() => {
+                  if (isSelected) {
+                    toggleExpandFolder(node.path);
+                    return;
+                  }
                   setSelectedFolder(node.path);
                   setPage(1);
+                  setExpandedFolders((prev) => ({ ...prev, ...expandPathMap([node.path]) }));
                 }}
-                className="flex min-w-0 flex-1 items-center justify-between gap-1.5 text-left"
+                className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
               >
-                <span className="flex min-w-0 items-center gap-1.5 truncate">
-                  {isExpanded ? (
-                    <FolderOpen className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
-                  ) : (
-                    <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--muted)]" />
-                  )}
-                  <span className="truncate">{node.name}</span>
+                {isExpanded ? (
+                  <FolderOpen aria-hidden="true" className="h-4 w-4 shrink-0 text-[var(--warning)]" />
+                ) : (
+                  <Folder aria-hidden="true" className="h-4 w-4 shrink-0 text-[var(--warning)]" />
+                )}
+                <span className={`min-w-0 flex-1 truncate ${isSelected ? 'font-semibold' : 'font-medium'}`}>
+                  {node.name}
                 </span>
-                <span className="shrink-0 font-mono text-[11px] text-[var(--muted)]">
-                  {searchInput.trim() ? node.matching_count : node.doc_count}
+                <span className="shrink-0 pl-1 text-[11px] tabular-nums text-[var(--muted)]">
+                  {displayCount}
                 </span>
               </button>
             </div>
-            {hasChildren && isExpanded && renderFolderTree(node.children ?? [], depth + 1)}
+
+            {isExpanded && (
+              <div className="my-0.5 ml-[13px] space-y-0.5 border-l border-[var(--line)] pl-[8px]">
+                {childFolders.length > 0 && renderFolderTree(childFolders)}
+                {cachedFolder?.loading ? (
+                  <p className="px-2 py-1.5 text-[12px] text-[var(--muted)]">正在加载文档…</p>
+                ) : cachedFolder?.error ? (
+                  <div className="flex items-center justify-between gap-2 px-2 py-1.5 text-[12px] text-[var(--danger)]">
+                    <span className="truncate">{cachedFolder.error}</span>
+                    <button
+                      type="button"
+                      className="shrink-0 text-[var(--accent)] hover:underline"
+                      onClick={() => void loadFolderDocs(node.path, cachedFolder.page)}
+                    >
+                      重试
+                    </button>
+                  </div>
+                ) : needsManualLoad ? (
+                  <button
+                    type="button"
+                    data-testid={`load-folder-${node.path}`}
+                    className="px-2 py-1.5 text-[12px] text-[var(--accent)] hover:underline"
+                    onClick={() => void loadFolderDocs(node.path, 1)}
+                  >
+                    加载此目录的 {directCount} 篇文档
+                  </button>
+                ) : (
+                  <>
+                    {folderDocs.map((docItem) => renderDocRow(docItem, false))}
+                    {showInlinePager && (
+                      <div className="flex items-center justify-between px-2 py-1.5 text-[11px] text-[var(--muted)]">
+                        <button
+                          type="button"
+                          disabled={inlinePage <= 1}
+                          data-testid={useSelectedTreeItems ? 'btn-zone-a-prev' : undefined}
+                          onClick={() => {
+                            if (useSelectedTreeItems) setPage((p) => Math.max(1, p - 1));
+                            else void loadFolderDocs(node.path, Math.max(1, inlinePage - 1));
+                          }}
+                          className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 hover:bg-[var(--hover)] disabled:opacity-40"
+                        >
+                          <ChevronLeft className="h-3 w-3" />
+                          <span>上一页</span>
+                        </button>
+                        <span
+                          data-testid={useSelectedTreeItems ? 'zone-a-page-indicator' : undefined}
+                          className="tabular-nums"
+                        >
+                          {inlinePage} / {inlineTotalPages}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={inlinePage >= inlineTotalPages}
+                          data-testid={useSelectedTreeItems ? 'btn-zone-a-next' : undefined}
+                          onClick={() => {
+                            if (useSelectedTreeItems) setPage((p) => p + 1);
+                            else void loadFolderDocs(node.path, inlinePage + 1);
+                          }}
+                          className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 hover:bg-[var(--hover)] disabled:opacity-40"
+                        >
+                          <span>下一页</span>
+                          <ChevronRight className="h-3 w-3" />
+                        </button>
+                      </div>
+                    )}
+                    {isEmptyLeaf && (
+                      <button
+                        type="button"
+                        disabled={isArchived}
+                        onClick={() => openUploadForFolder(node.path)}
+                        className="flex items-center gap-1.5 rounded-[7px] px-2 py-1.5 text-[12px] font-medium text-[var(--accent)] hover:bg-[var(--tint2)] disabled:opacity-50"
+                      >
+                        <Upload aria-hidden="true" className="h-3.5 w-3.5" />
+                        <span>上传至此目录</span>
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
           </div>
         );
       })}
     </div>
   );
 
-  const items = treeData?.items ?? [];
-  const sectionStarts = new Set(docDetail?.sections.map(section => section.start_line));
+  const isMarkdownDoc = Boolean(
+    docDetail && isMarkdownDocument(docDetail.file_format, docDetail.filename),
+  );
+  const effectiveFormat: 'markdown' | 'raw' =
+    readerFormat === 'auto' ? (isMarkdownDoc ? 'markdown' : 'raw') : readerFormat;
+  const needsMigrationAttention = Boolean(
+    task &&
+      (task.status === 'failed' ||
+        task.status === 'verify_warning' ||
+        task.status === 'migrating' ||
+        uncertain ||
+        restaging ||
+        staged ||
+        task.error_code ||
+        taskActionError),
+  );
+  const showMigrationDetails = needsMigrationAttention || migrationDetailsOpen;
+  const hasTechnicalDetails = Boolean(
+    (task?.batches && task.batches.length > 0) ||
+      task?.generate_model ||
+      task?.verify_model ||
+      docDetail?.active_version.snapshot_sha256 ||
+      docDetail?.active_version.content_sha256,
+  );
+  const activeHighlightRange = jumpRange ?? docDetail?.highlighted_range ?? null;
+
   const totalPages = treeData?.total_pages ?? 0;
+  const selectedLeafHasInlinePager = Boolean(
+    selectedFolder &&
+      totalPages > 1 &&
+      expandedFolders[selectedFolder] &&
+      (() => {
+        const findNode = (list: ZoneAFolderNode[]): ZoneAFolderNode | undefined => {
+          for (const n of list) {
+            if (n.path === selectedFolder) return n;
+            const nested = findNode(n.children ?? []);
+            if (nested) return nested;
+          }
+          return undefined;
+        };
+        const target = findNode(folders);
+        return Boolean(target && (target.children?.length ?? 0) === 0);
+      })(),
+  );
+
+  const showRootPager = shouldShowRootPager(folders, {
+    selectedFolder,
+    total: effectiveTotal,
+    totalPages,
+    rootLoadedCount: rootItems.length,
+    useMatching: isFiltering,
+    selectedLeafHasInlinePager,
+  });
 
   const toolbar = (
     <PageHeader title="业务文档" subtitle={`${project.name} · 原文、版本与迁移记录`} actions={
@@ -687,13 +1139,7 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
             type="button"
             disabled={isArchived}
             data-testid="btn-open-upload-docs"
-            onClick={() => {
-              setUploadFolderInput(selectedFolder);
-              setPickedFiles([]);
-              setUploadError(null);
-              setUploadResult(null);
-              setUploadModalOpen(true);
-            }}
+            onClick={() => openUploadForFolder(selectedFolder)}
             className="wb-btn wb-btn-primary disabled:opacity-50"
           >
             <Upload className="h-3.5 w-3.5" />
@@ -705,9 +1151,9 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
   );
   const library = (
       <div className="grid min-w-0 grid-cols-1 gap-6 min-[721px]:grid-cols-[minmax(280px,35%)_minmax(0,1fr)]">
-        {/* Left/Center Index Pane (hidden on narrow viewport when reading a doc) */}
+        {/* Left/Center Unified Folder & Document Tree (hidden on narrow viewport when reading a doc) */}
         <div
-          className={`min-w-0 space-y-4 min-[721px]:border-r min-[721px]:border-[var(--line)] min-[721px]:pr-5 ${mobileReading ? 'max-[720px]:hidden' : ''}`}
+          className={`min-w-0 space-y-3 min-[721px]:sticky min-[721px]:top-4 min-[721px]:self-start min-[721px]:border-r min-[721px]:border-[var(--line)] min-[721px]:pr-5 ${mobileReading ? 'max-[720px]:hidden' : ''}`}
           data-testid="zone-a-index-pane"
         >
           <div className="space-y-2">
@@ -722,11 +1168,11 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
                 onKeyDown={e=>{if(e.key==='Escape' && searchInput){e.preventDefault();handleSearchChange('');}}}
                 onChange={(e) => handleSearchChange(e.target.value)}
                 placeholder="搜索标题、文件名、目录或正文…"
-                className="w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] py-1.5 pl-9 pr-3 text-[13px]"
+                className="w-full rounded-[8px] border border-[var(--line)] bg-[var(--sheet)] py-1.5 pl-9 pr-3 text-[13px]"
               />
             </div>
 
-            {searchInput && <button type="button" className="text-xs underline" onClick={()=>{handleSearchChange('');searchField.current?.focus();}}>清空搜索</button>}
+            {searchInput && <button type="button" className="text-xs text-[var(--accent)] hover:underline" onClick={()=>{handleSearchChange('');searchField.current?.focus();}}>清空搜索</button>}
             <select
               aria-label="核验与迁移状态"
               data-testid="zone-a-status-filter"
@@ -735,152 +1181,105 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
                 setStatusFilter(e.target.value);
                 setPage(1);
               }}
-              className="w-full rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-3 py-2 text-[13px]"
+              className="w-full rounded-[8px] border border-[var(--line)] bg-[var(--sheet)] px-3 py-2 text-[13px]"
             >
               {STATUS_FILTERS.map((st) => <option key={st.id} value={st.id}>{st.id === 'ALL' ? '全部核验与迁移状态' : st.label}</option>)}
             </select>
           </div>
 
-          {/* Multi-level Folder Tree */}
-          <div data-testid="zone-a-folder-tree">
-            <div className="mb-2 flex items-center justify-between px-1 text-[12px] text-[var(--muted)]">
-              <span>文档 · {treeData?.total ?? treeData?.status_counts.all ?? '…'}</span>
-              {treeData && treeData.folders.length > 0 && (
-                <button
-                  type="button"
-                  className="hover:text-[var(--accent)]"
-                  onClick={() => setExpandedFolders(collectFolderPaths(treeData.folders, false))}
-                >展开全部</button>
+          {selectedDocIds.length > 0 && (
+            <div
+              data-testid="zone-a-selected-bar"
+              className="flex items-center justify-between rounded-lg bg-[var(--tint2)] px-3 py-1.5 text-[12px]"
+            >
+              <span>已勾选 {selectedDocIds.length} 篇文档</span>
+              <button
+                type="button"
+                onClick={() => setDocumentPaths({})}
+                className="text-[var(--accent)] hover:underline"
+              >
+                清空勾选
+              </button>
+            </div>
+          )}
+
+          {/* Unified Multi-level Folder & Document Tree */}
+          <div data-testid="zone-a-folder-tree" className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2 px-1 pt-1 text-[12px] text-[var(--muted)]">
+              <span>文档 · {treeData ? effectiveTotal : '…'}</span>
+              <div className="flex items-center gap-3">
+                {selectedFolder && (
+                  <button
+                    type="button"
+                    data-testid="select-folder-root"
+                    className="text-[var(--accent)] hover:underline"
+                    onClick={() => {
+                      setSelectedFolder('');
+                      setPage(1);
+                    }}
+                  >
+                    全部目录
+                  </button>
+                )}
+                {folders.length > 0 && (
+                  <button
+                    type="button"
+                    className="font-medium text-[var(--accent)] hover:underline"
+                    onClick={() =>
+                      setExpandedFolders(
+                        allFoldersExpanded ? {} : collectAllFolderPaths(folders, false),
+                      )
+                    }
+                  >
+                    {allFoldersExpanded ? '收起全部' : '展开全部'}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {selectedFolder && (
+              <div className="flex items-center justify-between gap-2 rounded-lg bg-[var(--tint2)] px-2.5 py-1 text-[11px] text-[var(--sub)]">
+                <span className="min-w-0 truncate" title={selectedFolder}>
+                  当前目录：{selectedFolder}
+                </span>
+              </div>
+            )}
+
+            <div
+              ref={listContainerRef}
+              data-testid="zone-a-doc-list-scroll"
+              className="max-h-[calc(100dvh-265px)] min-h-[220px] space-y-0.5 overflow-y-auto pr-1"
+            >
+              {treeLoading && !treeData ? (
+                <RequestStateView state={{ kind: 'loading', label: '正在加载 A 区文档目录…' }} />
+              ) : treeError ? (
+                <RequestStateView
+                  state={{
+                    kind: treeError.isForbidden ? 'forbidden' : 'error',
+                    code: treeError.code,
+                    message: treeError.message,
+                    requestId: treeError.requestId,
+                    onRetry: () => void loadTree(),
+                  }}
+                />
+              ) : (
+                <>
+                  {folders.length > 0 && renderFolderTree(folders)}
+                  {rootItems.length > 0 && (
+                    <div className="space-y-0.5">
+                      {rootItems.map((item) => renderDocRow(item, Boolean(item.folder_path)))}
+                    </div>
+                  )}
+                  {items.length === 0 && (isFiltering || folders.length === 0) && (
+                    <p className="px-2 py-6 text-center text-[13px] text-[var(--muted)]">
+                      {isFiltering ? '未找到匹配项，请调整关键词或状态筛选' : '暂无文档，点击右上角「上传文档」开始导入'}
+                    </p>
+                  )}
+                </>
               )}
             </div>
-            <button
-              type="button"
-              data-testid="select-folder-root"
-              onClick={() => {
-                setSelectedFolder('');
-                setPage(1);
-              }}
-              className={`mb-1 flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-[13px] ${
-                selectedFolder === ''
-                  ? 'bg-[var(--tint)] font-semibold text-[var(--accent)]'
-                  : 'hover:bg-[var(--hover)]'
-              }`}
-            >
-              <span>全部目录</span>
-              <span className="font-mono text-[11px] text-[var(--muted)]">
-                {treeData?.status_counts.all ?? 0}
-              </span>
-            </button>
 
-            {treeData && renderFolderTree(treeData.folders)}
-          </div>
-
-          {/* Paginated Document List */}
-          <div
-            ref={listContainerRef}
-            data-testid="zone-a-doc-list-scroll"
-            className="max-h-[55vh] space-y-2 overflow-y-auto"
-          >
-            {selectedDocIds.length > 0 && (
-              <div
-                data-testid="zone-a-selected-bar"
-                className="flex items-center justify-between rounded-xl bg-[var(--tint2)] px-3 py-1.5 text-[12px]"
-              >
-                <span>已勾选 {selectedDocIds.length} 篇文档</span>
-                <button
-                  type="button"
-                  onClick={() => setDocumentPaths({})}
-                  className="underline hover:text-[var(--accent)]"
-                >
-                  清空勾选
-                </button>
-              </div>
-            )}
-
-            {treeLoading && !treeData ? (
-              <RequestStateView state={{ kind: 'loading', label: '正在加载 A 区文档目录…' }} />
-            ) : treeError ? (
-              <RequestStateView
-                state={{
-                  kind: treeError.isForbidden ? 'forbidden' : 'error',
-                  code: treeError.code,
-                  message: treeError.message,
-                  requestId: treeError.requestId,
-                  onRetry: () => void loadTree(),
-                }}
-              />
-            ) : items.length === 0 ? (
-              <p className="px-2 py-3 text-[13px] text-[var(--muted)]">暂无匹配文档</p>
-            ) : (
-              <div className="divide-y divide-[var(--line)]">
-                {items.map((item) => {
-                  const path = item.folder_path ? `${item.folder_path}/${item.filename}` : item.filename;
-                  const checked = selectedDocIds.includes(item.doc_id);
-                  const isActive = activeDocId === item.doc_id;
-                  return (
-                    <div
-                      key={item.doc_id}
-                      data-testid={`doc-row-${item.doc_id}`}
-                      className={`flex items-start gap-2.5 px-2 py-2.5 transition-colors ${
-                        isActive ? 'rounded-xl bg-[var(--tint)]' : ''
-                      }`}
-                    >
-                      <input
-                        type="checkbox"
-                        aria-label={`勾选 ${path}`}
-                        disabled={item.is_deprecated && !checked}
-                        data-testid={`checkbox-doc-${item.doc_id}`}
-                        checked={checked}
-                        onChange={() =>
-                          setDocumentPaths(prev => {
-                            const next = {...prev};
-                            if (checked) delete next[item.doc_id];
-                            else next[item.doc_id] = path;
-                            return next;
-                          })
-                        }
-                        className="mt-1"
-                      />
-                      <button
-                        type="button"
-                        data-testid={`open-doc-${item.doc_id}`}
-                        onClick={event => {opener.current=event.currentTarget;handleOpenDocument(item.doc_id);}}
-                        className="min-w-0 flex-1 text-left"
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="text-[13px] font-semibold text-[var(--ink)]">
-                            {path}
-                          </span>
-                          <div className="flex shrink-0 items-center gap-1">
-                            {item.is_deprecated && (
-                              <span
-                                data-testid={`badge-deprecated-${item.doc_id}`}
-                                className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-200"
-                              >
-                                已废弃，不能选作迁移目标
-                              </span>
-                            )}
-                            <span
-                              data-testid={`badge-status-${item.doc_id}`}
-                              className="rounded bg-[var(--rail)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--muted)]"
-                            >
-                              <StatusBadge tone={item.migration_status === 'synced' ? 'green' : item.migration_status === 'failed' ? 'danger' : 'neutral'}>
-                                v{item.latest_version_number} · {statusLabel(item.migration_status)}
-                              </StatusBadge>
-                            </span>
-                          </div>
-                        </div>
-                        <div className="mt-0.5 truncate font-mono text-[11px] text-[var(--muted)]">
-                          {item.is_frozen ? '已冻结' : '未冻结'} · {item.file_format}
-                        </div>
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-
-            {totalPages > 1 && (
+            {showRootPager && (
               <div className="flex items-center justify-between border-t border-[var(--line)] pt-2 text-[12px]">
                 <button
                   type="button"
@@ -954,218 +1353,283 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
               />
             ) : docDetail ? (
               <div className="space-y-4">
-                <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[var(--line)] pb-3">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <FileText className="h-4 w-4 shrink-0 text-[var(--accent)]" />
-                      <h3 className="text-[21px] font-semibold">{docDetail.title}</h3>
+                {/* Clean Document Header */}
+                <div className="space-y-2 border-b border-[var(--line)] pb-3.5">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <h3 className="text-[22px] font-semibold tracking-tight text-[var(--ink)]">
+                        {docDetail.title}
+                      </h3>
+                      <p className="mt-1 break-all text-[12.5px] text-[var(--muted)]">
+                        {docDetail.folder_path || '根目录'} / {docDetail.filename}
+                      </p>
                     </div>
-                    <p className="mt-1 break-all font-mono text-[12px] text-[var(--muted)]">
-                      {docDetail.folder_path || '根目录'} / {docDetail.filename} · 摘要{' '}
-                      {docDetail.active_version.content_sha256.slice(0, 12)} · {docDetail.active_version.parser_version}
-                    </p>
-                  </div>
 
-                  <div className="flex min-w-0 flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={isArchived || taskActionPending}
-                      data-testid="btn-toggle-deprecated"
-                      onClick={() => void handleToggleFlag('is_deprecated')}
-                      className={`rounded-[9px] border px-2.5 py-1 text-[11px] font-medium ${
-                        docDetail.is_deprecated
-                          ? 'border-amber-500/40 bg-amber-500/15 text-amber-900 dark:text-amber-200'
-                          : 'border-[var(--line)] bg-[var(--paper)] text-[var(--muted)]'
-                      }`}
-                    >
-                      {docDetail.is_deprecated ? '已废弃（取消）' : '标记废弃'}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={isArchived || taskActionPending}
-                      data-testid="btn-toggle-frozen"
-                      onClick={() => void handleToggleFlag('is_frozen')}
-                      className={`rounded-[9px] border px-2.5 py-1 text-[11px] font-medium ${
-                        docDetail.is_frozen
-                          ? 'border-sky-500/40 bg-sky-500/15 text-sky-900 dark:text-sky-200'
-                          : 'border-[var(--line)] bg-[var(--paper)] text-[var(--muted)]'
-                      }`}
-                    >
-                      {docDetail.is_frozen ? '已冻结（解冻）' : '冻结版本'}
-                    </button>
-                    <label htmlFor="select-doc-version" className="text-[12px] text-[var(--muted)]">
-                      版本
-                    </label>
-                    <select
-                      id="select-doc-version"
-                      data-testid="select-doc-version"
-                      value={docDetail.active_version.version_id}
-                      onChange={(e) => {
-                        setSelectedVersionId(e.target.value);
-                        setSelectedSectionId(null);
-                        setJumpRange(null);
-                      }}
-                      className="rounded-[9px] border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1 font-mono text-[12px]"
-                    >
-                      {docDetail.versions.map((ver) => (
-                        <option key={ver.version_id} value={ver.version_id}>
-                          v{ver.version_number} ({ver.version_id})
-                        </option>
-                      ))}
-                    </select>
+                    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={isArchived || taskActionPending}
+                        data-testid="btn-toggle-deprecated"
+                        onClick={() => void handleToggleFlag('is_deprecated')}
+                        className={`rounded-[8px] border px-2.5 py-1 text-[12px] font-medium transition-colors ${
+                          docDetail.is_deprecated
+                            ? 'border-amber-500/40 bg-[var(--warm)] text-[var(--warning)]'
+                            : 'border-[var(--line)] bg-[var(--sheet)] text-[var(--sub)] hover:bg-[var(--tint2)] hover:text-[var(--accent)]'
+                        }`}
+                      >
+                        {docDetail.is_deprecated ? '已废弃（取消）' : '标记废弃'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isArchived || taskActionPending}
+                        data-testid="btn-toggle-frozen"
+                        onClick={() => void handleToggleFlag('is_frozen')}
+                        className={`rounded-[8px] border px-2.5 py-1 text-[12px] font-medium transition-colors ${
+                          docDetail.is_frozen
+                            ? 'border-[var(--accent)]/40 bg-[var(--tint)] text-[var(--accent)]'
+                            : 'border-[var(--line)] bg-[var(--sheet)] text-[var(--sub)] hover:bg-[var(--tint2)] hover:text-[var(--accent)]'
+                        }`}
+                      >
+                        {docDetail.is_frozen ? '已冻结（解冻）' : '冻结版本'}
+                      </button>
+                      <label htmlFor="select-doc-version" className="sr-only">
+                        版本
+                      </label>
+                      <select
+                        id="select-doc-version"
+                        aria-label="版本"
+                        data-testid="select-doc-version"
+                        value={docDetail.active_version.version_id}
+                        onChange={(e) => {
+                          setSelectedVersionId(e.target.value);
+                          setSelectedSectionId(null);
+                          setJumpRange(null);
+                        }}
+                        className="rounded-[8px] border border-[var(--line)] bg-[var(--sheet)] px-2.5 py-1 text-[12px] text-[var(--ink)]"
+                      >
+                        {docDetail.versions.map((ver) => (
+                          <option key={ver.version_id} value={ver.version_id}>
+                            版本 v{ver.version_number} ({ver.version_id})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
                   </div>
                 </div>
 
-                {/* Migration Task Bar & Independent Flags Status */}
+                {/* Compact Migration & Audit Status Strip (details collapsed during calm reading) */}
                 <div
                   data-testid="zone-a-migration-tasks"
-                  className="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3 text-[12px]"
+                  className="space-y-2.5 rounded-[10px] bg-[var(--tint2)] px-3.5 py-2.5 text-[12px]"
                 >
-                  <h3 className="font-semibold">单篇核验 · 仅处理此版本</h3>
-                  <ModelPolicy/>
-                  <ModelRecord generate={task?.generate_model} verify={task?.verify_model}/>
-                  {migrationAllowed && <p>如需补读其他文档，请勾选此篇后打开「迁移任务」进行跨篇合成。</p>}
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex min-w-0 flex-wrap items-center gap-2 break-all font-mono text-[11px]">
+                    <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 text-[12px]">
                       <span data-testid="doc-detail-migration-status">
-                        <StatusBadge tone="neutral">状态：{migrationLabel ?? statusLabel(docDetail.active_version.migration_status)}</StatusBadge>
+                        <StatusBadge tone={statusTone(docDetail.active_version.migration_status)}>
+                          {migrationLabel ?? statusLabel(docDetail.active_version.migration_status)}
+                        </StatusBadge>
                       </span>
                       {docDetail.is_deprecated && (
-                        <span
-                          data-testid="doc-detail-deprecated-badge"
-                          className="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-900 dark:text-amber-200"
-                        >
-                          已废弃
+                        <span data-testid="doc-detail-deprecated-badge">
+                          <StatusBadge tone="amber">已废弃</StatusBadge>
                         </span>
                       )}
-                      <span>
-                        最近同步：{docDetail.published_version_id ?? '尚未同步'}
+                      <span className="break-all text-[11.5px] text-[var(--muted)]">
+                        最近同步：{docDetail.published_version_id ?? '尚未同步'} · 当前生效：
+                        {docDetail.effective_version_id ?? '暂无发布信息'}
                       </span>
-                      <span>
-                        当前生效：{docDetail.effective_version_id ?? '暂无发布信息'}
-                      </span>
-                      {docDetail.latest_task?.stale_ignored && <span>已忽略过期结果</span>}
-                      {docDetail.latest_task?.failure_stage==='platform_sk' && <span>平台凭据或网关不可用，请联系平台管理员。</span>}
-                      {uncertain && <span>存在未确认的模型调用，重试前请先核对。</span>}
+                      {docDetail.latest_task?.stale_ignored && (
+                        <span className="text-[11.5px] text-[var(--warning)]">已忽略过期结果</span>
+                      )}
+                      {docDetail.latest_task?.failure_stage === 'platform_sk' && (
+                        <span className="text-[11.5px] text-[var(--danger)]">
+                          平台凭据或网关不可用，请联系平台管理员。
+                        </span>
+                      )}
+                      {uncertain && (
+                        <span className="text-[11.5px] text-[var(--warning)]">
+                          存在未确认的模型调用，重试前请先核对。
+                        </span>
+                      )}
                     </div>
 
-                    {docDetail.latest_task && (
-                      <div className="flex items-center gap-1.5">
-                        {docDetail.latest_task.status === 'pending' && (
-                          <button
-                            type="button"
-                            disabled={isArchived || taskActionPending}
-                            data-testid="btn-run-migration"
-                            onClick={() => void handleMigration('run')}
-                            className="rounded-lg bg-[var(--primary)] px-2.5 py-1 text-[11px] font-medium text-white disabled:opacity-50"
-                          >
-                            执行单篇核验
-                          </button>
-                        )}
-                        {(docDetail.latest_task.status === 'failed' ||
-                          docDetail.latest_task.status === 'verify_warning' || uncertain) && (
+                    <div className="flex shrink-0 flex-wrap items-center gap-2">
+                      {docDetail.latest_task?.status === 'pending' && (
+                        <button
+                          type="button"
+                          disabled={isArchived || taskActionPending}
+                          data-testid="btn-run-migration"
+                          onClick={() => void handleMigration('run')}
+                          className="rounded-[7px] bg-[var(--primary)] px-2.5 py-1 text-[12px] font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-50"
+                        >
+                          执行单篇核验
+                        </button>
+                      )}
+                      {docDetail.latest_task &&
+                        (docDetail.latest_task.status === 'failed' ||
+                          docDetail.latest_task.status === 'verify_warning' ||
+                          uncertain) && (
                           <button
                             type="button"
                             disabled={isArchived || taskActionPending}
                             data-testid="btn-retry-migration"
                             onClick={() => void handleRetryMigration()}
-                            className="rounded-lg border border-[var(--line)] bg-[var(--sheet)] px-2.5 py-1 text-[11px] font-medium hover:bg-[var(--hover)] disabled:opacity-50"
+                            className="rounded-[7px] border border-[var(--line)] bg-[var(--sheet)] px-2.5 py-1 text-[12px] font-medium text-[var(--ink)] hover:bg-[var(--hover)] disabled:opacity-50"
                           >
-                            {uncertain ? '核对后重试' : task?.status === 'verify_warning' ? '重新提取并核验（将调用模型）' : '重试迁移'} (v{docDetail.active_version.version_number})
+                            {uncertain
+                              ? '核对后重试'
+                              : task?.status === 'verify_warning'
+                                ? '重新提取并核验（将调用模型）'
+                                : '重试迁移'}{' '}
+                            (v{docDetail.active_version.version_number})
                           </button>
                         )}
-                      </div>
-                    )}
+                      {hasTechnicalDetails && !needsMigrationAttention && (
+                        <button
+                          type="button"
+                          data-testid="btn-toggle-migration-details"
+                          aria-expanded={showMigrationDetails}
+                          onClick={() => setMigrationDetailsOpen((open) => !open)}
+                          className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11.5px] text-[var(--sub)] hover:bg-[var(--hover)] hover:text-[var(--ink)]"
+                        >
+                          <span>核验详情</span>
+                          {showMigrationDetails ? (
+                            <ChevronDown className="h-3.5 w-3.5" />
+                          ) : (
+                            <ChevronRight className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                      )}
+                    </div>
                   </div>
 
-                  {task?.batches && task.batches.length > 0 && (
-                    <DocumentBatchProgress
-                      batches={task.batches}
-                      onJump={(range) => handleJumpToLines(range.start_line, range.end_line, range)}
-                    />
-                  )}
                   {(restaging || staged) && (
-                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--tint)] p-2">
-                      <span>
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--tint)] px-3 py-2">
+                      <span className="text-[var(--ink)]">
                         {restaging
                           ? '将复用生成结果，重新独立核验后再生成导入清单。'
                           : '候选已暂存。独立导入完成后，核对清单以确认同步。'}
                       </span>
                       <button
                         type="button"
-                        disabled={isArchived || taskActionPending || docDetail.is_deprecated || (staged && !manifest)}
+                        disabled={
+                          isArchived ||
+                          taskActionPending ||
+                          docDetail.is_deprecated ||
+                          (staged && !manifest)
+                        }
                         onClick={() => void handleMigration(restaging ? 'run' : 'confirm')}
-                        className="rounded-lg bg-[var(--primary)] px-3 py-1.5 font-medium text-white disabled:opacity-50"
+                        className="rounded-[7px] bg-[var(--primary)] px-3 py-1 font-medium text-white hover:bg-[var(--primary-hover)] disabled:opacity-50"
                       >
                         {restaging ? '重新核验并暂存' : '核对导入清单'}
                       </button>
                     </div>
                   )}
-                  {docDetail.active_version.snapshot_sha256 && (
-                    <p className="break-all font-mono text-[11px] text-[var(--muted)]">
-                      快照 SHA-256 · {docDetail.active_version.snapshot_sha256}
-                    </p>
+
+                  {showMigrationDetails && (
+                    <div
+                      data-testid="zone-a-migration-details"
+                      className="space-y-2 border-t border-[var(--line)] pt-2.5 text-[12px]"
+                    >
+                      {task?.batches && task.batches.length > 0 && (
+                        <DocumentBatchProgress
+                          batches={task.batches}
+                          onJump={(range) => handleJumpToLines(range.start_line, range.end_line, range)}
+                        />
+                      )}
+                      {(task?.generate_model || task?.verify_model) && (
+                        <ModelRecord generate={task?.generate_model} verify={task?.verify_model} />
+                      )}
+                      <p className="break-all font-mono text-[11px] text-[var(--muted)]">
+                        摘要 {docDetail.active_version.content_sha256.slice(0, 12)}
+                        {docDetail.active_version.parser_version
+                          ? ` · ${docDetail.active_version.parser_version}`
+                          : ''}
+                        {docDetail.active_version.snapshot_sha256
+                          ? ` · 快照 SHA-256 ${docDetail.active_version.snapshot_sha256}`
+                          : ''}
+                      </p>
+                    </div>
                   )}
+
                   {taskActionError && (
                     <div
                       data-testid="zone-a-task-error"
                       role="alert"
-                      className="rounded-lg border border-red-500/30 bg-red-500/10 px-2.5 py-1.5 text-[11px] text-red-900 dark:text-red-200"
+                      className="rounded-lg border border-red-500/30 bg-red-500/10 px-2.5 py-1.5 text-[11.5px] text-[var(--danger)]"
                     >
                       {taskActionError}
                     </div>
                   )}
 
                   {docDetail.latest_task?.error_code && (
-                    <div className="text-[11px] text-red-700 dark:text-red-300">
+                    <div className="text-[11.5px] text-[var(--danger)]">
                       最近失败 · {migrationIssue(docDetail.latest_task.error_code) || '请核对分片与原文后重试。'}
                     </div>
                   )}
                 </div>
 
-                {/* Reader Mode Tabs: Original / Structured Candidates / Diffs & Warnings */}
-                <div className="flex flex-wrap gap-1.5 text-[12px]">
-                  <button
-                    type="button"
-                    data-testid="tab-doc-original"
-                    onClick={() => setReaderTab('original')}
-                    className={`rounded-lg border px-3 py-1 ${
-                      readerTab === 'original'
-                        ? 'border-[var(--accent)] bg-[var(--tint)] font-semibold text-[var(--accent)]'
-                        : 'border-[var(--line)] bg-[var(--paper)] text-[var(--muted)]'
-                    }`}
-                  >
-                    版本化原文 ({docDetail.lines.length} 行)
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="tab-doc-candidates"
-                    onClick={() => setReaderTab('candidates')}
-                    className={`rounded-lg border px-3 py-1 ${
-                      readerTab === 'candidates'
-                        ? 'border-[var(--accent)] bg-[var(--tint)] font-semibold text-[var(--accent)]'
-                        : 'border-[var(--line)] bg-[var(--paper)] text-[var(--muted)]'
-                    }`}
-                  >
-                    结构化候选与提及 ({(docDetail.mentions ?? []).length})
-                    {!!docDetail.business_questions?.length && (
-                      <span className="ml-2 font-medium text-amber-800 dark:text-amber-200">
-                        业务问题 {docDetail.business_questions.length}
-                      </span>
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="tab-doc-diffs"
-                    onClick={() => setReaderTab('diffs')}
-                    className={`rounded-lg border px-3 py-1 ${
-                      readerTab === 'diffs'
-                        ? 'border-[var(--accent)] bg-[var(--tint)] font-semibold text-[var(--accent)]'
-                        : 'border-[var(--line)] bg-[var(--paper)] text-[var(--muted)]'
-                    }`}
-                  >
-                    迁移对照 · 校验差异与警告 ({(docDetail.verification_diffs ?? []).length})
-                  </button>
+                {/* Segmented Reader Tabs + Markdown / Raw Source Switch */}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="wb-segment text-[13px]" role="group" aria-label="文档视图">
+                    <button
+                      type="button"
+                      data-testid="tab-doc-original"
+                      aria-pressed={readerTab === 'original'}
+                      onClick={() => setReaderTab('original')}
+                      className="wb-segment-btn"
+                    >
+                      正文
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="tab-doc-candidates"
+                      aria-pressed={readerTab === 'candidates'}
+                      onClick={() => setReaderTab('candidates')}
+                      className="wb-segment-btn inline-flex items-center gap-1.5"
+                    >
+                      <span>候选与提及 ({(docDetail.mentions ?? []).length})</span>
+                      {!!docDetail.business_questions?.length && (
+                        <span className="text-[11px] font-medium text-[var(--warning)]">
+                          业务问题 {docDetail.business_questions.length}
+                        </span>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="tab-doc-diffs"
+                      aria-pressed={readerTab === 'diffs'}
+                      onClick={() => setReaderTab('diffs')}
+                      className="wb-segment-btn"
+                    >
+                      校验差异 ({(docDetail.verification_diffs ?? []).length})
+                    </button>
+                  </div>
+
+                  {readerTab === 'original' && isMarkdownDoc && (
+                    <div className="wb-segment text-[12px]" role="group" aria-label="正文渲染模式">
+                      <button
+                        type="button"
+                        data-testid="btn-view-markdown"
+                        aria-pressed={effectiveFormat === 'markdown'}
+                        onClick={() => setReaderFormat('markdown')}
+                        className="wb-segment-btn inline-flex items-center gap-1"
+                      >
+                        <Eye aria-hidden="true" className="h-3.5 w-3.5" />
+                        <span>Markdown</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="btn-view-raw"
+                        aria-pressed={effectiveFormat === 'raw'}
+                        onClick={() => setReaderFormat('raw')}
+                        className="wb-segment-btn inline-flex items-center gap-1"
+                      >
+                        <Code2 aria-hidden="true" className="h-3.5 w-3.5" />
+                        <span>原文</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
 
                 {readerTab === 'candidates' && (
@@ -1321,70 +1785,89 @@ function ProjectDocuments({ project, onUnauthorized, canMigrate, platformAdmin, 
                   </div>
                 )}
 
-                {/* Section Navigation */}
+                {/* Slim Single-Row Section Outline */}
                 {readerTab === 'original' && docDetail.sections.length > 0 && (
-                  <div
+                  <nav
+                    aria-label="文档章节目录"
                     data-testid="doc-section-toc"
-                    className="flex flex-wrap gap-1.5 rounded-xl bg-[var(--rail)] p-2.5"
+                    className="flex items-center gap-1 overflow-x-auto border-b border-[var(--line)] pb-2 text-[12px]"
                   >
+                    <ListTree
+                      aria-hidden="true"
+                      className="mr-1 h-3.5 w-3.5 shrink-0 text-[var(--muted)]"
+                    />
                     {docDetail.sections.map((sec) => {
                       const activeSec = selectedSectionId === sec.section_id;
+                      const label = `${sec.title}${sec.occurrence > 1 ? ` (#${sec.occurrence})` : ''}`;
                       return (
                         <button
                           key={sec.section_id}
                           type="button"
                           data-testid={`btn-section-${sec.section_id}`}
+                          title={`${label} · L${sec.start_line}`}
                           onClick={() => {
                             setJumpRange(null);
                             setSelectedVersionId(docDetail.active_version.version_id);
                             setSelectedSectionId(sec.section_id);
                           }}
-                          className={`rounded-lg px-2.5 py-1 text-[12px] transition-colors ${
+                          className={`max-w-[180px] shrink-0 truncate rounded-md px-2 py-1 transition-colors ${
                             activeSec
-                              ? 'bg-[var(--primary)] font-medium text-white'
-                              : 'bg-[var(--paper)] text-[var(--ink)] hover:bg-[var(--hover)]'
+                              ? 'bg-[var(--tint)] font-medium text-[var(--accent)]'
+                              : 'text-[var(--sub)] hover:bg-[var(--tint2)] hover:text-[var(--accent)]'
                           }`}
                         >
-                          {sec.title}
-                          {sec.occurrence > 1 ? ` (#${sec.occurrence})` : ''} · L{sec.start_line}
+                          {label}
                         </button>
                       );
                     })}
-                  </div>
+                  </nav>
                 )}
 
-                {/* Normalized Numbered Lines */}
-                {readerTab === 'original' && (
-                  <article className="max-h-[65vh] max-w-[800px] overflow-y-auto text-[15px] leading-[1.85]">
-                    {docDetail.lines.map((ln) => {
-                      const activeRange = jumpRange ?? docDetail.highlighted_range;
-                      const hl =
-                        activeRange &&
-                        ln.line_no >= activeRange.start_line &&
-                        ln.line_no <= activeRange.end_line;
-                      return (
-                        <div
-                          key={ln.line_no}
-                          ref={ln.line_no === activeRange?.start_line ? firstHighlightedLine : null}
-                          data-testid={`doc-line-${ln.line_no}`}
-                          data-highlighted={hl ? 'true' : 'false'}
-                          className={`flex items-start gap-3 rounded-lg px-2 py-1.5 ${
-                            hl ? 'bg-[var(--tint)]' : ''
-                          }`}
-                        >
-                        <span className="w-14 shrink-0 pt-1 font-mono text-[11px] text-[var(--muted)]">
-                          L{ln.line_no}
-                          {ln.page_number ? ` · P${ln.page_number}` : ''}
-                          {ln.paragraph_index ? ` · ¶${ln.paragraph_index}` : ''}
-                        </span>
-                        <span className={`min-w-0 flex-1 whitespace-pre-wrap break-words ${sectionStarts.has(ln.line_no) ? 'text-[17px] font-semibold' : ''}`}>
-                          <SourceLine text={ln.text} range={hl ? jumpRange : null} />
-                        </span>
-                      </div>
-                    );
-                  })}
-                  </article>
-                )}
+                {/* Document Body: Rendered Markdown (Default for .md) or Numbered Raw Source */}
+                {readerTab === 'original' &&
+                  (effectiveFormat === 'markdown' ? (
+                    <ZoneAMarkdownView
+                      lines={docDetail.lines}
+                      activeRange={activeHighlightRange}
+                      firstHighlightedRef={firstHighlightedLine}
+                    />
+                  ) : (
+                    <article
+                      data-testid="zone-a-raw-article"
+                      className="min-w-0 max-w-[820px] overflow-x-auto rounded-[10px] border border-[var(--line)] bg-[var(--sheet)] py-2 font-mono text-[13px] leading-[1.75]"
+                    >
+                      {docDetail.lines.map((ln) => {
+                        const hl =
+                          activeHighlightRange &&
+                          ln.line_no >= activeHighlightRange.start_line &&
+                          ln.line_no <= activeHighlightRange.end_line;
+                        return (
+                          <div
+                            key={ln.line_no}
+                            ref={
+                              ln.line_no === activeHighlightRange?.start_line
+                                ? firstHighlightedLine
+                                : null
+                            }
+                            data-testid={`doc-line-${ln.line_no}`}
+                            data-highlighted={hl ? 'true' : 'false'}
+                            className={`flex items-start gap-3 px-3 py-0.5 ${
+                              hl ? 'bg-[var(--tint)]' : ''
+                            }`}
+                          >
+                            <span className="w-12 shrink-0 select-none text-right text-[11px] text-[var(--muted)]">
+                              L{ln.line_no}
+                              {ln.page_number ? `·P${ln.page_number}` : ''}
+                              {ln.paragraph_index ? `·¶${ln.paragraph_index}` : ''}
+                            </span>
+                            <span className="min-w-0 flex-1 whitespace-pre-wrap break-words text-[var(--ink)]">
+                              <SourceLine text={ln.text} range={hl ? jumpRange : null} />
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </article>
+                  ))}
               </div>
             ) : null}
           </div>
