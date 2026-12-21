@@ -172,22 +172,29 @@ function ProjectSemantics({ storageDetail, project, initialSubView, onUnauthoriz
       pane.focus();
     }
   }, [tab, detail, ledger, loading, error, restore, entry, view.path, history.implicit]);
+  const backLabel =
+    previous?.tab === 'scenarios'
+      ? '返回场景'
+      : previous?.entry
+        ? '返回上一级'
+        : previous?.path || (!previous && entry && !ledger)
+          ? '返回文件内容'
+          : previous?.repository
+            ? '返回搜索结果'
+            : '返回文件列表';
+  const mobileOnlyBack = backLabel === '返回文件列表';
   const backButton = (
     <button
-      className={action + ' inline-flex items-center gap-1'}
+      type="button"
+      className={
+        'inline-flex items-center gap-1.5 text-[13px] font-medium text-[var(--accent)] hover:underline ' +
+        (mobileOnlyBack ? 'min-[721px]:hidden' : '')
+      }
       data-testid="btn-zone-c-mobile-back"
       onClick={goBack}
     >
-      <ArrowLeft size={16} />
-      {previous?.tab === 'scenarios'
-        ? '返回场景'
-        : previous?.entry
-          ? '返回上一级'
-          : previous?.path || (!previous && entry && !ledger)
-            ? '返回文件内容'
-            : previous?.repository
-              ? '返回搜索结果'
-              : '返回文件列表'}
+      <ArrowLeft size={15} />
+      <span>{backLabel}</span>
     </button>
   );
   const openLedger = (ref = '') =>
@@ -258,22 +265,28 @@ function ProjectSemantics({ storageDetail, project, initialSubView, onUnauthoriz
             }}
           >
             <button
-              className={action}
+              type="button"
+              className="wb-icon-btn h-[35px] w-[35px] border border-[var(--line)] bg-[var(--sheet)]"
               aria-label="更多操作"
               aria-expanded={more}
               onClick={() => setMore(!more)}
             >
-              <Ellipsis size={18} />
+              <Ellipsis size={17} />
             </button>
             {more && (
-              <div className="absolute right-0 z-10 mt-2 grid w-64 max-w-[85vw] gap-2 rounded-xl border border-[var(--line)] bg-[var(--sheet)] p-2 shadow-md">
-                <button className={action} onClick={() => switchTab('scenarios')}>
+              <div className="wb-session-popup absolute right-0 z-10 mt-2 grid w-64 max-w-[85vw] gap-1 rounded-[12px] border border-[var(--line)] bg-[var(--sheet)] p-1.5">
+                <button
+                  type="button"
+                  className="flex w-full items-center gap-2 rounded-[7px] px-3 py-2 text-left text-[13px] text-[var(--ink)] hover:bg-[var(--tint2)] hover:text-[var(--accent)]"
+                  onClick={() => switchTab('scenarios')}
+                >
                   按场景浏览
                 </button>
                 {!knowledgeOnly && (
                   <>
                     <button
-                      className={action}
+                      type="button"
+                      className="flex w-full items-center gap-2 rounded-[7px] px-3 py-2 text-left text-[13px] text-[var(--ink)] hover:bg-[var(--tint2)] hover:text-[var(--accent)] disabled:opacity-50"
                       disabled={archived}
                       onClick={() => {
                         setPublished(!published);
@@ -282,14 +295,20 @@ function ProjectSemantics({ storageDetail, project, initialSubView, onUnauthoriz
                     >
                       核对发布
                     </button>
-                    <ZoneCOssieExport
-                      projectId={projectId}
-                      disabled={archived}
-                      onUnauthorized={onUnauthorized}
-                    />
+                    <div className="border-t border-[var(--line)] pt-1">
+                      <ZoneCOssieExport
+                        projectId={projectId}
+                        disabled={archived}
+                        onUnauthorized={onUnauthorized}
+                      />
+                    </div>
                   </>
                 )}
-                {storageDetail}
+                {storageDetail && (
+                  <div className="border-t border-[var(--line)] px-2 pt-1.5 text-[12px] text-[var(--muted)]">
+                    {storageDetail}
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -301,7 +320,7 @@ function ProjectSemantics({ storageDetail, project, initialSubView, onUnauthoriz
       <div
         role="tablist"
         aria-label="语义资产"
-        className="flex gap-4 overflow-x-auto border-b border-[var(--line)]"
+        className="flex gap-6 overflow-x-auto border-b border-[var(--line)] max-[720px]:justify-between max-[720px]:gap-1"
       >
         {tabs.map((t) => (
           <button
@@ -323,11 +342,11 @@ function ProjectSemantics({ storageDetail, project, initialSubView, onUnauthoriz
               switchTab(target);
             }}
             className={
-              'inline-flex shrink-0 items-center gap-1 border-b-2 border-transparent px-1 py-3 text-[var(--muted)] aria-selected:border-[var(--accent)] aria-selected:font-semibold aria-selected:text-[var(--accent)] ' +
-              (t === 'contract' ? 'ml-auto' : '')
+              'inline-flex shrink-0 items-center gap-1.5 border-b-2 border-transparent px-0.5 py-2.5 text-[14px] text-[var(--sub)] transition-colors hover:text-[var(--accent)] aria-selected:border-[var(--accent)] aria-selected:font-semibold aria-selected:text-[var(--accent)] max-[720px]:text-[13px] ' +
+              (t === 'contract' ? 'min-[721px]:ml-auto' : '')
             }
           >
-            {t === 'contract' && <BookOpen size={16} />}
+            {t === 'contract' && <BookOpen size={15} className="max-[720px]:hidden" />}
             {labels[t]}
           </button>
         ))}
@@ -391,16 +410,25 @@ function ProjectSemantics({ storageDetail, project, initialSubView, onUnauthoriz
           <>
             {!detail && previous && backButton}
             {tab === 'mappings' && !denied && (
-              <button className={action} onClick={() => openLedger()}>
-                映射台账 · 绑定、关联证明与影响反查
-              </button>
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] bg-[var(--tint2)] px-3.5 py-2 text-[12.5px]">
+                <span className="text-[var(--sub)]">需要核对绑定状态、关联唯一性证明或反查物理变更影响？</span>
+                <button
+                  type="button"
+                  className="inline-flex items-center gap-1 font-medium text-[var(--accent)] hover:underline"
+                  onClick={() => openLedger()}
+                >
+                  <span>映射台账 · 绑定、关联证明与影响反查</span>
+                  <ChevronRight size={14} />
+                </button>
+              </div>
             )}
             {error && (
-              <div role="alert" className="flex flex-wrap items-center gap-3">
+              <div role="alert" className="flex flex-wrap items-center gap-3 rounded-[9px] bg-[var(--rose)] px-3.5 py-2.5 text-[13px] text-[var(--danger)]">
                 <span>{error.message}</span>
-                {error.requestId && <code>request_id: {error.requestId}</code>}
+                {error.requestId && <code className="text-[12px]">request_id: {error.requestId}</code>}
                 <button
-                  className={action}
+                  type="button"
+                  className="wb-btn wb-btn-border !min-h-[28px] !px-2.5 !py-1 !text-[12px]"
                   onClick={() => {
                     files.reload();
                     entities.reload();
@@ -410,13 +438,13 @@ function ProjectSemantics({ storageDetail, project, initialSubView, onUnauthoriz
                 </button>
               </div>
             )}
-            <div className="grid min-w-0 gap-5 min-[721px]:grid-cols-[31%_minmax(0,1fr)]">
+            <div className="grid min-w-0 gap-6 min-[721px]:grid-cols-[minmax(268px,31%)_minmax(0,1fr)]">
               <div
                 ref={index}
                 tabIndex={-1}
                 data-testid="zone-c-index-pane"
                 className={
-                  'max-h-[70vh] min-w-0 space-y-3 overflow-y-auto min-[721px]:border-r min-[721px]:border-[var(--line)] min-[721px]:pr-5 ' +
+                  'min-w-0 space-y-3 focus:outline-none [&:focus-visible]:outline-none min-[721px]:sticky min-[721px]:top-4 min-[721px]:self-start min-[721px]:border-r min-[721px]:border-[var(--line)] min-[721px]:pr-5 ' +
                   (detail ? 'max-[720px]:hidden' : '')
                 }
               >
@@ -426,7 +454,7 @@ function ProjectSemantics({ storageDetail, project, initialSubView, onUnauthoriz
                     <input
                       type="search"
                       maxLength={120}
-                      className="w-full rounded-full border border-[var(--line)] bg-[var(--paper)] py-2 pl-9 pr-3 text-[13px]"
+                      className="w-full rounded-[8px] border border-[var(--line)] bg-[var(--sheet)] py-1.5 pl-9 pr-3 text-[13px]"
                       aria-label={repository ? '全库实体检索' : '已加载文件名筛选'}
                       placeholder={repository ? '跨文件搜索名称、标识、描述或路径' : '筛选本页文件名'}
                       value={repository ? view.search : view.filter}
@@ -441,7 +469,7 @@ function ProjectSemantics({ storageDetail, project, initialSubView, onUnauthoriz
                   </div>
                   <button
                     type="button"
-                    className="wb-icon-btn shrink-0 border border-[var(--line)] aria-expanded:bg-[var(--tint)] aria-expanded:text-[var(--accent)]"
+                    className="wb-icon-btn h-[35px] w-[35px] shrink-0 rounded-[8px] border border-[var(--line)] bg-[var(--sheet)] aria-expanded:border-[var(--accent)] aria-expanded:bg-[var(--tint)] aria-expanded:text-[var(--accent)]"
                     aria-label="筛选条件"
                     aria-expanded={showFilters}
                     onClick={() => {
@@ -451,42 +479,47 @@ function ProjectSemantics({ storageDetail, project, initialSubView, onUnauthoriz
                       }
                     }}
                   >
-                    <SlidersHorizontal size={16} />
+                    <SlidersHorizontal size={15} />
                   </button>
                 </div>
-                {showFilters && <div className="grid gap-2">
-                  <select
-                    className={action + ' w-full bg-[var(--sheet)]'}
-                    aria-label="搜索范围"
-                    value={repository ? 'repository' : 'files'}
-                    onChange={(e) =>
-                      filter({
-                        repository: e.target.value === 'repository',
-                        search: '',
-                        binding: '',
-                        modelName: undefined,
-                      })
-                    }
-                  >
-                    <option value="files">已加载文件名筛选</option>
-                    <option value="repository">全库实体检索</option>
-                  </select>
-                  {repository && !knowledgeOnly && <select
-                    className={action + ' w-full bg-[var(--sheet)]'}
-                    aria-label="绑定状态"
-                    value={view.binding}
-                    onChange={(e) => filter({ binding: e.target.value })}
-                  >
-                    <option value="">全部绑定状态</option>
-                    <option value="bound">已绑定</option>
-                    {Object.entries(mappingStatuses).map(([key, label]) => (
-                      <option key={key} value={key}>{label}</option>
-                    ))}
-                  </select>}
-                </div>}
+                {showFilters && (
+                  <div className="grid gap-2">
+                    <select
+                      className="w-full rounded-[8px] border border-[var(--line)] bg-[var(--sheet)] px-2.5 py-1.5 text-[13px]"
+                      aria-label="搜索范围"
+                      value={repository ? 'repository' : 'files'}
+                      onChange={(e) =>
+                        filter({
+                          repository: e.target.value === 'repository',
+                          search: '',
+                          binding: '',
+                          modelName: undefined,
+                        })
+                      }
+                    >
+                      <option value="files">已加载文件名筛选</option>
+                      <option value="repository">全库实体检索</option>
+                    </select>
+                    {repository && !knowledgeOnly && (
+                      <select
+                        className="w-full rounded-[8px] border border-[var(--line)] bg-[var(--sheet)] px-2.5 py-1.5 text-[13px]"
+                        aria-label="绑定状态"
+                        value={view.binding}
+                        onChange={(e) => filter({ binding: e.target.value })}
+                      >
+                        <option value="">全部绑定状态</option>
+                        <option value="bound">已绑定</option>
+                        {Object.entries(mappingStatuses).map(([key, label]) => (
+                          <option key={key} value={key}>{label}</option>
+                        ))}
+                      </select>
+                    )}
+                  </div>
+                )}
                 {repository && (
                   <button
-                    className={action}
+                    type="button"
+                    className="text-[12.5px] font-medium text-[var(--accent)] hover:underline"
                     onClick={() => {
                       setFilterOpen(false);
                       filter({ repository: false, search: '', binding: '', filter: '' });
@@ -496,99 +529,133 @@ function ProjectSemantics({ storageDetail, project, initialSubView, onUnauthoriz
                   </button>
                 )}
                 {!repository && !loading && (
-                  <div className="flex flex-wrap items-center justify-between gap-1 text-xs text-[var(--muted)]">
-                    <span className="font-medium">模型文件 · {directory?.length ?? 0}</span>
+                  <div className="flex flex-wrap items-center justify-between gap-1 px-0.5 text-[12px] text-[var(--muted)]">
+                    <span>模型文件 · {directory?.length ?? 0}</span>
                     {!denied && files.data?.current_head && (
-                      <span className="max-w-[50%] truncate" title={files.data.current_head}>最新提交 · {files.data.current_head}</span>
+                      <span className="max-w-[55%] truncate font-mono text-[11px]" title={files.data.current_head}>
+                        最新提交 · {files.data.current_head.slice(0, 10)}
+                      </span>
                     )}
                     {view.filter && <span>已加载文件名筛选</span>}
                   </div>
                 )}
-                {!repository && view.commit && <p>列表按提交 {view.commit} 筛选，详情始终读取当前文件。</p>}
-                {loading && <p role="status">正在读取…</p>}
-                {!error &&
-                  !repository &&
-                  directory?.map((f) => (
-                    <button
-                      key={f.file_path}
-                      data-location={f.file_path}
-                      data-testid={'zone-c-file-' + f.file_path}
-                      aria-pressed={f.file_path === view.path}
-                      title={f.file_path}
-                      onClick={() => {
-                        if (f.file_path === view.path && !entry) {
-                          content.current?.focus();
-                          return;
-                        }
-                        const siblingFromList = (!history.stack.length && (history.implicit || (view.path && !entry))) ||
-                          (history.stack.length === 1 && !previous?.path && !previous?.entry && !previous?.repository && previous?.tab === tab);
-                        if (siblingFromList) {
-                          const base: History = { current: { ...view, path: '', entry: '' }, stack: [] };
-                          navigate(descend(base, { ...view, path: f.file_path, entry: '' }, f.file_path, scrollers(index.current).map(n => n.scrollTop)));
-                        } else {
-                          visit({ path: f.file_path, entry: '' }, f.file_path);
-                        }
-                      }}
-                      className="flex w-full items-center gap-3 rounded-lg px-3 py-3 text-left hover:bg-[var(--tint2)] aria-pressed:bg-[var(--tint)] aria-pressed:font-semibold aria-pressed:text-[var(--accent)]"
-                    >
-                      <FileIcon size={19} className="shrink-0" />
-                      <span className="min-w-0 flex-1">
-                        {names[f.content_sha256] && names[f.content_sha256] !== filename(f.file_path) && (
-                          <strong className="block">{names[f.content_sha256]}</strong>
-                        )}
-                        <code className="text-[13px]">{filename(f.file_path)}</code>
-                        {tab === 'knowledge' && <small className="block text-[var(--muted)]">{f.file_path}</small>}
-                      </span>
-                      <ChevronRight size={15} className="shrink-0 text-[var(--muted)]" />
-                    </button>
-                  ))}
-                {!error &&
-                  repository &&
-                  groupPaths(entities.data?.items.items ?? []).map(([path, hits]) => {
-                    const folder = fileFolder(path);
-                    if (!folder || !allowed(folder, knowledgeOnly)) return null;
-                    return (
-                      <section key={path}>
-                        <code className="text-xs text-[var(--muted)]">{path}</code>
-                        {hits.map((hit) => (
-                          <button
-                            className="block w-full rounded-lg p-2 text-left hover:bg-[var(--hover)]"
-                            key={hit.entity_ref}
-                            data-location={hit.entity_ref}
-                            onClick={() =>
-                              visit({ path, tab: folder, entry: hit.entity_ref }, hit.entity_ref)
-                            }
-                          >
-                            <strong>{hit.display_name}</strong>{' '}
-                            {!knowledgeOnly && mappingStatuses[hit.binding_status]}
-                            <code className="block text-xs">{hit.entity_ref}</code>
-                          </button>
-                        ))}
-                      </section>
-                    );
-                  })}
-                {modelFallback && (
-                  <p role="status" className="text-xs text-[var(--muted)]">
-                    未按文件名匹配模型「{view.modelName}」，已列出{labels[tab]}全部文件供选择。
+                {!repository && view.commit && (
+                  <p className="rounded-[8px] bg-[var(--tint2)] px-2.5 py-1.5 text-[12px] text-[var(--sub)]">
+                    列表按提交 {view.commit} 筛选，详情始终读取当前文件。
                   </p>
                 )}
-                {!loading &&
-                  !error &&
-                  !(repository ? entities.data?.items.items.length : directory?.length) && (
-                    <p>暂无匹配结果</p>
+                <div className="max-h-[calc(100dvh-260px)] space-y-1 overflow-y-auto pr-0.5">
+                  {loading && <p role="status" className="px-2 py-4 text-[13px] text-[var(--muted)]">正在读取…</p>}
+                  {!error &&
+                    !repository &&
+                    directory?.map((f) => (
+                      <button
+                        key={f.file_path}
+                        type="button"
+                        data-location={f.file_path}
+                        data-testid={'zone-c-file-' + f.file_path}
+                        aria-pressed={f.file_path === view.path}
+                        title={f.file_path}
+                        onClick={() => {
+                          if (f.file_path === view.path && !entry) {
+                            content.current?.focus();
+                            return;
+                          }
+                          const siblingFromList = (!history.stack.length && (history.implicit || (view.path && !entry))) ||
+                            (history.stack.length === 1 && !previous?.path && !previous?.entry && !previous?.repository && previous?.tab === tab);
+                          if (siblingFromList) {
+                            const base: History = { current: { ...view, path: '', entry: '' }, stack: [] };
+                            navigate(descend(base, { ...view, path: f.file_path, entry: '' }, f.file_path, scrollers(index.current).map(n => n.scrollTop)));
+                          } else {
+                            visit({ path: f.file_path, entry: '' }, f.file_path);
+                          }
+                        }}
+                        className="group relative flex w-full items-center gap-2.5 overflow-hidden rounded-[9px] px-3 py-2.5 text-left transition-colors hover:bg-[var(--tint2)] aria-pressed:bg-[var(--tint)] aria-pressed:text-[var(--accent)] aria-pressed:before:absolute aria-pressed:before:inset-y-0 aria-pressed:before:left-0 aria-pressed:before:w-[3px] aria-pressed:before:bg-[var(--accent)]"
+                      >
+                        <FileIcon size={17} className="shrink-0 text-[var(--muted)] group-aria-pressed:text-[var(--accent)]" />
+                        <span className="min-w-0 flex-1">
+                          {names[f.content_sha256] && names[f.content_sha256] !== filename(f.file_path) ? (
+                            <>
+                              <strong className="block truncate text-[13.5px] font-semibold">
+                                {names[f.content_sha256]}
+                              </strong>
+                              <code className="block truncate text-[12px] text-[var(--sub)] group-aria-pressed:text-[var(--accent)]/85">
+                                {filename(f.file_path)}
+                              </code>
+                            </>
+                          ) : (
+                            <code className="block truncate text-[13px] font-medium">
+                              {filename(f.file_path)}
+                            </code>
+                          )}
+                          {tab === 'knowledge' && (
+                            <small className="block truncate text-[11.5px] text-[var(--muted)]">
+                              {f.file_path}
+                            </small>
+                          )}
+                        </span>
+                        <ChevronRight size={14} className="shrink-0 text-[var(--muted)]" />
+                      </button>
+                    ))}
+                  {!error &&
+                    repository &&
+                    groupPaths(entities.data?.items.items ?? []).map(([path, hits]) => {
+                      const folder = fileFolder(path);
+                      if (!folder || !allowed(folder, knowledgeOnly)) return null;
+                      return (
+                        <section key={path} className="space-y-1 pb-2">
+                          <code className="block truncate px-1 text-[11.5px] text-[var(--muted)]">{path}</code>
+                          {hits.map((hit) => (
+                            <button
+                              type="button"
+                              className="block w-full rounded-[8px] px-2.5 py-2 text-left transition-colors hover:bg-[var(--tint2)]"
+                              key={hit.entity_ref}
+                              data-location={hit.entity_ref}
+                              onClick={() =>
+                                visit({ path, tab: folder, entry: hit.entity_ref }, hit.entity_ref)
+                              }
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <strong className="truncate text-[13px] text-[var(--ink)]">{hit.display_name}</strong>
+                                {!knowledgeOnly && mappingStatuses[hit.binding_status] && (
+                                  <span className="shrink-0 text-[11px] text-[var(--muted)]">
+                                    {mappingStatuses[hit.binding_status]}
+                                  </span>
+                                )}
+                              </div>
+                              <code className="block truncate text-[11.5px] text-[var(--muted)]">{hit.entity_ref}</code>
+                            </button>
+                          ))}
+                        </section>
+                      );
+                    })}
+                  {modelFallback && (
+                    <p role="status" className="px-1 text-xs text-[var(--muted)]">
+                      未按文件名匹配模型「{view.modelName}」，已列出{labels[tab]}全部文件供选择。
+                    </p>
                   )}
+                  {!loading &&
+                    !error &&
+                    !(repository ? entities.data?.items.items.length : directory?.length) && (
+                      <p className="px-2 py-6 text-center text-[13px] text-[var(--muted)]">暂无匹配结果</p>
+                    )}
+                </div>
                 {pages > 1 && (
-                  <nav aria-label="资产翻页" className="flex flex-wrap items-center justify-between gap-1">
+                  <nav aria-label="资产翻页" className="flex items-center justify-between gap-2 border-t border-[var(--line)] pt-2 text-[12px]">
                     <button
-                      className={action}
+                      type="button"
+                      className="wb-btn wb-btn-border !min-h-[28px] !px-2.5 !py-1 !text-[12px]"
                       disabled={page <= 1}
                       onClick={() => filter({ page: page - 1 })}
                     >
                       上一页
                     </button>
-                    {page} / {pages}
+                    <span className="tabular-nums text-[var(--muted)]">
+                      {page} / {pages}
+                    </span>
                     <button
-                      className={action}
+                      type="button"
+                      className="wb-btn wb-btn-border !min-h-[28px] !px-2.5 !py-1 !text-[12px]"
                       disabled={page >= pages}
                       onClick={() => filter({ page: page + 1 })}
                     >
@@ -600,7 +667,7 @@ function ProjectSemantics({ storageDetail, project, initialSubView, onUnauthoriz
                   files.data?.drafts
                     ?.filter((d) => fileFolder(d.file_path) === tab)
                     .map((d) => (
-                      <p key={d.draft_id || d.proposal_id} className="text-xs">
+                      <p key={d.draft_id || d.proposal_id} className="rounded-[8px] bg-[var(--warm)] px-2.5 py-1.5 text-[11.5px] text-[var(--warning)]">
                         待审草稿 · {d.file_path} · {d.status} · 未提交
                       </p>
                     ))}
@@ -610,7 +677,7 @@ function ProjectSemantics({ storageDetail, project, initialSubView, onUnauthoriz
                 tabIndex={-1}
                 data-testid="zone-c-detail-pane"
                 className={
-                  'max-h-[70vh] min-w-0 space-y-3 overflow-y-auto ' + (!detail ? 'max-[720px]:hidden' : '')
+                  'min-w-0 space-y-3 pb-10 focus:outline-none [&:focus-visible]:outline-none ' + (!detail ? 'max-[720px]:hidden' : '')
                 }
               >
                 {detail && backButton}
