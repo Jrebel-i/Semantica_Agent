@@ -126,7 +126,9 @@ class Binding(Closed):
 
 
 class Segment(Closed):
-    ref: Annotated[str, Field(pattern=r"^segment:[a-z][a-z0-9_]*__[a-z][a-z0-9_]*$")]
+    ref: Annotated[
+        str, Field(pattern=r"^segment:[a-z][a-z0-9_]*__[a-z][a-z0-9_]*$", max_length=160)
+    ]
     display_name: Label
     dataset: Name
     filter_predicate: Text
@@ -313,7 +315,7 @@ class Pair(Closed):
 
 
 class JoinData(Versioned):
-    ref: Annotated[str, Field(pattern=r"^join:[a-z][a-z0-9_]*__[a-z][a-z0-9_]*$")]
+    ref: Annotated[str, Field(pattern=r"^join:[a-z][a-z0-9_]*__[a-z][a-z0-9_]*$", max_length=160)]
     partition_alignment: Pair | None = None
     is_default_join: bool
     quality_report_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")] | None = None

@@ -90,6 +90,47 @@ def test_migration_auto_approves_ontology_and_commits_to_zone_c(kb):
         zone_c_files = list(db.scalars(select(ZoneCFile)))
         assert len(zone_c_files) == 1
         assert zone_c_files[0].file_path.startswith("ontology/")
+        from semantica_agent.modules.semantics.models import ZoneCEntity
+
+        entities = list(db.scalars(select(ZoneCEntity)))
+        rule_entities = [e for e in entities if e.entity_kind == "rule"]
+        assert len(rule_entities) == 1
+        assert rule_entities[0].sub_type is None
+        saved_scope = json.loads(rule_entities[0].payload_json)["scope"]
+        assert "运营订单" in saved_scope
+        concept_entities = [e for e in entities if e.entity_kind == "concept"]
+        assert len(concept_entities) == 1
+        assert concept_entities[0].sub_type == "ValueType"
+
+
+def test_entity_sub_type_avoids_rule_scope_overflow():
+    import pytest
+    from pydantic import ValidationError
+
+    from semantica_agent.modules.semantics.native import JoinData, Segment
+    from semantica_agent.modules.semantics.usecases import _entity_sub_type
+
+    long_scope = "业务域 · 核心指标 · 适用范围超过三十二个字符的完整规则作用域说明"
+    assert len(long_scope) > 32
+    assert _entity_sub_type("rule", {"scope": long_scope}) is None
+    assert _entity_sub_type("pending_metric", {"scope": long_scope}) == "pending_binding"
+    assert _entity_sub_type("concept", {"type": "ValueType"}) == "ValueType"
+    assert _entity_sub_type("metric", {"scope": "dataset"}) == "dataset"
+    assert _entity_sub_type("scenario", {"scope": long_scope}) is None
+
+    with pytest.raises(ValidationError):
+        Segment(
+            ref="segment:domain__" + "a" * 160,
+            display_name="长段",
+            dataset="orders",
+            filter_predicate="status = 'ok'",
+        )
+    with pytest.raises(ValidationError):
+        JoinData(
+            schema_version=1,
+            ref="join:domain__" + "a" * 160,
+            is_default_join=True,
+        )
 
 
 def _setup_empty_grain_warehouse_release(warehouse, sources, document):

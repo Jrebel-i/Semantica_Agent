@@ -570,6 +570,16 @@ def _extract_mapping_artifacts(
     return datasets, bindings, [], {b.concept_ref for b in bindings}
 
 
+def _entity_sub_type(kind: str, payload: dict[str, Any]) -> str | None:
+    if kind == "pending_metric":
+        return "pending_binding"
+    if kind == "concept":
+        return payload.get("type")
+    if kind == "metric":
+        return payload.get("scope")
+    return None
+
+
 def _reindex_project_entities(
     session,  # type: ignore[no-untyped-def]
     *,
@@ -611,10 +621,8 @@ def _reindex_project_entities(
                 project_id=project_id,
                 entity_ref=item.ref,
                 entity_kind=item.kind,
-                sub_type="pending_binding"
-                if item.kind == "pending_metric"
-                else payload.get("type") or payload.get("scope"),
-                display_name=item.name,
+                sub_type=_entity_sub_type(item.kind, payload),
+                display_name=item.name[:256],
                 description=payload.get("description") or payload.get("business_formula", ""),
                 file_path=row.file_path,
                 layer=row.layer,
