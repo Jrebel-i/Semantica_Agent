@@ -461,3 +461,301 @@ def test_auto_continue_counts_extractions_only(kb):
         engine, settings, run.run_id, client=gateway, job=claim_job(engine, next_id)
     )
     assert done.phase == "merged" and done.usage["batches"] == 3
+
+
+def test_obligation_traceable_handles_paraphrased_ops_and_public_rewrites():
+    from semantica_agent.modules.distillation.evidence_identity import Rule
+    from semantica_agent.modules.distillation.semantic_verify import ClaimV2, _obligation_traceable
+    from semantica_agent.semantic_audit.contracts import ObligationItem
+
+    def make_claim(statement_type, assertion, **extra):
+        data = dict(
+            target="服务费",
+            business_domain="交易",
+            object="服务费",
+            applicable_scope="全量",
+            effective_from=None,
+            effective_to=None,
+            statement_type=statement_type,
+            assertion=assertion,
+            formula=None,
+            unit="不适用",
+            precision="不适用",
+            grain="不适用",
+            conditions=[],
+            exceptions=[],
+        )
+        data.update(extra)
+        return ClaimV2(
+            id="c1",
+            source_id="s1",
+            quote="原文",
+            mention_ids=["m1"],
+            rule=Rule.model_validate(data),
+        )
+
+    glossed = ObligationItem(
+        id="o1",
+        kind="NEGATION",
+        polarity="EXCLUDED",
+        source_span="不因名称相近而合并或重复计入",
+        value_or_operator="禁止合并或重复计入",
+    )
+    ok_exc = make_claim("exception", "不因名称相近而合并或重复计入")
+    dropped_exc = make_claim("exception", "仅限历史单据")
+    assert _obligation_traceable(glossed, [ok_exc], {})
+    assert not _obligation_traceable(glossed, [dropped_exc], {})
+
+    literal_num = ObligationItem(
+        id="o2",
+        kind="CONDITION",
+        polarity="REQUIRED",
+        source_span="费率 0.5%",
+        value_or_operator="0.5%",
+    )
+    assert _obligation_traceable(literal_num, [make_claim("filter", "费率 0.5%")], {})
+    assert not _obligation_traceable(literal_num, [make_claim("filter", "费率 0.8%")], {})
+
+    sql_filter = ObligationItem(
+        id="o3",
+        kind="FILTER",
+        polarity="REQUIRED",
+        source_span="product_type = 'SEAT'",
+        value_or_operator="product_type = 'SEAT'",
+    )
+    public_filter = make_claim("filter", "仅统计座位类产品", conditions=["仅统计座位类产品"])
+    bare_def = make_claim("definition", "座位类定义")
+    assert _obligation_traceable(sql_filter, [public_filter], {})
+    assert not _obligation_traceable(sql_filter, [bare_def], {})
+
+    neg_sql = ObligationItem(
+        id="o3b",
+        kind="EXCEPTION",
+        polarity="EXCLUDED",
+        source_span="product_type != 'SEAT'",
+        value_or_operator="product_type != 'SEAT'",
+    )
+    assert not _obligation_traceable(neg_sql, [public_filter], {})
+    assert _obligation_traceable(
+        neg_sql,
+        [make_claim("exception", "排除座位类产品", exceptions=["排除座位类产品"])],
+        {},
+    )
+
+    cmp_sql = ObligationItem(
+        id="o3c",
+        kind="CONDITION",
+        polarity="REQUIRED",
+        source_span="amount >= 100",
+        value_or_operator=">= 100",
+    )
+    assert not _obligation_traceable(
+        cmp_sql, [make_claim("filter", "金额小于100元", conditions=["金额小于100元"])], {}
+    )
+    assert not _obligation_traceable(
+        cmp_sql, [make_claim("filter", "金额大于1000元", conditions=["金额大于1000元"])], {}
+    )
+    assert _obligation_traceable(
+        cmp_sql, [make_claim("filter", "金额不低于100元", conditions=["金额不低于100元"])], {}
+    )
+    assert _obligation_traceable(
+        cmp_sql, [make_claim("filter", "金额不小于100元", conditions=["金额不小于100元"])], {}
+    )
+    lte_sql = ObligationItem(
+        id="o3c1",
+        kind="CONDITION",
+        polarity="REQUIRED",
+        source_span="amount <= 100",
+        value_or_operator="<= 100",
+    )
+    assert _obligation_traceable(
+        lte_sql, [make_claim("filter", "金额不大于100元", conditions=["金额不大于100元"])], {}
+    )
+    assert not _obligation_traceable(
+        lte_sql, [make_claim("filter", "金额不小于100元", conditions=["金额不小于100元"])], {}
+    )
+
+    cjk_cmp = ObligationItem(
+        id="o3c2",
+        kind="CONDITION",
+        polarity="REQUIRED",
+        source_span="金额 >= 100",
+        value_or_operator=None,
+    )
+    assert not _obligation_traceable(
+        cjk_cmp, [make_claim("filter", "金额小于1000元", conditions=["金额小于1000元"])], {}
+    )
+    assert _obligation_traceable(
+        cjk_cmp, [make_claim("filter", "金额不低于100元", conditions=["金额不低于100元"])], {}
+    )
+
+    non_span_op = ObligationItem(
+        id="o3d",
+        kind="CONDITION",
+        polarity="REQUIRED",
+        source_span="金额达到门槛",
+        value_or_operator=">= 100",
+    )
+    assert not _obligation_traceable(
+        non_span_op, [make_claim("filter", "金额达到门槛且小于100", conditions=["金额小于100"])], {}
+    )
+
+    ref_formula = ObligationItem(
+        id="o4",
+        kind="FORMULA",
+        polarity="REQUIRED",
+        source_span="使用结构文档中的占比规则",
+        value_or_operator="遵循占比规则",
+    )
+    assert _obligation_traceable(
+        ref_formula, [make_claim("definition", "使用结构文档中的占比规则")], {}
+    )
+
+    real_formula = ObligationItem(
+        id="o5",
+        kind="FORMULA",
+        polarity="REQUIRED",
+        source_span="金额 * 0.5%",
+        value_or_operator="0.5%",
+    )
+    assert not _obligation_traceable(real_formula, [make_claim("definition", "按0.5%计算")], {})
+    assert _obligation_traceable(
+        real_formula, [make_claim("formula", "金额 * 0.5%", formula="金额 * 0.5%")], {}
+    )
+
+    fn_formula = ObligationItem(
+        id="o6",
+        kind="FORMULA",
+        polarity="REQUIRED",
+        source_span="ABS(amount)",
+        value_or_operator=None,
+    )
+    assert not _obligation_traceable(fn_formula, [make_claim("definition", "金额绝对值")], {})
+    assert not _obligation_traceable(
+        fn_formula, [make_claim("formula", "SUM(amount)", formula="SUM(amount)")], {}
+    )
+    assert not _obligation_traceable(
+        fn_formula, [make_claim("formula", "MYABS(amount)", formula="MYABS(amount)")], {}
+    )
+    assert _obligation_traceable(
+        fn_formula, [make_claim("formula", "ABS(amount)", formula="ABS(amount)")], {}
+    )
+
+    op_boundary = ObligationItem(
+        id="o6b",
+        kind="FORMULA",
+        polarity="REQUIRED",
+        source_span="ABS(amount)",
+        value_or_operator="ABS",
+    )
+    assert not _obligation_traceable(
+        op_boundary, [make_claim("formula", "MYABS(amount)", formula="MYABS(amount)")], {}
+    )
+
+
+def test_v2_plan_and_verifier_partition_caps_and_cross_batch_isolation(kb):
+    from semantica_agent.modules.distillation import semantic_batches, semantic_verify
+    from semantica_agent.modules.distillation.evidence_identity import Rule
+
+    engine, settings, run = setup(kb, 8)
+    with Session(engine) as db:
+        primary = db.get(PlatformModelConfig, "default").default_distill_model
+    settings.platform_model_budgets[primary] = settings.platform_model_budgets[primary].model_copy(
+        update={
+            "window": 131072,
+            "target_input": 64000,
+            "output": 16000,
+            "synthesis_output": 16000,
+            "synthesis_response_bytes": 65536,
+        }
+    )
+    models = semantic_batches.platform(engine, settings)
+    with Session(engine) as db:
+        user_id = records.authorize(db, db.get(Run, run.run_id), settings, None)
+    sources = list(semantic_pipeline._inputs(engine, settings, run, user_id))
+    batches = list(semantic_verify.plan(run.target, sources, models))
+    assert [len(b.sources) for b in batches] == [6, 2]
+    ver_groups = list(
+        semantic_verify._partition(
+            sources[:5],
+            lambda grp: (
+                len(grp),
+                semantic_verify._verifier_request(models[1], run.target, grp, None, []),
+            ),
+        )
+    )
+    assert [size for size, _ in ver_groups] == [3, 2]
+
+    leaked_rule = Rule.model_validate(
+        dict(
+            target="有效订单",
+            business_domain="交易",
+            object="订单",
+            applicable_scope="全量",
+            effective_from=None,
+            effective_to=None,
+            statement_type="definition",
+            assertion="按 Amount 统计订单",
+            formula=None,
+            unit="不适用",
+            precision="不适用",
+            grain="不适用",
+            conditions=[],
+            exceptions=[],
+        )
+    )
+    leaks = semantic_verify.check_run_public_isolation(
+        {"s1": [leaked_rule]},
+        {"s2": {"fp2": {"mention_ids": ["m2"], "physical_evidence": [physical_item()]}}},
+    )
+    assert leaks == {"s1": "核验未通过 · PHYSICAL_LEAK"}
+
+
+def test_cross_batch_isolation_demotes_leaked_source_even_on_batch_limit(kb):
+    tail = f"来自 {TABLE}，SUM(Amount)"
+    engine, settings, run = setup(kb, 3, False, tails=[tail, tail, tail])
+    settings.synthesis_map_batches_per_job = 2
+    with Session(engine) as db:
+        primary = db.get(PlatformModelConfig, "default").default_distill_model
+    settings.platform_model_budgets[primary] = settings.platform_model_budgets[primary].model_copy(
+        update={"output": 1800}
+    )
+
+    class CrossBatchLeak(Gateway):
+        extract_calls = 0
+
+        def complete(self, **kwargs):
+            result = super().complete(**kwargs)
+            if "core_definitions" in result:
+                self.extract_calls += 1
+                c = result["core_definitions"][0]
+                if self.extract_calls == 2:
+                    c["rule"].update(
+                        statement_type="formula",
+                        assertion="按有效订单金额汇总",
+                        formula="SUM(Amount)",
+                        exceptions=["非测试单"],
+                    )
+                    result["formulas_and_grains"].append(result["core_definitions"].pop(0))
+                    result["physical_evidence"] = [
+                        dict(
+                            candidate_id=c["id"],
+                            formula="SUM(Amount)",
+                            formula_span="SUM(Amount)",
+                            source_tables=[TABLE],
+                            grain_columns=[],
+                            dimensions=[],
+                            filters=[],
+                        )
+                    ]
+                else:
+                    c["rule"]["assertion"] = "有效订单按 Amount 统计且非测试"
+            return result
+
+    job = dispatch(kb[0], run, "start")
+    done = semantic_pipeline.analyze(engine, settings, run.run_id, client=CrossBatchLeak(), job=job)
+    assert done.phase == "blocked" and "批额度" in (done.blocker or "")
+    with Session(engine) as db:
+        rows = list(db.scalars(select(Evidence).filter_by(run_id=run.run_id)))
+        assert any(r.status == "VERIFIED" for r in rows)
+        assert any(r.status == "PENDING" and "PHYSICAL_LEAK" in (r.reason or "") for r in rows)

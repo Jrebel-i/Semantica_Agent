@@ -338,18 +338,24 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
             else:
                 rules.update(verified)
                 issues.update(pending)
+        if v2 and rules:
+            leaks = semantic_verify.check_run_public_isolation(rules, metadata)
+            if leaks:
+                for key, reason in leaks.items():
+                    rules.pop(key, None)
+                    issues[key] = reason
         if rules and not hit_batch_limit:
             model = calls.models[0]
             structured = {
                 key: [r for r in values if not isinstance(r, Narrative)]
                 for key, values in rules.items()
             }
-            if v2:
+            if v2 and structured:
                 representatives, review = semantic_reduce.reduce_rules_v2(
                     structured, journal=journal
                 )
                 merged = representatives
-            else:
+            elif not v2:
                 merged, review = semantic_reduce.reduce_rules(
                     structured,
                     window=model.window,
@@ -357,6 +363,8 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
                     invoke=journal.reduce,
                     disable_thinking=getattr(model, "disable_thinking", False),
                 )
+            else:
+                merged, review = {}, {}
             issues.update(review)
             for key, values in structured.items():
                 if any(semantic_fingerprint(r) not in merged for r in values):
