@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 
 from semantica_agent.db.engine import create_session_factory
+from semantica_agent.modules.operations.model_policy import resolve_model_policy
 from semantica_agent.request_budget import BudgetError
 
 from . import investigation, semantic_extract, synthesis
@@ -109,10 +110,20 @@ def plan(target, sources, models):
 
 
 def platform(engine, settings):
-    return (
-        investigation._platform(engine, settings, stage2=True),
-        investigation._platform(engine, settings, verify=True, stage2=True),
-    )
+    policy = resolve_model_policy(engine, settings, stage2=True)
+
+    def platform_for(spec):
+        return investigation._Platform(
+            policy.base_url,
+            spec.model,
+            policy.config_version,
+            policy.key,
+            spec.window,
+            spec.disable_thinking,
+            spec.wire_limit,
+        )
+
+    return platform_for(policy.primary), platform_for(policy.verifiers[0])
 
 
 def request_id(run_id, token, stage):

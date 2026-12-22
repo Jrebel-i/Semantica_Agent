@@ -8320,6 +8320,16 @@ export interface components {
          * @description Deployment-provided background model limits, independent of editable SK settings.
          */
         PlatformModelBudgetData: {
+            /** Audit Input Limit */
+            audit_input_limit?: number | null;
+            /** Audit Output */
+            audit_output?: number | null;
+            /** Audit Output Reserve */
+            audit_output_reserve?: number | null;
+            /** Audit Response Bytes */
+            audit_response_bytes?: number | null;
+            /** Audit Target Input */
+            audit_target_input?: number | null;
             /**
              * Count Method
              * @constant
@@ -8368,8 +8378,11 @@ export interface components {
             masked_key?: string | null;
             /** Model Budgets */
             model_budgets: components["schemas"]["PlatformModelBudgetData"][];
+            /** Secondary Verify Model */
+            secondary_verify_model: string;
             /** Updated At Utc */
             updated_at_utc: string;
+            verification_policy: components["schemas"]["VerificationPolicyData"];
             /** Version */
             version: number;
         };
@@ -10456,6 +10469,11 @@ export interface components {
             /** Expected Version */
             expected_version?: number | null;
             /**
+             * Secondary Verify Model
+             * @default
+             */
+            secondary_verify_model: string;
+            /**
              * Secret Action
              * @default keep
              * @enum {string}
@@ -10637,6 +10655,33 @@ export interface components {
             plan_summary: components["schemas"]["PlanSummary"];
             /** Valid */
             valid: boolean;
+        };
+        /** VerificationPolicyData */
+        VerificationPolicyData: {
+            /** Blockers */
+            blockers: string[];
+            /** Independent Verifier Count */
+            independent_verifier_count: number;
+            /** Policy Digest */
+            policy_digest: string;
+            /** Primary Model */
+            primary_model: string;
+            /** Quorum Required */
+            quorum_required: number;
+            /** Semantic V2 Ready */
+            semantic_v2_ready: boolean;
+            /**
+             * Stage1 Protocol
+             * @enum {string}
+             */
+            stage1_protocol: "legacy" | "semantic_v2";
+            /**
+             * Stage2 Protocol
+             * @enum {string}
+             */
+            stage2_protocol: "legacy" | "semantic_v2";
+            /** Verifier Models */
+            verifier_models: string[];
         };
         /**
          * VerifiedMcpServiceAccount

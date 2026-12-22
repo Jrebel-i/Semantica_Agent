@@ -544,13 +544,17 @@ describe('deployed background model limits', () => {
     model: 'generator', source: 'deployment', count_method: 'utf8_bytes', version: 'a'.repeat(64),
     window: 32000, output: 4096, output_reserve: 4096, margin: 1024, target_input: 40000, input_limit: 26880,
   };
-  async function visit(model_budgets: unknown) {
+  async function visit(model_budgets: unknown, extra={}, writes?:unknown[]) {
     window.history.pushState({}, '', '/governance');
     localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, 'valid.jwt');
-    vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+    vi.stubGlobal('fetch', vi.fn(async (path: string, init?:RequestInit) => {
       if (path.endsWith('/auth/session')) return sessionForRole('admin');
+      if (path.endsWith('/admin/platform-sk') && init?.method==='PUT') {
+        writes?.push(JSON.parse(String(init.body)));
+        return jsonResponse({code:'CONFIG_VERSION_CONFLICT',message:'conflict',data:null},409);
+      }
       if (path.endsWith('/admin/platform-sk')) return reply({
-        base_url: '', default_distill_model: 'generator', default_verify_model: 'verifier', version: 2, model_budgets,
+        base_url: '', default_distill_model: 'generator', default_verify_model: 'verifier', version: 2, model_budgets, ...extra,
       });
       return reply({items: [], total: 0, permission_catalog: [], page: 1, page_size: 20});
     }));
@@ -559,6 +563,35 @@ describe('deployed background model limits', () => {
     await user.click(await screen.findByTestId('tab-gov-platform'));
     return screen.findByRole('region', {name: '后台模型预算'});
   }
+
+  it('validates three slots and retains edits when clearing conflicts', async () => {
+    const user=userEvent.setup();
+    const writes:unknown[]=[];
+    const pane=await visit([generation,{...generation,model:'second',audit_input_limit:12000,audit_output_reserve:800}],{
+      secondary_verify_model:'second',verification_policy:{independent_verifier_count:2,quorum_required:2},
+    },writes);
+    expect(pane).toHaveTextContent('校验 1 · verifier');
+    expect(pane).toHaveTextContent('校验 2 · second');
+    expect(pane).toHaveTextContent('审计输入 12000 字节 · 输出预留 800');
+    expect(screen.getByText(/独立核验模型 2 · 需通过 2 票/)).toBeVisible();
+    const save=screen.getByTestId('btn-save-platform-sk');
+    const second=screen.getByLabelText('默认核验模型 2（可选）');
+    await user.type(second,'generator');
+    await user.click(save);
+    expect(screen.getByText(/不能重复/)).toBeVisible();
+    await user.click(screen.getByText('清除校验模型'));
+    await user.click(save);
+    expect(screen.getByText(/请先配置第一个核验模型/)).toBeVisible();
+    expect(writes).toHaveLength(0);
+    await user.click(screen.getByText('清除核验模型 2'));
+    await user.click(save);
+    expect(writes).toEqual([expect.objectContaining({expected_version:2,secondary_verify_model:'',default_verify_model:''})]);
+    await user.type(second,'replacement');
+    await user.type(screen.getByTestId('input-platform-verify-model'),'first');
+    await user.click(save);
+    expect(writes[1]).toMatchObject({secondary_verify_model:'replacement',default_verify_model:'first'});
+    expect(second).toHaveValue('replacement');
+  });
 
   it('shows deployed model limits and blocks a verifier with no trusted window', async () => {
     const pane = await visit([generation]);

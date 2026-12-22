@@ -13,6 +13,42 @@ def ok(response):
     return response.json()["data"]
 
 
+def test_preview_binds_model_policy_even_without_version_bump(published):
+    from sqlalchemy.orm import Session
+
+    from semantica_agent.modules.operations.models import PlatformModelConfig
+
+    client, _, args, _ = published
+    scope = {"mode": "full"}
+    settings = client.app.state.settings
+    for field in (
+        "budget",
+        "stage1_verification_protocol",
+        "stage2_verification_protocol",
+        "default_verify_model",
+        "secondary_verify_model",
+        "default_distill_model",
+        "base_url",
+    ):
+        signature = ok(client.post(TASKS + "/preview", json=scope))["preview_digest"]
+        with Session(args["engine"]) as db, db.begin():
+            cfg = db.get(PlatformModelConfig, "default")
+            if field == "budget":
+                budgets = settings.platform_model_budgets
+                budgets[cfg.default_distill_model] = budgets[cfg.default_distill_model].model_copy(
+                    update={"audit_target_input": 1000}
+                )
+            elif field.endswith("_protocol"):
+                setattr(settings, field, "semantic_v2")
+            else:
+                setattr(cfg, field, field)
+        response = client.post(
+            TASKS, json=scope | dict(preview_digest=signature, idempotency_key=field)
+        )
+        assert response.status_code == 409
+        assert response.json()["code"] == "SYNTHESIS_SCOPE_CHANGED"
+
+
 def test_selected_documents_do_not_hide_other_authorized_evidence(published):
     client, docs, args, run = published
     body = dict(mode="selected", doc_ids=[docs[0]["doc_id"]])

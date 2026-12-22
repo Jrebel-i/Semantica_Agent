@@ -16132,6 +16132,61 @@
       "PlatformModelBudgetData": {
         "description": "Deployment-provided background model limits, independent of editable SK settings.",
         "properties": {
+          "audit_input_limit": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Audit Input Limit"
+          },
+          "audit_output": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Audit Output"
+          },
+          "audit_output_reserve": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Audit Output Reserve"
+          },
+          "audit_response_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Audit Response Bytes"
+          },
+          "audit_target_input": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Audit Target Input"
+          },
           "count_method": {
             "const": "utf8_bytes",
             "title": "Count Method",
@@ -16245,9 +16300,16 @@
             "title": "Model Budgets",
             "type": "array"
           },
+          "secondary_verify_model": {
+            "title": "Secondary Verify Model",
+            "type": "string"
+          },
           "updated_at_utc": {
             "title": "Updated At Utc",
             "type": "string"
+          },
+          "verification_policy": {
+            "$ref": "#/components/schemas/VerificationPolicyData"
           },
           "version": {
             "title": "Version",
@@ -16259,6 +16321,8 @@
           "base_url",
           "default_distill_model",
           "default_verify_model",
+          "secondary_verify_model",
+          "verification_policy",
           "model_budgets",
           "version",
           "updated_at_utc"
@@ -21804,6 +21868,12 @@
             ],
             "title": "Expected Version"
           },
+          "secondary_verify_model": {
+            "default": "",
+            "maxLength": 128,
+            "title": "Secondary Verify Model",
+            "type": "string"
+          },
           "secret_action": {
             "default": "keep",
             "enum": [
@@ -22339,6 +22409,73 @@
           "plan_summary"
         ],
         "title": "ValidationResult",
+        "type": "object"
+      },
+      "VerificationPolicyData": {
+        "properties": {
+          "blockers": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Blockers",
+            "type": "array"
+          },
+          "independent_verifier_count": {
+            "title": "Independent Verifier Count",
+            "type": "integer"
+          },
+          "policy_digest": {
+            "title": "Policy Digest",
+            "type": "string"
+          },
+          "primary_model": {
+            "title": "Primary Model",
+            "type": "string"
+          },
+          "quorum_required": {
+            "title": "Quorum Required",
+            "type": "integer"
+          },
+          "semantic_v2_ready": {
+            "title": "Semantic V2 Ready",
+            "type": "boolean"
+          },
+          "stage1_protocol": {
+            "enum": [
+              "legacy",
+              "semantic_v2"
+            ],
+            "title": "Stage1 Protocol",
+            "type": "string"
+          },
+          "stage2_protocol": {
+            "enum": [
+              "legacy",
+              "semantic_v2"
+            ],
+            "title": "Stage2 Protocol",
+            "type": "string"
+          },
+          "verifier_models": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Verifier Models",
+            "type": "array"
+          }
+        },
+        "required": [
+          "stage1_protocol",
+          "stage2_protocol",
+          "primary_model",
+          "verifier_models",
+          "independent_verifier_count",
+          "quorum_required",
+          "semantic_v2_ready",
+          "blockers",
+          "policy_digest"
+        ],
+        "title": "VerificationPolicyData",
         "type": "object"
       },
       "VerifiedMcpServiceAccount": {

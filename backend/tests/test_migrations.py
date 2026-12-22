@@ -63,6 +63,42 @@ def test_empty_db_migrates_to_single_head_and_restarts_idempotently(tmp_path: Pa
     assert bootstrap_events == [("evt_bootstrap_0001", "platform", "bootstrap")]
 
 
+def test_secondary_verifier_migration_recovers_interrupted_ddl(tmp_path):
+    from alembic import command
+
+    from semantica_agent.db.migrate import build_alembic_config
+
+    path = tmp_path / "slots.db"
+    cfg = build_alembic_config(f"sqlite:///{path}")
+    previous, current = "0060_chat_session_pin", "0061_secondary_verify_model"
+    command.upgrade(cfg, previous)
+    with sqlite3.connect(path) as db:
+        db.execute(
+            "INSERT INTO platform_model_configs (config_id, base_url, default_distill_model, "
+            "default_verify_model, version, created_at, updated_at) VALUES "
+            "('default', '', 'primary', 'first', 3, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+        )
+    for expected in ("", "second"):
+        command.upgrade(cfg, current)
+        with sqlite3.connect(path) as db:
+            assert db.execute(
+                "SELECT secondary_verify_model FROM platform_model_configs"
+            ).fetchone() == (expected,)
+            db.execute("UPDATE platform_model_configs SET secondary_verify_model='second'")
+        if not expected:
+            command.stamp(cfg, previous)
+    for _ in range(2):
+        command.stamp(cfg, current)
+        command.downgrade(cfg, previous)
+        with sqlite3.connect(path) as db:
+            assert "secondary_verify_model" not in {
+                r[1] for r in db.execute("PRAGMA table_info(platform_model_configs)")
+            }
+            assert db.execute(
+                "SELECT default_verify_model, version FROM platform_model_configs"
+            ).fetchone() == ("first", 3)
+
+
 def test_multiple_migration_heads_rejected(tmp_path: Path) -> None:
     migrations_copy = tmp_path / "migrations"
     shutil.copytree(resolve_migrations_dir(), migrations_copy)

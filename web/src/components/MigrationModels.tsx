@@ -1,5 +1,5 @@
 import {useEffect, useState} from 'react';
-import {fetchPlatformSkConfig, updatePlatformSkConfig, type PlatformSkConfigData} from '../lib/operationsApi';
+import {fetchPlatformSkConfig, updatePlatformSkConfig, modelSlotError, type ModelSlots as Draft, type PlatformSkConfigData} from '../lib/operationsApi';
 import {field, useMigration, type Access} from './useMigration';
 import {useUnsavedChanges} from './UnsavedChanges';
 
@@ -16,18 +16,25 @@ export function ModelPolicy() {
 function blockers(config:PlatformSkConfigData) {
   const model=config.default_distill_model;
   const verify=config.default_verify_model || model;
+  const second=config.secondary_verify_model?.trim();
   const issues=[];
+  const problem=modelSlotError(config);
+  if(problem) issues.push(problem);
   if(!config.bound) issues.push('未绑定平台凭据');
   if(!config.base_url) issues.push('未配置平台网关');
   if(!model) issues.push('未配置推理模型');
-  for(const name of new Set([model,verify])) {
-    if(name && !config.model_budgets?.some(b=>b.model===name && b.input_limit>0))
-      issues.push(`${name===model?'推理':'核对'}模型缺少可用预算`);
+  for(const name of new Set([model,verify,second])) {
+    const budget=config.model_budgets?.find(b=>b.model===name);
+    if(name && !(budget && budget.input_limit>0 && (name===model || (budget.audit_input_limit ?? budget.input_limit)>0)))
+      issues.push(`${name===model?'推理模型':name===second?'核对模型 2':'核对模型'}缺少可用预算`);
   }
   return issues;
 }
 
-type Draft = Pick<PlatformSkConfigData,'default_distill_model'|'default_verify_model'>;
+function sameSlots(a:Draft,b:Draft) {
+  return a.default_distill_model===b.default_distill_model && a.default_verify_model===b.default_verify_model &&
+    (a.secondary_verify_model ?? '')===(b.secondary_verify_model ?? '');
+}
 
 // Kept in the workspace so history and baseline selection do not unmount the draft.
 export function usePlatformModels(access:Access, admin:boolean, invalidate:()=>void) {
@@ -35,7 +42,8 @@ export function usePlatformModels(access:Access, admin:boolean, invalidate:()=>v
   const [config,setConfig]=useState<PlatformSkConfigData>();
   const [draft,setDraft]=useState<Draft>();
   const [saved,setSaved]=useState(false);
-  const issues=config?blockers(config):[];
+  const issues=config?blockers({...config,...draft}):[];
+  const invalid=!!draft && !!modelSlotError(draft);
   const dirty=!!draft;
   useUnsavedChanges(dirty);
   async function load() {
@@ -46,16 +54,17 @@ export function usePlatformModels(access:Access, admin:boolean, invalidate:()=>v
     if(data){
       invalidate();
       setConfig(data);
-      if(draft && draft.default_distill_model===data.default_distill_model && draft.default_verify_model===data.default_verify_model) setDraft(undefined);
+      if(draft && sameSlots(draft,data)) setDraft(undefined);
     }
   }
   useEffect(()=>{if(admin) void load();},[admin]);
   async function save() {
-    if(!admin || !config || busy || !draft || conflict) return;
+    if(!admin || !config || busy || !draft || conflict || invalid) return;
     invalidate();
     const data=await request(signal=>updatePlatformSkConfig({
       expected_version:config.version,secret_action:'keep',base_url:config.base_url,
       default_distill_model:draft.default_distill_model.trim(),default_verify_model:draft.default_verify_model.trim(),
+      secondary_verify_model:(draft.secondary_verify_model ?? '').trim(),
     },signal));
     if(data){
       invalidate();
@@ -68,9 +77,13 @@ export function usePlatformModels(access:Access, admin:boolean, invalidate:()=>v
     if(!config || busy) return;
     invalidate();
     setSaved(false);
-    setDraft(next.default_distill_model===config.default_distill_model && next.default_verify_model===config.default_verify_model ? undefined : next);
+    setDraft(sameSlots(next,config) ? undefined : next);
   }
-  return {config,values:draft ?? config,dirty,issues,edit,load,save,busy,error,conflict,saved,
+  const values=draft ?? (config && {
+    default_distill_model:config.default_distill_model,default_verify_model:config.default_verify_model,
+    secondary_verify_model:config.secondary_verify_model ?? '',
+  });
+  return {config,values,dirty,invalid,issues,edit,load,save,busy,error,conflict,saved,
     blocked:admin && (!config || dirty || !!error || issues.length>0)};
 }
 
@@ -80,16 +93,19 @@ export function PlatformModels({models,disabled}:{models:ReturnType<typeof usePl
     <legend>当前平台配置 · 修改影响所有项目</legend>
     {config && values && <>
       <p>版本 {config.version} · 推理 {config.default_distill_model || '未配置'} · 核对 {config.default_verify_model || '沿用推理模型'}
+        {config.secondary_verify_model && ` · 核对 2 ${config.secondary_verify_model}`}
         {config.default_distill_model && (!config.default_verify_model || config.default_verify_model===config.default_distill_model) && '（两步使用同一模型）'}</p>
       {issues.length>0 && <p role="alert">跨篇合成受阻 · {issues.join('、')}。请在下方修改模型，凭据和预算请到平台设置核对。</p>}
       {dirty && <p>以下为未保存的模型草稿，请与上方平台配置核对。</p>}
-      <div className="grid gap-2 md:grid-cols-2">
+      <div className="grid gap-2 md:grid-cols-3">
         <label>推理模型<input className={field+' block w-full'} maxLength={128} value={values.default_distill_model}
-          onChange={e=>edit({default_distill_model:e.target.value,default_verify_model:values.default_verify_model})}/></label>
+          onChange={e=>edit({...values,default_distill_model:e.target.value})}/></label>
         <label>核对模型<input className={field+' block w-full'} maxLength={128} value={values.default_verify_model}
-          onChange={e=>edit({default_distill_model:values.default_distill_model,default_verify_model:e.target.value})}/></label>
+          onChange={e=>edit({...values,default_verify_model:e.target.value})}/></label>
+        <label>核对模型 2（可选）<input className={field+' block w-full'} maxLength={128} value={values.secondary_verify_model ?? ''}
+          onChange={e=>edit({...values,secondary_verify_model:e.target.value})}/></label>
       </div>
-      <button className={field} disabled={!dirty || conflict} onClick={()=>void save()}>保存平台模型</button>
+      <button className={field} disabled={!dirty || conflict || models.invalid} onClick={()=>void save()}>保存平台模型</button>
       {dirty && <button className={field} onClick={()=>edit(config)}>撤销模型修改</button>}
     </>}
     <button className={field} onClick={()=>void load()}>重新读取平台配置</button>

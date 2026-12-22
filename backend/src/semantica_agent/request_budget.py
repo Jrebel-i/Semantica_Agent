@@ -30,6 +30,9 @@ class ModelBudget(BaseModel):
     synthesis_output: PositiveInt | None = None
     synthesis_response_bytes: PositiveInt | None = None
     synthesis_reduce_bytes: PositiveInt | None = None
+    audit_output: PositiveInt | None = None
+    audit_response_bytes: PositiveInt | None = None
+    audit_target_input: PositiveInt | None = None
 
     @model_validator(mode="after")
     def validate_synthesis_limits(self):
@@ -41,7 +44,39 @@ class ModelBudget(BaseModel):
             raise ValueError("synthesis_response_bytes exceeds the memory limit")
         if self.synthesis_reduce_bytes is not None and self.synthesis_reduce_bytes > 64_000:
             raise ValueError("synthesis_reduce_bytes exceeds the request limit")
+        if self.audit_output is not None and self.audit_output > min(self.output, 32_000):
+            raise ValueError("audit_output exceeds the output limit")
+        if self.audit_response_bytes is not None and self.audit_response_bytes > 1_048_576:
+            raise ValueError("audit_response_bytes exceeds the memory limit")
+        if self.audit_target_input is not None and self.audit_target_input > 64_000:
+            raise ValueError("audit_target_input exceeds the request limit")
         return self
+
+    @property
+    def configured_audit(self) -> bool:
+        return any(
+            v is not None
+            for v in (self.audit_output, self.audit_response_bytes, self.audit_target_input)
+        )
+
+    @property
+    def audit_output_reserve(self) -> int:
+        return min(self.output, self.audit_output or self.output_reserve)
+
+    @property
+    def audit_response_byte_limit(self) -> int:
+        return self.audit_response_bytes or self.response_byte_limit
+
+    @property
+    def audit_input_limit(self) -> int:
+        return max(
+            0,
+            min(
+                self.audit_target_input or self.target_input,
+                64_000,
+                self.window - self.audit_output_reserve - self.margin,
+            ),
+        )
 
     @property
     def configured_synthesis(self) -> bool:
@@ -74,15 +109,25 @@ class ModelBudget(BaseModel):
 
     @property
     def version(self) -> str:
+        fields = {"window", "output", "margin", "target_input"}
+        if self.configured_audit:
+            policy = (
+                f"s16-v3:utf8_bytes:{self.input_limit}:{self.output_reserve}:"
+                f"{self.response_byte_limit}:{self.reduce_payload_limit}:"
+                f"{self.audit_input_limit}:{self.audit_output_reserve}:{self.audit_response_byte_limit}:"
+            )
+            return sha256((policy + self.model_dump_json()).encode()).hexdigest()
         if self.configured_synthesis:
+            fields.update(
+                {"synthesis_output", "synthesis_response_bytes", "synthesis_reduce_bytes"}
+            )
             policy = (
                 f"s16-v2:utf8_bytes:{self.input_limit}:{self.output_reserve}:"
                 f"{self.response_byte_limit}:{self.reduce_payload_limit}:"
             )
-            return sha256((policy + self.model_dump_json()).encode()).hexdigest()
-        legacy = self.model_dump_json(include={"window", "output", "margin", "target_input"})
-        policy = f"s16-v1:utf8_bytes:{self.input_limit}:{self.output_reserve}:"
-        return sha256((policy + legacy).encode()).hexdigest()
+        else:
+            policy = f"s16-v1:utf8_bytes:{self.input_limit}:{self.output_reserve}:"
+        return sha256((policy + self.model_dump_json(include=fields)).encode()).hexdigest()
 
     def check_synthesis(self, request: bytes) -> int:
         if not request or len(request) > self.input_limit:

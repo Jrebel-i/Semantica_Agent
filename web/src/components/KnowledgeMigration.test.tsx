@@ -71,7 +71,7 @@ it('只有平台管理员可以保留凭据修改双模型，改后保留文档�
   await user.clear(screen.getByLabelText('推理模型'));
   await user.type(screen.getByLabelText('推理模型'),'new');
   await user.click(button('保存平台模型'));
-  expect(writes).toEqual([{expected_version:4,base_url:config.base_url,secret_action:'keep',default_distill_model:'new',default_verify_model:''}]);
+  expect(writes).toEqual([{expected_version:4,base_url:config.base_url,secret_action:'keep',default_distill_model:'new',default_verify_model:'',secondary_verify_model:''}]);
   expect(screen.queryByText('开始迁移')).toBeNull();
   expect(screen.getByRole('tabpanel',{name:'迁移任务'})).toHaveTextContent('目录/定义.md');
   await user.click(button('预览范围'));
@@ -140,6 +140,44 @@ it('模型编辑中止旧预览，保存期间不能预览，迟到结果不能�
   expect(button('开始迁移')).toBeEnabled();
 });
 
+it('核对模型 2 校验独立性和预算，支持保存及清空',async()=>{
+  const user=userEvent.setup();
+  const writes:unknown[]=[];
+  let config={version:1,base_url:'https://gateway.invalid',bound:true,default_distill_model:'primary',default_verify_model:'',
+    model_budgets:['primary','first','second'].map(model=>({model,input_limit:5000}))};
+  vi.stubGlobal('fetch',async(url:string,init:RequestInit)=>{
+    if(!url.endsWith('/admin/platform-sk')) return reply(page);
+    if(init.method==='PUT'){
+      const body=JSON.parse(String(init.body));
+      writes.push(body);
+      config={...config,...body,version:config.version+1};
+    }
+    return reply(config);
+  });
+  render(<ZoneADocumentsPanel project={project} platformAdmin canMigrate/>);
+  await openScope(user);
+  const second=await screen.findByLabelText('核对模型 2（可选）');
+  await user.type(second,'first');
+  expect(screen.getByText(/请先配置第一个核验模型/)).toBeVisible();
+  expect(button('保存平台模型')).toBeDisabled();
+  await user.type(screen.getByLabelText('核对模型'),'first');
+  expect(screen.getByText(/不能重复/)).toBeVisible();
+  expect(button('保存平台模型')).toBeDisabled();
+  await user.clear(second);
+  await user.type(second,'missing');
+  expect(screen.getByText(/核对模型 2缺少可用预算/)).toBeVisible();
+  await user.clear(second);
+  await user.type(second,'second');
+  await user.click(button('保存平台模型'));
+  expect(await screen.findByText(/版本 2.*核对 2 second/)).toBeVisible();
+  await user.clear(second);
+  await user.click(button('保存平台模型'));
+  expect(writes).toEqual([
+    expect.objectContaining({expected_version:1,default_verify_model:'first',secondary_verify_model:'second'}),
+    expect.objectContaining({expected_version:2,default_verify_model:'first',secondary_verify_model:''}),
+  ]);
+});
+
 it('平台配置版本冲突保留输入，撤权移除模型与预览且不再读取管理接口',async()=>{
   const user=userEvent.setup();
   let adminRequests=0;
@@ -157,10 +195,13 @@ it('平台配置版本冲突保留输入，撤权移除模型与预览且不再�
   expect(await screen.findByText(/未配置推理模型/)).toBeVisible();
   expect(button('预览范围')).toBeDisabled();
   await user.type(screen.getByLabelText('推理模型'),'model-1');
+  await user.type(screen.getByLabelText('核对模型'),'first');
+  await user.type(screen.getByLabelText('核对模型 2（可选）'),'second');
   await user.click(button('保存平台模型'));
   expect(await screen.findByText(/平台配置版本已变化/)).toBeVisible();
   await user.click(button('重新读取平台配置'));
   expect(await screen.findByText(/版本 3.*server-model/)).toBeVisible();
+  expect(screen.getByLabelText('核对模型 2（可选）')).toHaveValue('second');
   expect(screen.getByLabelText('推理模型')).toHaveValue('model-1');
   await user.click(button('迁移任务'));
   await user.click(button('返回范围选择'));

@@ -116,6 +116,8 @@ class Settings(BaseSettings):
         default="https://litellm-gateway.internal.corp/v1", min_length=1
     )
     approved_litellm_base_urls: str = "https://litellm-gateway.internal.corp/v1"
+    stage1_verification_protocol: Literal["legacy", "semantic_v2"] = "legacy"
+    stage2_verification_protocol: Literal["legacy", "semantic_v2"] = "legacy"
     platform_model_budgets: dict[str, ModelBudget] = Field(default_factory=dict)
     zone_a_model_budgets: dict[str, ModelBudget] = Field(default_factory=dict)
     zone_a_retry_low_effort_models: set[str] = Field(default_factory=set)
