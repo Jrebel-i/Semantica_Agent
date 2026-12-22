@@ -3349,6 +3349,30 @@ def test_wave5_abbreviation_requires_valid_unfenced_table(invalid):
                 applicable_scope=bad_pred,
             ),
         )
+    for prose_src, prose_claim, prose_scope in (
+        (
+            "第 i 项占比 = 第 i 项金额 / 总额 × 100%",
+            "第 i 项占比 = 第 i 项金额 / 总额 × 100%。",
+            "各项占比",
+        ),
+        (
+            "| 有效条件 | 先生成 `is_valid`，再筛选 `is_valid = 'Y'`；说明 |",
+            "有效条件：先生成 is_valid，再筛选 is_valid = 'Y'；说明。",
+            "有效范围",
+        ),
+        (
+            "| 子项 | SUM(val) | 上述条件 + kind = 'A' | 说明 |",
+            "子项 = SUM(val)，必选条件为上述条件 + kind = 'A'，说明。",
+            "有效范围",
+        ),
+        (
+            "- 时间：`dt >= start_dt AND dt < end_dt`，左闭右开。",
+            "时间：dt >= start_dt AND dt < end_dt，左闭右开。",
+            "dt >= start_dt AND dt < end_dt",
+        ),
+    ):
+        p_item = _wave4_mention(prose_claim, 1, "filter", prose_scope)
+        assert not _audit_codes(prose_src, p_item)
     not_quoted_doc = doc.replace("x IN (1,2,3,4)", "NOT x IN ('A','B')")
     assert "MISSING_QUALIFIER" in _audit_codes(
         not_quoted_doc,

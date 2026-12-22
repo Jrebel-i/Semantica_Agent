@@ -214,6 +214,7 @@ def _has_abbreviated_in(text: str) -> bool:
 
 
 _SQL_DORIS_QUOTED = re.compile(r"'(?:\\.|''|[^'\\])*'|\"(?:\\.|\"\"|[^\"\\])*\"|`(?:``|[^`])*`")
+_SQL_STRING_QUOTED = re.compile(r"'(?:\\.|''|[^'\\])*'|\"(?:\\.|\"\"|[^\"\\])*\"")
 _SQL_DORIS_QUOTE_OR_COMMENT = re.compile(
     r"'(?:\\.|''|[^'\\])*'|\"(?:\\.|\"\"|[^\"\\])*\"|`(?:``|[^`])*`|/\*.*?\*/|--[^\r\n]*",
     re.S,
@@ -265,7 +266,7 @@ def _canonical_sql_predicate(fragment: str) -> tuple[str, bool] | None:
     if not comment_free:
         return None
     keyword_hit = bool(_SQL_PRED_HINT.search(comment_free))
-    unquoted = _SQL_DORIS_QUOTED.sub(" '' ", comment_free)
+    unquoted = _SQL_STRING_QUOTED.sub(" '' ", comment_free)
     comp_hit = (
         not keyword_hit
         and not re.search(r"https?://", unquoted, re.I)
@@ -274,12 +275,15 @@ def _canonical_sql_predicate(fragment: str) -> tuple[str, bool] | None:
     )
     if not keyword_hit and not comp_hit:
         return None
+    has_cjk = bool(re.search(r"[\u4e00-\u9fff]", unquoted))
     candidate = _ABBREV_IN_TAIL.sub(
         ", '__ABBREV__'", _ABBREV_IN_EMPTY.sub("IN ('__ABBREV__')", normalized)
     )
     try:
         tree = sqlglot.parse_one(candidate, read="doris")
     except (sqlglot.errors.SqlglotError, RecursionError):
+        if comp_hit and has_cjk:
+            return None
         return (f"RAW:{re.sub(r'\s+', ' ', comment_free).lower()}", True)
     if isinstance(tree, exp.Alias) and re.search(r"[\u4e00-\u9fff]", tree.alias):
         tree = tree.this
@@ -305,7 +309,10 @@ def _canonical_sql_predicate(fragment: str) -> tuple[str, bool] | None:
             isinstance(node, exp.AggFunc) for node in tree.expression.walk()
         ):
             return None
-        if not any(_SQL_ASCII_COL.fullmatch(col.name) for col in tree.find_all(exp.Column)):
+        cols = list(tree.find_all(exp.Column))
+        if not cols or any(re.search(r"[\u4e00-\u9fff]", col.name) for col in cols):
+            return None
+        if not any(_SQL_ASCII_COL.fullmatch(col.name) for col in cols):
             return None
     for node in tree.walk():
         node.comments = None
@@ -385,11 +392,36 @@ def _split_clauses_quote_aware(text: str) -> list[str]:
 
 
 def _extract_sql_predicates(text: str) -> list[tuple[str, bool]]:
-    fragments = _split_table_cells_quote_aware(text) if "|" in text else [text]
+    lines = text.splitlines() if "\n" in text else [text]
+    fragments = []
+    for line in lines:
+        cleaned = re.sub(r"^\s*[+\-*•]\s+", "", line) if len(lines) > 1 else line
+        fragments.extend(_split_table_cells_quote_aware(cleaned) if "|" in cleaned else [cleaned])
     results = []
     for frag in fragments:
         item = _canonical_sql_predicate(frag)
         if item is None:
+            unquoted = _SQL_STRING_QUOTED.sub(" '' ", frag)
+            if not re.search(r"[\u4e00-\u9fff]", unquoted):
+                continue
+            if not (_SQL_PRED_HINT.search(frag) or _SQL_COMP_OP.search(unquoted)):
+                continue
+            extracted = []
+            if "`" in frag:
+                extracted = [
+                    parsed
+                    for m in re.findall(r"`([^`\r\n]+)`", frag)
+                    if (parsed := _canonical_sql_predicate(m)) is not None
+                    and not parsed[0].startswith("RAW:")
+                ]
+            if not extracted:
+                extracted = [
+                    parsed
+                    for m in _SQL_EMBEDDED_SPAN.finditer(frag)
+                    if (parsed := _canonical_sql_predicate(m.group(0))) is not None
+                    and not parsed[0].startswith("RAW:")
+                ]
+            results.extend(extracted)
             continue
         if item[0].startswith("RAW:"):
             extracted = []
