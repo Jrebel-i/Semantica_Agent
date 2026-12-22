@@ -774,9 +774,9 @@ def serialize_request(stage: str, model: str, budget: ModelBudget, **data: Any) 
     return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
 
 
-def _extract_json_object(raw_text: str, *, stage: str) -> dict[str, Any]:
+def _extract_json_object(raw_text: str, *, stage: str, semantic: bool = False) -> dict[str, Any]:
     text = raw_text.strip()
-    fence_m = _JSON_FENCE_RE.search(text)
+    fence_m = _JSON_FENCE_RE.fullmatch(text) if semantic else _JSON_FENCE_RE.search(text)
     if fence_m:
         text = fence_m.group(1).strip()
     try:
@@ -796,11 +796,83 @@ def _extract_json_object(raw_text: str, *, stage: str) -> dict[str, Any]:
     return parsed
 
 
+def serialize_semantic_request(
+    *,
+    model: str,
+    budget: ModelBudget,
+    system_prompt: str,
+    payload: dict[str, Any],
+    disable_thinking: bool = False,
+    audit: bool = False,
+) -> bytes:
+    body = dict(
+        model=model,
+        temperature=0,
+        max_tokens=budget.audit_output_limit if audit else budget.output,
+        messages=[
+            dict(role="system", content=system_prompt),
+            dict(
+                role="user", content=json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            ),
+        ],
+    )
+    if disable_thinking:
+        body["thinking"] = {"type": "disabled"}
+    return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
+
+
 class HttpPlatformDualModelClient:
     """OpenAI-compatible `/chat/completions` client exclusively using Platform SK."""
 
     def __init__(self, *, timeout_seconds: float = 90.0) -> None:
         self._timeout = timeout_seconds
+
+    def call_semantic_stage(
+        self,
+        *,
+        stage: str,
+        base_url: str,
+        api_key: str,
+        model: str,
+        budget: ModelBudget,
+        call_id: str,
+        system_prompt: str,
+        payload: dict[str, Any],
+        disable_thinking: bool = False,
+        audit: bool = False,
+        wire_limit: int | None = None,
+        response_byte_limit: int | None = None,
+    ) -> dict[str, Any]:
+        if response_byte_limit is None:
+            response_byte_limit = (
+                budget.audit_response_byte_limit if audit else budget.response_byte_limit
+            )
+        if wire_limit is None:
+            wire_limit = (
+                max(65_536, 2 * response_byte_limit)
+                if audit and budget.configured_audit
+                else 65_536
+            )
+        body = serialize_semantic_request(
+            model=model,
+            budget=budget,
+            system_prompt=system_prompt,
+            payload=payload,
+            disable_thinking=disable_thinking,
+            audit=audit,
+        )
+        (budget.check_audit if audit else budget.check)(body)
+        return self._complete(
+            stage,
+            base_url,
+            api_key,
+            call_id,
+            body,
+            budget.audit_output_limit if audit else budget.output,
+            semantic=True,
+            wire_limit=wire_limit,
+            response_byte_limit=response_byte_limit,
+        )
 
     def _chat_completion_json(
         self,
@@ -813,9 +885,26 @@ class HttpPlatformDualModelClient:
         call_id: str,
         **data: Any,
     ) -> dict[str, Any]:
-        endpoint = f"{base_url.rstrip('/')}/chat/completions"
         req_body = serialize_request(stage, model, budget, **data)
         budget.check(req_body)
+        return self._complete(
+            stage, base_url, api_key, call_id, req_body, budget.output, semantic=False
+        )
+
+    def _complete(
+        self,
+        stage,
+        base_url,
+        api_key,
+        call_id,
+        req_body,
+        max_tokens,
+        *,
+        semantic,
+        wire_limit=65_536,
+        response_byte_limit=65_536,
+    ):
+        endpoint = f"{base_url.rstrip('/')}/chat/completions"
         req = urllib.request.Request(
             endpoint,
             data=req_body,
@@ -829,7 +918,36 @@ class HttpPlatformDualModelClient:
         )
         try:
             with urllib.request.urlopen(req, timeout=self._timeout) as resp:
-                raw_resp = resp.read().decode("utf-8")
+                content_length = (
+                    (getattr(resp, "headers", {}).get("Content-Length") or "").strip()
+                    if semantic
+                    else ""
+                )
+                raw_bytes = resp.read(wire_limit + 1) if semantic else resp.read()
+                if semantic and len(raw_bytes) > wire_limit:
+                    raise DualModelCallError(
+                        stage=stage,
+                        code="MIGRATION_MODEL_OUTPUT_LIMIT",
+                        message="模型响应体超过允许字节上限",
+                    )
+                if (
+                    content_length
+                    and content_length.isascii()
+                    and content_length.isdigit()
+                    and len(raw_bytes) < int(content_length)
+                ):
+                    raise DualModelCallError(
+                        stage=stage,
+                        code="MIGRATION_MODEL_UNREACHABLE",
+                        message="网关响应未完整接收",
+                    )
+                raw_resp = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            if not semantic:
+                raise
+            raise DualModelCallError(
+                stage=stage, code="MIGRATION_MODEL_INVALID_RESPONSE", message="响应编码无效"
+            ) from exc
         except urllib.error.HTTPError as exc:
             raise DualModelCallError(
                 stage=stage,
@@ -851,7 +969,7 @@ class HttpPlatformDualModelClient:
             choice = outer["choices"][0]
             if (
                 choice.get("finish_reason") == "length"
-                or usage.get("completion_tokens", 0) > budget.output
+                or usage.get("completion_tokens", 0) > max_tokens
             ):
                 raise DualModelCallError(
                     stage=stage,
@@ -860,7 +978,18 @@ class HttpPlatformDualModelClient:
                 )
             if choice.get("finish_reason") not in (None, "stop"):
                 raise ValueError("Incomplete model output")
-            content = str(choice["message"]["content"])
+            content = choice["message"]["content"]
+            if semantic:
+                if not isinstance(content, str):
+                    raise ValueError("Invalid completion content")
+                if len(content.encode("utf-8")) > response_byte_limit:
+                    raise DualModelCallError(
+                        stage=stage,
+                        code="MIGRATION_MODEL_OUTPUT_LIMIT",
+                        message="模型输出超过允许字节上限",
+                    )
+            else:
+                content = str(content)
         except DualModelCallError:
             raise
         except (ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
@@ -869,7 +998,9 @@ class HttpPlatformDualModelClient:
                 code="MIGRATION_MODEL_INVALID_RESPONSE",
                 message=f"Malformed completion envelope from Platform gateway during {stage}",
             ) from exc
-        reply = _extract_json_object(content, stage=stage)
+        reply = _extract_json_object(content, stage=stage, semantic=semantic)
+        if semantic:
+            return reply
         # Free-text concerns carry no authority. Keep each as a blocking warning,
         # leaving malformed items and all evidence to the strict validators.
         pending = reply.get("pending_verification_items")

@@ -129,6 +129,15 @@ class ModelBudget(BaseModel):
             policy = f"s16-v1:utf8_bytes:{self.input_limit}:{self.output_reserve}:"
         return sha256((policy + self.model_dump_json(include=fields)).encode()).hexdigest()
 
+    @property
+    def audit_output_limit(self) -> int:
+        return self.audit_output_reserve
+
+    def check_audit(self, request: bytes) -> int:
+        if not request or len(request) > self.audit_input_limit:
+            raise BudgetError("本轮完整请求超出核验模型可用输入")
+        return len(request)
+
     def check_synthesis(self, request: bytes) -> int:
         if not request or len(request) > self.input_limit:
             raise BudgetError("本轮完整请求超出后台模型可用输入")

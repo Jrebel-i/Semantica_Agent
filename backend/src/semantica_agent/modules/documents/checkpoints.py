@@ -26,6 +26,15 @@ class Superseded(Exception):
     """The task was retried or completed while this worker was running."""
 
 
+def latest_migration_call(session: Session, task_id: str) -> ZoneAMigrationCall | None:
+    return session.scalar(
+        select(ZoneAMigrationCall)
+        .filter_by(task_id=task_id)
+        .order_by(ZoneAMigrationCall.created_at.desc(), ZoneAMigrationCall.call_id.desc())
+        .limit(1)
+    )
+
+
 @dataclass
 class Checkpoints:
     factory: sessionmaker
@@ -33,7 +42,25 @@ class Checkpoints:
     attempt: int
     digest: str
     limited_call: str | None = None
-    retried_json: bool = False
+    last_success_id: str | None = None
+
+    def _retry_marker(self):
+        return json.dumps({"invalid_json_retry_attempt": self.attempt}, separators=(",", ":"))
+
+    def _retry_used(self, session):
+        return (
+            session.scalar(
+                select(ZoneAMigrationCall.call_id)
+                .filter_by(
+                    task_id=self.task_id,
+                    state="failed",
+                    error_code="MIGRATION_MODEL_INVALID_JSON",
+                    response_json=self._retry_marker(),
+                )
+                .limit(1)
+            )
+            is not None
+        )
 
     def lock(self, session: Session) -> ZoneAMigrationTask:
         if session.get_bind().dialect.name == "sqlite":
@@ -56,14 +83,35 @@ class Checkpoints:
         ):
             raise Superseded
         if row.batch_plan_sha256 and row.batch_plan_sha256 != self.digest:
-            raise DualModelCallError(
+            error = DualModelCallError(
                 stage="plan",
                 code="BATCH_PLAN_CHANGED",
                 message="分片计划、模型或提示版本变化，请恢复原配置后重试",
             )
+            if row.status == "pending" and (prior := latest_migration_call(session, self.task_id)):
+                error.call_id = prior.call_id
+            raise error
         return row
 
     def freeze(self, pieces: list[Piece], generate: Model, verify: Model) -> None:
+        self._freeze(pieces, generate.name, verify.name, semantic=False)
+
+    def freeze_semantic_v2(
+        self, pieces: list[Piece], generate_model: str, verify_model: str
+    ) -> None:
+        self._freeze(pieces, generate_model, verify_model, semantic=True)
+
+    def mark_batch_stage(self, number: int, stage: str) -> None:
+        with self.factory.begin() as session:
+            self.lock(session)
+            batch = session.get(ZoneAMigrationBatch, (self.task_id, number))
+            if batch is None:
+                raise DualModelCallError(
+                    stage="plan", code="CHECKPOINT_INCOMPLETE", message="分片记录缺失"
+                )
+            batch.stage = stage
+
+    def _freeze(self, pieces, generate_model, verify_model, *, semantic):
         with self.factory.begin() as session:
             task = self.lock(session)
             task.status = "migrating"
@@ -73,9 +121,16 @@ class Checkpoints:
             if doc.latest_version_id == task.version_id:
                 doc.migration_status = "migrating"
             if task.batch_plan_sha256:
-                if len(pieces) != len(task.batches) or any(
-                    row.number != n or json.loads(row.anchor_json) != pieces[n - 1].anchor()
-                    for n, row in enumerate(task.batches, 1)
+                try:
+                    matches = len(pieces) == len(task.batches) and all(
+                        row.number == n and json.loads(row.anchor_json) == pieces[n - 1].anchor()
+                        for n, row in enumerate(task.batches, 1)
+                    )
+                except (TypeError, ValueError):
+                    matches = False
+                if not matches or (
+                    semantic
+                    and (task.generate_model, task.verify_model) != (generate_model, verify_model)
                 ):
                     raise DualModelCallError(
                         stage="plan", code="CHECKPOINT_INCOMPLETE", message="已冻结的分片记录不完整"
@@ -84,15 +139,16 @@ class Checkpoints:
             legacy = (
                 task.generated_payload_json
                 if (
-                    len(pieces) == 1
-                    and task.generate_model == generate.name
+                    not semantic
+                    and len(pieces) == 1
+                    and task.generate_model == generate_model
                     and "generated" in json.loads(task.completed_stages_json)
                 )
                 else None
             )
             task.batch_plan_sha256 = self.digest
-            task.generate_model = generate.name
-            task.verify_model = verify.name
+            task.generate_model = generate_model
+            task.verify_model = verify_model
             task.batches = [
                 ZoneAMigrationBatch(
                     number=n,
@@ -178,7 +234,9 @@ class Checkpoints:
             receipt.state = "unknown"
         elif not keep:
             task.outstanding_call_id = None
-        receipt.response_json = encoded
+        receipt.response_json = (
+            self._retry_marker() if error == "MIGRATION_MODEL_INVALID_JSON" else encoded
+        )
         receipt.error_code = error
         receipt.updated_at = task.updated_at = datetime.now(UTC)
 
@@ -193,6 +251,7 @@ class Checkpoints:
                 code="MODEL_RESULT_UNKNOWN",
                 message="外部调用尚未确认，请核对网关记录后重试",
             )
+        exc.call_id = call_id
         if legacy and exc.code == "MIGRATION_MODEL_OUTPUT_LIMIT":
             self.limited_call = call_id
         with self.factory.begin() as session:
@@ -223,15 +282,39 @@ class Checkpoints:
                 )
             )
             if cached:
-                return json.loads(cached.response_json)
+                try:
+                    reply = json.loads(cached.response_json)
+                    if not isinstance(reply, dict) or cached.model_name != model_name:
+                        raise ValueError
+                    if validate_fn:
+                        validate_fn(reply)
+                except (TypeError, ValueError, KeyError, IndexError) as exc:
+                    raise DualModelCallError(
+                        stage=stage, code="CHECKPOINT_INCOMPLETE", message="已保存的请求回执无效"
+                    ) from exc
+                self.last_success_id = cached.call_id
+                return reply
             if task.outstanding_call_id or session.scalar(calls.filter_by(state="sent")):
                 raise Superseded
             check_fn()
             prior_stage = task.stage
-            task.stage = "generating" if stage == "generate" else "verifying"
+            task.stage = "generating" if stage in {"generate", "extract", "repair"} else "verifying"
             call_id = self._send(session, task, number, stage, role, model_name, request_sha256)
         try:
-            reply = call_fn(call_id)
+            try:
+                reply = call_fn(call_id)
+            except DualModelCallError as error:
+                if error.code != "MIGRATION_MODEL_INVALID_JSON":
+                    raise
+                with self.factory.begin() as session:
+                    task = self.lock(session)
+                    if self._retry_used(session):
+                        raise
+                    self._resolve(session, task, call_id, error=error.code)
+                    call_id = self._send(
+                        session, task, number, stage, role, model_name, request_sha256
+                    )
+                reply = call_fn(call_id)
             try:
                 if not isinstance(reply, dict):
                     raise TypeError
@@ -250,6 +333,7 @@ class Checkpoints:
             task = self.lock(session)
             self._resolve(session, task, call_id, encoded=encoded)
             task.stage = prior_stage
+        self.last_success_id = call_id
         return json.loads(encoded)
 
     def invoke(
@@ -274,7 +358,12 @@ class Checkpoints:
                 # An overlapping worker might still commit this result. A lost
                 # worker can only be replaced after explicit reconciliation.
                 raise Superseded
-            request_hash = sha256(model.check(stage, payload)).hexdigest()
+            try:
+                request_hash = sha256(model.check(stage, payload)).hexdigest()
+            except DualModelCallError as exc:
+                if prior := latest_migration_call(session, self.task_id):
+                    exc.call_id = prior.call_id
+                raise
             task.stage = batch.stage = active
             call_id = self._send(session, task, number, stage, "", model.name, request_hash)
 
@@ -284,16 +373,17 @@ class Checkpoints:
             except DualModelCallError as error:
                 # A complete response with malformed JSON is a known receipt.
                 # Allow one extra call across all pieces of this task attempt.
-                if error.code != "MIGRATION_MODEL_INVALID_JSON" or self.retried_json:
+                if error.code != "MIGRATION_MODEL_INVALID_JSON":
                     raise
                 with self.factory.begin() as session:
                     task = self.lock(session)
+                    if self._retry_used(session):
+                        raise
                     batch = session.get(ZoneAMigrationBatch, key)
                     if task.outstanding_call_id != call_id or batch.stage != active:
                         raise Superseded from error
                     self._resolve(session, task, call_id, error=error.code)
                     call_id = self._send(session, task, number, stage, "", model.name, request_hash)
-                self.retried_json = True
                 reply = call(call_id)
             if not isinstance(reply, dict):
                 raise DualModelCallError(

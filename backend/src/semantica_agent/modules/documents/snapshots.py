@@ -97,8 +97,15 @@ def candidate_bytes(session: Session, project_id: str, task_id: str) -> bytes:
         mentions.append(item)
     if len(mentions) != len(audited["verified_mentions"]):
         raise _invalid()
+    semantic = {}
+    if receipt := audited.get("semantic_audit"):
+        semantic = dict(
+            semantic_audit_receipt_sha256=hashlib.sha256(_encode(receipt)).hexdigest(),
+            semantic_mentions=receipt["mentions_full"],
+        )
     return _encode(
         dict(
+            **semantic,
             format_version=1,
             project_id=project_id,
             task_id=task_id,
