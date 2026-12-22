@@ -35,14 +35,15 @@ _COMMON = (
 )
 _EXTRACT = (
     "Extract all business statements, negations, scope, formulas, units, filters, conditions, "
-    "exceptions and effective dates. Use source_coverage once per span with exact range and "
-    "offsets. Use unique mention_ids and candidate_ids within this piece. Anchor each to "
-    "supporting lines within one span, copy fragment offsets. EXTRACTED links all and only "
-    "its mentions. Skip only nonsemantic text with skip_reason. Flag unresolved references. "
-    "Never infer physical bindings. For knowledge_only omit physical fields. Use DEFINITIONAL "
-    "(DISCUSSION_OR_TEMPORAL only for scoped and dated changes): definition/filter -> primary_def, "
-    "enum -> enum_dict, formula -> formula, exception/boundary -> boundary_patch. "
-    "SCENARIO_CONTEXT: "
+    "exceptions and effective dates. Every input span MUST appear once in source_coverage with "
+    "exact start_line, end_line, start_offset and end_offset. Use compact unique mention_ids "
+    "(m1, m2...) and candidate_ids (c1, c2...) within this piece, with concise summary_claim. "
+    "Anchor each to supporting lines within one span, copy fragment offsets. EXTRACTED links "
+    "all and only its mentions. Skip only nonsemantic text with skip_reason. Flag unresolved "
+    "references. Never infer physical bindings. For knowledge_only omit physical fields. "
+    "Use DEFINITIONAL (DISCUSSION_OR_TEMPORAL only for scoped and dated changes): "
+    "definition/filter -> primary_def, enum -> enum_dict, formula -> formula, "
+    "exception/boundary -> boundary_patch. SCENARIO_CONTEXT: "
     "process/scenario/reference -> context. SKIP_DISTILL: skip -> note. Never hide restrictions "
     "in narrative or skip. Report only genuine contradictory "
     "business rules as questions with two different verbatim quotes on distinct full owned lines. "
@@ -65,9 +66,8 @@ _AUDIT = (
     "and FAIL_REPAIRABLE with hints or FAIL_BLOCKING. Quotes must be verbatim from that source. "
 )
 _LOCAL = (
-    "Check every own_inventory obligation once. COVERED cites supporting mention_ids in "
-    "claim_ids. Use MISSING or DISTORTED otherwise. Check both quotes and the impact of each "
-    "proposed contradiction. "
+    "Check each own_inventory obligation once. COVERED claim_ids MUST be mentions[].mention_id "
+    "only (never candidate_id); else claim_ids=[]. Check question quotes and impact. "
 )
 _CROSS = (
     "Audit one source doc_cross_piece. Reconcile repeated terms and governing evidence across "
@@ -118,7 +118,7 @@ def plan_digest_v2(policy, parser_version, content_sha256, project_type, pieces)
                     piece.anchor(),
                     piece.lines,
                     piece.context,
-                    [s.wire() for s in group_spans(piece, n)],
+                    [s.wire() for s in group_spans(piece, n, initial_fence=piece.initial_fence)],
                 ],
                 sort_keys=True,
                 ensure_ascii=False,
@@ -160,7 +160,7 @@ def _primary_payload(piece, spans, project_type):
 
 def prepare_plan(settings, policy, lines, sections, parser_version, content_sha256, project_type):
     def preflight(piece, spans):
-        if len(spans) > 128:
+        if len(spans) > 24:
             raise DualModelCallError(
                 stage="plan", code="MODEL_WINDOW_EXCEEDED", message="单片来源数超限"
             )

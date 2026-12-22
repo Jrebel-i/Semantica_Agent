@@ -153,10 +153,11 @@ def partition(lines, sections, limit, preflight):
     header = None
     in_fence: str | None = None
     start = 0
+    line_limit = min(8000, max(2000, limit // 2))
 
     def check(piece):
         if (
-            any(len(r["text"].encode()) > 2000 for r in piece.lines)
+            any(len(r["text"].encode()) > line_limit for r in piece.lines)
             or len(json.dumps(piece.lines, ensure_ascii=False).encode()) > limit
         ):
             raise DualModelCallError(
@@ -168,7 +169,11 @@ def partition(lines, sections, limit, preflight):
         refs = _context(lines, headings, start, crumbs, header, offset)
         for ref in refs:
             original = lines[ref["line_no"] - 1]
-            if ref["kind"] == "premise" and not offset and len(original["text"].encode()) <= 2000:
+            if (
+                ref["kind"] == "premise"
+                and not offset
+                and len(original["text"].encode()) <= line_limit
+            ):
                 ref.update(text=original["text"], start_offset=0)
         return refs
 

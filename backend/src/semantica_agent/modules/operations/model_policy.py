@@ -211,10 +211,7 @@ def resolve_model_policy(
             else budget.response_byte_limit
         )
         wire_limit = (
-            max(65_536, 2 * response_limit)
-            if stage2
-            or (protocol == "semantic_v2" and role != "primary" and budget.configured_audit)
-            else 65_536
+            max(65_536, 2 * response_limit) if stage2 or protocol == "semantic_v2" else 65_536
         )
         return ModelSpec(
             role,
