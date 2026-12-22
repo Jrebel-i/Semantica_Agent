@@ -5,9 +5,11 @@ import threading
 from dataclasses import dataclass
 from hashlib import sha256
 
-from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory
-from semantica_agent.modules.operations.model_policy import resolve_model_policy
+from semantica_agent.modules.operations.model_policy import (
+    ResolvedModelPolicy,
+    resolve_model_policy,
+)
 from semantica_agent.request_budget import BudgetError
 
 from . import investigation, semantic_extract, synthesis
@@ -111,14 +113,15 @@ def plan(target, sources, models):
         yield current
 
 
+def platform_policy(engine, settings) -> ResolvedModelPolicy:
+    return resolve_model_policy(engine, settings, stage2=True)
+
+
 def platform(engine, settings):
-    if settings.stage2_verification_protocol != "legacy":
-        raise AppError(
-            status_code=412,
-            code="MODEL_POLICY_INVALID",
-            message="当前版本尚未启用 semantic_v2 二阶段多模型核验执行",
-        )
-    policy = resolve_model_policy(engine, settings, stage2=True, protocol_version="legacy")
+    return _platforms(platform_policy(engine, settings))
+
+
+def _platforms(policy):
 
     def platform_for(spec):
         return investigation._Platform(
@@ -131,7 +134,7 @@ def platform(engine, settings):
             spec.wire_limit,
         )
 
-    return platform_for(policy.primary), platform_for(policy.verifiers[0])
+    return tuple(map(platform_for, (policy.primary, *policy.verifiers)))
 
 
 def request_id(run_id, token, stage):
@@ -153,7 +156,8 @@ class Calls:
         self.settings = settings
         self.run = run
         self.client = client
-        self.models = platform(engine, settings)
+        self.policy = platform_policy(engine, settings)
+        self.models = _platforms(self.policy)
         self.received = False
         self.dispatched = False
         self._usage_lock = threading.Lock()
@@ -169,7 +173,15 @@ class Calls:
             if not live or live.version != self.run.version:
                 raise BudgetError("执行版本已变化")
             authorize(db, live, self.settings, self.job)
-        if self.models != platform(self.engine, self.settings):
+        current = platform_policy(self.engine, self.settings)
+        if (
+            self.models != _platforms(current)
+            or self.policy.protocol_version != current.protocol_version
+            or (
+                self.policy.protocol_version == "semantic_v2"
+                and self.policy.policy_digest != current.policy_digest
+            )
+        ):
             raise BudgetError("平台模型配置已变化")
 
     def preflight_request(self, model, stage, request):

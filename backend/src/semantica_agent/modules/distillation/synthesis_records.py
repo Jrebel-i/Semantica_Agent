@@ -105,8 +105,8 @@ def digest(value):
     return sha256(encoded(value)).hexdigest()
 
 
-def configuration(models):
-    return dict(
+def configuration(models, *, policy=None):
+    config = dict(
         models=[
             dict(
                 model=m.model,
@@ -122,6 +122,17 @@ def configuration(models):
             [semantic_extract.BatchSemanticExtract.model_json_schema(), Rule.model_json_schema()]
         ),
     )
+    if policy and policy.protocol_version == "semantic_v2":
+        from . import semantic_verify
+
+        config.update(
+            rules=semantic_verify.RULES_V2,
+            protocol=semantic_verify.PROTOCOL_V2,
+            policy_digest=policy.policy_digest,
+            prompt=digest(semantic_verify.PROMPTS),
+            schema=digest([schema.model_json_schema() for schema in semantic_verify.SCHEMAS]),
+        )
+    return config
 
 
 def authorize(db, run, settings, job):
@@ -160,7 +171,7 @@ class Journal:
         self.factory = create_session_factory(calls.engine)
         self.calls = calls
         self.job = job
-        self.config = configuration(calls.models)
+        self.config = configuration(calls.models, policy=calls.policy)
         self.remaining = calls.settings.synthesis_map_batches_per_job
         self.progressed = False
         self._lock = threading.Lock()

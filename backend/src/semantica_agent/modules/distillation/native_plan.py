@@ -20,6 +20,7 @@ from semantica_agent.modules.semantics.native import (
     check_scalars,
 )
 from semantica_agent.modules.semantics.topics import parse_topic, sha
+from semantica_agent.semantic_audit.grounding import physical_identifiers, validate_public_content
 
 from .evidence_identity import (
     Rule,
@@ -32,6 +33,7 @@ from .feedback import digest
 from .formula_syntax import aggregate_operands, looks_like_aggregate, split_top_level_assignment
 from .sql_variant_admission import (
     AdmissionBlocker,
+    PhysicalOutcome,
     prove_sql_variant,
     stable_variant_metric_ref,
 )
@@ -39,10 +41,10 @@ from .sql_variant_plan import (
     VariantConflict,
     _equivalent_formula_groups,
     contains_abbreviated_aggregate,
-    contains_sql_predicate_or_expression,
     document_variants,
     mapping_context_matches,
     source_pairs,
+    structured_evidence,
     supported_dimensions,
     unsafe_public_text,
     variant_dataset,
@@ -72,13 +74,7 @@ _RESTRICTIONS = AdmissionBlocker(
 )
 _UNBOUND_BUSINESS_FORMULA = "按业务文档所述口径计算，具体计算依据见关联专题。"
 _UNBOUND_PENDING_REASON = "固定快照缺少所需物理绑定，待补充绑定后方可取数。"
-_MISSING_PHYSICAL = frozenset(
-    {
-        ("TABLE_NOT_FOUND", "source_table"),
-        ("COLUMN_NOT_FOUND", "formula"),
-        ("COLUMN_NOT_FOUND", "filter"),
-    }
-)
+_GRAIN_PENDING_REASON = "尚未取得完整的物理粒度证明，当前只能解释业务口径。"
 
 _SAFE_MESSAGES = {
     _AMBIGUOUS_OWNER.code: _AMBIGUOUS_OWNER.message,
@@ -165,8 +161,10 @@ def _business_entry(rule: Rule, concept_ref: str) -> dict:
 
 def _business_rule_compatible(rule: Rule) -> bool:
     entry = _business_entry(rule, "concept:domain__subject")
-    if any(
-        rule_has_expression(value) or contains_sql_predicate_or_expression(value)
+    if validate_public_content(
+        [entry["description"], entry["scope"], rule.target, rule.conditions, rule.exceptions]
+    ) or any(
+        rule_has_expression(value)
         for value in (
             entry["description"],
             entry["scope"],
@@ -195,7 +193,7 @@ def _business_compatible(statement: Statement) -> bool:
         values = (statement.target, statement.assertion)
     else:
         return True
-    return not any(unsafe_public_text(value) for value in values)
+    return not validate_public_content(values)
 
 
 def _propagate_formula_route(primary: Claim, corroborating: list[Claim]) -> None:
@@ -362,6 +360,8 @@ class NativePlan:
         title = flows[0].statement.target
         path = f"knowledge/{_domain(domain)}/t{digest(title)[:16]}.md"
         body = f"# {title}\n\n" + "\n\n".join(paragraphs) + "\n"
+        if validate_public_content([title, *paragraphs]):
+            raise ValueError("专题包含受限内容")
         doc = parse_topic(path, body)
         matches = [
             d
@@ -595,7 +595,11 @@ class NativePlan:
 
     def metric(self, claim, metrics):
         r = claim.statement
-        if not self.warehouse or not r.formula or r.formula not in r.assertion:
+        if (
+            not self.warehouse
+            or not r.formula
+            or (structured_evidence(claim) is None and r.formula not in r.assertion)
+        ):
             raise ValueError("公式缺少数仓项目或原文依据")
         domain = r.business_domain
         _, owner = self.owner(domain)
@@ -638,8 +642,13 @@ class NativePlan:
         )
         if r.unit != "不适用":
             entry["unit"] = r.unit
+        public = [r.target, entry["scope"], r.unit, entry["pending_reason"]]
+        if structured_evidence(claim) is not None:
+            public.append(r.assertion)
         try:
             PendingMetric.model_validate(entry)
+            if validate_public_content(public):
+                raise ValueError("物理字段或执行条件未核实，须补充合法业务公式或核实绑定")
         except ValidationError:
             raise ValueError("物理字段或执行条件未核实，须补充合法业务公式或核实绑定") from None
         if owner is None:
@@ -740,6 +749,8 @@ class NativePlan:
         claim.route("scenario", ref, "场景按稳定标识引用同一指标")
 
     def _mapping_context_ok(self, claim):
+        if structured_evidence(claim) is not None:
+            return False
         grain = claim.statement.grain
         return all(
             mapping_context_matches(self.document_texts[pair], grain)
@@ -755,11 +766,7 @@ class NativePlan:
         dataset = self._formal_dataset(left, owner)
         if dataset is None or dataset is not self._formal_dataset(right, owner):
             return False
-        return all(
-            mapping_context_matches(self.document_texts[pair], left.grain)
-            for pair in source_pairs(first) | source_pairs(second)
-            if pair in self.document_texts
-        )
+        return self._mapping_context_ok(first) and self._mapping_context_ok(second)
 
     def plan_metrics(self, domain, group, formulas):
         versions = defaultdict(list)
@@ -863,8 +870,7 @@ class NativePlan:
                 self.scenario(c, {key: values[0][1] for key, values in versions.items()})
 
     def _is_missing_physical_only(self, proof):
-        blockers = {(item.code, item.location) for item in proof.blockers}
-        return bool(blockers) and blockers <= _MISSING_PHYSICAL
+        return proof.outcome is PhysicalOutcome.MISSING_METADATA
 
     def _ensure_unbound_owner(self, rule):
         path, owner = self.owner(rule.business_domain)
@@ -887,7 +893,7 @@ class NativePlan:
         )
         return self.docs[path]
 
-    def _mount_unbound_variant(self, candidate, ref, filters, missing_table):
+    def _mount_unbound_variant(self, candidate, ref, filters, blockers):
         rule = candidate.claim.statement
         evidence = candidate.evidence
         formula_claims = [candidate.claim, *candidate.corroborating, *candidate.metadata]
@@ -902,8 +908,10 @@ class NativePlan:
         )
         topic_path = f"knowledge/{_domain(rule.business_domain)}/t{digest(ref, definition)[:20]}.md"
         reason = (
-            "固定快照缺少来源表，待补充绑定后方可取数。"
-            if missing_table
+            _GRAIN_PENDING_REASON
+            if any(b.location == "grain" for b in blockers)
+            else "固定快照缺少来源表，待补充绑定后方可取数。"
+            if any(b.code == "TABLE_NOT_FOUND" for b in blockers)
             else _UNBOUND_PENDING_REASON
         )
         paragraphs = {"formula": reason}
@@ -962,6 +970,15 @@ class NativePlan:
             else:
                 entry["unit"] = rule.unit
         try:
+            if validate_public_content(
+                [
+                    entry.get(k)
+                    for k in ("display_name", "business_formula", "pending_reason", "scope", "unit")
+                ]
+            ):
+                raise VariantConflict(
+                    "PENDING_REJECTED", "待绑定指标包含受限内容", "pending_metrics"
+                )
             validated = PendingMetric.model_validate(entry)
             check_scalars(entry)
             for key, value in validated.model_dump(exclude_none=True).items():
@@ -1134,17 +1151,21 @@ class NativePlan:
             or rule.effective_from
             or rule.effective_to
             or rule.precision != "不适用"
-            or any(
-                unsafe_public_text(value)
-                for value in (
+            or validate_public_content(
+                [
                     rule.target,
                     rule.object,
                     rule.applicable_scope,
                     rule.business_domain,
                     rule.grain,
                     rule.unit,
-                    *evidence.explanatory_notes,
-                )
+                    evidence.explanatory_notes,
+                ],
+                restricted_identifiers={
+                    name
+                    for item in structured_evidence(candidate.claim) or ()
+                    for name in physical_identifiers(item)
+                },
             )
             or any(unsafe_public_text(note) for row, _, _ in candidate.rows for note in row.notes)
         ):
@@ -1252,13 +1273,16 @@ class NativePlan:
                 if prior:
                     prior_scope = self._asset_applicable_scope(prior, rule)
                     ref = scoped if prior_scope and prior_scope != rule.applicable_scope else legacy
+                binding = proof.admitted
+                if binding is None and structured_evidence(candidate.claim):
+                    binding = candidate.evidence
                 context = (
-                    proof.admitted,
+                    binding,
                     rule.model_dump(exclude={"assertion", "formula"}),
                     candidate.evidence.formula,
                     split_top_level_assignment(rule.formula or "")[1],
                 )
-                if ref in contexts and (not proof.admitted or contexts[ref] != context):
+                if ref in contexts and (binding is None or contexts[ref] != context):
                     self._block_claims(group, ref, [_METRIC_COLLISION])
                     continue
                 contexts[ref] = context
@@ -1276,7 +1300,7 @@ class NativePlan:
                             candidate,
                             ref,
                             filters,
-                            any(b.code == "TABLE_NOT_FOUND" for b in proof.blockers),
+                            proof.blockers,
                         )
                 except VariantConflict as exc:
                     blocker = AdmissionBlocker(

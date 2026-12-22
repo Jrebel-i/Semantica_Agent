@@ -4,6 +4,7 @@ import json
 import re
 from collections import defaultdict
 from collections.abc import Mapping
+from types import SimpleNamespace
 
 import sqlglot
 from sqlalchemy import select
@@ -16,6 +17,7 @@ from semantica_agent.modules.projects.models import Project
 from semantica_agent.modules.semantics.mapping_types import build_assets
 from semantica_agent.modules.semantics.models import ZoneCFile
 from semantica_agent.modules.semantics.validator import load_zone_c
+from semantica_agent.semantic_audit.contracts import PhysicalEvidenceItem
 
 from . import approved_evidence
 from .evidence_identity import Rule, parse_statement
@@ -144,7 +146,14 @@ def _narrow_same_name_variants(db, pid, candidates, target_rows, extra_rules=())
             continue
         doc_id, ver_id = row.anchor.get("doc_id"), row.anchor.get("version_id")
         row_filters: tuple[str, ...] | None = None
-        if doc_id and ver_id:
+        structured = [link for link in row.rules or () if "physical_evidence" in link]
+        if structured:
+            for link in structured:
+                for raw in link["physical_evidence"]:
+                    item = PhysicalEvidenceItem.model_validate(raw)
+                    filters = tuple(sorted(_norm_variant_filter(f) for f in item.required_filters))
+                    filter_scope_pairs.add((filters, link["rule"].get("applicable_scope")))
+        elif doc_id and ver_id:
             pair = (doc_id, ver_id)
             if pair not in doc_filter_cache:
                 ver = db.get(ZoneADocumentVersion, ver_id)
@@ -314,7 +323,15 @@ def _reused_cited_documents(
 
 
 def lock_run(
-    db, rid, *, pid=None, read=False, completing=False, preflight=True, completing_rules=None
+    db,
+    rid,
+    *,
+    pid=None,
+    read=False,
+    completing=False,
+    preflight=True,
+    completing_rules=None,
+    completing_metadata=None,
 ):
     stmt = select(Run).filter_by(run_id=rid)
     if pid is not None:
@@ -353,7 +370,30 @@ def lock_run(
         for row in ev_rows:
             t_key = run_target_map.get(row.run_id, "")
             if t_key:
-                rows_by_target[t_key].append(row)
+                if (
+                    row.run_id == rid
+                    and completing_metadata
+                    and row.fingerprint in completing_metadata
+                ):
+                    from .evidence_identity import semantic_fingerprint
+
+                    links = [
+                        dict(
+                            completing_metadata[row.fingerprint][semantic_fingerprint(r)],
+                            rule=r.model_dump(),
+                        )
+                        for r in completing_rules.get(row.fingerprint, ())
+                    ]
+                    rows_by_target[t_key].append(
+                        SimpleNamespace(
+                            anchor=row.anchor,
+                            required=row.required,
+                            fingerprint=row.fingerprint,
+                            rules=links,
+                        )
+                    )
+                else:
+                    rows_by_target[t_key].append(row)
             if (
                 not proposal_id
                 and row.required

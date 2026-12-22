@@ -19,8 +19,15 @@ from semantica_agent.modules.documents.statements import (
 )
 from semantica_agent.modules.semantics.native import Invalid, check_scalars
 from semantica_agent.modules.semantics.topics import parse_topic
+from semantica_agent.semantic_audit.contracts import PhysicalEvidenceItem
+from semantica_agent.semantic_audit.grounding import validate_public_content
 
-from .evidence_identity import Rule, equivalent_formula_surfaces, verified_aggregate_expression
+from .evidence_identity import (
+    Rule,
+    equivalent_formula_surfaces,
+    semantic_fingerprint,
+    verified_aggregate_expression,
+)
 from .feedback import digest
 from .formula_syntax import looks_like_aggregate, split_top_level_assignment
 from .sql_variant_admission import SqlVariantEvidence
@@ -1013,10 +1020,75 @@ def variant_siblings(claims, candidates, targets, rows):
         yield peer, row, owners
 
 
+def structured_evidence(claim):
+    key = semantic_fingerprint(claim.statement)
+    links = [
+        link
+        for row in claim.sources
+        for link in getattr(row, "rules", ())
+        if link.get("fingerprint") == key and "physical_evidence" in link
+    ]
+    if not links:
+        return None
+    return [
+        PhysicalEvidenceItem.model_validate(raw)
+        for link in links
+        for raw in link["physical_evidence"]
+    ]
+
+
+def _structured_variants(formulas):
+    candidates = []
+    for claim in formulas:
+        rule = claim.statement
+        items = structured_evidence(claim)
+        if not items:
+            continue
+        item = items[0]
+        evidence = SqlVariantEvidence(
+            domain=rule.business_domain,
+            metric_name=rule.target,
+            formula=item.formula,
+            source_tables=item.source_tables,
+            grain_columns=item.grain_columns,
+            dimension_columns=item.dimensions,
+        )
+        candidate = VariantCandidate(claim, evidence, False)
+        candidate.ambiguous = any(
+            other.model_dump(exclude={"candidate_id"}) != item.model_dump(exclude={"candidate_id"})
+            for other in items[1:]
+        )
+        spans = list(claim.spans())
+        for f in item.filters:
+            note = f.kind == "EXPLANATORY"
+            row = VariantRow(
+                0,
+                [f.expression],
+                predicate="" if note else f.expression,
+                notes=[f.expression] if note else [],
+                filter_kind="note_only" if note else f.kind.lower(),
+            )
+            candidate.add_row(row, spans)
+        candidates.append(candidate)
+    return candidates
+
+
 def document_variants(claims, text, lines, overrides, *, all_targets=None, excluded_spans=None):
     formulas = [c for c in claims if c.statement.statement_type == "formula"]
     if not formulas:
         return [], []
+    structured = [c for c in formulas if structured_evidence(c) is not None]
+    if structured:
+        historical = [c for c in claims if structured_evidence(c) is None]
+        prior, ambiguous = document_variants(
+            historical,
+            text,
+            lines,
+            overrides,
+            all_targets=all_targets,
+            excluded_spans=excluded_spans,
+        )
+        return [*_structured_variants(structured), *prior], ambiguous
     sections = _sections(text)
     targets = {c.statement.target.casefold() for c in formulas} | set(all_targets or ())
     groups = _equivalent_formula_groups(formulas)
@@ -1205,7 +1277,7 @@ def supported_dimensions(assets, model, dataset, fields):
 
 
 def _public_text(text):
-    if unsafe_public_text(text):
+    if validate_public_content([text]):
         raise VariantConflict("UNSUPPORTED_RESTRICTIONS", "公开说明含未核实的表达式", "description")
     return " ".join(text.split())
 

@@ -289,16 +289,19 @@ def gather_many(engine, settings, *, user_id, frozen, targets):
         gathered = groups[names[mention["normalized_term"].strip().casefold()]]
         key = evidence_fingerprint(anchor, text)
         source_kind = mention.get("_source_kind")
-        status, reason = classify(
-            mention,
-            text,
-            source_kind=source_kind,
-            table_header=mention.get("_table_header"),
-            section_title=mention.get("_section_title"),
-            next_line=mention.get("_next_line"),
-            variant_title=mention.get("_variant_title"),
-            source_titles=mention.get("_source_titles"),
-        )
+        if settings is not None and settings.stage2_verification_protocol == "semantic_v2":
+            status, reason = "PENDING", "核对原文与陈述去向"
+        else:
+            status, reason = classify(
+                mention,
+                text,
+                source_kind=source_kind,
+                table_header=mention.get("_table_header"),
+                section_title=mention.get("_section_title"),
+                next_line=mention.get("_next_line"),
+                variant_title=mention.get("_variant_title"),
+                source_titles=mention.get("_source_titles"),
+            )
         if (
             status == "EXCLUDED"
             and source_kind
@@ -461,7 +464,9 @@ def change(db, run, updates, *, user_id, expected_version, settings=None):
         if not item or not item.required or item.status in ("CONFLICTED", "MERGED"):
             raise invalid()
         prior = {r["fingerprint"] for r in item.rules}
-        item.rules = _advance(live.target, item, links)
+        item.rules = _advance(
+            live.target, item, links, explicit=live.config.get("protocol") == "verify-v2"
+        )
         additions.update(r["fingerprint"] for r in item.rules if r["fingerprint"] not in prior)
         item.status = min((r["status"] for r in item.rules), key=STATES.index)
         item.reason = next(r["reason"] for r in item.rules if r["status"] == item.status)
@@ -469,7 +474,7 @@ def change(db, run, updates, *, user_id, expected_version, settings=None):
             item.status, item.reason = "PENDING", "尚有同一出处的提及未关联规则"
         touched[fingerprint] = item
     db.flush()
-    if additions:
+    if additions and live.config.get("protocol") != "verify-v2":
         _check_conflicts(db, live, touched, additions)
     live.version += 1
     live.updated_at = _utc_now()
@@ -478,12 +483,49 @@ def change(db, run, updates, *, user_id, expected_version, settings=None):
     db.flush()
 
 
+def consolidate(db, run, representatives, user_id):
+    from .evidence_identity import semantic_fingerprint
+
+    replacements = {
+        key: rule for key, rule in representatives.items() if semantic_fingerprint(rule) != key
+    }
+    if not replacements:
+        return
+    run.version += 1
+    for row in db.scalars(select(Evidence).filter_by(run_id=run.run_id, status="MERGED")):
+        if not any(link["fingerprint"] in replacements for link in row.rules):
+            continue
+        merged = {}
+        for link in row.rules:
+            key = link["fingerprint"]
+            if key in replacements:
+                rule = replacements[key]
+                key = semantic_fingerprint(rule)
+                link = dict(
+                    link,
+                    rule=rule.model_dump(),
+                    fingerprint=key,
+                    destination="metric_candidate" if rule.statement_type == "formula" else "rule",
+                )
+            if key in merged:
+                prior = merged[key]
+                link = dict(
+                    link,
+                    mention_ids=sorted(set(link["mention_ids"]) | set(prior["mention_ids"])),
+                    physical_evidence=prior["physical_evidence"] + link["physical_evidence"],
+                )
+            merged[key] = link
+        row.rules = list(merged.values())
+        _record(db, run, row, user_id)
+    db.flush()
+
+
 def _missing_mentions(item):
     assigned = {key for link in item.rules for key in link["mention_ids"]}
     return any(m.get("mention_id") not in assigned for m in item.mentions)
 
 
-def _advance(target, item, links):
+def _advance(target, item, links, *, explicit=False):
     from .evidence_identity import Narrative, parse_statement, semantic_fingerprint
 
     if not links:
@@ -505,7 +547,8 @@ def _advance(target, item, links):
         matching = [
             m.get("mention_id")
             for m in item.mentions
-            if all(
+            if explicit
+            or all(
                 not m.get(k) or m[k].strip() == getattr(rule, k)
                 for k in ("business_domain", "applicable_scope")
             )
@@ -536,6 +579,11 @@ def _advance(target, item, links):
             status=status,
             reason=reason,
             rule=rule.model_dump(mode="json"),
+            **(
+                {"physical_evidence": entry["physical_evidence"]}
+                if "physical_evidence" in entry
+                else {}
+            ),
             destination=(
                 rule.statement_type
                 if isinstance(rule, Narrative)

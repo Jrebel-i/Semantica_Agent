@@ -12,7 +12,7 @@ from semantica_agent.modules.iam.usecases import _utc_now
 from semantica_agent.request_budget import BudgetError
 
 from . import evidence_ledger as ledger
-from . import semantic_batches, semantic_extract, semantic_reduce
+from . import semantic_batches, semantic_extract, semantic_reduce, semantic_verify
 from . import synthesis_records as records
 from .evidence_identity import (
     Narrative,
@@ -132,14 +132,18 @@ def _extract(batch, target, calls):
     return verified, issues
 
 
-def _links(rules, status, reason):
+def _links(rules, status, reason, metadata=None):
     return {
         key: [
             dict(
                 rule=r.model_dump(),
                 status=status,
                 reason=reason,
-                mention_ids=semantic_extract.matching_ids(mentions, r),
+                **(
+                    metadata[key][semantic_fingerprint(r)]
+                    if metadata is not None
+                    else dict(mention_ids=semantic_extract.matching_ids(mentions, r))
+                ),
             )
             for r in values
         ]
@@ -160,6 +164,8 @@ def _save(
     *,
     hit_batch_limit=False,
     progressed=False,
+    metadata=None,
+    representatives=None,
 ):
     from .synthesis_control import budget_available, enqueue
     from .synthesis_worker import finish, pause_requested
@@ -168,7 +174,9 @@ def _save(
         # Publication and task controls also acquire the project before the run.
         from .synthesis_locks import lock_run
 
-        live = lock_run(db, run.run_id, completing=True, completing_rules=rules)
+        live = lock_run(
+            db, run.run_id, completing=True, completing_rules=rules, completing_metadata=metadata
+        )
         if not live or live.version != run.version or live.phase != run.phase:
             raise ledger.invalid()
         user_id = records.authorize(db, live, settings, job)
@@ -207,17 +215,22 @@ def _save(
                 ledger.change(
                     db,
                     live,
-                    _links(eligible, status, reason),
+                    _links(eligible, status, reason, metadata),
                     user_id=user_id,
                     expected_version=live.version,
                     settings=settings,
                 )
+        if representatives:
+            ledger.consolidate(db, live, representatives, user_id)
         live.version += 1
         for key, reason in issues.items():
             item = db.get(ledger.Evidence, (live.run_id, key))
             if item.status == "CONFLICTED":
                 continue
             item.reason = reason
+            if metadata is not None and reason != semantic_reduce._CONFLICT:
+                item.status = "PENDING"
+                item.rules = []
             if item.rules and reason == semantic_reduce._CONFLICT:
                 item.status = "CONFLICTED"
                 item.rules = [dict(link, status="CONFLICTED", reason=reason) for link in item.rules]
@@ -241,6 +254,7 @@ def _save(
             and settings.synthesis_auto_continue
             and progressed
             and live.continuation_count < settings.synthesis_max_continuations
+            and (metadata is None or not issues)
             and not stats["by_status"]["CONFLICTED"]
             and not pausing
             and db.scalar(
@@ -279,11 +293,21 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
         if not run or run.phase != ("queued" if job else "discovered"):
             raise ledger.invalid()
         user_id = records.authorize(db, run, settings, job)
-        rules = {
-            item.fingerprint: [parse_statement(link["rule"]) for link in item.rules]
-            for item in db.scalars(select(ledger.Evidence).filter_by(run_id=run_id))
-            if item.status in ("VERIFIED", "MERGED")
-        }
+        v2 = settings.stage2_verification_protocol == "semantic_v2"
+        metadata = {} if v2 else None
+        representatives = {}
+        rules = {}
+        for item in db.scalars(select(ledger.Evidence).filter_by(run_id=run_id)):
+            if item.status in ("VERIFIED", "MERGED"):
+                rules[item.fingerprint] = [parse_statement(link["rule"]) for link in item.rules]
+                if v2:
+                    metadata[item.fingerprint] = {
+                        link["fingerprint"]: dict(
+                            mention_ids=link["mention_ids"],
+                            physical_evidence=link.get("physical_evidence", []),
+                        )
+                        for link in item.rules
+                    }
     sources = _inputs(engine, settings, run, user_id)
     issues = {}
     calls = None
@@ -297,9 +321,13 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
             )
         calls = semantic_batches.Calls(engine, settings, run, client, job)
         journal = records.Journal(calls, job)
-        for batch in semantic_batches.plan(run.target, sources, calls.models):
+        plan = semantic_verify.plan if v2 else semantic_batches.plan
+        for batch in plan(run.target, sources, calls.models):
             try:
-                verified, pending = journal.extract(batch, _extract)
+                if v2:
+                    verified, pending = semantic_verify.extract(journal, batch, metadata)
+                else:
+                    verified, pending = journal.extract(batch, _extract)
             except records.BatchLimit:
                 hit_batch_limit = True
                 break
@@ -316,13 +344,19 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
                 key: [r for r in values if not isinstance(r, Narrative)]
                 for key, values in rules.items()
             }
-            merged, review = semantic_reduce.reduce_rules(
-                structured,
-                window=model.window,
-                model=model.model,
-                invoke=journal.reduce,
-                disable_thinking=getattr(model, "disable_thinking", False),
-            )
+            if v2:
+                representatives, review = semantic_reduce.reduce_rules_v2(
+                    structured, journal=journal
+                )
+                merged = representatives
+            else:
+                merged, review = semantic_reduce.reduce_rules(
+                    structured,
+                    window=model.window,
+                    model=model.model,
+                    invoke=journal.reduce,
+                    disable_thinking=getattr(model, "disable_thinking", False),
+                )
             issues.update(review)
             for key, values in structured.items():
                 if any(semantic_fingerprint(r) not in merged for r in values):
@@ -347,4 +381,6 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
         job,
         hit_batch_limit=hit_batch_limit and not blocker,
         progressed=bool(journal and journal.progressed),
+        metadata=metadata,
+        representatives=representatives,
     )

@@ -1643,9 +1643,7 @@ def test_cross_batch_business_dependency_and_mixed_scenario_with_blocked_variant
     assert scenario_claim.destination == "review_blocker"
 
 
-def test_empty_zone_b_grain_candidates_admits_single_table_variant_without_extension(
-    warehouse, sources
-):
+def test_empty_zone_b_grain_candidates_only_allow_pending_metric(warehouse, sources):
     _, _, factory, _ = warehouse
     no_grain_doc = DOCUMENT.split("## 物理粒度")[0]
     context = setup_release(warehouse, document=no_grain_doc, grain="")
@@ -1653,9 +1651,8 @@ def test_empty_zone_b_grain_candidates_admits_single_table_variant_without_exten
     assert item["status"] == "pending_review"
     docs = {f["file_path"]: f["structured_doc"] for f in item["files"]}
     assert not list(validate_tree(docs, "warehouse"))
-    (model,) = [doc for path, doc in docs.items() if path.startswith("semantic_models/")]
-    (dataset,) = model["datasets"]
-    assert "nonportable_extensions" not in dataset
+    assert not any(path.startswith("semantic_models/") for path in docs)
+    assert "尚未取得完整的物理粒度证明" in json.dumps(docs, ensure_ascii=False)
     with factory() as db:
         project = db.get(Project, "proj_dw")
         assets = analyze(
@@ -1666,9 +1663,8 @@ def test_empty_zone_b_grain_candidates_admits_single_table_variant_without_exten
             current_tree=False,
             include_yaml=False,
         )
-        assert assets[f"dataset:{model['name']}.{dataset['name']}"].sql_eligible is True
-        metric_ref = dataset["metrics"][0]["nonportable_extensions"][0]["data"]["ref"]
-        assert assets[metric_ref].sql_eligible is True
+        (metric,) = [a for a in assets.values() if a.kind == "pending_metric"]
+        assert not metric.sql_eligible
 
 
 @pytest.mark.parametrize("grain_section", ["## 物理粒度\n", "## 物理粒度\n按订单汇总\n"])
@@ -1692,26 +1688,26 @@ def test_explicit_invalid_grain_section_still_blocks_when_b_candidates_empty(gra
 
 
 def test_existing_dataset_appends_proven_fields_and_preserves_or_enforces_grain():
-    empty_b_catalog = PinnedZoneBCatalog.from_tables(
+    catalog = PinnedZoneBCatalog.from_tables(
         [
             dict(
                 table_fqn=TABLE,
                 columns=["Amount", "ExtraAmt", "Category", "EventID", "DayKey"],
-                grain_candidates=[],
+                grain_candidates=["EventID"],
                 partition_columns=["DayKey"],
             )
         ],
         b_snapshot_ref="snapshot",
     )
     model = existing_model()
-    no_grain_doc = f"## 涉及表\n- `{TABLE}`\n"
+    grain_doc = f"## 涉及表\n- `{TABLE}`\n## 物理粒度\n- EventID\n"
     second = claim(target="Extra", text="SUM(ExtraAmt)")
     plan = NativePlan(
         {"semantic_models/demo.semantic_model.yaml": model},
         [second],
         True,
-        zone_b_catalog=empty_b_catalog,
-        document_texts={("a", "v1"): no_grain_doc},
+        zone_b_catalog=catalog,
+        document_texts={("a", "v1"): grain_doc},
     )
     changes = plan.build()
     assert len(changes) == 1
@@ -1730,7 +1726,7 @@ def test_existing_dataset_appends_proven_fields_and_preserves_or_enforces_grain(
         {"semantic_models/demo.semantic_model.yaml": grain_less_model},
         [claim(target="Extra", text="SUM(Amount)")],
         True,
-        zone_b_catalog=empty_b_catalog,
+        zone_b_catalog=catalog,
         document_texts={("a", "v1"): explicit_grain_doc},
     )
     assert mismatch_plan.build() == []
@@ -1742,8 +1738,8 @@ def test_existing_dataset_appends_proven_fields_and_preserves_or_enforces_grain(
         {"semantic_models/demo.semantic_model.yaml": renamed_model},
         [claim(target="Extra", text="SUM(Amount)")],
         True,
-        zone_b_catalog=empty_b_catalog,
-        document_texts={("a", "v1"): no_grain_doc},
+        zone_b_catalog=catalog,
+        document_texts={("a", "v1"): grain_doc},
     )
     assert dup_phys_plan.build() == []
     assert [b["code"] for b in dup_phys_plan.review_blockers] == ["FIELD_CONFLICT"]

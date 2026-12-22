@@ -11,6 +11,7 @@ import json
 import re
 import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
+from enum import StrEnum
 from typing import Any, Self
 
 import sqlglot
@@ -362,7 +363,30 @@ class AdmittedSqlVariant(_StrictModel):
     grain_columns: list[str] = Field(default_factory=list)
 
 
+class PhysicalOutcome(StrEnum):
+    PROVEN = "proven"
+    MISSING_METADATA = "missing_metadata"
+    UNSAFE_OR_AMBIGUOUS = "unsafe_or_ambiguous"
+
+
+_MISSING_PHYSICAL = {
+    ("TABLE_NOT_FOUND", "source_table"),
+    ("COLUMN_NOT_FOUND", "formula"),
+    ("COLUMN_NOT_FOUND", "filter"),
+    ("COLUMN_NOT_FOUND", "grain"),
+    ("B_GRAIN_MISSING", "grain"),
+}
+
+
 class SqlVariantProofResult(_StrictModel):
+    @property
+    def outcome(self) -> PhysicalOutcome:
+        if self.is_admitted and not self.blockers:
+            return PhysicalOutcome.PROVEN
+        if self.blockers and all((b.code, b.location) in _MISSING_PHYSICAL for b in self.blockers):
+            return PhysicalOutcome.MISSING_METADATA
+        return PhysicalOutcome.UNSAFE_OR_AMBIGUOUS
+
     admitted: AdmittedSqlVariant | None = None
     rewritten_filters: list[str] = Field(default_factory=list)
     blockers: list[AdmissionBlocker] = Field(default_factory=list)
@@ -510,6 +534,7 @@ def prove_sql_variant(
     rewritten_filters = list(dict.fromkeys(rewritten_filters))
     declared = {_normalize_identifier(c.name) for c, _ in required}
     dimensions = []
+    grain_nodes = []
     for location, names in (
         ("dimension", evidence.dimension_columns),
         ("grain", evidence.grain_columns),
@@ -524,6 +549,8 @@ def prove_sql_variant(
             declared.add(_normalize_identifier(column.name))
             if location == "dimension":
                 dimensions.append(column)
+            else:
+                grain_nodes.append(column)
     fields = {key: _logical_name(key, evidence.logical_field_map) for key in declared}
     if collision := _resolved_field_collision(fields):
         return SqlVariantProofResult(blockers=[collision])
@@ -565,7 +592,13 @@ def prove_sql_variant(
         for cand in table.grain_candidates
     ]
     candidates = [c for c in candidates if c]
-    grain_physical = [_normalize_identifier(column) for column in evidence.grain_columns]
+    if not candidates:
+        blockers.append(
+            AdmissionBlocker(
+                code="B_GRAIN_MISSING", message="missing pinned grain", location="grain"
+            )
+        )
+    grain_physical = [_normalize_identifier(node.name) for node in grain_nodes]
     if not grain_physical:
         if candidates:
             blockers.append(
@@ -576,14 +609,7 @@ def prove_sql_variant(
                 )
             )
     else:
-        for column_name in evidence.grain_columns:
-            try:
-                grain_node = _parse_column_reference(column_name)
-            except ValueError as exc:
-                blockers.append(
-                    AdmissionBlocker(code="COLUMN_NOT_FOUND", message=str(exc), location="grain")
-                )
-                continue
+        for grain_node in grain_nodes:
             blocker = _prove_column(table, grain_node, "grain")
             if blocker:
                 blockers.append(blocker)
@@ -591,10 +617,14 @@ def prove_sql_variant(
                 physical = _normalize_identifier(grain_node.name)
                 rewritten_fields[physical] = _logical_name(physical, evidence.logical_field_map)
         grain_set = set(grain_physical)
-        if candidates and not any(grain_set == candidate for candidate in candidates):
+        if (
+            candidates
+            and not any(b.location == "grain" for b in blockers)
+            and grain_set not in candidates
+        ):
             blockers.append(
                 AdmissionBlocker(
-                    code="GRAIN_UNPROVEN",
+                    code="GRAIN_MISMATCH",
                     message=(
                         "explicit physical grain does not exactly match a pinned grain candidate"
                     ),

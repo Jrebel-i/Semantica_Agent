@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 
+import yaml
 from sqlalchemy import select
 from test_zone_b_publication import BASE
 
@@ -33,6 +34,7 @@ def prepare(warehouse, amount_type="BIGINT", *, project="proj_dw"):
             **gateway.tables_rows[0],
             "table_name": "eligible_orders",
             "column_name": column,
+            "grain": ["order_no"],
             "data_type": amount_type if i == 2 else "STRING",
             "seq_no": i,
         }
@@ -52,12 +54,26 @@ def prepare(warehouse, amount_type="BIGINT", *, project="proj_dw"):
     return batch
 
 
+def with_order_grain(text):
+    model = yaml.safe_load(text)
+    dataset = model["datasets"][0]
+    extension = dataset["metrics"][0]["nonportable_extensions"][0]
+    dataset["nonportable_extensions"] = [
+        dict(extension, data=dict(schema_version=1, grain=["order_code"]))
+    ]
+    return yaml.safe_dump(model, allow_unicode=True, sort_keys=False)
+
+
 def native_files():
     return [
         dict(
             operation="create",
             file_path=path,
-            yaml_content=(ROOT / path).read_text().replace("demo.air.", "hive.air_dw."),
+            yaml_content=(
+                with_order_grain((ROOT / path).read_text())
+                if path == MODEL
+                else (ROOT / path).read_text()
+            ).replace("demo.air.", "hive.air_dw."),
         )
         for path in (ONTOLOGY, MODEL, MAPPING)
     ]

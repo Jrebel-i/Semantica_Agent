@@ -267,21 +267,15 @@ def test_grain_requires_explicit_exact_candidate_and_accepts_any_candidate():
 
     assert "GRAIN_UNPROVEN" in codes(absent)
     assert second.is_admitted
-    assert "GRAIN_UNPROVEN" in codes(wrong)
+    assert "GRAIN_MISMATCH" in codes(wrong)
 
 
-def test_empty_grain_candidates_allow_absent_grain():
-    result = prove_sql_variant(evidence(grain_columns=[]), catalog(grains=[]))
-
-    assert result.is_admitted
-    assert result.admitted.grain_columns == []
-
-
-def test_empty_grain_candidates_accept_and_deduplicate_proven_grain():
-    result = prove_sql_variant(evidence(grain_columns=["ORDER_ID", "order_id"]), catalog(grains=[]))
-
-    assert result.is_admitted
-    assert result.admitted.grain_columns == ["order_id"]
+@pytest.mark.parametrize("columns", [[], ["ORDER_ID", "order_id"]])
+def test_empty_grain_candidates_never_authorize_sql(columns):
+    result = prove_sql_variant(evidence(grain_columns=columns), catalog(grains=[]))
+    assert not result.is_admitted
+    assert codes(result) == ["B_GRAIN_MISSING"]
+    assert result.outcome.value == "missing_metadata"
 
 
 @pytest.mark.parametrize(
@@ -306,7 +300,7 @@ def test_nonempty_grain_candidates_still_require_exact_grain():
     )
 
     assert "GRAIN_UNPROVEN" in codes(absent)
-    assert "GRAIN_UNPROVEN" in codes(mismatched)
+    assert "GRAIN_MISMATCH" in codes(mismatched)
 
 
 def test_multiple_distinct_source_tables_are_p0_blocked():

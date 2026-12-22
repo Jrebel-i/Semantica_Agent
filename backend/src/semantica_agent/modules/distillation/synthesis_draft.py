@@ -29,6 +29,7 @@ from .sql_variant_plan import (
     document_variants,
     has_physical_context,
     source_pairs,
+    structured_evidence,
 )
 from .statement_identity import asset_identity
 from .synthesis_candidate import validate_candidate
@@ -321,11 +322,11 @@ def _separate_variants(claims, texts):
         for candidate in candidates:
             peers.extend(candidate.claims)
         variants.update((semantic_fingerprint(c.statement), pair) for c in peers)
-        if has_physical_context(texts[pair]):
+        if any(structured_evidence(c) is None for c in group) and has_physical_context(texts[pair]):
             variants.update(
                 (semantic_fingerprint(c.statement), pair)
                 for c in group
-                if c.statement.statement_type == "formula"
+                if c.statement.statement_type == "formula" and structured_evidence(c) is None
             )
     if not variants:
         return claims

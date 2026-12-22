@@ -625,3 +625,172 @@ def reduce_rules(
             if source not in blocked or reason == _CONFLICT:
                 blocked[source] = reason
     return {key: rules[key] for key in sorted(rules) if key not in review}, blocked
+
+
+def _bounds(rule):
+    result = set()
+    for text in (rule.assertion, *rule.conditions):
+        match = _COMPARE.fullmatch(re.sub(r"\s+", "", text))
+        if match and match[2][0] in "<>≥≤":
+            result.add((match[1], match[2], Decimal(match[3])))
+    return result
+
+
+def _proven_conflict(left, right):
+    if left.exceptions != right.exceptions:
+        return False
+    if _disjoint(_bounds(left) | _bounds(right)):
+        return True
+    if left.conditions != right.conditions:
+        return False
+    aliases = {"usd": "美元", "cny": "元", "kg": "千克", "百分比": "%"}
+    units = {u.strip().casefold() for u in (left.unit, right.unit)}
+    units = {aliases.get(u, u) for u in units}
+    if len(units) > 1 and units <= {
+        "元",
+        "万元",
+        "美元",
+        "件",
+        "人",
+        "次",
+        "单",
+        "天",
+        "小时",
+        "秒",
+        "%",
+        "千克",
+        "米",
+    }:
+        return True
+    formulas = [verified_aggregate_expression(r) for r in (left, right)]
+    if all(formulas):
+        from sqlglot import parse_one
+
+        return parse_one(formulas[0], read="doris") != parse_one(formulas[1], read="doris")
+    return False
+
+
+def _relations(journal, dimension, part, pairs, rules, origins):
+    from semantica_agent.semantic_audit.contracts import ReduceRelationResponse
+
+    from .semantic_verify import _RELATION, PROTOCOL_V2, request
+    from .synthesis_records import digest, encoded
+
+    payload = dict(
+        dimension=dimension,
+        rules={k: rules[k].model_dump() for k in part},
+        source_ids={k: sorted(origins[k]) for k in part},
+        pairs=pairs,
+    )
+    primary, *verifiers = journal.calls.models
+    if len(pairs) > 128 or len(encoded(payload)) > primary.window.reduce_payload_limit:
+        raise BudgetError(_LIMIT)
+
+    def validate(answer):
+        rows = ReduceRelationResponse.model_validate(answer).relations
+        if sorted((r.left_id, r.right_id) for r in rows) != sorted(pairs):
+            raise ValueError(_REVIEW)
+        return answer
+
+    def spec(i, model):
+        reserve = model.window.audit_output_reserve if i else model.window.output_reserve
+        limit = model.window.audit_response_byte_limit if i else model.window.response_byte_limit
+        if 32 + 220 * len(pairs) > min(reserve, limit):
+            raise BudgetError(_LIMIT)
+        return dict(
+            stage=f"red_audit_{i}" if i else "reduce",
+            request_bytes=request(model, _RELATION, payload, ReduceRelationResponse, audit=bool(i)),
+            inputs=part,
+            model_spec=model,
+            role=f"verifier_{i}" if i else "primary",
+            group_digest=digest(part),
+            candidate_digest=digest(payload),
+            protocol_version=PROTOCOL_V2,
+            validate=validate,
+        )
+
+    audits = [spec(i, m) for i, m in enumerate(verifiers, 1)]
+    responses = [journal.run_call(**spec(0, primary)), *journal.run_calls_parallel(audits)]
+    votes = defaultdict(set)
+    for response, _ in responses:
+        for r in ReduceRelationResponse.model_validate(response).relations:
+            votes[r.left_id, r.right_id].add(r.relation)
+    return {
+        pair: next(iter(kinds)) if len(kinds) == 1 else "INSUFFICIENT_EVIDENCE"
+        for pair, kinds in votes.items()
+    }
+
+
+def reduce_rules_v2(by_source, *, journal):
+    """Map each original fingerprint to an audited representative without synthesizing prose."""
+    rules = {}
+    origins = defaultdict(set)
+    for source, values in by_source.items():
+        for rule in values:
+            key = semantic_fingerprint(rule)
+            rules[key] = rule
+            origins[key].add(source)
+    groups = defaultdict(list)
+    definitions = defaultdict(list)
+    for key in sorted(rules, key=lambda k: (rules[k].effective_from or "", k)):
+        rule = rules[key]
+        groups[_DIMENSIONS[rule.statement_type], _context(rule)].append(key)
+        if rule.statement_type == "definition" and not rule.formula:
+            definitions[_context(rule)].append(rule)
+    representatives = dict(rules)
+    review = {}
+    for (dimension, _), group in groups.items():
+        for part in _groups(group, rules):
+            if len(part) < 2:
+                continue
+            if len(part) > 129:
+                review.update(dict.fromkeys(part, _LIMIT))
+                continue
+            pairs = []
+            for a, b in _overlap_pairs(part, rules):
+                if _proven_conflict(rules[a], rules[b]):
+                    review[a] = review[b] = _CONFLICT
+                else:
+                    pairs.append((a, b))
+            if not pairs:
+                continue
+            try:
+                relations = _relations(journal, dimension, part, pairs, rules, origins)
+            except (ValueError, TypeError, KeyError):
+                for key in part:
+                    review.setdefault(key, _REVIEW)
+                continue
+            clusters = {k: {k} for k in part}
+            for (a, b), kind in relations.items():
+                if kind == "CONTRADICTORY":
+                    review[a] = review[b] = _CONFLICT
+                elif kind == "INSUFFICIENT_EVIDENCE":
+                    review.setdefault(a, _REVIEW)
+                    review.setdefault(b, _REVIEW)
+                elif kind == "EQUIVALENT":
+                    union = clusters[a] | clusters[b]
+                    for k in union:
+                        clusters[k] = union
+            for key, cluster in clusters.items():
+                if len(cluster) == 1:
+                    continue
+                if (
+                    any(
+                        relations.get((key, k), relations.get((k, key))) != "EQUIVALENT"
+                        for k in cluster - {key}
+                    )
+                    or len({(rules[k].effective_from, rules[k].effective_to) for k in cluster}) > 1
+                ):
+                    for k in cluster:
+                        review.setdefault(k, _REVIEW)
+                elif not cluster.intersection(review):
+                    representatives[key] = rules[min(cluster)]
+    blocked = {}
+    for key, rule in rules.items():
+        if key not in review and _unresolved(rule, definitions):
+            review[key] = "UNRESOLVED_REFERENCE"
+        if key in review:
+            for source in origins[key]:
+                if source not in blocked or review[key] == _CONFLICT:
+                    blocked[source] = review[key]
+    return representatives, blocked

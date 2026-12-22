@@ -26,11 +26,12 @@ def serialize(
     data: dict,
     *,
     disable_thinking: bool = False,
+    audit: bool = False,
 ) -> bytes:
     body = dict(
         model=model,
         temperature=0,
-        max_tokens=window.output_reserve,
+        max_tokens=window.audit_output_reserve if audit else window.output_reserve,
         messages=[
             dict(role="system", content=system),
             dict(role="user", content=json.dumps(data, ensure_ascii=False)),
@@ -39,7 +40,11 @@ def serialize(
     if disable_thinking:
         body["thinking"] = {"type": "disabled"}
     request = json.dumps(body, ensure_ascii=False).encode()
-    window.check_synthesis(request)
+    if audit:
+        if len(request) > window.audit_input_limit:
+            raise BudgetError("审计请求超出后台模型可用输入")
+    else:
+        window.check_synthesis(request)
     return request
 
 

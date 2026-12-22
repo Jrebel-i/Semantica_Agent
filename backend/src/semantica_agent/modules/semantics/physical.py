@@ -134,7 +134,9 @@ def _check_dataset(
     for field in grain:
         _require(ds, field)
     keys = {f.column for f in grain if f}
-    if len(keys) != len(grain) or (current and current.grain and keys != current.grain):
+    if not grain or (current and not current.grain):
+        _block(ds, "unverified", "数据集缺少经证明的物理粒度")
+    elif len(keys) != len(grain) or (current and keys != current.grain):
         _block(ds, "incompatible", "数据集粒度与 B1 键不一致")
     ds.sql_eligible = ds.status == "valid"
     for field in fields.values():
