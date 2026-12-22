@@ -438,6 +438,7 @@ _FORMULA_SIGNAL = re.compile(
 )
 _FORMULA_FUNC = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(", re.ASCII)
 _ASCII_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$", re.ASCII)
+_SNAKE_IDENT = re.compile(r"^`?[a-z][a-z0-9]*(?:_[a-z0-9]+)+`?$", re.ASCII)
 _SQL_NEGATION = re.compile(r"!=|<>|≠|\bnot\s+in\b|\bis\s+not\b|\bnot\b", re.I)
 _TEXT_NEGATION = re.compile(
     r"除外|排除|剔除|不含|不计入|不包含|不包括|不等于|非|不得|不可|禁止|以外|!=|<>|≠|\b(?:not|exclude\w*|except)\b",
@@ -508,14 +509,14 @@ def _matches_obligation_text(span, value_or_op, texts):
         return False
     op = value_or_op.strip() if value_or_op else ""
     if op and (op in span or _OP_CONSTRAINT.search(op)):
-        if not unsafe_public_text(op):
+        if not (unsafe_public_text(op) or _SNAKE_IDENT.fullmatch(op)):
             if not _has_token(op, joined):
                 return False
         elif not _matches_sql_semantics(op, joined):
             return False
     if not _matches_sql_semantics(span, joined):
         return False
-    if unsafe_public_text(span) and not _CJK_RUN.search(span):
+    if (unsafe_public_text(span) or _SNAKE_IDENT.fullmatch(span)) and not _CJK_RUN.search(span):
         return True
     tokens = _obligation_tokens(span)
     if not tokens:

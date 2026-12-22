@@ -429,6 +429,24 @@ def test_reduce_disagreement_requires_review(kb):
         assert list(db.scalars(select(Evidence.status))) == ["PENDING", "PENDING"]
 
 
+def test_reduce_compatible_non_conflicting_split_preserves_both_rules(kb):
+    engine, settings, run = setup(kb, 2)
+
+    class CompatibleSplit(Gateway):
+        def complete(self, **kwargs):
+            data = super().complete(**kwargs)
+            if "relations" in data and kwargs["model"] == "second":
+                data["relations"][0]["relation"] = "COMPLEMENTARY"
+            return data
+
+    result = semantic_pipeline.analyze(engine, settings, run.run_id, client=CompatibleSplit())
+    assert result.phase == "merged", result.blocker
+    with Session(engine) as db:
+        rows = list(db.scalars(select(Evidence).filter_by(run_id=run.run_id)))
+        assert len(rows) == 2 and all(r.status == "MERGED" for r in rows)
+        assert len({r.rules[0]["fingerprint"] for r in rows}) == 2
+
+
 def test_second_verifier_crash_only_replays_its_audit(kb):
     engine, settings, run = setup(kb)
     gateway = Gateway(crash=True)
@@ -705,6 +723,44 @@ def test_obligation_traceable_handles_paraphrased_ops_and_public_rewrites():
     assert _obligation_traceable(
         excl_period,
         [make_claim("exception", "2024年之前不计入利润", exceptions=["2024年之前不计入利润"])],
+        {},
+    )
+
+    bare_col_period = ObligationItem(
+        id="o8",
+        kind="PERIOD",
+        polarity="REQUIRED",
+        source_span="`finished_time`",
+        value_or_operator=None,
+    )
+    assert _obligation_traceable(
+        bare_col_period, [make_claim("definition", "以订单完成时间作为业务时间口径")], {}
+    )
+    bare_col_filter = ObligationItem(
+        id="o8b",
+        kind="FILTER",
+        polarity="REQUIRED",
+        source_span="`buyer_group_code`",
+        value_or_operator="`buyer_group_code`",
+    )
+    assert _obligation_traceable(
+        bare_col_filter,
+        [make_claim("filter", "按默认采购分组筛选", conditions=["按默认采购分组筛选"])],
+        {},
+    )
+    assert not _obligation_traceable(
+        bare_col_filter, [make_claim("definition", "仅描述采购分组名称")], {}
+    )
+    enum_filter = ObligationItem(
+        id="o8c",
+        kind="FILTER",
+        polarity="REQUIRED",
+        source_span="VIP_ONLY",
+        value_or_operator="VIP_ONLY",
+    )
+    assert not _obligation_traceable(
+        enum_filter,
+        [make_claim("filter", "按普通渠道筛选", conditions=["按普通渠道筛选"])],
         {},
     )
 

@@ -726,8 +726,15 @@ def _relations(journal, dimension, part, pairs, rules, origins):
     for response, _ in responses:
         for r in ReduceRelationResponse.model_validate(response).relations:
             votes[r.left_id, r.right_id].add(r.relation)
+    compatible = frozenset({"EQUIVALENT", "COMPLEMENTARY", "DISTINCT_SCOPE", "DISTINCT_PERIOD"})
     return {
-        pair: next(iter(kinds)) if len(kinds) == 1 else "INSUFFICIENT_EVIDENCE"
+        pair: (
+            next(iter(kinds))
+            if len(kinds) == 1
+            else "COMPLEMENTARY"
+            if kinds <= compatible
+            else "INSUFFICIENT_EVIDENCE"
+        )
         for pair, kinds in votes.items()
     }
 
