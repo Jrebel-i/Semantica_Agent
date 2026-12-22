@@ -38,7 +38,9 @@ class Run(Base):
     target: Mapped[str] = mapped_column(String(256))
     frozen: Mapped[dict] = mapped_column(JSON)
     config: Mapped[dict] = mapped_column(JSON, default=dict)
-    continuation_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    continuation_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
     version: Mapped[int] = mapped_column(default=1)
     phase: Mapped[str] = mapped_column(String(32), default="discovered")
     usage: Mapped[dict] = mapped_column(JSON, default=dict)

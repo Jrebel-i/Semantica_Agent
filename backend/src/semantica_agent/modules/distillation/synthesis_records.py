@@ -5,19 +5,20 @@ from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from uuid import uuid4
 
-from sqlalchemy import JSON, ForeignKey, String, UniqueConstraint, select
+from sqlalchemy import JSON, ForeignKey, String, UniqueConstraint, select, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.base import Base
 from semantica_agent.db.engine import create_session_factory
+from semantica_agent.modules.iam.usecases import _utc_now
 from semantica_agent.request_budget import BudgetError
 
-from . import semantic_extract, semantic_reduce
+from . import budget_ledger, semantic_extract, semantic_reduce
 from .evidence_identity import Rule, parse_statement
 from .evidence_ledger import Run, invalid
 from .evidence_sources import reauthorize
-from .semantic_batches import InvalidResponse, encoded, request_id
+from .semantic_batches import InvalidResponse, PreDispatchError, encoded, request_id
 
 
 class Operation(Base):
@@ -83,6 +84,13 @@ def pending_requests(db, run):
 
 
 def reconcile(db, run, *, ack):
+    task_key = (run.project_id, run.task_id)
+    if db.get_bind().dialect.name != "sqlite":
+        db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext('s11-budget'), hashtext(:key))"),
+            {"key": repr(task_key)},
+        )
+    budget_ledger._expire(db, task_key, _utc_now())
     receipts = list(pending_requests(db, run))
     if any(status == "reserved" for _, status in receipts):
         raise uncertain(receipts)
@@ -199,6 +207,7 @@ class Journal:
         if cached is None:
             self.active = (key, token)
             self.calls.token = token
+            self.calls.dispatched = False
         return cached
 
     def _begin(self, key, inputs, token, ids, count_map_batch, **metadata):
@@ -223,7 +232,12 @@ class Journal:
                     and parent.config == self.config
                 ):
                     prior = db.get(BatchRecord, (parent.run_id, stage, key[2]))
-                    if prior and prior.state == "verified" and prior.inputs == inputs:
+                    if (
+                        prior
+                        and prior.state == "verified"
+                        and prior.inputs == inputs
+                        and all(getattr(prior, k) == v for k, v in metadata.items())
+                    ):
                         if digest(prior.result) != prior.checksum:
                             raise invalid()
                         # Keep the original billing and attempts on the parent only.
@@ -242,7 +256,7 @@ class Journal:
                         )
                         return prior.result
             if row:
-                if row.inputs != inputs:
+                if row.inputs != inputs or any(getattr(row, k) != v for k, v in metadata.items()):
                     raise invalid()
                 if row.state == "verified":
                     if digest(row.result) != row.checksum:
@@ -279,12 +293,28 @@ class Journal:
             ]
         return None
 
+    def _abort_unsent(self, key, token, *, count_map_batch=False):
+        with self._lock, self.factory.begin() as db:
+            self.lock(db)
+            row = db.get(BatchRecord, key)
+            if not row or row.state != "sent" or not row.attempts:
+                return
+            if row.attempts[-1]["request"] != token:
+                return
+            row.state = "retry"
+            row.request_ids = []
+            row.attempts = row.attempts[:-1]
+            if count_map_batch:
+                self.remaining += 1
+
     def complete(self, result, *, valid):
         self._complete(*self.active, result, valid=valid, pause=True)
         self.active = None
 
     def _complete(self, key, token, result, *, valid, pause):
         self.calls.check()
+        with self.calls._usage_lock:
+            usage = dict(self.calls.usage)
         with self._lock, self.factory.begin() as db:
             run = self.lock(db)
             row = db.get(BatchRecord, key)
@@ -293,7 +323,7 @@ class Journal:
             row.state = "verified" if valid else "rejected"
             row.result = result if valid else {}
             row.checksum = digest(row.result)
-            run.usage = row.usage = self.calls.usage
+            run.usage = row.usage = usage
             paused = False
             if self.job and pause:
                 from .synthesis_worker import Paused, pause_at_checkpoint
@@ -321,25 +351,34 @@ class Journal:
         _parallel=False,
     ):
         run = self.calls.run
-        key = (
-            run.run_id,
-            stage,
-            digest([run.frozen, self.config, stage, sha256(request_bytes).hexdigest()]),
-        )
-        token = uuid4().hex
-        req_id = request_id(run.run_id, token, stage)
-        cached = self._begin(
-            key,
-            inputs,
-            token,
-            [req_id],
-            count_map_batch,
+        self.calls.preflight_request(model_spec, stage, request_bytes)
+        metadata = dict(
             group_digest=group_digest,
             candidate_digest=candidate_digest,
             protocol_version=protocol_version,
             role=role,
             repair_round=repair_round,
         )
+        key = (
+            run.run_id,
+            stage,
+            digest(
+                [
+                    run.frozen,
+                    self.config,
+                    stage,
+                    protocol_version,
+                    role,
+                    repair_round,
+                    group_digest,
+                    candidate_digest,
+                    sha256(request_bytes).hexdigest(),
+                ]
+            ),
+        )
+        token = uuid4().hex
+        req_id = request_id(run.run_id, token, stage)
+        cached = self._begin(key, inputs, token, [req_id], count_map_batch, **metadata)
         if cached is not None:
             return cached, True
         received = False
@@ -351,7 +390,10 @@ class Journal:
                 validated = validate(result)
                 if validated is not None:
                     result = validated
-        except (TypeError, ValueError, KeyError, IndexError) as exc:
+        except PreDispatchError:
+            self._abort_unsent(key, token, count_map_batch=count_map_batch)
+            raise
+        except (TypeError, ValueError, KeyError, IndexError, InvalidResponse) as exc:
             if received or isinstance(exc, InvalidResponse):
                 self._complete(key, token, {}, valid=False, pause=not _parallel)
             raise
@@ -363,6 +405,7 @@ class Journal:
             return [self.run_call(**spec) for spec in specs]
         with ThreadPoolExecutor(max_workers=2) as pool:
             futures = [pool.submit(self.run_call, **spec, _parallel=True) for spec in specs]
+        results = [future.result() for future in futures]
         if self.job:
             from .synthesis_worker import Paused, pause_at_checkpoint
 
@@ -370,15 +413,22 @@ class Journal:
                 paused = pause_at_checkpoint(db, self.job, self.lock(db))
             if paused:
                 raise Paused
-        return [future.result() for future in futures]
+        return results
 
     def extract(self, batch, extract):
+        self.calls.preflight_request(self.calls.models[0], "map", batch.generate)
+        self.calls.preflight_request(self.calls.models[1], "verify", batch.verify)
         cached = self.begin("map", [batch.generate, batch.verify], [s["id"] for s in batch.sources])
         if cached is not None:
             return {k: [parse_statement(v) for v in values] for k, values in cached.items()}, {}
         try:
             rules, issues = extract(batch, self.calls.run.target, self.calls)
-        except (TypeError, ValueError, KeyError, IndexError):
+        except PreDispatchError:
+            if not self.calls.dispatched:
+                self._abort_unsent(*self.active, count_map_batch=True)
+                self.active = None
+            raise
+        except (TypeError, ValueError, KeyError, IndexError, InvalidResponse):
             if self.calls.received:
                 self.complete({}, valid=False)
             raise
@@ -389,11 +439,21 @@ class Journal:
     def reduce(self, stage, request):
         import json
 
+        self.calls.preflight_request(self.calls.models[0], stage, request)
         keys = list(json.loads(json.loads(request)["messages"][1]["content"])["rules"])
         cached = self.begin(stage, [request], keys)
         if cached is not None:
             return cached
-        result = self.calls(stage, request)
+        try:
+            result = self.calls(stage, request)
+        except PreDispatchError:
+            self._abort_unsent(*self.active)
+            self.active = None
+            raise
+        except (TypeError, ValueError, KeyError, IndexError, InvalidResponse):
+            if self.calls.received:
+                self.complete({}, valid=False)
+            raise
         self.complete(result, valid=result == {"review": []})
         return result
 

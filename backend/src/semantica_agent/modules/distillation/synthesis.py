@@ -7,6 +7,18 @@ from threading import Lock
 from semantica_agent.request_budget import BudgetError, ModelBudget
 
 
+class InvalidResponse(ValueError):
+    """The gateway returned a payload that failed validation."""
+
+
+class ResponseBudgetError(BudgetError, InvalidResponse):
+    """A received response exceeded its reserved budget."""
+
+
+class PreDispatchError(BudgetError):
+    """A request failed deterministic preflight or reservation before dispatch."""
+
+
 def serialize(
     window: ModelBudget,
     model: str,

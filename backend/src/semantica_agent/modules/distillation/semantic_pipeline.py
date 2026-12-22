@@ -241,7 +241,7 @@ def _save(
             and settings.synthesis_auto_continue
             and progressed
             and live.continuation_count < settings.synthesis_max_continuations
-            and not conflicted
+            and not stats["by_status"]["CONFLICTED"]
             and not pausing
             and db.scalar(
                 select(records.BatchRecord.digest)

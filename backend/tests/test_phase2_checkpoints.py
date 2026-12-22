@@ -401,3 +401,224 @@ def test_legacy_migration_persists_both_successful_receipts(kb):
         calls = list(db.scalars(select(ZoneAMigrationCall).filter_by(task_id=task["task_id"])))
         assert sorted(c.stage for c in calls) == ["generate", "verify"]
         assert all(c.state == "succeeded" and json.loads(c.response_json) for c in calls)
+
+
+def test_expired_abandoned_reservation_recovers_on_acknowledged_reconcile(kb):
+    from datetime import UTC, datetime, timedelta
+
+    from semantica_agent.modules.distillation.budget_ledger import Ledger, _Reservation
+
+    engine, settings, run = prepare(kb)
+    calls = semantic_batches.Calls(engine, settings, run, Local())
+    journal = records.Journal(calls, None)
+    spec = calls.models[0]
+    req = synthesis.serialize(spec.window, spec.model, "sys", {"id": "abandoned"})
+    token = "deadbeef"
+    req_id = semantic_batches.request_id(run.run_id, token, "extract")
+    ledger = Ledger(engine, run.project_id, run.task_id, run.run_id, req_id)
+    ledger.reserve(f"{req_id}/model/1", rounds=1, input_tokens=100, output_tokens=50, timeout=10)
+    with Session(engine) as db, db.begin():
+        res = db.get(_Reservation, (run.project_id, run.task_id, f"{req_id}/model/1"))
+        res.expires_at = datetime.now(UTC) - timedelta(seconds=5)
+        db.add(
+            records.BatchRecord(
+                run_id=run.run_id,
+                stage="extract",
+                digest=sha256(b"abandoned").hexdigest(),
+                ordinal=1,
+                inputs=["s1"],
+                state="sent",
+                request_ids=[req_id],
+                attempts=[{"job": None, "generation": 0, "version": run.version, "request": token}],
+            )
+        )
+    with Session(engine) as db, db.begin():
+        live = db.get(Run, run.run_id)
+        with pytest.raises(AppError) as err:
+            records.reconcile(db, live, ack=False)
+        assert err.value.code == "SYNTHESIS_USAGE_UNCERTAIN"
+        assert err.value.data == {"unconfirmed_request_ids": [req_id]}
+        records.reconcile(db, live, ack=True)
+    with Session(engine) as db:
+        res = db.get(_Reservation, (run.project_id, run.task_id, f"{req_id}/model/1"))
+        assert res.status == "unknown"
+        row = db.scalar(select(records.BatchRecord).filter_by(run_id=run.run_id, stage="extract"))
+        assert row.state == "retry"
+    assert req and journal
+
+
+@pytest.mark.parametrize(
+    ("body", "expected_exc"),
+    [
+        (b"not-json", semantic_batches.InvalidResponse),
+        (
+            json.dumps(
+                {
+                    "choices": [{"finish_reason": "length", "message": {"content": "{}"}}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 10},
+                }
+            ).encode(),
+            semantic_batches.ResponseBudgetError,
+        ),
+        (
+            json.dumps(
+                {
+                    "choices": [{"finish_reason": "stop", "message": {"content": '{"ok": true}'}}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 999999},
+                }
+            ).encode(),
+            semantic_batches.ResponseBudgetError,
+        ),
+        (
+            json.dumps(
+                {
+                    "choices": [{"finish_reason": "stop", "message": {"content": None}}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": None},
+                }
+            ).encode(),
+            semantic_batches.InvalidResponse,
+        ),
+        (
+            json.dumps(
+                {
+                    "choices": [{"finish_reason": "stop", "message": {"content": '{"ok": true}'}}],
+                    "usage": "bad-usage",
+                }
+            ).encode(),
+            semantic_batches.InvalidResponse,
+        ),
+    ],
+)
+def test_http_received_invalid_responses_mark_batch_rejected(kb, body, expected_exc):
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        engine, settings, run = prepare(kb)
+        url = f"http://127.0.0.1:{server.server_port}/v1"
+        settings.approved_litellm_base_urls = f"{settings.approved_litellm_base_urls},{url}"
+        from semantica_agent.modules.operations.models import PlatformModelConfig
+
+        with Session(engine) as db, db.begin():
+            db.get(PlatformModelConfig, "default").base_url = url
+        calls = semantic_batches.Calls(engine, settings, run, client=None)
+        journal = records.Journal(calls, None)
+        spec = calls.models[0]
+        req = synthesis.serialize(spec.window, spec.model, "sys", {"k": "v"})
+        with pytest.raises(expected_exc):
+            journal.run_call("extract", req, ["s1"], model_spec=spec)
+        with Session(engine) as db:
+            row = db.scalar(
+                select(records.BatchRecord).filter_by(run_id=run.run_id, stage="extract")
+            )
+            assert row.state == "rejected"
+            assert not list(records.pending_requests(db, db.get(Run, run.run_id)))
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_reduce_invalid_and_preflight_failures_avoid_false_uncertain(kb):
+    from semantica_agent.request_budget import BudgetError
+
+    engine, settings, run = prepare(kb)
+
+    class BadReduce(Local):
+        def complete(self, **kwargs):
+            return "not-a-dict"
+
+    calls = semantic_batches.Calls(engine, settings, run, BadReduce())
+    journal = records.Journal(calls, None)
+    spec = calls.models[0]
+    req = synthesis.serialize(spec.window, spec.model, "sys", {"rules": {"r1": []}})
+    with pytest.raises(semantic_batches.InvalidResponse):
+        journal.reduce("reduce", req)
+    with Session(engine) as db:
+        row = db.scalar(select(records.BatchRecord).filter_by(run_id=run.run_id, stage="reduce"))
+        assert row.state == "rejected"
+        assert not list(records.pending_requests(db, db.get(Run, run.run_id)))
+
+    bad_req = json.dumps(
+        {
+            "model": "wrong-model",
+            "max_tokens": spec.window.output_reserve,
+            "messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "{}"}],
+        }
+    ).encode()
+    with pytest.raises(BudgetError):
+        journal.run_call("audit_1", bad_req, ["s1"], model_spec=spec)
+    with Session(engine) as db:
+        assert (
+            db.scalar(select(records.BatchRecord).filter_by(run_id=run.run_id, stage="audit_1"))
+            is None
+        )
+
+    from semantica_agent.modules.distillation.budget_ledger import Ledger, _Scope
+
+    Ledger(engine, run.project_id, run.task_id, run.run_id, "seed")
+    with Session(engine) as db, db.begin():
+        scope = db.get(_Scope, (run.project_id, run.task_id, "", ""))
+        scope.limits = dict(scope.limits, rounds=0)
+    valid_req = synthesis.serialize(spec.window, spec.model, "sys", {"k": "budget"})
+    with pytest.raises(semantic_batches.PreDispatchError):
+        journal.run_call("audit_2", valid_req, ["s1"], model_spec=spec, count_map_batch=True)
+    with Session(engine) as db:
+        row = db.scalar(select(records.BatchRecord).filter_by(run_id=run.run_id, stage="audit_2"))
+        assert row.state == "retry" and row.request_ids == [] and row.attempts == []
+        assert not list(records.pending_requests(db, db.get(Run, run.run_id)))
+
+
+def test_auto_continue_stops_when_discovery_conflict_has_empty_rules(kb):
+    from semantica_agent.modules.distillation.evidence_ledger import Evidence
+
+    engine, settings, run = prepare(kb, 3)
+    settings.synthesis_map_batches_per_job = 1
+    settings.synthesis_auto_continue = True
+    limits = settings.platform_model_budgets
+    limits["qwen-max"] = limits["qwen-max"].model_copy(update={"output": 1350})
+    with Session(engine) as db, db.begin():
+        rows = list(db.scalars(select(Evidence).filter_by(run_id=run.run_id)))
+        rows[0].status = "CONFLICTED"
+        rows[0].rules = []
+    job = dispatch(kb[0], run, "conflict-empty")
+    done = semantic_pipeline.analyze(engine, settings, run.run_id, client=Local(), job=job)
+    assert done.phase == "blocked"
+    with Session(engine) as db:
+        assert len(jobs_for(db, run)) == 1
+
+
+def test_per_request_cache_isolates_verification_metadata(kb):
+    engine, settings, run = prepare(kb)
+    hits = []
+
+    class Counting(Local):
+        def complete(self, **kwargs):
+            hits.append(kwargs["request"])
+            return {"verdict": "PASS", "n": len(hits)}
+
+    calls = semantic_batches.Calls(engine, settings, run, Counting())
+    journal = records.Journal(calls, None)
+    spec = calls.models[0]
+    req = synthesis.serialize(spec.window, spec.model, "sys", {"x": 1})
+    r1, c1 = journal.run_call("audit_1", req, ["s1"], model_spec=spec, role="verifier_1")
+    r2, c2 = journal.run_call("audit_1", req, ["s1"], model_spec=spec, role="verifier_1")
+    r3, c3 = journal.run_call(
+        "audit_1", req, ["s1"], model_spec=spec, role="verifier_1", repair_round=1
+    )
+    r4, c4 = journal.run_call("audit_1", req, ["s1"], model_spec=spec, role="verifier_2")
+    assert not c1 and c2 and not c3 and not c4
+    assert r1 == r2 and r1["n"] == 1 and r3["n"] == 2 and r4["n"] == 3 and len(hits) == 3

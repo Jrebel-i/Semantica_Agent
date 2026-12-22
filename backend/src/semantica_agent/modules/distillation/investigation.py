@@ -129,28 +129,56 @@ class HttpInvestigator:
                         raise ValueError
                     raw = response.read(self.wire_limit + 1)
                     if len(raw) > self.wire_limit:
-                        raise BudgetError
-                    doc = json.loads(raw)
+                        raise synthesis.ResponseBudgetError("模型响应超过传输上限")
+                    try:
+                        doc = json.loads(raw)
+                    except ValueError as exc:
+                        raise synthesis.InvalidResponse("网关响应不是有效 JSON") from exc
+                    if not isinstance(doc, dict):
+                        raise synthesis.InvalidResponse("网关响应结构无效")
+                    usage = doc.get("usage")
+                    if usage is not None and not isinstance(usage, dict):
+                        raise synthesis.InvalidResponse("网关用量字段无效")
+                    usage = usage or {}
+                    max_tokens = json.loads(request)["max_tokens"]
                     if self.attempt:
-                        # A rejected completion can still incur a charge.
-                        self.attempt.account(
-                            synthesis.Answer({}, doc.get("usage") or {}),
-                            len(request),
-                            json.loads(request)["max_tokens"],
+                        try:
+                            self.attempt.account(
+                                synthesis.Answer({}, usage),
+                                len(request),
+                                max_tokens,
+                            )
+                        except BudgetError as exc:
+                            raise synthesis.ResponseBudgetError(str(exc)) from exc
+                    try:
+                        choice = doc["choices"][0]
+                        finish_reason = choice.get("finish_reason")
+                    except (KeyError, IndexError, TypeError, AttributeError) as exc:
+                        raise synthesis.InvalidResponse("网关响应缺少候选结果") from exc
+                    if finish_reason == "length":
+                        raise synthesis.ResponseBudgetError("模型响应触发长度截断")
+                    if finish_reason != "stop":
+                        raise synthesis.InvalidResponse("模型结束状态异常")
+                    completion_tokens = usage.get("completion_tokens", 0)
+                    if completion_tokens is not None and (
+                        type(completion_tokens) is not int or completion_tokens < 0
+                    ):
+                        raise synthesis.InvalidResponse("网关输出用量计数无效")
+                    if (completion_tokens or 0) > max_tokens:
+                        raise synthesis.ResponseBudgetError("模型输出超出预留上限")
+                    try:
+                        content = _extract_json_object(
+                            choice["message"]["content"], stage="generate"
                         )
-                    choice = doc["choices"][0]
-                    if choice.get("finish_reason") == "length":
-                        raise BudgetError
-                    if choice.get("finish_reason") != "stop":
-                        raise ValueError
-                    if (doc.get("usage") or {}).get("completion_tokens", 0) > json.loads(request)[
-                        "max_tokens"
-                    ]:
-                        raise BudgetError
-                    return synthesis.Answer(
-                        _extract_json_object(choice["message"]["content"], stage="generate"),
-                        doc.get("usage") or {},
-                    )
+                    except (
+                        DualModelCallError,
+                        AttributeError,
+                        KeyError,
+                        TypeError,
+                        ValueError,
+                    ) as exc:
+                        raise synthesis.InvalidResponse("模型内容不是有效 JSON 对象") from exc
+                    return synthesis.Answer(content, usage)
         finally:
             conn.close()
 
