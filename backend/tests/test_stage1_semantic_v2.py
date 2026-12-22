@@ -1,5 +1,6 @@
 import json
 from collections import Counter
+from decimal import Decimal
 from hashlib import sha256
 from http.client import IncompleteRead
 from io import BytesIO
@@ -521,6 +522,15 @@ def test_paraphrase_and_smaller_waves(env):
     assert max(sizes) < 3
 
 
+@pytest.mark.parametrize("count", [16, 17])
+def test_prepare_plan_span_limit(env, count):
+    run(env, "\n\n".join(f"Sales group {i}" for i in range(count)))
+    sizes = [len(p["spans"]) for stage, _, p in env[2].calls if stage == "extract"]
+    assert sum(sizes) == count
+    assert max(sizes) <= 16
+    assert len(sizes) == (1 if count == 16 else 2)
+
+
 def test_table_chunks_and_blank_gaps_have_unique_owners():
     from semantica_agent.modules.documents.batches import Piece
     from semantica_agent.modules.documents.semantic_spans import group_spans, source_payload
@@ -737,7 +747,9 @@ def test_clean_reference_and_summary_restrictions():
     m.triage_category, m.mention_role = "SCENARIO_CONTEXT", "context"
     assert not response.deterministic(spans)["p1_s1"]
     m.exceptions = ["other"]
-    assert response.deterministic(spans)["p1_s1"][0].code == "CLASSIFICATION_LOSS"
+    issue = response.deterministic(spans)["p1_s1"][0]
+    assert issue.code == "CLASSIFICATION_LOSS"
+    assert "non-narrative statement_type" in issue.detail
     m.exceptions.clear()
     m.statement_type = "scenario"
     m.summary_claim = "Never include late entries"
@@ -756,8 +768,51 @@ def test_temporal_and_enum_routes():
 
 
 @pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("## 3. 数据侧理解", set()),
+        ("## 3. Section", set()),
+        ("## 30 days retention", {(Decimal("30"), "")}),
+        ("1. Rule text", set()),
+        ("10、20 为允许值", {(Decimal("10"), ""), (Decimal("20"), "")}),
+        ("10、 20 为允许值", {(Decimal("10"), ""), (Decimal("20"), "")}),
+        ("##\n100 units", {(Decimal("100"), "")}),
+        ("## 3.2. Section\n1. Rule text\n  2) Rule text", set()),
+        ("1. 每个模块必须独立计算", set()),
+        ("1. 金额 >= 100", {(Decimal("100"), "")}),
+        ("2025-01-01 to 2025-05-01", {"2025-01-01", "2025-05-01"}),
+    ],
+)
+def test_markdown_literals(text, expected):
+    from semantica_agent.modules.documents.semantic_extraction import _literals
+
+    assert _literals(text) == expected
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("day_num=2026-08-18", False),
+        ("Net=gross-5", True),
+        ("Sales = price * units", True),
+        ("Sales = price × units", True),
+        ("Net = gross - fee", True),
+        ("Margin = rev / cost", True),
+    ],
+)
+def test_restriction_arithmetic(text, expected):
+    from semantica_agent.modules.documents.semantic_extraction import _has_restriction
+
+    assert _has_restriction(text) is expected
+
+
+@pytest.mark.parametrize(
     "kind,src,claim,code",
     [
+        ("FILTER", "1. Amount >= 100", "Amount >= 100", None),
+        ("FILTER", "1. Amount >= 100", "Amount >= 1000", "MISSING_OBLIGATION"),
+        ("NEGATION", "Except refunds", "All sales included", "NEGATION_INVERSION"),
+        ("NEGATION", "Not eligible", "eligible", "NEGATION_INVERSION"),
         ("FORMULA", "price × quantity", "price + quantity", "FORMULA_OR_UNIT_DRIFT"),
         ("FORMULA", "a - b", "b - a", "FORMULA_OR_UNIT_DRIFT"),
         ("FORMULA", "a / b", "b ÷ a", "FORMULA_OR_UNIT_DRIFT"),

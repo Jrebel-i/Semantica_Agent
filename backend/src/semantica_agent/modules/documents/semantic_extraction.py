@@ -265,7 +265,7 @@ class Stage1ExtractResponse(Record):
                 errors.append(defect("UNRESOLVED_REFERENCE"))
             span = by_id[row.source_id]
             if row.disposition == "SKIPPED_NON_SEMANTIC" and (
-                RESTRICTION.search(span.text) or SKIP_RESTRICTION.search(span.text)
+                _has_restriction(span.text) or SKIP_RESTRICTION.search(span.text)
             ):
                 errors.append(defect("MISSING_OBLIGATION"))
             claims = [mentions[mid] for mid in row.mention_ids]
@@ -280,13 +280,13 @@ class Stage1ExtractResponse(Record):
                         or (
                             m.statement_type != "reference"
                             and (
-                                RESTRICTION.search(m.summary_claim)
-                                or RESTRICTION.search(_anchored(m, span))
+                                _has_restriction(m.summary_claim)
+                                or _has_restriction(_anchored(m, span))
                             )
                         )
                     )
                 ):
-                    errors.append(defect("CLASSIFICATION_LOSS"))
+                    errors.append(defect("CLASSIFICATION_LOSS", detail=_CLASSIFICATION_HINT))
                 if m.triage_category == "DISCUSSION_OR_TEMPORAL" and not (
                     (m.effective_from or "").strip() and m.applicable_scope.strip()
                 ):
@@ -395,12 +395,31 @@ def claims_text(claims):
     )
 
 
+_CLASSIFICATION_HINT = (
+    "Use non-narrative statement_type (definition/filter/formula/boundary/exception) "
+    "with triage_category=DEFINITIONAL (or DISCUSSION_OR_TEMPORAL for scoped dated changes), "
+    "not process/scenario/reference/skip"
+)
+_ISO_DATE = re.compile(r"\b\d{4}-\d{1,2}-\d{1,2}\b")
+_FORMULA_EQ = re.compile(r"(?<![<>!=])=(?!=)[^=\n]*[*×/÷+\-]")
+_NON_EQ_RESTRICTION = re.compile(
+    r"(?:>=|<=|>|<|≥|≤)\s*[+-]?\d|\b(?:in|sum|count|avg|min|max)\s*\(|"
+    r"不得|禁止|除外|排除|剔除|不计入|不包括|不纳入|!=|<>|≠|\b(?:not|never|exclude\w*|except\w*|unless|without|forbidden|prohibited)\b|"
+    r"\d{4}[-年/]\d{1,2}(?:[-月/]\d{1,2}日?)?\s*(?:至|到|[-~—–,/]|and|to|through)\s*\d{4}",
+    re.I,
+)
 RESTRICTION = re.compile(
     r"(?:>=|<=|>|<|≥|≤)\s*[+-]?\d|\b(?:in|sum|count|avg|min|max)\s*\(|(?<![<>!=])=(?!=)[^=\n]*[*×/÷+\-]|"
     r"不得|禁止|除外|排除|剔除|不计入|不包括|不纳入|!=|<>|≠|\b(?:not|never|exclude\w*|except\w*|unless|without|forbidden|prohibited)\b|"
     r"\d{4}[-年/]\d{1,2}(?:[-月/]\d{1,2}日?)?\s*(?:至|到|[-~—–,/]|and|to|through)\s*\d{4}",
     re.I,
 )
+
+
+def _has_restriction(text):
+    return bool(_NON_EQ_RESTRICTION.search(text) or _FORMULA_EQ.search(_ISO_DATE.sub(" ", text)))
+
+
 SKIP_RESTRICTION = re.compile(
     r"仅限|仅适用于|只有|仅当|必须|须满足|\b(?:only|must|mandatory|required)\b", re.I
 )
@@ -427,6 +446,12 @@ _LITERAL = re.compile(r"(\d{4}-\d\d-\d\d)|(-?\d+(?:\.\d+)?)\s*(%?)")
 
 
 def _literals(text):
+    text = re.sub(
+        r"^#{1,6}[^\S\n]+\d+(?:\.\d+)*\.[^\S\n]+|^[^\S\n]*\d+[.)][^\S\n]+",
+        "",
+        text,
+        flags=re.MULTILINE,
+    )
     return {date or (Decimal(value), unit) for date, value, unit in _LITERAL.findall(text)}
 
 
@@ -516,7 +541,7 @@ def trace_defects(inventory, vote, claims):
             "FILTER",
             "BOUNDARY",
         } and all(m.statement_type in NARRATIVE_TYPES for m in linked):
-            yield defect("CLASSIFICATION_LOSS", quote=o.source_span)
+            yield defect("CLASSIFICATION_LOSS", quote=o.source_span, detail=_CLASSIFICATION_HINT)
         text = _normalize_bounds(claims_text(linked))
         src = _normalize_bounds(o.source_span)
         if o.kind == "FORMULA" and (
