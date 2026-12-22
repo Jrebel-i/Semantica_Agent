@@ -1239,3 +1239,57 @@ def test_final_edge_guards(monkeypatch, env):
     assert res.status_code == 200 and res.json()["data"]["stage"] == "verify_warning"
     with Session(client.app.state.engine) as db:
         assert db.get(ZoneAMigrationTask, tid).stage == "verify_warning"
+
+
+@pytest.mark.parametrize("code", ["MIGRATION_MODEL_OUTPUT_LIMIT", "BATCH_PLAN_CHANGED"])
+def test_semantic_replan_on_output_limit_and_plan_changed(env, code):
+    client, _, g = env
+    g.mode = "bad_quote"
+    task, _ = run(env)
+    tid = task["task_id"]
+    url = ZONE + "/migration-tasks/" + tid
+    with Session(client.app.state.engine) as db, db.begin():
+        row = db.get(ZoneAMigrationTask, tid)
+        row.error_code = code
+        row.outstanding_call_id = unknown = token_hex(16)
+    assert client.post(url + "/retry").status_code == 409
+    assert client.post(url + "/retry", params=dict(reconciled_call_id=unknown)).status_code == 409
+    with Session(client.app.state.engine) as db, db.begin():
+        db.get(ZoneAMigrationTask, tid).outstanding_call_id = None
+    fresh = client.post(url + "/retry").json()["data"]
+    assert fresh["task_id"] != tid and fresh["attempt_count"] == task["attempt_count"] + 1
+    with Session(client.app.state.engine) as db:
+        assert db.get(ZoneAMigrationTask, tid).stale_ignored
+        assert db.get(ZoneAMigrationTask, fresh["task_id"]).batch_plan_sha256 is None
+    g.mode = ""
+    done = client.post(ZONE + "/migration-tasks/" + fresh["task_id"] + "/run").json()["data"]
+    assert done["stage"] == "staged_candidate"
+
+
+@pytest.mark.parametrize("generate_failed", [False, True])
+def test_legacy_output_limit_does_not_replan_to_semantic(env, generate_failed):
+    from test_document_batches import Batches
+    from test_document_snapshots import stage
+
+    client, settings, _ = env
+    settings.stage1_verification_protocol = "legacy"
+    gateway = client.app.state.zone_a_migration_client = Batches()
+    gateway.fail_verify = True
+    task = stage(client, "订单已出票")
+    tid = task["task_id"]
+    with Session(client.app.state.engine) as db, db.begin():
+        row = db.get(ZoneAMigrationTask, tid)
+        row.error_code = "MIGRATION_MODEL_OUTPUT_LIMIT"
+        row.outstanding_call_id = None
+        if generate_failed:
+            row.failure_stage = "generate"
+            row.completed_stages_json = "[]"
+            row.batches[0].stage = "generate_failed"
+            row.batches[0].generated_json = None
+    settings.stage1_verification_protocol = "semantic_v2"
+    gateway.fail_verify = False
+    url = ZONE + "/migration-tasks/" + tid
+    retried = client.post(url + "/retry").json()["data"]
+    assert retried["task_id"] == tid
+    done = client.post(url + "/run").json()["data"]
+    assert done["stage"] == "staged_candidate" and len(gateway.verify_calls) == 2

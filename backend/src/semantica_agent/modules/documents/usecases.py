@@ -1431,13 +1431,28 @@ def retry_zone_a_migration_task(
         if task.stale_ignored:
             raise AppError(status_code=409, code="TASK_NOT_RETRYABLE", message="请使用最新任务")
         window_error = task.status == "failed" and task.error_code == "MODEL_WINDOW_EXCEEDED"
-        if window_error and uncertain:
+        semantic_replan_error = task.status == "failed" and task.error_code in {
+            "MODEL_WINDOW_EXCEEDED",
+            "MIGRATION_MODEL_OUTPUT_LIMIT",
+            "BATCH_PLAN_CHANGED",
+        }
+        if (window_error or semantic_replan_error) and uncertain:
             raise AppError(
                 status_code=409, code="MODEL_RESULT_UNKNOWN", message="未确认的调用禁止重新规划"
             )
-        semantic_window = window_error and (
-            (settings is not None and settings.stage1_verification_protocol == "semantic_v2")
-            or _has_semantic_calls(session, task_id)
+        has_legacy_work = bool(
+            any(b.generated_json or b.verified_json for b in task.batches)
+            or session.scalar(
+                select(ZoneAMigrationCall.call_id).filter_by(task_id=task_id, role="").limit(1)
+            )
+        )
+        semantic_window = semantic_replan_error and (
+            _has_semantic_calls(session, task_id)
+            or (
+                not has_legacy_work
+                and settings is not None
+                and settings.stage1_verification_protocol == "semantic_v2"
+            )
         )
         window_failure = semantic_window or (
             window_error and task.failure_stage == "verify" and len(task.batches) == 1
@@ -1749,10 +1764,17 @@ def execute_zone_a_migration_task(
         raw_lines = _safe_json_obj(version.lines_json, [])
         raw_sections = _safe_json_obj(version.sections_json, None)
         has_semantic_calls = bool(frozen_digest and _has_semantic_calls(session, task_id))
+        has_legacy_calls = bool(
+            session.scalar(
+                select(ZoneAMigrationCall.call_id).filter_by(task_id=task_id, role="").limit(1)
+            )
+        )
         initial_call = latest_migration_call(session, task_id)
         initial_call_id = initial_call.call_id if initial_call else None
-        semantic = has_semantic_calls or settings.stage1_verification_protocol == "semantic_v2"
-        probe = frozen_digest and not has_semantic_calls
+        semantic = has_semantic_calls or (
+            not has_legacy_calls and settings.stage1_verification_protocol == "semantic_v2"
+        )
+        probe = frozen_digest and not has_semantic_calls and not has_legacy_calls
         source = (
             {}
             if semantic or probe
