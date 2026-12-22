@@ -35,19 +35,23 @@ _COMMON = (
 )
 _EXTRACT = (
     "Extract all business statements, negations, scope, formulas, units, filters, conditions, "
-    "exceptions and effective dates. Every input span MUST appear once in source_coverage with "
-    "exact start_line, end_line, start_offset and end_offset. Use compact unique mention_ids "
+    "exceptions and effective dates. STRICT SPAN ISOLATION: process EACH input span separately; "
+    "every mention and candidate MUST have [start_line, end_line] strictly inside ONE span's "
+    "[start_line, end_line] (never span across two spans or share a mention_id across two "
+    "source_coverage rows; split multi-span tables or bullet+code blocks into per-span mentions). "
+    "Every input span MUST appear once in source_coverage with exact start_line, end_line, "
+    "start_offset and end_offset; copy fragment offsets. Use compact unique mention_ids "
     "(m1, m2...) and candidate_ids (c1, c2...) within this piece, with concise summary_claim. "
-    "Anchor each to supporting lines within one span, copy fragment offsets. EXTRACTED links "
-    "all and only its mentions. Skip only nonsemantic text with skip_reason. Only flag genuine "
-    "broken or ambiguous in-document references as unresolved (never flag SQL column/table "
-    "names or missing external metadata). Never infer physical bindings. For knowledge_only omit "
-    "physical fields. Use DEFINITIONAL (DISCUSSION_OR_TEMPORAL only for scoped and dated "
-    "changes): definition/filter -> primary_def, enum -> enum_dict, formula -> formula, "
-    "exception/boundary -> boundary_patch. SCENARIO_CONTEXT: "
-    "process/scenario/reference -> context. SKIP_DISTILL: skip -> note. Never hide restrictions "
-    "in narrative or skip. Report only genuine contradictory "
-    "business rules as questions with two different verbatim quotes on distinct full owned lines. "
+    "EXTRACTED links all and only its mentions. Skip only nonsemantic text with skip_reason. "
+    "Only flag genuine broken or ambiguous in-document references as unresolved (never flag SQL "
+    "column/table names or missing external metadata). Never infer physical bindings. For "
+    "knowledge_only omit physical fields. Use DEFINITIONAL (DISCUSSION_OR_TEMPORAL only for "
+    "scoped and dated changes): definition/filter -> mention_role=primary_def (never "
+    "mention_role=filter), enum -> enum_dict, formula -> formula, exception/boundary -> "
+    "boundary_patch. SCENARIO_CONTEXT: process/scenario/reference -> context. SKIP_DISTILL: "
+    "skip -> note. Never hide restrictions in narrative or skip. Report only genuine "
+    "contradictory business rules as questions with two different verbatim quotes on distinct "
+    "full owned lines. "
 )
 _INVENTORY = (
     "Independently list all semantic obligations per source_id, including restrictions, polarity, "
@@ -65,8 +69,9 @@ _AUDIT = (
     "questions MUST use SUBSTANTIVE + FAIL_REPAIRABLE/FAIL_BLOCKING. Quotes verbatim. "
 )
 _LOCAL = (
-    "Check each own_inventory obligation once. COVERED claim_ids MUST be mentions[].mention_id "
-    "only (never candidate_id); else claim_ids=[]. Check question quotes and impact. "
+    "Check each own_inventory obligation once; if own_inventory is empty, set dispositions=[] "
+    "(never invent obligation_id). COVERED claim_ids MUST be mentions[].mention_id only "
+    "(never candidate_id); else []. Check questions. "
 )
 _CROSS = (
     "Audit one source doc_cross_piece. Reconcile repeated terms and governing evidence across "
