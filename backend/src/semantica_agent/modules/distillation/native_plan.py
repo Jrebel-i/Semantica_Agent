@@ -470,7 +470,11 @@ class NativePlan:
                 if stripped != base or self.docs[path] != base:
                     raise ValueError(f"{path} 与人工稿存在差异，请核对文件后重新分析")
             self.docs[path] = deepcopy(original)
+            if path.startswith("ontology/"):
+                self.owners[path] = self.docs[path]
         owner = self.docs.setdefault(path, deepcopy(original))
+        if path.startswith("ontology/"):
+            self.owners[path] = owner
         (concept,) = [c for c in owner["ontology"] if c["annotations"]["semantica"]["ref"] == ref]
         if (
             r.statement_type != "definition"
@@ -525,23 +529,31 @@ class NativePlan:
             ):
                 return claim.conflict(concepts)
         if not owner:
-            if r.statement_type != "definition":
-                raise ValueError("例外缺少可核实的归属概念")
             name = _domain(domain)
             path = f"ontology/{name}.ontology.yaml"
             owner = self.docs[path] = self.owners[path] = dict(
                 version="0.3.0.dev0", name=name, description=domain, ontology=[]
             )
         if not any(c["annotations"]["semantica"]["ref"] == concept_ref for c in owner["ontology"]):
-            if r.statement_type != "definition":
-                raise ValueError("业务例外不能仅写入专题，须核对概念与执行口径")
-            concept = native_concept("C" + key, concept_ref, r.target, r.assertion)
-            if domain in self.topics:
-                concept["annotations"]["semantica"]["knowledge_refs"] = deepcopy(
-                    self.topics[domain]
-                )
-            owner["ontology"].append(concept)
-            self.mapping(r, owner, owner["ontology"][-1])
+            same_target = [
+                c
+                for c in owner["ontology"]
+                if c.get("annotations", {}).get("semantica", {}).get("display_name", "").casefold()
+                == r.target.casefold()
+            ]
+            if r.statement_type != "definition" and len(same_target) > 1:
+                raise ValueError("目标归属概念不唯一，请核对定义与适用范围")
+            if r.statement_type != "definition" and len(same_target) == 1:
+                concept_ref = same_target[0]["annotations"]["semantica"]["ref"]
+                entry = _business_entry(r, concept_ref)
+            else:
+                concept = native_concept("C" + key, concept_ref, r.target, r.assertion)
+                if domain in self.topics:
+                    concept["annotations"]["semantica"]["knowledge_refs"] = deepcopy(
+                        self.topics[domain]
+                    )
+                owner["ontology"].append(concept)
+                self.mapping(r, owner, owner["ontology"][-1])
         rules = _extension(owner).setdefault("rules", [])
         if draft:
             matching = [

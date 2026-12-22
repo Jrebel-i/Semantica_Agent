@@ -652,6 +652,110 @@ def test_obligation_traceable_handles_paraphrased_ops_and_public_rewrites():
         op_boundary, [make_claim("formula", "MYABS(amount)", formula="MYABS(amount)")], {}
     )
 
+    non_date_period = ObligationItem(
+        id="o7",
+        kind="PERIOD",
+        polarity="REQUIRED",
+        source_span="该业务已下线，保留用于历史利润回溯",
+        value_or_operator=None,
+    )
+    assert _obligation_traceable(
+        non_date_period, [make_claim("definition", "该业务已下线，保留用于历史利润回溯")], {}
+    )
+    assert not _obligation_traceable(
+        non_date_period, [make_claim("definition", "当前在线业务正常计费")], {}
+    )
+
+    iso_period = ObligationItem(
+        id="o7b",
+        kind="PERIOD",
+        polarity="REQUIRED",
+        source_span="2026-01-01 至 2026-02-01",
+        value_or_operator=None,
+    )
+    assert not _obligation_traceable(
+        iso_period, [make_claim("definition", "2026-01-01 至 2026-02-01 生效")], {}
+    )
+    assert _obligation_traceable(
+        iso_period,
+        [
+            make_claim(
+                "definition",
+                "区间内生效",
+                effective_from="2026-01-01",
+                effective_to="2026-02-01",
+            )
+        ],
+        {},
+    )
+
+    excl_period = ObligationItem(
+        id="o7c",
+        kind="PERIOD",
+        polarity="EXCLUDED",
+        source_span="2024年之前不计入利润",
+        value_or_operator=None,
+    )
+    assert not _obligation_traceable(
+        excl_period, [make_claim("definition", "2024年之后计入利润")], {}
+    )
+    assert not _obligation_traceable(
+        excl_period, [make_claim("definition", "2024年之前计入利润")], {}
+    )
+    assert _obligation_traceable(
+        excl_period,
+        [make_claim("exception", "2024年之前不计入利润", exceptions=["2024年之前不计入利润"])],
+        {},
+    )
+
+
+def test_advisory_non_verbatim_quote_sanitized_while_substantive_rejected():
+    from semantica_agent.modules.distillation.semantic_verify import _validate_response
+
+    sources = [dict(id="s1", text="服务费不含退票重开")]
+    candidate = dict(source_coverage=[dict(source_id="s1", rule_ids=["c1"])])
+    advisory = dict(
+        verdicts=[
+            dict(
+                source_id="s1",
+                verdict="PASS",
+                dispositions=[],
+                defects=[
+                    dict(
+                        code="REDUNDANT_STATEMENT",
+                        severity="ADVISORY",
+                        quote='"exceptions": ["不含退票重开"]',
+                        claim_id="c1",
+                    )
+                ],
+                repair_hints=[],
+            )
+        ]
+    )
+    cleaned = _validate_response(sources, candidate, {}, advisory)
+    assert cleaned["verdicts"][0]["defects"][0]["quote"] is None
+
+    substantive = dict(
+        verdicts=[
+            dict(
+                source_id="s1",
+                verdict="FAIL_REPAIRABLE",
+                dispositions=[],
+                defects=[
+                    dict(
+                        code="EXCEPTION_OMISSION",
+                        severity="SUBSTANTIVE",
+                        quote='"exceptions": ["伪造引文"]',
+                        claim_id="c1",
+                    )
+                ],
+                repair_hints=[],
+            )
+        ]
+    )
+    with pytest.raises(ValueError, match="引文不属于冻结来源"):
+        _validate_response(sources, candidate, {}, substantive)
+
 
 def test_v2_plan_and_verifier_partition_caps_and_cross_batch_isolation(kb):
     from semantica_agent.modules.distillation import semantic_batches, semantic_verify
@@ -685,6 +789,16 @@ def test_v2_plan_and_verifier_partition_caps_and_cross_batch_isolation(kb):
         )
     )
     assert [size for size, _ in ver_groups] == [3, 2]
+    audit_groups = list(
+        semantic_verify._partition(
+            sources[:5],
+            lambda grp: (
+                len(grp),
+                semantic_verify._verifier_request(models[1], run.target, grp, {}, []),
+            ),
+        )
+    )
+    assert [size for size, _ in audit_groups] == [2, 2, 1]
 
     leaked_rule = Rule.model_validate(
         dict(

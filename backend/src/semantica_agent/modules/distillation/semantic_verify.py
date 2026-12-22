@@ -138,8 +138,11 @@ _AUDIT = (
     + "逐来源尝试证伪全部候选规则与物理证据。核查：1 是否与原文矛盾？2 是否遗漏条件、例外或否定？"
     "3 必选变可选？4 历史或拟议变现行？5 扩大人群、范围或时间？6 改动运算符、数值或单位？"
     "7 示例或探索变必选？8 物理观察变业务要求？9 独立事实无去向或被误跳过？10 编造无依据内容？"
-    "own_inventory 中每项义务都必须给出 disposition（COVERED 必须列出非空 claim_ids）。"
-    "defects[].quote（若填写）必须逐字摘自原文；severity 必须与 code 匹配"
+    "own_inventory 中每项义务都必须给出 disposition（COVERED 必须列出非空 claim_ids）；"
+    "若某 source_id 未出现在 own_inventory 中或其 obligations 为空，"
+    "该来源的 dispositions 必须为 []，严禁凭空编造 obligation_id。"
+    "defects[].quote（若填写）必须逐字摘自 source.text（严禁摘录候选 JSON 字段），否则填 null；"
+    "severity 必须与 code 匹配"
     "（ADVISORY 仅限 WORDING_VARIATION/LABEL_VARIATION/"
     "EQUIVALENT_DECOMPOSITION/REDUNDANT_STATEMENT）。"
     "为防止物理泄漏，候选将物理表列、SQL 谓词或 .md 链接忠实改写为等价中文业务表述"
@@ -308,9 +311,9 @@ def plan(target, sources, models):
 
 
 def _verifier_request(model, target, sources, candidate, inventory):
-    if len(sources) > 3:
-        raise BudgetError("核验批次源数超过上限")
     blind = candidate is None
+    if len(sources) > (3 if blind else 2):
+        raise BudgetError("核验批次源数超过上限")
     payload = dict(target=target, sources=_wire(sources, blind=blind))
     if not blind:
         payload.update(
@@ -358,9 +361,13 @@ def _validate_response(sources, candidate, inventory, answer):
                     raise ValueError("义务指向无效规则")
             for d in row.defects:
                 if d.quote:
-                    validate_quote(indexed[row.source_id], d.quote)
+                    if d.severity == "SUBSTANTIVE":
+                        validate_quote(indexed[row.source_id], d.quote)
+                    elif d.quote not in indexed[row.source_id]["text"]:
+                        d.quote = None
                 if d.claim_id and d.claim_id not in ids[row.source_id]:
                     raise ValueError("缺陷指向无效规则")
+        return SemanticAuditResponse(verdicts=rows).model_dump()
     return answer
 
 
@@ -411,6 +418,13 @@ _OBLIGATION_FILLER = re.compile(
     r"(?:除外|排除|剔除|不计入|不包含|不包括|不含|不得|不能|不可|不应|非|无|未|禁止|必须|须|仅限|仅|只|默认|固定|且|和|与|或|的|了)"
 )
 _ISO_DATE = re.compile(r"\d{4}-\d\d-\d\d")
+_YEAR_NUM = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
+_HISTORICAL_MARKER = re.compile(r"下线|历史|旧口径|停止|废止|回溯|停用|原口径|失效")
+_TIME_MARKER = re.compile(
+    r"时间|日期|期间|年度|月度|季度|当日|当天|生效|截止|周期|范围|之前|以前|之后|以后|以来|T-|D-"
+)
+_BEFORE_MARKER = re.compile(r"之前|以前|截止")
+_AFTER_MARKER = re.compile(r"之后|以后|以来")
 _ASCII_TOKEN = re.compile(r"[a-z0-9_]{2,}", re.I | re.ASCII)
 _CJK_RUN = re.compile(r"[\u4e00-\u9fff]+")
 _NUM_LITERAL = re.compile(r"\d+(?:\.\d+)?%?")
@@ -512,6 +526,56 @@ def _matches_obligation_text(span, value_or_op, texts):
 
 def _obligation_traceable(obligation, covered_claims, physical_by_claim):
     span = obligation.source_span.strip()
+    if obligation.kind == "PERIOD":
+        dates = set(_ISO_DATE.findall(span))
+        if not dates:
+            texts = [
+                t
+                for c in covered_claims
+                for t in (
+                    c.rule.assertion,
+                    *(c.rule.conditions if isinstance(c.rule, Rule) else ()),
+                    *(c.rule.exceptions if isinstance(c.rule, Rule) else ()),
+                    (c.rule.grain if isinstance(c.rule, Rule) else ""),
+                    (c.rule.applicable_scope or ""),
+                )
+            ]
+            joined = "\n".join(t for t in texts if t)
+            if not covered_claims or not joined:
+                return False
+            if any(not _has_number(yr, joined) for yr in _YEAR_NUM.findall(span)):
+                return False
+            if _HISTORICAL_MARKER.search(span) and not _HISTORICAL_MARKER.search(joined):
+                return False
+            if _TIME_MARKER.search(span) and not _TIME_MARKER.search(joined):
+                return False
+            if _BEFORE_MARKER.search(span) and (
+                not _BEFORE_MARKER.search(joined) or _AFTER_MARKER.search(joined)
+            ):
+                return False
+            if _AFTER_MARKER.search(span) and (
+                not _AFTER_MARKER.search(joined) or _BEFORE_MARKER.search(joined)
+            ):
+                return False
+            if not _matches_obligation_text(span, obligation.value_or_operator, texts):
+                return False
+        else:
+            date_ok = any(
+                (
+                    isinstance(c.rule, Rule)
+                    and (c.rule.effective_from or c.rule.effective_to)
+                    and dates <= {d for d in (c.rule.effective_from, c.rule.effective_to) if d}
+                )
+                or (
+                    c.rule.statement_type == "boundary"
+                    and all(d in c.rule.assertion for d in dates)
+                )
+                for c in covered_claims
+            )
+            if not date_ok:
+                return False
+        if obligation.polarity != "EXCLUDED":
+            return True
     required_spans = [
         f.source_span.strip()
         for c in covered_claims
@@ -568,18 +632,6 @@ def _obligation_traceable(obligation, covered_claims, physical_by_claim):
         return bool(candidates) and _matches_obligation_text(
             span, obligation.value_or_operator, texts
         )
-    if obligation.kind == "PERIOD":
-        dates = set(_ISO_DATE.findall(span))
-        for c in covered_claims:
-            if isinstance(c.rule, Rule) and (c.rule.effective_from or c.rule.effective_to):
-                bound = {d for d in (c.rule.effective_from, c.rule.effective_to) if d}
-                if not dates or dates <= bound:
-                    return True
-            elif c.rule.statement_type == "boundary" and (
-                not dates or all(d in c.rule.assertion for d in dates)
-            ):
-                return True
-        return False
     if obligation.kind == "FORMULA":
         if not _FORMULA_SIGNAL.search(span):
             return bool(covered_claims) and _matches_obligation_text(

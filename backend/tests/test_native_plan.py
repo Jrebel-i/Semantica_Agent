@@ -97,3 +97,83 @@ def test_structured_grain_controls_native_eligibility(grain, code):
     else:
         assert proof.outcome == PhysicalOutcome.PROVEN and sales.destination == "metric"
     assert not list(validate_tree(plan.docs, "warehouse"))
+
+
+def test_boundary_attaches_to_existing_target_concept_or_materializes_structured_rule():
+    from semantica_agent.modules.distillation.evidence_identity import Rule
+    from semantica_agent.modules.distillation.native_plan import Claim
+
+    defn = Claim(
+        Rule(
+            target="订单结构",
+            business_domain="交易域",
+            object="主利润构成",
+            applicable_scope="订单内部项目",
+            effective_from=None,
+            effective_to=None,
+            statement_type="definition",
+            assertion="订单结构说明主利润内部构成项目。",
+            formula=None,
+            unit="不适用",
+            precision="不适用",
+            grain="不适用",
+            conditions=[],
+            exceptions=[],
+        )
+    )
+    bnd = Claim(
+        Rule(
+            target="订单结构",
+            business_domain="交易域",
+            object="结构占比",
+            applicable_scope="需要结构占比时读取外层订单结构",
+            effective_from=None,
+            effective_to=None,
+            statement_type="boundary",
+            assertion="需要结构占比时读取外层订单结构，不另行定义分母。",
+            formula=None,
+            unit="不适用",
+            precision="不适用",
+            grain="不适用",
+            conditions=["需要结构占比时"],
+            exceptions=[],
+        )
+    )
+    plan = NativePlan({}, [defn, bnd], True)
+    assert plan.build() and not plan.review_blockers
+    onto = next(doc for path, doc in plan.docs.items() if path.startswith("ontology/"))
+    assert len(onto["ontology"]) == 1
+    assert len(onto["annotations"]["semantica"]["rules"]) == 2
+    assert not list(validate_tree(plan.docs, "warehouse"))
+
+    standalone = Claim(
+        Rule(
+            target="渠道筛选规则",
+            business_domain="渠道域",
+            object="渠道筛选规则",
+            applicable_scope="全渠道",
+            effective_from=None,
+            effective_to=None,
+            statement_type="boundary",
+            assertion="平台渠道数据不归属至直营渠道。",
+            formula=None,
+            unit="不适用",
+            precision="不适用",
+            grain="不适用",
+            conditions=[],
+            exceptions=["直营渠道除外"],
+        )
+    )
+    plan2 = NativePlan({}, [standalone], True)
+    assert plan2.build() and not plan2.review_blockers
+    onto2 = next(doc for path, doc in plan2.docs.items() if path.startswith("ontology/"))
+    assert len(onto2["ontology"]) == 1
+    assert len(onto2["annotations"]["semantica"]["rules"]) == 1
+    assert standalone.destination == "rule"
+    assert not list(validate_tree(plan2.docs, "warehouse"))
+
+    dup_def1 = Claim(defn.statement)
+    dup_def2 = Claim(defn.statement.model_copy(update={"applicable_scope": "国际项目"}))
+    ambig_bnd = Claim(bnd.statement)
+    with pytest.raises(ValueError, match="不唯一"):
+        NativePlan({}, [dup_def1, dup_def2, ambig_bnd], True).build()
