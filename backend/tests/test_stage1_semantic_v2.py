@@ -754,6 +754,58 @@ def test_clean_reference_and_summary_restrictions():
     m.statement_type = "scenario"
     m.summary_claim = "Never include late entries"
     assert response.deterministic(spans)["p1_s1"][0].code == "CLASSIFICATION_LOSS"
+    m.statement_type, m.triage_category, m.mention_role = "boundary", "DEFINITIONAL", "boundary"
+    route_issue = response.deterministic(spans)["p1_s1"][0]
+    assert route_issue.code == "CLASSIFICATION_LOSS"
+    assert route_issue.claim_id == m.mention_id
+    assert "mention_role=boundary_patch" in route_issue.detail
+
+
+def test_repair_merge_rekeys_colliding_ids():
+    from semantica_agent.modules.documents.batches import Piece
+    from semantica_agent.modules.documents.semantic_extraction import Stage1ExtractResponse
+    from semantica_agent.modules.documents.semantic_spans import group_spans
+
+    lines = [
+        dict(line_no=1, text="First rule.", section_id="s1"),
+        dict(line_no=2, text="", section_id="s1"),
+        dict(line_no=3, text="Second rule.", section_id="s1"),
+    ]
+    spans = group_spans(Piece(lines, []), 1)
+    g = Gateway()
+    first = g.extract([spans[0].wire()], "extract")
+    second_raw = g.extract([spans[1].wire()], "repair")
+    first["mentions"][0]["mention_id"] = second_raw["mentions"][0]["mention_id"] = "m1"
+    first["source_coverage"][0]["mention_ids"] = second_raw["source_coverage"][0]["mention_ids"] = [
+        "m1"
+    ]
+    first["candidates"] = [
+        dict(
+            candidate_id="c1",
+            term="First",
+            summary="First rule.",
+            section_id="s1",
+            start_line=1,
+            end_line=1,
+        )
+    ]
+    second_raw["candidates"] = [
+        dict(
+            candidate_id="c1",
+            term="Second",
+            summary="Second rule.",
+            section_id="s1",
+            start_line=3,
+            end_line=3,
+        )
+    ]
+    accepted = Stage1ExtractResponse.model_validate(first)
+    patch = Stage1ExtractResponse.model_validate(second_raw)
+    merged = accepted.merge(patch)
+    merged.validate_sources(spans)
+    assert [m.mention_id for m in merged.mentions] == ["m1", "rm1"]
+    assert [c.candidate_id for c in merged.candidates] == ["c1", "rc1"]
+    assert merged.source_coverage[1].mention_ids == ["rm1"]
 
 
 def test_temporal_and_enum_routes():

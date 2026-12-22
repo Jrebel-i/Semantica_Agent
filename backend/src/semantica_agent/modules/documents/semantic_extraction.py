@@ -13,7 +13,7 @@ from semantica_agent.semantic_audit.grounding import structured_defects
 
 from .migrator import _normalize_anchor
 from .review import _PHYSICAL_CHECK
-from .statements import NARRATIVE_TYPES, validate_statement_route
+from .statements import NARRATIVE_TYPES, STATEMENT_ROLES, TRIAGE_BY_ROLE, validate_statement_route
 
 Term = Annotated[str, Field(min_length=1, max_length=256, pattern=r"\S")]
 MAPPING_FIELDS = ("proposed_table_ref", "proposed_column", "proposed_predicate")
@@ -52,7 +52,17 @@ class Stage1Mention(Range):
     triage_category: Literal[
         "DEFINITIONAL", "SCENARIO_CONTEXT", "DISCUSSION_OR_TEMPORAL", "SKIP_DISTILL"
     ]
-    mention_role: Key
+    mention_role: Annotated[
+        Key,
+        Field(
+            description=(
+                "Closed enum only: primary_def (definition/filter), enum_dict (enum), "
+                "formula (formula), boundary_patch (exception/boundary), "
+                "context (process/scenario/reference), note (skip). "
+                "Never use boundary, filter, reference, or condition."
+            )
+        ),
+    ]
     business_domain: Annotated[str, Field(max_length=128)] = ""
     applicable_scope: Annotated[str, Field(max_length=128)] = ""
     effective_from: Annotated[str, Field(max_length=64)] | None = None
@@ -153,8 +163,63 @@ class Stage1ExtractResponse(Record):
         )
 
     def merge(self, patch):
+        if (
+            len({m.mention_id for m in patch.mentions}) != len(patch.mentions)
+            or len({c.candidate_id for c in patch.candidates}) != len(patch.candidates)
+            or len({q.question_id for q in patch.business_questions})
+            != len(patch.business_questions)
+        ):
+            raise ValueError("候选或提及编号重复")
+
+        def rekey(prefix, existing, incoming):
+            taken = set(existing) | set(incoming)
+            mapping = {}
+            idx = 1
+            for raw in incoming:
+                if raw not in existing:
+                    mapping[raw] = raw
+                    continue
+                while f"{prefix}{idx}" in taken:
+                    idx += 1
+                key = f"{prefix}{idx}"
+                taken.add(key)
+                mapping[raw] = key
+            return mapping
+
+        m_map = rekey(
+            "rm", {m.mention_id for m in self.mentions}, [m.mention_id for m in patch.mentions]
+        )
+        c_map = rekey(
+            "rc",
+            {c.candidate_id for c in self.candidates},
+            [c.candidate_id for c in patch.candidates],
+        )
+        q_map = rekey(
+            "rq",
+            {q.question_id for q in self.business_questions},
+            [q.question_id for q in patch.business_questions],
+        )
         return Stage1ExtractResponse(
-            **{k: getattr(self, k) + getattr(patch, k) for k in Stage1ExtractResponse.model_fields}
+            mentions=self.mentions
+            + [m.model_copy(update=dict(mention_id=m_map[m.mention_id])) for m in patch.mentions],
+            candidates=self.candidates
+            + [
+                c.model_copy(update=dict(candidate_id=c_map[c.candidate_id]))
+                for c in patch.candidates
+            ],
+            source_coverage=self.source_coverage
+            + [
+                r.model_copy(
+                    update=dict(mention_ids=[m_map.get(mid, mid) for mid in r.mention_ids])
+                )
+                for r in patch.source_coverage
+            ],
+            unresolved_items=self.unresolved_items + patch.unresolved_items,
+            business_questions=self.business_questions
+            + [
+                q.model_copy(update=dict(question_id=q_map[q.question_id]))
+                for q in patch.business_questions
+            ],
         )
 
     def validate_sources(self, spans, *, question_spans=None):
@@ -270,23 +335,40 @@ class Stage1ExtractResponse(Record):
                 errors.append(defect("MISSING_OBLIGATION"))
             claims = [mentions[mid] for mid in row.mention_ids]
             for m in claims:
-                if not validate_statement_route(m.model_dump(), allow_defaults=False)[1] or (
-                    m.statement_type in NARRATIVE_TYPES
-                    and (
-                        m.conditions
-                        or m.exceptions
-                        or m.effective_from
-                        or m.effective_to
-                        or (
-                            m.statement_type != "reference"
-                            and (
-                                _has_restriction(m.summary_claim)
-                                or _has_restriction(_anchored(m, span))
-                            )
+                if not validate_statement_route(m.model_dump(), allow_defaults=False)[1]:
+                    expected_role = STATEMENT_ROLES[m.statement_type]
+                    allowed_triage = "/".join(sorted(TRIAGE_BY_ROLE[expected_role]))
+                    errors.append(
+                        defect(
+                            "CLASSIFICATION_LOSS",
+                            claim_id=m.mention_id,
+                            detail=(
+                                f"Invalid route: statement_type={m.statement_type} requires "
+                                f"mention_role={expected_role} and triage_category in "
+                                f"{allowed_triage}"
+                            ),
+                        )
+                    )
+                if m.statement_type in NARRATIVE_TYPES and (
+                    m.conditions
+                    or m.exceptions
+                    or m.effective_from
+                    or m.effective_to
+                    or (
+                        m.statement_type != "reference"
+                        and (
+                            _has_restriction(m.summary_claim)
+                            or _has_restriction(_anchored(m, span))
                         )
                     )
                 ):
-                    errors.append(defect("CLASSIFICATION_LOSS", detail=_CLASSIFICATION_HINT))
+                    errors.append(
+                        defect(
+                            "CLASSIFICATION_LOSS",
+                            claim_id=m.mention_id,
+                            detail=_CLASSIFICATION_HINT,
+                        )
+                    )
                 if m.triage_category == "DISCUSSION_OR_TEMPORAL" and not (
                     (m.effective_from or "").strip() and m.applicable_scope.strip()
                 ):
