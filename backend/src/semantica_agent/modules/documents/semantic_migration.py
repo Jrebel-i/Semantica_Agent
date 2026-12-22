@@ -351,6 +351,11 @@ class Runner:
         cursor = wave = 0
         while cursor < len(spans):
             size = min(4 if blind else 3, len(spans) - cursor)
+            while (
+                size > 1
+                and sum(len(s.text.encode("utf-8")) for s in spans[cursor : cursor + size]) > 4096
+            ):
+                size -= 1
             while True:
                 group = spans[cursor : cursor + size]
                 payload = source_payload(piece, group, blind=blind)

@@ -330,6 +330,105 @@ def test_no_followup_when_unsafe(kb, reason):
         assert db.get(Run, run.run_id).phase == ("paused" if reason == "pause" else "blocked")
 
 
+@pytest.mark.parametrize(
+    "outcomes", ["invalid,valid", "invalid,invalid", "invalid,json,valid", "json,invalid,json"]
+)
+def test_stage_one_validation_retry_receipts(kb, outcomes):
+    client, _ = kb
+    factory = create_session_factory(client.app.state.engine)
+    response = client.post(
+        ZONE + "/documents", files=[("files", ("source.md", "订单范围".encode(), "text/markdown"))]
+    )
+    task_id = ok(response)["items"][0]["task_id"]
+    checkpoints = Checkpoints(factory, task_id, 1, "plan")
+    calls = []
+    sequence = outcomes.split(",")
+    errors = {"invalid": "MODEL_RESPONSE_INVALID", "json": "MIGRATION_MODEL_INVALID_JSON"}
+
+    def send(call_id):
+        calls.append(call_id)
+        outcome = sequence[len(calls) - 1]
+        if outcome == "json":
+            raise DualModelCallError(stage="extract", code=errors[outcome], message="invalid")
+        return {"result": outcome}
+
+    def validate(reply):
+        if reply["result"] == "invalid":
+            raise ValueError(f"  missing field {len(calls)}  ")
+
+    def invoke():
+        return checkpoints.invoke_call(
+            1,
+            "extract",
+            "primary",
+            "primary",
+            sha256(b"extract").hexdigest(),
+            lambda: None,
+            send,
+            validate_fn=validate,
+        )
+
+    if sequence[-1] == "valid":
+        assert invoke() == {"result": "valid"}
+        assert invoke() == {"result": "valid"}
+    else:
+        with pytest.raises(DualModelCallError) as caught:
+            invoke()
+        assert caught.value.code == errors[sequence[-1]]
+        if sequence[-1] == "invalid":
+            assert caught.value.message == "模型响应不完整"
+    assert len(set(calls)) == len(calls) == len(sequence)
+    with factory() as db:
+        assert db.get(ZoneAMigrationTask, task_id).outstanding_call_id is None
+        for call_id, outcome in zip(calls, sequence, strict=True):
+            receipt = db.get(ZoneAMigrationCall, call_id)
+            assert receipt.state == ("succeeded" if outcome == "valid" else "failed")
+            assert receipt.error_code == errors.get(outcome)
+
+
+def test_validation_retry_survives_reentry_and_is_request_scoped(kb):
+    client, _ = kb
+    factory = create_session_factory(client.app.state.engine)
+    response = client.post(
+        ZONE + "/documents", files=[("files", ("source.md", "订单范围".encode(), "text/markdown"))]
+    )
+    task_id = ok(response)["items"][0]["task_id"]
+    calls = []
+
+    def invoke(request, attempt=1):
+        def send(call_id):
+            calls.append(call_id)
+            return {}
+
+        with pytest.raises(DualModelCallError) as caught:
+            Checkpoints(factory, task_id, attempt, "plan").invoke_call(
+                1,
+                "extract",
+                "primary",
+                "primary",
+                sha256(request).hexdigest(),
+                lambda: None,
+                send,
+                validate_fn=lambda reply: reply["required"],
+            )
+        assert caught.value.code == "MODEL_RESPONSE_INVALID"
+
+    invoke(b"first")
+    assert len(calls) == 2
+    invoke(b"first")
+    assert len(calls) == 3
+    with factory.begin() as db:
+        receipts = [db.get(ZoneAMigrationCall, key) for key in calls]
+        assert json.loads(receipts[0].response_json) == {"invalid_response_retry_attempt": 1}
+        assert all(r.response_json is None for r in receipts[1:])
+    invoke(b"second")
+    assert len(calls) == 5
+    with factory.begin() as db:
+        db.get(ZoneAMigrationTask, task_id).attempt_count = 2
+    invoke(b"first", attempt=2)
+    assert len(calls) == 7
+
+
 @pytest.mark.parametrize("interruption", [TimeoutError, Crash])
 def test_stage_one_reconciles_only_missing_call(kb, interruption):
     client, _ = kb

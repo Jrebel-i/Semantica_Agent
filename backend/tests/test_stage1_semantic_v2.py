@@ -282,6 +282,7 @@ def test_second_verifier_blocks(env):
         ("", dict(normalized_term="a" * 257)),
         ("", dict(business_domain="a" * 129)),
         ("", dict(proposed_column=COLUMN)),
+        ("", {f"{TABLE}.{COLUMN}": "unexpected"}),
         ("", dict(start_line=2)),
     ],
 )
@@ -290,6 +291,7 @@ def test_invalid_response_is_not_cached(env, mode, changes):
     env[2].changes = changes
     task, audit = run(env)
     assert audit is None and task["error_code"] == "MODEL_RESPONSE_INVALID"
+    assert task["error_detail"] == "模型响应不完整"
     assert task["stage"] == "failed" and task["outstanding_call_id"] is None
 
 
@@ -505,6 +507,13 @@ def test_missing_budget_fails_before_network(env):
     with Session(client.app.state.engine) as db:
         task = db.get(ZoneAMigrationTask, url.split("/")[-1])
         assert task.failure_stage == "plan" and task.status == "failed"
+
+
+def test_dense_wave_utf8_limit(env):
+    run(env, "\n\n".join("字" * 500 for _ in range(4)))
+    for prefix in ("inventory_", "audit_"):
+        groups = [p["spans"] for stage, _, p in env[2].calls if stage.startswith(prefix)]
+        assert [len(group) for group in groups] == [2, 2]
 
 
 def test_paraphrase_and_smaller_waves(env):

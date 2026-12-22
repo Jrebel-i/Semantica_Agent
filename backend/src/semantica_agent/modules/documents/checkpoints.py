@@ -62,6 +62,28 @@ class Checkpoints:
             is not None
         )
 
+    def _validation_retry_marker(self):
+        return json.dumps({"invalid_response_retry_attempt": self.attempt}, sort_keys=True)
+
+    def _validation_retry_used(self, session, number, stage, role, request_sha256):
+        return (
+            session.scalar(
+                select(ZoneAMigrationCall.call_id)
+                .filter_by(
+                    task_id=self.task_id,
+                    batch_number=number,
+                    stage=stage,
+                    role=role,
+                    request_sha256=request_sha256,
+                    state="failed",
+                    error_code="MODEL_RESPONSE_INVALID",
+                    response_json=self._validation_retry_marker(),
+                )
+                .limit(1)
+            )
+            is not None
+        )
+
     def lock(self, session: Session) -> ZoneAMigrationTask:
         if session.get_bind().dialect.name == "sqlite":
             session.connection().exec_driver_sql("BEGIN IMMEDIATE")
@@ -223,7 +245,26 @@ class Checkpoints:
         )
         return call_id
 
-    def _resolve(self, session, task, call_id, *, encoded=None, error=None, keep=False):
+    def _retry_call(
+        self,
+        session,
+        task,
+        call_id,
+        number,
+        stage,
+        role,
+        model_name,
+        request_sha256,
+        *,
+        error,
+        retry_marker=None,
+    ):
+        self._resolve(session, task, call_id, error=error, retry_marker=retry_marker)
+        return self._send(session, task, number, stage, role, model_name, request_sha256)
+
+    def _resolve(
+        self, session, task, call_id, *, encoded=None, error=None, keep=False, retry_marker=None
+    ):
         if task.outstanding_call_id != call_id:
             raise Superseded
         receipt = session.get(ZoneAMigrationCall, call_id)
@@ -234,9 +275,10 @@ class Checkpoints:
             receipt.state = "unknown"
         elif not keep:
             task.outstanding_call_id = None
-        receipt.response_json = (
-            self._retry_marker() if error == "MIGRATION_MODEL_INVALID_JSON" else encoded
-        )
+        if error == "MIGRATION_MODEL_INVALID_JSON":
+            receipt.response_json = self._retry_marker()
+        else:
+            receipt.response_json = retry_marker if retry_marker is not None else encoded
         receipt.error_code = error
         receipt.updated_at = task.updated_at = datetime.now(UTC)
 
@@ -301,30 +343,56 @@ class Checkpoints:
             task.stage = "generating" if stage in {"generate", "extract", "repair"} else "verifying"
             call_id = self._send(session, task, number, stage, role, model_name, request_sha256)
         try:
-            try:
-                reply = call_fn(call_id)
-            except DualModelCallError as error:
-                if error.code != "MIGRATION_MODEL_INVALID_JSON":
-                    raise
-                with self.factory.begin() as session:
-                    task = self.lock(session)
-                    if self._retry_used(session):
+            while True:
+                try:
+                    reply = call_fn(call_id)
+                except DualModelCallError as error:
+                    if error.code != "MIGRATION_MODEL_INVALID_JSON":
                         raise
-                    self._resolve(session, task, call_id, error=error.code)
-                    call_id = self._send(
-                        session, task, number, stage, role, model_name, request_sha256
-                    )
-                reply = call_fn(call_id)
-            try:
-                if not isinstance(reply, dict):
-                    raise TypeError
-                if validate_fn:
-                    validate_fn(reply)
-                encoded = json.dumps(reply, ensure_ascii=False, allow_nan=False)
-            except (TypeError, ValueError, KeyError, IndexError) as exc:
-                raise DualModelCallError(
-                    stage=stage, code="MODEL_RESPONSE_INVALID", message="模型响应不完整"
-                ) from exc
+                    with self.factory.begin() as session:
+                        task = self.lock(session)
+                        if self._retry_used(session):
+                            raise
+                        call_id = self._retry_call(
+                            session,
+                            task,
+                            call_id,
+                            number,
+                            stage,
+                            role,
+                            model_name,
+                            request_sha256,
+                            error=error.code,
+                        )
+                    continue
+                try:
+                    if not isinstance(reply, dict):
+                        raise TypeError
+                    if validate_fn:
+                        validate_fn(reply)
+                    encoded = json.dumps(reply, ensure_ascii=False, allow_nan=False)
+                    break
+                except (TypeError, ValueError, KeyError, IndexError) as exc:
+                    with self.factory.begin() as session:
+                        task = self.lock(session)
+                        if self._validation_retry_used(
+                            session, number, stage, role, request_sha256
+                        ):
+                            raise DualModelCallError(
+                                stage=stage, code="MODEL_RESPONSE_INVALID", message="模型响应不完整"
+                            ) from exc
+                        call_id = self._retry_call(
+                            session,
+                            task,
+                            call_id,
+                            number,
+                            stage,
+                            role,
+                            model_name,
+                            request_sha256,
+                            error="MODEL_RESPONSE_INVALID",
+                            retry_marker=self._validation_retry_marker(),
+                        )
         except Superseded:
             raise
         except Exception as exc:
@@ -355,8 +423,6 @@ class Checkpoints:
             if result is not None:
                 return json.loads(result)
             if task.outstanding_call_id or batch.stage in {"generating", "verifying"}:
-                # An overlapping worker might still commit this result. A lost
-                # worker can only be replaced after explicit reconciliation.
                 raise Superseded
             try:
                 request_hash = sha256(model.check(stage, payload)).hexdigest()
@@ -371,8 +437,6 @@ class Checkpoints:
             try:
                 reply = call(call_id)
             except DualModelCallError as error:
-                # A complete response with malformed JSON is a known receipt.
-                # Allow one extra call across all pieces of this task attempt.
                 if error.code != "MIGRATION_MODEL_INVALID_JSON":
                     raise
                 with self.factory.begin() as session:
@@ -382,8 +446,17 @@ class Checkpoints:
                     batch = session.get(ZoneAMigrationBatch, key)
                     if task.outstanding_call_id != call_id or batch.stage != active:
                         raise Superseded from error
-                    self._resolve(session, task, call_id, error=error.code)
-                    call_id = self._send(session, task, number, stage, "", model.name, request_hash)
+                    call_id = self._retry_call(
+                        session,
+                        task,
+                        call_id,
+                        number,
+                        stage,
+                        "",
+                        model.name,
+                        request_hash,
+                        error=error.code,
+                    )
                 reply = call(call_id)
             if not isinstance(reply, dict):
                 raise DualModelCallError(
