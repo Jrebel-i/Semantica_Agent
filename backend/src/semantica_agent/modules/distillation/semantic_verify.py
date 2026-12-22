@@ -102,7 +102,8 @@ _EXTRACT = (
     "不得将否定、条件、例外或公式降级为 Narrative。"
     "结构化 Rule（definition/formula/filter/enum/exception/boundary）必填全部 14 键，"
     "target 逐字复制输入 target；非 formula 类别的 formula 必须为 null；"
-    "unit、precision、grain 均为非空字符串，原文未提及或不适用时必须填“不适用”（禁止空串或 null）；"
+    "unit、precision、grain 均为非空字符串，原文未提及或不适用时必须填“不适用”（禁止空串、null、"
+    "未知、未说明、未指定、未提供、待确认、N/A、- 等占位词）；"
     "effective_from/effective_to 为 YYYY-MM-DD 或 null，原文给出日期区间时必须同时填齐。"
     "每条 claim 含 id、source_id、quote、rule、mention_ids；quote 逐字摘自 source.text，"
     "同一来源全部 claim 的 mention_ids 并集必须覆盖该来源的全部 mention_id；"
@@ -111,15 +112,17 @@ _EXTRACT = (
     "applicable_scope/unit/precision/grain/conditions/exceptions/metric_names）"
     "必须使用自然中文业务表述，严禁出现物理表名（如库.表）、物理列名、SQL 运算符或比较符号"
     "（=、>、<、>=、<=、!=、IN(...)、SUM(...)）、.md 路径链接或敏感凭据；"
-    "请把物理筛选、比较或文档链接改写为等价中文业务语义（如“金额大于100元”“仅统计座位类产品”）。"
-    "physical_evidence 仅用于原文同时给出明确公式与物理表名的 formula claim，"
+    "请把物理筛选、比较、字段来源或文档链接改写为等价中文业务语义"
+    "（如“金额大于100元”“仅统计座位类产品”“对应订单明细汇总表的总利润金额（人民币）”）。"
+    "physical_evidence 仅用于原文给出明确 SQL 公式或 SQL 筛选的 formula claim，"
     "严禁关联到 definition/filter 等非 formula claim；其中 candidate_id 对应公式 claim id，"
     "rule.formula 与 physical_evidence[].formula 均去掉外侧 Markdown 行内代码反引号，"
     "保留内部 SQL 标识符反引号，且 physical_evidence[].formula 必须等于 rule.formula 右侧表达式"
-    "并逐字出现在 formula_span 内，"
+    "并逐字出现在 formula_span 内；source_tables 仅填原文实际出现的物理表名"
+    "（原文未提表名则填 []），"
     "formula_span、source_tables、grain_columns、dimensions 与 filters[].source_span "
-    "均须逐字摘自原文，filters[].expression 必须逐字出现在对应 filters[].source_span 内，"
-    "原始 SQL 筛选仅放 physical_evidence[].filters"
+    "均须逐字摘自原文，filters[].expression 须去掉外侧 Markdown 行内代码反引号并逐字出现在对应 "
+    "filters[].source_span 内，原始 SQL 筛选仅放 physical_evidence[].filters"
     "（按 REQUIRED/EXPLORATORY/EXAMPLE/EXPLANATORY 分类）。"
 )
 _INVENTORY = (
@@ -140,7 +143,9 @@ _AUDIT = (
     "（ADVISORY 仅限 WORDING_VARIATION/LABEL_VARIATION/"
     "EQUIVALENT_DECOMPOSITION/REDUNDANT_STATEMENT）。"
     "为防止物理泄漏，候选将物理表列、SQL 谓词或 .md 链接忠实改写为等价中文业务表述"
-    "且保留全部条件、否定、例外与数值时，属于合规改写而非缺陷。"
+    "且保留全部条件、否定、例外与数值时，属于合规改写而非缺陷；严禁在 repair_hints 中要求"
+    "向公开规则写入原始物理表列名、SQL 或 .md 路径，"
+    "也严禁要求将 physical_evidence 关联到非 formula 规则。"
     "仅措辞、标签或等价拆分差异标 ADVISORY；实质缺陷标 SUBSTANTIVE 并给修复提示。"
     "无法完整核查时返回 INCOMPLETE。"
 )
@@ -613,12 +618,22 @@ def _audit(journal, sources, batch, inventories, repair_round):
                 for c in claims[row.source_id]
                 if c.rule.statement_type not in ("skip", "reference")
             }
+            reference_ids = {
+                c.id for c in claims[row.source_id] if c.rule.statement_type == "reference"
+            }
             for disposition in row.dispositions:
                 if disposition.disposition != "COVERED":
                     continue
                 obligation = obligations[row.source_id][disposition.obligation_id]
                 if not substantive.intersection(disposition.claim_ids):
-                    if obligation.kind not in ("REFERENCE", "FACT"):
+                    allowed_ref = bool(reference_ids.intersection(disposition.claim_ids)) and (
+                        obligation.kind in ("REFERENCE", "FACT")
+                        or (
+                            obligation.polarity == "NEUTRAL"
+                            and obligation.kind in ("CLASSIFICATION", "SCOPE", "DEFINITION")
+                        )
+                    )
+                    if not allowed_ref and obligation.kind not in ("REFERENCE", "FACT"):
                         defects[row.source_id].append(
                             AuditDefect(
                                 code="MISSING_OBLIGATION",

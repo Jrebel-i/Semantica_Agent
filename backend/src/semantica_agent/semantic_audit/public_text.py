@@ -64,6 +64,10 @@ _NON_CJK_SPAN = re.compile(
 )
 _SPAN_SPLIT = re.compile(r"[,;:|!?]+")
 _ABBREV_SLASH = re.compile(r"^[A-Z]/[A-Z]$")
+_HYPHEN_CODE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:[A-Z][A-Z0-9]*(?:-[A-Z0-9]+){2,}|(?:UTF|ISO)-\d+)(?![A-Za-z0-9_])",
+    re.ASCII,
+)
 _SQL_STRONG_AST = (
     exp.Is,
     exp.In,
@@ -309,8 +313,9 @@ def _candidate_sql_fragments(normalized: str):
 
 
 def contains_sql_predicate_or_expression(text: str) -> bool:
-    normalized = _CALENDAR_DATE.sub(
-        " ", unicodedata.normalize("NFKC", text).translate(_UNICODE_SQL_OPS)
+    normalized = _HYPHEN_CODE.sub(
+        " ",
+        _CALENDAR_DATE.sub(" ", unicodedata.normalize("NFKC", text).translate(_UNICODE_SQL_OPS)),
     )
     if (
         bool(_SQL_CLAUSE_OR_OP.search(normalized))

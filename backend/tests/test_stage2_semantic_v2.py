@@ -759,3 +759,96 @@ def test_cross_batch_isolation_demotes_leaked_source_even_on_batch_limit(kb):
         rows = list(db.scalars(select(Evidence).filter_by(run_id=run.run_id)))
         assert any(r.status == "VERIFIED" for r in rows)
         assert any(r.status == "PENDING" and "PHYSICAL_LEAK" in (r.reason or "") for r in rows)
+
+
+def test_empty_source_tables_physical_evidence_and_reference_neutral_classification(kb):
+    from semantica_agent.modules.distillation.semantic_verify import validate_primary_v2
+
+    engine, settings, run = setup(kb, 1, False, tails=["公式 SUM(Amount)，过滤 Category = 'A'"])
+    with Session(engine) as db:
+        user_id = records.authorize(db, db.get(Run, run.run_id), settings, None)
+    sources = list(semantic_pipeline._inputs(engine, settings, run, user_id))
+    payload = dict(target=run.target, sources=sources)
+    answer = reply(payload)
+    claim = answer["core_definitions"].pop()
+    claim["rule"].update(
+        statement_type="formula",
+        assertion="按有效订单金额汇总",
+        formula="SUM(Amount)",
+        conditions=["仅统计A类订单"],
+        exceptions=[],
+    )
+    answer["formulas_and_grains"].append(claim)
+    answer["physical_evidence"] = [
+        dict(
+            candidate_id=claim["id"],
+            formula="SUM(Amount)",
+            formula_span="SUM(Amount)",
+            source_tables=[],
+            grain_columns=[],
+            dimensions=[],
+            filters=[
+                dict(
+                    kind="REQUIRED",
+                    expression="Category = 'A'",
+                    source_span="Category = 'A'",
+                )
+            ],
+        )
+    ]
+    validated = validate_primary_v2(run.target, sources, answer)
+    assert validated.physical_evidence[0].source_tables == []
+
+    class RefNeutral(Gateway):
+        def complete(self, **kwargs):
+            result = super().complete(**kwargs)
+            if "inventories" in result:
+                for inv in result["inventories"]:
+                    inv["obligations"] = [
+                        dict(
+                            id="o_cls",
+                            kind="CLASSIFICATION",
+                            polarity="NEUTRAL",
+                            source_span="非测试单",
+                        )
+                    ]
+                return result
+            if "verdicts" in result:
+                for v in result["verdicts"]:
+                    v["dispositions"] = [
+                        dict(
+                            obligation_id="o_cls",
+                            disposition="COVERED",
+                            claim_ids=v["dispositions"][0]["claim_ids"],
+                        )
+                    ]
+                return result
+            if "core_definitions" in result:
+                c = result["core_definitions"][0]
+                r = c["rule"]
+                c["rule"] = dict(
+                    target=r["target"],
+                    statement_type="reference",
+                    assertion="有效订单为订单主类下的细项，参见结构文档。",
+                    business_domain=r["business_domain"],
+                    applicable_scope=r["applicable_scope"],
+                )
+            return result
+
+    done = semantic_pipeline.analyze(engine, settings, run.run_id, client=RefNeutral())
+    assert done.phase == "merged", done.blocker
+
+    engine2, settings2, run2 = setup(kb, 1, False)
+
+    class RefHidesRequired(RefNeutral):
+        def complete(self, **kwargs):
+            result = super().complete(**kwargs)
+            if "inventories" in result:
+                result["inventories"][0]["obligations"][0]["polarity"] = "REQUIRED"
+            return result
+
+    blocked = semantic_pipeline.analyze(engine2, settings2, run2.run_id, client=RefHidesRequired())
+    assert blocked.phase == "blocked"
+    with Session(engine2) as db:
+        row = db.scalar(select(Evidence).filter_by(run_id=run2.run_id))
+        assert row.status == "PENDING" and "MISSING_OBLIGATION" in (row.reason or "")

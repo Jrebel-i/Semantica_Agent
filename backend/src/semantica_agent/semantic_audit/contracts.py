@@ -122,7 +122,7 @@ class PhysicalEvidenceItem(Record):
     candidate_id: Key
     formula: Text
     formula_span: Text
-    source_tables: list[Text] = Field(min_length=1, max_length=32)
+    source_tables: list[Text] = Field(default_factory=list, max_length=32)
     grain_columns: list[Text] = Field(default_factory=list, max_length=64)
     dimensions: list[Text] = Field(default_factory=list, max_length=128)
     filters: list[PhysicalFilterItem] = Field(default_factory=list, max_length=128)

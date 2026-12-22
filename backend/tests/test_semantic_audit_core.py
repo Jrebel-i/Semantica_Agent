@@ -142,7 +142,22 @@ def test_public_prose_isolated():
     from semantica_agent.semantic_audit.grounding import physical_identifiers
 
     assert not validate_public_content(["仅统计已支付订单，退款除外。"])
-    for text in ("cat.db.events", "status = 'ok'", "SUM(cost)", "列 Ｂｉｚ＿Ｋｅｙ"):
+    assert not validate_public_content(
+        ["指标编码 METRIC-ORDER-FEE-001，采用 UTF-8 与 ISO-8601 格式。"]
+    )
+    for text in (
+        "cat.db.events",
+        "status = 'ok'",
+        "SUM(cost)",
+        "列 Ｂｉｚ＿Ｋｅｙ",
+        "a - 1",
+        "amount-1",
+        "A-1",
+        "AMOUNT-1",
+        "A - 1",
+        "COL_A-1",
+        "METRIC-BIZ_KEY-001",
+    ):
         assert validate_public_content([text], restricted_identifiers=["biz_key"])
     assert "SENSITIVE_CONTENT" in validate_public_content(
         ["毛利 = 收入 - sk-1234567890abcdef"], allow_business_equation=True
