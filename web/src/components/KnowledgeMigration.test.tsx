@@ -140,23 +140,26 @@ it('模型编辑中止旧预览，保存期间不能预览，迟到结果不能�
   expect(button('开始迁移')).toBeEnabled();
 });
 
-it('核对模型 2 校验独立性和预算，支持保存及清空',async()=>{
+it('核对模型 2 校验独立性和预算，支持保存及清空，并对敏感后缀脱敏保护',async()=>{
   const user=userEvent.setup();
   const writes:unknown[]=[];
-  let config={version:1,base_url:'https://gateway.invalid',bound:true,default_distill_model:'primary',default_verify_model:'',
+  let config:Record<string,unknown>={version:1,base_url:'https://gateway.invalid',bound:true,default_distill_model:'primary',default_verify_model:'',
+    secondary_verify_model:'',
+    verification_policy:{stage1_protocol:'legacy',stage2_protocol:'semantic_v2',independent_verifier_count:0,quorum_required:0,semantic_v2_ready:false,blockers:[]},
     model_budgets:['primary','first','second'].map(model=>({model,input_limit:5000}))};
   vi.stubGlobal('fetch',async(url:string,init:RequestInit)=>{
     if(!url.endsWith('/admin/platform-sk')) return reply(page);
     if(init.method==='PUT'){
       const body=JSON.parse(String(init.body));
       writes.push(body);
-      config={...config,...body,version:config.version+1};
+      config={...config,...body,version:(config.version as number)+1};
     }
     return reply(config);
   });
   render(<ZoneADocumentsPanel project={project} platformAdmin canMigrate/>);
   await openScope(user);
   const second=await screen.findByLabelText('核对模型 2（可选）');
+  expect(screen.getByText(/至少需要一个独立核验模型/)).toBeVisible();
   await user.type(second,'first');
   expect(screen.getByText(/请先配置第一个核验模型/)).toBeVisible();
   expect(button('保存平台模型')).toBeDisabled();
@@ -176,6 +179,36 @@ it('核对模型 2 校验独立性和预算，支持保存及清空',async()=>{
     expect.objectContaining({expected_version:1,default_verify_model:'first',secondary_verify_model:'second'}),
     expect.objectContaining({expected_version:2,default_verify_model:'first',secondary_verify_model:''}),
   ]);
+});
+
+it('legacy 协议不因核对模型 2 缺预算阻塞，且受保护模型标识不回显到 DOM',async()=>{
+  const user=userEvent.setup();
+  const writes:unknown[]=[];
+  const config={version:2,base_url:'https://gateway.invalid',bound:true,
+    default_distill_model:'primary',default_verify_model:'first',secondary_verify_model:'protected#secret-tag',
+    verification_policy:{stage1_protocol:'legacy',stage2_protocol:'legacy',independent_verifier_count:2,quorum_required:2,semantic_v2_ready:false,blockers:['protected#secret-tag 缺少可用的模型预算']},
+    model_budgets:[{model:'primary',input_limit:5000},{model:'first',input_limit:5000,audit_input_limit:0}]};
+  vi.stubGlobal('fetch',async(url:string,init:RequestInit)=>{
+    if(url.endsWith('/admin/platform-sk')){
+      if(init.method==='PUT'){
+        const body=JSON.parse(String(init.body));
+        writes.push(body);
+        return reply({...config,...body,version:3});
+      }
+      return reply(config);
+    }
+    return reply(url.endsWith('/preview')?preview:page);
+  });
+  render(<ZoneADocumentsPanel project={project} platformAdmin canMigrate/>);
+  await openScope(user);
+  expect(await screen.findByText(/版本 2.*核对 2 protected/)).toBeVisible();
+  expect(document.body).not.toHaveTextContent('secret-tag');
+  expect(screen.getByLabelText('核对模型 2（可选）')).toHaveValue('');
+  expect(button('预览范围')).toBeEnabled();
+  await user.clear(screen.getByLabelText('推理模型'));
+  await user.type(screen.getByLabelText('推理模型'),'primary-2');
+  await user.click(button('保存平台模型'));
+  expect(writes).toEqual([expect.objectContaining({default_distill_model:'primary-2',secondary_verify_model:'protected#secret-tag'})]);
 });
 
 it('平台配置版本冲突保留输入，撤权移除模型与预览且不再读取管理接口',async()=>{

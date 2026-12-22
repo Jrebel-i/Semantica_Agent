@@ -47,6 +47,7 @@ from semantica_agent.modules.operations.healthcheck import (
 from semantica_agent.modules.operations.model_policy import (
     VerificationPolicyData,
     build_verification_policy,
+    lock_platform_config,
     slot_error,
 )
 from semantica_agent.modules.operations.models import InfraService, PlatformModelConfig
@@ -448,7 +449,6 @@ def update_platform_sk_config(
 ) -> PlatformSkConfigData:
     """Update Platform SK gateway/models while supporting keep/replace/clear and versioning."""
     require_permission(actor, "admin:platform")
-    resolved_base_url = _validate_approved_gateway(payload.base_url, settings)
     effective_action: SecretAction = payload.secret_action
     if payload.api_key and effective_action == "keep":
         effective_action = "replace"
@@ -465,7 +465,15 @@ def update_platform_sk_config(
         with session_factory() as session:
             if engine.dialect.name == "sqlite":
                 session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            else:
+                lock_platform_config(session, exclusive=True)
             cfg = _ensure_platform_model_config(session, settings, ts=ts, lock=True)
+            candidate_base_url = (
+                payload.base_url
+                if "base_url" in payload.model_fields_set and payload.base_url is not None
+                else cfg.base_url or settings.default_litellm_base_url
+            )
+            resolved_base_url = _validate_approved_gateway(candidate_base_url, settings)
             if (
                 payload.expected_version is not None
                 and int(cfg.version) != payload.expected_version

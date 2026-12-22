@@ -15,7 +15,11 @@ export function modelSlotError(slots: ModelSlots) {
   const names = [slots.default_distill_model.trim(), first, second].filter(Boolean);
   if (new Set(names).size !== names.length) return '生成模型和各核验模型不能重复';
 }
-export type UpdatePlatformSkConfigInput = components['schemas']['UpdatePlatformSkConfigInput'];
+export type UpdatePlatformSkConfigInput = Omit<
+  components['schemas']['UpdatePlatformSkConfigInput'],
+  keyof ModelSlots
+> &
+  Partial<ModelSlots>;
 export type InfraServiceItem = components['schemas']['InfraServiceItem'];
 export type InfraServicesListData = components['schemas']['InfraServicesListData'];
 export type UpdateInfraServiceInput = components['schemas']['UpdateInfraServiceInput'];

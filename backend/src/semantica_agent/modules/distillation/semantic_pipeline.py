@@ -5,6 +5,7 @@ from collections import Counter
 
 from sqlalchemy import select
 
+from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.documents.migrator import DualModelCallError
 from semantica_agent.modules.iam.usecases import _utc_now
@@ -276,6 +277,10 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
         calls.check()
     except BudgetError:
         blocker = "窗口、输出或累计预算不足，请核对未完成的批次"
+    except AppError as exc:
+        if exc.code not in ("MODEL_POLICY_INVALID", "MODEL_WINDOW_UNKNOWN"):
+            raise
+        blocker = "平台模型不可用或归并未完成"
     except _FAILURES:
         blocker = "平台模型不可用或归并未完成"
     return _save(engine, settings, run, calls, rules, issues, blocker, job)

@@ -186,6 +186,8 @@ _SAFE_ERRORS = {
     "SEMANTIC_MULTI_DOC_NOT_ALLOWED": _FORMAT_ERROR,
     "TOPIC_REBIND_REQUIRED": "专题段落或来源已变化，请重新绑定证据",
     "SYNTHESIS_UNRESOLVED": "来源、规则或候选归属尚未核实",
+    "MODEL_POLICY_INVALID": "平台模型核验策略不可用，请核对后台模型配置",
+    "MODEL_WINDOW_UNKNOWN": "后台模型缺少可用预算，请核对部署配置",
 }
 
 

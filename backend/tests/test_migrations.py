@@ -99,6 +99,26 @@ def test_secondary_verifier_migration_recovers_interrupted_ddl(tmp_path):
             ).fetchone() == ("first", 3)
 
 
+def test_secondary_verifier_postgresql_offline_sql_is_idempotent():
+    import io
+
+    from alembic import command
+
+    from semantica_agent.db.migrate import build_alembic_config
+
+    up_buf = io.StringIO()
+    up_cfg = build_alembic_config("postgresql+psycopg://user:pass@localhost/db")
+    up_cfg.output_buffer = up_buf
+    command.upgrade(up_cfg, "0060_chat_session_pin:0061_secondary_verify_model", sql=True)
+    assert "ADD COLUMN IF NOT EXISTS secondary_verify_model" in up_buf.getvalue()
+
+    down_buf = io.StringIO()
+    down_cfg = build_alembic_config("postgresql+psycopg://user:pass@localhost/db")
+    down_cfg.output_buffer = down_buf
+    command.downgrade(down_cfg, "0061_secondary_verify_model:0060_chat_session_pin", sql=True)
+    assert "DROP COLUMN IF EXISTS secondary_verify_model" in down_buf.getvalue()
+
+
 def test_multiple_migration_heads_rejected(tmp_path: Path) -> None:
     migrations_copy = tmp_path / "migrations"
     shutil.copytree(resolve_migrations_dir(), migrations_copy)

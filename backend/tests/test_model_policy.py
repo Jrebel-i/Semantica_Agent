@@ -41,9 +41,15 @@ def test_policy_quorum_digest_and_windows(policy_config):
     legacy = resolve_model_policy(engine, settings)
     assert legacy.protocol_version == "legacy" and legacy.verifiers[0].model == "primary"
     assert not legacy.primary.window.configured_synthesis and legacy.primary.window.configured_audit
+    data0 = save(default_distill_model="primary")
+    assert data0["verification_policy"]["independent_verifier_count"] == 0
+    assert data0["verification_policy"]["quorum_required"] == 0
     settings.stage2_verification_protocol = "semantic_v2"
     with pytest.raises(AppError) as err:
         resolve_model_policy(engine, settings, stage2=True)
+    assert (err.value.status_code, err.value.code) == (412, "MODEL_POLICY_INVALID")
+    with pytest.raises(AppError) as err:
+        platform(engine, settings)
     assert (err.value.status_code, err.value.code) == (412, "MODEL_POLICY_INVALID")
     for count, second in enumerate(["", "second"], start=1):
         summary = save(default_verify_model="first", secondary_verify_model=second)[
@@ -51,6 +57,7 @@ def test_policy_quorum_digest_and_windows(policy_config):
         ]
         policy = resolve_model_policy(engine, settings, stage2=True)
         assert summary["semantic_v2_ready"]
+        assert summary["quorum_required"] == count
         assert policy.quorum == len(policy.verifiers) == count
         assert [v.model for v in policy.verifiers] == summary["verifier_models"]
         assert policy.primary.window.configured_synthesis
@@ -58,6 +65,12 @@ def test_policy_quorum_digest_and_windows(policy_config):
         assert re.fullmatch("[0-9a-f]{64}", policy.policy_digest)
         assert policy.policy_digest == summary["policy_digest"]
         assert resolve_model_policy(engine, settings, stage2=True) == policy
+    baseline_digest = resolve_model_policy(engine, settings, stage2=True).policy_digest
+    thinking_settings = settings.model_copy(update={"zone_a_disable_thinking_models": {"first"}})
+    assert (
+        resolve_model_policy(engine, thinking_settings, stage2=True).policy_digest
+        != baseline_digest
+    )
     settings.platform_model_budgets["second"] = ModelBudget(
         window=10000, margin=1000, output=10000, audit_output=9000
     )
@@ -66,6 +79,37 @@ def test_policy_quorum_digest_and_windows(policy_config):
             resolve_model_policy(engine, settings, stage2=True)
         assert (err.value.status_code, err.value.code) == (412, "MODEL_WINDOW_UNKNOWN")
         settings.platform_model_budgets.pop("second", None)
+    settings.stage2_verification_protocol = "legacy"
+    settings.platform_model_budgets["first"] = ModelBudget(
+        window=30000,
+        margin=500,
+        output=12000,
+        synthesis_output=9000,
+        synthesis_response_bytes=100_000,
+        audit_output=1500,
+        audit_response_bytes=10_000,
+    )
+    legacy_with_v2 = resolve_model_policy(engine, settings, stage2=True)
+    assert [v.model for v in legacy_with_v2.verifiers] == ["first"]
+    assert legacy_with_v2.verifiers[0].wire_limit == 200_000
+    primary_p, verifier_p = platform(engine, settings)
+    assert (primary_p.model, verifier_p.model) == ("primary", "first")
+    assert verifier_p.wire_limit == 200_000
+    stage1_only_fail = settings.model_copy(
+        update={
+            "platform_model_budgets": {
+                **settings.platform_model_budgets,
+                "primary": ModelBudget(window=8500, margin=500, output=8000, synthesis_output=1000),
+            }
+        }
+    )
+    from semantica_agent.db.engine import create_session_factory
+    from semantica_agent.modules.operations.model_policy import read_policy_snapshot
+
+    with create_session_factory(engine)() as db:
+        snap = read_policy_snapshot(db, stage1_only_fail)
+        assert not snap.semantic_v2_ready
+        assert all("primary" not in item and "second" not in item for item in snap.blockers)
 
 
 def test_stage_two_reads_one_platform_snapshot(policy_config):

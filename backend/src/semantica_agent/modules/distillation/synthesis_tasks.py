@@ -11,12 +11,9 @@ from sqlalchemy.orm import Mapped, mapped_column
 from semantica_agent.core.errors import AppError
 from semantica_agent.db.base import Base
 from semantica_agent.db.engine import create_session_factory
-from semantica_agent.modules.credentials.models import Credential
-from semantica_agent.modules.credentials.usecases import PURPOSE_PLATFORM_LLM_SK
 from semantica_agent.modules.documents.models import ZoneADocument
 from semantica_agent.modules.iam.usecases import _utc_now
-from semantica_agent.modules.operations.model_policy import build_verification_policy
-from semantica_agent.modules.operations.models import PlatformModelConfig
+from semantica_agent.modules.operations.model_policy import read_policy_snapshot
 
 from . import evidence_ledger as ledger
 from . import frozen_sources
@@ -217,16 +214,7 @@ def preview(engine, settings, pid, user, scope):
         reauthorize(db, user_id=user, settings=settings, frozen=frozen)
         linked(db, pid, scope, frozen, user)
         count, targets = select_targets(db, pid, scope, docs, frozen)
-        cfg = db.get(PlatformModelConfig, "default")
-        bound = (
-            db.scalar(
-                select(Credential.credential_id).filter_by(
-                    owner_type="platform", owner_id="platform", purpose=PURPOSE_PLATFORM_LLM_SK
-                )
-            )
-            is not None
-        )
-        policy = build_verification_policy(cfg, cred_bound=bound, settings=settings)
+        policy = read_policy_snapshot(db, settings, lock_read=True)
     signature = digest(
         [
             user,
@@ -248,7 +236,7 @@ def preview(engine, settings, pid, user, scope):
         input_limit=_TASK.input_tokens,
         output_limit=_TASK.output_tokens,
     )
-    return data, targets, docs, frozen
+    return data, targets, docs, frozen, policy.policy_digest
 
 
 def _existing(db, pid, user, body):
@@ -265,7 +253,7 @@ def start(engine, settings, pid, user, body):
         existing = _existing(db, pid, user, body)
         if existing:
             return MigrationReceipt(task_id=existing.task_id)
-    info, targets, docs, frozen = preview(engine, settings, pid, user, body)
+    info, targets, docs, frozen, policy_digest = preview(engine, settings, pid, user, body)
     if info.preview_digest != body.preview_digest or not targets:
         raise conflict()
     gathered = ledger.gather_many(engine, settings, user_id=user, frozen=frozen, targets=targets)
@@ -282,6 +270,8 @@ def start(engine, settings, pid, user, body):
         reauthorize(db, user_id=user, settings=settings, frozen=frozen)
         proposal = linked(db, pid, body, frozen, user)
         if select_targets(db, pid, body, docs, frozen) != (info.target_documents, targets):
+            raise conflict()
+        if read_policy_snapshot(db, settings, lock_read=True).policy_digest != policy_digest:
             raise conflict()
         task = Task(
             task_id=uuid4().hex,

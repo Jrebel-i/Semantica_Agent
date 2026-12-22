@@ -613,6 +613,30 @@ def test_platform_slots_preserve_omissions_and_serialize_updates(migrated_settin
             assert client.put(url, json={field: ""}).json()["data"][field] == ""
 
 
+def test_omitted_base_url_preserves_non_default_approved_gateway(
+    migrated_settings_factory: Callable[..., tuple[Settings, Path]],
+) -> None:
+    settings, _ = migrated_settings_factory()
+    alt_gateway = "https://alt-gateway.internal.corp/v1"
+    settings = settings.model_copy(
+        update={"approved_litellm_base_urls": f"{settings.default_litellm_base_url},{alt_gateway}"}
+    )
+    admin = _seed_user(settings, user_id="ops-gw", username="ops-gw", role_id="admin")
+    url = "/api/v1/admin/platform-sk"
+    with TestClient(create_app(settings), headers=admin) as client:
+        first = client.put(
+            url,
+            json={"base_url": alt_gateway, "default_distill_model": "gen-1"},
+        )
+        assert first.status_code == 200
+        assert first.json()["data"]["base_url"] == alt_gateway
+        second = client.put(url, json={"default_verify_model": "ver-1"})
+        assert second.status_code == 200
+        assert second.json()["data"]["base_url"] == alt_gateway
+        assert second.json()["data"]["default_distill_model"] == "gen-1"
+        assert second.json()["data"]["default_verify_model"] == "ver-1"
+
+
 def test_admin_sees_deployed_model_limits_and_read_only_budget_versions(
     migrated_settings_factory: Callable[..., tuple[Settings, Path]],
 ) -> None:

@@ -4,6 +4,7 @@ import json
 from dataclasses import dataclass
 from hashlib import sha256
 
+from semantica_agent.core.errors import AppError
 from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.operations.model_policy import resolve_model_policy
 from semantica_agent.request_budget import BudgetError
@@ -110,7 +111,13 @@ def plan(target, sources, models):
 
 
 def platform(engine, settings):
-    policy = resolve_model_policy(engine, settings, stage2=True)
+    if settings.stage2_verification_protocol != "legacy":
+        raise AppError(
+            status_code=412,
+            code="MODEL_POLICY_INVALID",
+            message="当前版本尚未启用 semantic_v2 二阶段多模型核验执行",
+        )
+    policy = resolve_model_policy(engine, settings, stage2=True, protocol_version="legacy")
 
     def platform_for(spec):
         return investigation._Platform(

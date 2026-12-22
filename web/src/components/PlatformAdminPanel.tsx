@@ -562,7 +562,8 @@ function PlatformConfiguration({
           </div>
         </div>
         {platformConfig?.verification_policy && <span className="inline-flex rounded-full bg-[var(--paper)] px-3 py-1 text-xs">
-          独立核验模型 {platformConfig.verification_policy.independent_verifier_count} · 需通过 {platformConfig.verification_policy.quorum_required} 票
+          语义核验策略：独立核验模型 {platformConfig.verification_policy.independent_verifier_count} · 需通过 {platformConfig.verification_policy.quorum_required} 票
+          {platformConfig.verification_policy.stage1_protocol && `（当前协议：阶段一 ${platformConfig.verification_policy.stage1_protocol} / 阶段二 ${platformConfig.verification_policy.stage2_protocol}）`}
         </span>}
 
         {platformSecretAction === 'replace' && (
