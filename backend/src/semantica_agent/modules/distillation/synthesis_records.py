@@ -1,5 +1,7 @@
 """S16 durable operations and the last trusted result of each immutable model input."""
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from uuid import uuid4
 
@@ -15,7 +17,7 @@ from . import semantic_extract, semantic_reduce
 from .evidence_identity import Rule, parse_statement
 from .evidence_ledger import Run, invalid
 from .evidence_sources import reauthorize
-from .semantic_batches import encoded, request_id
+from .semantic_batches import InvalidResponse, encoded, request_id
 
 
 class Operation(Base):
@@ -43,14 +45,23 @@ class BatchRecord(Base):
     state: Mapped[str] = mapped_column(String(16))
     result: Mapped[dict] = mapped_column(JSON, default=dict)
     checksum: Mapped[str] = mapped_column(String(64), default="")
+    group_digest: Mapped[str] = mapped_column(String(64), default="", server_default="")
+    candidate_digest: Mapped[str] = mapped_column(String(64), default="", server_default="")
+    protocol_version: Mapped[str] = mapped_column(
+        String(32), default="legacy", server_default="legacy"
+    )
+    role: Mapped[str] = mapped_column(String(32), default="", server_default="")
+    repair_round: Mapped[int] = mapped_column(default=0, server_default="0")
+    request_ids: Mapped[list[str]] = mapped_column(JSON, default=list, server_default="[]")
     attempts: Mapped[list] = mapped_column(JSON, default=list)
     usage: Mapped[dict] = mapped_column(JSON, default=dict)
 
 
-def uncertain():
+def uncertain(receipts=()):
     return AppError(
         status_code=409,
         code="SYNTHESIS_USAGE_UNCERTAIN",
+        data={"unconfirmed_request_ids": [key for key, _ in receipts]} if receipts else None,
         message="有请求未确认落盘，请先核对网关用量。重试可能重复计费",
     )
 
@@ -60,11 +71,12 @@ def pending_requests(db, run):
 
     rows = db.scalars(select(BatchRecord).filter_by(run_id=run.run_id, state="sent"))
     for row in rows:
-        if not row.attempts:
-            continue
-        token = row.attempts[-1]["request"]
-        for stage in ("map", "verify") if row.stage == "map" else (row.stage,):
-            key = request_id(run.run_id, token, stage)
+        keys = row.request_ids
+        if not keys and row.attempts:
+            token = row.attempts[-1]["request"]
+            stages = ("map", "verify") if row.stage == "map" else (row.stage,)
+            keys = [request_id(run.run_id, token, stage) for stage in stages]
+        for key in keys:
             receipt = db.get(_Reservation, (run.project_id, run.task_id, f"{key}/model/1"))
             if receipt:
                 yield key, receipt.status
@@ -73,11 +85,11 @@ def pending_requests(db, run):
 def reconcile(db, run, *, ack):
     receipts = list(pending_requests(db, run))
     if any(status == "reserved" for _, status in receipts):
-        raise uncertain()
+        raise uncertain(receipts)
     records = db.scalars(select(BatchRecord).filter_by(run_id=run.run_id, state="sent"))
     for record in records:
         if not ack:
-            raise uncertain()
+            raise uncertain(receipts)
         record.state = "retry"
 
 
@@ -141,7 +153,9 @@ class Journal:
         self.calls = calls
         self.job = job
         self.config = configuration(calls.models)
-        self.remaining = 6
+        self.remaining = calls.settings.synthesis_map_batches_per_job
+        self.progressed = False
+        self._lock = threading.Lock()
         self.active = None
         self.ordinal = 0
         with self.factory.begin() as db:
@@ -151,8 +165,14 @@ class Journal:
             calls.usage = run.usage
             if job:
                 # A redelivery of the same job does not replenish its allowance.
-                rows = db.scalars(select(BatchRecord).filter_by(run_id=run.run_id, stage="map"))
-                self.remaining -= sum(a["job"] == job.job_id for row in rows for a in row.attempts)
+                rows = db.execute(
+                    select(BatchRecord.stage, BatchRecord.attempts).filter_by(run_id=run.run_id)
+                )
+                self.remaining -= sum(
+                    a["job"] == job.job_id and a.get("count_map_batch", stage == "map")
+                    for stage, attempts in rows
+                    for a in attempts
+                )
 
     def lock(self, db):
         expected = self.calls.run
@@ -167,13 +187,24 @@ class Journal:
         return run
 
     def begin(self, stage, requests, inputs):
-        self.ordinal += 1
         key = (
             self.calls.run.run_id,
             stage,
             digest([self.calls.run.frozen, self.config, [sha256(r).hexdigest() for r in requests]]),
         )
-        with self.factory.begin() as db:
+        stages = ("map", "verify") if stage == "map" else (stage,)
+        token = uuid4().hex
+        ids = [request_id(key[0], token, s) for s in stages]
+        cached = self._begin(key, inputs, token, ids, stage == "map")
+        if cached is None:
+            self.active = (key, token)
+            self.calls.token = token
+        return cached
+
+    def _begin(self, key, inputs, token, ids, count_map_batch, **metadata):
+        stage = key[1]
+        with self._lock, self.factory.begin() as db:
+            self.ordinal += 1
             run = self.lock(db)
             if self.job:
                 from .synthesis_worker import check_next_batch
@@ -206,6 +237,7 @@ class Journal:
                                 state="verified",
                                 result=prior.result,
                                 checksum=prior.checksum,
+                                **metadata,
                             )
                         )
                         return prior.result
@@ -226,14 +258,15 @@ class Journal:
                     inputs=inputs,
                     ordinal=self.ordinal,
                     attempts=[],
+                    **metadata,
                 )
                 db.add(row)
-            if stage == "map":
+            if count_map_batch:
                 if self.remaining <= 0:
                     raise BatchLimit
                 self.remaining -= 1
             row.state = "sent"
-            token = uuid4().hex
+            row.request_ids = ids
             row.attempts = [
                 *row.attempts,
                 dict(
@@ -241,16 +274,18 @@ class Journal:
                     generation=self.job.attempt if self.job else 0,
                     version=run.version,
                     request=token,
+                    count_map_batch=count_map_batch,
                 ),
             ]
-            self.active = (key, token)
-            self.calls.token = token
         return None
 
     def complete(self, result, *, valid):
-        key, token = self.active
+        self._complete(*self.active, result, valid=valid, pause=True)
+        self.active = None
+
+    def _complete(self, key, token, result, *, valid, pause):
         self.calls.check()
-        with self.factory.begin() as db:
+        with self._lock, self.factory.begin() as db:
             run = self.lock(db)
             row = db.get(BatchRecord, key)
             if row.state != "sent" or row.attempts[-1]["request"] != token:
@@ -260,13 +295,82 @@ class Journal:
             row.checksum = digest(row.result)
             run.usage = row.usage = self.calls.usage
             paused = False
-            if self.job:
+            if self.job and pause:
                 from .synthesis_worker import Paused, pause_at_checkpoint
 
                 paused = pause_at_checkpoint(db, self.job, run)
-        self.active = None
+        if valid:
+            self.progressed = True
         if paused:
             raise Paused
+
+    def run_call(
+        self,
+        stage,
+        request_bytes,
+        inputs,
+        *,
+        model_spec,
+        group_digest="",
+        candidate_digest="",
+        protocol_version="semantic_v2",
+        role="",
+        repair_round=0,
+        count_map_batch=False,
+        validate=None,
+        _parallel=False,
+    ):
+        run = self.calls.run
+        key = (
+            run.run_id,
+            stage,
+            digest([run.frozen, self.config, stage, sha256(request_bytes).hexdigest()]),
+        )
+        token = uuid4().hex
+        req_id = request_id(run.run_id, token, stage)
+        cached = self._begin(
+            key,
+            inputs,
+            token,
+            [req_id],
+            count_map_batch,
+            group_digest=group_digest,
+            candidate_digest=candidate_digest,
+            protocol_version=protocol_version,
+            role=role,
+            repair_round=repair_round,
+        )
+        if cached is not None:
+            return cached, True
+        received = False
+        try:
+            result, received = self.calls.invoke_request(
+                model_spec, stage, request_bytes, key=req_id, batches=int(count_map_batch)
+            )
+            if validate:
+                validated = validate(result)
+                if validated is not None:
+                    result = validated
+        except (TypeError, ValueError, KeyError, IndexError) as exc:
+            if received or isinstance(exc, InvalidResponse):
+                self._complete(key, token, {}, valid=False, pause=not _parallel)
+            raise
+        self._complete(key, token, result, valid=True, pause=not _parallel)
+        return result, False
+
+    def run_calls_parallel(self, specs):
+        if len(specs) <= 1:
+            return [self.run_call(**spec) for spec in specs]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(self.run_call, **spec, _parallel=True) for spec in specs]
+        if self.job:
+            from .synthesis_worker import Paused, pause_at_checkpoint
+
+            with self.factory.begin() as db:
+                paused = pause_at_checkpoint(db, self.job, self.lock(db))
+            if paused:
+                raise Paused
+        return [future.result() for future in futures]
 
     def extract(self, batch, extract):
         cached = self.begin("map", [batch.generate, batch.verify], [s["id"] for s in batch.sources])

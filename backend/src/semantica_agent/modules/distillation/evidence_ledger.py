@@ -4,7 +4,16 @@ from collections import Counter
 from datetime import datetime
 from uuid import uuid4
 
-from sqlalchemy import JSON, DateTime, ForeignKey, ForeignKeyConstraint, Index, String, select
+from sqlalchemy import (
+    JSON,
+    DateTime,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Index,
+    Integer,
+    String,
+    select,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from semantica_agent.core.errors import AppError
@@ -29,6 +38,7 @@ class Run(Base):
     target: Mapped[str] = mapped_column(String(256))
     frozen: Mapped[dict] = mapped_column(JSON)
     config: Mapped[dict] = mapped_column(JSON, default=dict)
+    continuation_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     version: Mapped[int] = mapped_column(default=1)
     phase: Mapped[str] = mapped_column(String(32), default="discovered")
     usage: Mapped[dict] = mapped_column(JSON, default=dict)

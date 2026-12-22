@@ -226,6 +226,7 @@ def preview(engine, settings, pid, user, scope):
         ]
     )
     data = MigrationPreview(
+        batch_limit=settings.synthesis_map_batches_per_job,
         preview_digest=signature,
         release_id=release,
         backend=backend,

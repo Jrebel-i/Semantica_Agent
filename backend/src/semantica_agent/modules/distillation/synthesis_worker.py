@@ -62,6 +62,17 @@ def _active(db, job, run):
     return row
 
 
+def _guard_identity(db, job):
+    return (
+        db.get_transaction(),
+        job.job_id,
+        job.attempt,
+        job.lease_token,
+        job.payload["run_id"],
+        job.payload["version"],
+    )
+
+
 def guard(db, job: ClaimedJob, run: Run) -> None:
     """Always lock run before job. A detached caller's run is not a lease."""
     if not _bound(job, job.payload, run):
@@ -99,14 +110,16 @@ def guard(db, job: ClaimedJob, run: Run) -> None:
     if renewed.rowcount != 1:
         raise _lost()
     db.expire(row)
+    db.info["synthesis_guard"] = _guard_identity(db, job)
 
 
-def finish(db, job: ClaimedJob, run: Run) -> None:
+def finish(db, job: ClaimedJob, run: Run, *, continued: bool = False) -> None:
     """Commit the job together with the business outcome, after guard."""
     if (
         run.run_id != job.payload.get("run_id")
         or run.project_id != job.project_id
-        or run.phase not in ("merged", "blocked", "paused")
+        or run.phase not in (("queued",) if continued else ("merged", "blocked", "paused"))
+        or db.info.get("synthesis_guard") != _guard_identity(db, job)
         or run.version <= job.payload["version"]
     ):
         raise _lost()
@@ -116,7 +129,12 @@ def finish(db, job: ClaimedJob, run: Run) -> None:
         job.job_id,
         job.lease_token,
         job.attempt,
-        {"run_id": run.run_id, "phase": run.phase, "version": run.version},
+        {
+            "run_id": run.run_id,
+            "phase": run.phase,
+            "version": run.version,
+            **({"continued": True} if continued else {}),
+        },
         _utc_now(),
     ):
         raise _lost()
@@ -224,6 +242,10 @@ def _run(engine, settings, job, factory):
         # The gateway can include source material in arbitrary exception text.
         code, reason = "SYNTHESIS_FAILED", "分析未完成，请核对已保存的进度后重试"
     else:
+        if run.phase == "queued":
+            return JobExecutionOutcome(
+                status="succeeded", result={"phase": "queued", "continued": True}
+            )
         return JobExecutionOutcome(status="succeeded", result={"phase": run.phase})
     with factory.begin() as db:
         return _failed(db, job, code, reason)

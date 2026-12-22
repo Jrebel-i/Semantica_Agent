@@ -148,7 +148,22 @@ def _links(rules, status, reason):
     }
 
 
-def _save(engine, settings, run, calls, rules, issues, blocker, job):
+def _save(
+    engine,
+    settings,
+    run,
+    calls,
+    rules,
+    issues,
+    blocker,
+    job,
+    *,
+    hit_batch_limit=False,
+    progressed=False,
+):
+    from .synthesis_control import budget_available, enqueue
+    from .synthesis_worker import finish, pause_requested
+
     with create_session_factory(engine).begin() as db:
         # Publication and task controls also acquire the project before the run.
         from .synthesis_locks import lock_run
@@ -157,6 +172,17 @@ def _save(engine, settings, run, calls, rules, issues, blocker, job):
         if not live or live.version != run.version or live.phase != run.phase:
             raise ledger.invalid()
         user_id = records.authorize(db, live, settings, job)
+        pausing = job is not None and pause_requested(db, live)
+        if hit_batch_limit and not blocker:
+            if (
+                settings.synthesis_auto_continue
+                and live.continuation_count >= settings.synthesis_max_continuations
+            ):
+                blocker = "已达到自动续扫上限，仍有证据待人工续扫"
+            else:
+                blocker = (
+                    f"已达到本次{settings.synthesis_map_batches_per_job}批额度，仍有证据待续扫"
+                )
         if calls and calls.usage:
             live.usage = calls.usage
         db.flush()
@@ -176,6 +202,8 @@ def _save(engine, settings, run, calls, rules, issues, blocker, job):
                     continue
                 eligible[key] = values, row.mentions
             if eligible:
+                if status in ("EXTRACTED", "VERIFIED"):
+                    progressed = True
                 ledger.change(
                     db,
                     live,
@@ -197,18 +225,41 @@ def _save(engine, settings, run, calls, rules, issues, blocker, job):
         db.flush()
         stats = ledger.coverage(db, live.run_id, before_routing=True)
         live.blocker = blocker or ("仍有来源或规则待核实" if stats["blocked"] else None)
-        if stats["by_status"]["CONFLICTED"] and any(
+        conflicted = stats["by_status"]["CONFLICTED"] and any(
             row.rules
             for row in db.scalars(
                 select(ledger.Evidence).filter_by(run_id=live.run_id, status="CONFLICTED")
             )
-        ):
+        )
+        if conflicted:
             live.blocker = "业务分歧 · 两阶段已核实双方原文，请核对范围、有效期和口径"
         live.phase = "blocked" if live.blocker else "merged"
         live.updated_at = _utc_now()
-        if job:
-            from .synthesis_worker import finish
-
+        can_auto_continue = (
+            job is not None
+            and hit_batch_limit
+            and settings.synthesis_auto_continue
+            and progressed
+            and live.continuation_count < settings.synthesis_max_continuations
+            and not conflicted
+            and not pausing
+            and db.scalar(
+                select(records.BatchRecord.digest)
+                .filter_by(run_id=live.run_id, state="sent")
+                .limit(1)
+            )
+            is None
+            and budget_available(db, live)
+        )
+        if can_auto_continue:
+            live.phase = "queued"
+            live.blocker = None
+            live.continuation_count += 1
+            finish(db, job, live, continued=True)
+            enqueue(db, live, user_id)
+        elif job:
+            if pausing:
+                live.phase = "paused"
             if live.phase == "merged":
                 from .synthesis_draft import materialize
 
@@ -220,7 +271,7 @@ def _save(engine, settings, run, calls, rules, issues, blocker, job):
 
 
 def analyze(engine, settings, run_id, *, client=None, job=None):
-    """Process at most six new Map batches. Keep verified results across job leases."""
+    """Keep verified results across job leases and bounded Map allocations."""
     with create_session_factory(engine).begin() as db:
         from .synthesis_locks import lock_run
 
@@ -237,6 +288,8 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
     issues = {}
     calls = None
     blocker = None
+    hit_batch_limit = False
+    journal = None
     try:
         if not sources and not rules:
             return _save(
@@ -248,7 +301,7 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
             try:
                 verified, pending = journal.extract(batch, _extract)
             except records.BatchLimit:
-                blocker = "已达到本次六批额度，仍有证据待续扫"
+                hit_batch_limit = True
                 break
             except BudgetError:
                 raise
@@ -257,7 +310,7 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
             else:
                 rules.update(verified)
                 issues.update(pending)
-        if rules and not blocker:
+        if rules and not hit_batch_limit:
             model = calls.models[0]
             structured = {
                 key: [r for r in values if not isinstance(r, Narrative)]
@@ -283,4 +336,15 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
         blocker = "平台模型不可用或归并未完成"
     except _FAILURES:
         blocker = "平台模型不可用或归并未完成"
-    return _save(engine, settings, run, calls, rules, issues, blocker, job)
+    return _save(
+        engine,
+        settings,
+        run,
+        calls,
+        rules,
+        issues,
+        blocker,
+        job,
+        hit_batch_limit=hit_batch_limit and not blocker,
+        progressed=bool(journal and journal.progressed),
+    )

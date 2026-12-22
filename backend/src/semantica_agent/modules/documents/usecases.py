@@ -34,6 +34,7 @@ from semantica_agent.modules.documents.models import (
     ZoneADocumentVersion,
     ZoneAFolder,
     ZoneAMigrationBatch,
+    ZoneAMigrationCall,
     ZoneAMigrationTask,
 )
 from semantica_agent.modules.documents.parser import (
@@ -1559,6 +1560,11 @@ def retry_zone_a_migration_task(
                 session_id=actor.session_id,
                 reason_code=f"{project_id}:{task_id}:{reconciled_call_id}",
             )
+            call = session.get(ZoneAMigrationCall, task.outstanding_call_id)
+            if call and call.task_id == task.task_id and call.state == "sent":
+                call.state = "unknown"
+                call.error_code = "MODEL_RESULT_UNKNOWN"
+                call.updated_at = ts
             task.outstanding_call_id = None
         task.completed_stages_json = json.dumps(["generated"] if has_generated else [])
         task.attempt_count = int(task.attempt_count) + 1
@@ -1829,7 +1835,13 @@ def execute_zone_a_migration_task(
                 and source.get("anchor_rule") == batches.VERIFY_RULE
                 and frozen_digest
                 == batches.plan_digest(
-                    original, parser_version, content_sha256, base_url, models, pieces
+                    original,
+                    parser_version,
+                    content_sha256,
+                    base_url,
+                    models,
+                    pieces,
+                    frozen_digest=frozen_digest,
                 )
                 and generation_bytes(original) == generation_bytes(source)
             ):

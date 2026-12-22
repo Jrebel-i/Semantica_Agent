@@ -119,6 +119,67 @@ def test_secondary_verifier_postgresql_offline_sql_is_idempotent():
     assert "DROP COLUMN IF EXISTS secondary_verify_model" in down_buf.getvalue()
 
 
+def test_per_request_checkpoints_recover_partial_ddl(tmp_path):
+    from alembic import command
+
+    from semantica_agent.db.migrate import build_alembic_config
+
+    path = tmp_path / "checkpoints.db"
+    cfg = build_alembic_config(f"sqlite:///{path}")
+    previous, current = "0061_secondary_verify_model", "0062_per_request_checkpoints"
+    command.upgrade(cfg, previous)
+    assert get_expected_migration_head() == current
+    for _ in range(2):
+        command.stamp(cfg, previous)
+        command.upgrade(cfg, current)
+        with sqlite3.connect(path) as db:
+            columns = {
+                r[1]: r[4] for r in db.execute("PRAGMA table_info(distillation_map_batches)")
+            }
+            assert columns["protocol_version"] == "'legacy'" and columns["request_ids"] == "'[]'"
+            assert {"group_digest", "candidate_digest", "role", "repair_round"} <= columns.keys()
+            assert "continuation_count" in {
+                r[1] for r in db.execute("PRAGMA table_info(distillation_synthesis_runs)")
+            }
+            assert [
+                r[2] for r in db.execute("PRAGMA index_info(ix_zone_a_migration_calls_lookup)")
+            ] == ["task_id", "batch_number", "stage", "role", "request_sha256"]
+            db.execute("DROP INDEX ix_zone_a_migration_calls_lookup")
+            db.execute("ALTER TABLE distillation_map_batches DROP COLUMN role")
+    for _ in range(2):
+        command.stamp(cfg, current)
+        command.downgrade(cfg, previous)
+        with sqlite3.connect(path) as db:
+            assert not db.execute("PRAGMA table_info(zone_a_migration_calls)").fetchall()
+            assert "request_ids" not in {
+                r[1] for r in db.execute("PRAGMA table_info(distillation_map_batches)")
+            }
+
+
+def test_per_request_postgresql_offline_sql_is_idempotent():
+    import io
+
+    from alembic import command
+
+    from semantica_agent.db.migrate import build_alembic_config
+
+    cfg = build_alembic_config("postgresql+psycopg:///db")
+    previous, current = "0061_secondary_verify_model", "0062_per_request_checkpoints"
+    cfg.output_buffer = io.StringIO()
+    command.upgrade(cfg, f"{previous}:{current}", sql=True)
+    up = cfg.output_buffer.getvalue()
+    cfg.output_buffer = io.StringIO()
+    command.downgrade(cfg, f"{current}:{previous}", sql=True)
+    down = cfg.output_buffer.getvalue()
+    assert up.count("ADD COLUMN IF NOT EXISTS") == down.count("DROP COLUMN IF EXISTS") == 7
+    for kind, name in (
+        ("TABLE", "zone_a_migration_calls"),
+        ("INDEX", "ix_zone_a_migration_calls_lookup"),
+    ):
+        assert f"CREATE {kind} IF NOT EXISTS {name}" in up
+        assert f"DROP {kind} IF EXISTS {name}" in down
+
+
 def test_multiple_migration_heads_rejected(tmp_path: Path) -> None:
     migrations_copy = tmp_path / "migrations"
     shutil.copytree(resolve_migrations_dir(), migrations_copy)

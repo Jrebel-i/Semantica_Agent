@@ -116,6 +116,9 @@ class Settings(BaseSettings):
         default="https://litellm-gateway.internal.corp/v1", min_length=1
     )
     approved_litellm_base_urls: str = "https://litellm-gateway.internal.corp/v1"
+    synthesis_map_batches_per_job: int = Field(default=6, ge=1, le=64)
+    synthesis_auto_continue: bool = False
+    synthesis_max_continuations: int = Field(default=16, ge=0, le=64)
     stage1_verification_protocol: Literal["legacy", "semantic_v2"] = "legacy"
     stage2_verification_protocol: Literal["legacy", "semantic_v2"] = "legacy"
     platform_model_budgets: dict[str, ModelBudget] = Field(default_factory=dict)

@@ -4,13 +4,21 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from hashlib import sha256
 from uuid import uuid4
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from .batches import EMPTY, Model, Piece, Record
 from .migrator import DualModelCallError, valid_mention
-from .models import ZoneADocument, ZoneADocumentVersion, ZoneAMigrationBatch, ZoneAMigrationTask
+from .models import (
+    ZoneADocument,
+    ZoneADocumentVersion,
+    ZoneAMigrationBatch,
+    ZoneAMigrationCall,
+    ZoneAMigrationTask,
+)
 from .review import canonical_mention
 
 
@@ -30,7 +38,6 @@ class Checkpoints:
     def lock(self, session: Session) -> ZoneAMigrationTask:
         if session.get_bind().dialect.name == "sqlite":
             session.connection().exec_driver_sql("BEGIN IMMEDIATE")
-        from sqlalchemy import select
 
         from semantica_agent.modules.builds.document_policy import guard_write
 
@@ -140,6 +147,111 @@ class Checkpoints:
         if replacement:
             self.digest = replacement[2]
 
+    def _send(self, session, task, number, stage, role, model_name, request_sha256):
+        call_id = uuid4().hex
+        task.outstanding_call_id = call_id
+        task.updated_at = datetime.now(UTC)
+        session.add(
+            ZoneAMigrationCall(
+                call_id=call_id,
+                task_id=self.task_id,
+                batch_number=number,
+                stage=stage,
+                role=role,
+                model_name=model_name,
+                request_sha256=request_sha256,
+                state="sent",
+                created_at=task.updated_at,
+                updated_at=task.updated_at,
+            )
+        )
+        return call_id
+
+    def _resolve(self, session, task, call_id, *, encoded=None, error=None, keep=False):
+        if task.outstanding_call_id != call_id:
+            raise Superseded
+        receipt = session.get(ZoneAMigrationCall, call_id)
+        if not receipt or receipt.task_id != self.task_id or receipt.state != "sent":
+            raise Superseded
+        receipt.state = "succeeded" if error is None else "failed"
+        if error == "MODEL_RESULT_UNKNOWN":
+            receipt.state = "unknown"
+        elif not keep:
+            task.outstanding_call_id = None
+        receipt.response_json = encoded
+        receipt.error_code = error
+        receipt.updated_at = task.updated_at = datetime.now(UTC)
+
+    def _failure(self, call_id, stage, exc, *, legacy=False, prior_stage=None):
+        if (
+            not isinstance(exc, DualModelCallError)
+            or exc.code == "MIGRATION_MODEL_UNREACHABLE"
+            or "TIMEOUT" in exc.code
+        ):
+            exc = DualModelCallError(
+                stage=stage,
+                code="MODEL_RESULT_UNKNOWN",
+                message="外部调用尚未确认，请核对网关记录后重试",
+            )
+        if legacy and exc.code == "MIGRATION_MODEL_OUTPUT_LIMIT":
+            self.limited_call = call_id
+        with self.factory.begin() as session:
+            task = self.lock(session)
+            self._resolve(session, task, call_id, error=exc.code, keep=legacy)
+            if prior_stage is not None:
+                task.stage = prior_stage
+        return exc
+
+    def invoke_call(
+        self,
+        number: int,
+        stage: str,
+        role: str,
+        model_name: str,
+        request_sha256: str,
+        check_fn: Callable[[], None],
+        call_fn: Callable[[str], Record],
+        *,
+        validate_fn=None,
+    ) -> Record:
+        with self.factory.begin() as session:
+            task = self.lock(session)
+            calls = select(ZoneAMigrationCall).filter_by(task_id=self.task_id, batch_number=number)
+            cached = session.scalar(
+                calls.filter_by(
+                    stage=stage, role=role, request_sha256=request_sha256, state="succeeded"
+                )
+            )
+            if cached:
+                return json.loads(cached.response_json)
+            if task.outstanding_call_id or session.scalar(calls.filter_by(state="sent")):
+                raise Superseded
+            check_fn()
+            prior_stage = task.stage
+            task.stage = "generating" if stage == "generate" else "verifying"
+            call_id = self._send(session, task, number, stage, role, model_name, request_sha256)
+        try:
+            reply = call_fn(call_id)
+            try:
+                if not isinstance(reply, dict):
+                    raise TypeError
+                if validate_fn:
+                    validate_fn(reply)
+                encoded = json.dumps(reply, ensure_ascii=False, allow_nan=False)
+            except (TypeError, ValueError, KeyError, IndexError) as exc:
+                raise DualModelCallError(
+                    stage=stage, code="MODEL_RESPONSE_INVALID", message="模型响应不完整"
+                ) from exc
+        except Superseded:
+            raise
+        except Exception as exc:
+            raise self._failure(call_id, stage, exc, prior_stage=prior_stage) from None
+        with self.factory.begin() as session:
+            task = self.lock(session)
+            self._resolve(session, task, call_id, encoded=encoded)
+            task.stage = prior_stage
+        return json.loads(encoded)
+
     def invoke(
         self,
         number: int,
@@ -158,14 +270,13 @@ class Checkpoints:
             result = batch.generated_json if generating else batch.verified_json
             if result is not None:
                 return json.loads(result)
-            if batch.stage in {"generating", "verifying"}:
+            if task.outstanding_call_id or batch.stage in {"generating", "verifying"}:
                 # An overlapping worker might still commit this result. A lost
                 # worker can only be replaced after explicit reconciliation.
                 raise Superseded
-            model.check(stage, payload)
+            request_hash = sha256(model.check(stage, payload)).hexdigest()
             task.stage = batch.stage = active
-            task.outstanding_call_id = call_id = uuid4().hex
-            task.updated_at = datetime.now(UTC)
+            call_id = self._send(session, task, number, stage, "", model.name, request_hash)
 
         try:
             try:
@@ -180,8 +291,8 @@ class Checkpoints:
                     batch = session.get(ZoneAMigrationBatch, key)
                     if task.outstanding_call_id != call_id or batch.stage != active:
                         raise Superseded from error
-                    task.outstanding_call_id = call_id = uuid4().hex
-                    task.updated_at = datetime.now(UTC)
+                    self._resolve(session, task, call_id, error=error.code)
+                    call_id = self._send(session, task, number, stage, "", model.name, request_hash)
                 self.retried_json = True
                 reply = call(call_id)
             if not isinstance(reply, dict):
@@ -211,31 +322,15 @@ class Checkpoints:
                     stage=stage, code="INVALID_MENTION", message="提及缺少术语、陈述或有效分类"
                 )
             encoded = json.dumps(reply, ensure_ascii=False, allow_nan=False)
-        except DualModelCallError as exc:
-            if exc.code == "MIGRATION_MODEL_OUTPUT_LIMIT":
-                self.limited_call = call_id
-            if exc.code != "MIGRATION_MODEL_UNREACHABLE" and "TIMEOUT" not in exc.code:
-                raise
-            raise DualModelCallError(
-                stage=stage,
-                code="MODEL_RESULT_UNKNOWN",
-                message="外部调用尚未确认，请核对网关记录后重试",
-            ) from exc
         except Superseded:
             raise
         except Exception as exc:
-            raise DualModelCallError(
-                stage=stage,
-                code="MODEL_RESULT_UNKNOWN",
-                message="外部调用尚未确认，请核对网关记录后重试",
-            ) from exc
+            raise self._failure(call_id, stage, exc, legacy=True) from None
 
         with self.factory.begin() as session:
             task = self.lock(session)
             batch = session.get(ZoneAMigrationBatch, key)
-            if task.outstanding_call_id != call_id:
-                raise Superseded
-            task.outstanding_call_id = None
+            self._resolve(session, task, call_id, encoded=encoded)
             if generating:
                 batch.generated_json = encoded
                 task.stage = batch.stage = "generated"

@@ -20,8 +20,8 @@ from semantica_agent.modules.semantics.usecases import (
 
 # Source role, statement label and model response group for each uploaded document.
 SUPPLEMENTS = {
-    "出票渠道": ("enum_dict", "枚举", "enum", "filters_and_exclusions"),
-    "截止时间": ("boundary_patch", "边界", "boundary", "exceptions_and_boundaries"),
+    "出票渠道": ("enum_dict", "enum", "filters_and_exclusions"),
+    "截止时间": ("boundary_patch", "boundary", "exceptions_and_boundaries"),
 }
 
 
@@ -30,10 +30,12 @@ class ComplementaryRules(Local):
         result = super().complete(**kwargs)
         definitions = result["core_definitions"]
         for claim in definitions.copy():
-            for marker, (_, _, kind, group) in SUPPLEMENTS.items():
+            for marker, (_, kind, group) in SUPPLEMENTS.items():
                 if marker in claim["quote"]:
                     definitions.remove(claim)
                     claim["rule"]["statement_type"] = kind
+                    if kind == "boundary":
+                        claim["rule"]["conditions"] = ["截止时间为当日结束"]
                     result[group].append(claim)
         return result
 

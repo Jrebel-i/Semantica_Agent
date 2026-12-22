@@ -1,6 +1,7 @@
 """Plan requests using the actual generator and verifier envelopes, before sending either."""
 
 import json
+import threading
 from dataclasses import dataclass
 from hashlib import sha256
 
@@ -137,6 +138,14 @@ def request_id(run_id, token, stage):
     return sha256(f"{run_id}:{token}:{stage}".encode()).hexdigest()
 
 
+class InvalidResponse(ValueError):
+    """The gateway returned a payload that failed validation."""
+
+
+class ResponseBudgetError(BudgetError, InvalidResponse):
+    """A received response exceeded its reserved budget."""
+
+
 class Calls:
     """Keep model calls outside the transactions that publish verified results."""
 
@@ -149,6 +158,7 @@ class Calls:
         self.client = client
         self.models = platform(engine, settings)
         self.received = False
+        self._usage_lock = threading.Lock()
         self.usage = {}
 
     def check(self):
@@ -165,28 +175,46 @@ class Calls:
             raise BudgetError("平台模型配置已变化")
 
     def __call__(self, stage, request):
+        self.received = False
+        key = request_id(self.run.run_id, self.token, stage)
+        try:
+            result, self.received = self.invoke_request(
+                self.models[stage == "verify"], stage, request, key=key, batches=int(stage == "map")
+            )
+        except InvalidResponse:
+            self.received = True
+            raise
+        return result
+
+    def invoke_request(self, model, stage, request, *, key, batches=0):
         self.check()
-        model = self.models[stage == "verify"]
-        length = model.window.check_synthesis(request)
+        window = model.window
+        if stage.startswith(("inv_", "audit_", "red_audit_")) and window.configured_audit:
+            length = len(request)
+            if not 0 < length <= window.audit_input_limit:
+                raise BudgetError("审计请求超出后台模型可用输入")
+            reserve = window.audit_output_reserve
+            byte_limit = window.audit_response_byte_limit
+        else:
+            length = window.check_synthesis(request)
+            reserve = window.output_reserve
+            byte_limit = window.response_byte_limit
         envelope = json.loads(request)
         expected_thinking = (
             {"type": "disabled"} if getattr(model, "disable_thinking", False) else None
         )
         if (envelope["model"], envelope["max_tokens"], envelope.get("thinking")) != (
             model.model,
-            model.window.output_reserve,
+            reserve,
             expected_thinking,
         ):
             raise BudgetError("请求与模型配置不一致")
         investigation._check_data(json.loads(envelope["messages"][-1]["content"]), model.key)
         # Map and Reduce calls are independent of the four-round investigation allowance.
-        self.received = False
-        key = request_id(self.run.run_id, self.token, stage)
         ledger = Ledger(self.engine, self.run.project_id, self.run.task_id, self.run.run_id, key)
         attempt = synthesis.Attempt(key, ledger)
-        reserve = model.window.output_reserve
         try:
-            with attempt.model(1, length, reserve, 90, batches=int(stage == "map")) as timeout:
+            with attempt.model(1, length, reserve, 90, batches=batches) as timeout:
                 response = (
                     self.client
                     or investigation.HttpInvestigator(attempt, wire_limit=model.wire_limit)
@@ -197,14 +225,19 @@ class Calls:
                     request=request,
                     timeout=timeout,
                 )
-                self.received = True
-                attempt.account(response, length, reserve)
-                if not isinstance(response, dict):
-                    raise ValueError("模型响应结构无效")
-                if len(encoded(response)) > model.window.response_byte_limit:
-                    raise BudgetError("模型响应超过配置的字节上限")
-                investigation._check_data(response, model.key)
+                try:
+                    attempt.account(response, length, reserve)
+                    if not isinstance(response, dict):
+                        raise ValueError("模型响应结构无效")
+                    if len(encoded(response)) > byte_limit:
+                        raise BudgetError("模型响应超过配置的字节上限")
+                    investigation._check_data(response, model.key)
+                except BudgetError as exc:
+                    raise ResponseBudgetError(str(exc)) from exc
+                except (TypeError, ValueError, KeyError, IndexError) as exc:
+                    raise InvalidResponse(str(exc)) from exc
                 ledger.left()
-                return response
+                return response, True
         finally:
-            self.usage = ledger.snapshot()["concept"]
+            with self._usage_lock:
+                self.usage = ledger.snapshot()["concept"]

@@ -64,7 +64,7 @@ def _changed(run):
     )
 
 
-def _available(db, run):
+def budget_available(db, run):
     # S01 does not spend model quota. The dispatcher atomically reserves the
     # exact request later. Reject an already exhausted parent before enqueuing.
     for concept in ("", run.run_id):
@@ -76,11 +76,12 @@ def _available(db, run):
         try:
             budget_ledger._remaining([row], _utc_now())
         except TimeoutError:
-            raise _exhausted() from None
+            return False
         if row.usage["overruns"] or any(
             row.usage[k] >= row.limits[k] for k in budget_ledger._USAGE
         ):
-            raise _exhausted()
+            return False
+    return True
 
 
 def _exhausted():
@@ -153,12 +154,28 @@ def _latest(db, pid):
     return row
 
 
+def enqueue(db, run, user_id):
+    return submit_job_in_session(
+        db,
+        SubmitJobInput(
+            project_id=run.project_id,
+            kind="synthesis",
+            dedupe_key=f"{run.run_id}:{run.version}",
+            input_version=str(run.version),
+            payload=dict(run_id=run.run_id, version=run.version),
+        ),
+        user_id=user_id,
+    )
+
+
 def _transition(db, run, user_id, action, *, retry_uncertain=False):
     if action == "resume":
         from .synthesis_records import reconcile
 
         reconcile(db, run, ack=retry_uncertain)
-        _available(db, run)
+        if not budget_available(db, run):
+            raise _exhausted()
+        run.continuation_count = 0
     if run.phase == "queued":
         from .synthesis_worker import active_batch_job, cancel
 
@@ -178,18 +195,7 @@ def _transition(db, run, user_id, action, *, retry_uncertain=False):
         run.phase = "paused" if action == "pause" else "cancelled"
     else:
         run.phase = "queued"
-        job = submit_job_in_session(
-            db,
-            SubmitJobInput(
-                project_id=run.project_id,
-                kind="synthesis",
-                dedupe_key=f"{run.run_id}:{run.version}",
-                input_version=str(run.version),
-                payload=dict(run_id=run.run_id, version=run.version),
-            ),
-            user_id=user_id,
-        )
-        job_id = job.job_id
+        job_id = enqueue(db, run, user_id).job_id
     return SynthesisControlResult(
         synthesis_run_id=run.run_id,
         version=run.version,

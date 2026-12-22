@@ -52,10 +52,11 @@ class Model:
         default=None, compare=False, repr=False
     )
 
-    def check(self, stage: str, data: Record, reserve: int = 0) -> None:
+    def check(self, stage: str, data: Record, reserve: int = 0) -> bytes:
         request = serialize_request(stage, self.name, self.budget, **data)
         try:
             self.budget.check(request + b" " * reserve)
+            return request
         except BudgetError as exc:
             raise DualModelCallError(
                 stage=stage, code="MODEL_WINDOW_EXCEEDED", message=str(exc)
@@ -138,6 +139,8 @@ def plan_digest(
     endpoint: str,
     models: list[Model],
     pieces: list[Piece],
+    *,
+    frozen_digest: str | None = None,
 ) -> str:
     original = source.copy()
     legacy = original.pop("legacy_classify", False)
@@ -151,21 +154,8 @@ def plan_digest(
         parser,
         digest,
         endpoint,
-        [
-            (
-                model.name,
-                model.budget.model_dump(
-                    exclude={
-                        "target_input",
-                        "synthesis_output",
-                        "synthesis_response_bytes",
-                        "synthesis_reduce_bytes",
-                    }
-                ),
-            )
-            for model in models
-        ],
     ]
+    requests = []
     # Preserve existing digests. For new options bind the exact effective instructions
     # and request flags, including the stage-specific base prompt.
     if (
@@ -174,8 +164,24 @@ def plan_digest(
         or "max_batch_bytes" in source
     ):
         for stage, model in zip(("generate", "verify"), models, strict=True):
-            identity.append(serialize_request(stage, model.name, model.budget, **source).decode())
-    state = hashlib.sha256(json.dumps(identity, sort_keys=True).encode())
+            requests.append(serialize_request(stage, model.name, model.budget, **source).decode())
+
+    def hasher(*, exclude_none):
+        excluded = {
+            "target_input",
+            "synthesis_output",
+            "synthesis_response_bytes",
+            "synthesis_reduce_bytes",
+        }
+        budgets = [
+            (m.name, m.budget.model_dump(exclude=excluded, exclude_none=exclude_none))
+            for m in models
+        ]
+        data = json.dumps([*identity, budgets, *requests], sort_keys=True)
+        return hashlib.sha256(data.encode())
+
+    with_null_audit_fields = hasher(exclude_none=False) if frozen_digest else None
+    state = hasher(exclude_none=True)
     # Include per-piece guidance and physical scope without changing old checkpoints.
     profile = (
         original
@@ -183,9 +189,12 @@ def plan_digest(
         else {}
     )
     for piece in pieces:
-        state.update(
-            json.dumps(piece.payload(profile), sort_keys=True, ensure_ascii=False).encode()
-        )
+        payload = json.dumps(piece.payload(profile), sort_keys=True, ensure_ascii=False).encode()
+        state.update(payload)
+        if with_null_audit_fields:
+            with_null_audit_fields.update(payload)
+    if with_null_audit_fields and with_null_audit_fields.hexdigest() == frozen_digest:
+        return with_null_audit_fields.hexdigest()
     return state.hexdigest()
 
 
@@ -847,7 +856,9 @@ def plan_for_task(
                 previous = plan(prior, lines, sections, *models)
             except DualModelCallError:
                 continue
-            digest = plan_digest(prior, parser, content_hash, endpoint, models, previous)
+            digest = plan_digest(
+                prior, parser, content_hash, endpoint, models, previous, frozen_digest=frozen_digest
+            )
             if digest == frozen_digest:
                 if renew_verifier:
                     return _renew_verifier(
@@ -873,7 +884,9 @@ def plan_for_task(
     if disabled:
         source["disable_thinking_models"] = disabled
     pieces = plan(source, lines, sections, *models)
-    digest = plan_digest(source, parser, content_hash, endpoint, models, pieces)
+    digest = plan_digest(
+        source, parser, content_hash, endpoint, models, pieces, frozen_digest=frozen_digest
+    )
     return source, pieces, digest
 
 
