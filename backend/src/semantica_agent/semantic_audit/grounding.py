@@ -5,9 +5,8 @@ from decimal import Decimal
 import sqlglot
 from sqlglot import exp
 
-from semantica_agent.modules.documents.parser import ParsedLine, scan_sensitive_content
-
 from .contracts import AuditDefect
+from .public_text import has_sensitive_content, unsafe_business_formula, unsafe_public_text
 
 _COMPARISON = re.compile(r"(>=|<=|!=|<>|>|<|=)\s*(-?\d+(?:\.\d+)?)\s*(%?)")
 _INTERVAL = re.compile(
@@ -74,24 +73,27 @@ def physical_identifiers(item):
     ]:
         try:
             tree = sqlglot.parse_one(expression, read="doris")
-        except sqlglot.errors.SqlglotError:
-            continue
+        except (sqlglot.errors.SqlglotError, RecursionError) as exc:
+            raise ValueError("物理表达式无法解析") from exc
         names.update(c.name for c in tree.find_all(exp.Column))
     return names
 
 
-def validate_public_content(values, *, restricted_identifiers=()) -> list[str]:
-    from semantica_agent.modules.distillation.sql_variant_plan import unsafe_public_text
-
+def validate_public_content(
+    values, *, restricted_identifiers=(), allow_business_equation: bool = False
+) -> list[str]:
     restricted = {
         unicodedata.normalize("NFKC", name).casefold() for name in restricted_identifiers if name
     }
     errors = set()
     for value in _strings(values):
         normalized = unicodedata.normalize("NFKC", value)
-        if scan_sensitive_content([ParsedLine(1, normalized, "public")]):
+        if has_sensitive_content(normalized):
             errors.add("SENSITIVE_CONTENT")
-        if unsafe_public_text(value) or any(
+        unsafe = (
+            unsafe_business_formula(value) if allow_business_equation else unsafe_public_text(value)
+        )
+        if unsafe or any(
             re.search(rf"(?<![a-z0-9_]){re.escape(name)}(?![a-z0-9_])", normalized.casefold())
             for name in restricted
         ):

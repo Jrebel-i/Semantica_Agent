@@ -135,6 +135,41 @@ def test_deterministic_defect_cannot_be_voted_away():
 
 
 def test_public_prose_isolated():
+    import subprocess
+    import sys
+
+    from semantica_agent.semantic_audit.contracts import PhysicalEvidenceItem
+    from semantica_agent.semantic_audit.grounding import physical_identifiers
+
     assert not validate_public_content(["仅统计已支付订单，退款除外。"])
     for text in ("cat.db.events", "status = 'ok'", "SUM(cost)", "列 Ｂｉｚ＿Ｋｅｙ"):
         assert validate_public_content([text], restricted_identifiers=["biz_key"])
+    assert "SENSITIVE_CONTENT" in validate_public_content(
+        ["毛利 = 收入 - sk-1234567890abcdef"], allow_business_equation=True
+    )
+    assert validate_public_content(["status = 'ok'"], allow_business_equation=True) == [
+        "PHYSICAL_LEAK"
+    ]
+    assert not validate_public_content(["毛利 = 收入 - 成本"], allow_business_equation=True)
+    bad_item = PhysicalEvidenceItem(
+        candidate_id="c1",
+        formula="SELECT (((",
+        formula_span="SELECT (((",
+        source_tables=["db.tbl"],
+    )
+    with pytest.raises(ValueError):
+        physical_identifiers(bad_item)
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, semantica_agent.semantic_audit.grounding as g; "
+            "bad = ('sqlalchemy', 'semantica_agent.modules'); "
+            "assert not any(m.startswith(bad) for m in sys.modules); "
+            "assert g.validate_public_content(['status = 1']) == ['PHYSICAL_LEAK']",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert probe.returncode == 0, probe.stderr

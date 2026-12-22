@@ -197,7 +197,7 @@ def test_novel_layout_from_frozen_source_to_native_proposal(warehouse, sources):
 
     fake.generate_structured_candidates = candidates
     doc = (
-        f"每笔有效订单按业务范围汇总，测试单除外。来自 {TABLE}。\n"
+        f"每笔有效订单按业务范围汇总。来自 {TABLE}。\n"
         "|字段|主键|分类|\n|---|---|---|\n|名称|EventID|Category|\n"
         "固定 Category = 'A'，探索 Category = 'B'，示例 Category = 'C'。"
     )
@@ -216,6 +216,17 @@ def test_novel_layout_from_frozen_source_to_native_proposal(warehouse, sources):
     class Novel(Gateway):
         def complete(self, **kwargs):
             result = super().complete(**kwargs)
+            if "inventories" in result:
+                for inv in result["inventories"]:
+                    inv["obligations"] = [
+                        dict(
+                            id="o",
+                            kind="FILTER",
+                            polarity="REQUIRED",
+                            source_span="Category = 'A'",
+                        )
+                    ]
+                return result
             if "core_definitions" in result:
                 c = result["core_definitions"].pop()
                 c["rule"].update(
@@ -241,6 +252,115 @@ def test_novel_layout_from_frozen_source_to_native_proposal(warehouse, sources):
         materialize(db, live, settings=settings, user_id=user)
         assert live.proposal_id and live.phase == "merged", live.blocker
         assert row.rules[0]["destination"] == "metric"
+
+
+def test_sycophantic_pass_cannot_drop_mandatory_exception(warehouse, sources):
+    from semantica_agent.modules.distillation.evidence_ledger import discover
+
+    client, _, factory, _ = warehouse
+    engine = client.app.state.engine
+    settings = client.app.state.settings
+    fake = client.app.state.zone_a_migration_client
+    generate = fake.generate_structured_candidates
+
+    def candidates(**kwargs):
+        data = generate(**kwargs)
+        lines = [r["text"] for r in kwargs["lines"] if 2 <= r["line_no"] <= 9]
+        data["mentions"][0].update(end_line=9, summary_claim="\n".join(lines), unresolved_terms=[])
+        return data
+
+    fake.generate_structured_candidates = candidates
+    doc = (
+        f"每笔有效订单按业务范围汇总，测试单除外。来自 {TABLE}。\n"
+        "|字段|主键|分类|\n|---|---|---|\n|名称|EventID|Category|\n"
+        "固定 Category = 'A'，探索 Category = 'B'，示例 Category = 'C'。"
+    )
+    frozen, user, _ = setup_release(warehouse, document=doc, formula="SUM(Amount)")
+    settings.stage2_verification_protocol = "semantic_v2"
+    with factory.begin() as db:
+        config = db.get(PlatformModelConfig, "default")
+        config.secondary_verify_model = "second"
+        settings.platform_model_budgets["second"] = settings.platform_model_budgets[
+            config.default_verify_model
+        ]
+    run = discover(
+        engine, settings, user_id=user, task_id="sycophant", frozen=frozen, target="有效订单"
+    )
+
+    class Sycophant(Gateway):
+        def complete(self, **kwargs):
+            result = super().complete(**kwargs)
+            if "inventories" in result:
+                for inv in result["inventories"]:
+                    inv["obligations"] = [
+                        dict(
+                            id="o",
+                            kind="EXCEPTION",
+                            polarity="EXCLUDED",
+                            source_span="测试单除外",
+                        )
+                    ]
+                return result
+            if "core_definitions" in result:
+                c = result["core_definitions"].pop()
+                c["rule"].update(
+                    statement_type="formula",
+                    assertion="按有效订单金额汇总",
+                    formula="SUM(Amount)",
+                    exceptions=["历史单除外"],
+                    unit="元",
+                )
+                result["formulas_and_grains"].append(c)
+                result["physical_evidence"] = [physical_item()]
+            return result
+
+    done = semantic_pipeline.analyze(engine, settings, run.run_id, client=Sycophant())
+    assert done.phase == "blocked"
+    with factory.begin() as db:
+        row = db.scalar(select(Evidence).filter_by(run_id=done.run_id))
+        assert row.status == "PENDING" and "EXCEPTION_OMISSION" in row.reason
+
+
+def test_proven_conflict_sends_conditional_branches_and_qualified_formulas_to_quorum():
+    from semantica_agent.modules.distillation.evidence_identity import Rule
+    from semantica_agent.modules.distillation.semantic_reduce import _proven_conflict
+
+    base = dict(
+        target="有效订单",
+        business_domain="交易",
+        object="订单",
+        applicable_scope="全渠道",
+        effective_from=None,
+        effective_to=None,
+        statement_type="definition",
+        assertion="金额 > 100",
+        formula=None,
+        unit="元",
+        precision="2位小数",
+        grain="订单",
+        conditions=["VIP渠道"],
+        exceptions=[],
+    )
+    branch_a = Rule.model_validate(base)
+    branch_b = Rule.model_validate({**base, "assertion": "金额 <= 50", "conditions": ["普通渠道"]})
+    assert not _proven_conflict(branch_a, branch_b)
+
+    f_base = {
+        **base,
+        "statement_type": "formula",
+        "conditions": [],
+        "assertion": "SUM(t.amount)",
+        "formula": "SUM(t.amount)",
+    }
+    qualified = Rule.model_validate(f_base)
+    unqualified = Rule.model_validate(
+        {**f_base, "assertion": "SUM(amount)", "formula": "SUM(amount)"}
+    )
+    different = Rule.model_validate(
+        {**f_base, "assertion": "AVG(amount)", "formula": "AVG(amount)"}
+    )
+    assert not _proven_conflict(qualified, unqualified)
+    assert _proven_conflict(qualified, different)
 
 
 @pytest.mark.parametrize("invalid_repair", [False, True])

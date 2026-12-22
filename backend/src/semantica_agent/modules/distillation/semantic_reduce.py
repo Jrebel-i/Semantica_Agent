@@ -629,20 +629,33 @@ def reduce_rules(
 
 def _bounds(rule):
     result = set()
-    for text in (rule.assertion, *rule.conditions):
-        match = _COMPARE.fullmatch(re.sub(r"\s+", "", text))
-        if match and match[2][0] in "<>≥≤":
-            result.add((match[1], match[2], Decimal(match[3])))
+    match = _COMPARE.fullmatch(re.sub(r"\s+", "", rule.assertion))
+    if match and match[2][0] in "<>≥≤":
+        result.add((match[1], match[2], Decimal(match[3])))
     return result
 
 
+def _normalized_formula_ast(formula):
+    from sqlglot import exp, parse_one
+
+    def strip_qualifier(node):
+        if isinstance(node, exp.Column):
+            return exp.column(node.name.casefold())
+        return node
+
+    return parse_one(formula, read="doris").transform(strip_qualifier)
+
+
 def _proven_conflict(left, right):
-    if left.exceptions != right.exceptions:
+    if (
+        left.conditions != right.conditions
+        or left.exceptions != right.exceptions
+        or left.effective_from != right.effective_from
+        or left.effective_to != right.effective_to
+    ):
         return False
     if _disjoint(_bounds(left) | _bounds(right)):
         return True
-    if left.conditions != right.conditions:
-        return False
     aliases = {"usd": "美元", "cny": "元", "kg": "千克", "百分比": "%"}
     units = {u.strip().casefold() for u in (left.unit, right.unit)}
     units = {aliases.get(u, u) for u in units}
@@ -664,9 +677,7 @@ def _proven_conflict(left, right):
         return True
     formulas = [verified_aggregate_expression(r) for r in (left, right)]
     if all(formulas):
-        from sqlglot import parse_one
-
-        return parse_one(formulas[0], read="doris") != parse_one(formulas[1], read="doris")
+        return _normalized_formula_ast(formulas[0]) != _normalized_formula_ast(formulas[1])
     return False
 
 

@@ -298,9 +298,15 @@ def test_nonempty_grain_candidates_still_require_exact_grain():
     mismatched = prove_sql_variant(
         evidence(grain_columns=["biz_date"]), catalog(grains=[["order_id"]])
     )
+    mixed = prove_sql_variant(
+        evidence(grain_columns=["biz_date", "missing_key"]),
+        catalog(columns=["net_profit_amt", "order_id", "biz_date"], grains=[["order_id"]]),
+    )
 
     assert "GRAIN_UNPROVEN" in codes(absent)
     assert "GRAIN_MISMATCH" in codes(mismatched)
+    assert "GRAIN_MISMATCH" in codes(mixed)
+    assert mixed.outcome.value == "unsafe_or_ambiguous"
 
 
 def test_multiple_distinct_source_tables_are_p0_blocked():

@@ -643,11 +643,12 @@ class NativePlan:
         if r.unit != "不适用":
             entry["unit"] = r.unit
         public = [r.target, entry["scope"], r.unit, entry["pending_reason"]]
-        if structured_evidence(claim) is not None:
-            public.append(r.assertion)
+        is_structured = structured_evidence(claim) is not None
         try:
             PendingMetric.model_validate(entry)
-            if validate_public_content(public):
+            if validate_public_content(public) or validate_public_content(
+                [entry["business_formula"]], allow_business_equation=not is_structured
+            ):
                 raise ValueError("物理字段或执行条件未核实，须补充合法业务公式或核实绑定")
         except ValidationError:
             raise ValueError("物理字段或执行条件未核实，须补充合法业务公式或核实绑定") from None

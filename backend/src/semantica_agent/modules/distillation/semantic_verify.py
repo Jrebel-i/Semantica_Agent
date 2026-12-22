@@ -238,10 +238,12 @@ def plan(target, sources, models):
         estimate = 200 + sum(
             850 * max(1, len(s["mentions"])) + 2 * len(encoded(s["text"])) for s in group
         )
-        if (
-            estimate > min(primary.window.response_byte_limit, primary.window.output_reserve)
-            or len(group) > 128
-        ):
+        cap = (
+            min(primary.window.response_byte_limit, max(16_000, primary.window.output_reserve))
+            if primary.window.configured_synthesis
+            else min(primary.window.response_byte_limit, primary.window.output_reserve)
+        )
+        if estimate > cap or len(group) > 128:
             raise BudgetError("提取输出预留不足")
         for verifier in verifiers:
             _verifier_request(verifier, target, [group[-1]], None, [])
@@ -261,11 +263,14 @@ def _verifier_request(model, target, sources, candidate, inventory):
         payload.update(
             primary_candidate=candidate, own_inventory=[r.model_dump() for r in inventory]
         )
-    estimate = (
-        40
-        + sum(len(s["id"]) + 128 for s in sources)
-        + sum(100 * len(r.obligations) for r in inventory)
-    )
+    if blind:
+        estimate = 40 + sum(len(s["id"]) + 160 + len(encoded(s["text"])) for s in sources)
+    else:
+        estimate = (
+            40
+            + sum(len(s["id"]) + 140 for s in sources)
+            + sum(110 * len(r.obligations) for r in inventory)
+        )
     if estimate > min(model.window.audit_output_reserve, model.window.audit_response_byte_limit):
         raise BudgetError("核验输出预留不足")
     return request(
@@ -349,30 +354,163 @@ def _parallel(journal, sources, candidate=None, inventories=None, repair_round=0
     return results
 
 
+_OBLIGATION_FILLER = re.compile(
+    r"(?:除外|排除|剔除|不计入|不包含|不包括|不含|不得|不能|不可|不应|非|无|未|禁止|必须|须|仅限|仅|只|默认|固定|且|和|与|或|的|了)"
+)
+_ISO_DATE = re.compile(r"\d{4}-\d\d-\d\d")
+_ASCII_TOKEN = re.compile(r"[a-z0-9_]{2,}", re.I | re.ASCII)
+_CJK_RUN = re.compile(r"[\u4e00-\u9fff]+")
+
+
+def _obligation_tokens(text):
+    cleaned = _OBLIGATION_FILLER.sub(" ", text)
+    tokens = {t.casefold() for t in _ASCII_TOKEN.findall(cleaned)}
+    for run in _CJK_RUN.findall(cleaned):
+        if len(run) == 1:
+            tokens.add(run)
+        else:
+            tokens.update(run[i : i + 2] for i in range(len(run) - 1))
+    return tokens
+
+
+def _matches_obligation_text(span, value_or_op, texts):
+    joined = "\n".join(t for t in texts if t)
+    if not joined:
+        return False
+    if value_or_op and value_or_op.strip() not in joined:
+        return False
+    tokens = _obligation_tokens(span)
+    if not tokens:
+        return True
+    lowered = joined.casefold()
+    return any(tok in lowered for tok in tokens)
+
+
+def _obligation_traceable(obligation, covered_claims, physical_by_claim):
+    span = obligation.source_span.strip()
+    required_spans = [
+        f.source_span.strip()
+        for c in covered_claims
+        if c.id in physical_by_claim
+        for f in physical_by_claim[c.id].filters
+        if f.kind == "REQUIRED"
+    ]
+    span_grounded = any(span in fs or fs in span for fs in required_spans if fs)
+    if obligation.kind in ("EXCEPTION", "NEGATION") or obligation.polarity == "EXCLUDED":
+        if span_grounded:
+            return True
+        candidates = [
+            c
+            for c in covered_claims
+            if c.rule.statement_type in ("exception", "boundary", "filter")
+            or (isinstance(c.rule, Rule) and bool(c.rule.exceptions))
+        ]
+        texts = [
+            t
+            for c in candidates
+            for t in (
+                (*(c.rule.exceptions if isinstance(c.rule, Rule) else ()),)
+                + (
+                    (c.rule.assertion,)
+                    if c.rule.statement_type in ("exception", "boundary", "filter")
+                    else ()
+                )
+            )
+        ]
+        return bool(candidates) and _matches_obligation_text(
+            span, obligation.value_or_operator, texts
+        )
+    if obligation.kind in ("CONDITION", "FILTER") and obligation.polarity == "REQUIRED":
+        if span_grounded:
+            return True
+        candidates = [
+            c
+            for c in covered_claims
+            if c.rule.statement_type in ("filter", "enum", "boundary", "exception")
+            or (isinstance(c.rule, Rule) and bool(c.rule.conditions))
+        ]
+        texts = [
+            t
+            for c in candidates
+            for t in (
+                (*(c.rule.conditions if isinstance(c.rule, Rule) else ()),)
+                + (
+                    (c.rule.assertion,)
+                    if c.rule.statement_type in ("filter", "enum", "boundary", "exception")
+                    else ()
+                )
+            )
+        ]
+        return bool(candidates) and _matches_obligation_text(
+            span, obligation.value_or_operator, texts
+        )
+    if obligation.kind == "PERIOD":
+        dates = set(_ISO_DATE.findall(span))
+        for c in covered_claims:
+            if isinstance(c.rule, Rule) and (c.rule.effective_from or c.rule.effective_to):
+                bound = {d for d in (c.rule.effective_from, c.rule.effective_to) if d}
+                if not dates or dates <= bound:
+                    return True
+            elif c.rule.statement_type == "boundary" and (
+                not dates or all(d in c.rule.assertion for d in dates)
+            ):
+                return True
+        return False
+    if obligation.kind == "FORMULA":
+        formulas = [c for c in covered_claims if c.rule.statement_type == "formula"]
+        texts = [c.rule.formula or c.rule.assertion for c in formulas]
+        return bool(formulas) and (
+            not obligation.value_or_operator
+            or any(obligation.value_or_operator.strip() in t for t in texts)
+        )
+    return True
+
+
 def _audit(journal, sources, batch, inventories, repair_round):
     votes = _parallel(journal, sources, batch, inventories, repair_round)
     claims = batch.grouped()
+    physical_by_claim = {item.candidate_id: item for item in batch.physical_evidence}
     defects = defaultdict(list)
     for role, rows in votes.items():
         obligations = {
             r.source_id: {o.id: o for o in r.obligations} for r in inventories.get(role, [])
         }
         for row in rows:
+            claim_map = {c.id: c for c in claims[row.source_id]}
             substantive = {
                 c.id
                 for c in claims[row.source_id]
                 if c.rule.statement_type not in ("skip", "reference")
             }
             for disposition in row.dispositions:
-                if disposition.disposition != "COVERED" or substantive.intersection(
-                    disposition.claim_ids
-                ):
+                if disposition.disposition != "COVERED":
                     continue
                 obligation = obligations[row.source_id][disposition.obligation_id]
-                if obligation.kind not in ("REFERENCE", "FACT"):
+                if not substantive.intersection(disposition.claim_ids):
+                    if obligation.kind not in ("REFERENCE", "FACT"):
+                        defects[row.source_id].append(
+                            AuditDefect(
+                                code="MISSING_OBLIGATION",
+                                severity="SUBSTANTIVE",
+                                quote=obligation.source_span,
+                            )
+                        )
+                    continue
+                covered = [claim_map[cid] for cid in disposition.claim_ids if cid in claim_map]
+                if not _obligation_traceable(obligation, covered, physical_by_claim):
+                    code = (
+                        "EXCEPTION_OMISSION"
+                        if obligation.kind in ("EXCEPTION", "NEGATION")
+                        or obligation.polarity == "EXCLUDED"
+                        else "TEMPORAL_DRIFT"
+                        if obligation.kind == "PERIOD"
+                        else "FORMULA_OR_UNIT_DRIFT"
+                        if obligation.kind == "FORMULA"
+                        else "CONDITION_OMISSION"
+                    )
                     defects[row.source_id].append(
                         AuditDefect(
-                            code="MISSING_OBLIGATION",
+                            code=code,
                             severity="SUBSTANTIVE",
                             quote=obligation.source_span,
                         )

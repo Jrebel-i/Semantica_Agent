@@ -609,18 +609,26 @@ def prove_sql_variant(
                 )
             )
     else:
+        proven_grain = set()
         for grain_node in grain_nodes:
             blocker = _prove_column(table, grain_node, "grain")
             if blocker:
                 blockers.append(blocker)
             else:
                 physical = _normalize_identifier(grain_node.name)
+                proven_grain.add(physical)
                 rewritten_fields[physical] = _logical_name(physical, evidence.logical_field_map)
         grain_set = set(grain_physical)
-        if (
-            candidates
-            and not any(b.location == "grain" for b in blockers)
-            and grain_set not in candidates
+        has_missing_grain_col = any(
+            b.location == "grain" and b.code == "COLUMN_NOT_FOUND" for b in blockers
+        )
+        if candidates and (
+            (not has_missing_grain_col and grain_set not in candidates)
+            or (
+                has_missing_grain_col
+                and proven_grain
+                and not any(proven_grain <= candidate for candidate in candidates)
+            )
         ):
             blockers.append(
                 AdmissionBlocker(
