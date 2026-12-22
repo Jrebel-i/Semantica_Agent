@@ -225,6 +225,14 @@ class _Aggregate:
             self.value(argument)
         self.take(")")
 
+    def check_outer(self, root: exp.Expression) -> frozenset[str]:
+        self.value(root, outer=True)
+        if self.current is not None or not self.columns:
+            raise ValueError
+        if any(branch.find(exp.Column) is None for branch in root.find_all(*_ROOTS)):
+            raise ValueError
+        return frozenset(self.columns)
+
     def check(self, root):
         self.aggregate(root)
         if self.current is not None or not self.columns:
@@ -266,11 +274,23 @@ def dataset_operands(expression, root):
     return frozenset(checker.columns)
 
 
-def _aggregate_operands(expression: str, *, allow_nonzero_else: bool) -> frozenset[str]:
-    if len(expression) > 2000 or not _ASCII_AGGREGATE.match(expression.lstrip(" \t\r\n")):
+def _aggregate_operands(
+    expression: str, *, allow_nonzero_else: bool, allow_outer: bool = False
+) -> frozenset[str]:
+    probe = _ASCII_AGGREGATE.search if allow_outer else _ASCII_AGGREGATE.match
+    if len(expression) > 2000 or not probe(expression.lstrip(" \t\r\n")):
         return frozenset()
     if any(not ch.isascii() and ch.isspace() for ch in expression) or _has_invisible_format(
         expression
+    ):
+        return frozenset()
+    if (
+        allow_outer
+        and not expression.isascii()
+        and any(
+            not token.isascii() and not token.startswith("'")
+            for token in _TOKEN.findall(expression)
+        )
     ):
         return frozenset()
     tokens = expression_tokens(expression)
@@ -291,7 +311,8 @@ def _aggregate_operands(expression: str, *, allow_nonzero_else: bool) -> frozens
                 if len(shape) >= _MAX_NODES or node.depth > _MAX_DEPTH:
                     return frozenset()
                 shape.append((type(node), node.arg_key))
-            columns = _Aggregate(tokens, allow_nonzero_else=allow_nonzero_else).check(root)
+            checker = _Aggregate(tokens, allow_nonzero_else=allow_nonzero_else)
+            columns = checker.check_outer(root) if allow_outer else checker.check(root)
             if previous is not None and previous != (shape, columns):
                 return frozenset()
             previous = shape, columns
@@ -307,7 +328,7 @@ def aggregate_operands(expression: str) -> frozenset[str]:
 
 def verbatim_aggregate_operands(expression: str) -> frozenset[str]:
     """Return column identities for bounded Stage 2 aggregate evidence."""
-    return _aggregate_operands(expression, allow_nonzero_else=True)
+    return _aggregate_operands(expression, allow_nonzero_else=True, allow_outer=True)
 
 
 def valid_verbatim_aggregate(expression: str) -> bool:

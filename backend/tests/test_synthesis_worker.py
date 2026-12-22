@@ -158,6 +158,60 @@ def test_live_errors_are_atomic_safe_and_resumable(queue, monkeypatch, error):
         )
 
 
+@pytest.mark.parametrize(
+    "status,code,expected",
+    [
+        *(
+            (422, code, code)
+            for code in (
+                "SEMANTIC_SCHEMA_VIOLATION",
+                "SEMANTIC_INVALID_YAML",
+                "SEMANTIC_INVALID_MARKDOWN",
+                "SEMANTIC_INVALID_PATH",
+                "SEMANTIC_INVALID_OPERATION",
+                "SEMANTIC_DUPLICATE_KEY",
+                "SEMANTIC_MULTI_DOC_NOT_ALLOWED",
+                "TOPIC_REBIND_REQUIRED",
+                "SYNTHESIS_UNRESOLVED",
+            )
+        ),
+        (401, "private", "SYNTHESIS_UNAVAILABLE"),
+        (403, "private", "SYNTHESIS_UNAVAILABLE"),
+        (409, "A_EVIDENCE_STALE", "SYNTHESIS_UNAVAILABLE"),
+        (409, "FROZEN_SOURCE_UNAVAILABLE", "SYNTHESIS_UNAVAILABLE"),
+        (422, "SEMANTIC_private", "SYNTHESIS_VALIDATION_FAILED"),
+        (500, "private", "SYNTHESIS_FAILED"),
+    ],
+)
+def test_worker_validation_failure_is_safe_and_atomic(queue, monkeypatch, status, code, expected):
+    engine, settings, factory = queue
+    rid, jid = enqueue(queue)
+
+    def fail(*args, job):
+        with factory.begin() as db:
+            run = db.get(ledger.Run, rid)
+            worker.guard(db, job, run)
+            run.proposal_id = "private-partial"
+            db.flush()
+            raise AppError(
+                status_code=status,
+                code=code,
+                message="private-source",
+                data={"issues": ["private-key"]},
+            )
+
+    monkeypatch.setattr(semantic_pipeline, "analyze", fail)
+    assert jobs.run_claimed_job(engine, jid, settings=settings) == "failed"
+    with factory() as db:
+        run = db.get(ledger.Run, rid)
+        row = db.get(BackgroundJob, jid)
+        assert row.error_code == expected
+        assert row.error_message == run.blocker and run.blocker
+        assert row.state == "failed" and row.lease_token is row.lease_until is None
+        assert run.phase == "blocked" and run.version == 2 and not run.proposal_id
+        assert "private" not in repr((vars(row), vars(run)))
+
+
 def test_lease_exhaustion_unblocks_run_and_preserves_checkpoint(queue):
     engine, settings, factory = queue
     rid, jid = enqueue(queue, max_attempts=1)
@@ -208,7 +262,7 @@ def test_worker_checks_live_run_between_gateway_calls(kb, monkeypatch, mode):
             return result
 
     client = Gateway()
-    monkeypatch.setattr(investigation, "HttpInvestigator", lambda _: client)
+    monkeypatch.setattr(investigation, "HttpInvestigator", lambda _, *, wire_limit: client)
 
     def deliver():
         return jobs.run_claimed_job(engine, queued.job_id, settings=settings)
@@ -316,7 +370,7 @@ def test_waiting_for_pause_saves_verified_batch_then_resumes_without_rebilling(k
             return result
 
     client = Gateway()
-    monkeypatch.setattr(investigation, "HttpInvestigator", lambda _: client)
+    monkeypatch.setattr(investigation, "HttpInvestigator", lambda _, *, wire_limit: client)
     outcome = jobs.run_claimed_job(engine, queued.job_id, settings=settings)
     assert details == [("pausing", ["cancel"])]
     assert receipts[0] == receipts[1] and receipts[0].phase == "pausing"

@@ -76,6 +76,8 @@ def _pending(engine, settings, run, user_id, pending):
                 source["section_title"] = mention["_section_title"]
             if mention.get("_next_line") is not None:
                 source["next_line"] = mention["_next_line"]
+            if mention.get("_variant_title"):
+                source["variant_title"] = mention["_variant_title"]
             if mention.get("_source_titles"):
                 source["source_titles"] = mention["_source_titles"]
             if mention.get("triage_category") == "SKIP_DISTILL" and not mention.get(
@@ -150,7 +152,7 @@ def _save(engine, settings, run, calls, rules, issues, blocker, job):
         # Publication and task controls also acquire the project before the run.
         from .synthesis_locks import lock_run
 
-        live = lock_run(db, run.run_id, completing=True)
+        live = lock_run(db, run.run_id, completing=True, completing_rules=rules)
         if not live or live.version != run.version or live.phase != run.phase:
             raise ledger.invalid()
         user_id = records.authorize(db, live, settings, job)

@@ -194,6 +194,77 @@ def test_rule_identity_requires_verified_context_and_preserves_expression_detail
             Rule(**(RULE | change))
 
 
+@pytest.mark.parametrize(
+    "surface",
+    [
+        "SUM(ax)",
+        "`SUM(ax)`",
+        "净额 = SUM(ax)",
+        "`净额 = SUM(ax)`",
+        *[
+            f"| {key} | {value} |"
+            for key in ("汇总方式", "聚合方式")
+            for value in ("SUM(ax)", "`SUM(ax)`")
+        ],
+    ],
+)
+def test_formula_wrappers_are_nonconflicting_but_distinct(surface):
+    left = Rule(
+        **dict(
+            RULE, formula="净额 = SUM(ax)", assertion="净额 = SUM(ax)", conditions=[], exceptions=[]
+        )
+    )
+    right = left.model_copy(update=dict(formula="SUM(ax)", assertion=surface))
+    assert not conflicts(left, right) and not conflicts(right, left)
+    assert semantic_fingerprint(left) != semantic_fingerprint(right)
+    for change in [
+        dict(unit="分"),
+        dict(grain="甲"),
+        dict(precision="1"),
+        dict(effective_from=None),
+        dict(exceptions=["不含乙"]),
+        dict(formula="SUM(bx)"),
+        *[
+            dict(assertion=s)
+            for s in [
+                "其他 = SUM(ax)",
+                "SUM(ax)，仅限甲",
+                "| 汇总方式 | SUM(ax) | 甲 |",
+                "| 描述 | SUM(ax) |",
+                "sum(ax)",
+                "SUM(ax)+1",
+                "净额 = `SUM(ax)`",
+            ]
+        ],
+    ]:
+        assert conflicts(left, right.model_copy(update=change))
+
+
+def test_formula_comparison_skips_distinct_rhs_and_reuses_validation(monkeypatch):
+    from semantica_agent.modules.distillation import evidence_identity as identity
+
+    calls = []
+    validate = identity.valid_verbatim_aggregate
+
+    def counted(expression):
+        calls.append(expression)
+        return validate(expression)
+
+    monkeypatch.setattr(identity, "valid_verbatim_aggregate", counted)
+
+    def formula(text):
+        return Rule(**dict(RULE, formula=text, assertion=text, conditions=[], exceptions=[]))
+
+    left = formula("净额 = SUM(unique_amount)")
+    for i in range(10):
+        assert conflicts(left, formula(f"SUM(other_{i})"))
+    assert calls == []
+    right = formula("SUM(unique_amount)")
+    for _ in range(10):
+        assert not conflicts(left, right)
+    assert len(calls) <= 2
+
+
 def test_only_incompatible_assertions_sharing_a_window_and_subject_conflict():
     left = Rule(**RULE)
     for change in (
@@ -224,6 +295,29 @@ def test_only_incompatible_assertions_sharing_a_window_and_subject_conflict():
 
 
 SKIP = dict(triage_category="SKIP_DISTILL", mention_role="note", statement_type="skip")
+
+
+def test_overview_restricted_scope_requires_unique_title_corroboration():
+    title = "特殊样本"
+    text = f"# 指标：{title}"
+    mention = dict(SKIP, normalized_term=title, applicable_scope=title, summary_claim=text)
+    for titles in ([], [title], [title, "其他样本"]):
+        result, _ = classify(
+            mention, text, source_kind="OVERVIEW_BOILERPLATE", source_titles=titles
+        )
+        assert (result == "EXCLUDED") == (titles == [title])
+    for change in (
+        dict(conditions=["仅甲"]),
+        dict(exceptions=["不含乙"]),
+        dict(effective_from="2025-01-01"),
+        dict(unresolved_terms=["甲"]),
+    ):
+        assert (
+            classify(
+                mention | change, text, source_kind="OVERVIEW_BOILERPLATE", source_titles=[title]
+            )[0]
+            == "PENDING"
+        )
 
 
 def test_overview_h1_excluded_from_required_evidence(monkeypatch):
@@ -342,6 +436,43 @@ def test_classify_excludes_verified_field_source_overview_and_untruncated_previe
         )[0]
         == "PENDING"
     )
+    for text in (
+        "# 口径变体：样本额(暂)",
+        "- variant_id: `001`",
+        "- 业务指标名: `样本额(暂)`",
+        "- 指标组: `样本额(暂)`",
+    ):
+        assert (
+            classify(
+                skip_base | {"summary_claim": text, "applicable_scope": "样本额(暂)"},
+                text,
+                source_kind="VARIANT_BOILERPLATE",
+                variant_title="样本额(暂)",
+                source_titles=["样本额(暂)"],
+            )[0]
+            == "EXCLUDED"
+        )
+    assert (
+        classify(
+            skip_base | {"summary_claim": "- variant_id: `001`", "applicable_scope": "样本额(暂)"},
+            "- variant_id: `001`",
+            source_kind="VARIANT_BOILERPLATE",
+            variant_title=None,
+            source_titles=["样本额(暂)"],
+        )[0]
+        == "PENDING"
+    )
+    assert (
+        classify(
+            skip_base
+            | {"summary_claim": "- 业务指标名: `样本额(暂)`", "applicable_scope": "样本额(暂)"},
+            "- 业务指标名: `样本额(暂)`",
+            source_kind="VARIANT_BOILERPLATE",
+            variant_title="另一指标",
+            source_titles=["样本额(暂)"],
+        )[0]
+        == "PENDING"
+    )
     prop_row = "| 物理字段 | `col_a` |"
     assert (
         classify(
@@ -375,14 +506,15 @@ def test_classify_excludes_verified_field_source_overview_and_untruncated_previe
         )[0]
         == "EXCLUDED"
     )
-    assert (
-        classify(
-            skip_base | {"summary_claim": "# 指标：仅限国内"},
-            "# 指标：仅限国内",
-            source_kind="OVERVIEW_BOILERPLATE",
-        )[0]
-        == "PENDING"
-    )
+    for bad in ("# 指标：仅限国内", "# 指标：有效到", "# 指标：有效结束"):
+        assert (
+            classify(
+                skip_base | {"summary_claim": bad},
+                bad,
+                source_kind="OVERVIEW_BOILERPLATE",
+            )[0]
+            == "PENDING"
+        )
     assert (
         classify(
             skip_base | {"summary_claim": overview_text, "effective_from": "2026-01-01"},

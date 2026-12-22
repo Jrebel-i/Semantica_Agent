@@ -2417,6 +2417,268 @@ def test_truncated_navigation_requires_valid_locations(location):
     assert notices.collect(lines, [fact], []) == []
 
 
+def _wave5_plan_args(rows, title="样本", digest="sha5", window=65536, limit=None):
+    from types import SimpleNamespace
+
+    from semantica_agent.request_budget import ModelBudget
+
+    budget = ModelBudget(window=window, output=1024, margin=512)
+    settings = SimpleNamespace(
+        platform_model_budgets=dict.fromkeys(("g", "v"), budget),
+        zone_a_model_budgets={},
+        zone_a_navigation_context=True,
+        zone_a_max_batch_bytes=limit,
+        zone_a_disable_thinking_models=(),
+    )
+    lines = [dict(line_no=n, section_id="s1", text=text) for n, text in enumerate(rows, 1)]
+    return (
+        settings,
+        ("g", "v"),
+        {},
+        lines,
+        [dict(title=title, start_line=1, level=1)],
+        "v1",
+        digest,
+        "http://local",
+    )
+
+
+@pytest.mark.parametrize(
+    "args,digests",
+    [
+        (
+            (
+                [
+                    "# 口径变体：样本额(暂)",
+                    "- variant_id: `001`",
+                    "| 条件 | 类型 |",
+                    "|---|---|",
+                    "| x IN (1,2,3,4) | 业务筛选(不固定) |",
+                ],
+            ),
+            (
+                "b98099985af29553ae7969e3a6d1271f4da74ecf3ff7d737532cb45212a93476",
+                "e137cb0c12fbfb549fb0c7ee0412ce43421dedcee13f4f08dbd9e7a850581a69",
+                "c95bf366ce9d06f744ee2d8965ca6600c359e045a608a590de48c2bb2ee256ea",
+            ),
+        ),
+        (
+            (["先汇总再相除"], "口径", "sha1"),
+            (
+                "315a7c2ad49e38fa446a914113e6cf3ac0601c48e70f950048cb1b7c5e931b8d",
+                "db5e3d2a999cd4e9498a55b9e1d19d1a043962fb3689f9055dfbf21fb979f6a8",
+                "672d46ad9a0e10a5c27b8fbb9d9a4de91603d874908230e238c00b6de0f4132f",
+            ),
+        ),
+    ],
+)
+def test_wave5_frozen_profiles(args, digests):
+    from semantica_agent.modules.documents import batches
+
+    params = _wave5_plan_args(*args)
+    assert batches.migration_plan(*params, None, False)[1][2] == digests[-1]
+    for policy, digest in zip(("wave3", "wave4", "wave5"), digests, strict=True):
+        models, (source, pieces, actual), _ = batches.migration_plan(*params, digest, False)
+        assert actual == digest and models[0].policy == policy and len(pieces) == 1
+        assert batches.migration_plan(*params, digest, True)[1] == (source, pieces, digest)
+        for model, phase in zip(models, ("generate", "verify"), strict=True):
+            request = batches.serialize_request(
+                phase, model.name, model.budget, **pieces[0].payload(source)
+            )
+            model.budget.check(request)
+            assert b"_wave" not in request
+
+
+@pytest.mark.parametrize("window", [8000, 16384, 65536])
+def test_wave5_piece_local_guidance_and_identity(window):
+    import json
+    from dataclasses import replace
+
+    from semantica_agent.modules.documents import batches
+
+    args = _wave5_plan_args(
+        [
+            "| 项目 | 口径 |",
+            "|---|---|",
+            "| 数据表 | grp_x.tbl_sample |",
+            "普通说明",
+            "| 错误做法 | 正确做法 |",
+            "|---|---|",
+            "| 取平均 | 先汇总金额，再计算占比 |",
+        ],
+        window=window,
+        limit=124,
+    )
+    models, (source, pieces, digest), _ = batches.migration_plan(*args, None, False)
+    assert len(pieces) > 1
+    assert batches.migration_plan(*args, digest, False)[1][2] == digest
+    for piece in pieces:
+        numbers = {r["line_no"] for r in piece.lines}
+        assert piece.anchor()["start_offset"] is None
+        for model, phase in zip(models, ("generate", "verify"), strict=True):
+            payload = piece.payload(source)
+            if phase == "verify":
+                payload["generated_payload"] = batches.EMPTY
+            request = batches.serialize_request(phase, model.name, model.budget, **payload)
+            model.budget.check(request)
+            prompt = json.loads(request)["messages"][0]["content"]
+            assert ("物理来源行=[3]" in prompt) == (3 in numbers)
+            assert ("反模式/错正对照表行=[7]" in prompt) == (7 in numbers)
+    changed = [replace(p, guidance="") for p in pieces]
+    assert batches.plan_digest(source, *args[5:], models, changed) != digest
+
+
+@pytest.mark.parametrize("policy", ["wave3", "wave4", "wave5"])
+def test_wave5_renewal_keeps_matched_generate_bytes(policy):
+    from semantica_agent.modules.documents import batches
+
+    args = _wave5_plan_args(["先汇总再相除"])
+    models, (source, pieces, _), _ = batches._migration_plan(
+        *args, None, False, guidance_policy=policy
+    )
+    original = dict(source, anchor_rule=batches.COMPACT_RULE)
+    digest = batches.plan_digest(original, *args[5:], models, pieces)
+    renewed, (updated, windows, revised), _ = batches.migration_plan(*args, digest, True)
+    assert renewed[0].policy == policy and windows == pieces and revised != digest
+    assert updated["anchor_rule"] == batches.VERIFY_RULE
+    for phase in ("generate", "verify"):
+        before = batches.serialize_request(
+            phase, "g", models[0].budget, **pieces[0].payload(original)
+        )
+        after = batches.serialize_request(
+            phase, "g", renewed[0].budget, **windows[0].payload(updated)
+        )
+        assert (before == after) == (phase == "generate")
+    with pytest.raises(batches.DualModelCallError) as changed:
+        batches.migration_plan(*args[:-1], "http://other", digest, True)
+    assert changed.value.code == "BATCH_PLAN_CHANGED"
+
+
+def test_wave5_replays_notice_data_without_link_changes():
+    from semantica_agent.modules.documents import batches, notices
+
+    args = _wave5_plan_args(
+        [
+            "---",
+            "status: draft",
+            "---",
+            "先汇总再相除",
+            "| 项目 | 口径 |",
+            "|---|---|",
+            "| 物理字段 | `col_a` |",
+        ]
+    )
+    facts = [
+        dict(line=7, reason="column_exists", proof=1, column="col_a", table="grp_x.tbl_sample")
+    ]
+    old = notices.collect(args[3], facts, [], policy="wave4")
+    live = notices.collect(args[3], facts, [])
+    args[2].update(reference_checks=facts, review_notices=live, _wave4_notices=old)
+    assert old != live
+    for digest in (
+        "f6a140402d7d2d92c22f60512e0354b714cdc5e895ff74a7d5a33e60d9d907b9",
+        "dba027eec3988994f14dae81e091c571aafa91f8b5be94e7384d760044e5f977",
+    ):
+        _, (source, _, actual), _ = batches.migration_plan(*args, digest, False)
+        assert (
+            actual == digest and source["review_notices"] == old and "_wave4_notices" not in source
+        )
+    for window in (16384, 65536):
+        budget = args[0].platform_model_budgets["g"].model_copy(update={"window": window})
+        args[0].platform_model_budgets = dict.fromkeys(("g", "v"), budget)
+        _, (source, pieces, _), _ = batches.migration_plan(*args, None, False)
+        assert source["review_notices"] == live and all(
+            p.anchor()["start_offset"] is None for p in pieces
+        )
+
+
+@pytest.mark.parametrize("prefix", ["不", "不能", "不得", "禁止"])
+def test_wave5_piece_guidance_routes_average_prohibitions(prefix):
+    from semantica_agent.modules.documents import review
+
+    lines = _indexed_lines(f"{prefix}直接平均各订单占比\n先计算后展示\n直接平均订单级占比")
+    hints = review.render_template_guidance(
+        review.build_template_index(lines), whole_line_numbers={1, 2, 3}
+    )
+    assert "计算禁令或免除行=[1]" in hints
+    assert "计算口径行=[2]" in hints
+
+
+def test_wave5_notice_reconciliation_preserves_receipts_and_findings():
+    from semantica_agent.modules.documents import batches, notices
+
+    lines = _indexed_lines("---\nstatus: draft\n---")
+    piece = batches.Piece(lines, [])
+    notes = notices.collect(lines, [], [])
+    assert notes != notices.collect(lines, [], [], policy="wave4")
+    pending = dict(reason=notes[0]["message"], start_line=2, end_line=2)
+    gen = dict(batches.EMPTY, pending_verification_items=[pending])
+    verify = dict(
+        status="ok", verified_mentions=[], verification_diffs=[], pending_verification_items=[]
+    )
+
+    def combine(item=pending, status="ok"):
+        return batches.combine(
+            [(piece, dict(gen, pending_verification_items=[item]), dict(verify, status=status))],
+            review_notices=notes,
+        )
+
+    assert combine()[1]["verification_diffs"] == [] and not combine()[2]
+    assert gen["pending_verification_items"] == [pending]
+    _, warning, batches_with_warnings = combine(status="warning")
+    assert batches_with_warnings == {1} and warning["status"] == "warning"
+    assert [d["code"] for d in warning["verification_diffs"]] == ["BATCH_WARNING"]
+    assert not combine(pending | dict(section_id="s"))[2]
+    for change in (
+        dict(section_id="other"),
+        dict(end_line=3),
+        dict(code="MODEL_REVIEW"),
+        dict(reason=pending["reason"] + "缺少映射"),
+        dict(detail="另有问题"),
+    ):
+        assert combine(pending | change)[2]
+
+
+@pytest.mark.parametrize("policy", ["wave5", "current"])
+@pytest.mark.parametrize("foreign", [True, False])
+def test_wave5_notice_location_survives_final_audit(policy, foreign):
+    from semantica_agent.modules.documents import batches, notices
+    from semantica_agent.modules.documents.migrator import audit_dual_model_outputs
+
+    left = window(1, ["样本甲"], "样本甲", "样本甲")
+    right = window(2, ["样本乙"], "样本乙", "样本乙")
+    note = dict(code="SCHEMA", start_line=1, end_line=1, message="格式提示")
+    left[2]["verification_diffs"] = [dict(note, section_id="s")]
+    target = right if foreign else left
+    diff = dict(note, section_id="s" if foreign else "other")
+    target[2]["verification_diffs"].append(diff)
+    target[2]["status"] = "warning"
+    gen, verified, warnings = batches.combine([left, right], review_notices=[note], policy=policy)
+    assert warnings == ({2} if foreign else {1})
+    lines = left[0].lines + right[0].lines
+    notices.guard(verified, [note], lines=lines)
+    result = audit_dual_model_outputs(
+        project_id="p",
+        project_type="warehouse",
+        doc_id="d",
+        version_id="v",
+        content_sha256="a" * 64,
+        parser_version="v2",
+        normalized_text="样本甲\n样本乙",
+        lines=lines,
+        sections=[dict(section_id="s")],
+        parser_warnings=[],
+        generated_payload=gen,
+        verification_payload=verified,
+        review_notices=[note],
+        policy=policy,
+    )
+    assert result["final_status"] == "verify_warning"
+    assert verified["status"] == "warning"
+    assert result["verification_diffs"][0] == diff
+    assert [d["code"] for d in result["verification_diffs"]] == ["SCHEMA", "BATCH_WARNING"]
+
+
 def test_wave3_frozen_plan_replays_bit_exact_through_migration_plan():
     from types import SimpleNamespace
 
@@ -2602,19 +2864,20 @@ def test_wave3_frozen_plan_replays_bit_exact_through_migration_plan():
         if sha == "sha3":
             assert not live_src.get("linked_excerpts")
             assert replayed_src.get("linked_excerpts") == excerpt
-        mismatch = batches.migration_plan(
-            settings,
-            ("g", "v"),
-            src,
-            lines,
-            sections,
-            "v1",
-            sha,
-            "http://local",
-            "0" * 64,
-            False,
-        )[1][2]
-        assert mismatch == live
+        with pytest.raises(batches.DualModelCallError) as changed:
+            batches.migration_plan(
+                settings,
+                ("g", "v"),
+                src,
+                lines,
+                sections,
+                "v1",
+                sha,
+                "http://local",
+                "0" * 64,
+                False,
+            )
+        assert changed.value.code == "BATCH_PLAN_CHANGED"
 
 
 def test_excerpts_reuse_prefetched_bodies_without_extra_queries():

@@ -6,15 +6,21 @@ import re
 import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import TYPE_CHECKING, Literal
 
 import sqlglot
 from sqlglot import exp
 
-from semantica_agent.modules.semantics.extensions import rule_has_expression
+from semantica_agent.modules.documents.statements import (
+    _EXPLORATORY_FILTER_HEADERS,
+    _normalize_exploratory_cell,
+    exploratory_filter_table_row,
+)
 from semantica_agent.modules.semantics.native import Invalid, check_scalars
 from semantica_agent.modules.semantics.topics import parse_topic
 
+from .evidence_identity import Rule, equivalent_formula_surfaces, verified_aggregate_expression
 from .feedback import digest
 from .formula_syntax import looks_like_aggregate, split_top_level_assignment
 from .sql_variant_admission import SqlVariantEvidence
@@ -24,15 +30,134 @@ if TYPE_CHECKING:
     from .native_plan import Claim
 
 _IDENTIFIER = r"[A-Za-z_][A-Za-z0-9_]*"
-_BULLET = re.compile(r"^(?:[-*+] |\d+[.)] )\s*")
-_PLACEHOLDER = re.compile(r"<[^<>\s]+>|\bSTR_TO_TIME\b", re.I)
+_BULLET = re.compile(r"^(?:[-*+][ \t]+|\d+[.)][ \t]+)")
+_AGG_METHOD = r"(?:SUM|AVG|MIN|MAX|COUNT)"
+_ABBREVIATED_AGGREGATE = re.compile(rf"{_AGG_METHOD}\s*\(\s*(?:\.\.\.|…)\s*\)", re.I | re.ASCII)
+_SHORTHAND = re.compile(
+    rf"(?:- 类型[:：][ \t]*`({_AGG_METHOD})`\n)?- 聚合[:：][ \t]*`({_AGG_METHOD})\((?:\.\.\.|…)\)`",
+    re.ASCII | re.I,
+)
+_CONTEXT = (
+    "target",
+    "business_domain",
+    "object",
+    "applicable_scope",
+    "effective_from",
+    "effective_to",
+)
+_MEASUREMENTS = ("unit", "precision", "grain")
 _EXAMPLE_NOTE = re.compile(
-    r"^(?:(?:时间|日期)?(?:筛选|过滤|条件)?[（(])?(?:值)?仅(?:为)?示例[）)]?$"
-    r"|^[（(]?示例[）)]?$"
+    r"(?:值?仅为?示例|示例|(?:时间|日期)?(?:筛选|过滤|条件)?\((?:值?仅为?示例|示例)\))"
 )
 _EXPLORATORY_NOTE = re.compile(r"(?:业务筛选\(不固定\)|\(不固定\)|不固定)")
-_PREDICATES = {"条件", "过滤条件", "筛选条件", "谓词", "predicate", "filter", "where", "where条件"}
-_NOTES = {"说明", "备注", "描述", "note", "description"}
+_PREDICATES = {_normalize_exploratory_cell(key) for key, _ in _EXPLORATORY_FILTER_HEADERS} | {
+    "过滤条件",
+    "谓词",
+    "predicate",
+    "where",
+    "where条件",
+}
+_NOTES = {_normalize_exploratory_cell(value) for _, value in _EXPLORATORY_FILTER_HEADERS} | {
+    "备注",
+    "描述",
+}
+_DEFAULT_SCOPE_LABEL = re.compile(
+    r"(?:default\s+scope\s*(?:>=|≥)\s*\d{1,3}%(?:\s*fixed)?|"
+    r"(?:业务)?默认(?:范围|筛选)\s*[（(]?(?:>=|≥)\s*\d{1,3}%(?:固定)?[）)]?)",
+    re.I,
+)
+_CALENDAR_DATE = re.compile(r"(?<!\d)\d{4}([/-])(?:0?[1-9]|1[0-2])\1(?:0?[1-9]|[12]\d|3[01])(?!\d)")
+_QPART = (
+    r"(?:`[^`\r\n]{0,128}(?u:\w)[^`\r\n]{0,128}`"
+    r'|"[^"\r\n]{0,128}(?u:\w)[^"\r\n]{0,128}"'
+    r"|\[[^\]\r\n]{0,128}(?u:\w)[^\]\r\n]{0,128}\])"
+)
+_ANYPART = rf"(?:{_QPART}|{_IDENTIFIER})"
+_UNARY = r"(?:[+-~][ \t]*)*"
+_ARITH_LHS = rf"(?:\b{_IDENTIFIER}|{_QPART}|\d|\))"
+_ARITH_RHS = rf"(?:\d+|\.\d+|\b{_IDENTIFIER}|{_QPART}|\()"
+_QUALIFIED_SQL_REF = re.compile(
+    rf"{_ANYPART}[ \t]*\.[ \t]*{_ANYPART}"
+    rf'|{_IDENTIFIER}[`"\]]\.[ \t]*[`"\[]?{_IDENTIFIER}'
+    rf'|{_IDENTIFIER}[ \t]*\.[`"\[]{_IDENTIFIER}',
+    re.ASCII,
+)
+_MD_LINK_TARGET = re.compile(r"\]\([^)\r\n]+\)")
+_SQL_STRING_LIT = re.compile(r"'(?:''|[^'])*'")
+_SQL_MARKERS = re.compile(
+    rf"\b(?:LIKE|ILIKE|RLIKE|REGEXP|BETWEEN|IS\s+(?:NOT\s+)?(?:NULL|TRUE|FALSE|UNKNOWN)|ISNULL|NOTNULL|CASE\s+WHEN)\b"
+    rf"|\bNOT\s*(?:\(|[A-Za-z_][A-Za-z0-9_]*_[A-Za-z0-9_]*\b)"
+    rf"|\b{_IDENTIFIER}\s*\("
+    rf"|{_ARITH_LHS}[ \t]*[+\-*/^&][ \t]*(?:[+-~][ \t]*{_UNARY}{_ARITH_RHS}|\.\d)"
+    rf"|{_ARITH_LHS}[ \t]*(?:&|<<|>>|<=>)[ \t]*{_UNARY}{_ARITH_RHS}"
+    rf"|~[ \t]*(?:{_QPART}|\b{_IDENTIFIER}|\d|\()"
+    rf"|{_QPART}[ \t]*[+\-*/^&][ \t]*{_UNARY}{_ARITH_RHS}"
+    rf"|{_ARITH_LHS}[ \t]*[+\-*/^&][ \t]*{_UNARY}{_QPART}"
+    rf"|{_ARITH_LHS}[ \t]*%[ \t]*{_UNARY}{_ARITH_RHS}"
+    rf"|{_ARITH_LHS}[ \t]+(?:DIV|MOD)[ \t]+{_UNARY}{_ARITH_RHS}",
+    re.I | re.ASCII,
+)
+_UNICODE_SQL_OPS = str.maketrans({"≥": ">=", "≤": "<=", "≠": "!=", "×": "*", "÷": "/", "−": "-"})
+_FILTER_ARITH_SQL = re.compile(
+    rf"(?:\b{_IDENTIFIER}|{_QPART}|\))[ \t]*(?:[+*/%^&]|[ \t]+-[ \t]+|-[ \t]*(?:[+-]|\.\d))[ \t]*"
+    rf"{_UNARY}{_ARITH_RHS}"
+    rf"|{_ARITH_LHS}[ \t]*%[ \t]*{_UNARY}{_ARITH_RHS}"
+    rf"|{_ARITH_LHS}[ \t]+(?:DIV|MOD)[ \t]+{_UNARY}{_ARITH_RHS}",
+    re.I | re.ASCII,
+)
+_SQL_CLAUSE_OR_OP = re.compile(
+    r"\b(?:select|from|where|join|insert|update|delete|drop|union|alter|create|collate)\b"
+    r"|\b(?:sum|count|avg|min|max|agg|round|cast|coalesce)\s*\("
+    r"|[a-zA-Z_]\w*\.[a-zA-Z_]\w*|[=<>]",
+    re.I | re.ASCII,
+)
+_NON_CJK_SPAN = re.compile(
+    r"(?:`(?:``|[^`\r\n])+`|'(?:\\.|''|[^'\\\r\n])*'|"
+    r"[A-Za-z0-9_\"\[\]().+\-*/%^&|~!<>=,:;\s]){3,}"
+)
+_SPAN_SPLIT = re.compile(r"[,;:|!?]+")
+_SCOPE_VERB = (
+    r"(?:统计|计入|包含|包括|纳入|计算|保留|含|参与|归入|算入|列入|针对|适用|限(?!文字说明))"
+)
+_MANDATORY_NOTE_HINT = re.compile(
+    rf"(?:必须执行|必需执行|必须|必需|必选|必填|强制|默认筛选|默认范围|固定筛选|固定条件|"
+    rf"(?:不得|不能|不可|不应|不允许|不予|不会|不再|不要|不必|不宜|不准|不许|绝不|决不|不|未|勿|"
+    rf"禁止|严禁|剔除|排除|过滤掉?|筛除|除去|去掉|删去|删除|摒除){_SCOPE_VERB}|"
+    rf"(?:仅|只|仅仅|只能|只限|仅限(?!文字说明)|必须|必需|务必|强制){_SCOPE_VERB}|"
+    rf"不得|不能|不可|不应|不允许|禁止|严禁|剔除|排除|过滤掉|筛除|仅限(?!文字说明))"
+)
+_ABBREV_SLASH = re.compile(r"^[A-Z]/[A-Z]$")
+_SQL_STRONG_AST = (
+    exp.Is,
+    exp.In,
+    exp.Like,
+    exp.ILike,
+    exp.RegexpLike,
+    exp.Between,
+    exp.Case,
+    exp.Exists,
+    exp.NullSafeEQ,
+    exp.EQ,
+    exp.NEQ,
+    exp.GT,
+    exp.GTE,
+    exp.LT,
+    exp.LTE,
+    exp.IntDiv,
+    exp.BitwiseNot,
+    exp.BitwiseLeftShift,
+    exp.BitwiseRightShift,
+    exp.Select,
+    exp.Subquery,
+    exp.Collate,
+    exp.Cast,
+    exp.TryCast,
+    exp.Extract,
+    exp.Window,
+)
+_SQL_LOGIC_AST = (exp.Not, exp.And, exp.Or, exp.Xor)
+_SQL_BITWISE_AST = (exp.BitwiseAnd, exp.BitwiseOr, exp.BitwiseXor)
+_SQL_ARITH_AST = (exp.Add, exp.Mul, exp.Mod, exp.Pow)
 _FIELDS = {"字段", "字段名", "列名", "物理字段", "field", "column"}
 _TABLES = {
     "表",
@@ -48,40 +173,515 @@ _TABLES = {
 }
 
 
+def contains_abbreviated_aggregate(text: str) -> bool:
+    return _ABBREVIATED_AGGREGATE.search(text) is not None
+
+
+def contains_sql_qualified_ref(text: str, *, allow_md_links: bool = False) -> bool:
+    normalized = unicodedata.normalize("NFKC", text)
+    if allow_md_links:
+        normalized = _MD_LINK_TARGET.sub("]()", normalized)
+    normalized = _SQL_STRING_LIT.sub(" '' ", normalized)
+    return bool(_QUALIFIED_SQL_REF.search(normalized))
+
+
+def _has_physical_token(tree: exp.Expression) -> bool:
+    return any(
+        bool(col.table)
+        or (isinstance(col.this, exp.Identifier) and col.this.quoted)
+        or bool(re.fullmatch(_IDENTIFIER, col.name))
+        for col in tree.find_all(exp.Column)
+    )
+
+
+def _parses_as_physical_sql(normalized: str) -> bool:
+    stripped = normalized.strip()
+    if not stripped or stripped.startswith("|") or stripped.count("|") > 1:
+        return False
+    try:
+        tree = sqlglot.parse_one(stripped, read="doris")
+    except (sqlglot.errors.SqlglotError, RecursionError):
+        return False
+    if isinstance(tree, (exp.Identifier, exp.Literal)):
+        return False
+    if isinstance(tree, exp.Column):
+        return bool(tree.table)
+    if any(col.table for col in tree.find_all(exp.Column)):
+        return True
+    if any(isinstance(node, _SQL_STRONG_AST) for node in tree.walk()):
+        return True
+    physical = _has_physical_token(tree)
+    if any(isinstance(node, _SQL_LOGIC_AST) for node in tree.walk()) and physical:
+        return True
+    if any(isinstance(node, _SQL_BITWISE_AST) for node in tree.walk()) and (
+        physical or any(lit.is_number for lit in tree.find_all(exp.Literal))
+    ):
+        return True
+    if any(isinstance(node, _SQL_ARITH_AST) for node in tree.walk()) and physical:
+        return True
+    if any(isinstance(node, exp.Div) for node in tree.walk()) and physical:
+        return not _ABBREV_SLASH.fullmatch(stripped)
+    if any(isinstance(node, exp.Sub) for node in tree.walk()) and physical:
+        return bool(
+            re.search(r"[ \t]-[ \t]", stripped)
+            or any(
+                isinstance(col.this, exp.Identifier) and col.this.quoted
+                for col in tree.find_all(exp.Column)
+            )
+            or any(lit.is_number for lit in tree.find_all(exp.Literal))
+        )
+    return False
+
+
+def _extract_inline_code_spans(text: str) -> list[str]:
+    spans = []
+    pos = 0
+    length = len(text)
+    while pos < length:
+        if text[pos] != "`":
+            pos += 1
+            continue
+        start = pos
+        while pos < length and text[pos] == "`":
+            pos += 1
+        ticks = pos - start
+        close = pos
+        found = -1
+        while close < length:
+            if text[close] == "`":
+                cstart = close
+                while close < length and text[close] == "`":
+                    close += 1
+                if close - cstart == ticks:
+                    found = cstart
+                    break
+            else:
+                close += 1
+        if found != -1:
+            content = text[pos:found]
+            if len(content) >= 2 and content[0] == " " and content[-1] == " " and content.strip():
+                content = content[1:-1]
+            spans.append(content)
+            pos = found + ticks
+    return spans
+
+
+def _normalize_multi_backtick_spans(text: str) -> str:
+    out = []
+    pos = 0
+    length = len(text)
+    while pos < length:
+        if text[pos] != "`":
+            out.append(text[pos])
+            pos += 1
+            continue
+        start = pos
+        while pos < length and text[pos] == "`":
+            pos += 1
+        ticks = pos - start
+        close = pos
+        found = -1
+        while close < length:
+            if text[close] == "`":
+                cstart = close
+                while close < length and text[close] == "`":
+                    close += 1
+                if close - cstart == ticks:
+                    found = cstart
+                    break
+            else:
+                close += 1
+        if found != -1:
+            content = text[pos:found]
+            if len(content) >= 2 and content[0] == " " and content[-1] == " " and content.strip():
+                content = content[1:-1]
+            out.append(f"`{content}`" if re.fullmatch(_IDENTIFIER, content) else content)
+            pos = found + ticks
+        else:
+            out.append(text[start:pos])
+    return "".join(out)
+
+
+def _trim_unbalanced_enclosures(text: str) -> str:
+    value = text.strip(" ,;:.|!?\t\r\n")
+    changed = True
+    while changed and value:
+        changed = False
+        for opener, closer in (("(", ")"), ("[", "]")):
+            while value.endswith(opener) and value.count(opener) > value.count(closer):
+                value = value[:-1].rstrip(" ,;:.|!?\t\r\n")
+                changed = True
+            while value.startswith(closer) and value.count(closer) > value.count(opener):
+                value = value[1:].lstrip(" ,;:.|!?\t\r\n")
+                changed = True
+    return value
+
+
+def _candidate_sql_fragments(normalized: str):
+    seen = set()
+    whole = normalized.strip()
+    sources = list(_NON_CJK_SPAN.findall(normalized))
+    sources.extend(_extract_inline_code_spans(normalized))
+    for span in sources:
+        candidates = [span]
+        if any(sep in span for sep in ",;:|!?"):
+            candidates.extend(_SPAN_SPLIT.split(span))
+        for raw_part in candidates:
+            part = _trim_unbalanced_enclosures(raw_part)
+            variants = [part]
+            if "`" in part:
+                unwrapped = _trim_unbalanced_enclosures(_normalize_multi_backtick_spans(part))
+                if unwrapped != part:
+                    variants.append(unwrapped)
+                stripped = _trim_unbalanced_enclosures(part.strip("`"))
+                if stripped and stripped != part and "`" not in stripped:
+                    variants.append(stripped)
+            for item in variants:
+                if len(item) >= 3 and item != whole and item not in seen:
+                    seen.add(item)
+                    yield item
+
+
+def contains_sql_predicate_or_expression(text: str) -> bool:
+    normalized = _CALENDAR_DATE.sub(
+        " ", unicodedata.normalize("NFKC", text).translate(_UNICODE_SQL_OPS)
+    )
+    if (
+        bool(_SQL_CLAUSE_OR_OP.search(normalized))
+        or bool(_SQL_MARKERS.search(normalized))
+        or contains_sql_qualified_ref(text)
+        or _parses_as_physical_sql(normalized)
+    ):
+        return True
+    return any(_parses_as_physical_sql(part) for part in _candidate_sql_fragments(normalized))
+
+
+def contains_sql_arithmetic(text: str) -> bool:
+    normalized = _CALENDAR_DATE.sub(
+        " ", unicodedata.normalize("NFKC", text).translate(_UNICODE_SQL_OPS)
+    )
+    return bool(_FILTER_ARITH_SQL.search(normalized))
+
+
+def unsafe_public_text(text: str) -> bool:
+    try:
+        check_scalars(text)
+    except Invalid:
+        return True
+    if _DEFAULT_SCOPE_LABEL.fullmatch(unicodedata.normalize("NFKC", text.strip())):
+        return False
+    return contains_sql_predicate_or_expression(text)
+
+
+def aggregate_shorthand(rule: Rule) -> str | None:
+    if (
+        rule.statement_type != "definition"
+        or rule.formula is not None
+        or rule.object != rule.target
+        or rule.conditions
+        or rule.exceptions
+        or rule.effective_from is not None
+        or rule.effective_to is not None
+    ):
+        return None
+    match = _SHORTHAND.fullmatch(rule.assertion)
+    if not match or (match[1] and match[1].upper() != match[2].upper()):
+        return None
+    return match[2].upper()
+
+
+def _document(claim: Claim):
+    origins = {
+        tuple(row.anchor.get(k) for k in ("project_id", "doc_id", "version_id"))
+        for row in claim.sources
+    }
+    if len(origins) == 1:
+        origin = origins.pop()
+        if all(origin):
+            return origin
+    return None
+
+
+def _equivalent_formula_groups(claims: list[Claim]) -> list[list[Claim]]:
+    groups = []
+    by_document = defaultdict(list)
+    for claim in claims:
+        origin = _document(claim)
+        rule = claim.statement
+        peers = (
+            by_document[origin, rule.target, split_top_level_assignment(rule.formula or "")[1]]
+            if origin
+            else []
+        )
+        for group in peers:
+            if equivalent_formula_surfaces(group[0].statement, rule):
+                group.append(claim)
+                break
+        else:
+            group = [claim]
+            groups.append(group)
+            peers.append(group)
+    for group in groups:
+        group.sort(
+            key=lambda c: (
+                split_top_level_assignment(c.statement.assertion.strip("`"))[0]
+                != c.statement.target,
+                c.statement.assertion,
+            )
+        )
+    return groups
+
+
+def _matches_aggregate_shorthand(metadata: Rule, formula: Rule) -> bool:
+    method = aggregate_shorthand(metadata)
+    if not method or any(getattr(metadata, k) != getattr(formula, k) for k in _CONTEXT):
+        return False
+    if any(getattr(metadata, k) not in ("不适用", getattr(formula, k)) for k in _MEASUREMENTS):
+        return False
+    rhs = verified_aggregate_expression(formula)
+    return bool(rhs and _aggregate_method(rhs) == method)
+
+
+@lru_cache(maxsize=512)
+def _aggregate_method(rhs: str) -> str | None:
+    root = sqlglot.parse_one(rhs, read="doris")
+    return root.sql_name() if isinstance(root, exp.AggFunc) else None
+
+
+def _aggregate_metadata_owner(claim: Claim, candidates: list[Claim]) -> Claim | None:
+    origin = _document(claim)
+    matches = [
+        c
+        for c in candidates
+        if origin
+        and origin == _document(c)
+        and _matches_aggregate_shorthand(claim.statement, c.statement)
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
 def source_pairs(claim):
     return {(row.anchor["doc_id"], row.anchor["version_id"]) for row in claim.sources}
+
+
+def _normalize_section_title(title: str) -> str:
+    cleaned = re.sub(r"(?:^|[ \t])#+$", "", title.strip()).strip()
+    cleaned = re.sub(r"[*_`~\\]+", "", cleaned)
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", cleaned)).rstrip(":").upper()
+
+
+def _leading_indent_cols(text: str, start_col: int = 0) -> int:
+    cols = start_col
+    for ch in text:
+        if ch == " ":
+            cols += 1
+        elif ch == "\t":
+            cols += 4 - (cols % 4)
+        else:
+            break
+    return cols - start_col
+
+
+def _col_width(text: str, start_col: int = 0) -> int:
+    cols = start_col
+    for ch in text:
+        if ch == "\t":
+            cols += 4 - (cols % 4)
+        else:
+            cols += 1
+    return cols - start_col
+
+
+def _deduct_indent(text: str, max_cols: int, start_col: int = 0) -> tuple[int, str, int]:
+    cols = 0
+    col = start_col
+    idx = 0
+    while idx < len(text) and cols < max_cols:
+        ch = text[idx]
+        if ch == " ":
+            cols += 1
+            col += 1
+            idx += 1
+        elif ch == "\t":
+            step = 4 - (col % 4)
+            idx += 1
+            if cols + step > max_cols:
+                remainder = (cols + step) - max_cols
+                return max_cols, (" " * remainder) + text[idx:], start_col + max_cols
+            cols += step
+            col += step
+        else:
+            break
+    return cols, text[idx:], col
+
+
+def _consume_blockquote(text: str, start_col: int) -> tuple[str, int] | None:
+    if _leading_indent_cols(text, start_col) >= 4:
+        return None
+    qmatch = re.match(r"^[ ]{0,3}>", text)
+    if not qmatch:
+        return None
+    col = start_col + _col_width(qmatch.group(0), start_col)
+    rest = text[qmatch.end() :]
+    if rest.startswith((" ", "\t")):
+        _, rest, col = _deduct_indent(rest, 1, col)
+    return rest, col
+
+
+def _walk_container_stack(
+    raw: str, stack: list[tuple[str, int]]
+) -> tuple[list[tuple[str, int]], str, int]:
+    rest = raw
+    col = 0
+    kept: list[tuple[str, int]] = []
+    for kind, width in stack:
+        if kind == "quote":
+            consumed = _consume_blockquote(rest, col)
+            if consumed is not None:
+                rest, col = consumed
+                kept.append((kind, 0))
+                continue
+            break
+        if not rest.strip():
+            kept.append((kind, width))
+            continue
+        if _leading_indent_cols(rest, col) >= width:
+            _, rest, col = _deduct_indent(rest, width, col)
+            kept.append((kind, width))
+            continue
+        break
+    return kept, rest, col
+
+
+_KNOWN_TABLE_HEADERS = _PREDICATES | _NOTES | _FIELDS | _TABLES
 
 
 def _sections(text):
     sections: dict[str, list[tuple[int, str]]] = {}
     current = None
+    fence = None
+    fence_stack: list[tuple[str, int]] = []
+    stack: list[tuple[str, int]] = []
+    paragraph: list[tuple[int, str]] = []
+    paragraph_stack: list[tuple[str, int]] = []
     for number, raw in enumerate(text.splitlines(), 1):
-        line = raw.strip()
-        if heading := re.match(r"^(#{1,6})\s*(.+)", line):
-            current = (
-                re.sub(r"\s+", "", heading[2]).rstrip("：:").upper()
-                if len(heading[1]) == 2
-                else None
+        stack, rest, col = _walk_container_stack(raw, stack)
+        if fence:
+            if stack[: len(fence_stack)] != fence_stack:
+                fence = None
+            else:
+                fline = rest.strip()
+                if (
+                    stack == fence_stack
+                    and _leading_indent_cols(rest, col) < 4
+                    and re.fullmatch(rf"{fence[0]}{{{len(fence)},}}", fline)
+                ):
+                    fence = None
+                    continue
+                if current == "WHERE过滤条件" and fline:
+                    sections[current].append((number, fline))
+                continue
+        if not rest.strip():
+            paragraph.clear()
+            continue
+        section_rest = rest
+        has_list = False
+        while _leading_indent_cols(rest, col) < 4:
+            if (consumed := _consume_blockquote(rest, col)) is not None:
+                stack.append(("quote", 0))
+                rest, col = consumed
+                section_rest = rest
+                continue
+            if lmatch := re.match(r"^([ ]{0,3}(?:[-*+]|\d{1,9}[.)]))([ \t]+|$)", rest):
+                has_list = True
+                marker_text, pad_text = lmatch.group(1), lmatch.group(2)
+                marker_w = _col_width(marker_text, col)
+                pad_w = _col_width(pad_text, col + marker_w)
+                if not pad_text or pad_w >= 5:
+                    width = marker_w + 1
+                    _, rest, col = _deduct_indent(rest[len(marker_text) :], 1, col + marker_w)
+                else:
+                    width = marker_w + pad_w
+                    col += width
+                    rest = rest[lmatch.end() :]
+                stack.append(("list", width))
+                continue
+            break
+        line = section_rest.strip()
+        content_line = rest.strip()
+        indented = _leading_indent_cols(rest, col) >= 4
+        if has_list:
+            paragraph.clear()
+        if not indented and (opening := re.match(r"^(?:(`{3,})[^`]*|(~{3,}).*)$", content_line)):
+            fence = opening[1] or opening[2]
+            fence_stack = list(stack)
+            paragraph.clear()
+            continue
+        if paragraph and not has_list and not indented and re.fullmatch(r"=+|-+", content_line):
+            candidate = _normalize_section_title(" ".join(item[1] for item in paragraph))
+            same_quotes = [k for k, _ in stack if k == "quote"] == [
+                k for k, _ in paragraph_stack if k == "quote"
+            ]
+            valid_setext = same_quotes and (
+                stack == paragraph_stack or candidate in _PHYSICAL_SECTIONS
             )
-            if current is not None:
+            if valid_setext:
+                if (
+                    current == "WHERE过滤条件"
+                    and candidate not in _PHYSICAL_SECTIONS
+                    and any(contains_sql_predicate_or_expression(item[1]) for item in paragraph)
+                ):
+                    paragraph.clear()
+                    sections[current].append((number, line))
+                    continue
+                if current and current in sections:
+                    para_lines = {n for n, _ in paragraph}
+                    sections[current] = [
+                        item for item in sections[current] if item[0] not in para_lines
+                    ]
+                current = candidate or None
+                paragraph.clear()
+                if current:
+                    sections.setdefault(current, [])
+                continue
+            paragraph.clear()
+        if stack != paragraph_stack:
+            paragraph.clear()
+        if not indented and (heading := re.match(r"^(#{1,6})\s*(.+)", content_line)):
+            paragraph.clear()
+            current = _normalize_section_title(heading[2]) or None
+            if current:
                 sections.setdefault(current, [])
-        elif current and line:
+            continue
+        if "|" in content_line or indented or not content_line:
+            paragraph.clear()
+        else:
+            paragraph_stack = list(stack)
+            paragraph.append((number, content_line))
+        if current and line:
             sections[current].append((number, line))
     return sections
+
+
+def _unwrap_cell(cell: str) -> str:
+    value = cell.strip()
+    if len(value) >= 2 and value[0] == value[-1] == "`" and "`" not in value[1:-1]:
+        return value[1:-1].strip()
+    return value
 
 
 def _cells(line):
     if "|" not in line:
         return []
     body = line.strip().removeprefix("|").removesuffix("|")
-    return [cell.strip().strip("`").strip() for cell in body.split("|")]
+    return [_unwrap_cell(cell) for cell in body.split("|")]
 
 
 def _separator(cells):
     return cells and all(re.fullmatch(r":?-+:?", cell) for cell in cells)
 
 
-def _rows(lines):
+def _rows(lines, *, strict_headers=None):
     rows = [(number, _cells(line)) for number, line in lines]
     header = []
     previous = 0
@@ -91,8 +691,24 @@ def _rows(lines):
         previous = number
         if not cells or _separator(cells):
             continue
-        if i + 1 < len(rows) and rows[i + 1][0] == number + 1 and _separator(rows[i + 1][1]):
-            header = [re.sub(r"\s+", "", value.casefold()) for value in cells]
+        if (
+            i + 1 < len(rows)
+            and rows[i + 1][0] == number + 1
+            and _separator(rows[i + 1][1])
+            and (
+                (
+                    any(cells)
+                    and all(_normalize_exploratory_cell(c) in strict_headers for c in cells if c)
+                )
+                if strict_headers is not None
+                else not any(
+                    _normalize_exploratory_cell(cell) not in _KNOWN_TABLE_HEADERS
+                    and contains_sql_predicate_or_expression(cell)
+                    for cell in cells
+                )
+            )
+        ):
+            header = [_normalize_exploratory_cell(value) for value in cells]
             continue
         yield number, header, cells
 
@@ -153,6 +769,7 @@ class VariantRow:
     notes: list[str] = field(default_factory=list)
     dimension: str = ""
     filter_kind: Literal["note_only", "example", "exploratory", "required"] = "note_only"
+    unrecoverable: bool = False
 
 
 def _filter_row(number, header, cells):
@@ -160,22 +777,65 @@ def _filter_row(number, header, cells):
     if (
         not cells
         or _separator(cells)
-        or (not header and cells[0].casefold() in _PREDICATES | _NOTES)
+        or (
+            not header
+            and any(cells)
+            and all(_normalize_exploratory_cell(c) in _PREDICATES | _NOTES for c in cells if c)
+        )
     ):
         return result
-    predicate = _column(header, cells, _PREDICATES, None if header else 0)
-    notes = (
-        [v for h, v in zip(header, cells, strict=False) if h in _NOTES] if header else cells[1:2]
-    )
+    if header:
+        pred_indices = [i for i, h in enumerate(header) if h in _PREDICATES]
+        pred_values = [
+            cells[i] for i in pred_indices if i < len(cells) and cells[i] not in ("", "—", "-")
+        ]
+        if (
+            len(pred_indices) > 1
+            or any(
+                h not in _PREDICATES | _NOTES and v not in ("", "—", "-")
+                for h, v in zip(header, cells, strict=False)
+            )
+            or any(v not in ("", "—", "-") for v in cells[len(header) :])
+        ):
+            result.unrecoverable = True
+            return result
+        predicate = pred_values[0] if pred_values else ""
+        notes = [v for h, v in zip(header, cells, strict=False) if h in _NOTES]
+    else:
+        if any(v not in ("", "—", "-") for v in cells[2:]):
+            result.unrecoverable = True
+            return result
+        predicate = cells[0]
+        notes = cells[1:2]
     result.notes = [note for note in notes if note not in ("", "—", "-")]
     if predicate in ("", "—", "-"):
+        if any(
+            not _DEFAULT_SCOPE_LABEL.fullmatch(unicodedata.normalize("NFKC", note.strip()))
+            and (unsafe_public_text(note) or _MANDATORY_NOTE_HINT.search(note))
+            for note in result.notes
+        ):
+            result.unrecoverable = True
         return result
     result.predicate = predicate
     normalized = [re.sub(r"\s+", "", unicodedata.normalize("NFKC", note)) for note in result.notes]
-    if normalized and all(_EXPLORATORY_NOTE.fullmatch(note) for note in normalized):
+    approved = (
+        exploratory_filter_table_row("|" + "|".join(cells) + "|", "|" + "|".join(header) + "|")
+        if len(header) == len(cells) == 2
+        else None
+    )
+    if approved:
+        result.filter_kind = {
+            "业务筛选(不固定)": "exploratory",
+            "时间筛选(值仅示例)": "example",
+        }.get(approved[1], "required")
+    elif normalized and all(_EXPLORATORY_NOTE.fullmatch(note) for note in normalized):
         result.filter_kind = "exploratory"
-    elif _PLACEHOLDER.search(predicate) or (
-        normalized and all(_EXAMPLE_NOTE.fullmatch(note) for note in normalized)
+    elif normalized and (
+        all(_EXAMPLE_NOTE.fullmatch(note) for note in normalized)
+        or (
+            normalized == ["参考"]
+            and re.fullmatch(r"[A-Za-z_]\w*\s*=\s*'<(?:date|time)>'", predicate)
+        )
     ):
         result.filter_kind = "example"
     else:
@@ -196,9 +856,43 @@ def _dimension_row(number, header, cells):
         return VariantRow(number, cells, dimension=name)
 
 
+_PHYSICAL_SECTIONS = frozenset(
+    {"涉及表", "涉及字段", "WHERE过滤条件", "维度可拆解性", "物理粒度", "粒度"}
+)
+
+
+def has_physical_context(text: str) -> bool:
+    return bool(_sections(text).keys() & _PHYSICAL_SECTIONS)
+
+
+def mapping_context_matches(text: str, grain: str) -> bool:
+    sections = _sections(text)
+    if sections.keys() & {"涉及表", "涉及字段", "WHERE过滤条件", "维度可拆解性"}:
+        return False
+    if "物理粒度" not in sections and "粒度" not in sections:
+        return True
+    columns, invalid = _grain(sections, grain)
+    return not invalid and columns == [grain]
+
+
 def _document_rows(sections):
-    for row in _rows(sections.get("WHERE过滤条件", ())):
+    where_lines = sections.get("WHERE过滤条件", ())
+    for row in _rows(where_lines, strict_headers=_PREDICATES | _NOTES):
         yield _filter_row(*row)
+    for number, line in where_lines:
+        if "|" in line:
+            continue
+        stripped = re.sub(r"^(?:>[ \t]*)+", "", line)
+        cleaned = _unwrap_cell(_BULLET.sub("", stripped))
+        if (
+            cleaned not in ("", "—", "-", "无", "暂无", "(无)", "（无）")
+            and not _DEFAULT_SCOPE_LABEL.fullmatch(unicodedata.normalize("NFKC", cleaned))
+            and (
+                contains_sql_predicate_or_expression(cleaned)
+                or _MANDATORY_NOTE_HINT.search(cleaned)
+            )
+        ):
+            yield VariantRow(number, [line], unrecoverable=True)
     for row in _rows(sections.get("维度可拆解性", ())):
         if dimension := _dimension_row(*row):
             yield dimension
@@ -210,14 +904,24 @@ class VariantCandidate:
     evidence: SqlVariantEvidence
     override: bool
     peers: list[Claim] = field(default_factory=list)
+    metadata: list[Claim] = field(default_factory=list)
+    corroborating: list[Claim] = field(default_factory=list)
     note_spans: dict[str, list[SourceSpan]] = field(default_factory=lambda: defaultdict(list))
     ambiguous: bool = False
     explicit_grain_invalid: bool = False
+    unrecoverable_filter: bool = False
 
     rows: list[tuple[VariantRow, list[SourceSpan], Claim | None]] = field(default_factory=list)
 
+    @property
+    def claims(self) -> list[Claim]:
+        return [self.claim, *self.peers, *self.corroborating, *self.metadata]
+
     def add_row(self, row, spans, peer=None):
         self.rows.append((row, spans, peer))
+        if row.unrecoverable:
+            self.unrecoverable_filter = True
+            return
         if row.filter_kind == "example":
             return
         evidence = self.evidence
@@ -268,7 +972,7 @@ def _sibling_row(peer, rows):
         return None
     text = peer.statement.assertion.strip()
     cells = _cells(text)
-    if kind == "filter" and not (cells or rule_has_expression(text)):
+    if kind == "filter" and not (cells or contains_sql_predicate_or_expression(text)):
         return None
     value = text.strip("`")
     anchors = {s.start_line for s in peer.spans() if s.start_line == s.end_line}
@@ -309,18 +1013,41 @@ def variant_siblings(claims, candidates, targets, rows):
         yield peer, row, owners
 
 
-def document_variants(claims, text, lines, overrides, *, all_targets=None):
+def document_variants(claims, text, lines, overrides, *, all_targets=None, excluded_spans=None):
     formulas = [c for c in claims if c.statement.statement_type == "formula"]
     if not formulas:
         return [], []
     sections = _sections(text)
     targets = {c.statement.target.casefold() for c in formulas} | set(all_targets or ())
-    candidates = [v for c in formulas if (v := _candidate(c, sections, overrides))]
+    groups = _equivalent_formula_groups(formulas)
+    candidates = []
+    for primary, *others in groups:
+        if candidate := _candidate(primary, sections, overrides):
+            candidate.corroborating = others
+            candidates.append(candidate)
     if not candidates:
         return [], []
+    primaries = [group[0] for group in groups]
+    by_owner = {id(candidate.claim): candidate for candidate in candidates}
+    for claim in claims:
+        if not aggregate_shorthand(claim.statement):
+            continue
+        owner = _aggregate_metadata_owner(claim, primaries)
+        if owner is None or id(owner) not in by_owner:
+            continue
+        candidate = by_owner[id(owner)]
+        evidence = candidate.evidence
+        if (
+            evidence.domain == owner.statement.business_domain
+            and evidence.metric_name == owner.statement.target
+            and evidence.formula == verified_aggregate_expression(owner.statement)
+        ):
+            candidate.metadata.append(claim)
     rows = list(_document_rows(sections))
     ambiguous_peers = []
     attributed = set()
+    from .synthesis_preview import is_span_excluded
+
     for peer, row, owners in variant_siblings(claims, candidates, targets, rows):
         attributed.add(row.line)
         if not owners:
@@ -331,17 +1058,41 @@ def document_variants(claims, text, lines, overrides, *, all_targets=None):
             ambiguous_peers.append(peer)
             continue
         owner = owners[0]
+        span = lines[row.line] if row.line and row.line in lines else None
+        target_key = owner.claim.statement.target.casefold()
+        target_excluded = (excluded_spans or {}).get(target_key, set())
+        if (
+            row.filter_kind == "note_only"
+            and not (row.predicate or row.dimension or row.unrecoverable)
+            and (
+                (span is not None and is_span_excluded(span, target_excluded))
+                or any(is_span_excluded(s, target_excluded) for s in peer.spans())
+            )
+        ):
+            continue
         owner.peers.append(peer)
-        spans = [lines[row.line]] if row.line and row.line in lines else []
+        spans = [span] if span is not None else []
         owner.add_row(row, spans or list(peer.spans()), peer)
     for row in rows:
-        if row.line in attributed or not (row.predicate or row.dimension or row.notes):
+        if row.line in attributed or not (
+            row.predicate or row.dimension or row.notes or row.unrecoverable
+        ):
             continue
         if len(candidates) > 1:
             for candidate in candidates:
                 candidate.ambiguous = True
         else:
-            candidates[0].add_row(row, [lines[row.line]] if row.line in lines else [])
+            span = lines[row.line] if row.line in lines else None
+            target_key = candidates[0].claim.statement.target.casefold()
+            target_excluded = (excluded_spans or {}).get(target_key, set())
+            if (
+                span is not None
+                and row.filter_kind == "note_only"
+                and not (row.predicate or row.dimension or row.unrecoverable)
+                and is_span_excluded(span, target_excluded)
+            ):
+                continue
+            candidates[0].add_row(row, [span] if span is not None else [])
     return candidates, ambiguous_peers
 
 
@@ -354,7 +1105,7 @@ def extract_sql_variant_evidence(
     group = [claim, *(p for p in peer_claims if p is not claim and pairs & source_pairs(p))]
     candidates, _ = document_variants(group, document_text or "", {}, {})
     for candidate in candidates:
-        if candidate.claim is claim:
+        if candidate.claim is claim or any(c is claim for c in candidate.corroborating):
             return candidate.evidence, candidate.peers
     return None
 
@@ -454,14 +1205,9 @@ def supported_dimensions(assets, model, dataset, fields):
 
 
 def _public_text(text):
-    words = []
-    for word in text.split():
-        try:
-            check_scalars(word)
-        except Invalid:
-            continue
-        words.append(word)
-    return " ".join(words)
+    if unsafe_public_text(text):
+        raise VariantConflict("UNSUPPORTED_RESTRICTIONS", "公开说明含未核实的表达式", "description")
+    return " ".join(text.split())
 
 
 def variant_metric(rule, admitted, dimensions, supported_notes):

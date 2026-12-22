@@ -77,51 +77,241 @@ def _signature(row, run, revision):
     )
 
 
-def merged_anchors(db, run):
-    anchors = db.scalars(
-        select(Evidence)
-        .where(Evidence.run_id == run.run_id, Evidence.status == "MERGED")
-        .order_by(Evidence.fingerprint)
+_EXCLUDED_DESTINATIONS = frozenset({"skip", "unassigned", "reference", "reuse"})
+_ROUTED_DESTINATIONS = frozenset(
+    {"metric", "pending_metrics", "topic", "scenario", "skip", "reference", "unassigned", "reuse"}
+)
+
+
+def _pure_skip_alignment(run, merged_rows):
+    return (
+        run.source == "b_zone_alignment"
+        and bool(merged_rows)
+        and all(
+            bool(row.rules) and all(link.get("destination") == "skip" for link in row.rules)
+            for row in merged_rows
+        )
+    )
+
+
+def included_link(link):
+    return link.get("destination") not in _EXCLUDED_DESTINATIONS or (
+        link.get("destination") == "reuse"
+        and ("unbound_identity" in link or "physical_identity" in link)
+    )
+
+
+def excluded_evidence_spans(rows, included_spans):
+    return {
+        span_tuple(row.anchor)
+        for row in rows
+        if row.anchor.get("doc_id")
+        and (
+            row.status != "MERGED"
+            or not row.required
+            or span_tuple(row.anchor) not in included_spans
+        )
+    }
+
+
+def merged_anchors(db, run, *, merged_rows=None):
+    anchors = (
+        list(merged_rows)
+        if merged_rows is not None
+        else list(
+            db.scalars(
+                select(Evidence)
+                .where(Evidence.run_id == run.run_id, Evidence.status == "MERGED")
+                .order_by(Evidence.fingerprint)
+            )
+        )
     )
     fresh = {}
+    pure_skip_alignment = _pure_skip_alignment(run, anchors)
     for source in anchors:
         anchor = source.anchor
         if anchor["project_id"] != run.project_id:
             raise stale()
-        targets = {
-            link.get("target_ref")
-            for link in source.rules
-            if link.get("target_ref")
-            and link.get("destination") not in ("reuse", "reference", "unassigned")
-        }
         span = {key: anchor[key] for key in ("doc_id", "version_id", "start_line", "end_line")}
+        included = [link for link in source.rules if included_link(link)]
+        if not included:
+            if pure_skip_alignment:
+                fresh[source.fingerprint] = EvidenceAnchorInput(
+                    evidence_id=source.fingerprint, target_ref="", **span
+                )
+            continue
+        targets = {link.get("target_ref") for link in included if link.get("target_ref")}
         for target in sorted(targets or {""}):
             key = digest(target, span) if target else source.fingerprint
             fresh[key] = EvidenceAnchorInput(evidence_id=key, target_ref=target, **span)
     return fresh
 
 
-def _evidence(db, run, revision):
-    fresh = merged_anchors(db, run)
-    versions = {item.doc_id: item.version_id for item in fresh.values()}
+def span_tuple(item):
+    if isinstance(item, dict):
+        return (
+            item.get("doc_id"),
+            item.get("version_id"),
+            item.get("start_line"),
+            item.get("end_line"),
+        )
+    return (item.doc_id, item.version_id, item.start_line, item.end_line)
+
+
+def is_span_excluded(span, excluded_spans):
+    if not excluded_spans:
+        return False
+    coord = span_tuple(span) if not isinstance(span, tuple) else span
+    if coord in excluded_spans:
+        return True
+    doc_id, version_id, start, end = coord
+    if not isinstance(start, int) or not isinstance(end, int):
+        return False
+    return any(
+        ed == doc_id
+        and ev == version_id
+        and isinstance(es, int)
+        and isinstance(ee, int)
+        and es <= start
+        and end <= ee
+        for ed, ev, es, ee in excluded_spans
+    )
+
+
+def is_inactive_doc(doc_id, version_id, active, versions, run_versions):
+    if not doc_id:
+        return False
+    return (doc_id in versions and version_id != versions[doc_id]) or (
+        bool(active) and doc_id not in active and doc_id not in run_versions
+    )
+
+
+def _coord_identity(item):
+    if item.source_type == "zone_a" and item.doc_id is not None:
+        return (item.source_type, span_tuple(item), item.target_ref)
+    return None
+
+
+def _run_owned_target_refs(run, all_rows, revision):
+    from semantica_agent.modules.semantics.mapping_types import build_assets
+
+    from .native_plan import _aliases
+
+    owned = {""}
+    for row in all_rows:
+        for link in row.rules or ():
+            if isinstance(link, dict) and link.get("target_ref"):
+                owned.add(str(link["target_ref"]))
+    target_key = (run.target or "").casefold()
+    if target_key:
+        try:
+            files, _ = reviewed_files(revision)
+            docs = {
+                f["file_path"]: f["structured_doc"]
+                for f in files
+                if f.get("operation") != "delete" and f.get("structured_doc") is not None
+            }
+            for asset in build_assets(docs, include_yaml=False).values():
+                if target_key in _aliases(asset):
+                    owned.add(asset.ref)
+        except Exception:
+            pass
+    return owned
+
+
+def _evidence(db, run, revision, extra_anchors=None):
+    from semantica_agent.modules.documents.snapshots import _active
+
+    all_rows = list(
+        db.scalars(
+            select(Evidence).where(Evidence.run_id == run.run_id).order_by(Evidence.fingerprint)
+        )
+    )
+    merged_rows = [row for row in all_rows if row.status == "MERGED"]
+    routed = any(
+        "asset_identity" in link
+        or bool(link.get("target_ref"))
+        or link.get("destination") in _ROUTED_DESTINATIONS
+        for row in merged_rows
+        for link in row.rules
+    )
+    run_fresh = merged_anchors(db, run, merged_rows=merged_rows)
+    run_fresh_spans = {span_tuple(item) for item in run_fresh.values() if item.doc_id}
+    excluded_spans = excluded_evidence_spans(all_rows, run_fresh_spans)
+    owned_refs = _run_owned_target_refs(run, all_rows, revision)
+    fresh = dict(run_fresh)
+    fresh_keys = {
+        identity for item in fresh.values() if (identity := _coord_identity(item)) is not None
+    }
+    active = {doc_id: version_id for doc_id, version_id, _ in _active(db, run.project_id)}
+    run_versions = {
+        source.anchor["doc_id"]: source.anchor["version_id"]
+        for source in all_rows
+        if source.anchor.get("doc_id") and source.anchor.get("version_id")
+    }
+    versions = {**active, **run_versions}
+    for item in fresh.values():
+        if item.doc_id and item.version_id:
+            versions.setdefault(item.doc_id, item.version_id)
+    for extra in extra_anchors or ():
+        item = EvidenceAnchorInput.model_validate(extra)
+        if item.source_type == "zone_a" and (
+            is_inactive_doc(item.doc_id, item.version_id, active, versions, run_versions)
+            or (
+                (item.target_ref or "") in owned_refs
+                and is_span_excluded(span_tuple(item), excluded_spans)
+            )
+        ):
+            continue
+        identity = _coord_identity(item)
+        if item.evidence_id in fresh or (identity is not None and identity in fresh_keys):
+            continue
+        fresh[item.evidence_id] = item
+        if identity is not None:
+            fresh_keys.add(identity)
     refs = []
     for ref in json.loads(revision.evidence_refs_json):
         doc, sep, version = ref.strip().partition("#")[0].partition("@")
-        if not sep or doc not in versions or versions[doc] == version:
-            refs.append(ref)
+        if doc.startswith(("doc_", "doc:")):
+            if (
+                routed
+                or doc in run_versions
+                or (sep and is_inactive_doc(doc, version, active, versions, run_versions))
+            ):
+                continue
+        refs.append(ref)
     items = []
     for prior in json.loads(revision.evidence_items_json):
         item = EvidenceAnchorInput.model_validate(prior)
-        if (
-            item.source_type == "zone_a"
-            and item.doc_id in versions
-            and item.version_id != versions[item.doc_id]
+        if item.source_type == "zone_a" and is_inactive_doc(
+            item.doc_id, item.version_id, active, versions, run_versions
         ):
             continue
-        if item.evidence_id not in fresh:
-            items.append(item)
-        elif item != fresh[item.evidence_id]:
-            raise stale()
+        if routed and item.source_type == "zone_a" and not item.target_ref:
+            continue
+        if (
+            item.source_type == "zone_a"
+            and (item.target_ref or "") in owned_refs
+            and (
+                is_span_excluded(span_tuple(item), excluded_spans)
+                or (
+                    item.doc_id in run_versions
+                    and item.start_line is None
+                    and item.end_line is None
+                )
+            )
+        ):
+            continue
+        identity = _coord_identity(item)
+        if item.evidence_id in fresh:
+            if item != fresh[item.evidence_id]:
+                raise stale()
+            continue
+        if identity is not None and identity in fresh_keys:
+            continue
+        items.append(item)
+        if identity is not None:
+            fresh_keys.add(identity)
     return refs, [*items, *fresh.values()]
 
 
@@ -144,7 +334,9 @@ def refresh_evidence(db, run, *, settings, user_id=None):
     return prepare_preview(db, run, settings=settings, changes=changes, user_id=user_id)
 
 
-def prepare_preview(db, run, *, settings, changes, user_id=None, topic_bindings=None):
+def prepare_preview(
+    db, run, *, settings, changes, user_id=None, topic_bindings=None, extra_anchors=None
+):
     """Store an idempotent preview in the worker's fenced result transaction."""
     uid = run.user_id if user_id is None else user_id
     result = validate_candidate(db, run, settings=settings, user_id=uid, changes=changes)
@@ -171,7 +363,11 @@ def prepare_preview(db, run, *, settings, changes, user_id=None, topic_bindings=
     _, bases = reviewed_files(revision)
     if any(path in bases and base != bases[path] for path, base in result.base_commits.items()):
         raise stale()
-    refs, items = _evidence(db, live, revision)
+    refs, items = _evidence(db, live, revision, extra_anchors=extra_anchors)
+    if not _zone_a_anchors(
+        refs, [item.model_dump() for item in items], json.loads(revision.conflicts_json)
+    ):
+        return None
     draft = PatchDraftRequest(
         expected_revision=live.revision,
         preview_manifest_sha256=result.manifest_sha256,

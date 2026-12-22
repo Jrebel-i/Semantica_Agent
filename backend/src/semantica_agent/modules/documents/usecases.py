@@ -1284,8 +1284,9 @@ def _migration_source(session, settings, doc, version, project_type, lines):
             session, doc.project_id, lines, facts, notes, bodies=target_bodies
         ),
     )
+    result["_wave4_notices"] = notices.collect(lines, facts, lineage, policy="wave4")
     if wave3_facts is not None:
-        wave3_notes = notices.collect(lines, wave3_facts, lineage)
+        wave3_notes = notices.collect(lines, wave3_facts, lineage, policy="wave4")
         result["_wave3_replay"] = dict(
             reference_checks=wave3_facts,
             review_notices=wave3_notes,
@@ -1920,7 +1921,10 @@ def execute_zone_a_migration_task(
                     recover = False
             results.append((piece, gen, verified))
         generated_payload, raw_verify, warning_batches = batches.combine(
-            results, source.get("reference_checks", [])
+            results,
+            source.get("reference_checks", []),
+            review_notices=source.get("review_notices", []),
+            policy=generate.policy,
         )
     except (DualModelCallError, Superseded) as exc:
         with session_factory() as session:
@@ -1964,6 +1968,7 @@ def execute_zone_a_migration_task(
         parser_warnings=parser_warnings if isinstance(parser_warnings, list) else [],
         generated_payload=generated_payload,
         verification_payload=raw_verify,
+        policy=generate.policy,
         review_notices=source.get("review_notices", []),
     )
     if source.get("decision_protocol") == "evidence-v1":

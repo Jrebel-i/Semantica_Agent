@@ -83,6 +83,39 @@ class Local:
         return reply(payload)
 
 
+def test_comparison_ids_in_both_extraction_requests():
+    from types import SimpleNamespace
+
+    from semantica_agent.modules.distillation.semantic_batches import plan
+    from semantica_agent.request_budget import ModelBudget
+
+    models = [
+        SimpleNamespace(model=name, window=ModelBudget(window=32768, output=4096, margin=512))
+        for name in ("generate", "verify")
+    ]
+    row = dict(
+        text="| 只过滤样本甲 | 仅计入样本乙 |",
+        anchor={},
+        mentions=[],
+        _source_titles=["private"],
+        _variant_title="private",
+        _next_line="private",
+    )
+    sources = [
+        dict(row, id="a", table_header="| 错误做法 | 正确做法 |"),
+        dict(row, id="b", table_header="| 做法甲 | 做法乙 |"),
+        dict(row, id="c"),
+    ]
+    (packed,) = plan("样本", sources, models)
+    for request in (packed.generate, packed.verify):
+        system, user = json.loads(request)["messages"]
+        payload = json.loads(user["content"])
+        assert payload["comparison_source_ids"] == ["a"]
+        assert "comparison_source_ids" in system["content"]
+        assert all(set(item) == {"id", "anchor", "text", "mentions"} for item in payload["sources"])
+        assert b"private" not in request
+
+
 def test_same_source_links_only_the_matching_statement_type(kb):
     client, settings = kb
     fake = client.app.state.zone_a_migration_client
@@ -424,6 +457,36 @@ def test_stage2_prompt_routes_boundaries_and_forbids_extra_fields_without_legacy
     assert "即使值为 null 也不允许" in MAP_SYSTEM
     assert "无关填“不适用”" in MAP_SYSTEM
     assert "source_coverage 每个输入一项 {source_id,rule_ids}" in MAP_SYSTEM
+
+
+@pytest.mark.parametrize(
+    ("text", "mapped", "verified", "expected"),
+    [
+        ("- 依赖字段: `zx`\n- 时间过滤: 继承外层 WHERE 的时间范围条件", None, "zx", "zx"),
+        ("数据范围 = 样本甲的共同基础范围", "数据范围", "数据范围", "数据范围"),
+        ("数据范围 = 样本甲的共同基础范围", None, "数据范围", None),
+        ("- 依赖字段: `zx`\n- 依赖字段: `zy`", None, "zx", None),
+        ("- 依赖字段: `zx`", None, "z", None),
+    ],
+)
+def test_dependency_and_property_subject_agreement(text, mapped, verified, expected):
+    from test_semantic_extract import TARGET, batch, claim, source
+
+    from semantica_agent.modules.distillation.semantic_batches import Batch
+    from semantica_agent.modules.distillation.semantic_pipeline import _extract
+
+    s = source(text, statement_type="definition", normalized_term=TARGET)
+    rules, issues = _extract(
+        Batch([s], b"map", b"verify"),
+        TARGET,
+        lambda stage, _: batch(
+            claim(s, object=(mapped or TARGET) if stage == "map" else verified, exceptions=[])
+        ),
+    )
+    if expected:
+        assert not issues and rules[s["id"]][0].object == expected
+    else:
+        assert issues
 
 
 def test_stage2_agreement_canonicalizes_table_whole_cell_and_safe_split():

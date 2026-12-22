@@ -20,13 +20,17 @@ from semantica_agent.modules.documents.snapshots import (
     verified_payload,
 )
 from semantica_agent.modules.documents.statements import (
-    _corroborated_special_titles,
+    corroborated_metric_titles,
+    is_anti_pattern_row,
     is_clean_field_source_row,
     is_clean_navigation_preview_row,
     is_clean_table_source_line,
     observed_distribution_for_span,
     provenance_section_lines,
     table_header_for_row,
+    two_column_headers,
+    unfenced_rows,
+    variant_header_titles,
 )
 from semantica_agent.modules.iam.authz import require_permission
 from semantica_agent.modules.iam.usecases import resolve_job_actor
@@ -213,7 +217,11 @@ def iter_sources(engine, settings, *, user_id, frozen, target, mention_ids=None,
                     if isinstance(s, dict) and s.get("section_id")
                 }
                 prov_lines = provenance_section_lines(data["lines"])
-                corroborated_titles = sorted(_corroborated_special_titles(data["lines"]))
+                titles = corroborated_metric_titles(data["lines"])
+                corroborated_titles = sorted(titles)
+                variants = variant_header_titles(data["lines"], titles)
+                visible = {n for n, _ in unfenced_rows(data["lines"])}
+                headers = two_column_headers(data["lines"])
                 doc_path = (meta.get("file_path") or "").removeprefix("quick_base/")
                 folder = posixpath.dirname(doc_path) if doc_path else ""
                 link_paths: dict[str, int] = {}
@@ -289,6 +297,11 @@ def iter_sources(engine, settings, *, user_id, frozen, target, mention_ids=None,
                 "end_line"
             ) in preview_lines and is_clean_navigation_preview_row(text, header_text):
                 source_kind = "NAVIGATION_PREVIEW"
+            elif anchor["start_line"] == anchor["end_line"] and is_anti_pattern_row(
+                text, header_text
+            ):
+                header_text = headers.get(anchor["start_line"])
+                source_kind = None
             elif nonempty_span and all(line in prov_lines for line in nonempty_span):
                 source_kind = "PROVENANCE"
             elif anchor["start_line"] == anchor["end_line"] and (
@@ -298,8 +311,13 @@ def iter_sources(engine, settings, *, user_id, frozen, target, mention_ids=None,
                 source_kind = "FIELD_SOURCE"
             elif is_clean_overview_boilerplate(span_rows, text):
                 source_kind = "OVERVIEW_BOILERPLATE"
-            elif anchor["start_line"] == anchor["end_line"] and is_clean_variant_boilerplate(
-                span_rows, text, next_line=next_line
+            elif anchor["start_line"] == anchor[
+                "end_line"
+            ] in visible and is_clean_variant_boilerplate(
+                span_rows,
+                text,
+                next_line=next_line,
+                variant_title=variants.get(anchor["start_line"]),
             ):
                 source_kind = "VARIANT_BOILERPLATE"
             elif observed_distribution_for_span(
@@ -321,9 +339,16 @@ def iter_sources(engine, settings, *, user_id, frozen, target, mention_ids=None,
                 ),
                 _section_title=section_title if source_kind == "FIELD_SOURCE" else None,
                 _next_line=next_line if source_kind == "VARIANT_BOILERPLATE" else None,
+                _variant_title=(
+                    variants.get(anchor["start_line"])
+                    if source_kind == "VARIANT_BOILERPLATE"
+                    else None
+                ),
                 _source_titles=(
                     corroborated_titles
-                    if source_kind in ("FIELD_SOURCE", "VARIANT_BOILERPLATE")
+                    if source_kind
+                    in ("FIELD_SOURCE", "VARIANT_BOILERPLATE", "OVERVIEW_BOILERPLATE")
+                    and anchor["start_line"] == anchor["end_line"] in visible
                     and corroborated_titles
                     else None
                 ),
@@ -334,6 +359,7 @@ def iter_sources(engine, settings, *, user_id, frozen, target, mention_ids=None,
                 extra["_table_header"] = header_text
             if (
                 corroborated_titles
+                and anchor["start_line"] in visible
                 and anchor.get("start_offset") is None
                 and anchor.get("end_offset") is None
                 and (

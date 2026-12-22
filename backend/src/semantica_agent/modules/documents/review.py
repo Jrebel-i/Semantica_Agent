@@ -2,20 +2,31 @@
 
 import json
 import re
-from typing import Any
+from collections import defaultdict
+from typing import Any, Literal
 
 from .statements import (
     QUALIFIERS,
     ROUTE_CONTRACT,
-    exploratory_filter_abbreviation,
+    VARIANT_METRIC,
+    VARIANT_TITLE,
+    _wave4_exploratory_filter_abbreviation,
+    corroborated_metric_titles,
     exploratory_filter_table_row,
+    exploratory_row_abbreviation,
     extract_observed_distribution_tokens,
+    is_anti_pattern_row,
     is_clean_field_source_row,
+    is_clean_metric_title,
     is_clean_special_metric_title,
     is_property_source_header,
+    mask_metric_subject,
     narrative_restricted,
     table_cells,
     table_header_for_row,
+    two_column_headers,
+    unfenced_rows,
+    variant_header_titles,
     wave3_exploratory_filter_table_row,
 )
 from .statements import observed_distribution_tables as _shared_observed_distribution_tables
@@ -278,14 +289,39 @@ _SCENARIO_RELATIONSHIP = re.compile(
     r"(?:组合关系|结构关系)见[ \t]*\[[^\]\r\n]{1,80}\]\((?!//)[^\s()?#:\\]+\.md\)"
     r"(?:[，,][ \t]*场景导航由[ \t]*README[ \t]*维护)?[。.]?"
 )
-_NORMATIVE_CALCULATION_STEP = re.compile(
+_WAVE4_NORMATIVE_CALCULATION_STEP = re.compile(
     r"先[^。；\r\n]{0,48}(?:汇总|聚合|计算)[^。；\r\n]{0,48}再[^。；\r\n]{0,32}(?:相除|相乘|相加|相减|计算|合并)"
     r"|(?:必须|须|应当|不得|不能|禁止|无需|不需要)[^。；\r\n]{0,64}(?:汇总|聚合|计算|相除|相乘|相加|相减|合并|查表)"
     r"|先[^。；\r\n]{0,48}(?:汇总|聚合|计算)[^。\r\n]{0,96}(?:不需要|无需|不得|不能|禁止)"
 )
-_CONDITIONAL_RESTRICTION = re.compile(
+_WAVE4_CONDITIONAL_RESTRICTION = re.compile(
     r"(?:需要|仅在|当|若|如果|除非|变化时)[^。\n]{0,96}(?:不另行|不得|不能|禁止|仅限|必须|应当|须)"
 )
+
+
+GuidancePolicy = Literal["wave3", "wave4", "wave5"]
+_AVERAGE_PROHIBITION = r"(?:禁止|不得|不能|不)(?:直接)?平均(?:订单级|各订单)?占比"
+_CALCULATION_PROHIBITION = re.compile(
+    rf"{_AVERAGE_PROHIBITION}|禁止|不得|不能|无需|不需要|不平均|不重复|排除"
+)
+_NORMATIVE_CALCULATION_STEP = re.compile(
+    _WAVE4_NORMATIVE_CALCULATION_STEP.pattern
+    + r"|先[ \t]*(?:分别|独立)?计算[ \t]*后[ \t]*(?:展示|四舍五入)"
+    r"|(?:直接|同时|分别|独立)(?:汇总|聚合|计算)(?=该字段|金额|细项|[，,。；;| \t]|$)"
+    rf"|{_AVERAGE_PROHIBITION}"
+    r"|(?:汇总金额|汇总结果)[^。；\r\n]{0,24}(?:相除|相乘|相加|相减)"
+)
+_CONDITIONAL_RESTRICTION = re.compile(
+    _WAVE4_CONDITIONAL_RESTRICTION.pattern
+    + r"|(?:仅查询|仅在|用户要求|查询[^。;;\r\n]{0,24}时|需要|变化时|"
+    r"标准回答示例|保留负数|若|如果|除非|当|无有效数据|汇总金额为[ \t]*`?NULL`?)"
+    r"[^。\r\n]{0,128}(?:无需|不(?:另行|需要|改变|将|得|能|再|推算|平均|重复)|禁止|仅限|必须|应当|须)"
+    r"|(?:无需重算|不改变[^。；;\r\n]{0,24}定义|不将[^。；;\r\n]{0,48}重复追加)"
+)
+_SCENARIO_REQUIRES_REFERENCE = re.compile(
+    r"[-*]\s+[^。\r\n；;]{1,64}场景通过\s*`requires:\s*\[[A-Z][A-Z0-9]*(?:-[A-Z0-9]+){2,}\]`\s*引用本场景[。.]?"
+)
+_ROUTING_REFERENCE_ACTION = re.compile(r"路由到[^，,。；;\r\n]{1,48}场景[，,]\s*并引用本指标[。.]?")
 
 
 def _claim_matches(rows: list[Record], claim: str, *, allow_fixed_tip=False) -> bool:
@@ -408,7 +444,7 @@ _VARIANT_FIXED_HEADINGS = frozenset(
 _VARIANT_DIMENSION_HEADER = ("维度", "可拆", "来源", "限制")
 
 
-def is_clean_variant_boilerplate(
+def _wave4_variant_boilerplate(
     rows: list[Record], claim: str, *, next_line: str | None = None
 ) -> bool:
     if len(rows) != 1:
@@ -434,7 +470,33 @@ def is_clean_variant_boilerplate(
     )
 
 
-def is_clean_overview_boilerplate(rows: list[Record], claim: str, *, wave3: bool = False) -> bool:
+def is_clean_variant_boilerplate(
+    rows: list[Record], claim: str, *, next_line=None, variant_title=None, in_header_block=True
+) -> bool:
+    if len(rows) != 1 or any(
+        rows[0].get(key) is not None for key in ("start_offset", "end_offset")
+    ):
+        return False
+    text = rows[0].get("text")
+    if any(not isinstance(s, str) or s.splitlines() != [s] for s in (text, claim)):
+        return False
+    if _wave4_variant_boilerplate(rows, claim, next_line=next_line):
+        return True
+    if text != claim:
+        return False
+    if heading := VARIANT_TITLE.fullmatch(text):
+        return is_clean_metric_title(heading[1])
+    if not in_header_block or not is_clean_metric_title(variant_title):
+        return False
+    metric = VARIANT_METRIC.fullmatch(text)
+    return bool(
+        re.fullmatch(r"- variant_id: `[0-9]{3}`", text) or (metric and metric[2] == variant_title)
+    )
+
+
+def is_clean_overview_boilerplate(
+    rows: list[Record], claim: str, *, wave3: bool = False, policy: GuidancePolicy = "wave5"
+) -> bool:
     if is_clean_overview_tip(rows, claim):
         return True
     if not _claim_matches(rows, claim, allow_fixed_tip=True):
@@ -463,8 +525,13 @@ def is_clean_overview_boilerplate(rows: list[Record], claim: str, *, wave3: bool
         if not line:
             continue
         match = metric.fullmatch(line)
+        if policy in ("wave5", "current") and not wave3:
+            match = re.fullmatch(r"\x23 指标[：:][ \t]*(.+)", line)
         if match:
-            if not _is_clean_metric_title(match[1], wave3=wave3):
+            if wave3 or policy in ("wave3", "wave4"):
+                if not _is_clean_metric_title(match[1], wave3=wave3 or policy == "wave3"):
+                    return False
+            elif not is_clean_metric_title(match[1]):
                 return False
             found = True
             continue
@@ -539,7 +606,14 @@ def sql_template_hints(lines: list[Record]) -> Record:
     }
 
 
-def template_guidance(lines: list[Record], *, historical=False, policy: str = "current") -> str:
+def template_guidance(
+    lines: list[Record], *, historical=False, policy: GuidancePolicy = "wave5"
+) -> str:
+    if not historical and policy in ("wave5", "current"):
+        return render_template_guidance(
+            build_template_index(lines),
+            whole_line_numbers={line.get("line_no", n) for n, line in enumerate(lines, 1)},
+        )
     positions = {key: [] for key in ("概览标题", "生成横幅", "对比表头", "固定消歧提示")}
     sql_hints = sql_template_hints(lines)
     tables = observed_distribution_tables(lines)
@@ -562,11 +636,7 @@ def template_guidance(lines: list[Record], *, historical=False, policy: str = "c
             continue
         if fence:
             continue
-        if (
-            not historical
-            and text
-            and is_clean_overview_boilerplate([line], text, wave3=policy == "wave3")
-        ):
+        if not historical and text and is_clean_overview_boilerplate([line], text, policy=policy):
             key = (
                 "概览标题"
                 if text.startswith("#")
@@ -581,7 +651,7 @@ def template_guidance(lines: list[Record], *, historical=False, policy: str = "c
             if policy == "wave3":
                 if wave3_exploratory_filter_table_row(text, table_header_for_row(lines, line_no)):
                     exploratory_filter_lines.append(line_no)
-                if _CONDITIONAL_RESTRICTION.search(text):
+                if _WAVE4_CONDITIONAL_RESTRICTION.search(text):
                     conditional_restriction_lines.append(line_no)
             else:
                 if re.match(r"#{2,6}[ \t]", text):
@@ -594,9 +664,9 @@ def template_guidance(lines: list[Record], *, historical=False, policy: str = "c
                     )
                 ):
                     scenario_reference_lines.append(line_no)
-                if _NORMATIVE_CALCULATION_STEP.search(text):
+                if _WAVE4_NORMATIVE_CALCULATION_STEP.search(text):
                     calculation_lines.append(line_no)
-                if is_clean_variant_boilerplate(
+                if _wave4_variant_boilerplate(
                     [line], text, next_line=lines[n]["text"] if n < len(lines) else None
                 ):
                     variant_lines.append(line_no)
@@ -606,9 +676,11 @@ def template_guidance(lines: list[Record], *, historical=False, policy: str = "c
                 pair = exploratory_filter_table_row(text, header)
                 if pair:
                     exploratory_filter_lines.append(line_no)
-                    if pair[1] == "业务筛选(不固定)" and exploratory_filter_abbreviation(pair[0]):
+                    if pair[1] == "业务筛选(不固定)" and _wave4_exploratory_filter_abbreviation(
+                        pair[0]
+                    ):
                         long_filter_lines.append(line_no)
-                if _CONDITIONAL_RESTRICTION.search(text):
+                if _WAVE4_CONDITIONAL_RESTRICTION.search(text):
                     conditional_restriction_lines.append(line_no)
         if text.startswith("#"):
             metadata = bool(_SOURCE_SECTION.fullmatch(text))
@@ -697,6 +769,170 @@ def template_guidance(lines: list[Record], *, historical=False, policy: str = "c
         "只描述采集过程或一般风险的说明，不要求补齐外部资料。"
         "运行时参数不要求静态实参。实际缺失、无效引用、冲突和影响结果的条件仍须核实。"
     )
+
+
+def build_template_index(lines: list[Record]) -> dict[str, set[int]]:
+    index = defaultdict(set)
+    titles = corroborated_metric_titles(lines)
+    variants = variant_header_titles(lines, titles)
+    headers = two_column_headers(lines)
+    metadata = False
+    for n, line in unfenced_rows(lines):
+        raw = line["text"]
+        text = raw.strip()
+        if not text:
+            continue
+        if text.startswith("\x23"):
+            metadata = bool(_SOURCE_SECTION.fullmatch(text))
+        if is_clean_overview_boilerplate([line], text):
+            key = {"\x23": "概览标题", ">": "生成横幅", "|": "对比表头"}.get(
+                text[0], "固定消歧提示"
+            )
+            index[key].add(n)
+        if is_clean_variant_boilerplate(
+            [line],
+            raw,
+            next_line=lines[n]["text"] if n < len(lines) else None,
+            variant_title=variants.get(n),
+        ):
+            index["变体固定结构"].add(n)
+        if _LINK.search(text) and ("..." in text or "…" in text):
+            index["疑似导航预览"].add(n)
+        if (
+            metadata and text.startswith(("- ", "* ")) and not re.search(r"[，,；;。！？!?]", text)
+        ) or _GENERATED.fullmatch(text.removeprefix("- ")):
+            index["疑似来源声明"].add(n)
+        if _PARAMETER.search(text):
+            index["疑似动态参数"].add(n)
+        header = headers.get(n)
+        if is_anti_pattern_row(raw, header):
+            index["反模式/错正对照表"].add(n)
+            continue
+        if is_property_source_header(header) and is_clean_field_source_row(raw, header):
+            index["物理来源"].add(n)
+            continue
+        if pair := exploratory_filter_table_row(raw, header):
+            index["筛选条件两列表"].add(n)
+            if exploratory_row_abbreviation(*pair):
+                index["可缩写列表"].add(n)
+            continue
+        conditional = _CONDITIONAL_RESTRICTION.search(text)
+        if conditional:
+            index["条件禁令"].add(n)
+        if _NORMATIVE_CALCULATION_STEP.search(text):
+            prohibited = conditional or _CALCULATION_PROHIBITION.search(text)
+            index["计算禁令或免除" if prohibited else "计算口径"].add(n)
+        if conditional:
+            continue
+        cells = table_cells(text, strict=True) if "|" in text else []
+        masked = (
+            mask_metric_subject(text, source_title=next(iter(titles))) if titles and cells else text
+        )
+        if (
+            _SCENARIO_RELATIONSHIP.fullmatch(text)
+            or _SCENARIO_REQUIRES_REFERENCE.fullmatch(text)
+            or (len(cells) == 2 and all(cells) and _ROUTING_REFERENCE_ACTION.fullmatch(cells[1]))
+            or masked != text
+        ) and not narrative_restricted(masked, statement_type="reference", _check_table=False):
+            index["跨文档关系"].add(n)
+    sql = sql_template_hints(lines)
+    index["疑似动态参数"].update(sql["parameter_lines"])
+    index["疑似 SQL 字面量分支"].update(sql["literal_branch_lines"])
+    for table in observed_distribution_tables(lines):
+        start, end = table["start_line"], table["end_line"]
+        index["疑似统计分布表"].add(start)
+        if extract_observed_distribution_tokens(
+            "\n".join(row["text"] for row in lines[start - 1 : end])
+        )[0]:
+            index["观测表"].update(range(start, end + 1))
+    return dict(index)
+
+
+_WAVE5_HINTS = {
+    "变体固定结构": "逐行逐字 skip/note/SKIP_DISTILL，禁止合并或遗漏。",
+    "物理来源": (
+        "每行必须各生成且仅生成一条 skip/note/SKIP_DISTILL，start_line=end_line=该行号，"
+        "偏移为 null。summary_claim 逐字复制完整 Markdown 原行含竖线、反引号和空格，"
+        "禁止省略、合并、改写或并入表头。"
+    ),
+    "筛选条件两列表": (
+        "逐行 filter/primary_def/DEFINITIONAL，summary_claim 只写第一列完整原始谓词，"
+        "applicable_scope 逐字复制第二列完整类型。业务默认筛选和时间筛选始终完整保留。"
+    ),
+    "可缩写列表": (
+        "仅业务筛选(不固定)允许缩写。每个至少4个纯字面量的 IN 或 NOT IN 列表"
+        "逐字保留前三个完整值，余值替换为 `, ...`。CASE 各 WHEN 分别处理，短列表及其余 SQL "
+        "逐字保留，包括 NOT、LIKE、IS NULL、比较符、THEN、ELSE、END 和尾部比较。"
+        "核验不因合规缩写报警。"
+    ),
+    "反模式/错正对照表": (
+        "逐行 boundary/boundary_patch/DEFINITIONAL。左列为禁止的错误做法，"
+        "右列为正确做法。summary_claim 逐字复制完整 Markdown 原行，禁止只提取右列或判定两列矛盾。"
+    ),
+    "跨文档关系": (
+        "逐行 reference/context/SCENARIO_CONTEXT，不省略、不推断链接内容。"
+        "summary_claim 逐字复制完整 Markdown 含首尾竖线、问题、链接文字及路径。"
+    ),
+    "条件禁令": (
+        "约束优先于引用和示例。按 boundary/boundary_patch/DEFINITIONAL 保留引用、"
+        "适用对象、条件及否定，禁止降级为 reference、scenario 或 skip。"
+    ),
+    "计算口径": (
+        "计算对象、汇总顺序、独立计算、同时聚合、四舍五入顺序用 "
+        "definition/primary_def/DEFINITIONAL。完整表达式用 formula/formula/DEFINITIONAL。"
+    ),
+    "计算禁令或免除": (
+        "禁止做法、排除、无需重算、不重复追加、不平均订单级占比按 "
+        "boundary/boundary_patch/DEFINITIONAL。"
+    ),
+}
+
+
+def render_template_guidance(index: dict[str, set[int]], *, whole_line_numbers: set[int]) -> str:
+    parts = []
+    keys = set()
+    for key, positions in index.items():
+        numbers = sorted(positions & whole_line_numbers)
+        if not numbers:
+            continue
+        keys.add(key)
+        label = (
+            str(numbers)
+            if len(numbers) <= 100
+            else f"{numbers[:100]}（仅列示例，规则适用于本片全部符合条件的行）"
+        )
+        parts.append(f"{key}行={label}。" + _WAVE5_HINTS.get(key, ""))
+    if not parts:
+        return ""
+    if "条件禁令" in keys:
+        parts.append("NULL 条件与否定必须保留在 summary_claim，不得仅写入 applicable_scope。")
+    if keys & {"计算口径", "计算禁令或免除"}:
+        parts.append(
+            "先判断是否影响结果。编号步骤不自动属于流程。纯申请、审核、流转才用 "
+            "process/context/SCENARIO_CONTEXT。"
+            "如果准备填写 primary_def 或 DEFINITIONAL，禁止填写 process。"
+        )
+    if keys & {"跨文档关系", "物理来源", "变体固定结构", "概览标题"}:
+        parts.append(
+            "applicable_scope 可为空，使用标题时逐字复制唯一一级标题中的指标名，禁止添加后缀。"
+        )
+    if keys & {"疑似导航预览", "疑似来源声明", "疑似动态参数", "疑似 SQL 字面量分支"}:
+        parts.append(
+            "目录预览、采集说明与运行时参数不要求补齐外部资料或静态实参，实际缺失、无效引用与冲突仍须核实。"
+        )
+    return "\n结构提示仅供对应行核实。" + "".join(parts)
+
+
+COMPACT_GUIDANCE = (
+    "\n仅按原文逐行核验，保留证据位置、条件及例外。标题、来源、导航预览、观测表数据行"
+    "逐字 skip/note/SKIP_DISTILL，不合并表头。业务常见说法或同义表达映射表逐行提取。"
+    "完整表达式用 formula/formula/DEFINITIONAL。未决问题逐项说明位置与影响。\n"
+)
+
+WAVE5_RULE = (
+    "\n否定、例外、适用前提、日期、比较符、阈值及 NULL 条件必须完整保留在 summary_claim 内，"
+    "禁止仅移入 applicable_scope。仅标记的筛选条件两列表行可按专用规则拆分。\n"
+)
 
 
 SCOPE_RULE = """

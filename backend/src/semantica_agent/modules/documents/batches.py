@@ -8,6 +8,7 @@ import re
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from typing import Any
 
 from semantica_agent.request_budget import BudgetError, ModelBudget
@@ -46,6 +47,10 @@ EMPTY = {"candidates": [], "mentions": [], "pending_verification_items": []}
 class Model:
     name: str
     budget: ModelBudget
+    policy: review.GuidancePolicy = "wave4"
+    template_index: dict[str, set[int]] | None = dataclass_field(
+        default=None, compare=False, repr=False
+    )
 
     def check(self, stage: str, data: Record, reserve: int = 0) -> None:
         request = serialize_request(stage, self.name, self.budget, **data)
@@ -61,6 +66,7 @@ class Model:
 class Piece:
     lines: list[Record]
     context: list[Record]
+    guidance: str = ""
 
     def anchor(self) -> Record:
         first, last = self.lines[0], self.lines[-1]
@@ -76,6 +82,12 @@ class Piece:
 
     def payload(self, source: Record) -> Record:
         result = dict(**source, lines=self.lines, context=self.context)
+        if self.guidance:
+            base = result.get("review_guidance", {})
+            result["review_guidance"] = {
+                stage: (base.get(stage, "") if isinstance(base, dict) else base) + self.guidance
+                for stage in ("generate", "verify")
+            }
         if source.get("review_protocol") == REVIEW_PROTOCOL:
             anchor = self.anchor()
             result["review_range"] = {
@@ -165,7 +177,11 @@ def plan_digest(
             identity.append(serialize_request(stage, model.name, model.budget, **source).decode())
     state = hashlib.sha256(json.dumps(identity, sort_keys=True).encode())
     # Include per-piece guidance and physical scope without changing old checkpoints.
-    profile = original if original.get("review_protocol") == REVIEW_PROTOCOL else {}
+    profile = (
+        original
+        if original.get("review_protocol") == REVIEW_PROTOCOL or models[0].policy == "wave5"
+        else {}
+    )
     for piece in pieces:
         state.update(
             json.dumps(piece.payload(profile), sort_keys=True, ensure_ascii=False).encode()
@@ -279,7 +295,18 @@ def plan(
         context = _context(lines, headings, start, breadcrumbs, header, 0)
 
         def whole(count, start=start, context=context):
-            return Piece(lines[start : start + count], context)
+            rows = lines[start : start + count]
+            hints = ""
+            if generate.template_index is not None:
+                whole = {
+                    row["line_no"]
+                    for row in rows
+                    if row.get("start_offset") is None and row.get("end_offset") is None
+                }
+                hints = review.render_template_guidance(
+                    generate.template_index, whole_line_numbers=whole
+                )
+            return Piece(rows, context, hints)
 
         count = _largest_fit(len(lines) - start, whole, check)
         if count:
@@ -592,15 +619,37 @@ def _covers_candidates(piece: Piece, candidates, mentions: Counter) -> bool:
 
 
 def combine(
-    results: list[tuple[Piece, Record, Record]], facts=()
+    results: list[tuple[Piece, Record, Record]], facts=(), *, review_notices=(), policy="wave5"
 ) -> tuple[Record, Record, set[int]]:
     generated = {k: [] for k in EMPTY}
     verification = dict(
         status="ok", verification_diffs=[], verified_mentions=[], pending_verification_items=[]
     )
     warnings = set()
+    wave5 = policy in ("wave5", "current")
     for number, (piece, gen, verified) in enumerate(results, 1):
         gen = references.reconcile(piece, gen, verified, facts)
+        if wave5 and review_notices:
+            whole = {
+                row["line_no"]: row["section_id"]
+                for row in piece.lines
+                if row.get("start_offset") is None and row.get("end_offset") is None
+            }
+            local = [
+                dict(note, section_id=whole[note["start_line"]])
+                for note in review_notices
+                if note.get("start_line") in whole
+            ]
+            gen, verified = gen.copy(), verified.copy()
+            for receipt, key, text_field in (
+                (gen, "pending_verification_items", "reason"),
+                (verified, "pending_verification_items", "reason"),
+                (verified, "verification_diffs", "message"),
+            ):
+                if isinstance(receipt.get(key), list):
+                    receipt[key] = notices.remove_verbatim_notice_copies(
+                        receipt[key], local, text_field=text_field
+                    )
         codes = {}
         anchor = piece.anchor()
         first, last = anchor["start_line"], anchor["end_line"]
@@ -694,7 +743,11 @@ def combine(
             codes["MENTION_COVERAGE_MISMATCH"] = "生成与核验的提及覆盖不一致"
         if codes:
             warnings.add(number)
-        if verified.get("verification_diffs") and isinstance(verified["verification_diffs"], list):
+        if wave5 and verified.get("status") == "warning":
+            verification["status"] = "warning"
+        elif verified.get("verification_diffs") and isinstance(
+            verified["verification_diffs"], list
+        ):
             codes.pop("BATCH_WARNING", None)
         for code, message in codes.items():
             verification["verification_diffs"].append(
@@ -796,18 +849,19 @@ def plan_for_task(
                 continue
             digest = plan_digest(prior, parser, content_hash, endpoint, models, previous)
             if digest == frozen_digest:
-                if renew_verifier and len(previous) == 1:
-                    revised = prior.copy()
-                    if prior.get("anchor_rule") == COMPACT_RULE:
-                        revised["anchor_rule"] = VERIFY_RULE
-                    elif prior.get("anchor_rule") == VERIFY_RULE and verifier_only:
-                        revised["disable_thinking_models"] = [verifier]
-                    if revised != prior and plan(revised, lines, sections, *models) == previous:
-                        return (
-                            revised,
-                            previous,
-                            plan_digest(revised, parser, content_hash, endpoint, models, previous),
-                        )
+                if renew_verifier:
+                    return _renew_verifier(
+                        prior,
+                        previous,
+                        digest,
+                        lines,
+                        sections,
+                        parser,
+                        content_hash,
+                        endpoint,
+                        models,
+                        verifier_only,
+                    )
                 return prior, previous, digest
     source = dict(
         source,
@@ -821,6 +875,28 @@ def plan_for_task(
     pieces = plan(source, lines, sections, *models)
     digest = plan_digest(source, parser, content_hash, endpoint, models, pieces)
     return source, pieces, digest
+
+
+def _renew_verifier(
+    prior, previous, digest, lines, sections, parser, content_hash, endpoint, models, verifier_only
+):
+    if len(previous) == 1:
+        revised = prior.copy()
+        if prior.get("anchor_rule") == COMPACT_RULE:
+            revised["anchor_rule"] = VERIFY_RULE
+        elif (
+            prior.get("anchor_rule") == VERIFY_RULE
+            and verifier_only
+            and not prior.get("disable_thinking_models")
+        ):
+            revised["disable_thinking_models"] = [models[1].name]
+        if revised != prior and plan(revised, lines, sections, *models) == previous:
+            return (
+                revised,
+                previous,
+                plan_digest(revised, parser, content_hash, endpoint, models, previous),
+            )
+    return prior, previous, digest
 
 
 def smaller_plan(source, lines, sections, parser, content_hash, endpoint, models):
@@ -839,38 +915,36 @@ def smaller_plan(source, lines, sections, parser, content_hash, endpoint, models
 def migration_plan(
     settings, names, source, lines, sections, parser, content_hash, endpoint, frozen, renew_verifier
 ):
-    args = (lines, sections, parser, content_hash, endpoint, frozen, renew_verifier)
-    if frozen:
+    args = (lines, sections, parser, content_hash, endpoint)
+    if not frozen:
+        return _migration_plan(settings, names, source, *args, None, False)
+    profiles = [(policy, False, None) for policy in ("wave5", "wave4", "wave3")]
+    profiles.extend(("wave3", True, mode) for mode in (None, True, "prior"))
+    for policy, historical, mode in profiles:
         try:
-            wave3 = _migration_plan(
+            models, matched, recover = _migration_plan(
                 settings,
                 names,
-                source,
+                dict(source, legacy_classify=mode) if mode else source,
                 *args,
-                historical_profile=False,
-                guidance_policy="wave3",
+                frozen,
+                False,
+                historical_profile=historical,
+                guidance_policy=policy,
             )
         except DualModelCallError:
-            pass
-        else:
-            if wave3[1][2] == frozen:
-                return wave3
-        # Only reuse pre-contract or immediately preceding HEAD plans on an exact digest match.
-        for legacy_mode in (None, True, "prior"):
-            try:
-                old = _migration_plan(
-                    settings,
-                    names,
-                    dict(source, legacy_classify=legacy_mode) if legacy_mode else source,
-                    *args,
-                    historical_profile=True,
-                )
-            except DualModelCallError:
-                pass
-            else:
-                if old[1][2] == frozen:
-                    return old
-    return _migration_plan(settings, names, source, *args)
+            continue
+        if matched[2] != frozen:
+            continue
+        if renew_verifier:
+            verifier_only = (
+                names[1] != names[0] and names[1] in settings.zone_a_disable_thinking_models
+            )
+            matched = _renew_verifier(*matched, *args, models, verifier_only)
+        return models, matched, recover
+    raise DualModelCallError(
+        stage="plan", code="BATCH_PLAN_CHANGED", message="冻结计划与当前来源或配置不一致"
+    )
 
 
 def _migration_plan(
@@ -886,13 +960,20 @@ def _migration_plan(
     renew_verifier,
     *,
     historical_profile=False,
-    guidance_policy="current",
+    guidance_policy: review.GuidancePolicy = "wave5",
 ):
     """Prefer deployment-specific migration limits, preserving exact old receipts."""
     source = source.copy()
     facts = source.pop("reference_checks", [])
     notes = source.pop("review_notices", [])
     linked = source.pop("linked_excerpts", [])
+    if guidance_policy == "current":
+        guidance_policy = "wave5"
+    if source.get("legacy_classify"):
+        guidance_policy = "wave3"
+    wave4_notes = source.pop("_wave4_notices", notes)
+    if guidance_policy != "wave5" or historical_profile:
+        notes = wave4_notes
     wave3_replay = source.pop("_wave3_replay", None)
     if guidance_policy == "wave3" or historical_profile:
         if wave3_replay is not None:
@@ -921,7 +1002,17 @@ def _migration_plan(
         max_batch_bytes=settings.zone_a_max_batch_bytes,
         disable_thinking_models=settings.zone_a_disable_thinking_models,
     )
-    hints = template_guidance(lines, historical=historical_profile, policy=guidance_policy)
+    wave5 = guidance_policy == "wave5" and not historical_profile
+    index = review.build_template_index(lines) if wave5 else None
+    hints = (
+        ""
+        if wave5
+        else template_guidance(lines, historical=historical_profile, policy=guidance_policy)
+    )
+
+    def model(name, budget):
+        return Model(name, budget, guidance_policy, index)
+
     legacy_mode = source.get("legacy_classify")
     if legacy_mode is True:
         examples = review.LEGACY_EXAMPLES
@@ -938,15 +1029,25 @@ def _migration_plan(
     else:
         examples = EXAMPLES
         guidance_text = GUIDANCE
-        notice_rule = notices.RULE
-    guided = dict(
-        source, review_guidance={k: guidance_text + v + hints for k, v in examples.items()}
-    )
+        notice_rule = notices.WAVE5_RULE if wave5 else notices.RULE
+
+    def guided_profile(models):
+        text, samples = guidance_text, examples
+        if wave5:
+            available = min(m.budget.window - m.budget.output - m.budget.margin for m in models)
+            if available < 32000:
+                text = GUIDANCE.replace(review.ROUTE_CONTRACT, "")
+                if available < 16000 and (facts or notes):
+                    text = review.COMPACT_GUIDANCE
+                    samples = dict.fromkeys(EXAMPLES, "")
+            text += review.WAVE5_RULE
+        return dict(source, review_guidance={k: text + v + hints for k, v in samples.items()})
+
     if frozen and overrides and all(name in baseline for name in names):
-        old = [Model(name, baseline[name]) for name in names]
+        old = [model(name, baseline[name]) for name in names]
         # The pilot also used the disabled flag on both models. Only accept
         # a historical configuration if the entire stored digest matches.
-        for old_source in (source, guided):
+        for old_source in (source, guided_profile(old)):
             for flags in (opts["disable_thinking_models"], names):
                 try:
                     previous = plan_for_task(
@@ -969,7 +1070,8 @@ def _migration_plan(
                 code="MODEL_WINDOW_UNKNOWN",
                 message="未配置可信的后台模型窗口、输出或安全余量",
             )
-        models.append(Model(name, budget))
+        models.append(model(name, budget))
+    guided = guided_profile(models)
     enabled = all(n in overrides for n in names)
     profiles = []
     if frozen:

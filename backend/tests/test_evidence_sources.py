@@ -89,6 +89,126 @@ def test_two_column_field_source_is_tagged_with_its_frozen_header(kb):
     assert mention["_table_header"] == header
 
 
+@pytest.mark.parametrize(
+    "title",
+    ["样本额(暂)", "特殊样本", "样本有效净额", "样本有效退回利润", "非ABC指标", "有效样本额"],
+)
+def test_wave5_frozen_title_variant_and_anti_pattern_context(kb, title):
+    from test_document_migration import _FakeDualModelClient
+
+    rows = [
+        f"# 口径变体：{title}",
+        "- variant_id: `001`",
+        f"- 业务指标名: `{title}`",
+        f"- 指标组: `{title}`",
+        f"# 指标：{title}",
+        "| 项目 | 口径 |",
+        "|---|---|",
+        "| 物理字段 | `col_a` |",
+        f"| {title} | 见[样本](sample.md) |",
+        "| 错误做法 | 正确做法 |",
+        "|---|---|",
+        "| 取平均 | 先汇总再相除 |",
+    ]
+
+    class Client(_FakeDualModelClient):
+        def generate_structured_candidates(self, **kwargs):
+            mentions = []
+            for row in kwargs["lines"]:
+                n = row["line_no"]
+                if n in (6, 7, 10, 11):
+                    continue
+                kind, role, category = {
+                    9: ("reference", "context", "SCENARIO_CONTEXT"),
+                    12: ("boundary", "boundary_patch", "DEFINITIONAL"),
+                }.get(n, ("skip", "note", "SKIP_DISTILL"))
+                mentions.append(
+                    dict(
+                        section_id=row["section_id"],
+                        start_line=n,
+                        end_line=n,
+                        normalized_term=title,
+                        statement_type=kind,
+                        mention_role=role,
+                        triage_category=category,
+                        summary_claim=row["text"],
+                        business_domain="样本",
+                        applicable_scope=title,
+                        unresolved_terms=[],
+                    )
+                )
+            return dict(
+                mentions=mentions,
+                candidates=[
+                    dict(
+                        term=title,
+                        section_id=m["section_id"],
+                        start_line=m["start_line"],
+                        end_line=m["end_line"],
+                        summary=m["summary_claim"],
+                    )
+                    for m in mentions
+                ],
+                pending_verification_items=[],
+            )
+
+    client, settings = kb
+    client.app.state.zone_a_migration_client = Client()
+    body = "\n".join(rows).encode()
+    item = client.post(
+        ZONE + "/documents", files=[("files", ("sample.md", body, "text/markdown"))]
+    ).json()["data"]["items"][0]
+    task = client.post(f"{ZONE}/migration-tasks/{item['task_id']}/run").json()["data"]
+    assert task["status"] == "migrating", task
+    confirm(client, settings, task)
+    params = scope(client)
+    items = {anchor["start_line"]: mention for mention, anchor, _ in read(params, title)}
+    assert set(items) == {1, 2, 3, 4, 5, 8, 9, 12}
+    for n in (1, 2, 3, 4, 5, 8, 9):
+        assert items[n]["_source_titles"] == [title]
+    assert all(items[n]["_source_kind"] == "VARIANT_BOILERPLATE" for n in (1, 2, 3, 4))
+    assert items[5]["_source_kind"] == "OVERVIEW_BOILERPLATE"
+    assert items[8]["_source_kind"] == "FIELD_SOURCE"
+    assert items[12]["_table_header"] == rows[9]
+
+
+@pytest.mark.parametrize("title", ["有效时段", "有效至", "有效期内", "有效状态"])
+def test_wave5_frozen_field_excludes_temporal_titles(kb, title):
+    from test_document_migration import _FakeDualModelClient
+
+    row = "| 物理字段 | `col_a` |"
+
+    class Client(_FakeDualModelClient):
+        def generate_structured_candidates(self, **kwargs):
+            result = super().generate_structured_candidates(**kwargs)
+            result["mentions"][0].update(
+                section_id=kwargs["lines"][-1]["section_id"],
+                start_line=4,
+                end_line=4,
+                normalized_term="样本",
+                summary_claim=row,
+                triage_category="SKIP_DISTILL",
+                mention_role="note",
+                statement_type="skip",
+                applicable_scope="",
+                unresolved_terms=[],
+            )
+            return result
+
+    client, settings = kb
+    client.app.state.zone_a_migration_client = Client()
+    body = f"# 口径变体：{title}\n| 项目 | 口径 |\n|---|---|\n{row}".encode()
+    item = client.post(
+        ZONE + "/documents", files=[("files", ("sample.md", body, "text/markdown"))]
+    ).json()["data"]["items"][0]
+    task = client.post(f"{ZONE}/migration-tasks/{item['task_id']}/run").json()["data"]
+    assert task["status"] == "migrating", task
+    confirm(client, settings, task)
+    ((mention, _, _),) = read(scope(client), "样本")
+    assert mention["_source_kind"] == "FIELD_SOURCE"
+    assert mention["_source_titles"] is None
+
+
 def test_s04_variant_boilerplate_and_corroborated_special_scope_survive_s16(kb):
     from test_document_migration import _FakeDualModelClient
 

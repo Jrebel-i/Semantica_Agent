@@ -51,6 +51,16 @@ RULE = (
     F8A4D1E_RULE + "\n概览标题、横幅、固定提示与观测表数据行逐行原样 skip/note/SKIP_DISTILL"
     "（start_line=end_line），表头不并入数据，独立业务规则与限定照常核验。\n"
 )
+WAVE5_RULE = (
+    RULE
+    + """
+DOCUMENT_REVIEW、SCHEMA、LINEAGE、LINEAGE_MISSING 仅提示佐证范围。草稿、审核中、Owner 待确认、
+缺审核人或日期、仅缺上游加工血缘，均不得单独生成 pending_verification_items、
+verification_diffs 或 warning。
+按原文提取表列、用途及口径，不宣称已用生产数据或血缘验证加工逻辑。生效审批前提未满足、证据矛盾、
+必要映射缺失、来源不明、独立公式、必要过滤、范围或例外缺失及真实歧义冲突仍须阻断，写明受影响原文、缺陷及结果影响。
+"""
+)
 _NAV = re.compile(
     r"导航|消歧|目录|索引|概览|索引页|\b(?:index|navigation|overview|directory)\b", re.I
 )
@@ -75,7 +85,7 @@ def _extension_lines(target):
     return lines
 
 
-def collect(lines, facts, lineage):
+def collect(lines, facts, lineage, *, policy="wave5"):
     """Require a real local target, navigation heading and Markdown table row."""
     notes = []
     if not lines or any(
@@ -94,7 +104,12 @@ def collect(lines, facts, lineage):
                         add(
                             "DOCUMENT_REVIEW",
                             i,
-                            "文档仍处于草稿或审核阶段。提取候选不代表批准生效。",
+                            "文档仍处于草稿或审核阶段。提取候选不代表批准生效。"
+                            if policy in ("wave3", "wave4")
+                            else (
+                                "文档流程信息：当前为草稿或审核阶段。状态及维护人待确认仅记录为流程元数据，"
+                                "不影响原文候选提取。候选不代表已批准生效。"
+                            ),
                         )
                         break
                 break
@@ -148,13 +163,23 @@ def collect(lines, facts, lineage):
             add(
                 "LINEAGE",
                 f["line"],
-                f"静态血缘显示 {f['target']} 依赖 {f['source']}，未核实加工条件。",
+                f"静态血缘显示 {f['target']} 依赖 {f['source']}，未核实加工条件。"
+                if policy in ("wave3", "wave4")
+                else (
+                    f"静态血缘佐证：{f['target']} 依赖 {f['source']}。"
+                    "该信息仅证明依赖关系，不证明具体加工条件。"
+                ),
             )
         if not lineage:
             add(
                 "LINEAGE_MISSING",
                 columns[0]["line"],
-                "匹配列未取得可用的上游列血缘，无法据此核实加工逻辑。",
+                "匹配列未取得可用的上游列血缘，无法据此核实加工逻辑。"
+                if policy in ("wave3", "wave4")
+                else (
+                    "佐证范围：本次已取得表列存在性信息，未取得可用上游列血缘。"
+                    "按原文记录字段用途，不推断加工逻辑已经验证。单纯缺少补充血缘不构成原文提取缺陷。"
+                ),
             )
     distribution_tables = review.observed_distribution_tables(lines)
     for table in distribution_tables[:8]:
@@ -369,7 +394,7 @@ def excerpts(session, project_id, lines, facts, notes, *, bodies: dict[str, str]
 
 
 def remove_verbatim_notice_copies(
-    items: list[dict], notes: list[dict], *, text_field: str
+    items: list[dict], notes: list[dict], *, text_field: str, policy="wave5"
 ) -> list[dict]:
     kept = []
     for item in items:
@@ -377,6 +402,29 @@ def remove_verbatim_notice_copies(
         if isinstance(item, dict) and isinstance(item.get(text_field), str):
             for note in notes:
                 if not isinstance(note, dict) or not isinstance(note.get("message"), str):
+                    continue
+                if policy in ("wave5", "current") and (
+                    item[text_field] != note["message"]
+                    or type(item.get("start_line")) is not int
+                    or ("section_id" in item and item["section_id"] != note.get("section_id"))
+                    or item.get("end_line") not in (None, note.get("end_line", note["start_line"]))
+                    or any(item.get(key) is not None for key in ("start_offset", "end_offset"))
+                    or any(
+                        value
+                        and key
+                        not in {
+                            text_field,
+                            "code",
+                            "start_line",
+                            "end_line",
+                            "section_id",
+                            "item_id",
+                            "diff_id",
+                            "severity",
+                        }
+                        for key, value in item.items()
+                    )
+                ):
                     continue
                 if item[text_field].strip() != note["message"].strip():
                     continue

@@ -9,9 +9,11 @@ from dataclasses import dataclass, field
 from pydantic import ValidationError
 
 from semantica_agent.modules.semantics.batch_validator import BatchFileChangeInput
+from semantica_agent.modules.semantics.extensions import rule_has_expression
 from semantica_agent.modules.semantics.ledger import bind_concept
 from semantica_agent.modules.semantics.mapping_types import build_assets
 from semantica_agent.modules.semantics.native import (
+    BusinessRule,
     Invalid,
     PendingMetric,
     _check_business_text,
@@ -19,7 +21,13 @@ from semantica_agent.modules.semantics.native import (
 )
 from semantica_agent.modules.semantics.topics import parse_topic, sha
 
-from .evidence_identity import Rule, Statement, overlaps, semantic_fingerprint
+from .evidence_identity import (
+    Rule,
+    Statement,
+    equivalent_formula_surfaces,
+    overlaps,
+    semantic_fingerprint,
+)
 from .feedback import digest
 from .formula_syntax import aggregate_operands, looks_like_aggregate, split_top_level_assignment
 from .sql_variant_admission import (
@@ -29,9 +37,14 @@ from .sql_variant_admission import (
 )
 from .sql_variant_plan import (
     VariantConflict,
+    _equivalent_formula_groups,
+    contains_abbreviated_aggregate,
+    contains_sql_predicate_or_expression,
     document_variants,
+    mapping_context_matches,
     source_pairs,
     supported_dimensions,
+    unsafe_public_text,
     variant_dataset,
     variant_metric,
 )
@@ -48,6 +61,9 @@ _AMBIGUOUS_OWNER = AdmissionBlocker(
     code="AMBIGUOUS_SIBLING_OWNER",
     message="同篇文档包含多个 SQL 变体，筛选或维度归属不唯一",
     location="siblings",
+)
+_METRIC_COLLISION = AdmissionBlocker(
+    code="METRIC_CONFLICT", message="同一指标标识缺少一致的物理绑定或口径", location="metrics"
 )
 _RESTRICTIONS = AdmissionBlocker(
     code="UNSUPPORTED_RESTRICTIONS",
@@ -126,6 +142,68 @@ def _scope(r):
     )
 
 
+def _business_entry(rule: Rule, concept_ref: str) -> dict:
+    description = rule.assertion
+    if rule.statement_type == "definition" and rule.object in ("数据范围", "数据快照"):
+        match = re.fullmatch(r"(数据范围|数据快照)[ \t]*=[ \t]*([^=\r\n`]+)", description)
+        if match and match[1] == rule.object and match[2].strip():
+            description = f"{rule.object}：{match[2].strip()}"
+    entry = dict(
+        ref=f"rule:{_domain(rule.business_domain)}__r{digest(rule.model_dump())[:24]}",
+        display_name=rule.target,
+        description=description,
+        scope=_scope(rule),
+        concept_refs=[concept_ref],
+        conditions=rule.conditions,
+        exceptions=rule.exceptions,
+    )
+    for key in ("effective_from", "effective_to"):
+        if value := getattr(rule, key):
+            entry[key] = value
+    return entry
+
+
+def _business_rule_compatible(rule: Rule) -> bool:
+    entry = _business_entry(rule, "concept:domain__subject")
+    if any(
+        rule_has_expression(value) or contains_sql_predicate_or_expression(value)
+        for value in (
+            entry["description"],
+            entry["scope"],
+            rule.target,
+            *rule.conditions,
+            *rule.exceptions,
+        )
+    ):
+        return False
+    try:
+        BusinessRule.model_validate(entry)
+        check_scalars(entry)
+        for key, value in entry.items():
+            _check_business_text(key, json.dumps(value, ensure_ascii=False))
+    except (ValidationError, Invalid):
+        return False
+    return True
+
+
+def _business_compatible(statement: Statement) -> bool:
+    if isinstance(statement, Rule):
+        if statement.statement_type != "formula":
+            return _business_rule_compatible(statement)
+        values = (statement.target, statement.object, statement.applicable_scope)
+    elif statement.statement_type in ("process", "scenario"):
+        values = (statement.target, statement.assertion)
+    else:
+        return True
+    return not any(unsafe_public_text(value) for value in values)
+
+
+def _propagate_formula_route(primary: Claim, corroborating: list[Claim]) -> None:
+    for claim in corroborating:
+        claim.route(primary.destination, primary.ref, primary.reason)
+        claim.other = deepcopy(primary.other)
+
+
 def _extension(doc):
     return doc.setdefault("annotations", {}).setdefault("semantica", {"schema_version": 1})
 
@@ -137,6 +215,25 @@ def _aliases(asset):
         for s in (asset.name, data.get("name", ""), *data.get("ai_context", {}).get("synonyms", []))
         if s
     }
+
+
+def asset_applicable_scope(asset, rule=None):
+    if asset.kind == "pending_metric":
+        raw = (asset.payload.get("scope") or "").strip()
+        if not raw:
+            return None
+        parts = raw.split(" · ")
+        if len(parts) == 7:
+            return parts[2] if rule is None or parts[0] == rule.business_domain else None
+        return raw
+    desc = asset.payload.get("description", "")
+    last_parts = desc.split("\n")[-1].split(" · ")
+    if len(last_parts) == 7 and (rule is None or last_parts[0] == rule.business_domain):
+        return last_parts[2]
+    parts = desc.split(" · ")
+    if len(parts) >= 2 and (rule is None or parts[0] == rule.object):
+        return parts[1]
+    return None
 
 
 def _operands(formula: str) -> str | frozenset[str]:
@@ -174,10 +271,12 @@ class NativePlan:
         document_texts=None,
         document_lines=None,
         sql_variant_evidence=None,
+        excluded_spans=None,
     ):
         self.zone_b_catalog = zone_b_catalog
         self.document_texts = document_texts or {}
         self.document_lines = document_lines or {}
+        self.excluded_spans = excluded_spans or {}
         self.variant_domains = {}
         self.sql_variant_evidence = sql_variant_evidence or {}
         self.review_blockers: list[dict] = []
@@ -402,18 +501,7 @@ class NativePlan:
             owner, concept_ref = draft
         if concepts:
             concept_ref = concepts[0].ref
-        entry = dict(
-            ref=f"rule:{_domain(domain)}__r{digest(r.model_dump())[:24]}",
-            display_name=r.target,
-            description=r.assertion,
-            scope=_scope(r),
-            concept_refs=[concept_ref],
-            conditions=r.conditions,
-            exceptions=r.exceptions,
-        )
-        for field_name in ("effective_from", "effective_to"):
-            if value := getattr(r, field_name):
-                entry[field_name] = value
+        entry = _business_entry(r, concept_ref)
         rules = self.matches(r, {"rule"})
         if rules:
             expected = [rule_identity(entry)]
@@ -494,22 +582,7 @@ class NativePlan:
         return sorted(found)
 
     def _asset_applicable_scope(self, asset, rule):
-        if asset.kind == "pending_metric":
-            raw = (asset.payload.get("scope") or "").strip()
-            if not raw:
-                return None
-            parts = raw.split(" · ")
-            if len(parts) == 7:
-                return parts[2] if parts[0] == rule.business_domain else None
-            return raw
-        desc = asset.payload.get("description", "")
-        last_parts = desc.split("\n")[-1].split(" · ")
-        if len(last_parts) == 7 and last_parts[0] == rule.business_domain:
-            return last_parts[2]
-        parts = desc.split(" · ")
-        if len(parts) >= 2 and parts[0] == rule.object:
-            return parts[1]
-        return None
+        return asset_applicable_scope(asset, rule)
 
     def _metric_matches(self, rule):
         candidates = self.matches(rule, {"metric", "pending_metric"})
@@ -542,12 +615,19 @@ class NativePlan:
                 if a.kind == "metric":
                     same = not deps and same_metric(r, a, _scope(r), self.assets)
                 if same:
+                    if a.kind == "metric" and not self._mapping_context_ok(claim):
+                        self._block_claims([claim], a.ref, [_METRIC_COLLISION])
+                        return
                     metrics[r.target.casefold()] = a.ref
                     return claim.route("reuse", a.ref, "已发布指标及口径一致")
             return claim.conflict(existing)
         ref = metrics[r.target.casefold()]
-        if not deps and owner and self.formal(r, owner, ref):
-            return claim.route("metric", ref, "已核对逻辑字段与 B 区来源，正式指标候选仍须审批")
+        if not deps and owner and self._formal_dataset(r, owner) is not None:
+            if not self._mapping_context_ok(claim):
+                self._block_claims([claim], ref, [_METRIC_COLLISION])
+                return
+            if self.formal(r, owner, ref):
+                return claim.route("metric", ref, "已核对逻辑字段与 B 区来源，正式指标候选仍须审批")
         entry = dict(
             ref=ref,
             display_name=r.target,
@@ -570,11 +650,12 @@ class NativePlan:
         _extension(owner).setdefault("pending_metrics", []).append(entry)
         claim.route("pending_metrics", ref, "待绑定，不能取数")
 
-    def formal(self, r, owner, ref):
+    def _formal_dataset(self, r, owner):
         target, expression = split_top_level_assignment(r.formula)
         match = re.fullmatch(r"(SUM|COUNT|AVG|MIN|MAX)\(([A-Za-z][A-Za-z0-9_]*)\)", expression)
         if (
-            target != r.target
+            owner is None
+            or target != r.target
             or not match
             or r.conditions
             or r.exceptions
@@ -582,9 +663,9 @@ class NativePlan:
             or r.effective_to
             or "不适用" in (r.unit, r.grain, r.precision)
         ):
-            return False
+            return None
         if r.target.casefold() in expression.casefold() or not r.object or not r.applicable_scope:
-            return False
+            return None
         models = {
             d["semantic_model_ref"]["name"]
             for p, d in self.docs.items()
@@ -599,12 +680,17 @@ class NativePlan:
             and [r.grain]
             == (ds.get("nonportable_extensions") or [{"data": {}}])[0]["data"].get("grain")
         ]
-        if len(datasets) != 1:
+        return datasets[0] if len(datasets) == 1 else None
+
+    def formal(self, r, owner, ref):
+        dataset = self._formal_dataset(r, owner)
+        if dataset is None:
             return False
+        _, expression = split_top_level_assignment(r.formula)
         data = dict(schema_version=1, ref=ref, unit=r.unit)
         if r.business_domain in self.topics:
             data["knowledge_refs"] = deepcopy(self.topics[r.business_domain])
-        datasets[0].setdefault("metrics", []).append(
+        dataset.setdefault("metrics", []).append(
             dict(
                 name=ref.split("__")[1],
                 display_name=r.target,
@@ -653,11 +739,37 @@ class NativePlan:
         _extension(owner).setdefault("scenarios", []).append(entry)
         claim.route("scenario", ref, "场景按稳定标识引用同一指标")
 
+    def _mapping_context_ok(self, claim):
+        grain = claim.statement.grain
+        return all(
+            mapping_context_matches(self.document_texts[pair], grain)
+            for pair in source_pairs(claim)
+            if pair in self.document_texts
+        )
+
+    def _same_mapped_formula(self, first, second):
+        left, right = first.statement, second.statement
+        if not equivalent_formula_surfaces(left, right):
+            return False
+        owner = self.owner(left.business_domain)[1]
+        dataset = self._formal_dataset(left, owner)
+        if dataset is None or dataset is not self._formal_dataset(right, owner):
+            return False
+        return all(
+            mapping_context_matches(self.document_texts[pair], left.grain)
+            for pair in source_pairs(first) | source_pairs(second)
+            if pair in self.document_texts
+        )
+
     def plan_metrics(self, domain, group, formulas):
         versions = defaultdict(list)
+        corroborating = {}
+        by_ref = {}
+        rhs = {}
         for key, claims in formulas.items():
             scopes = {c.statement.applicable_scope for c in claims}
-            for c in claims:
+            for c, *others in _equivalent_formula_groups(claims):
+                corroborating[id(c)] = others
                 r = c.statement
                 matches = self._metric_matches(r)
                 suffix = (
@@ -672,6 +784,20 @@ class NativePlan:
                     ref = f"metric:{_domain(domain)}__m{digest(suffix, r.applicable_scope)[:20]}"
                 else:
                     ref = legacy
+                rhs[id(c)] = split_top_level_assignment(r.formula or "")[1]
+                previous = by_ref.get(ref)
+                if previous is not None:
+                    if rhs[id(previous)] == rhs[id(c)] and self._same_mapped_formula(previous, c):
+                        corroborating[id(previous)].extend([c, *others])
+                        continue
+                    if (
+                        looks_like_aggregate(rhs[id(c)])
+                        or looks_like_aggregate(rhs[id(previous)])
+                        or formula_identity(previous.statement) == formula_identity(r)
+                    ):
+                        self._block_claims([previous, c], ref, [_METRIC_COLLISION])
+                        return
+                by_ref[ref] = c
                 versions[key].append((c, ref))
         for key, items in versions.items():
             for c, ref in items:
@@ -682,6 +808,10 @@ class NativePlan:
                     if other is not c
                     and r.applicable_scope == other.statement.applicable_scope
                     and formula_identity(other.statement) != formula_identity(r)
+                    and (
+                        rhs[id(other)] != rhs[id(c)]
+                        or not equivalent_formula_surfaces(other.statement, r)
+                    )
                     and overlaps(
                         r.effective_from,
                         r.effective_to,
@@ -719,6 +849,11 @@ class NativePlan:
                         raise ValueError("指标依赖的有效期缺失或有歧义")
                     metrics[name] = active[0]
                 self.metric(c, metrics)
+                if self.review_blockers:
+                    return
+        for items in versions.values():
+            for c, _ in items:
+                _propagate_formula_route(c, corroborating[id(c)])
         for c in group:
             if c.statement.statement_type == "scenario":
                 if any(
@@ -755,7 +890,8 @@ class NativePlan:
     def _mount_unbound_variant(self, candidate, ref, filters, missing_table):
         rule = candidate.claim.statement
         evidence = candidate.evidence
-        group = [candidate.claim, *candidate.peers]
+        formula_claims = [candidate.claim, *candidate.corroborating, *candidate.metadata]
+        group = candidate.claims
         definition = dict(
             formula_fingerprint=semantic_fingerprint(rule),
             formula=evidence.formula,
@@ -772,8 +908,10 @@ class NativePlan:
         )
         paragraphs = {"formula": reason}
         spans = defaultdict(list)
-        spans["formula"].extend(candidate.claim.spans())
-        roles = {id(candidate.claim): "formula"}
+        roles = {}
+        for claim in formula_claims:
+            spans["formula"].extend(claim.spans())
+            roles[id(claim)] = "formula"
         explanations = {
             "required": "计算时须应用业务文档规定的固定筛选条件。",
             "exploratory": "探索性筛选仅供分析参考，不作为固定条件。",
@@ -845,31 +983,30 @@ class NativePlan:
             raise VariantConflict("TOPIC_CONFLICT", "已有专题与说明不一致", "knowledge_refs")
         if not existing:
             pending.append(entry)
-        if topic_path not in self.docs:
+        if topic_path not in self.before:
             self.docs[topic_path] = topic
-
-            for role, section in sections.items():
-                anchor = section["section_anchor"]
-                previous = next(
-                    (
-                        b
-                        for b in self.bindings
-                        if b.knowledge_ref == topic["ref"] and b.section_anchor == anchor
-                    ),
-                    None,
+        for role, section in sections.items():
+            anchor = section["section_anchor"]
+            previous = next(
+                (
+                    b
+                    for b in self.bindings
+                    if b.knowledge_ref == topic["ref"] and b.section_anchor == anchor
+                ),
+                None,
+            )
+            if previous:
+                self.bindings.remove(previous)
+                spans[role].extend(previous.source_evidence_refs)
+            unique = {tuple(s.model_dump().values()): s for s in spans[role]}
+            self.bindings.append(
+                TopicBinding(
+                    knowledge_ref=topic["ref"],
+                    section_anchor=anchor,
+                    content_sha256=section["content_sha256"],
+                    source_evidence_refs=[unique[k] for k in sorted(unique)],
                 )
-                if previous:
-                    self.bindings.remove(previous)
-                    spans[role].extend(previous.source_evidence_refs)
-                unique = {tuple(s.model_dump().values()): s for s in spans[role]}
-                self.bindings.append(
-                    TopicBinding(
-                        knowledge_ref=topic["ref"],
-                        section_anchor=anchor,
-                        content_sha256=section["content_sha256"],
-                        source_evidence_refs=[unique[k] for k in sorted(unique)],
-                    )
-                )
+            )
         for claim in group:
             role = roles[id(claim)]
             section = sections[role]
@@ -884,10 +1021,13 @@ class NativePlan:
         self.unbound_variant_refs.add(ref)
         self.variant_domains[ref] = rule.business_domain
 
-    def _review_variant(self, group, evidence, blockers, ref=None):
-        ref = ref or stable_variant_metric_ref(
+    def _review_variant(self, group, evidence, blockers):
+        ref = stable_variant_metric_ref(
             evidence.domain, evidence.metric_name, evidence.filter_predicates
         )
+        self._block_claims(group, ref, blockers)
+
+    def _block_claims(self, group, ref, blockers):
         diagnostics = [
             dict(
                 code=b.code,
@@ -933,7 +1073,7 @@ class NativePlan:
             if self.docs.get(topic_path, doc) != doc:
                 raise VariantConflict("TOPIC_CONFLICT", "已有专题与说明不一致", "knowledge_refs")
             section = doc["sections"][0]
-            if topic_path not in self.before:
+            if spans:
                 previous = next((b for b in self.bindings if b.knowledge_ref == doc["ref"]), None)
                 if previous:
                     spans.update(
@@ -945,9 +1085,10 @@ class NativePlan:
                         knowledge_ref=doc["ref"],
                         section_anchor=section["section_anchor"],
                         content_sha256=section["content_sha256"],
-                        source_evidence_refs=list(spans.values()),
+                        source_evidence_refs=[spans[k] for k in sorted(spans)],
                     )
                 )
+            if topic_path not in self.before:
                 self.docs[topic_path] = doc
             for c in group[1:]:
                 if c.statement.statement_type != "filter" or not any(
@@ -978,16 +1119,34 @@ class NativePlan:
         self.sql_variant_refs.add(ref)
         self.variant_domains[ref] = group[0].statement.business_domain
         for c in group:
-            c.route("metric", ref, "已核实冻结快照的物理来源、粒度和逻辑字段，待人工审校")
+            c.route(
+                "reuse" if ref in self.assets else "metric",
+                ref,
+                "已核实冻结快照的物理来源、粒度和逻辑字段，待人工审校",
+            )
 
     def _has_unsupported_restrictions(self, candidate):
         rule, peers, evidence = candidate.claim.statement, candidate.peers, candidate.evidence
         if (
-            rule.conditions
+            candidate.unrecoverable_filter
+            or rule.conditions
             or rule.exceptions
             or rule.effective_from
             or rule.effective_to
             or rule.precision != "不适用"
+            or any(
+                unsafe_public_text(value)
+                for value in (
+                    rule.target,
+                    rule.object,
+                    rule.applicable_scope,
+                    rule.business_domain,
+                    rule.grain,
+                    rule.unit,
+                    *evidence.explanatory_notes,
+                )
+            )
+            or any(unsafe_public_text(note) for row, _, _ in candidate.rows for note in row.notes)
         ):
             return True
         accounted = {
@@ -1034,6 +1193,7 @@ class NativePlan:
                 self.document_lines.get(pair, {}),
                 self.sql_variant_evidence,
                 all_targets=all_targets,
+                excluded_spans=self.excluded_spans,
             )
             candidates.extend(variants)
             for peer in ambiguous:
@@ -1045,7 +1205,7 @@ class NativePlan:
         for candidate in candidates:
             rule = candidate.claim.statement
             evidence = candidate.evidence
-            group = [candidate.claim, *candidate.peers]
+            group = candidate.claims
             if any(id(c) in routed for c in group):
                 raise ValueError("同一陈述存在多个 SQL 变体归属")
             routed.update(id(c) for c in group)
@@ -1069,6 +1229,7 @@ class NativePlan:
             else:
                 self._review_variant(group, evidence, proof.blockers)
         by_legacy_ref = defaultdict(list)
+        contexts = {}
         for candidate, proof in verified:
             ev = candidate.evidence
             filters = proof.admitted.required_filters if proof.admitted else proof.rewritten_filters
@@ -1080,7 +1241,7 @@ class NativePlan:
                 items, key=lambda v: v[0].claim.statement.applicable_scope
             ):
                 rule = candidate.claim.statement
-                group = [candidate.claim, *candidate.peers]
+                group = candidate.claims
                 scoped = stable_variant_metric_ref(
                     rule.business_domain, rule.target, filters, variant_scope=rule.applicable_scope
                 )
@@ -1091,6 +1252,16 @@ class NativePlan:
                 if prior:
                     prior_scope = self._asset_applicable_scope(prior, rule)
                     ref = scoped if prior_scope and prior_scope != rule.applicable_scope else legacy
+                context = (
+                    proof.admitted,
+                    rule.model_dump(exclude={"assertion", "formula"}),
+                    candidate.evidence.formula,
+                    split_top_level_assignment(rule.formula or "")[1],
+                )
+                if ref in contexts and (not proof.admitted or contexts[ref] != context):
+                    self._block_claims(group, ref, [_METRIC_COLLISION])
+                    continue
+                contexts[ref] = context
                 try:
                     if proof.admitted:
                         if ref in self.unbound_variant_refs:
@@ -1111,7 +1282,7 @@ class NativePlan:
                     blocker = AdmissionBlocker(
                         code=exc.code, message=str(exc), location=exc.location
                     )
-                    self._review_variant(group, candidate.evidence, [blocker], ref)
+                    self._block_claims(group, ref, [blocker])
         self.assets = build_assets(self.docs, include_yaml=False)
         for ref in sorted(self.sql_variant_refs | self.unbound_variant_refs):
             asset = self.assets[ref]
@@ -1121,10 +1292,35 @@ class NativePlan:
         return routed
 
     def build(self):
-        groups = defaultdict(list)
         variants = (
             self._plan_variants() if self.warehouse and self.zone_b_catalog is not None else set()
         )
+        for claim in self.claims:
+            rule = claim.statement
+            if id(claim) in variants:
+                continue
+            if contains_abbreviated_aggregate(rule.assertion):
+                code, message = "AGGREGATE_OWNER_UNPROVEN", "请核对同篇文档中唯一的完整聚合公式依据"
+            elif not _business_compatible(rule):
+                code, message = (
+                    "BUSINESS_RULE_UNSUPPORTED",
+                    "业务规则含未核实的公式或物理条件，请核对指标归属",
+                )
+            else:
+                continue
+            claim.route("review_blocker", "", f"[{code}] {message}")
+            self.review_blockers.append(
+                dict(
+                    code=code,
+                    location="assertion",
+                    message=message,
+                    target_ref=stable_variant_metric_ref(
+                        rule.business_domain or rule.target, rule.target
+                    ),
+                )
+            )
+        if not self.review_blockers:
+            self._plan_business(variants)
         if self.review_blockers:
             first = self.review_blockers[0]
             for c in self.claims:
@@ -1148,6 +1344,10 @@ class NativePlan:
             self.assets = build_assets(self.docs, include_yaml=False)
             self.field_pairs.clear()
             return []
+        return self._changes()
+
+    def _plan_business(self, variants):
+        groups = defaultdict(list)
         for c in self.claims:
             if id(c) in variants:
                 continue
@@ -1181,6 +1381,10 @@ class NativePlan:
                     key = r.target.casefold()
                     formulas[key].append(c)
             self.plan_metrics(domain, group, formulas)
+            if self.review_blockers:
+                return
+
+    def _changes(self):
         if any(not c.destination for c in self.claims):
             raise ValueError("必要陈述未完成分流")
         return [

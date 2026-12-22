@@ -284,6 +284,7 @@ def gather_many(engine, settings, *, user_id, frozen, targets):
             table_header=mention.get("_table_header"),
             section_title=mention.get("_section_title"),
             next_line=mention.get("_next_line"),
+            variant_title=mention.get("_variant_title"),
             source_titles=mention.get("_source_titles"),
         )
         if (

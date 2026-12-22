@@ -3,10 +3,13 @@
 import json
 import re
 import unicodedata
+from functools import lru_cache
 from itertools import combinations
-from typing import Annotated
+from typing import Annotated, NamedTuple
 
+import sqlglot
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from sqlglot import exp
 
 from semantica_agent.modules.documents.review import (
     is_clean_overview_boilerplate,
@@ -36,14 +39,21 @@ from .evidence_identity import (
     Narrative,
     Statement,
     conflicts,
+    equivalent_formula_surfaces,
     evidence_fingerprint,
     semantic_fingerprint,
 )
 from .formula_syntax import (
     continues_aggregate_sql,
+    expression_tokens,
     looks_like_aggregate,
     split_top_level_assignment,
     valid_verbatim_aggregate,
+)
+from .sql_variant_plan import (
+    _DEFAULT_SCOPE_LABEL,
+    contains_sql_arithmetic,
+    contains_sql_qualified_ref,
 )
 
 _Key = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^\S+$")]
@@ -211,22 +221,19 @@ MAP_SYSTEM = (
    "- **主体**：..." 前缀以及 Markdown 表格行首行尾竖线 "| ... |"，严禁删去前缀或截断）。
    summary_claim 仅供理解，禁止将其作为原文、断言或公式依据，禁止补写解释性文字。
 
-3. object 优先逐字复制明确提供的提及对象。
-   无明确对象的两列 Markdown 表格中，definition、enum、boundary、exception 的 object
-   为去掉引号、粗体及反引号的首列主体。聚合公式的 object 必须是 batch target，
-   禁止使用首列标签或 SQL 操作数。filter 的 object 必须是条件表达式中唯一的 SQL 物理字段，
-   不得使用首列标签或 batch target。
-   多个提及对象、缺少唯一筛选字段或存在多个筛选字段无法确定时，
-   返回 rule_ids=[] 并填写 pending_reason。
-   无明确对象且原文为独立 SQL 聚合公式时，object 逐字复制输入 target，
-   严禁使用 applicable_scope 或 SQL 操作数字段。简单字段筛选使用原文等式左侧字段名。
-   其他情况（含 definition 等非公式陈述）的 object 必须逐字取自 source.text，
-   仅填核心业务主体词（不带外侧装饰性中英文引号；若行首为 "- **主体**：..." 形式取主体本身；
-   Markdown 表格优先取首列主体单元格），严禁将 applicable_scope 复制为 object，
-   不得填写 source.text 中未出现的标题或改写名称，无法确定则标记待核实。
+3. object 须与明确提及一致，且不得违反原文结构。
+   两列 definition、enum、boundary、exception 取去外饰的首列主体。
+   definition 的“数据范围 = …”“数据快照 = …”取左侧属性名；独立依赖字段元数据取原文字段名。
+   SUM(...) 等省略聚合简写仍为 definition，object 填 target，formula=null。聚合公式取 target。
+   SQL filter 取完整谓词唯一物理字段，保留限定名；
+   “统计期间 = 字段 >= start_time AND 字段 < end_time”取该字段，
+   conditions 逐字保留完整右侧，不拆 AND。两列纯业务筛选取明确提及对象或完整首列主体，
+   保留右侧筛选说明。boundary/exception 以“本指标”明确指代唯一当前指标时可取 target。
+   其余主体须逐字来自原文；多主体、归属不明或 SQL 无法核实时返回 rule_ids=[] 并填写 pending_reason。
 
 4. 独立 SQL 聚合公式必须完整逐字复制到 assertion 和 formula。
-   保留 CASE WHEN、比较符、IN、NOT IN、全部枚举值、括号和引号。
+   保留外层算术、分母、NULLIF、COALESCE、ROUND、CASE WHEN 全部分支、比较符、IN、
+   NOT IN、全部枚举值、括号和引号，禁止只摘取一个聚合。时间参数不是业务子概念。
    公式内部谓词由完整 formula 承载，不重复拆入 conditions 或 exceptions。
    conditions 和 exceptions 只填改变范围、筛选集合、有效期或排除集合的内容。
    值仅示例、依赖字段、继承外层 WHERE 的时间范围条件不作为条件，
@@ -234,6 +241,11 @@ MAP_SYSTEM = (
    公式外的业务条件和例外仍须独立保留。
 
 5. Markdown 表格按完整原文行输出 quote 和 assertion，禁止只摘取其中单个单元格。
+   仅 formula 去公式外侧反引号。conditions 和 exceptions 逐字保留反引号、引号及 + 连接内容。
+   两列属性 definition 的属性名不作条件。纯币种、方向、快照说明或已填入 grain 的描述值
+   无限定时 conditions=[]。描述与例外同格可单列完整例外，实际范围、筛选、扣减、计入、
+   有效期须保留。“为不同结构项目”不单独构成例外，后续真实否定须完整保留。
+   comparison_source_ids 所列来源均为“错误做法 | 正确做法”对照行，左格须完整放入 exceptions。
    按从左到右顺序，将每个含业务限定（比较符、等式、IN、IS NULL、范围词或否定）的完整单元格逐字复制到
    conditions 或 exceptions，去掉单元格外侧空白和分隔竖线；
    含否定或例外的单元格归入 exceptions，其余含业务限定的单元格归入 conditions。
@@ -256,6 +268,7 @@ intra_batch_conflicts 仅报告同一业务主体在相交有效期内的真实�
 比较前必须核对双方 target、business_domain、object、applicable_scope、statement_type 和 conditions。
 适用范围不同的指标变体应分别保留，不得仅因名称相同、公式不同、使用不同物理字段或来自不同文档而报告冲突。
 不同文档本身也不构成免除冲突的理由。同一主体、同一适用范围、相同条件且有效期交叠时，断言、公式、单位、精度、粒度或例外确有不一致，必须列出双方规则编号、具体差异和待核实原因。
+主体、范围、有效期、单位、精度、粒度一致且均无条件和例外时，完整公式逐字相同、仅汇总方式或聚合方式表格与目标赋值包装不同不报冲突。额外说明或差异仍须核对。
 有效期按闭区间比较，null 表示对应端无界。
 process、reference、scenario、skip 不与结构化规则组成口径冲突。
 禁止改写适用范围、条件或有效期来制造或消除冲突。
@@ -274,7 +287,7 @@ _NEGATION = re.compile(
     re.I,
 )
 _COMPARISON = re.compile(
-    r"[=<>≤≥≠]|[!<>]=|\b(?:IS\s+(?:NOT\s+)?NULL|(?:NOT\s+)?IN\s*\()|"
+    r"\b(?:LIKE|ILIKE|BETWEEN)\b|[=<>≤≥≠]|[!<>]=|\b(?:IS\s+(?:NOT\s+)?NULL|(?:NOT\s+)?IN\s*\()|"
     r"至多|至少|不少于|大于|小于|高于|低于|超过|等于|以内|以上|以下|"
     r"仅限|限于|限定|上限|下限|仅|只|必须|须|应当|方可|方能|满足|满(?=\s*\d)|"
     r"如果|若|倘若|一旦|条件|否则|另有|有效期|临时|暂|试行|扣减|免单|"
@@ -460,47 +473,27 @@ def _row_cells(source, rule):
     return cells
 
 
-def _clauses(text, *, delimiters="，,。；;\n且或"):
-    # A comma within a function call is not a clause boundary.
+def _clause_spans(text, delimiters, *, preserve_conjuncts=False):
     start = 0
     stack = []
-    clauses = []
-    quoted = False
-    for index, char in enumerate(text):
-        if char == "'" and stack:
-            quoted = not quoted
-        elif quoted:
+    spans = []
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if char == "'":
+            literal = _STRING_LITERAL.match(text, index)
+            if not literal:
+                return []
+            index = literal.end()
             continue
-        elif char in "(（":
+        if char in "(（":
             stack.append(")" if char == "(" else "）")
         elif char in ")）":
             if not stack or stack.pop() != char:
                 return []
         elif not stack and char in delimiters:
-            clauses.append(text[start:index].strip())
-            start = index + 1
-    return [] if stack else [*clauses, text[start:].strip()]
-
-
-def _restriction_segments(text: str) -> list[str]:
-    # Split on sentence/clause boundaries without breaking punctuation-bridged 且/或 conjuncts.
-    start = 0
-    stack = []
-    segments = []
-    quoted = False
-    length = len(text)
-    for index, char in enumerate(text):
-        if char == "'" and stack:
-            quoted = not quoted
-        elif quoted:
-            continue
-        elif char in "(（":
-            stack.append(")" if char == "(" else "）")
-        elif char in ")）":
-            if not stack or stack.pop() != char:
-                return []
-        elif not stack and char in "，,。；;\n":
-            if char in "，,；;\n":
+            if preserve_conjuncts and char in "，,；;\n":
                 prev_idx = index - 1
                 while prev_idx >= start and text[prev_idx].isspace():
                     prev_idx -= 1
@@ -510,31 +503,26 @@ def _restriction_segments(text: str) -> list[str]:
                 if (prev_idx >= start and text[prev_idx] in "且或") or (
                     next_idx < length and text[next_idx] in "且或"
                 ):
+                    index += 1
                     continue
-            segments.append(text[start:index].strip())
+            spans.append((start, index))
             start = index + 1
-    return [] if stack else [*segments, text[start:].strip()]
+        index += 1
+    return [] if stack else [*spans, (start, length)]
+
+
+def _clauses(text, *, delimiters="，,。；;\n且或"):
+    return [text[a:b].strip() for a, b in _clause_spans(text, delimiters)]
+
+
+def _restriction_segments(text: str) -> list[str]:
+    return [
+        text[a:b].strip() for a, b in _clause_spans(text, "，,。；;\n", preserve_conjuncts=True)
+    ]
 
 
 def _conjunct_spans(text: str) -> list[tuple[int, int, str]]:
-    start = 0
-    stack = []
-    spans = []
-    quoted = False
-    for index, char in enumerate(text):
-        if char == "'" and stack:
-            quoted = not quoted
-        elif quoted:
-            continue
-        elif char in "(（":
-            stack.append(")" if char == "(" else "）")
-        elif char in ")）":
-            if not stack or stack.pop() != char:
-                return []
-        elif not stack and char in "且或":
-            spans.append((start, index, text[start:index].strip(" \t\r\n，,")))
-            start = index + 1
-    return [] if stack else [*spans, (start, len(text), text[start:].strip(" \t\r\n，,"))]
+    return [(a, b, text[a:b].strip(" \t\r\n，,")) for a, b in _clause_spans(text, "且或")]
 
 
 def _assignment_surface(rule, clause):
@@ -569,7 +557,12 @@ _NEGATION_CONTRAST = re.compile(
 )
 
 
+def _mask_descriptive_difference(text: str) -> str:
+    return re.sub(r"(?<=为)不(?=同结构项目\s*(?:$|[，,。；;]))", " ", text)
+
+
 def _has_genuine_negation(text: str) -> bool:
+    text = _mask_descriptive_difference(text)
     masked = _NEGATION_CONTRAST.sub(lambda match: " " * len(match.group()), text)
     return bool(_NEGATION.search(masked))
 
@@ -580,31 +573,7 @@ def _mask_non_restrictive_terms(text: str, *, allow_compound_valid: bool = True)
 
 
 def _split_top_level_cell_clauses(cell: str) -> list[str]:
-    start = 0
-    stack = []
-    quoted = False
-    parts = []
-    for index, char in enumerate(cell):
-        if char == "'":
-            quoted = not quoted
-        elif quoted:
-            continue
-        elif char in "(（":
-            stack.append(")" if char == "(" else "）")
-        elif char in ")）":
-            if not stack or stack.pop() != char:
-                return []
-        elif not stack and char in "，,。；;":
-            part = cell[start:index].strip()
-            if part:
-                parts.append(part)
-            start = index + 1
-    if stack or quoted:
-        return []
-    tail = cell[start:].strip()
-    if tail:
-        parts.append(tail)
-    return parts
+    return [part for part in _clauses(cell, delimiters="，,。；;") if part]
 
 
 def _strip_target_prefix(part: str, target: str) -> str:
@@ -627,7 +596,7 @@ _LINE_METADATA = re.compile(
 def _qualifier_text(text: str, rule, *, table_cell=False) -> str:
     if table_cell and _LINE_METADATA.fullmatch(text):
         return ""
-    text = _EXAMPLE_TAG.sub("", text)
+    text = _EXAMPLE_TAG.sub("", _mask_descriptive_difference(text))
     cleaned = _mask_non_restrictive_terms(
         text, allow_compound_valid=rule.statement_type in ("definition", "boundary")
     )
@@ -664,7 +633,46 @@ def _qualifier_polarity(cell: str, rule, *, table_cell=False) -> str | None:
     return None
 
 
-def _expected_qualifier_layouts(cell: str, rule):
+_PROPERTY_KEYS = frozenset(
+    {"业务粒度", "适用范围", "币种与方向", "快照口径", "数据范围", "数据快照"}
+)
+
+
+def _property_key(cells, rule):
+    if (
+        not cells
+        or len(cells) != 2
+        or rule.statement_type != "definition"
+        or rule.object not in _PROPERTY_KEYS
+    ):
+        return None
+    key = rule.object
+    return (
+        key
+        if cells[0]
+        in (key, f"**{key}**", f"`{key}`", f"“{key}”", f'"{key}"', f"'{key}'", f"‘{key}’")
+        else None
+    )
+
+
+def _is_descriptive_property_piece(piece, *, key, rule):
+    return (
+        key == "业务粒度"
+        and piece == rule.grain
+        and _qualifier_polarity(piece, rule, table_cell=True) is None
+    )
+
+
+def _expected_qualifier_layouts(cell: str, rule, *, property_key=None, is_key=False):
+    if is_key and property_key:
+        return [([], [])]
+    if rule.statement_type == "filter" and (predicate := _extract_filter_clause_field(cell)):
+        if predicate.field:
+            return [predicate.layout(cell)]
+        if mixed := _mixed_filter_cell(cell):
+            _, condition, exception = mixed
+            return [([], [cell]), ([condition], [exception])]
+        return []
     whole = _qualifier_polarity(cell, rule, table_cell=True)
     if whole is None:
         return [([], [])]
@@ -676,42 +684,89 @@ def _expected_qualifier_layouts(cell: str, rule):
     pieces = _split_top_level_cell_clauses(cell)
     if len(pieces) > 1 and all(piece in cell for piece in pieces):
         conditions, exceptions = [], []
-        skipped_example = False
+        skipped_metadata = False
         for piece in pieces:
-            if (
+            if _is_descriptive_property_piece(piece, key=property_key, rule=rule) or (
                 _EXAMPLE_TAG.search(piece)
                 and _qualifier_polarity(piece, rule, table_cell=True) is None
             ):
-                skipped_example = True
+                skipped_metadata = True
             elif _has_genuine_negation(piece):
                 exceptions.append(piece)
-            elif not _is_metadata_clause(piece, rule):
+            elif property_key == "业务粒度" or not _is_metadata_clause(piece, rule):
                 conditions.append(piece)
         split_layout = (conditions, exceptions)
         if (conditions or exceptions) and split_layout != whole_layout:
-            if skipped_example:
+            if skipped_metadata:
                 layouts.insert(0, split_layout)
             else:
                 layouts.append(split_layout)
     return layouts
 
 
-def _qualifiers(rule, cells, clauses):
+def is_comparison_row(source, cells=None):
+    header = source.get("table_header")
+    if not header or table_cells(header, strict=True) != ["错误做法", "正确做法"]:
+        return False
+    if cells is None:
+        cells = table_cells(source["text"], strict=True)
+    return len(cells) == 2 and all(cells)
+
+
+def _table_qualifier_layouts(cells, rule, *, source=None):
+    key = _property_key(cells, rule)
+    anti = is_comparison_row(source or {}, cells)
+    natural = (
+        rule.statement_type == "filter" and len(cells) == 2 and _natural_filter_scope(cells[1])
+    )
+    for index, cell in enumerate(cells):
+        if anti and index == 0:
+            yield [([], [cell])]
+        elif (
+            natural
+            and index == 0
+            and cell == "看" + rule.target
+            and any(
+                m.get("normalized_term") == rule.target
+                and statement_type(m) == "filter"
+                and _aligned(m, rule)
+                for m in (source or {}).get("mentions", [])
+            )
+        ):
+            yield [([], [])]
+        elif natural and index == 1:
+            yield [([], [cell]) if _has_genuine_negation(cell) else ([cell], [])]
+        elif not _formula_clause(rule, cell):
+            yield _expected_qualifier_layouts(cell, rule, property_key=key, is_key=index == 0)
+
+
+def _qualifiers(rule, cells, clauses, *, source=None):
     if cells is not None:
-        expected = [([], [])]
-        for cell in cells:
-            if _formula_clause(rule, cell):
-                continue
-            expected = [
-                (conditions + next_conditions, exceptions + next_exceptions)
-                for conditions, exceptions in expected
-                for next_conditions, next_exceptions in _expected_qualifier_layouts(cell, rule)
-            ]
-        actual = (rule.conditions, rule.exceptions)
-        return len(set(rule.conditions + rule.exceptions)) == len(
-            rule.conditions + rule.exceptions
-        ) and any(actual == layout for layout in expected)
+        values = rule.conditions + rule.exceptions
+        if len(set(values)) != len(values):
+            return False
+        positions = {(0, 0)}
+        for layouts in _table_qualifier_layouts(cells, rule, source=source):
+            positions = {
+                (i + len(cs), j + len(es))
+                for i, j in positions
+                for cs, es in layouts
+                if rule.conditions[i : i + len(cs)] == cs and rule.exceptions[j : j + len(es)] == es
+            }
+            if not positions:
+                return False
+        return (len(rule.conditions), len(rule.exceptions)) in positions
+    if rule.statement_type == "filter":
+        if period := _period_filter(rule.assertion):
+            return not rule.exceptions and rule.conditions in ([rule.assertion], [period[1]])
+        if predicate := _extract_filter_clause_field(rule.assertion):
+            return predicate.field is not None and (
+                rule.conditions,
+                rule.exceptions,
+            ) == predicate.layout(rule.assertion)
     prose = _strip_fence_delimiters(rule.assertion)
+    if rule.statement_type == "definition" and (prop := _definition_property(rule.assertion)):
+        prose = prop[1]
     operational = "\n".join(
         line for line in prose.split("\n") if not _LINE_METADATA.fullmatch(line.strip())
     )
@@ -1032,36 +1087,6 @@ def _formula(rule, source, clauses):
     )
 
 
-def _unwrap_filter_clause(clause: str) -> str:
-    candidate = clause.strip()
-    while candidate:
-        code = re.fullmatch(r"(`+)(.+?)\1", candidate)
-        if code and code[1] not in code[2]:
-            candidate = code[2].strip()
-            continue
-        if candidate.startswith("(") and candidate.endswith(")"):
-            depth = 0
-            in_quote = False
-            balanced_outer = True
-            for idx, ch in enumerate(candidate):
-                if ch == "'":
-                    in_quote = not in_quote
-                elif in_quote:
-                    continue
-                elif ch == "(":
-                    depth += 1
-                elif ch == ")":
-                    depth -= 1
-                    if depth == 0 and idx < len(candidate) - 1:
-                        balanced_outer = False
-                        break
-            if balanced_outer and depth == 0 and not in_quote:
-                candidate = candidate[1:-1].strip()
-                continue
-        break
-    return candidate
-
-
 def _unwrap_inline_code_spans(text: str) -> str:
     return _INLINE_CODE_SPAN.sub(
         lambda m: (
@@ -1070,6 +1095,52 @@ def _unwrap_inline_code_spans(text: str) -> str:
             else m[0]
         ),
         text,
+    )
+
+
+_DEFINITION_ASSIGNMENT_KEYS = frozenset({"数据范围", "数据快照"})
+
+
+def _definition_property(text: str) -> tuple[str, str] | None:
+    if len(text.splitlines()) != 1 or "\n" in text or "\r" in text:
+        return None
+    key, body = split_top_level_assignment(text)
+    if key not in _DEFINITION_ASSIGNMENT_KEYS or not re.search(r"[\u4e00-\u9fff]", body):
+        return None
+    if any(_is_invisible(ch) for ch in text) or re.search(
+        r"[`*+/<>=≤≥≠×÷−|;\[\]{}\\]|[A-Za-z_]\w*\s*\(|(?<!\d)-|-(?!\d)"
+        r"|\b(?:SELECT|WHERE|FROM|CASE|AND|OR|IN|IS|LIKE|ILIKE|BETWEEN)\b",
+        body,
+        re.I | re.ASCII,
+    ):
+        return None
+    return key, body
+
+
+def _dependency_field_metadata(text: str) -> str | None:
+    lines = text.splitlines()
+    if not 1 <= len(lines) <= 2 or not all(_LINE_METADATA.fullmatch(line) for line in lines):
+        return None
+    fields = re.findall(r"`([A-Za-z_][A-Za-z0-9_]*)`", text)
+    return fields[0] if len(fields) == 1 else None
+
+
+def _anaphoric_target(source, rule):
+    if (
+        rule.statement_type not in ("boundary", "exception")
+        or source["text"] != rule.assertion
+        or not re.match(r"^本指标属于\S", rule.assertion)
+    ):
+        return None
+    mentions = [
+        m
+        for m in source["mentions"]
+        if statement_type(m) == rule.statement_type and _aligned(m, rule)
+    ]
+    return (
+        rule.target
+        if len(mentions) == 1 and mentions[0].get("normalized_term") == rule.target
+        else None
     )
 
 
@@ -1096,61 +1167,451 @@ _SQL_OP_TOKEN = re.compile(
 _SQL_ASCII_IDENT = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b", re.ASCII)
 
 
-def _extract_filter_clause_field(clause: str) -> tuple[bool, str | None]:
-    import sqlglot
-    from sqlglot import exp
+_FILTER_COMPARISONS = {
+    exp.EQ: "=",
+    exp.NEQ: "<>",
+    exp.GT: ">",
+    exp.GTE: ">=",
+    exp.LT: "<",
+    exp.LTE: "<=",
+}
+_FILTER_DATE_UNITS = frozenset(
+    {"YEAR", "QUARTER", "MONTH", "WEEK", "DAY", "HOUR", "MINUTE", "SECOND"}
+)
+_FILTER_CASTS = {
+    "DATE": "DATE",
+    "DATETIME": "DATETIME",
+    "TIMESTAMP": "TIMESTAMP",
+    "TIMESTAMPTZ": "TIMESTAMP",
+}
 
-    candidate = _unwrap_inline_code_spans(_unwrap_filter_clause(clause)).strip()
-    if not candidate:
-        return False, None
-    masked = _STRING_LITERAL.sub(" '' ", candidate)
-    unquoted = _INLINE_CODE_SPAN.sub(" '' ", masked)
-    if "/*" in unquoted or "--" in unquoted:
-        return True, None
-    if not (_SQL_OP_TOKEN.search(unquoted) and _SQL_ASCII_IDENT.search(unquoted)):
-        return False, None
-    normalized = candidate.replace("≥", ">=").replace("≤", "<=").replace("≠", "!=")
-    try:
-        parsed = sqlglot.parse(f"SELECT 1 WHERE {normalized}", read="mysql")
-    except (sqlglot.errors.SqlglotError, RecursionError):
-        return True, None
-    if len(parsed) != 1 or not isinstance(parsed[0], exp.Select):
-        return True, None
-    if any(node.comments for node in parsed[0].walk()):
-        return True, None
-    where = parsed[0].args.get("where")
-    if not isinstance(where, exp.Where) or where.this is None:
-        return True, None
-    if any(v for k, v in parsed[0].args.items() if k not in {"expressions", "where"}):
-        return True, None
-    allowed = (
-        exp.EQ,
-        exp.NEQ,
-        exp.LT,
-        exp.LTE,
-        exp.GT,
-        exp.GTE,
-        exp.In,
-        exp.Is,
-        exp.Not,
-        exp.And,
-        exp.Or,
-        exp.Paren,
-        exp.Column,
-        exp.Identifier,
-        exp.Literal,
-        exp.Neg,
-        exp.Null,
-        exp.Boolean,
-        exp.Tuple,
+
+def _filter_columns(root: exp.Expression) -> frozenset[str] | None:
+    names = set()
+    for column in root.find_all(exp.Column):
+        if any(
+            not isinstance(part, exp.Identifier)
+            or part.quoted
+            or not _SQL_ASCII_IDENT.fullmatch(part.name)
+            for part in column.parts
+        ):
+            return None
+        names.add(".".join(part.name for part in column.parts))
+    return frozenset(names) if len(names) == 1 else None
+
+
+def _date_arguments(node):
+    if isinstance(node, exp.Anonymous):
+        if len(node.expressions) != 2:
+            raise ValueError
+        return node.name.upper(), *node.expressions
+    if isinstance(node, exp.StrToTime):
+        return "STR_TO_TIME", node.this, node.args.get("format")
+    if isinstance(node, (exp.DateTrunc, exp.TimestampTrunc)):
+        return "DATE_TRUNC", node.args.get("unit"), node.this
+    raise ValueError
+
+
+def _allowed_filter_function(node: exp.Expression) -> bool:
+    if type(node) is exp.Cast:
+        target = node.args.get("to")
+        return (
+            isinstance(target, exp.DataType)
+            and target.this.name in _FILTER_CASTS
+            and not target.expressions
+            and (
+                isinstance(
+                    node.this,
+                    (
+                        exp.Column,
+                        exp.StrToTime,
+                        exp.DateTrunc,
+                        exp.TimestampTrunc,
+                        exp.Case,
+                        exp.If,
+                    ),
+                )
+                or isinstance(node.this, exp.Literal)
+                and node.this.is_string
+                and bool(node.this.this.strip())
+            )
+        )
+    if isinstance(node, exp.Case):
+        return (
+            node.this is None
+            and bool(node.args.get("ifs"))
+            and node.args.get("default") is not None
+        )
+    if isinstance(node, exp.If):
+        return (
+            node.this is not None
+            and node.args.get("true") is not None
+            and node.args.get("false") is not None
+        )
+    if not isinstance(node, (exp.Anonymous, exp.StrToTime, exp.DateTrunc, exp.TimestampTrunc)):
+        return False
+    name, a, b = _date_arguments(node)
+    if name == "STR_TO_TIME":
+        return (
+            (
+                isinstance(a, exp.Column)
+                or isinstance(a, exp.Literal)
+                and a.is_string
+                and bool(a.this)
+            )
+            and isinstance(b, exp.Literal)
+            and b.is_string
+            and re.search(r"%[A-Za-z]", b.this) is not None
+            and re.fullmatch(r"(?:[^%]|%[aAbBcDdefGghHIijklmMpPrRsSTuUVvwWxXyYzZ%])+", b.this)
+            is not None
+        )
+    return (
+        name == "DATE_TRUNC"
+        and isinstance(a, exp.Literal)
+        and a.is_string
+        and a.this.upper() in _FILTER_DATE_UNITS
+        and isinstance(b, (exp.Column, exp.Cast, exp.StrToTime))
     )
-    cols: set[str] = set()
-    for node in where.this.walk():
-        if not isinstance(node, allowed):
-            return True, None
+
+
+class _FilterSyntax:
+    """Match the original tokens against every permitted predicate and value."""
+
+    def __init__(self, tokens):
+        self.tokens = iter(tokens)
+        self.current = next(self.tokens, None)
+
+    def take(self, token):
+        if self.current != token:
+            raise ValueError
+        self.current = next(self.tokens, None)
+
+    def value(self, node):
         if isinstance(node, exp.Column):
-            cols.add(".".join(part.name for part in node.parts))
-    return True, next(iter(cols)) if len(cols) == 1 else None
+            for i, part in enumerate(node.parts):
+                if i:
+                    self.take(".")
+                self.take(part.name.upper())
+        elif isinstance(node, (exp.Literal, exp.Boolean, exp.Null)):
+            self.take(node.sql())
+        elif (
+            isinstance(node, exp.Neg) and isinstance(node.this, exp.Literal) and node.this.is_number
+        ):
+            self.take("-")
+            self.value(node.this)
+        elif isinstance(node, exp.Paren):
+            self.take("(")
+            self.value(node.this)
+            self.take(")")
+        elif not _allowed_filter_function(node):
+            raise ValueError
+        elif isinstance(node, exp.Case):
+            self.take("CASE")
+            for branch in node.args["ifs"]:
+                self.take("WHEN")
+                self.predicate(branch.this)
+                self.take("THEN")
+                self.value(branch.args.get("true"))
+            self.take("ELSE")
+            self.value(node.args["default"])
+            self.take("END")
+        elif isinstance(node, exp.If):
+            self.take("IF")
+            self.take("(")
+            self.predicate(node.this)
+            self.take(",")
+            self.value(node.args["true"])
+            self.take(",")
+            self.value(node.args["false"])
+            self.take(")")
+        elif isinstance(node, exp.Cast):
+            self.take("CAST")
+            self.take("(")
+            self.value(node.this)
+            self.take("AS")
+            self.take(_FILTER_CASTS[node.args["to"].this.name])
+            self.take(")")
+        else:
+            name, a, b = _date_arguments(node)
+            self.take(name)
+            self.take("(")
+            if name == "DATE_TRUNC":
+                if not self.current or self.current.upper() != a.sql().upper():
+                    raise ValueError
+                self.take(self.current)
+            else:
+                self.value(a)
+            self.take(",")
+            self.value(b)
+            self.take(")")
+
+    def predicate(self, node):
+        if isinstance(node, exp.Paren):
+            self.take("(")
+            self.predicate(node.this)
+            self.take(")")
+        elif isinstance(node, (exp.And, exp.Or)):
+            self.predicate(node.this)
+            self.take(node.key.upper())
+            self.predicate(node.expression)
+        elif isinstance(node, exp.Not) and self.current == "NOT":
+            self.take("NOT")
+            self.predicate(node.this)
+        elif type(node) in _FILTER_COMPARISONS:
+            if (node.this.find(exp.Column) is None) == (node.expression.find(exp.Column) is None):
+                raise ValueError
+            self.value(node.this)
+            self.take(_FILTER_COMPARISONS[type(node)])
+            self.value(node.expression)
+        else:
+            negated = isinstance(node, exp.Not)
+            member = node.this if negated else node
+            if (
+                not isinstance(member, (exp.Is, exp.In, exp.Like, exp.ILike, exp.Between))
+                or member.this.find(exp.Column) is None
+            ):
+                raise ValueError
+            self.value(member.this)
+            if isinstance(member, exp.Is):
+                self.take("IS")
+                if negated:
+                    self.take("NOT")
+                if not isinstance(member.expression, exp.Null):
+                    raise ValueError
+                self.value(member.expression)
+                return
+            if negated:
+                self.take("NOT")
+            self.take(member.key.upper())
+            if isinstance(member, exp.In):
+                self.take("(")
+                if not member.expressions:
+                    raise ValueError
+                for i, item in enumerate(member.expressions):
+                    if i:
+                        self.take(",")
+                    if item.find(exp.Column):
+                        raise ValueError
+                    self.value(item)
+                self.take(")")
+            elif isinstance(member, exp.Between):
+                for key in ("low", "high"):
+                    if key == "high":
+                        self.take("AND")
+                    bound = member.args[key]
+                    if bound.find(exp.Column) or isinstance(
+                        bound.unnest(), (exp.Null, exp.Boolean)
+                    ):
+                        raise ValueError
+                    self.value(bound)
+            elif isinstance(member.expression, exp.Literal) and member.expression.is_string:
+                self.value(member.expression)
+            else:
+                raise ValueError
+
+
+def _filter_tokens(expression: str) -> list[str]:
+    tokens = []
+    start = 0
+    for literal in _STRING_LITERAL.finditer(expression):
+        tokens.extend(expression_tokens(expression[start : literal.start()]))
+        tokens.append(re.sub(r"\\(['\\])", lambda m: "''" if m[1] == "'" else "\\", literal[0]))
+        start = literal.end()
+    tokens.extend(expression_tokens(expression[start:]))
+    return tokens
+
+
+def _validated_stage2_filter(expression: str) -> exp.Expression | None:
+    if len(expression) > 2000 or any(
+        _is_invisible(ch) or ch.isspace() and not ch.isascii() for ch in expression
+    ):
+        return None
+    normalized = _STRING_LITERAL.sub(lambda m: m[0].replace(r"\|", "|"), expression)
+    normalized = normalized.replace("≥", ">=").replace("≤", "<=").replace("≠", "!=")
+    tokens = _filter_tokens(normalized)
+    depth = 0
+    for token in tokens:
+        depth += (token == "(") - (token == ")")
+        if (
+            token in (";", "'")
+            or not 0 <= depth <= 32
+            or (not token.startswith("'") and not token.isascii())
+        ):
+            return None
+    if depth:
+        return None
+    try:
+        parsed = sqlglot.parse(normalized, read="mysql")
+        if len(parsed) != 1 or not (root := parsed[0]):
+            return None
+        for count, node in enumerate(root.walk(), 1):
+            if node.comments or count > 256 or node.depth > 32:
+                return None
+        checker = _FilterSyntax(tokens)
+        checker.predicate(root)
+        return root if checker.current is None and _filter_columns(root) else None
+    except (sqlglot.errors.SqlglotError, ValueError, RecursionError, OverflowError):
+        return None
+
+
+def _period_filter(text: str) -> tuple[str, str] | None:
+    match = re.fullmatch(
+        r"统计期间[ \t]*=[ \t]*((?P<field>[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)"
+        r"[ \t]*>=[ \t]*start_time[ \t]+AND[ \t]+(?P=field)[ \t]*<[ \t]*end_time)",
+        text,
+        re.ASCII,
+    )
+    if not match or match["field"] in ("start_time", "end_time") or len(text) > 2000:
+        return None
+    return match["field"], match[1]
+
+
+class _FilterClause(NamedTuple):
+    field: str | None
+    negative: bool = False
+
+    def layout(self, text):
+        return ([], [text]) if self.negative else ([text], [])
+
+
+_INVALID_SQL = _FilterClause(None)
+
+
+def _predicate_polarity(node: exp.Expression) -> str:
+    inner = node.unnest()
+    if isinstance(inner, exp.Not):
+        child = _predicate_polarity(inner.this)
+        if child == "positive":
+            return "negative"
+        if child == "negative":
+            return "positive"
+        return "mixed"
+    if isinstance(inner, exp.NEQ):
+        return "negative"
+    if isinstance(inner, (exp.And, exp.Or)):
+        left = _predicate_polarity(inner.this)
+        right = _predicate_polarity(inner.expression)
+        return left if left == right and left in ("positive", "negative") else "mixed"
+    return "positive"
+
+
+def _is_sql_candidate(masked: str, candidate: str) -> bool:
+    return bool(
+        (
+            _SQL_OP_TOKEN.search(masked)
+            and (_SQL_ASCII_IDENT.search(masked) or (masked.isascii() and "`" not in candidate))
+        )
+        or contains_sql_arithmetic(masked)
+        or contains_sql_arithmetic(candidate)
+        or contains_sql_qualified_ref(candidate, allow_md_links=True)
+    )
+
+
+@lru_cache(maxsize=512)
+def _extract_filter_clause_field(clause: str) -> _FilterClause | None:
+    """Return None for prose and keep unproven SQL distinct from prose."""
+    if len(clause) > 2000 or any(
+        _is_invisible(ch) or (ch.isspace() and not ch.isascii()) for ch in clause
+    ):
+        return _INVALID_SQL
+    wrapped = "在本场景内使用" in _STRING_LITERAL.sub("", clause)
+    if wrapped:
+        match = re.fullmatch(r"在本场景内使用 `([^`\r\n]+)`", clause)
+        if not match:
+            return _INVALID_SQL
+        candidate = match[1]
+    else:
+        candidate = _unwrap_inline_code_spans(clause).strip()
+        if _DEFAULT_SCOPE_LABEL.fullmatch(unicodedata.normalize("NFKC", candidate)):
+            return None
+    masked = _INLINE_CODE_SPAN.sub(" '' ", _STRING_LITERAL.sub(" '' ", candidate))
+    if (
+        "/*" in masked
+        or "--" in masked
+        or ";" in masked
+        or re.search(
+            r"\b(?:SELECT|WHERE|FROM|UNION|ORDER\s+BY|GROUP\s+BY|HAVING|LIMIT|OVER)\b",
+            masked,
+            re.I | re.ASCII,
+        )
+    ):
+        return _INVALID_SQL
+    if not _is_sql_candidate(masked, candidate):
+        if wrapped or re.search(r"\b[A-Za-z_]\w*\s*\(", masked, re.ASCII):
+            return _INVALID_SQL
+        return None
+    root = _validated_stage2_filter(candidate)
+    if root is None or not (columns := _filter_columns(root)):
+        return _INVALID_SQL
+    polarity = _predicate_polarity(root)
+    if polarity == "mixed":
+        return _INVALID_SQL
+    return _FilterClause(next(iter(columns)), polarity == "negative")
+
+
+def _mixed_filter_cell(cell: str) -> tuple[_FilterClause, str, str] | None:
+    """Allow a complete positive predicate paired with a separate prose exception."""
+    if len(cell) > 2000:
+        return None
+    parts = _clauses(cell, delimiters="，,")
+    if len(parts) != 2 or re.search("[且或]", parts[1]):
+        return None
+    condition, exception = parts
+    if not re.fullmatch(r"(?:不能|不得|不含|不计入|排除|剔除)[\u4e00-\u9fff]\w*", exception):
+        return None
+    predicate = _extract_filter_clause_field(condition)
+    if not predicate or not predicate.field or predicate.negative:
+        return None
+    return predicate, condition, exception
+
+
+def _natural_filter_scope(text):
+    return bool(
+        re.fullmatch(
+            r"在[^，。；]+统计范围内按.+筛选(?:或分组)?|按本场景统计，并明确范围为.+", text
+        )
+    )
+
+
+def _natural_filter_object(source, rule, cells):
+    if len(cells) != 2 or not all(cells) or not _natural_filter_scope(cells[1]):
+        return None
+    label = cells[0]
+    if label.startswith("**") and label.endswith("**"):
+        label = label[2:-2]
+    elif label.startswith("“") and label.endswith("”"):
+        label = label[1:-1]
+    if not label or not re.search(r"[\u4e00-\u9fff]", label):
+        return None
+    if any(
+        _SQL_OP_TOKEN.search(cell)
+        or re.search(
+            r"[`'\"+*/=()<>;\\-]|\b(?:SELECT|WHERE|FROM|AND|OR|CASE|CAST|UNION)\b",
+            cell,
+            re.I | re.ASCII,
+        )
+        or any(_is_invisible(ch) for ch in cell)
+        for cell in (label, cells[1])
+    ):
+        return None
+    mentions = [
+        m
+        for m in source["mentions"]
+        if statement_type(m) == "filter"
+        and m.get("mention_role") == "primary_def"
+        and _aligned(m, rule)
+    ]
+    if len(mentions) != 1 or cells[1] not in rule.conditions + rule.exceptions:
+        return None
+    if explicit := mentions[0].get("object"):
+        return explicit if _literal(explicit, label) else None
+    if (
+        label == "看" + rule.target
+        and mentions[0].get("normalized_term") == rule.target
+        and rule.object == rule.target
+    ):
+        return rule.target
+    return label
 
 
 def _expected_object(source, rule, cells, clauses):
@@ -1173,19 +1634,32 @@ def _expected_object(source, rule, cells, clauses):
             ):
                 return explicit if explicit is not None else rule.target
     elif rule.statement_type == "filter":
+        if cells is None and (period := _period_filter(rule.assertion)):
+            return period[0] if explicit in (None, period[0]) else None
+        if re.match(r"^统计期间\s*=", rule.assertion):
+            return None
         fields: set[str] = set()
-        has_sql = False
-        for clause in clauses:
-            is_sql, field_name = _extract_filter_clause_field(clause)
-            if is_sql:
-                has_sql = True
-                if field_name is None:
+        for part in cells or [rule.assertion]:
+            whole = _extract_filter_clause_field(part)
+            if cells and whole is _INVALID_SQL and (mixed := _mixed_filter_cell(part)):
+                whole = mixed[0]
+            candidates = (
+                [whole]
+                if whole or part.isascii()
+                else [_extract_filter_clause_field(clause) for clause in _clauses(part)]
+            )
+            for predicate in candidates:
+                if predicate is None:
+                    continue
+                if predicate.field is None:
                     return None
-                fields.add(field_name)
+                fields.add(predicate.field)
         if len(fields) == 1:
             required = next(iter(fields))
-        elif len(fields) > 1 or cells is not None or has_sql:
+        elif fields:
             return None
+        elif cells is not None:
+            return _natural_filter_object(source, rule, cells)
     elif label is not None and rule.statement_type in (
         "definition",
         "enum",
@@ -1193,6 +1667,25 @@ def _expected_object(source, rule, cells, clauses):
         "exception",
     ):
         required = label
+    elif (
+        rule.statement_type == "definition"
+        and rule.assertion.partition("=")[0].strip() in _DEFINITION_ASSIGNMENT_KEYS
+        and "=" in rule.assertion
+    ):
+        prop = _definition_property(rule.assertion)
+        if not prop:
+            return None
+        required = prop[0]
+    elif rule.statement_type == "definition" and (
+        field := _dependency_field_metadata(source["text"])
+    ):
+        if rule.object not in (field, rule.target):
+            return None
+        required = rule.object
+    elif rule.statement_type in ("boundary", "exception") and rule.assertion.startswith("本指标"):
+        required = _anaphoric_target(source, rule)
+        if not required:
+            return None
     elif _is_implicit_target_definition(source, rule):
         required = rule.target
     if required is not None:
@@ -1213,6 +1706,10 @@ def _canonical_agreement_object(source: dict, rule: Statement, cells, clauses):
         return None
     if any(m.get("object") for m in source["mentions"]) or (cells and len(cells) == 2):
         return rule
+    if rule.statement_type == "definition" and (
+        field := _dependency_field_metadata(source["text"])
+    ):
+        return rule.model_copy(update={"object": field})
     labels = []
     leading = re.match(r"^\s*(?:[-*]\s+)?(?:\*\*)?([^*：:]+)(?:\*\*)?\s*[：:]", source["text"])
     if leading:
@@ -1226,17 +1723,17 @@ def _canonical_agreement_object(source: dict, rule: Statement, cells, clauses):
     return rule
 
 
-def _canonical_qualifier_values(rule, cells):
+def _canonical_qualifier_values(rule, cells, *, source=None):
+    if rule.statement_type == "filter" and (period := _period_filter(rule.assertion)):
+        return [period[1]], []
     if cells is None:
         return (
             [value.rstrip("，,。；;") for value in rule.conditions],
             [value.rstrip("，,。；;") for value in rule.exceptions],
         )
     conditions, exceptions = [], []
-    for cell in cells:
-        if _formula_clause(rule, cell):
-            continue
-        whole_conditions, whole_exceptions = _expected_qualifier_layouts(cell, rule)[0]
+    for layouts in _table_qualifier_layouts(cells, rule, source=source):
+        whole_conditions, whole_exceptions = layouts[0]
         conditions.extend(whole_conditions)
         exceptions.extend(whole_exceptions)
     return conditions, exceptions
@@ -1252,7 +1749,9 @@ def canonical_rule_for_agreement(source: dict, rule: Statement) -> Statement | N
     canonical = _canonical_agreement_object(source, rule, cells, clauses)
     if canonical is None:
         return None
-    if cells is not None and not _qualifiers(canonical, cells, clauses):
+    if (cells is not None or canonical.statement_type == "filter") and not _qualifiers(
+        canonical, cells, clauses, source=source
+    ):
         return None
     if canonical.formula and looks_like_aggregate(canonical.formula):
         if not _formula(canonical, source, clauses):
@@ -1262,7 +1761,7 @@ def canonical_rule_for_agreement(source: dict, rule: Statement) -> Statement | N
         }
         if len(surfaces) == 1:
             canonical = canonical.model_copy(update={"formula": surfaces.pop()})
-    conditions, exceptions = _canonical_qualifier_values(canonical, cells)
+    conditions, exceptions = _canonical_qualifier_values(canonical, cells, source=source)
     return canonical.model_copy(update={"conditions": conditions, "exceptions": exceptions})
 
 
@@ -1363,7 +1862,10 @@ def _grounded(target, source, claim):
                         or (
                             source.get("source_kind") == "VARIANT_BOILERPLATE"
                             and is_clean_variant_boilerplate(
-                                [{"text": text}], text, next_line=source.get("next_line")
+                                [{"text": text}],
+                                text,
+                                next_line=source.get("next_line"),
+                                variant_title=source.get("variant_title"),
                             )
                         )
                         or is_source_note([{"text": text}], text)
@@ -1376,7 +1878,8 @@ def _grounded(target, source, claim):
                 and restricted(rule.applicable_scope, reference=True)
                 and not (
                     (
-                        source.get("source_kind") in ("FIELD_SOURCE", "VARIANT_BOILERPLATE")
+                        source.get("source_kind")
+                        in ("FIELD_SOURCE", "VARIANT_BOILERPLATE", "OVERVIEW_BOILERPLATE")
                         or (rule.statement_type == "reference" and whole_line)
                     )
                     and is_metric_title_scope(
@@ -1396,7 +1899,7 @@ def _grounded(target, source, claim):
         if not (parts := _clauses(part)):
             return False
         clauses.extend(parts)
-    if not clauses or not _qualifiers(rule, cells, clauses):
+    if not clauses or not _qualifiers(rule, cells, clauses, source=source):
         return False
     if rule.statement_type == "formula" and not _formula(rule, source, clauses):
         return False
@@ -1508,6 +2011,8 @@ def _mark_conflicts(batch, indexed, rules, pending, by_id):
             continue
         left_canon = _canon(left_source, left_rule)
         right_canon = _canon(right_source, right_rule)
+        if equivalent_formula_surfaces(left_canon, right_canon):
+            continue
         if conflicts(left_canon, right_canon):
             pending.setdefault(left_source, BATCH_CONFLICT)
             pending.setdefault(right_source, BATCH_CONFLICT)

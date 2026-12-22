@@ -12,10 +12,15 @@ import urllib.request
 from collections import Counter, defaultdict
 from typing import Any, Protocol
 
+import sqlglot
+from sqlglot import exp
+
 from semantica_agent.request_budget import ModelBudget
 
 from . import notices
 from .review import (
+    GuidancePolicy,
+    _wave4_variant_boilerplate,
     feedback,
     is_clean_overview_boilerplate,
     is_clean_overview_tip,
@@ -28,23 +33,31 @@ from .statements import (
     NARRATIVE_TYPES,
     ROUTE_CONTRACT,
     STATEMENT_ROLES,
-    _corroborated_special_titles,
-    exploratory_filter_abbreviation,
+    _masked_subject,
+    _wave4_exploratory_filter_abbreviation,
+    _wave4_special_titles,
+    corroborated_metric_titles,
     exploratory_filter_table_row,
+    exploratory_row_abbreviation,
+    is_anti_pattern_row,
     is_clean_field_source_row,
     is_clean_navigation_preview_row,
+    is_clean_special_metric_title,
     is_clean_table_source_line,
     is_metric_title_scope,
     is_property_source_header,
-    mask_special_metric_subject,
     narrative_restricted,
     observed_distribution_for_span,
     preserves_qualifiers,
     provenance_section_lines,
     restricted,
     statement_key,
+    table_cells,
     table_header_for_row,
+    two_column_headers,
+    unfenced_rows,
     validate_statement_route,
+    variant_header_titles,
 )
 
 TRIAGE_CATEGORIES = frozenset(
@@ -91,6 +104,327 @@ def _split_filter_claim(claim: str, source_label: str) -> tuple[str, str] | None
     return None
 
 
+_IN_OPEN = re.compile(r"IN\s*\(", re.I)
+_BOOL_TRUTH_TEST = re.compile(r"\bIS\s+(?:NOT\s+)?(?:TRUE|FALSE|UNKNOWN)\b", re.I)
+
+
+def _strip_sql_comments_outside_quotes(text: str) -> str:
+    out: list[str] = []
+    index = 0
+    length = len(text)
+    in_quote = False
+    while index < length:
+        char = text[index]
+        if in_quote:
+            out.append(char)
+            if char == "\\" and index + 1 < length:
+                out.append(text[index + 1])
+                index += 2
+                continue
+            if char == "'":
+                if index + 1 < length and text[index + 1] == "'":
+                    out.append("'")
+                    index += 2
+                    continue
+                in_quote = False
+            index += 1
+            continue
+        if char == "'":
+            in_quote = True
+            out.append(char)
+            index += 1
+            continue
+        if text[index : index + 2] == "/*":
+            end = text.find("*/", index + 2)
+            out.append(" ")
+            index = length if end == -1 else end + 2
+            continue
+        if text[index : index + 2] == "--":
+            end = text.find("\n", index + 2)
+            out.append(" ")
+            index = length if end == -1 else end
+            continue
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
+def _has_abbreviated_in(text: str) -> bool:
+    normalized = _strip_sql_comments_outside_quotes(unicodedata.normalize("NFKC", text))
+    index = 0
+    length = len(normalized)
+    in_quote = False
+    while index < length:
+        char = normalized[index]
+        if in_quote:
+            if char == "\\" and index + 1 < length:
+                index += 2
+                continue
+            if char == "'":
+                if index + 1 < length and normalized[index + 1] == "'":
+                    index += 2
+                    continue
+                in_quote = False
+            index += 1
+            continue
+        if char == "'":
+            in_quote = True
+            index += 1
+            continue
+        if (
+            index == 0 or not (normalized[index - 1].isalnum() or normalized[index - 1] == "_")
+        ) and (match := _IN_OPEN.match(normalized, index)):
+            pos = match.end()
+            depth = 1
+            inner_quote = False
+            unquoted_parts: list[str] = []
+            while pos < length and depth > 0:
+                ch = normalized[pos]
+                if inner_quote:
+                    if ch == "\\" and pos + 1 < length:
+                        pos += 2
+                        continue
+                    if ch == "'":
+                        if pos + 1 < length and normalized[pos + 1] == "'":
+                            pos += 2
+                            continue
+                        inner_quote = False
+                    pos += 1
+                    continue
+                if ch == "'":
+                    inner_quote = True
+                    pos += 1
+                    continue
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        pos += 1
+                        break
+                unquoted_parts.append(ch)
+                pos += 1
+            unquoted = "".join(unquoted_parts)
+            if "..." in unquoted or "⋯" in unquoted:
+                return True
+            index = pos
+            continue
+        index += 1
+    return False
+
+
+_SQL_DORIS_QUOTED = re.compile(r"'(?:\\.|''|[^'\\])*'|\"(?:\\.|\"\"|[^\"\\])*\"|`(?:``|[^`])*`")
+_SQL_DORIS_QUOTE_OR_COMMENT = re.compile(
+    r"'(?:\\.|''|[^'\\])*'|\"(?:\\.|\"\"|[^\"\\])*\"|`(?:``|[^`])*`|/\*.*?\*/|--[^\r\n]*",
+    re.S,
+)
+_SQL_PRED_HINT = re.compile(
+    r"(?:\bIN\s*\(|\bIS\s+(?:NOT\s+)?(?:NULL|TRUE|FALSE|UNKNOWN)\b"
+    r"|\b(?:ISNULL|NOTNULL)\b|\b(?:NOT\s+)?(?:LIKE|ILIKE|RLIKE|REGEXP|BETWEEN)\b)",
+    re.I,
+)
+_SQL_COMP_OP = re.compile(r"(?<![<>!=])(?:!=|<>|<=>|>=|<=|=|<|(?<!-)>)(?![=>])")
+_SQL_ASCII_IDENT = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
+_SQL_EMBEDDED_SPAN = re.compile(
+    r"(?:'(?:\\.|''|[^'\\])*'|\"(?:\\.|\"\"|[^\"\\])*\"|`(?:``|[^`])*`|[A-Za-z0-9_().+\-*/!<>=,\s])+"
+)
+_SQL_ASCII_COL = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_ABBREV_IN_EMPTY = re.compile(r"\bIN\s*\(\s*(?:\.\.\.|⋯)\s*\)", re.I)
+_ABBREV_IN_TAIL = re.compile(r",\s*(?:\.\.\.|⋯)(?=\s*\))", re.I)
+
+
+def _nfkc_outside_quotes(text: str) -> str:
+    parts = []
+    pos = 0
+    for match in _SQL_DORIS_QUOTED.finditer(text):
+        parts.append(unicodedata.normalize("NFKC", text[pos : match.start()]))
+        parts.append(match.group(0))
+        pos = match.end()
+    parts.append(unicodedata.normalize("NFKC", text[pos:]))
+    return "".join(parts)
+
+
+def _strip_comments_outside_quotes(text: str) -> str:
+    return _SQL_DORIS_QUOTE_OR_COMMENT.sub(
+        lambda m: m.group(0) if m.group(0)[0] in ("'", '"', "`") else " ",
+        text,
+    )
+
+
+def _canonical_sql_predicate(fragment: str) -> tuple[str, bool] | None:
+    normalized = _nfkc_outside_quotes(fragment).strip()
+    if (
+        len(normalized) >= 2
+        and normalized[0] == normalized[-1] == "`"
+        and "`" not in normalized[1:-1]
+    ):
+        normalized = normalized[1:-1].strip()
+    if not normalized:
+        return None
+    comment_free = _strip_comments_outside_quotes(normalized).strip()
+    if not comment_free:
+        return None
+    keyword_hit = bool(_SQL_PRED_HINT.search(comment_free))
+    unquoted = _SQL_DORIS_QUOTED.sub(" '' ", comment_free)
+    comp_hit = (
+        not keyword_hit
+        and not re.search(r"https?://", unquoted, re.I)
+        and bool(_SQL_COMP_OP.search(unquoted))
+        and bool(_SQL_ASCII_IDENT.search(unquoted))
+    )
+    if not keyword_hit and not comp_hit:
+        return None
+    candidate = _ABBREV_IN_TAIL.sub(
+        ", '__ABBREV__'", _ABBREV_IN_EMPTY.sub("IN ('__ABBREV__')", normalized)
+    )
+    try:
+        tree = sqlglot.parse_one(candidate, read="doris")
+    except (sqlglot.errors.SqlglotError, RecursionError):
+        return (f"RAW:{re.sub(r'\s+', ' ', comment_free).lower()}", True)
+    if isinstance(tree, exp.Alias) and re.search(r"[\u4e00-\u9fff]", tree.alias):
+        tree = tree.this
+    if comp_hit:
+        if not isinstance(
+            tree,
+            (
+                exp.EQ,
+                exp.NEQ,
+                exp.GT,
+                exp.GTE,
+                exp.LT,
+                exp.LTE,
+                exp.NullSafeEQ,
+                exp.And,
+                exp.Or,
+                exp.Not,
+                exp.Paren,
+            ),
+        ):
+            return None
+        if isinstance(tree, exp.EQ) and any(
+            isinstance(node, exp.AggFunc) for node in tree.expression.walk()
+        ):
+            return None
+        if not any(_SQL_ASCII_COL.fullmatch(col.name) for col in tree.find_all(exp.Column)):
+            return None
+    for node in tree.walk():
+        node.comments = None
+        if isinstance(node, exp.Identifier) and not node.quoted:
+            node.set("this", node.this.lower())
+    sensitive = any(isinstance(node, (exp.Not, exp.Is, exp.NEQ)) for node in tree.walk())
+    return (tree.sql(dialect="doris"), sensitive)
+
+
+def _split_table_cells_quote_aware(text: str) -> list[str]:
+    stripped = text.strip()
+    if not (stripped.startswith("|") and stripped.endswith("|")):
+        return [stripped]
+    body = stripped[1:-1]
+    cells = []
+    start = 0
+    pos = 0
+    length = len(body)
+    while pos < length:
+        ch = body[pos]
+        if ch in ("'", '"', "`"):
+            quote = ch
+            pos += 1
+            while pos < length:
+                if quote != "`" and body[pos] == "\\" and pos + 1 < length:
+                    pos += 2
+                    continue
+                if body[pos] == quote:
+                    if pos + 1 < length and body[pos + 1] == quote:
+                        pos += 2
+                        continue
+                    pos += 1
+                    break
+                pos += 1
+            continue
+        if ch == "|":
+            cells.append(body[start:pos].strip())
+            start = pos + 1
+        pos += 1
+    cells.append(body[start:].strip())
+    return cells
+
+
+def _split_clauses_quote_aware(text: str) -> list[str]:
+    parts = []
+    start = 0
+    pos = 0
+    depth = 0
+    length = len(text)
+    while pos < length:
+        ch = text[pos]
+        if ch in ("'", '"', "`"):
+            quote = ch
+            pos += 1
+            while pos < length:
+                if quote != "`" and text[pos] == "\\" and pos + 1 < length:
+                    pos += 2
+                    continue
+                if text[pos] == quote:
+                    if pos + 1 < length and text[pos + 1] == quote:
+                        pos += 2
+                        continue
+                    pos += 1
+                    break
+                pos += 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")" and depth > 0:
+            depth -= 1
+        elif depth == 0 and ch in (",", ";", "，", "；"):
+            parts.append(text[start:pos].strip())
+            start = pos + 1
+        pos += 1
+    parts.append(text[start:].strip())
+    return [part for part in parts if part]
+
+
+def _extract_sql_predicates(text: str) -> list[tuple[str, bool]]:
+    fragments = _split_table_cells_quote_aware(text) if "|" in text else [text]
+    results = []
+    for frag in fragments:
+        item = _canonical_sql_predicate(frag)
+        if item is None:
+            continue
+        if item[0].startswith("RAW:"):
+            extracted = []
+            if "`" in frag:
+                extracted = [
+                    parsed
+                    for m in re.findall(r"`([^`\r\n]+)`", frag)
+                    if (parsed := _canonical_sql_predicate(m)) is not None
+                ]
+            if not extracted:
+                clauses = _split_clauses_quote_aware(frag)
+                if len(clauses) > 1:
+                    parsed_clauses = [
+                        parsed
+                        for clause in clauses
+                        if (parsed := _canonical_sql_predicate(clause)) is not None
+                    ]
+                    if parsed_clauses and not any(
+                        parsed[0].startswith("RAW:") for parsed in parsed_clauses
+                    ):
+                        extracted = parsed_clauses
+            if not extracted and re.search(r"[\u4e00-\u9fff]", frag):
+                extracted = [
+                    parsed
+                    for m in _SQL_EMBEDDED_SPAN.finditer(frag)
+                    if (parsed := _canonical_sql_predicate(m.group(0))) is not None
+                    and not parsed[0].startswith("RAW:")
+                ]
+            if extracted:
+                results.extend(extracted)
+                continue
+        results.append(item)
+    return results
+
+
 def _preserves_mention_qualifiers(
     original: str,
     header_text: str | None,
@@ -98,6 +432,8 @@ def _preserves_mention_qualifiers(
     *,
     term: str | None,
     lines: list[dict[str, Any]] | None = None,
+    headers: dict[int, str] | None = None,
+    policy: GuidancePolicy = "wave5",
 ) -> bool:
     summary_claim = mention.get("summary_claim")
     if not isinstance(summary_claim, str):
@@ -109,6 +445,55 @@ def _preserves_mention_qualifiers(
         and mention.get("start_offset") is None
         and mention.get("end_offset") is None
     )
+    wave5 = policy in ("wave5", "current")
+    if wave5 and lines is not None:
+        if headers is None:
+            headers = two_column_headers(lines)
+        header_text = headers.get(start_line) if single_line else None
+    pair = exploratory_filter_table_row(original, header_text) if single_line else None
+    applicable_scope = mention.get("applicable_scope")
+    if not isinstance(applicable_scope, str):
+        applicable_scope = ""
+    if wave5 and pair is None:
+        full_source = original
+        if (
+            lines
+            and type(start_line) is int
+            and type(end_line) is int
+            and 1 <= start_line <= end_line <= len(lines)
+        ):
+            full_source = "\n".join(lines[ln - 1]["text"] for ln in range(start_line, end_line + 1))
+        stored_scope = applicable_scope.strip()[:128]
+        if len(applicable_scope.strip()) > 128 and (
+            _has_abbreviated_in(applicable_scope)
+            or _extract_sql_predicates(applicable_scope) != _extract_sql_predicates(stored_scope)
+        ):
+            return False
+        allowed_verbatim = {full_source.strip()}
+        if "|" in full_source:
+            allowed_verbatim.update(table_cells(full_source))
+        abbrev_verbatim = {value for value in allowed_verbatim if _has_abbreviated_in(value)}
+        if any(
+            _has_abbreviated_in(value) and value.strip() not in abbrev_verbatim
+            for value in (summary_claim, stored_scope)
+        ):
+            return False
+        if abbrev_verbatim and not any(
+            value.strip() in abbrev_verbatim for value in (summary_claim, stored_scope)
+        ):
+            return False
+        orig_preds = _extract_sql_predicates(full_source)
+        sum_preds = _extract_sql_predicates(summary_claim)
+        scp_preds = _extract_sql_predicates(stored_scope)
+        orig_all = Counter(c for c, _ in orig_preds)
+        sum_all = Counter(c for c, _ in sum_preds)
+        scp_all = Counter(c for c, _ in scp_preds)
+        if (sum_all - orig_all) or (scp_all - orig_all):
+            return False
+        if sum_all and scp_all and sum_all != scp_all and ((sum_all + scp_all) - orig_all):
+            return False
+        if orig_all and (orig_all - (sum_all + scp_all)):
+            return False
     if not single_line:
         contains_exploratory = False
         if (
@@ -118,7 +503,9 @@ def _preserves_mention_qualifiers(
             and 1 <= start_line <= end_line <= len(lines)
         ):
             for ln in range(start_line, end_line + 1):
-                row_header = table_header_for_row(lines, ln)
+                row_header = (
+                    headers.get(ln) if headers is not None else table_header_for_row(lines, ln)
+                )
                 if exploratory_filter_table_row(lines[ln - 1]["text"], row_header) is not None:
                     contains_exploratory = True
                     break
@@ -130,13 +517,9 @@ def _preserves_mention_qualifiers(
         if contains_exploratory:
             return False
         return preserves_qualifiers(original, summary_claim, term=term)
-    pair = exploratory_filter_table_row(original, header_text)
     if pair is None:
         return preserves_qualifiers(original, summary_claim, term=term)
     predicate_cell, type_label = pair
-    applicable_scope = mention.get("applicable_scope")
-    if not isinstance(applicable_scope, str):
-        applicable_scope = ""
 
     scope = applicable_scope.strip()
     claim = summary_claim.strip().removesuffix("。").rstrip()
@@ -155,17 +538,23 @@ def _preserves_mention_qualifiers(
         candidate = scope
     else:
         return False
-    abbreviated = (
-        exploratory_filter_abbreviation(predicate_cell)
-        if type_label == "业务筛选(不固定)"
-        else None
-    )
-    if candidate != predicate_cell and not (
-        type_label == "业务筛选(不固定)"
-        and abbreviated is not None
-        and candidate in (abbreviated, abbreviated.replace(", ...", ", …"))
-    ):
-        return False
+    if candidate != predicate_cell and wave5:
+        if (
+            summary_claim != candidate
+            or not _matches_filter_label(scope, type_label)
+            or validate_statement_route(mention, allow_defaults=False)
+            != (("DEFINITIONAL", "primary_def", "filter"), True)
+            or candidate != exploratory_row_abbreviation(*pair)
+        ):
+            return False
+    elif candidate != predicate_cell:
+        abbreviated = _wave4_exploratory_filter_abbreviation(predicate_cell)
+        if (
+            type_label != "业务筛选(不固定)"
+            or not abbreviated
+            or candidate not in (abbreviated, abbreviated.replace(", ...", ", …"))
+        ):
+            return False
     return preserves_qualifiers(predicate_cell, candidate, term=term) and preserves_qualifiers(
         original, f"{claim}\n{scope}", term=term
     )
@@ -500,7 +889,7 @@ def _route(item):
     return validate_statement_route(item)
 
 
-def _canonicalize_narrative_dates(item, lines):
+def _canonicalize_narrative_dates(item, lines, *, context=None):
     if not isinstance(item, dict):
         return item
     if not item.get("effective_from") and not item.get("effective_to"):
@@ -525,8 +914,21 @@ def _canonicalize_narrative_dates(item, lines):
     claim = item.get("summary_claim")
     if not isinstance(claim, str):
         return item
+    if context is not None:
+        titles, variants, section_titles = context
+        header = table_header_for_row(lines, start)
+        if (
+            (route[2] == "reference" and titles)
+            or is_clean_overview_boilerplate(lines[start - 1 : end], claim)
+            or is_clean_variant_boilerplate(
+                lines[start - 1 : end], claim, variant_title=variants.get(start)
+            )
+            or is_clean_field_source_row(original, header)
+            or is_clean_table_source_line(original, section_titles.get(item.get("section_id")))
+        ):
+            return item
     if start == end and (
-        is_clean_variant_boilerplate(
+        _wave4_variant_boilerplate(
             [lines[start - 1]],
             claim,
             next_line=lines[start]["text"] if start < len(lines) else None,
@@ -541,6 +943,53 @@ def _canonicalize_narrative_dates(item, lines):
     if not _EXPLICIT_DATE.search(original) and not _EXPLICIT_DATE.search(claim):
         return dict(item, effective_from=None, effective_to=None)
     return item
+
+
+_AUXILIARY = ("conditions", "exceptions", "unresolved_terms", "effective_from", "effective_to")
+
+
+def _exact_row_diffs(lines, headers, generated, verified):
+    required = {}
+    for n, header in headers.items():
+        text = lines[n - 1]["text"]
+        if is_property_source_header(header) and is_clean_field_source_row(text, header):
+            required[n] = ("PROPERTY_SOURCE", ("SKIP_DISTILL", "note", "skip"))
+        elif is_anti_pattern_row(text, header):
+            required[n] = ("ANTI_PATTERN", ("DEFINITIONAL", "boundary_patch", "boundary"))
+    if not required:
+        return
+    for stage, items in (("generate", generated), ("verify", verified)):
+        coverage = defaultdict(list)
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            start, end = item.get("start_line"), item.get("end_line")
+            if type(start) is int and type(end) is int:
+                for n in range(max(1, start), min(end, len(lines)) + 1):
+                    if n in required:
+                        coverage[n].append(item)
+        for n, (kind, route) in required.items():
+            matches = coverage[n]
+            if len(matches) == 1:
+                item = matches[0]
+                if (
+                    item.get("start_line") == item.get("end_line") == n
+                    and item.get("start_offset") is None
+                    and item.get("end_offset") is None
+                    and item.get("section_id") == lines[n - 1].get("section_id")
+                    and item.get("summary_claim") == lines[n - 1]["text"]
+                    and validate_statement_route(item, allow_defaults=False) == (route, True)
+                    and (kind != "PROPERTY_SOURCE" or not any(item.get(k) for k in _AUXILIARY))
+                ):
+                    continue
+            prefix = "INVALID" if matches else "MISSING"
+            yield dict(
+                code=f"{prefix}_{kind}",
+                start_line=n,
+                end_line=n,
+                section_id=lines[n - 1].get("section_id"),
+                message=f"{stage} 须按指定分类逐字保留一条完整原行",
+            )
 
 
 def audit_dual_model_outputs(
@@ -558,18 +1007,32 @@ def audit_dual_model_outputs(
     generated_payload: dict[str, Any],
     verification_payload: dict[str, Any],
     review_notices: list[dict[str, Any]] | None = None,
+    policy: GuidancePolicy = "wave5",
 ) -> dict[str, Any]:
     """Deterministically enforce anchor bounds, no-fabricated-mappings, and review gating."""
     # Canonicalize inherited dates symmetrically before statement-key matching.
+    wave5 = policy in ("wave5", "current")
+    corroborated_titles = (
+        corroborated_metric_titles(lines) if wave5 else _wave4_special_titles(lines)
+    )
+    variants = variant_header_titles(lines, corroborated_titles) if wave5 else {}
+    visible = {n for n, _ in unfenced_rows(lines)} if wave5 else set()
+    section_titles = {
+        s["section_id"]: s.get("title", "")
+        for s in sections
+        if isinstance(s, dict) and s.get("section_id")
+    }
+    context = (corroborated_titles, variants, section_titles) if wave5 else None
     generated_payload = dict(generated_payload)
     if isinstance(generated_payload.get("mentions"), list):
         generated_payload["mentions"] = [
-            _canonicalize_narrative_dates(item, lines) for item in generated_payload["mentions"]
+            _canonicalize_narrative_dates(item, lines, context=context)
+            for item in generated_payload["mentions"]
         ]
     verification_payload = dict(verification_payload)
     if isinstance(verification_payload.get("verified_mentions"), list):
         verification_payload["verified_mentions"] = [
-            _canonicalize_narrative_dates(item, lines)
+            _canonicalize_narrative_dates(item, lines, context=context)
             for item in verification_payload["verified_mentions"]
         ]
 
@@ -584,13 +1047,7 @@ def audit_dual_model_outputs(
         and type(n.get("start_line")) is int
         and n.get("code") == "NAVIGATION_PREVIEW"
     }
-    section_titles = {
-        s["section_id"]: s.get("title", "")
-        for s in sections
-        if isinstance(s, dict) and s.get("section_id")
-    }
     prov_lines = provenance_section_lines(lines)
-    corroborated_titles = _corroborated_special_titles(lines)
 
     valid_section_ids = {
         str(s.get("section_id")) for s in sections if isinstance(s, dict) and s.get("section_id")
@@ -732,6 +1189,11 @@ def audit_dual_model_outputs(
     if not isinstance(raw_mentions, list):
         raw_mentions = []
 
+    headers = two_column_headers(lines) if wave5 else {}
+    if wave5:
+        verification_diffs.extend(
+            _exact_row_diffs(lines, headers, _list(generated_payload, "mentions"), raw_mentions)
+        )
     generated = defaultdict(list)
     for mention in _list(generated_payload, "mentions"):
         if valid_mention(mention):
@@ -844,7 +1306,11 @@ def audit_dual_model_outputs(
             )
             verified_preview = False
             verified_provenance = False
-            header_text = table_header_for_row(lines, start_line)
+            header_text = (
+                table_header_for_row(lines, start_line)
+                if not wave5 or statement == "skip"
+                else None
+            )
             nonempty_in_span = [
                 index
                 for index in range(start_line, end_line + 1)
@@ -873,7 +1339,19 @@ def audit_dual_model_outputs(
             title_scope = (
                 whole_line
                 and not scope_valid
-                and is_metric_title_scope(scope, source_titles=corroborated_titles)
+                and (
+                    not wave5
+                    or (
+                        start_line in visible
+                        and m_raw.get("applicable_scope") == scope
+                        and (not prior or prior.get("applicable_scope") == scope)
+                    )
+                )
+                and (
+                    is_metric_title_scope(scope, source_titles=corroborated_titles)
+                    if wave5
+                    else scope in corroborated_titles and is_clean_special_metric_title(scope)
+                )
             )
             verified_variant_boilerplate = (
                 (statement, role, triage) == ("skip", "note", "SKIP_DISTILL")
@@ -882,10 +1360,12 @@ def audit_dual_model_outputs(
                 and not eff_to
                 and (scope_valid or title_scope)
                 and m_raw["summary_claim"] == original.strip()
-                and is_clean_variant_boilerplate(
+                and (not wave5 or start_line in visible)
+                and (is_clean_variant_boilerplate if wave5 else _wave4_variant_boilerplate)(
                     [lines[start_line - 1]],
-                    summary_claim,
+                    m_raw["summary_claim"],
                     next_line=lines[start_line]["text"] if start_line < len(lines) else None,
+                    **({"variant_title": variants.get(start_line)} if wave5 else {}),
                 )
             )
             verified_field_source = (
@@ -911,7 +1391,7 @@ def audit_dual_model_outputs(
                     (
                         statement == "skip"
                         and is_clean_overview_boilerplate(
-                            lines[start_line - 1 : end_line], summary_claim
+                            lines[start_line - 1 : end_line], summary_claim, policy=policy
                         )
                     )
                     or (
@@ -930,6 +1410,27 @@ def audit_dual_model_outputs(
             clean_skip_evidence = statement == "skip" and (
                 source_note or verified_structure or (is_obs and summary_claim == original.strip())
             )
+            protected_metadata = (
+                verified_field_source or verified_overview or verified_variant_boilerplate
+            )
+            invalid_metadata = (
+                wave5
+                and protected_metadata
+                and (
+                    (not scope_valid and not title_scope)
+                    or (prior and prior.get("summary_claim") != m_raw["summary_claim"])
+                    or (
+                        verified_field_source
+                        and (start_line not in visible or m_raw["summary_claim"] != original)
+                    )
+                )
+            )
+            if (
+                wave5
+                and statement == "skip"
+                and re.match(r"- (?:variant_id|业务指标名|指标组):", original)
+            ):
+                invalid_metadata = invalid_metadata or not verified_variant_boilerplate
             source_check, summary_check = original, summary_claim
             if (
                 whole_line
@@ -937,9 +1438,15 @@ def audit_dual_model_outputs(
                 and corroborated_titles
             ):
                 title = next(iter(corroborated_titles))
-                source_check = mask_special_metric_subject(original, source_title=title)
+                source_check = _masked_subject(original, title, historical=not wave5)
                 if source_check != original:
-                    summary_check = mask_special_metric_subject(summary_claim, source_title=title)
+                    if wave5 and (
+                        start_line not in visible
+                        or m_raw["summary_claim"] != original
+                        or (prior and prior["summary_claim"] != original)
+                    ):
+                        invalid_metadata = True
+                    summary_check = _masked_subject(summary_claim, title, historical=not wave5)
             narrative_invalid = (
                 not source_note
                 and not verified_structure
@@ -963,6 +1470,8 @@ def audit_dual_model_outputs(
             )
             if statement in ("process", "skip", "scenario", "reference") and (
                 narrative_invalid
+                or invalid_metadata
+                or (wave5 and prior and any(prior.get(k) for k in _AUXILIARY))
                 or (
                     not clean_skip_evidence
                     and not scope_valid
@@ -1000,9 +1509,11 @@ def audit_dual_model_outputs(
                 not _preserves_mention_qualifiers(
                     original,
                     header_text,
-                    {**m_raw, "summary_claim": summary_claim},
+                    m_raw,
                     term=term_for_qualifiers,
                     lines=lines,
+                    headers=headers if wave5 else None,
+                    policy=policy,
                 )
                 or (
                     prior
@@ -1012,6 +1523,8 @@ def audit_dual_model_outputs(
                         prior,
                         term=prior_term,
                         lines=lines,
+                        headers=headers if wave5 else None,
+                        policy=policy,
                     )
                 )
             ):
@@ -1024,6 +1537,16 @@ def audit_dual_model_outputs(
                         message="遗漏否定、例外或生效条件，请回读原文",
                     )
                 )
+            elif (
+                wave5
+                and whole_line
+                and prior
+                and previous == route == ("DEFINITIONAL", "primary_def", "filter")
+                and prior["summary_claim"] == m_raw["summary_claim"]
+            ):
+                pair = exploratory_filter_table_row(original, headers.get(start_line))
+                if pair and summary_claim == exploratory_row_abbreviation(*pair):
+                    summary_claim = pair[0]
         unresolved_terms = [
             str(t).strip() for t in (m_raw.get("unresolved_terms") or []) if str(t).strip()
         ]
@@ -1072,16 +1595,13 @@ def audit_dual_model_outputs(
             }
         )
 
-    verification_diffs = notices.remove_verbatim_notice_copies(
-        verification_diffs,
-        review_notices or [],
-        text_field="message",
-    )
-    pending_items = notices.remove_verbatim_notice_copies(
-        pending_items,
-        review_notices or [],
-        text_field="reason",
-    )
+    if not wave5:
+        verification_diffs = notices.remove_verbatim_notice_copies(
+            verification_diffs, review_notices or [], text_field="message", policy=policy
+        )
+        pending_items = notices.remove_verbatim_notice_copies(
+            pending_items, review_notices or [], text_field="reason", policy=policy
+        )
     pending_items = feedback(pending_items, pending=True)
     verify_status_raw = str(verification_payload.get("status") or "ok").strip().lower()
     has_warnings = (

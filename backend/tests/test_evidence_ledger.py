@@ -170,6 +170,35 @@ def test_two_sources_and_partial_verification_on_a_multi_rule_location(kb):
         assert len(db.scalars(select(ledger.Decision)).all()) == 9
 
 
+def test_formula_wrapper_equivalence_keeps_two_sources_through_merge(kb):
+    from sqlalchemy import select
+
+    engine, run, uid = pair(kb)
+    a = rule(
+        statement_type="formula",
+        object=rule()["target"],
+        assertion="| 汇总方式 | `SUM(ax)` |",
+        formula="SUM(ax)",
+    )
+    assignment = f"{a['target']} = SUM(ax)"
+    b = dict(a, assertion=assignment, formula=assignment)
+    with Session(engine) as db, db.begin():
+        one, two = db.scalars(select(ledger.Evidence.fingerprint)).all()
+        for version, status in enumerate(("EXTRACTED", "VERIFIED", "MERGED"), 1):
+            ledger.change(
+                db,
+                run,
+                {one: [step(a, status)], two: [step(b, status)]},
+                user_id=uid,
+                expected_version=version,
+            )
+            stats = ledger.coverage(db, run.run_id)
+            assert (
+                stats["unique_rules"] == stats["unique_sources"] == stats["by_status"][status] == 2
+            )
+        assert stats["merged"] == 2 and not stats["blocked"]
+
+
 def test_late_conflict_reopens_all_impacted_locations(kb):
     from sqlalchemy import select
 

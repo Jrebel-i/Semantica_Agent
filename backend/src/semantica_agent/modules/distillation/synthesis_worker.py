@@ -174,6 +174,38 @@ def _failed(db, job, code, message):
     return JobExecutionOutcome(status="failed", error_code=code, error_message=message)
 
 
+_FORMAT_ERROR = "候选文件未通过格式校验，请核对后重新分析"
+_SAFE_ERRORS = {
+    "SYNTHESIS_USAGE_UNCERTAIN": "有请求结果未确认，请先核对网关用量，重试可能重复计费",
+    "SEMANTIC_SCHEMA_VIOLATION": "候选语义模型未通过结构校验，请核对规则、公式与资产归属",
+    "SEMANTIC_INVALID_YAML": "候选文件格式无效，请核对后重新分析",
+    "SEMANTIC_INVALID_MARKDOWN": "候选专题格式无效，请核对正文及段落绑定",
+    "SEMANTIC_INVALID_PATH": _FORMAT_ERROR,
+    "SEMANTIC_INVALID_OPERATION": _FORMAT_ERROR,
+    "SEMANTIC_DUPLICATE_KEY": _FORMAT_ERROR,
+    "SEMANTIC_MULTI_DOC_NOT_ALLOWED": _FORMAT_ERROR,
+    "TOPIC_REBIND_REQUIRED": "专题段落或来源已变化，请重新绑定证据",
+    "SYNTHESIS_UNRESOLVED": "来源、规则或候选归属尚未核实",
+}
+
+
+def _classify_app_error(exc: AppError) -> tuple[str, str]:
+    if exc.code == LEASE_LOST:
+        raise exc
+    if exc.code in _SAFE_ERRORS:
+        return exc.code, _SAFE_ERRORS[exc.code]
+    if exc.status_code in (401, 403) or exc.code in (
+        "A_EVIDENCE_STALE",
+        "FROZEN_SOURCE_UNAVAILABLE",
+        "BASE_COMMIT_STALE",
+        "MAPPING_VERSION_STALE",
+    ):
+        return "SYNTHESIS_UNAVAILABLE", "当前权限或冻结版本不可用，请核对后重试"
+    if exc.status_code == 422:
+        return "SYNTHESIS_VALIDATION_FAILED", "候选内容校验失败，请核对后重新分析"
+    return "SYNTHESIS_FAILED", "分析未完成，请核对已保存的进度后重试"
+
+
 def _run(engine, settings, job, factory):
     rid = job.payload["run_id"]
     with factory.begin() as db:
@@ -185,12 +217,7 @@ def _run(engine, settings, job, factory):
     except TimeoutError:
         code, reason = "SYNTHESIS_TIMEOUT", "任务超时，请核对已保存的进度和用量"
     except AppError as exc:
-        if exc.code == LEASE_LOST:
-            raise
-        if exc.code == "SYNTHESIS_USAGE_UNCERTAIN":
-            code, reason = exc.code, "有请求结果未确认，请先核对网关用量，重试可能重复计费"
-        else:
-            code, reason = "SYNTHESIS_UNAVAILABLE", "当前权限或冻结版本不可用，请核对后重试"
+        code, reason = _classify_app_error(exc)
     except Exception:
         # The gateway can include source material in arbitrary exception text.
         code, reason = "SYNTHESIS_FAILED", "分析未完成，请核对已保存的进度后重试"

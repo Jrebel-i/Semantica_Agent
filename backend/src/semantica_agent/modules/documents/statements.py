@@ -958,7 +958,7 @@ def is_clean_special_metric_title(value: str) -> bool:
     )
 
 
-def _corroborated_special_titles(lines: list[dict]) -> frozenset[str]:
+def _wave4_special_titles(lines: list[dict]) -> frozenset[str]:
     headings = set()
     fence = None
     for row in lines:
@@ -981,14 +981,98 @@ def _corroborated_special_titles(lines: list[dict]) -> frozenset[str]:
     return frozenset(headings)
 
 
-def is_metric_title_scope(scope: str, *, source_titles: frozenset[str]) -> bool:
-    return (
-        len(source_titles) == 1 and scope in source_titles and is_clean_special_metric_title(scope)
+def is_clean_metric_title(value: str) -> bool:
+    if not isinstance(value, str) or not (
+        match := re.fullmatch(r"([\u4e00-\u9fffA-Za-z_]{1,64})(?:\(暂\)|（暂）)?", value)
+    ):
+        return False
+    base = match[1]
+    if _SPECIAL_RULE.search(base) or re.search(
+        r"有效(?:期|范围|时|日|状态|成立|至|到|结束|终止|截止|开始|起|天|周|月|季|年|截|区间|内|前|后|性)|"
+        r"查询时|请使用|需要|应该|可以|用于|如何|通过|按照|备注|保留|默认",
+        base,
+    ):
+        return False
+    if base.startswith("特殊"):
+        return is_clean_special_metric_title(base)
+    if re.match(r"非(?:[A-Za-z]|标)", base):
+        base = base[1:]
+    elif base.startswith("有效"):
+        base = base[2:]
+    elif re.fullmatch(r".+有效.*(?:利润|净额|金额|收入|成本|数量|订单额|订单量|比率|率)", base):
+        base = base.replace("有效", "", 1)
+    return bool(
+        base
+        and not QUALIFIERS.search(base)
+        and not _ASCII_QUALIFIERS.search(base)
+        and not narrative_restricted(base, statement_type="skip", _check_table=False)
     )
 
 
-def mask_special_metric_subject(text: str, *, source_title: str) -> str:
-    if not is_clean_special_metric_title(source_title) or re.search(r"[\r\n]", text):
+def unfenced_rows(lines: list[dict]):
+    fence = None
+    for n, row in enumerate(lines, 1):
+        text = row["text"]
+        if fence:
+            if re.fullmatch(rf"[ \t]*{fence[0]}{{{len(fence)},}}[ \t]*", text):
+                fence = None
+        elif opening := re.match(r"[ \t]*(`{3,}|~{3,})", text):
+            fence = opening[1]
+        elif row.get("start_offset") is None and row.get("end_offset") is None:
+            yield row.get("line_no", n), row
+
+
+VARIANT_TITLE = re.compile(r"\x23 口径变体：([^`|\r\n]{1,67})")
+VARIANT_METRIC = re.compile(r"- (业务指标名|指标组): `([^`|\r\n]{1,67})`")
+
+
+def corroborated_metric_titles(lines: list[dict]) -> frozenset[str]:
+    headings, names = set(), set()
+    for _, row in unfenced_rows(lines):
+        text = row["text"]
+        if text.splitlines() != [text] and text:
+            return frozenset()
+        if re.match(r" {0,3}\x23(?:[ \t]|$)", text):
+            heading = re.fullmatch(r" {0,3}\x23[ \t]+(?:指标[：:][ \t]*|口径变体：)?(.+?)\s*", text)
+            if not heading or not is_clean_metric_title(heading[1]):
+                return frozenset()
+            headings.add(heading[1])
+        elif re.match(r"\s*[-*]\s+业务指标名\s*[:：]", text):
+            name = VARIANT_METRIC.fullmatch(text)
+            if not name:
+                return frozenset()
+            names.add(name[2])
+    return frozenset(headings) if len(headings) == 1 and names <= headings else frozenset()
+
+
+def variant_header_titles(lines: list[dict], titles: frozenset[str]) -> dict[int, str]:
+    header = {}
+    title = None
+    for number, row in unfenced_rows(lines):
+        text = row["text"]
+        if re.match(r" {0,3}\x23{2}(?:[ \t]|$)", text):
+            break
+        if heading := VARIANT_TITLE.fullmatch(text):
+            title = heading[1] if heading[1] in titles else None
+        if title:
+            header[number] = title
+    return header
+
+
+_corroborated_special_titles = corroborated_metric_titles
+
+
+def is_metric_title_scope(scope: str, *, source_titles: frozenset[str]) -> bool:
+    return len(source_titles) == 1 and scope in source_titles and is_clean_metric_title(scope)
+
+
+def _masked_subject(text: str, source_title: str, *, historical: bool) -> str:
+    valid = is_clean_special_metric_title if historical else is_clean_metric_title
+    if (
+        not valid(source_title)
+        or re.search(r"[\r\n]", text)
+        or (not historical and text.splitlines() != [text])
+    ):
         return text
     cells = table_cells(text, strict=True)
     if (
@@ -1004,7 +1088,46 @@ def mask_special_metric_subject(text: str, *, source_title: str) -> str:
         match[1] and narrative_restricted(match[1], statement_type="reference", _check_table=False)
     ):
         return text
-    return text.replace(source_title, source_title[2:], 1)
+    return text.replace(source_title, source_title[2:] if historical else "metric_subject", 1)
+
+
+def mask_metric_subject(text: str, *, source_title: str) -> str:
+    return _masked_subject(text, source_title, historical=False)
+
+
+mask_special_metric_subject = mask_metric_subject
+
+
+def two_column_headers(lines: list[dict]) -> dict[int, str]:
+    headers = {}
+    previous = header = None
+    last = 0
+    for n, row in unfenced_rows(lines):
+        text = row["text"]
+        if last + 1 != n or "|" not in text:
+            previous = header = None
+        if _MD_TABLE_SEP_RE.fullmatch(text):
+            cells = table_cells(text, strict=True)
+            header = (
+                previous
+                if len(cells) == 2 and all(re.fullmatch(r":?-{3,}:?", cell) for cell in cells)
+                else None
+            )
+        elif header:
+            headers[n] = header
+        previous, last = text, n
+    return headers
+
+
+def is_anti_pattern_row(row_text: str, header_text: str | None) -> bool:
+    if not header_text or re.search(r"[\r\n\u2028\u2029]", row_text + header_text):
+        return False
+    cells = table_cells(row_text, strict=True)
+    return (
+        tuple(table_cells(header_text, strict=True)) == ("错误做法", "正确做法")
+        and len(cells) == 2
+        and all(cells)
+    )
 
 
 _EXPLORATORY_FILTER_HEADERS = {
@@ -1218,7 +1341,7 @@ def _literal_in_list(predicate: str):
     return node
 
 
-def exploratory_filter_abbreviation(predicate: str) -> str | None:
+def _wave4_exploratory_filter_abbreviation(predicate: str) -> str | None:
     if len(predicate) <= 500 or "..." in predicate or "…" in predicate:
         return None
     membership = _literal_in_list(predicate)
@@ -1242,6 +1365,139 @@ def exploratory_filter_abbreviation(predicate: str) -> str | None:
         return None
     result = predicate[:start] + ", ..." + predicate[end:]
     return result if preserves_qualifiers(predicate, result) else None
+
+
+def _membership_edits(predicate, root):
+    """Walk only the closed CASE grammar, consuming the same tokens in the source."""
+    from sqlglot import exp
+
+    comparisons = (exp.EQ, exp.NEQ, exp.LT, exp.LTE, exp.GT, exp.GTE)
+    comparison = r"(?:!=|<>|<=|>=|=|<|>)"
+    base = len(predicate) - len(predicate.lstrip()) - len(_SQL_WHERE_PREFIX)
+    cursor = 0
+    edits = []
+
+    def consume(pattern):
+        nonlocal cursor
+        match = re.compile(r"\s*" + pattern, re.I).match(predicate, cursor)
+        if match:
+            cursor = match.end()
+        return bool(match)
+
+    def literal(node):
+        nonlocal cursor
+        if isinstance(node, exp.Neg):
+            node = node.this
+            if not isinstance(node, exp.Literal) or not node.is_number or not consume("-"):
+                return False
+        if not isinstance(node, exp.Literal):
+            return False
+        start, end = node.meta.get("start"), node.meta.get("end")
+        if type(start) is not int or type(end) is not int:
+            return False
+        start, end = start + base, end + base + 1
+        if not cursor <= start < end <= len(predicate) or predicate[cursor:start].strip():
+            return False
+        token = predicate[start:end]
+        if not re.fullmatch(
+            _SQL_STRING_LIT if node.is_string else r"(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?",
+            token,
+        ):
+            return False
+        cursor = end
+        return True
+
+    def test(node, *, membership_only=False):
+        if consume(r"NOT\b"):
+            if not isinstance(node, exp.Not):
+                return False
+            node = node.this
+        if not consume(_SQL_PRED_IDENT):
+            return False
+        if isinstance(node, exp.Not):
+            if isinstance(node.this, exp.In):
+                if not consume(r"NOT\b"):
+                    return False
+            elif not isinstance(node.this, exp.Is):
+                return False
+            node = node.this
+        if not isinstance(node.this, exp.Column):
+            return False
+        if isinstance(node, exp.In):
+            if (
+                not node.expressions
+                or node.args.get("query")
+                or node.args.get("unnest")
+                or not consume(r"IN\s*\(")
+            ):
+                return False
+            for index, item in enumerate(node.expressions):
+                if (index and not consume(",")) or not literal(item):
+                    return False
+                if index == 2:
+                    third = cursor
+            if len(node.expressions) >= 4:
+                edits.append((third, cursor))
+            return consume(r"\)")
+        if membership_only:
+            return False
+        if isinstance(node, exp.Like):
+            return (
+                consume(r"(?:NOT\s+)?LIKE\b")
+                and isinstance(node.expression, exp.Literal)
+                and node.expression.is_string
+                and literal(node.expression)
+            )
+        if isinstance(node, exp.Is):
+            return isinstance(node.expression, exp.Null) and consume(r"IS\s+(?:NOT\s+)?NULL\b")
+        return isinstance(node, comparisons) and consume(comparison) and literal(node.expression)
+
+    compared = isinstance(root, comparisons)
+    case = root.this if compared else root
+    if isinstance(case, exp.Case):
+        branches = case.args.get("ifs", [])
+        if (
+            case.this is not None
+            or not branches
+            or (not compared and len(branches) != 1)
+            or not consume(r"CASE\b")
+        ):
+            return []
+        for branch in branches:
+            if not (
+                isinstance(branch, exp.If)
+                and consume(r"WHEN\b")
+                and test(branch.this)
+                and consume(r"THEN\b")
+                and literal(branch.args.get("true"))
+            ):
+                return []
+        default = case.args.get("default")
+        if default is not None and not (consume(r"ELSE\b") and literal(default)):
+            return []
+        if not consume(r"END\b") or (
+            compared and not (consume(comparison) and literal(root.expression))
+        ):
+            return []
+    elif compared or not test(root, membership_only=True):
+        return []
+    return edits if not predicate[cursor:].strip() else []
+
+
+def exploratory_filter_abbreviation(predicate: str) -> str | None:
+    if not isinstance(predicate, str) or "..." in predicate or "…" in predicate:
+        return None
+    root = _validated_filter_ast(predicate, allow_root_case=True)
+    if root is None or not (edits := _membership_edits(predicate, root)):
+        return None
+    result = predicate
+    for start, end in reversed(edits):
+        result = result[:start] + ", ..." + result[end:]
+    return result if preserves_qualifiers(predicate, result) else None
+
+
+def exploratory_row_abbreviation(predicate: str, type_label: str) -> str | None:
+    return exploratory_filter_abbreviation(predicate) if type_label == "业务筛选(不固定)" else None
 
 
 def exploratory_filter_table_row(row_text: str, header_text: str | None) -> tuple[str, str] | None:

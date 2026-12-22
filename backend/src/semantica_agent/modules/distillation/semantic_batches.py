@@ -45,6 +45,9 @@ _WIRE_SOURCE_FIELDS = frozenset({"id", "anchor", "text", "mentions"})
 def _batch(target, sources, models, limit):
     wire_sources = [{k: v for k, v in s.items() if k in _WIRE_SOURCE_FIELDS} for s in sources]
     payload = dict(target=target, sources=wire_sources)
+    comparison_ids = [s["id"] for s in sources if semantic_extract.is_comparison_row(s)]
+    if comparison_ids:
+        payload["comparison_source_ids"] = comparison_ids
     if len(encoded(wire_sources)) > limit:
         raise BudgetError("证据超出本批上限")
     # The response must at least reproduce the quotation and one rule per location.

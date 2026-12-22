@@ -372,6 +372,23 @@ class SqlVariantProofResult(_StrictModel):
         return self.admitted is not None and not self.blockers
 
 
+def variant_filter_suffix(required_filters: Sequence[str] | None = None) -> str:
+    filters = tuple(sorted(_canonical_filter(value) for value in (required_filters or ())))
+    if not filters:
+        return ""
+    digest = hashlib.sha256(json.dumps(filters, ensure_ascii=True).encode()).hexdigest()[:16]
+    return "_v" + digest
+
+
+def variant_scope_suffix(
+    required_filters: Sequence[str] | None,
+    variant_scope: str,
+) -> str:
+    filters = tuple(sorted(_canonical_filter(value) for value in (required_filters or ())))
+    qualifier = json.dumps([filters, variant_scope], ensure_ascii=True)
+    return "_s" + hashlib.sha256(qualifier.encode()).hexdigest()[:20]
+
+
 def stable_variant_metric_ref(
     domain: str,
     metric_name: str,
@@ -381,14 +398,11 @@ def stable_variant_metric_ref(
 ) -> str:
     """Return a deterministic Ossie metric ref that keeps filter variants separate."""
     domain_slug = _slug_with_digest(domain, prefix="d", max_length=40, digest_length=12)
-    filters = tuple(sorted(_canonical_filter(value) for value in (required_filters or ())))
-    suffix = ""
-    if filters:
-        digest = hashlib.sha256(json.dumps(filters, ensure_ascii=True).encode()).hexdigest()[:16]
-        suffix = "_v" + digest
-    if variant_scope:
-        qualifier = json.dumps([filters, variant_scope], ensure_ascii=True)
-        suffix = "_s" + hashlib.sha256(qualifier.encode()).hexdigest()[:20]
+    suffix = (
+        variant_scope_suffix(required_filters, variant_scope)
+        if variant_scope
+        else variant_filter_suffix(required_filters)
+    )
     metric_slug = _slug_with_digest(
         metric_name,
         prefix="m",

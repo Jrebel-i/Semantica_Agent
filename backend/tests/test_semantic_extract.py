@@ -129,6 +129,9 @@ def formula_batch(expression, **changes):
         "COUNT(DISTINCT order_id)",
         "SUM((amount - cost) * 2)",
         "SUM(CASE WHEN status = 1 THEN amount ELSE 0 END * rate)",
+        "SUM(CASE WHEN x = 1 THEN y ELSE 0 END) + 1",
+        "SUM(ax) / NULLIF(SUM(bx), 0)",
+        "ROUND(COALESCE(SUM(ax), 0), 2)",
     ],
 )
 def test_formula_preserves_complete_sql(expression):
@@ -156,7 +159,6 @@ def test_formula_preserves_complete_sql(expression):
         "SUM(CASE WHEN x IN (SELECT a FROM t) THEN y ELSE 0 END)",
         "SUM(CASE WHEN x > 0 THEN y = 1 ELSE 0 END)",
         "SUM(CASE WHEN x > 0 THEN y ELSE '0' END)",
-        "SUM(CASE WHEN x = 1 THEN y ELSE 0 END) + 1",
         "SUM(CASE WHEN x = 1 THEN y ELSE 0 END) AS total",
         "SUM(CASE x WHEN 1 THEN y ELSE 0 END)",
         "SUM(CASE WHEN x = 1 THEN ELSE 0 END)",
@@ -1729,11 +1731,207 @@ def test_structural_objects_cannot_be_overridden_by_mentions_and_filters_require
             c_flt = claim(
                 flt, statement_type="filter", object=obj, conditions=[cond], exceptions=[]
             )
-            assert validate_extract(
+            issues = validate_extract(
                 TARGET,
                 [flt],
                 batch(c_flt) | dict(core_definitions=[], filters_and_exclusions=[c_flt]),
             )[1]
+            assert bool(issues) == (obj != "col_a" or "LIKE" not in cond)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "zx <= STR_TO_TIME('<time>', '%Y-%m-%d %H:%M:%S')",
+        "DATE_TRUNC('day', zx) >= '2026-01-01'",
+        *[f"CAST(zx AS {kind}) >= '2026-01-01'" for kind in ("DATE", "DATETIME", "TIMESTAMP")],
+        "zx LIKE 'Q%'",
+        "zx ILIKE 'q%'",
+        "zx LIKE '甲或乙，丙且丁,戊；己'",
+        "zx = '甲''或乙'",
+        r"zx = '甲\'或乙'",
+        r"zx = '甲\\或乙，丙'",
+        "zx BETWEEN 1 AND 30",
+        "CASE WHEN zx = 'X' THEN 'A' ELSE 'B' END = 'A'",
+        "IF(zx=1,2,3) = 2",
+        "在本场景内使用 `zx = 'Q'`",
+    ],
+)
+def test_bounded_single_field_filter_requires_complete_condition(sql):
+    s, answer = filter_batch(
+        ["示意（值仅示例）", sql], object="zx", unit="不适用", conditions=[sql]
+    )
+    assert not validate_extract(TARGET, [s], answer)[1]
+    for cond in ([], [sql[1:]]):
+        answer["filters_and_exclusions"][0]["rule"]["conditions"] = cond
+        assert validate_extract(TARGET, [s], answer)[1]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "zx = STR_TO_TIME(zy, '%Y')",
+        "zx = STR_TO_DATE('a','%Y')",
+        "zx=STR_TO_TIME('a','%Y',)",
+        "zx=STR_TO_TIME('a',1)",
+        "zx=STR_TO_TIME('a','foo')",
+        "zx=STR_TO_TIME('a','%Y%')",
+        "zx=CAST(1 AS DATE)",
+        "zx=1\u00a0OR zx=2",
+        "DATE_TRUNC('oops',zx)=1",
+        "DATE_TRUNC(zy,zx)=1",
+        "CAST(zx AS INT)=1",
+        "CAST(zx AS DATE(1))=1",
+        "CASE WHEN zx=1 THEN zy ELSE 0 END=1",
+        "CASE WHEN zx=1 THEN 1 END=1",
+        "CASE WHEN zx=1 1 ELSE 0 END=1",
+        "IF(zx=1,2)=2",
+        "IF(zx=1,2,3,)=2",
+        "zx=1 OR 1=1",
+        "zx=1 AND TRUE",
+        "zx LIKE 1",
+        "zx LIKE 'Q%' ESCAPE fn_x()",
+        "zx BETWEEN 1 AND",
+        "zx BETWEEN 1 AND zy",
+        "zx LIKE 'A%' 或 1",
+        "zx LIKE 'A%'，1",
+        "zx BETWEEN 1 AND 4 或",
+        "zx BETWEEN (NULL) AND (TRUE)",
+        "zx IS TRUE",
+        "zx IS FALSE",
+        "zx IS NOT TRUE",
+        "zx IS NOT FALSE",
+        "zx IN (1,)",
+        "zx=1;",
+        "zx=1 -- x",
+        "zx=1\u200b",
+        "zx=(SELECT zy FROM tx)",
+        "zx=fn_x(1)",
+        "在本场景内使用 `zx = 1` OR 1=1",
+        "在本场景内使用 `zx = 1`，但不含乙",
+        "在本场景内使用 `zx = 1` 和 `zx = 2`",
+        "(" * 33 + "zx=1" + ")" * 33,
+        "zx IN (" + ",".join(["1"] * 256) + ")",
+    ],
+)
+def test_unproven_filter_cannot_be_rescued_by_explicit_object(sql):
+    s, answer = filter_batch(["样本甲", sql], object="zx", unit="不适用", conditions=[sql])
+    s["mentions"][0]["object"] = "zx"
+    assert validate_extract(TARGET, [s], answer)[1]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "zx LIKE 'Q%'",
+        "zx ILIKE 'q%'",
+        "zx BETWEEN 1 AND 3",
+        "在本场景内使用 `zx = 'Q'`",
+        "CAST(zx AS DATE) >= '2025-01-01'",
+        "CASE WHEN zx=1 THEN 2 ELSE 0 END = 2",
+        "zx IS NULL",
+        "zx LIKE '不含或，且;；'",
+        "zx IN ('甲''或乙', '退款，且运费')",
+    ],
+)
+def test_standalone_positive_filter_cannot_be_moved_to_exceptions(sql):
+    s = source(sql, statement_type="filter", normalized_term=TARGET)
+    x = claim(s, statement_type="filter", object="zx", exceptions=[sql])
+    answer = batch(x) | dict(core_definitions=[], filters_and_exclusions=[x])
+    assert validate_extract(TARGET, [s], answer)[1]
+    x["rule"].update(conditions=[sql], exceptions=[])
+    assert not validate_extract(TARGET, [s], answer)[1]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "zx IS TRUE",
+        "zx IS FALSE",
+        "zx IS NOT TRUE",
+        "zx IS NOT FALSE",
+        "zx LIKE 'A%' 或 1",
+        "zx BETWEEN 1 AND 4 或",
+    ],
+)
+def test_standalone_unproven_sql_blocks_even_with_literal_qualifiers(sql):
+    s = source(sql, statement_type="filter", normalized_term=TARGET)
+    x = claim(s, statement_type="filter", object="zx", exceptions=[])
+    answer = batch(x) | dict(core_definitions=[], filters_and_exclusions=[x])
+    for conditions, exceptions in [([], []), ([sql], []), ([], [sql])]:
+        x["rule"].update(conditions=conditions, exceptions=exceptions)
+        assert validate_extract(TARGET, [s], answer)[1]
+
+
+@pytest.mark.parametrize("sql", ["zx IS NOT NULL", "(zx IS NOT NULL)", "zx NOT IN (1,2)"])
+def test_negative_filter_requires_complete_exception(sql):
+    s = source(sql, statement_type="filter", normalized_term=TARGET)
+    x = claim(s, statement_type="filter", object="zx", exceptions=[sql])
+    answer = batch(x) | dict(core_definitions=[], filters_and_exclusions=[x])
+    assert not validate_extract(TARGET, [s], answer)[1]
+    for cond in ([], [sql]):
+        x["rule"].update(conditions=cond, exceptions=[])
+        assert validate_extract(TARGET, [s], answer)[1]
+
+
+def test_mixed_filter_cannot_hide_unexplained_sql_tail_in_exception():
+    cell = "zx LIKE 'A%'，不含甲 或 1"
+    s, answer = filter_batch([cell], object="zx", conditions=[], exceptions=[cell], unit="不适用")
+    assert validate_extract(TARGET, [s], answer)[1]
+
+
+def test_period_filter_accepts_only_complete_matching_interval():
+    rhs = "zz.tx >= start_time AND zz.tx < end_time"
+    keys = []
+    for raw in (
+        rhs,
+        rhs.replace("AND", "OR"),
+        rhs.replace("zz.tx <", "ty <"),
+        rhs.replace("start_time", "zz.start_time"),
+        rhs + " AND zz.tx=1",
+        rhs.replace("start_time", "`start_time`"),
+    ):
+        s = source("统计期间 = " + raw, statement_type="filter", normalized_term=TARGET)
+        for cond in (raw, s["text"], raw.split(" AND")[0]):
+            x = claim(s, statement_type="filter", object="zz.tx", conditions=[cond], exceptions=[])
+            rules, issues = validate_extract(
+                TARGET, [s], batch(x) | dict(core_definitions=[], filters_and_exclusions=[x])
+            )
+            if raw == rhs and cond in (raw, s["text"]):
+                assert not issues
+                canonical = canonical_rule_for_agreement(s, rules[s["id"]][0])
+                assert canonical.conditions == [rhs]
+                keys.append(stage2_agreement_key(s, canonical))
+            else:
+                assert issues
+    assert keys[0] == keys[1]
+
+
+@pytest.mark.parametrize(
+    ("subject", "obj", "scope"),
+    [
+        (f"看{TARGET}", TARGET, "按本场景统计，并明确范围为样本甲、乙"),
+        ("样本甲的样本值", "样本甲的样本值", "在统一统计范围内按对应字段筛选或分组"),
+    ],
+)
+def test_natural_filter_needs_typed_subject_and_complete_operational_scope(subject, obj, scope):
+    for value in [
+        scope,
+        scope + " zx =",
+        scope + " `zx`",
+        scope + " SELECT zx",
+        scope + "\u200b",
+        "普通说明",
+    ]:
+        s, answer = filter_batch([subject, value], object=obj, unit="不适用", conditions=[value])
+        assert bool(validate_extract(TARGET, [s], answer)[1]) == (value != scope)
+        if value == scope:
+            x = answer["filters_and_exclusions"][0]["rule"]
+            x["conditions"] = []
+            assert validate_extract(TARGET, [s], answer)[1]
+            x["conditions"] = [value]
+            s["mentions"][0].pop("statement_type")
+            assert validate_extract(TARGET, [s], answer)[1]
 
 
 def test_equivalent_assignment_and_expression_across_two_sources_do_not_conflict():
@@ -1865,7 +2063,9 @@ def test_variant_boilerplate_and_corroborated_special_scope_ground_in_stage2():
     probe = dict(s_prop, sentinel_internal_field="never_leak")
     packed = semantic_batches._batch("特殊样本", [probe], models, 12_000)
     for req in (packed.generate, packed.verify):
-        wire_src = json.loads(json.loads(req)["messages"][1]["content"])["sources"][0]
+        payload = json.loads(json.loads(req)["messages"][1]["content"])
+        assert "comparison_source_ids" not in payload
+        wire_src = payload["sources"][0]
         assert set(wire_src.keys()) == {"id", "anchor", "text", "mentions"}
 
 
@@ -2104,6 +2304,148 @@ def test_operational_metadata_still_requires_qualifiers(restriction):
         assert validate_extract(TARGET, [s_prose], batch(x_prose))[1]
 
 
+@pytest.mark.parametrize("tail", [" + 1", " / NULLIF(SUM(bx), 0)", " AS alias_x", " FROM table_x"])
+def test_composite_formula_cannot_be_truncated(tail):
+    expr = "SUM(CASE WHEN x = 1 THEN y ELSE 0 END)"
+    s, answer = formula_batch(expr + tail, formula=expr)
+    assert validate_extract(TARGET, [s], answer)[1]
+
+
+def test_table_and_assignment_ignore_only_proven_wrapper_conflict():
+    for sql in ("SUM(ax)", "SUM(bx)"):
+        a, first = formula_batch("| 汇总方式 | `SUM(ax)` |", formula="SUM(ax)")
+        b, second = formula_batch(f"{TARGET} = {sql}", formula=sql)
+        x, y = first["formulas_and_grains"][0], second["formulas_and_grains"][0]
+        y["id"] = "r2"
+        answer = batch(x, y) | dict(core_definitions=[], formulas_and_grains=[x, y])
+        for report in ([], [dict(left_id="r1", right_id="r2", difference="包装", reason="核实")]):
+            answer["intra_batch_conflicts"] = report
+            _, issues = validate_extract(TARGET, [a, b], answer)
+            assert set(issues) == (set() if sql == "SUM(ax)" else {a["id"], b["id"]})
+
+
+def test_property_layouts_preserve_operational_clauses_and_exact_grain():
+    for key, value, grain, conditions, exceptions in [
+        (
+            "业务粒度",
+            "样本项 `gx`；不据此声明物理唯一性",
+            "样本项 `gx`",
+            [],
+            ["不据此声明物理唯一性"],
+        ),
+        (
+            "适用范围",
+            "甲中的乙扣减；正常样本以负数计入",
+            "不适用",
+            ["甲中的乙扣减", "正常样本以负数计入"],
+            [],
+        ),
+        ("快照口径", "实际最新全量快照；sx 为快照版本", "不适用", [], []),
+        ("币种与方向", "元；保留字段实际正负值", "不适用", [], []),
+        ("数据范围", "仅保留正值", "不适用", ["仅保留正值"], []),
+    ]:
+        s = source(f"| {key} | {value} |", statement_type="definition", normalized_term=TARGET)
+        x = claim(s, object=key, grain=grain, conditions=conditions, exceptions=exceptions)
+        rules, issues = validate_extract(TARGET, [s], batch(x))
+        assert not issues, key
+        canonical = canonical_rule_for_agreement(s, rules[s["id"]][0])
+        assert key not in canonical.conditions
+        x["rule"].update(
+            conditions=conditions[1:] if conditions or exceptions else [value], exceptions=[]
+        )
+        assert validate_extract(TARGET, [s], batch(x))[1]
+
+
+def test_many_mixed_table_cells_match_only_exact_order():
+    cells = [f"仅甲{i}；不含乙{i}" for i in range(40)]
+    s = source("| 主体 | " + " | ".join(cells) + " |", statement_type="definition", object="主体")
+    x = claim(s, object="主体", exceptions=cells)
+    assert not validate_extract(TARGET, [s], batch(x))[1]
+    x["rule"]["exceptions"] = cells[::-1]
+    assert validate_extract(TARGET, [s], batch(x))[1]
+
+
+@pytest.mark.parametrize("left", ["只过滤样本甲", "用样本均值代替总值"])
+def test_anti_pattern_header_requires_complete_left_exception(left):
+    s = source(
+        f"| {left} | 仅计入样本乙 |",
+        statement_type="boundary",
+        mention_role="boundary_patch",
+        normalized_term=TARGET,
+    )
+    s["table_header"] = "| 错误做法 | 正确做法 |"
+    x = claim(
+        s, object=left, statement_type="boundary", conditions=["仅计入样本乙"], exceptions=[left]
+    )
+    answer = batch(x) | dict(core_definitions=[], exceptions_and_boundaries=[x])
+    rules, issues = validate_extract(TARGET, [s], answer)
+    assert not issues
+    assert canonical_rule_for_agreement(s, rules[s["id"]][0]).exceptions == [left]
+    for change in [dict(exceptions=[]), dict(exceptions=[left[:2]]), dict(conditions=[])]:
+        assert validate_extract(
+            TARGET, [s], answer | dict(exceptions_and_boundaries=[dict(x, rule=x["rule"] | change)])
+        )[1]
+    s["table_header"] = "| 做法甲 | 做法乙 |"
+    assert validate_extract(TARGET, [s], answer)[1]
+
+
+@pytest.mark.parametrize("rhs", ["样本共同基础范围", "仅限样本甲", "不含样本乙", "自2026年起生效"])
+def test_explicit_property_precedes_implicit_target_and_preserves_restrictions(rhs):
+    s = source("数据范围 = " + rhs, statement_type="definition", normalized_term=TARGET)
+    x = claim(s, object="数据范围", exceptions=[])
+    if not rhs.startswith("样本"):
+        assert validate_extract(TARGET, [s], batch(x))[1]
+        x["rule"]["exceptions" if rhs.startswith("不") else "conditions"] = [rhs]
+    assert not validate_extract(TARGET, [s], batch(x))[1]
+    x["rule"]["object"] = TARGET
+    assert validate_extract(TARGET, [s], batch(x))[1]
+
+
+@pytest.mark.parametrize("rhs", ["ax = 1", "SUM(ax)", "ax + bx", "`样本甲", "甲 > 乙"])
+def test_invalid_property_body_cannot_ground_assignment(rhs):
+    s = source("数据快照 = " + rhs, statement_type="definition", normalized_term=TARGET)
+    x = claim(s, object=TARGET, exceptions=[], conditions=[s["text"]])
+    assert validate_extract(TARGET, [s], batch(x))[1]
+
+
+def test_anaphoric_boundary_requires_typed_target_and_full_exception():
+    negative = "不能再次追加到样本甲或样本乙之上"
+    s = source(
+        f"本指标属于[样本甲](../a.md)，{negative}。",
+        statement_type="boundary",
+        mention_role="boundary_patch",
+        normalized_term=TARGET,
+    )
+    x = claim(s, statement_type="boundary", object=TARGET, exceptions=[negative])
+    answer = batch(x) | dict(core_definitions=[], exceptions_and_boundaries=[x])
+    assert not validate_extract(TARGET, [s], answer)[1]
+    x["rule"]["exceptions"] = [negative[:6]]
+    assert validate_extract(TARGET, [s], answer)[1]
+    x["rule"]["exceptions"] = [negative]
+    s["mentions"][0]["normalized_term"] = "另一目标"
+    assert validate_extract(TARGET, [s], answer)[1]
+
+
+def test_descriptive_difference_does_not_mask_other_negations():
+    for phrase in [
+        "为不同结构项目",
+        "不同意合并",
+        "不同步计算",
+        "不同时计入",
+        "不同于原规则",
+        "不同渠道不得重复计算",
+    ]:
+        s = source(
+            f"样本甲和样本乙{phrase}，不因名称相近而合并或重复计入。",
+            statement_type="definition",
+            normalized_term=TARGET,
+        )
+        x = claim(s, object=TARGET, exceptions=["不因名称相近而合并或重复计入"])
+        assert bool(validate_extract(TARGET, [s], batch(x))[1]) == (phrase != "为不同结构项目")
+        x["rule"]["exceptions"] = ["不因名称相近而合并"]
+        assert validate_extract(TARGET, [s], batch(x))[1]
+
+
 def test_stage2_map_system_contains_narrative_and_table_rules():
     from semantica_agent.modules.distillation.semantic_extract import MAP_SYSTEM
 
@@ -2175,6 +2517,46 @@ def test_grounded_restricted_metric_title_stays_rejected(title):
     assert s["id"] in pending
 
 
+def test_overview_scope_needs_a_single_corroborated_title():
+    title = "特殊样本"
+    s = source(
+        f"# 指标：{title}",
+        mention_role="note",
+        statement_type="skip",
+        triage_category="SKIP_DISTILL",
+        effective_from=None,
+        applicable_scope=title,
+        normalized_term=title,
+    )
+    s["source_kind"] = "OVERVIEW_BOILERPLATE"
+    c = claim(s)
+    c["rule"] = dict(
+        statement_type="skip",
+        target=title,
+        applicable_scope=title,
+        business_domain=s["mentions"][0]["business_domain"],
+        assertion=s["text"],
+    )
+    for titles in ([], [title], [title, "其他样本"]):
+        s["source_titles"] = titles
+        assert bool(validate_extract(title, [s], batch(c))[1]) == (titles != [title])
+
+
+def test_condition_ticks_are_preserved_in_plus_joined_cells():
+    cell = "`zx = 'Q'` + 最新全量快照 + `tx` 时间范围"
+    s, answer = formula_batch(
+        f"| {TARGET} | `SUM(ax)` | {cell} |", formula="SUM(ax)", conditions=[cell]
+    )
+    assert not validate_extract(TARGET, [s], answer)[1]
+    for changed in (
+        [cell.replace("`", "")],
+        cell.split(" + "),
+        [cell.replace("最新全量快照 + ", "")],
+    ):
+        answer["formulas_and_grains"][0]["rule"]["conditions"] = changed
+        assert validate_extract(TARGET, [s], answer)[1]
+
+
 def test_grounded_quote_remains_verbatim_for_overview_titles():
     line = "# 指标：非标收入"
     s = source(line, line=1, mention_role="note", statement_type="skip")
@@ -2201,3 +2583,90 @@ def test_grounded_quote_remains_verbatim_for_overview_titles():
     rules, pending = validate_extract("非标收入", [s], batch(c))
     assert rules[s["id"]] == []
     assert s["id"] in pending
+
+
+def test_compound_and_nested_sql_polarity_is_derived_recursively():
+    for neg in ("zx NOT IN (1, 2) AND zx NOT IN (3, 4)", "(zx IS NOT NULL) AND (zx <> 2)"):
+        s, ans = filter_batch(
+            [neg, "说明"], object="zx", conditions=[], exceptions=[neg], unit="不适用"
+        )
+        assert not validate_extract(TARGET, [s], ans)[1], neg
+        s_bad, ans_bad = filter_batch(
+            [neg, "说明"], object="zx", conditions=[neg], exceptions=[], unit="不适用"
+        )
+        assert validate_extract(TARGET, [s_bad], ans_bad)[1], neg
+
+    pos = "NOT (NOT (zx LIKE 'a%'))"
+    s, ans = filter_batch(
+        [pos, "说明"], object="zx", conditions=[pos], exceptions=[], unit="不适用"
+    )
+    assert not validate_extract(TARGET, [s], ans)[1]
+    s_bad, ans_bad = filter_batch(
+        [pos, "说明"], object="zx", conditions=[], exceptions=[pos], unit="不适用"
+    )
+    assert validate_extract(TARGET, [s_bad], ans_bad)[1]
+
+    mixed = "zx = 1 AND zx <> 2"
+    for conds, excs in (([mixed], []), ([], [mixed])):
+        s_m, ans_m = filter_batch(
+            [mixed, "说明"], object="zx", conditions=conds, exceptions=excs, unit="不适用"
+        )
+        assert validate_extract(TARGET, [s_m], ans_m)[1]
+
+    for arith in (
+        "zx % -2",
+        "zx % - 2",
+        "zx % - -2",
+        "`zx` % - 2",
+        "zx * `price`",
+        "zx * `unit price`",
+        'zx / "tax"',
+        "2%zx",
+        "zx DIV 2",
+        "zx / .5",
+        "zx + -1",
+        "zx − .25",
+        "hive . demo . events",
+        "hive .demo",
+        "hive. demo",
+        "`hive`.`demo`",
+        '来源表 "hive"."demo"."events"',
+    ):
+        s_a, ans_a = filter_batch(
+            [arith, "说明"], object="zx", conditions=[arith], exceptions=[], unit="不适用"
+        )
+        assert validate_extract(TARGET, [s_a], ans_a)[1], arith
+
+    s_fw, ans_fw = filter_batch(
+        ["zx = 'A'", "业务默认筛选（≥９０％固定）"],
+        object="zx",
+        conditions=["zx = 'A'", "业务默认筛选（≥９０％固定）"],
+        exceptions=[],
+        unit="不适用",
+    )
+    assert not validate_extract(TARGET, [s_fw], ans_fw)[1]
+
+
+@pytest.mark.parametrize("title", ["有效到", "有效结束"])
+def test_temporal_effective_titles_cannot_ground_overview_skip(title):
+    line = f"# 指标：{title}"
+    s = source(
+        line,
+        mention_role="note",
+        statement_type="skip",
+        triage_category="SKIP_DISTILL",
+        effective_from=None,
+        applicable_scope=title,
+        normalized_term=title,
+    )
+    s["source_kind"] = "OVERVIEW_BOILERPLATE"
+    s["source_titles"] = [title]
+    c = claim(s)
+    c["rule"] = dict(
+        statement_type="skip",
+        target=title,
+        applicable_scope=title,
+        business_domain=s["mentions"][0]["business_domain"],
+        assertion=line,
+    )
+    assert validate_extract(title, [s], batch(c))[1]

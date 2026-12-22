@@ -251,6 +251,56 @@ def test_check_model_rejects_unsafe_conditional_metric():
         check_model(model, set())
 
 
+@pytest.mark.parametrize(
+    ("sql", "columns"),
+    [
+        ("SUM(ax) / NULLIF(SUM(bx), 0)", {"ax", "bx"}),
+        ("ROUND(SUM(ax) / NULLIF(SUM(bx),0), 2)", {"ax", "bx"}),
+        ("COALESCE(SUM(ax),0)", {"ax"}),
+        ("(SUM(ax) - SUM(bx)) / SUM(cx)", {"ax", "bx", "cx"}),
+        ("100 * SUM(ax) / SUM(ax)", {"ax"}),
+        ("SUM(CASE WHEN fx = 1 THEN ax ELSE bx END) + 1", {"fx", "ax", "bx"}),
+    ],
+)
+def test_stage2_composite_evidence_keeps_native_admission_closed(sql, columns):
+    from semantica_agent.modules.distillation.formula_syntax import (
+        aggregate_operands,
+        verbatim_aggregate_operands,
+    )
+
+    assert verbatim_aggregate_operands(sql) == columns
+    assert not aggregate_operands(sql)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "1+2",
+        "ax/bx",
+        "ROUND(ax,2)",
+        "SUM(ax)+bx",
+        "SUM(SUM(ax))",
+        "SUM(ax)+SUM(1)",
+        "SUM(1)+SUM(ax)",
+        "SUM(ax) OVER ()",
+        "SUM(ax)/NULLIF(SUM(bx),1)",
+        "COALESCE(SUM(ax),2)",
+        "SUM(ax) /*x*/ +1",
+        "SUM(ax)\u200b+1",
+        "SUM(ax)+SUM(\u2179)",
+        "SUM(ax)+SUM(\u017f)",
+        "SUM(ax)" + " " * 1994 + "+1",
+        "(" * 33 + "SUM(ax)" + ")" * 33,
+        "SUM(ax)" + "+1" * 130,
+        "SUM(ax); SELECT 1",
+    ],
+)
+def test_stage2_outer_expression_requires_complete_aggregate_branches(sql):
+    from semantica_agent.modules.distillation.formula_syntax import verbatim_aggregate_operands
+
+    assert not verbatim_aggregate_operands(sql)
+
+
 def test_stage2_verbatim_nonzero_else_stays_blocked_by_scoped_execution_policy():
     from semantica_agent.modules.distillation.formula_syntax import (
         aggregate_operands,
