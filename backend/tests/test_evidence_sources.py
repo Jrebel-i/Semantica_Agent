@@ -22,10 +22,10 @@ def scope(client):
     )
 
 
-def read(params, target="有效订单"):
+def read(params, target="有效订单", *, annotations=False):
     from semantica_agent.modules.distillation.evidence_sources import iter_sources
 
-    return iter_sources(**params, target=target)
+    return iter_sources(**params, target=target, semantic_annotations=annotations)
 
 
 def test_keeps_each_original_occurrence_in_the_sealed_scope(kb):
@@ -82,7 +82,7 @@ def test_two_column_field_source_is_tagged_with_its_frozen_header(kb):
     client, settings = kb
     client.app.state.zone_a_migration_client = FieldSourceClient()
     publish_version(client, settings, f"\n{header}\n| --- | --- |\n{row}")
-    (item,) = read(scope(client), "col_a")
+    (item,) = read(scope(client), "col_a", annotations=True)
     mention, _, text = item
     assert text == row
     assert mention["_source_kind"] == "FIELD_SOURCE"
@@ -162,7 +162,10 @@ def test_wave5_frozen_title_variant_and_anti_pattern_context(kb, title):
     assert task["status"] == "migrating", task
     confirm(client, settings, task)
     params = scope(client)
-    items = {anchor["start_line"]: mention for mention, anchor, _ in read(params, title)}
+    items = {
+        anchor["start_line"]: mention
+        for mention, anchor, _ in read(params, title, annotations=True)
+    }
     assert set(items) == {1, 2, 3, 4, 5, 8, 9, 12}
     for n in (1, 2, 3, 4, 5, 8, 9):
         assert items[n]["_source_titles"] == [title]
@@ -204,7 +207,7 @@ def test_wave5_frozen_field_excludes_temporal_titles(kb, title):
     task = client.post(f"{ZONE}/migration-tasks/{item['task_id']}/run").json()["data"]
     assert task["status"] == "migrating", task
     confirm(client, settings, task)
-    ((mention, _, _),) = read(scope(client), "样本")
+    ((mention, _, _),) = read(scope(client), "样本", annotations=True)
     assert mention["_source_kind"] == "FIELD_SOURCE"
     assert mention["_source_titles"] is None
 

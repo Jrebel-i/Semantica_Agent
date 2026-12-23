@@ -142,9 +142,11 @@ def _check(db, settings, pid, rid, uid, action, body):
     if (
         run.version != body.expected_version
         or action not in actions(visible_phase(db, run))
-        or (body.retry_uncertain and action != "resume")
+        or (body.retry_uncertain and action not in ("resume", "reanalyze"))
     ):
         raise _changed(run)
+    if action == "reanalyze" or (action == "resume" and not run.config):
+        ledger.require_new_verification_policy(settings)
     return run, None
 
 
@@ -259,7 +261,7 @@ def control(engine, settings, *, project_id, run_id, user_id, action, body):
             if not source or evidence_fingerprint(source[1], source[2]) != first.fingerprint:
                 raise ledger.invalid()
     preloaded = None
-    if action == "resume" and engine.dialect.name == "sqlite":
+    if action in ("resume", "reanalyze") and engine.dialect.name == "sqlite":
         from semantica_agent.modules.documents.snapshots import capture_preloaded_evidence
 
         from .synthesis_records import preload_registered_call
@@ -277,9 +279,11 @@ def control(engine, settings, *, project_id, run_id, user_id, action, body):
         if replay:
             return replay
         if action == "reanalyze":
+            from .synthesis_records import reconcile
             from .synthesis_tasks import register_reanalysis
 
             reauthorize(db, user_id=user_id, settings=settings, frozen=frozen)
+            reconcile(db, run, ack=body.retry_uncertain)
             previous = run
             previous.version += 1
             previous.updated_at = _utc_now()

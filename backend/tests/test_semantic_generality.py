@@ -4,6 +4,7 @@ from hashlib import sha256
 import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
+from test_document_snapshots import kb as kb
 from test_stage1_semantic_v2 import Gateway, run, second, upload
 from test_stage1_semantic_v2 import env as env
 
@@ -62,6 +63,199 @@ def test_all_required_sources_receive_blind_inventory(env):
     assert len(inventories) == 2 and inventories[0] == inventories[1]
     assert [s["id"] for s in inventories[0]["sources"]] == ["p1_s1", "p1_s2"]
     assert all(set(s) == {"id", "rows"} for s in inventories[0]["sources"])
+
+
+def test_stage2_all_required_sources_receive_blind_inventory(kb):
+    from types import SimpleNamespace
+
+    from test_evidence_ledger import rule
+    from test_semantic_wire_v3 import frozen_source
+    from test_stage2_semantic_v2 import setup
+
+    from semantica_agent.modules.distillation import semantic_batches, semantic_verify
+
+    engine, settings, run = setup(kb)
+    sources = [frozen_source("alpha"), frozen_source("beta", first=12)]
+    models = semantic_batches.platform(engine, settings)
+    waves = []
+
+    def run_call(stage, packet, keys, *, validate, **kwargs):
+        assert stage == "extract"
+        rows = json.loads(json.loads(packet)["messages"][1]["content"])["sources"]
+        assert [s["id"] for s in rows] == keys
+        claims = [
+            dict(
+                source_id=s["id"],
+                lines=[s["rows"][0][0]] * 2,
+                rule=rule(effective_from=None, assertion=s["rows"][0][1]),
+            )
+            for s in rows
+        ]
+        return validate(dict(claims=claims), set()), False
+
+    def run_calls_parallel(specs):
+        waves.append([s["role"] for s in specs])
+        replies = []
+        for spec in specs:
+            packet = json.loads(spec["request_bytes"])
+            rows = json.loads(packet["messages"][1]["content"])["sources"]
+            if spec["stage"].startswith("inv_"):
+                assert rows == [
+                    dict(id=s["id"], rows=[[s["anchor"]["start_line"], s["text"]]]) for s in sources
+                ]
+                answer = dict(
+                    inventories=[
+                        dict(
+                            source_id=s["id"],
+                            obligations=[
+                                dict(
+                                    kind="FACT",
+                                    polarity="REQUIRED",
+                                    evidence=dict(lines=[s["rows"][0][0]] * 2),
+                                )
+                            ],
+                        )
+                        for s in rows
+                    ]
+                )
+            else:
+                assert all(
+                    s["own_inventory"][0]["id"] == "o1" and s["claims"][0]["id"] == "r1"
+                    for s in rows
+                )
+                answer = dict(
+                    verdicts=[
+                        dict(
+                            source_id=s["id"],
+                            verdict="PASS",
+                            dispositions=[
+                                dict(obligation_id="o1", disposition="COVERED", claim_ids=["r1"])
+                            ],
+                        )
+                        for s in rows
+                    ]
+                )
+            replies.append((spec["validate"](answer), False))
+        return replies
+
+    journal = SimpleNamespace(
+        calls=SimpleNamespace(
+            run=run, models=models, policy=semantic_batches.platform_policy(engine, settings)
+        ),
+        run_call=run_call,
+        run_calls_parallel=run_calls_parallel,
+    )
+    (packed,) = semantic_verify.plan(run.target, sources, models)
+    verified, issues = semantic_verify.extract(journal, packed, {})
+    assert waves == [["verifier_1", "verifier_2"]] * 2
+    assert not issues and verified.keys() == {s["id"] for s in sources}
+
+
+def test_stage2_general_sources_skip_format_annotations(kb, monkeypatch):
+    from test_document_snapshots import publish_version
+    from test_evidence_sources import scope
+
+    from semantica_agent.modules.distillation import evidence_sources
+
+    client, settings = kb
+    publish_version(client, settings, "\n| a | b |")
+
+    def forbidden(*args):
+        pytest.fail("general source recovery must not compute format metadata")
+
+    monkeypatch.setattr(evidence_sources, "corroborated_metric_titles", forbidden)
+    monkeypatch.setattr(evidence_sources, "table_header_for_row", forbidden)
+    params = scope(client)
+    (row,) = evidence_sources.iter_sources(**params, target="有效订单", semantic_annotations=False)
+    assert not any(k.startswith("_") for k in row[0])
+    assert row[2] and list(evidence_sources.iter_sources(**params, target="有效订单")) == [row]
+
+
+@pytest.mark.parametrize("a,b", [("元", "美元"), ("kg", "千克"), ("U", "u")])
+def test_stage2_unit_difference_requires_independent_review(a, b):
+    from test_semantic_reduce import claim
+
+    from semantica_agent.modules.distillation.semantic_reduce import (
+        _bucket_proven_conflicts,
+        _proven_conflict,
+    )
+
+    rules = {"a": claim(unit=a, assertion="X>=3"), "b": claim(unit=b, assertion="X<=2")}
+    assert not _proven_conflict(*rules.values())
+    assert not _bucket_proven_conflicts(list(rules), rules)
+
+
+def test_stage2_explicit_legacy_blocks_new_work_and_reanalysis(kb):
+    from test_semantic_pipeline import prepare
+    from test_synthesis_control import post
+    from test_synthesis_tasks import TASKS, ok
+
+    from semantica_agent.core.errors import AppError
+    from semantica_agent.modules.distillation import evidence_ledger, semantic_pipeline
+
+    client, settings = kb
+    engine, _, run = prepare(kb)
+    settings.stage2_verification_protocol = "legacy"
+    preview = ok(client.post(TASKS + "/preview", json=dict(mode="full")))
+    start = client.post(
+        TASKS,
+        json=dict(
+            mode="full", preview_digest=preview["preview_digest"], idempotency_key="explicit-legacy"
+        ),
+    )
+    for response in (start, post(client, run, "resume"), post(client, run, "reanalyze")):
+        assert (response.status_code, response.json()["code"]) == (412, "MODEL_POLICY_INVALID")
+    with pytest.raises(AppError, match="新任务须启用独立语义核验"):
+        semantic_pipeline.analyze(engine, settings, run.run_id)
+    with pytest.raises(AppError, match="新任务须启用独立语义核验"):
+        evidence_ledger.discover(
+            engine,
+            settings,
+            user_id=run.user_id,
+            frozen=run.frozen,
+            target=run.target,
+            task_id="new",
+        )
+    with Session(engine) as db:
+        assert db.scalars(select(evidence_ledger.Run)).one().run_id == run.run_id
+
+
+def test_historical_verify_v2_proposal_remains_readable_and_approvable(kb):
+    from test_evidence_ledger import pair
+    from test_snapshot_approval import QUEUE, approve
+    from test_synthesis_candidate import _merge
+    from test_synthesis_preview import data
+
+    from semantica_agent.modules.distillation.evidence_ledger import Run
+    from semantica_agent.modules.distillation.synthesis_draft import materialize
+
+    client, settings = kb
+    engine, run, uid = pair(kb)
+    historical = dict(protocol="verify-v2", rules="semantic-v10")
+    with Session(engine) as db, db.begin():
+        live = db.get(Run, run.run_id)
+        live.config = historical
+        _merge(db, live, settings)
+        materialize(db, live, settings=settings, user_id=uid)
+        proposal_id = live.proposal_id
+    settings.stage2_verification_protocol = "legacy"
+    item = data(client.get(QUEUE + "/items/" + proposal_id))
+    assert item["status"] == "pending_review" and len(item["evidence_items"]) == 2
+    assert approve(client, item).status_code == 200
+    with Session(engine) as db:
+        assert db.get(Run, run.run_id).config == historical
+
+
+def test_stage2_general_prompt_snapshot():
+    from semantica_agent.modules.distillation import semantic_verify
+
+    assert [sha256(prompt.encode()).hexdigest() for prompt in semantic_verify.PROMPTS] == [
+        "26f7e353845e39a2c1d10953d2ef55df3dedc41a8a2e46e00f625768fb318bcb",
+        "b0c57bfbfe0d2c352fc6d8f23eebd2461e7a67e6042223caa201039ad4d2796c",
+        "af8012947cebde1860559bdfa48cb983628c5f84ab52218d37465f13370b43c4",
+        "92d546ca941bed5301328a670e8593911341c07b9a439200df8380503d7e8596",
+        "9a59741064c25f392416354d4391dbb6a765c9b5f907038269504edefc1a3eac",
+    ]
 
 
 def test_prompt_has_no_domain_or_format_directives():

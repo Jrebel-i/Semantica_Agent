@@ -11,6 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from stage2_wire_fixtures import WireGateway, source_text
 from test_document_snapshots import ZONE, confirm, stage
 from test_document_snapshots import kb as kb
 from test_evidence_sources import scope
@@ -1185,7 +1186,7 @@ CROSS_BATCH = (
 REPAIR = Stage2Case("仅限会员", "仅限访客", "CONDITION", OMISSION, "仅限会员")
 
 
-class Stage2Gateway:
+class Stage2Gateway(WireGateway):
     def __init__(self, cases, verifiers, unsafe=None):
         self.cases = {c.source: c for c in cases}
         self.verifiers = verifiers
@@ -1193,7 +1194,7 @@ class Stage2Gateway:
         self.calls = []
         self.latest_rules = {}
 
-    def complete(self, *, request, model, **kwargs):
+    def respond(self, *, request, model, **kwargs):
         system, user = json.loads(request)["messages"]
         payload = json.loads(user["content"])
         if "ReduceRelationResponse" in system["content"]:
@@ -1203,10 +1204,10 @@ class Stage2Gateway:
                     for a, b in payload["pairs"]
                 ]
             )
-        sources = payload["sources"]
-        if "InventoryResponse" in system["content"]:
+        sources = [dict(s, text=source_text(s)) for s in payload["sources"]]
+        if "InventoryWireV3" in system["content"]:
             assert set(payload) == {"target", "sources"}
-            assert all(set(s) == {"id", "text", "anchor"} for s in sources)
+            assert all(set(s) == {"id", "rows"} for s in payload["sources"])
             self.calls.extend((s["text"], "inventory", model) for s in sources)
             return dict(
                 inventories=[
@@ -1214,20 +1215,14 @@ class Stage2Gateway:
                     for s in sources
                 ]
             )
-        if "SemanticAuditResponse" in system["content"]:
+        if "AuditWireV3" in system["content"]:
             votes = []
-            candidate = payload["primary_candidate"]
-            rules = candidate["exceptions_and_boundaries"] + candidate["formulas_and_grains"]
-            assert {c["source_id"]: c["rule"] for c in rules} == {
-                s["id"]: self.latest_rules[s["id"]] for s in sources
-            }
-            for s, inv, link in zip(
-                sources, payload["own_inventory"], candidate["source_coverage"], strict=True
-            ):
+            for s in sources:
                 self.calls.append((s["text"], "audit", model))
-                assert s["id"] == inv["source_id"] == link["source_id"]
-                (item,) = inv["obligations"]
-                assert item.items() >= self.obligation(s, model).items()
+                (claim,) = s["claims"]
+                assert claim["rule"] == self.latest_rules[s["id"]]
+                (item,) = s["own_inventory"]
+                assert item == dict(self.obligation(s, model), id="o1")
                 error = self.cases[s["text"]].error
                 dissent = error in (MISSING, "FAIL_BLOCKING") and model == self.verifiers[1]
                 missing = dissent and error == MISSING
@@ -1239,15 +1234,15 @@ class Stage2Gateway:
                             dict(
                                 obligation_id=item["id"],
                                 disposition="MISSING" if missing else "COVERED",
-                                claim_ids=[] if missing else link["rule_ids"],
+                                claim_ids=[] if missing else [claim["id"]],
                             )
                         ],
                     )
                 )
             return dict(verdicts=votes)
-        assert "BatchSemanticExtractV2" in system["content"]
+        assert "Stage2ExtractWireV3" in system["content"]
         repairing = "defects" in payload
-        data = reply(payload)
+        data = reply(dict(payload, sources=sources))
         data["physical_evidence"] = []
         for s, claim_row in zip(sources, data["core_definitions"], strict=True):
             case = self.cases[s["text"]]
@@ -1279,17 +1274,17 @@ class Stage2Gateway:
                 )
                 if self.unsafe:
                     rule["conditions"] = [self.unsafe]
-            self.latest_rules[s["id"]] = rule
+            self.latest_rules[s["id"]] = {k: v for k, v in rule.items() if v not in (None, [], "")}
         data["core_definitions"] = []
         return data
 
     def obligation(self, source, model):
         case = self.cases[source["text"]]
         return dict(
-            id=f"o{self.verifiers.index(model)}",
+            applies_to=model,
+            evidence=dict(lines=[source["rows"][0][0], source["rows"][-1][0]]),
             kind=case.kind,
             polarity="EXCLUDED" if case.kind == "EXCEPTION" else "REQUIRED",
-            source_span=case.source,
         )
 
 

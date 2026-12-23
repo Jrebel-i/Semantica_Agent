@@ -9,7 +9,7 @@ from pydantic_core import ErrorType
 _SCHEMA_ERRORS = frozenset(get_args(ErrorType))
 _SCHEMA_FIELDS = frozenset(
     """sources claims rows refs lines ref evidence domain scope unresolved temporal_change
-    unresolved_reason questions claim type
+    unresolved_reason questions claim type claim_index pending
     mentions mention_id section_id normalized_term summary_claim statement_type triage_category
     mention_role business_domain applicable_scope effective_from effective_to conditions exceptions
     unresolved_terms matched_entity_ref start_line end_line start_offset end_offset candidates
@@ -28,7 +28,7 @@ _V3_CODES = frozenset(
 INVALID_RANGE INVALID_EVIDENCE INVALID_QUESTION_LINE UNGROUNDED_LITERAL MISSING_EVIDENCE
 UNKNOWN_ALIAS INVALID_ALIASES FOREIGN_EVIDENCE EVIDENCE_TOO_LONG INVALID_SKIP MISSING_DISPOSITION
 SAME_QUESTION_LINE INVALID_SOURCE_OWNERSHIP INVALID_ROUTE FOREIGN_QUESTION_OWNER
-INVALID_TEMPORAL_ROUTE INCOMPLETE_TEMPORAL_ROUTE
+INVALID_TEMPORAL_ROUTE INCOMPLETE_TEMPORAL_ROUTE INVALID_PENDING INVALID_CLAIM_INDEX
 DUPLICATE_JSON_FIELD INVALID_JSON_CONSTANT""".split()
 )
 _MESSAGES = {

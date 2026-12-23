@@ -10,13 +10,104 @@ from .public_text import has_sensitive_content, unsafe_business_formula, unsafe_
 
 _COMPARISON = re.compile(r"(>=|<=|!=|<>|>|<|=)\s*(-?\d+(?:\.\d+)?)\s*(%?)")
 _INTERVAL = re.compile(
-    r"(\d{4}-\d\d-\d\d)\s*(?:至|到|through|to|and|[-—–~,/])\s*(\d{4}-\d\d-\d\d)", re.I
+    r"(\d{4}-\d\d-\d\d)\s*(?:至|到|through|to|and|\.{2,}|[-—–~,/])\s*(\d{4}-\d\d-\d\d)", re.I
 )
 _CALL_TOKEN = re.compile(r"(?<![\w.])(?:(not)\s+)?([\w.]+)\s*\(|[(),]", re.I)
 
 
+_FORMULA_TOKEN = re.compile(r"\d{4}-\d\d-\d\d|\d+(?:\.\d+)?%?|\w+(?:\.\w+)*|\S")
+
+
+def _strip_assignment(text: str) -> str:
+    stripped = re.sub(r"(?:[。；;]|(?<!\d)\.)+$", "", text.strip()).strip()
+    stack = []
+    quote = None
+    assignment = None
+    for idx, ch in enumerate(stripped):
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in "'\"`":
+            quote = ch
+        elif ch in "(（":
+            stack.append(")" if ch == "(" else "）")
+        elif ch in ")）":
+            if not stack or stack.pop() != ch:
+                return stripped
+        elif ch == "=" and not stack:
+            if (
+                assignment is not None
+                or not idx
+                or stripped[idx - 1] in "!<>="
+                or stripped[idx + 1 : idx + 2] == "="
+            ):
+                return stripped
+            assignment = idx
+    if quote or stack or assignment is None:
+        return stripped
+    lhs, rhs = stripped[:assignment].strip(), stripped[assignment + 1 :].strip()
+    return rhs if lhs and rhs else stripped
+
+
+def parse_formula_ast(text, *, allow_assignment=False):
+    """Parse a complete expression, keeping dates atomic and rejecting ambiguous prose."""
+    cleaned = _strip_assignment(text) if allow_assignment else text
+    tokens = iter(_FORMULA_TOKEN.findall(cleaned.casefold().replace("×", "*").replace("÷", "/")))
+    token = next(tokens, None)
+
+    def take():
+        nonlocal token
+        current = token
+        token = next(tokens, None)
+        return current
+
+    def atom():
+        value = take()
+        if value == "(":
+            node = expression()
+            if take() != ")":
+                raise ValueError
+            return node
+        if not value or not re.fullmatch(r"\w+(?:\.\w+)*|\d+(?:\.\d+)?%|\d{4}-\d\d-\d\d", value):
+            raise ValueError
+        if token != "(":
+            return ("value", value)
+        take()
+        args = []
+        if token != ")":
+            args.append(expression())
+            while token == ",":
+                take()
+                args.append(expression())
+        if take() != ")":
+            raise ValueError
+        return ("call", value, tuple(args))
+
+    def expression(minimum=1):
+        left = atom()
+        precedence = {"+": 1, "-": 1, "*": 2, "/": 2}
+        while precedence.get(token, 0) >= minimum:
+            op = take()
+            right = expression(precedence[op] + 1)
+            if op in ("+", "*"):
+                left = (op, tuple(sorted((left, right))))
+            else:
+                left = (op, left, right)
+        return left
+
+    try:
+        tree = expression()
+        if token is not None:
+            return None
+        if allow_assignment and cleaned != text and tree[0] == "value":
+            return None
+        return tree
+    except (ValueError, RecursionError):
+        return None
+
+
 def _canonical_arg(value):
-    return re.sub(r"\s*([(),])\s*", r"\1", " ".join(value.split())).casefold()
+    return re.sub(r"\s*([(),+\-*/÷×=<>!]+)\s*", r"\1", " ".join(value.split())).casefold()
 
 
 def _extract_calls(text):
@@ -46,10 +137,14 @@ def validate_quote(source, quote):
 def _facts(text):
     text = unicodedata.normalize("NFKC", text).replace("≥", ">=").replace("≤", "<=")
     comparisons = {(op, Decimal(value), unit) for op, value, unit in _COMPARISON.findall(text)}
-    return comparisons, _extract_calls(text)
+    calls = {
+        (neg, name, tuple(parse_formula_ast(arg) or ("raw", arg) for arg in args))
+        for neg, name, args in _extract_calls(text)
+    }
+    return comparisons, calls
 
 
-def structured_defects(text, candidate, *, intervals=None):
+def structured_defects(text, candidate, *, intervals=None, allow_subset=False):
     codes = []
     before, calls = _facts(text)
     after, expressions = _facts(candidate)
@@ -59,7 +154,8 @@ def structured_defects(text, candidate, *, intervals=None):
         if any((not neg, name, args) in expressions for neg, name, args in calls):
             codes.append("NEGATION_INVERSION")
         actual = {(name, args) for _, name, args in expressions}
-        if any((name, args) not in actual for _, name, args in calls):
+        expected = {(name, args) for _, name, args in calls}
+        if actual - expected if allow_subset else expected - actual:
             codes.append("FORMULA_OR_UNIT_DRIFT")
     bounds = set(_INTERVAL.findall(text))
     if len(bounds) == 1:

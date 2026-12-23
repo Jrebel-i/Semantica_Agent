@@ -1,6 +1,7 @@
 from collections import Counter
 
 import pytest
+from test_document_snapshots import kb as kb
 from test_stage1_semantic_v2 import env as env
 from test_stage1_semantic_v2 import run
 
@@ -23,7 +24,344 @@ from semantica_agent.semantic_audit.wire import (
     materialize_audit_v3,
     materialize_cross_audit_v3,
     materialize_inventory_v3,
+    restore_inventory_evidence,
 )
+
+
+def frozen_source(text, *, first=7, offset=None):
+    from semantica_agent.modules.distillation.evidence_identity import evidence_fingerprint
+
+    anchor = dict(
+        project_id="p",
+        doc_id="d",
+        version_id="v",
+        parser_version="parser",
+        section_id="s",
+        start_line=first,
+        end_line=first + text.count("\n"),
+        start_offset=offset,
+        end_offset=None if offset is None else offset + len(text),
+    )
+    return dict(
+        id=evidence_fingerprint(anchor, text),
+        text=text,
+        anchor=anchor,
+        mentions=[dict(mention_id="persistent")],
+    )
+
+
+def test_stage2_materializes_grouped_claims_and_local_aliases():
+    from test_evidence_ledger import rule
+
+    from semantica_agent.modules.distillation.semantic_verify import (
+        BatchSemanticExtractV2,
+        materialize_stage2_extract_v3,
+    )
+    from semantica_agent.modules.distillation.semantic_wire import (
+        Stage2EvidenceIndex,
+        Stage2ExtractWireV3,
+        candidate_payload,
+    )
+
+    sources = [frozen_source("已出票\nSUM(x)\nx > 5\n已出票"), frozen_source("待核实", first=20)]
+    key, other = [s["id"] for s in sources]
+    index = Stage2EvidenceIndex(sources)
+    assert index.source_payload(sources[0])["mentions"] == [dict(mention_id="u1")]
+    wire = Stage2ExtractWireV3(
+        claims=[
+            dict(
+                source_id=key,
+                lines=[8, 8],
+                rule=rule(statement_type="formula", formula="SUM(x)", assertion="汇总"),
+                mention_ids=["u1"],
+            ),
+            dict(source_id=key, lines=[10, 10], rule=rule()),
+        ],
+        physical_evidence=[
+            dict(
+                claim_index=0,
+                formula="SUM(x)",
+                evidence=dict(lines=[8, 8]),
+                filters=[dict(kind="REQUIRED", expression="x > 5", evidence=dict(lines=[9, 9]))],
+            )
+        ],
+        pending=[dict(source_id=other, reason="含义未明")],
+    )
+    batch = materialize_stage2_extract_v3("有效订单", sources, wire)
+    assert isinstance(batch, BatchSemanticExtractV2)
+    formula, definition = batch.formulas_and_grains[0], batch.core_definitions[0]
+    assert formula.mention_ids == ["persistent"] and definition.quote == "已出票"
+    assert batch.source_coverage[0].rule_ids == [formula.id, definition.id]
+    assert batch.source_coverage[1].pending_reason == "含义未明"
+    assert not batch.intra_batch_conflicts
+    (physical,) = batch.physical_evidence
+    assert physical.candidate_id == formula.id and physical.formula_span == "SUM(x)"
+    assert physical.filters[0].source_span == "x > 5"
+    inventory = materialize_inventory_v3(
+        InventoryWireV3(
+            inventories=[
+                dict(
+                    source_id=key,
+                    obligations=[
+                        dict(kind="FACT", polarity="REQUIRED", evidence=dict(lines=[10, 10]))
+                    ],
+                )
+            ]
+        ),
+        role="v",
+        sources=index,
+        expected_source_ids=(key,),
+    )
+    replay = Stage2EvidenceIndex(sources[:1])
+    restore_inventory_evidence(inventory, role="v", sources=replay, expected_source_ids=(key,))
+    assert replay.obligation_evidence == index.obligation_evidence
+    with pytest.raises(ValueError, match="INVALID_EVIDENCE"):
+        restore_inventory_evidence(
+            inventory, role="other", sources=replay, expected_source_ids=(key,)
+        )
+    rows, aliases, _ = candidate_payload(
+        replay, sources[:1], batch.subset([key]), inventory.inventories, "v"
+    )
+    assert aliases[key] == {"r1": definition.id, "r2": formula.id}
+    assert rows[0]["claims"][0]["lines"] == [10, 10]
+    assert rows[0]["own_inventory"][0]["id"] == "o1"
+    assert rows[0]["own_inventory"][0]["evidence"] == {"lines": [10, 10]}
+    assert "persistent" not in str(rows)
+    raw = wire.model_dump()
+    raw["pending"] = []
+    assert (
+        materialize_stage2_extract_v3("有效订单", sources[:1], raw).formulas_and_grains[0].id
+        == formula.id
+    )
+    for field, value in [
+        ("claim_index", 3),
+        ("claim_index", False),
+        ("evidence", dict(lines=[20, 20])),
+        ("evidence", dict(lines=[7, 7])),
+    ]:
+        with pytest.raises(ValueError):
+            materialize_stage2_extract_v3(
+                "有效订单",
+                sources[:1],
+                dict(raw, physical_evidence=[dict(raw["physical_evidence"][0], **{field: value})]),
+            )
+    for field, value in [
+        ("lines", [20, 20]),
+        ("source_id", other),
+        ("mention_ids", ["persistent"]),
+        ("quote", "已出票"),
+        ("lines", [True, 8]),
+    ]:
+        with pytest.raises(ValueError):
+            materialize_stage2_extract_v3(
+                "有效订单",
+                sources[:1],
+                dict(raw, claims=[dict(raw["claims"][0], **{field: value})]),
+            )
+
+
+@pytest.mark.parametrize("field", ["rule", "formula", "filter"])
+def test_wire_independently_grounds_mixed_identifiers(field):
+    from semantica_agent.modules.distillation.semantic_verify import harvest_wire_physical
+    from semantica_agent.modules.distillation.semantic_wire import Stage2EvidenceIndex
+
+    source = frozen_source("SUM(秘密表.秘密金额) secret_field 实付 - 退款")
+    expression = "SUM(秘密表.秘密金额) + SUM(fake_col)"
+    claim = dict(
+        source_id=source["id"],
+        rule=dict(formula=expression if field == "rule" else "有效订单 = 实付 - 退款"),
+    )
+    physical = dict(
+        claim_index=0, dimensions=["secret"], grain_columns=["secret"], source_tables=["secret"]
+    )
+    if field == "formula":
+        physical["formula"] = expression
+    if field == "filter":
+        physical["filters"] = [dict(kind="REQUIRED", expression=expression)]
+    index = Stage2EvidenceIndex([source])
+    assert harvest_wire_physical(
+        dict(claims=[claim], physical_evidence=[physical]), sources=index
+    ) == {"秘密表", "秘密金额"}
+    assert not harvest_wire_physical(
+        dict(
+            physical_evidence=[
+                dict(
+                    physical,
+                    formula="有效订单 = 实付 - 退款",
+                    filters=[dict(kind="REQUIRED", expression="有效订单 = 实付 - 退款")],
+                )
+            ]
+        ),
+        sources=index,
+    )
+    for dim in ("伪表.秘密金额", "`秘密金额`", "`伪表`.`秘密金额`"):
+        assert harvest_wire_physical(
+            dict(physical_evidence=[dict(claim_index=0, dimensions=[dim])]),
+            sources=index,
+        ) == {"秘密金额"}
+
+
+def test_repeated_blank_lines_inventory_replay_and_repair():
+    from types import SimpleNamespace
+
+    from semantica_agent.modules.distillation.semantic_wire import (
+        Stage2EvidenceIndex,
+        repair_payload,
+    )
+    from semantica_agent.semantic_audit.contracts import AuditDefect
+
+    s = frozen_source("a\n\n\nb", first=1)
+    key = s["id"]
+    wire = InventoryWireV3(
+        inventories=[
+            dict(
+                source_id=key,
+                obligations=[dict(evidence=dict(lines=[3, 4]), kind="FACT", polarity="REQUIRED")],
+            )
+        ]
+    )
+    index = Stage2EvidenceIndex([s])
+    inv = materialize_inventory_v3(wire, role="v", sources=index, expected_source_ids=(key,))
+    replay = Stage2EvidenceIndex([s])
+    restore_inventory_evidence(inv, role="v", sources=replay, expected_source_ids=(key,))
+    assert replay.obligation_evidence == index.obligation_evidence
+    defect = AuditDefect(code="MISSING_OBLIGATION", severity="SUBSTANTIVE", quote="\nb")
+    decision = SimpleNamespace(defects_by_source={key: [defect]}, repair_hints_by_source={key: []})
+    assert repair_payload(replay, [s], {}, decision)["defects"][key][0]["evidence"] == {
+        "lines": [3, 4]
+    }
+
+
+def test_merge_collision_preserves_claim_pointer_and_compact_payload():
+    from test_evidence_ledger import rule
+
+    from semantica_agent.modules.distillation.semantic_verify import (
+        _merge_extract_batches,
+        materialize_stage2_extract_v3,
+    )
+    from semantica_agent.modules.distillation.semantic_wire import (
+        Stage2EvidenceIndex,
+        candidate_payload,
+    )
+
+    sources = [frozen_source("a"), frozen_source("b")]
+    parts = [
+        materialize_stage2_extract_v3(
+            "有效订单", [s], dict(claims=[dict(source_id=s["id"], lines=[7, 7], rule=rule())])
+        )
+        for s in sources
+    ]
+    cid = parts[0].core_definitions[0].id
+    parts[1].core_definitions[0].id = cid
+    parts[1].source_coverage[0].rule_ids = [cid]
+    merged = _merge_extract_batches(parts)
+    rows, aliases, anchors = candidate_payload(
+        Stage2EvidenceIndex(sources), sources, merged.subset([s["id"] for s in sources]), [], None
+    )
+    assert len(set(c.id for c in merged.core_definitions)) == 2
+    for row in rows:
+        claim = row["claims"][0]
+        assert (
+            claim["lines"] == [7, 7]
+            and anchors[row["id"], aliases[row["id"]]["r1"]].start_line == 7
+        )
+        assert {"target", "statement_type", "assertion"} <= claim["rule"].keys()
+        assert not {"formula", "effective_to", "conditions", "exceptions"} & claim["rule"].keys()
+
+
+def test_stage2_fragment_refs_exclude_context():
+    from semantica_agent.modules.distillation.semantic_wire import Stage2EvidenceIndex
+
+    s = frozen_source("🧾" * 256 + "余", offset=11)
+    index = Stage2EvidenceIndex([dict(s, context=[[6, "outside"]])])
+    assert index.payload(s["id"])["refs"] == [["e1", 7, 11, 267], ["e2", 7, 267, 268]]
+    assert index.resolve(s["id"], IndexedPointer(ref="e2")).text == "余"
+    with pytest.raises(ValueError, match="INVALID_RANGE"):
+        index.resolve(s["id"], EvidencePointer(lines=[6, 7]))
+
+
+def test_stage2_harvest_is_independent_of_malformed_containers():
+    from semantica_agent.modules.distillation.semantic_verify import harvest_wire_physical
+    from semantica_agent.modules.distillation.semantic_wire import Stage2EvidenceIndex
+
+    source = frozen_source("SUM(x)\nflag = 1\ndim")
+    index = Stage2EvidenceIndex([source])
+    raw = dict(
+        claims=dict(source_id=source["id"], rule=dict(formula="SUM(x)")),
+        physical_evidence=dict(
+            claim_index=0,
+            dimensions="dim",
+            grain_columns="invented",
+            filters=dict(expression="flag = 1"),
+        ),
+    )
+    assert harvest_wire_physical(raw, sources=index) == {"x", "dim", "flag"}
+
+
+@pytest.mark.parametrize("position", [0, 9, -1, True, None])
+def test_stage2_harvest_precedes_wire_validation(position):
+    from semantica_agent.modules.distillation.semantic_verify import (
+        harvest_wire_physical,
+        materialize_stage2_extract_v3,
+    )
+    from semantica_agent.modules.distillation.semantic_wire import Stage2EvidenceIndex
+
+    s = frozen_source("SUM(秘密表.秘密金额)\nflag = 1\ndb.t dim grain")
+    peer = frozen_source("peer_id", first=15)
+    sources = [s, peer]
+    raw = dict(
+        claims=[
+            dict(source_id=s["id"], lines=[999, 999], rule=dict(formula="`SUM(秘密表.秘密金额)`"))
+        ],
+        physical_evidence=[
+            dict(
+                claim_index=position,
+                formula="```sql\nSUM(秘密表.秘密金额)\n```",
+                evidence={"ref": "bad"},
+                source_tables=["db.t", "invented"],
+                grain_columns=["grain"],
+                dimensions=["dim", "peer_id"],
+                filters=[dict(expression="`flag = 1`", kind="REQUIRED", evidence=None)],
+            )
+        ],
+    )
+    expected = {"秘密表", "秘密金额", "flag", "db", "t", "dim", "grain"}
+    if position != 0:
+        expected.add("peer_id")
+    assert harvest_wire_physical(raw, sources=Stage2EvidenceIndex(sources)) == expected
+    discovered = set()
+    with pytest.raises(ValueError):
+        materialize_stage2_extract_v3("目标", sources, raw, discovered=discovered)
+    assert discovered == expected
+
+
+@pytest.mark.parametrize("protocol", ["verify-v2", "verify-v3"])
+def test_stage2_explicit_links_survive_ledger_and_review(kb, protocol):
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+    from test_evidence_ledger import pair, rule, step
+
+    from semantica_agent.modules.distillation import evidence_ledger as ledger
+
+    engine, run, uid = pair(kb)
+    assert protocol in ledger.EXPLICIT_LINK_PROTOCOLS
+    with Session(engine) as db, db.begin():
+        live = db.get(ledger.Run, run.run_id)
+        live.config = dict(protocol=protocol)
+        rows = list(db.scalars(select(ledger.Evidence).filter_by(run_id=run.run_id)))
+        for version, status in enumerate(("EXTRACTED", "VERIFIED", "MERGED"), 1):
+            updates = {
+                r.fingerprint: [
+                    dict(
+                        step(rule(applicable_scope="另一范围", assertion=f"独立陈述{i}"), status),
+                        mention_ids=[m["mention_id"] for m in r.mentions],
+                    )
+                ]
+                for i, r in enumerate(rows)
+            }
+            ledger.change(db, live, updates, user_id=uid, expected_version=version)
+        assert not ledger.coverage(db, live.run_id)["blocked"]
+        assert all(row.status == "MERGED" for row in rows)
 
 
 def spans(*texts, offset=None):

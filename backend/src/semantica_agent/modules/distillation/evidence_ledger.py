@@ -24,6 +24,9 @@ from semantica_agent.modules.iam.usecases import _utc_now
 STATES = ("CONFLICTED", "FAILED", "PENDING", "EXTRACTED", "VERIFIED", "MERGED", "EXCLUDED")
 
 
+EXPLICIT_LINK_PROTOCOLS = frozenset({"verify-v2", "verify-v3"})
+
+
 class Run(Base):
     __tablename__ = "distillation_synthesis_runs"
     __table_args__ = (
@@ -251,6 +254,17 @@ def _record(db, run, item, user_id):
     )
 
 
+def require_new_verification_policy(settings):
+    if (
+        settings is not None
+        and settings.stage2_verification_protocol == "legacy"
+        and "stage2_verification_protocol" in settings.model_fields_set
+    ):
+        raise AppError(
+            status_code=412, code="MODEL_POLICY_INVALID", message="新任务须启用独立语义核验"
+        )
+
+
 def gather(engine, settings, *, user_id, frozen, target):
     return gather_many(engine, settings, user_id=user_id, frozen=frozen, targets=[target])[target]
 
@@ -281,10 +295,16 @@ def gather_many(engine, settings, *, user_id, frozen, targets):
     from .evidence_identity import classify, evidence_fingerprint
     from .evidence_sources import iter_sources
 
+    require_new_verification_policy(settings)
     names = {t.strip().casefold(): t for t in targets}
     groups = {t: {} for t in targets}
     for mention, anchor, text in iter_sources(
-        engine, settings, user_id=user_id, frozen=frozen, target=targets
+        engine,
+        settings,
+        user_id=user_id,
+        frozen=frozen,
+        target=targets,
+        semantic_annotations=settings is None or settings.stage2_verification_protocol == "legacy",
     ):
         gathered = groups[names[mention["normalized_term"].strip().casefold()]]
         key = evidence_fingerprint(anchor, text)
@@ -362,6 +382,7 @@ def record_discovery(db, settings, gathered, *, user_id, task_id, frozen, target
     """Attach verified evidence in the same transaction as any downstream outbox entry."""
     from .evidence_sources import reauthorize
 
+    require_new_verification_policy(settings)
     reauthorize(db, user_id=user_id, settings=settings, frozen=frozen)
     return attach_discovery(
         db, gathered, user_id=user_id, task_id=task_id, frozen=frozen, target=target, source=source
@@ -465,7 +486,10 @@ def change(db, run, updates, *, user_id, expected_version, settings=None):
             raise invalid()
         prior = {r["fingerprint"] for r in item.rules}
         item.rules = _advance(
-            live.target, item, links, explicit=live.config.get("protocol") == "verify-v2"
+            live.target,
+            item,
+            links,
+            explicit=live.config.get("protocol") in EXPLICIT_LINK_PROTOCOLS,
         )
         additions.update(r["fingerprint"] for r in item.rules if r["fingerprint"] not in prior)
         item.status = min((r["status"] for r in item.rules), key=STATES.index)
@@ -474,7 +498,7 @@ def change(db, run, updates, *, user_id, expected_version, settings=None):
             item.status, item.reason = "PENDING", "尚有同一出处的提及未关联规则"
         touched[fingerprint] = item
     db.flush()
-    if additions and live.config.get("protocol") != "verify-v2":
+    if additions and live.config.get("protocol") not in EXPLICIT_LINK_PROTOCOLS:
         _check_conflicts(db, live, touched, additions)
     live.version += 1
     live.updated_at = _utc_now()

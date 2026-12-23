@@ -11,6 +11,7 @@ from semantica_agent.modules.operations.model_policy import (
     resolve_model_policy,
 )
 from semantica_agent.request_budget import BudgetError
+from semantica_agent.semantic_audit.diagnostics import extract_usage_metrics
 
 from . import investigation, semantic_extract, synthesis
 from .budget_ledger import _ATTEMPT, Ledger
@@ -251,7 +252,7 @@ class Calls:
             raise
         return result
 
-    def invoke_request(self, model, stage, request, *, key, batches=0, admit=None):
+    def invoke_request(self, model, stage, request, *, key, batches=0, admit=None, metrics=None):
         from semantica_agent.core.errors import AppError
 
         try:
@@ -290,9 +291,14 @@ class Calls:
                 ) as timeout:
                     dispatched = True
                     self.dispatched = True
+                    semantic = self.policy.protocol_version == "semantic_v2"
                     response = (
                         self.client
-                        or investigation.HttpInvestigator(attempt, wire_limit=model.wire_limit)
+                        or investigation.HttpInvestigator(
+                            attempt,
+                            wire_limit=model.wire_limit,
+                            **(dict(semantic=True, metrics=metrics) if semantic else {}),
+                        )
                     ).complete(
                         base_url=model.url,
                         model=model.model,
@@ -301,6 +307,8 @@ class Calls:
                         timeout=timeout,
                     )
                     received = True
+                    if metrics is not None and isinstance(response, synthesis.Answer):
+                        metrics.update(extract_usage_metrics(response.usage))
                     try:
                         attempt.account(response, length, reserve)
                         if not isinstance(response, dict):

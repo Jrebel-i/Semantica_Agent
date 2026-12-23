@@ -111,6 +111,312 @@ def test_v3_pointer_diagnostics_hide_unknown_keys():
     )
 
 
+@pytest.mark.parametrize(
+    "kind,original,literal,change",
+    [
+        ("FORMULA", "F(a,b)", None, dict(formula="F(b,a)")),
+        ("FORMULA", "a/b/c", None, dict(formula="a/b/d")),
+        ("UNIT", "kg", "kg", dict(unit="kg/s")),
+        ("CONDITION", "x >= 10%", "10", dict(conditions=("x >= 10",))),
+        ("PERIOD", "2025-01-01 to 2025-06-30", None, dict(interval=("2025-06-30", "2025-01-01"))),
+        ("NEGATION", "not active", None, dict(assertion="active")),
+        ("FORMULA", "a/b", None, dict(statement_type="process", assertion="a/b")),
+    ],
+)
+def test_semantic_binding_detects_structured_drift(kind, original, literal, change):
+    from semantica_agent.semantic_audit.binding import SemanticClaimView, validate_semantic_binding
+    from semantica_agent.semantic_audit.contracts import ObligationItem
+    from semantica_agent.semantic_audit.wire import ResolvedEvidence
+
+    obligation = ObligationItem(
+        id="o", kind=kind, polarity="REQUIRED", source_span=original, value_or_operator=literal
+    )
+    evidence = ResolvedEvidence("s", "p", 1, 1, None, None, original)
+    linked = SemanticClaimView(**(dict(statement_type="boundary", assertion="changed") | change))
+    assert validate_semantic_binding(obligation, [linked], evidence)
+
+
+def test_semantic_binding_checks_only_the_linked_quantity_on_a_shared_line():
+    from semantica_agent.semantic_audit.binding import SemanticClaimView, validate_semantic_binding
+    from semantica_agent.semantic_audit.contracts import ObligationItem
+    from semantica_agent.semantic_audit.wire import ResolvedEvidence
+
+    original = "x >= 10% and y < 30"
+    evidence = ResolvedEvidence("s", "p", 1, 1, None, None, original)
+    obligation = ObligationItem(
+        id="o", kind="CONDITION", polarity="REQUIRED", source_span=original, value_or_operator="10"
+    )
+    linked = SemanticClaimView("filter", "x >= 10%")
+    assert not validate_semantic_binding(obligation, [linked], evidence)
+
+
+@pytest.mark.parametrize(
+    "kind,original,literal,candidate,expected",
+    [
+        ("FORMULA", "甲/(乙+丙)", None, dict(formula="(乙+丙)/甲"), "FORMULA_OR_UNIT_DRIFT"),
+        (
+            "FORMULA",
+            "有效订单 = 甲/(乙+丙)",
+            None,
+            dict(formula="(乙+丙)/甲"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FORMULA",
+            "有效订单 = 甲/(乙+丙)",
+            "甲/(乙+丙)",
+            dict(formula="(乙+丙)/甲"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        ("FORMULA", "有效订单 = 甲/(乙+丙)", None, dict(formula="甲/(乙+丙)"), None),
+        (
+            "FORMULA",
+            "有效订单 = 甲/(乙+丙)。",
+            None,
+            dict(formula="(乙+丙)/甲"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "FORMULA",
+            "有效订单 = 甲/(乙+丙)。",
+            "甲/(乙+丙)",
+            dict(formula="(乙+丙)/甲"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        ("FORMULA", "有效订单 = 10/(乙+丙)", None, dict(formula="10/(乙+丙)"), None),
+        ("FORMULA", "有效订单 = 10/(乙+丙)", "10/(乙+丙)", dict(formula="10/(乙+丙)"), None),
+        (
+            "FORMULA",
+            "有效订单 = SUM(a)-SUM(b)",
+            None,
+            dict(formula="SUM(b)-SUM(a)"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        ("FORMULA", "有效订单 = SUM(a)-SUM(b)", None, dict(formula="SUM(a)-SUM(b)"), None),
+        ("FORMULA", "甲/(乙+丙)", None, dict(formula="甲*(乙+丙)"), "FORMULA_OR_UNIT_DRIFT"),
+        ("FORMULA", "SUM(a)-SUM(b)", None, dict(formula="SUM(b)-SUM(a)"), "FORMULA_OR_UNIT_DRIFT"),
+        ("FORMULA", "SUM(a + b)", None, dict(formula="SUM(a+b)"), None),
+        ("FORMULA", "SUM(a + b)", None, dict(formula="SUM(b+a)"), None),
+        ("FORMULA", "F(a)+G(b)", "F(a)", dict(formula="F(a)"), "FORMULA_OR_UNIT_DRIFT"),
+        ("FORMULA", "F(x) and G(y)", "F(x)", dict(formula="F(x)"), "FORMULA_OR_UNIT_DRIFT"),
+        ("CONDITION", "仅限会员", None, dict(assertion="排除会员"), "NEGATION_INVERSION"),
+        (
+            "CONDITION",
+            "仅限会员",
+            None,
+            dict(conditions=("已确认",), exceptions=("会员",)),
+            "NEGATION_INVERSION",
+        ),
+        (
+            "CONDITION",
+            "仅限会员",
+            None,
+            dict(conditions=("仅限会员",), exceptions=("其他情况",)),
+            None,
+        ),
+        ("CONDITION", "金额至少10", None, dict(assertion="排除金额至少10"), "NEGATION_INVERSION"),
+        ("CONDITION", "金额至少10", None, dict(assertion="数量至少10"), "FORMULA_OR_UNIT_DRIFT"),
+        ("CONDITION", "金额至少10", None, dict(assertion="订单金额 >= 10"), None),
+        ("CONDITION", "金额至少10，数量小于10", "金额至少10", dict(assertion="金额不低于10"), None),
+        ("CONDITION", "金额至少10，数量小于10", "10", dict(assertion="数量小于10"), None),
+        (
+            "CONDITION",
+            "金额至少10，数量小于10",
+            None,
+            dict(assertion="金额小于10，数量至少10"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "CONDITION",
+            "金额至少10，数量小于20",
+            None,
+            dict(assertion="金额小于10，数量至少20"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "CONDITION",
+            "金额至少10，排除退款",
+            None,
+            dict(assertion="排除金额至少10"),
+            "NEGATION_INVERSION",
+        ),
+        (
+            "CONDITION",
+            "金额至少10，排除退款",
+            None,
+            dict(assertion="金额至少10", exceptions=("退款",)),
+            None,
+        ),
+        (
+            "CONDITION",
+            "仅限会员，排除退款",
+            None,
+            dict(assertion="排除会员"),
+            "NEGATION_INVERSION",
+        ),
+        (
+            "CONDITION",
+            "金额至少10，数量至少10",
+            None,
+            dict(assertion="金额至少10，单价至少10"),
+            "FORMULA_OR_UNIT_DRIFT",
+        ),
+        (
+            "CONDITION",
+            "金额至少10，排除退款",
+            "金额至少10",
+            dict(
+                assertion="金额至少10，排除退款",
+                conditions=("金额至少10",),
+                exceptions=("排除退款",),
+            ),
+            None,
+        ),
+        (
+            "CONDITION",
+            "仅限会员，排除退款",
+            "仅限会员",
+            dict(
+                assertion="仅限会员，排除退款",
+                conditions=("仅限会员",),
+                exceptions=("排除退款",),
+            ),
+            None,
+        ),
+        (
+            "CONDITION",
+            "仅限会员，排除退款",
+            None,
+            dict(assertion="仅限会员", conditions=("仅限会员",), exceptions=("退款",)),
+            None,
+        ),
+        (
+            "PERIOD",
+            "自2025-12-24起",
+            "2025-12-24",
+            dict(interval=(None, "2025-12-24")),
+            "TEMPORAL_DRIFT",
+        ),
+        ("PERIOD", "截至2025-12-24", None, dict(interval=("2025-12-24", None)), "TEMPORAL_DRIFT"),
+        (
+            "PERIOD",
+            "2025-01-01 .. 2025-06-30",
+            "2025-01-01",
+            dict(assertion="2025-06-30 .. 2025-01-01"),
+            "TEMPORAL_DRIFT",
+        ),
+        (
+            "PERIOD",
+            "2025-01-01 .. 2025-06-30",
+            None,
+            dict(assertion="2025-01-01 .. 2025-06-30"),
+            None,
+        ),
+        (
+            "PERIOD",
+            "effective from 2025-12-24",
+            None,
+            dict(assertion="through 2025-12-24"),
+            "TEMPORAL_DRIFT",
+        ),
+        ("PERIOD", "starting 2025-12-24", None, dict(assertion="自2025-12-24起"), None),
+        ("PERIOD", "until 2025-12-24", None, dict(assertion="截止2025-12-24"), None),
+        (
+            "PERIOD",
+            "before 2025-12-24",
+            None,
+            dict(interval=("2025-12-24", None)),
+            "TEMPORAL_DRIFT",
+        ),
+        (
+            "PERIOD",
+            "2025-01-01 .. 2025-06-30",
+            "2025-06-30",
+            dict(interval=("2025-06-30", "2025-01-01")),
+            "TEMPORAL_DRIFT",
+        ),
+        ("UNIT", "10%", "%", dict(assertion="10%"), None),
+        ("UNIT", "金额单位为元", None, dict(unit="元"), None),
+        ("UNIT", "金额 单位 为 元", None, dict(unit="元"), None),
+        ("UNIT", "金额 单位 为 元", "元", dict(unit="美元"), "FORMULA_OR_UNIT_DRIFT"),
+    ],
+)
+def test_stage2_bound_dimensions(kind, original, literal, candidate, expected):
+    from semantica_agent.semantic_audit.binding import SemanticClaimView, validate_semantic_binding
+    from semantica_agent.semantic_audit.contracts import ObligationItem
+    from semantica_agent.semantic_audit.wire import ResolvedEvidence
+
+    obligation = ObligationItem(
+        id="o", kind=kind, polarity="REQUIRED", source_span=original, value_or_operator=literal
+    )
+    evidence = ResolvedEvidence("s", "p", 1, 1, None, None, original)
+    linked = SemanticClaimView(
+        **(dict(statement_type="boundary", assertion="statement") | candidate)
+    )
+    defects = validate_semantic_binding(obligation, [linked], evidence)
+    assert [d.code for d in defects] == ([expected] if expected else [])
+
+
+def test_formula_ast_preserves_grouping_order_and_multiplicity():
+    from semantica_agent.semantic_audit.grounding import parse_formula_ast
+
+    assert parse_formula_ast("a + b × c") == parse_formula_ast("c * b + a")
+    assert parse_formula_ast("a + b × c") != parse_formula_ast("(a + b) * c")
+    assert parse_formula_ast("甲÷乙÷丙") == parse_formula_ast("(甲/乙)/丙")
+    assert parse_formula_ast("甲÷乙÷丙") != parse_formula_ast("甲/(乙/丙)")
+    assert parse_formula_ast("F(x)+F(x)") != parse_formula_ast("F(x)")
+    assert parse_formula_ast("F(x,y)") != parse_formula_ast("F(y,x)")
+    assert parse_formula_ast("F(2025-01-01)") == ("call", "f", (("value", "2025-01-01"),))
+    assert parse_formula_ast("F(x) and G(y)") is None
+    assert parse_formula_ast("a + (b -") is None
+
+
+def test_separate_formula_obligations_cover_the_same_evidence():
+    from semantica_agent.semantic_audit.binding import SemanticClaimView, validate_semantic_binding
+    from semantica_agent.semantic_audit.contracts import ObligationItem
+    from semantica_agent.semantic_audit.grounding import parse_formula_ast
+    from semantica_agent.semantic_audit.wire import ResolvedEvidence
+
+    evidence = ResolvedEvidence("s", "p", 1, 1, None, None, "F(x) and G(y)")
+    claims = [SemanticClaimView("formula", "statement", formula=f) for f in ["F(x)", "G(y)"]]
+    for literal_mode in (True, False):
+        for i, c in enumerate(claims):
+            obligation = ObligationItem(
+                id=str(i),
+                kind="FORMULA",
+                polarity="REQUIRED",
+                source_span=evidence.text,
+                value_or_operator=c.formula if literal_mode else None,
+            )
+            assert not validate_semantic_binding(obligation, [c], evidence, related_claims=claims)
+    assert parse_formula_ast("status = 1", allow_assignment=True) is None
+    assert structured_defects("COUNT(status = 1)", "COUNT(flag = 1)")
+
+
+def test_stage2_wire_diagnostics_hide_untrusted_values():
+    from semantica_agent.modules.distillation.semantic_wire import Stage2ExtractWireV3
+
+    for field, value, reason in (
+        (
+            "physical_evidence",
+            [{"claim_index": "secret"}],
+            "schema:int_type:physical_evidence.claim_index",
+        ),
+        ("pending", [{"source_id": "secret"}], "schema:missing:pending.reason"),
+        (
+            "unresolved_subterms",
+            [{"source_id": "secret"}],
+            "schema:missing:unresolved_subterms.term",
+        ),
+    ):
+        with pytest.raises(ValidationError) as error:
+            Stage2ExtractWireV3.model_validate({"claims": [], field: value})
+        assert classify_validation_error(error.value) == reason
+        assert "secret" not in str(error.value)
+    for tag in ("INVALID_CLAIM_INDEX", "INVALID_PENDING"):
+        assert classify_validation_error(ValueError(tag)) == tag.lower()
+
+
 def test_schema_diagnostics():
     from semantica_agent.semantic_audit.contracts import InventoryResponse
 

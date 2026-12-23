@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
+from stage2_wire_fixtures import WireGateway, pointer, source_text
 from test_document_snapshots import kb as kb
 from test_native_plan import physical_item
 from test_phase2_checkpoints import Crash, jobs_for
@@ -113,6 +114,103 @@ def test_stage2_validation_retry_bills_two_calls_and_one_map_batch(kb, first):
         assert [a["count_map_batch"] for a in row.attempts] == [True, False]
         assert len({a["request"] for a in row.attempts}) == 2
         assert row.usage["requests"] == 2 and row.usage["batches"] == 1
+
+
+def test_stage2_strict_gateway_and_reasoning_metrics(kb, monkeypatch, caplog):
+    import logging
+    from contextlib import nullcontext
+    from unittest.mock import MagicMock
+
+    from semantica_agent.modules.distillation import investigation
+
+    engine, settings, run = setup(kb)
+    logger = logging.Logger(records.__name__)
+    logger.addHandler(caplog.handler)
+    monkeypatch.setattr(records, "logger", logger)
+    response = MagicMock(status=200)
+    conn = MagicMock()
+    conn.getresponse.return_value = nullcontext(response)
+    for scheme in ("HTTPConnection", "HTTPSConnection"):
+        monkeypatch.setattr("http.client." + scheme, lambda *a, **kw: conn)
+
+    def envelope(raw):
+        return json.dumps(
+            dict(
+                choices=[dict(finish_reason="stop", message=dict(content=raw))],
+                usage=dict(
+                    prompt_tokens=5,
+                    completion_tokens=4,
+                    completion_tokens_details=dict(reasoning_tokens=3),
+                ),
+            )
+        ).encode()
+
+    bad = [
+        '{"physical_evidence":[],"physical_evidence":[]}',
+        '{"x":NaN}',
+        '{"x":Infinity}',
+        '{"x":-Infinity}',
+    ]
+    for raw in bad:
+        response.read.return_value = envelope(raw)
+        with pytest.raises(synthesis.InvalidResponse):
+            investigation.HttpInvestigator(semantic=True).complete(
+                base_url="https://example.invalid",
+                model="fixture",
+                api_key="",
+                request=b'{"max_tokens":10}',
+                timeout=5,
+            )
+    response.read.side_effect = [envelope(bad[0]), envelope('{"ok":true}')]
+    calls = semantic_batches.Calls(engine, settings, run, None)
+    answer, _ = records.Journal(calls, None).run_call(
+        **stage2_request(calls), protocol_version="verify-v3"
+    )
+    assert answer == {"ok": True}
+    with Session(engine) as db:
+        row = db.scalars(select(records.BatchRecord)).one()
+        assert [a["usage"]["reasoning_tokens"] for a in row.attempts] == [3, 3]
+        assert row.usage["output_tokens"] == 8
+    assert any(
+        getattr(r, "reasoning_tokens", None) == 3 and "reasoning_tokens=3" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+def test_reanalysis_reconciles_historical_parent_before_creating_child(kb):
+    from test_synthesis_control import command, post
+
+    engine, _, run = setup(kb)
+    with Session(engine) as db, db.begin():
+        parent = db.get(Run, run.run_id)
+        parent.phase = "blocked"
+        parent.config = dict(protocol="verify-v2", rules="semantic-v10")
+        db.add(
+            records.BatchRecord(
+                run_id=run.run_id,
+                stage="extract",
+                digest="a" * 64,
+                ordinal=0,
+                inputs=[],
+                state="sent",
+                attempts=[dict(request="unknown")],
+            )
+        )
+    body = command(run.version, "retry-parent")
+    denied = post(kb[0], run, "reanalyze", body)
+    assert (denied.status_code, denied.json()["code"]) == (409, "SYNTHESIS_USAGE_UNCERTAIN")
+    with Session(engine) as db:
+        assert db.get(Run, run.run_id).version == run.version
+        assert db.scalar(select(Run).filter_by(previous_id=run.run_id)) is None
+        assert db.scalar(select(BackgroundJob).filter_by(kind="synthesis")) is None
+    accepted = post(kb[0], run, "reanalyze", dict(body, retry_uncertain=True))
+    assert accepted.status_code == 200, accepted.text
+    with Session(engine) as db:
+        row = db.scalars(select(records.BatchRecord)).one()
+        assert row.state == "retry" and row.attempts[-1]["reconciled"]
+        child = db.scalars(select(Run).filter_by(previous_id=run.run_id)).one()
+        job = db.scalars(select(BackgroundJob).filter_by(kind="synthesis")).one()
+        assert json.loads(job.payload_json)["run_id"] == child.run_id
 
 
 def test_stage2_rejected_attempt_diagnostics(kb, caplog, monkeypatch):
@@ -627,65 +725,66 @@ def test_stage2_rejected_replies_keep_private_details_out_of_status(kb):
             assert detail not in done.blocker and detail not in reason
 
 
-class Gateway:
+class Gateway(WireGateway):
     def __init__(self, relation="EQUIVALENT", mutation=None, crash=False):
         self.calls = []
         self.relation = relation
         self.mutation = mutation
         self.crash = crash
 
-    def complete(self, *, request, model, **kwargs):
+    def respond(self, *, request, model, **kwargs):
         body = json.loads(request)
         system, user = body["messages"]
         payload = json.loads(user["content"])
         name = next(
             k
             for k in (
-                "InventoryResponse",
-                "SemanticAuditResponse",
+                "InventoryWireV3",
+                "AuditWireV3",
                 "ReduceRelationResponse",
-                "BatchSemanticExtractV2",
+                "Stage2ExtractWireV3",
             )
             if k in system["content"]
         )
         self.calls.append((model, name, payload))
-        if name == "InventoryResponse":
+        if name == "InventoryWireV3":
             assert set(payload) == {"target", "sources"}
-            assert all(set(s) == {"id", "text", "anchor"} for s in payload["sources"])
+            assert all(set(s) == {"id", "rows"} for s in payload["sources"])
             return dict(
                 inventories=[
                     dict(
                         source_id=s["id"],
                         obligations=[
                             dict(
-                                id="o",
                                 kind="EXCEPTION",
                                 polarity="EXCLUDED",
-                                source_span="非测试单",
+                                evidence=pointer(s, "非测试单"),
                             )
                         ],
                     )
                     for s in payload["sources"]
                 ]
             )
-        if name == "SemanticAuditResponse":
-            assert set(payload) == {"target", "sources", "primary_candidate", "own_inventory"}
+        if name == "AuditWireV3":
+            assert set(payload) == {"target", "sources"}
             if self.crash and model == "second":
                 self.crash = False
                 raise Crash
-            assert len(payload["own_inventory"]) == len(payload["sources"])
             return dict(
                 verdicts=[
                     dict(
-                        source_id=r["source_id"],
+                        source_id=s["id"],
                         verdict="PASS",
-                        dispositions=[]
-                        if self.mutation in ("skip", "exception", "negation")
-                        else [
-                            dict(obligation_id="o", disposition="COVERED", claim_ids=r["rule_ids"])
+                        dispositions=[
+                            dict(
+                                obligation_id=o["id"],
+                                disposition="COVERED",
+                                claim_ids=[c["id"] for c in s["claims"]],
+                            )
+                            for o in s["own_inventory"]
                         ],
                     )
-                    for r in payload["primary_candidate"]["source_coverage"]
+                    for s in payload["sources"]
                 ]
             )
         if name == "ReduceRelationResponse":
@@ -694,7 +793,9 @@ class Gateway:
                     dict(left_id=a, right_id=b, relation=self.relation) for a, b in payload["pairs"]
                 ]
             )
-        data = reply(payload)
+        data = reply(
+            dict(payload, sources=[dict(s, text=source_text(s)) for s in payload["sources"]])
+        )
         for i, c in enumerate(data["core_definitions"]):
             r = c["rule"]
             r["assertion"] = (
@@ -745,8 +846,8 @@ def test_analyze_pauses_between_parallel_verifier_registrations(kb, monkeypatch)
     monkeypatch.setattr(records.Journal, "_begin", wait_for_pause)
 
     class PausingGateway(Gateway):
-        def complete(self, *, model, **kwargs):
-            result = super().complete(model=model, **kwargs)
+        def respond(self, *, model, **kwargs):
+            result = super().respond(model=model, **kwargs)
             if "inventories" in result and model != "second":
                 response = post(kb[0], run, "pause", command(job.payload["version"], "pause"))
                 assert response.json()["data"]["phase"] == "pausing"
@@ -777,8 +878,8 @@ def test_analyze_verifier_failure_precedes_pending_pause(kb, dual):
     pauses = []
 
     class PausingGateway(Gateway):
-        def complete(self, *, request, model, **kwargs):
-            result = super().complete(request=request, model=model, **kwargs)
+        def respond(self, *, request, model, **kwargs):
+            result = super().respond(request=request, model=model, **kwargs)
             if "inventories" in result:
                 ready.wait()
                 if not dual or model == "second":
@@ -820,7 +921,7 @@ def replace_expired_job(engine, job):
 @pytest.mark.parametrize("stage", ["map", "verify"])
 def test_legacy_takeover_denies_reservation_before_dispatch(kb, monkeypatch, stage):
     engine, settings, run = prepare(kb)
-    settings.stage2_verification_protocol = "legacy"
+    assert "stage2_verification_protocol" not in settings.model_fields_set
     job = dispatch(kb[0], run, "start")
     gateway = Local()
     prior_calls = int(stage == "verify")
@@ -918,7 +1019,7 @@ def test_suspended_validation_retry_loses_lease_before_reservation(kb, monkeypat
                 engine, settings, run.run_id, client=gateway, job=replacement
             )
             assert done.phase == "merged"
-            assert sum(name == "BatchSemanticExtractV2" for _, name, _ in gateway.calls) == 1
+            assert sum(name == "Stage2ExtractWireV3" for _, name, _ in gateway.calls) == 1
             with Session(engine) as db:
                 row = db.scalars(select(records.BatchRecord).filter_by(stage="extract")).one()
                 assert row.state == "verified" and len(row.attempts) == 2
@@ -960,7 +1061,7 @@ def test_unsent_first_extraction_takeover_preserves_batch_allowance(kb, monkeypa
     gateway = Gateway()
     done = semantic_pipeline.analyze(engine, settings, run.run_id, client=gateway, job=replacement)
     assert done.phase == "merged", done.blocker
-    assert sum(name == "BatchSemanticExtractV2" for _, name, _ in gateway.calls) == 1
+    assert sum(name == "Stage2ExtractWireV3" for _, name, _ in gateway.calls) == 1
 
 
 def test_pending_pause_after_unsent_serial_retry_crash_commits_paused_on_takeover(kb, monkeypatch):
@@ -1320,8 +1421,8 @@ def test_reduce_audit_input_limit_classified_as_window_limit(kb):
             super().__init__("EQUIVALENT")
             self.seen = {}
 
-        def complete(self, *, model, **kwargs):
-            result = super().complete(model=model, **kwargs)
+        def respond(self, *, model, **kwargs):
+            result = super().respond(model=model, **kwargs)
             for entry in result.get("core_definitions", []):
                 idx = self.seen.setdefault(entry["source_id"], len(self.seen))
                 entry["rule"]["assertion"] = f"出票且非测试的有效订单口径{idx}：" + "业务说明" * 60
@@ -1368,8 +1469,8 @@ def test_reduce_cardinality_limit_129_and_130_stop_subsequent_groups(kb, oversiz
     by_source = {f"big-{i}": [make_rule("国内", i)] for i in range(oversized_count)}
     by_source["small-0"] = [make_rule("国际", 0)]
     by_source["small-1"] = [make_rule("国际", 1)]
-    by_source["conflict-0"] = [make_rule("联程", 0).model_copy(update={"unit": "元"})]
-    by_source["conflict-1"] = [make_rule("联程", 1).model_copy(update={"unit": "美元"})]
+    by_source["conflict-0"] = [make_rule("联程", 0).model_copy(update={"assertion": "金额>=10"})]
+    by_source["conflict-1"] = [make_rule("联程", 1).model_copy(update={"assertion": "金额<=9"})]
     by_source["unresolved-0"] = [
         Rule(
             target="有效订单",
@@ -1425,10 +1526,12 @@ def test_reduce_oversized_groups_still_report_conflicts_and_unresolved_formulas(
         )
 
     by_source = {f"g1-{i}": [make_def("国内", i, "元")] for i in range(129)}
-    by_source["g1-conflict"] = [make_def("国内", 129, "美元")]
+    by_source["g1-0"] = [make_def("国内", 0).model_copy(update={"assertion": "金额>=10"})]
+    by_source["g1-conflict"] = [make_def("国内", 129).model_copy(update={"assertion": "金额<=9"})]
     for i in range(129):
         by_source[f"g2-{i}"] = [make_def("国际", i, "元")]
-    by_source["g2-conflict"] = [make_def("国际", 129, "美元")]
+    by_source["g2-0"] = [make_def("国际", 0).model_copy(update={"assertion": "金额>=10"})]
+    by_source["g2-conflict"] = [make_def("国际", 129).model_copy(update={"assertion": "金额<=9"})]
     for i in range(128):
         by_source[f"g3-{i}"] = [make_def("中转", i, "元")]
     by_source["g3-lo"] = [make_def("中转", 128, "元").model_copy(update={"assertion": "金额>=10"})]
@@ -1455,10 +1558,8 @@ def test_reduce_oversized_groups_still_report_conflicts_and_unresolved_formulas(
     with pytest.raises(semantic_reduce.ReduceBudgetError) as err:
         semantic_reduce.reduce_rules_v2(by_source, journal=journal)
     assert not gateway.calls
-    assert err.value.blocked["g1-0"] == semantic_reduce._CONFLICT
-    assert err.value.blocked["g1-conflict"] == semantic_reduce._CONFLICT
-    assert err.value.blocked["g2-0"] == semantic_reduce._CONFLICT
-    assert err.value.blocked["g2-conflict"] == semantic_reduce._CONFLICT
+    for key in ("g1-0", "g1-conflict", "g2-0", "g2-conflict"):
+        assert err.value.blocked[key] == semantic_reduce._CONFLICT
     assert err.value.blocked["g3-lo"] == semantic_reduce._CONFLICT
     assert err.value.blocked["g3-hi"] == semantic_reduce._CONFLICT
     assert all(err.value.blocked[f"f-{i}"] == "UNRESOLVED_REFERENCE" for i in range(20))
@@ -1476,9 +1577,9 @@ def test_post_response_deadline_expiry_classified_as_reduce_budget_not_uncertain
         return orig_left(self)
 
     class PostResponseDeadlineGateway(Gateway):
-        def complete(self, *, model, **kwargs):
+        def respond(self, *, model, **kwargs):
             nonlocal expire_next_left
-            result = super().complete(model=model, **kwargs)
+            result = super().respond(model=model, **kwargs)
             if "relations" in result:
                 expire_next_left = True
             return result
@@ -1575,8 +1676,8 @@ def test_reduce_budget_failure_preserves_earlier_conflicts(kb, pause):
     source_indices = {}
 
     class GroupGateway(Gateway):
-        def complete(self, *, model, **kwargs):
-            result = super().complete(model=model, **kwargs)
+        def respond(self, *, model, **kwargs):
+            result = super().respond(model=model, **kwargs)
             for entry in result.get("core_definitions", []):
                 i = source_indices.setdefault(entry["source_id"], len(source_indices))
                 entry["rule"]["applicable_scope"] = ("国内", "国际", "联程")[i // 2]
@@ -1637,8 +1738,8 @@ def test_reduce_verifier_budget_error_precedes_pending_pause(kb):
     verifier = semantic_batches.platform(engine, settings)[1]
 
     class PausingGateway(Gateway):
-        def complete(self, *, model, **kwargs):
-            result = super().complete(model=model, **kwargs)
+        def respond(self, *, model, **kwargs):
+            result = super().respond(model=model, **kwargs)
             if "relations" in result and model == verifier.model:
                 response = post(kb[0], run, "pause", command(job.payload["version"], "pause"))
                 assert response.json()["data"]["phase"] == "pausing"
@@ -1688,8 +1789,8 @@ def test_pause_between_rejection_and_retry_preserves_checkpoint(kb, monkeypatch,
     monkeypatch.setattr(records.Journal, "_begin", pause_before_retry)
 
     class PausingGateway(Gateway):
-        def complete(self, *, model, **kwargs):
-            result = super().complete(model=model, **kwargs)
+        def respond(self, *, model, **kwargs):
+            result = super().respond(model=model, **kwargs)
             if not dual and len(self.calls) == 1:
                 raise TimeoutError
             if "inventories" in result:
@@ -1733,8 +1834,8 @@ def test_cached_parallel_wave_cannot_pause_before_takeover_budget_blocker(kb, mo
     version = job.payload["version"]
 
     class FailSecondBatch(Gateway):
-        def complete(self, **kwargs):
-            result = super().complete(**kwargs)
+        def respond(self, **kwargs):
+            result = super().respond(**kwargs)
             if "core_definitions" in result and len(self.calls) > 1:
                 raise synthesis.ResponseBudgetError("wire limit")
             return result
@@ -1780,8 +1881,8 @@ def test_parallel_budget_error_stops_before_next_batch(kb, budget_second):
     ready = Barrier(2, timeout=10)
 
     class FailingGateway(Gateway):
-        def complete(self, *, model, **kwargs):
-            result = super().complete(model=model, **kwargs)
+        def respond(self, *, model, **kwargs):
+            result = super().respond(model=model, **kwargs)
             if "inventories" in result:
                 ready.wait()
                 if (model == "second") == budget_second:
@@ -1795,9 +1896,9 @@ def test_parallel_budget_error_stops_before_next_batch(kb, budget_second):
     done = semantic_pipeline.analyze(engine, settings, run.run_id, client=gateway, job=job)
     assert done.phase == "blocked" and "预算" in done.blocker
     assert [name for _, name, _ in gateway.calls] == [
-        "BatchSemanticExtractV2",
-        "InventoryResponse",
-        "InventoryResponse",
+        "Stage2ExtractWireV3",
+        "InventoryWireV3",
+        "InventoryWireV3",
     ]
     assert len(gateway.calls[0][2]["sources"]) == 1
     with Session(engine) as db:
@@ -1814,15 +1915,15 @@ def test_earlier_sent_batch_blocks_pause_after_successful_batch(kb):
     batches = []
 
     class PausingGateway(Gateway):
-        def complete(self, **kwargs):
-            result = super().complete(**kwargs)
+        def respond(self, **kwargs):
+            result = super().respond(**kwargs)
             _, name, payload = self.calls[-1]
-            if name == "BatchSemanticExtractV2":
+            if name == "Stage2ExtractWireV3":
                 (source,) = payload["sources"]
                 batches.append(source["id"])
                 if len(batches) == 1:
                     raise TimeoutError
-            if name == "SemanticAuditResponse":
+            if name == "AuditWireV3":
                 response = post(kb[0], run, "pause", command(job.payload["version"], "pause"))
                 assert response.json()["data"]["phase"] == "pausing"
             return result
@@ -1901,13 +2002,13 @@ def test_synthesis_guard_covers_slow_model_receipt(kb, monkeypatch):
     leases = []
 
     class SlowGateway(Gateway):
-        def complete(self, **kwargs):
+        def respond(self, **kwargs):
             nonlocal now
             with Session(engine) as db:
                 (row,) = jobs_for(db, run)
                 leases.append(_as_utc(row.lease_until) - now)
             now += timedelta(seconds=130)
-            return super().complete(**kwargs)
+            return super().respond(**kwargs)
 
     done = semantic_pipeline.analyze(engine, settings, run.run_id, client=SlowGateway(), job=job)
     assert done.phase == "merged"
@@ -1923,7 +2024,7 @@ def test_verified_paraphrases_merge_all_origins(kb, dual):
     gateway = Gateway()
     done = semantic_pipeline.analyze(engine, settings, run.run_id, client=gateway)
     assert done.phase == "merged", (done.blocker, gateway.calls)
-    assert done.config["rules"] == "semantic-v10" and done.config["protocol"] == "verify-v2"
+    assert done.config["rules"] == "semantic-v11" and done.config["protocol"] == "verify-v3"
     assert len(done.config["models"]) == 2 + dual
     with Session(engine) as db:
         rows = list(db.scalars(select(Evidence).filter_by(run_id=run.run_id)))
@@ -2001,16 +2102,24 @@ def test_novel_layout_from_frozen_source_to_native_proposal(warehouse, sources):
     )
 
     class Novel(Gateway):
-        def complete(self, **kwargs):
-            result = super().complete(**kwargs)
+        def respond(self, **kwargs):
+            result = super().respond(**kwargs)
             if "inventories" in result:
                 for inv in result["inventories"]:
                     inv["obligations"] = [
                         dict(
-                            id="o",
                             kind="FILTER",
                             polarity="REQUIRED",
-                            source_span="Category = 'A'",
+                            evidence=pointer(
+                                next(
+                                    s
+                                    for s in json.loads(
+                                        json.loads(kwargs["request"])["messages"][1]["content"]
+                                    )["sources"]
+                                    if s["id"] == inv["source_id"]
+                                ),
+                                "Category = 'A'",
+                            ),
                         )
                     ]
                 return result
@@ -2075,16 +2184,24 @@ def test_sycophantic_pass_cannot_drop_mandatory_exception(warehouse, sources):
     )
 
     class Sycophant(Gateway):
-        def complete(self, **kwargs):
-            result = super().complete(**kwargs)
+        def respond(self, **kwargs):
+            result = super().respond(**kwargs)
             if "inventories" in result:
                 for inv in result["inventories"]:
                     inv["obligations"] = [
                         dict(
-                            id="o",
                             kind="EXCEPTION",
                             polarity="EXCLUDED",
-                            source_span="测试单除外",
+                            evidence=pointer(
+                                next(
+                                    s
+                                    for s in json.loads(
+                                        json.loads(kwargs["request"])["messages"][1]["content"]
+                                    )["sources"]
+                                    if s["id"] == inv["source_id"]
+                                ),
+                                "测试单除外",
+                            ),
                         )
                     ]
                 return result
@@ -2160,8 +2277,8 @@ def test_partitioned_audits_preserve_primary_batch_and_targeted_repair(kb, inval
     class RepairOnce(Gateway):
         rejected = None
 
-        def complete(self, **kwargs):
-            result = super().complete(**kwargs)
+        def respond(self, **kwargs):
+            result = super().respond(**kwargs)
             if invalid_repair and "repair_hints" in self.calls[-1][2]:
                 return {}
             if kwargs["model"] == "second" and "verdicts" in result:
@@ -2171,7 +2288,7 @@ def test_partitioned_audits_preserve_primary_batch_and_targeted_repair(kb, inval
                     self.rejected = vote["source_id"]
                     vote.update(
                         verdict="FAIL_REPAIRABLE",
-                        defects=[dict(code="EXCEPTION_OMISSION", severity="SUBSTANTIVE")],
+                        defects=[dict(code="EXCEPTION_OMISSION", obligation_id="o1")],
                         repair_hints=["保留例外"],
                     )
             return result
@@ -2186,7 +2303,7 @@ def test_partitioned_audits_preserve_primary_batch_and_targeted_repair(kb, inval
             assert all("UNSUPPORTED_CLAIM" in r.reason for r in rows if r.status == "PENDING")
         return
     assert done.phase == "merged", done.blocker
-    initial, repair = [data for _, name, data in gateway.calls if name == "BatchSemanticExtractV2"]
+    initial, repair = [data for _, name, data in gateway.calls if name == "Stage2ExtractWireV3"]
     assert len(initial["sources"]) == 2
     assert [s["id"] for s in repair["sources"]] == [gateway.rejected]
     assert repair["repair_hints"] == {gateway.rejected: ["保留例外"]}
@@ -2204,8 +2321,8 @@ def test_reduce_disagreement_requires_review(kb):
     engine, settings, run = setup(kb, 2)
 
     class Disagree(Gateway):
-        def complete(self, **kwargs):
-            data = super().complete(**kwargs)
+        def respond(self, **kwargs):
+            data = super().respond(**kwargs)
             if "relations" in data and kwargs["model"] == "second":
                 data["relations"][0]["relation"] = "CONTRADICTORY"
             return data
@@ -2220,8 +2337,8 @@ def test_reduce_compatible_non_conflicting_split_preserves_both_rules(kb):
     engine, settings, run = setup(kb, 2)
 
     class CompatibleSplit(Gateway):
-        def complete(self, **kwargs):
-            data = super().complete(**kwargs)
+        def respond(self, **kwargs):
+            data = super().respond(**kwargs)
             if "relations" in data and kwargs["model"] == "second":
                 data["relations"][0]["relation"] = "COMPLEMENTARY"
             return data
@@ -2244,7 +2361,7 @@ def test_second_verifier_crash_only_replays_its_audit(kb):
     assert len(gateway.calls) == 5
     gateway.calls.clear()
     assert semantic_pipeline.analyze(engine, settings, run.run_id, client=gateway).phase == "merged"
-    assert [(m, n) for m, n, _ in gateway.calls] == [("second", "SemanticAuditResponse")]
+    assert [(m, n) for m, n, _ in gateway.calls] == [("second", "AuditWireV3")]
 
 
 def test_auto_continue_counts_extractions_only(kb):
@@ -2268,9 +2385,103 @@ def test_auto_continue_counts_extractions_only(kb):
     assert done.phase == "merged" and done.usage["batches"] == 3
 
 
-def test_obligation_traceable_handles_paraphrased_ops_and_public_rewrites():
+@pytest.mark.parametrize(
+    "source,literals,formulas,accepted",
+    [
+        ("甲/(乙+丙)", [None], ["(乙+丙)/甲"], False),
+        ("甲/(乙+丙)", [None], ["甲*(乙+丙)"], False),
+        ("SUM(a)-SUM(b)", [None], ["SUM(b)-SUM(a)"], False),
+        ("SUM(a + b)", [None], ["SUM(a+b)"], True),
+        ("F(a)+G(b)", ["F(a)"], ["F(a)"], False),
+        ("F(x) and G(y)", ["F(x)", "G(y)"], ["F(x)", "G(y)"], True),
+    ],
+)
+def test_stage2_formula_structure_survives_unanimous_votes(source, literals, formulas, accepted):
+    from test_evidence_ledger import rule
+    from test_phase5_holdout_and_mutations import POLICY, SPECS
+    from test_semantic_wire_v3 import frozen_source
+
+    from semantica_agent.modules.distillation import semantic_verify as verify
+
+    sources = [frozen_source(source)]
+    key = sources[0]["id"]
+    index = verify.Stage2EvidenceIndex(sources)
+    claims = [
+        dict(
+            source_id=key,
+            lines=[7, 7],
+            rule=rule(
+                statement_type="formula", formula=f, assertion="计算结果", effective_from=None
+            ),
+        )
+        for f in formulas
+    ]
+    batch = verify.materialize_stage2_extract_v3("有效订单", sources, dict(claims=claims))
+
+    def parallel(specs):
+        results = []
+        for spec in specs:
+            if spec["stage"].startswith("inv_"):
+                answer = dict(
+                    inventories=[
+                        dict(
+                            source_id=key,
+                            obligations=[
+                                dict(
+                                    kind="FORMULA",
+                                    polarity="REQUIRED",
+                                    value_or_operator=lit,
+                                    evidence=dict(lines=[7, 7]),
+                                )
+                                for lit in literals
+                            ],
+                        )
+                    ]
+                )
+            else:
+                answer = dict(
+                    verdicts=[
+                        dict(
+                            source_id=key,
+                            verdict="PASS",
+                            dispositions=[
+                                dict(
+                                    obligation_id=f"o{i}",
+                                    claim_ids=[f"r{i}"],
+                                    disposition="COVERED",
+                                )
+                                for i in range(1, len(literals) + 1)
+                            ],
+                        )
+                    ]
+                )
+            results.append((spec["validate"](answer), False))
+        return results
+
+    journal = SimpleNamespace(
+        calls=SimpleNamespace(models=SPECS, policy=POLICY, run=SimpleNamespace(target="有效订单")),
+        run_calls_parallel=parallel,
+    )
+    inventories = verify._parallel(journal, sources, index=index)
+    decision = verify._audit(journal, sources, batch, inventories, 0, index)
+    assert (key in decision.accepted_source_ids) == accepted
+    if not accepted:
+        assert {d.code for d in decision.defects_by_source[key]} == {"FORMULA_OR_UNIT_DRIFT"}
+
+
+def test_binding_handles_paraphrased_ops_and_public_rewrites():
     from semantica_agent.modules.distillation.evidence_identity import Rule
-    from semantica_agent.modules.distillation.semantic_verify import ClaimV2, _obligation_traceable
+    from semantica_agent.modules.distillation.semantic_verify import ClaimV2
+    from semantica_agent.semantic_audit.binding import SemanticClaimView, validate_semantic_binding
+    from semantica_agent.semantic_audit.wire import ResolvedEvidence
+
+    def bound(o, claims):
+        return not validate_semantic_binding(
+            o,
+            [SemanticClaimView.from_rule(c.rule) for c in claims],
+            ResolvedEvidence("s1", "s", 1, 1, None, None, o.source_span),
+        )
+
     from semantica_agent.semantic_audit.contracts import ObligationItem
 
     def make_claim(statement_type, assertion, **extra):
@@ -2308,8 +2519,8 @@ def test_obligation_traceable_handles_paraphrased_ops_and_public_rewrites():
     )
     ok_exc = make_claim("exception", "不因名称相近而合并或重复计入")
     dropped_exc = make_claim("exception", "仅限历史单据")
-    assert _obligation_traceable(glossed, [ok_exc], {})
-    assert not _obligation_traceable(glossed, [dropped_exc], {})
+    assert bound(glossed, [ok_exc])
+    assert not bound(glossed, [dropped_exc])
 
     literal_num = ObligationItem(
         id="o2",
@@ -2318,8 +2529,8 @@ def test_obligation_traceable_handles_paraphrased_ops_and_public_rewrites():
         source_span="费率 0.5%",
         value_or_operator="0.5%",
     )
-    assert _obligation_traceable(literal_num, [make_claim("filter", "费率 0.5%")], {})
-    assert not _obligation_traceable(literal_num, [make_claim("filter", "费率 0.8%")], {})
+    assert bound(literal_num, [make_claim("filter", "费率 0.5%")])
+    assert not bound(literal_num, [make_claim("filter", "费率 0.8%")])
 
     sql_filter = ObligationItem(
         id="o3",
@@ -2330,8 +2541,8 @@ def test_obligation_traceable_handles_paraphrased_ops_and_public_rewrites():
     )
     public_filter = make_claim("filter", "仅统计座位类产品", conditions=["仅统计座位类产品"])
     bare_def = make_claim("definition", "座位类定义")
-    assert _obligation_traceable(sql_filter, [public_filter], {})
-    assert not _obligation_traceable(sql_filter, [bare_def], {})
+    assert bound(sql_filter, [public_filter])
+    assert not bound(sql_filter, [bare_def])
 
     neg_sql = ObligationItem(
         id="o3b",
@@ -2340,44 +2551,35 @@ def test_obligation_traceable_handles_paraphrased_ops_and_public_rewrites():
         source_span="product_type != 'SEAT'",
         value_or_operator="product_type != 'SEAT'",
     )
-    assert not _obligation_traceable(neg_sql, [public_filter], {})
-    assert _obligation_traceable(
+    assert not bound(neg_sql, [public_filter])
+    assert bound(
         neg_sql,
         [make_claim("exception", "排除座位类产品", exceptions=["排除座位类产品"])],
-        {},
     )
 
     cmp_sql = ObligationItem(
         id="o3c",
         kind="CONDITION",
         polarity="REQUIRED",
-        source_span="amount >= 100",
+        source_span="金额 >= 100",
         value_or_operator=">= 100",
     )
-    assert not _obligation_traceable(
-        cmp_sql, [make_claim("filter", "金额小于100元", conditions=["金额小于100元"])], {}
+    assert not bound(cmp_sql, [make_claim("filter", "金额小于100元", conditions=["金额小于100元"])])
+    assert not bound(
+        cmp_sql, [make_claim("filter", "金额大于1000元", conditions=["金额大于1000元"])]
     )
-    assert not _obligation_traceable(
-        cmp_sql, [make_claim("filter", "金额大于1000元", conditions=["金额大于1000元"])], {}
-    )
-    assert _obligation_traceable(
-        cmp_sql, [make_claim("filter", "金额不低于100元", conditions=["金额不低于100元"])], {}
-    )
-    assert _obligation_traceable(
-        cmp_sql, [make_claim("filter", "金额不小于100元", conditions=["金额不小于100元"])], {}
-    )
+    assert bound(cmp_sql, [make_claim("filter", "金额不低于100元", conditions=["金额不低于100元"])])
+    assert bound(cmp_sql, [make_claim("filter", "金额不小于100元", conditions=["金额不小于100元"])])
     lte_sql = ObligationItem(
         id="o3c1",
         kind="CONDITION",
         polarity="REQUIRED",
-        source_span="amount <= 100",
+        source_span="金额 <= 100",
         value_or_operator="<= 100",
     )
-    assert _obligation_traceable(
-        lte_sql, [make_claim("filter", "金额不大于100元", conditions=["金额不大于100元"])], {}
-    )
-    assert not _obligation_traceable(
-        lte_sql, [make_claim("filter", "金额不小于100元", conditions=["金额不小于100元"])], {}
+    assert bound(lte_sql, [make_claim("filter", "金额不大于100元", conditions=["金额不大于100元"])])
+    assert not bound(
+        lte_sql, [make_claim("filter", "金额不小于100元", conditions=["金额不小于100元"])]
     )
 
     cjk_cmp = ObligationItem(
@@ -2387,12 +2589,10 @@ def test_obligation_traceable_handles_paraphrased_ops_and_public_rewrites():
         source_span="金额 >= 100",
         value_or_operator=None,
     )
-    assert not _obligation_traceable(
-        cjk_cmp, [make_claim("filter", "金额小于1000元", conditions=["金额小于1000元"])], {}
+    assert not bound(
+        cjk_cmp, [make_claim("filter", "金额小于1000元", conditions=["金额小于1000元"])]
     )
-    assert _obligation_traceable(
-        cjk_cmp, [make_claim("filter", "金额不低于100元", conditions=["金额不低于100元"])], {}
-    )
+    assert bound(cjk_cmp, [make_claim("filter", "金额不低于100元", conditions=["金额不低于100元"])])
 
     non_span_op = ObligationItem(
         id="o3d",
@@ -2401,8 +2601,8 @@ def test_obligation_traceable_handles_paraphrased_ops_and_public_rewrites():
         source_span="金额达到门槛",
         value_or_operator=">= 100",
     )
-    assert not _obligation_traceable(
-        non_span_op, [make_claim("filter", "金额达到门槛且小于100", conditions=["金额小于100"])], {}
+    assert not bound(
+        non_span_op, [make_claim("filter", "金额达到门槛且小于100", conditions=["金额小于100"])]
     )
 
     ref_formula = ObligationItem(
@@ -2412,9 +2612,7 @@ def test_obligation_traceable_handles_paraphrased_ops_and_public_rewrites():
         source_span="使用结构文档中的占比规则",
         value_or_operator="遵循占比规则",
     )
-    assert _obligation_traceable(
-        ref_formula, [make_claim("definition", "使用结构文档中的占比规则")], {}
-    )
+    assert bound(ref_formula, [make_claim("definition", "使用结构文档中的占比规则")])
 
     real_formula = ObligationItem(
         id="o5",
@@ -2423,10 +2621,8 @@ def test_obligation_traceable_handles_paraphrased_ops_and_public_rewrites():
         source_span="金额 * 0.5%",
         value_or_operator="0.5%",
     )
-    assert not _obligation_traceable(real_formula, [make_claim("definition", "按0.5%计算")], {})
-    assert _obligation_traceable(
-        real_formula, [make_claim("formula", "金额 * 0.5%", formula="金额 * 0.5%")], {}
-    )
+    assert not bound(real_formula, [make_claim("definition", "按0.5%计算")])
+    assert bound(real_formula, [make_claim("formula", "金额 * 0.5%", formula="金额 * 0.5%")])
 
     fn_formula = ObligationItem(
         id="o6",
@@ -2435,16 +2631,10 @@ def test_obligation_traceable_handles_paraphrased_ops_and_public_rewrites():
         source_span="ABS(amount)",
         value_or_operator=None,
     )
-    assert not _obligation_traceable(fn_formula, [make_claim("definition", "金额绝对值")], {})
-    assert not _obligation_traceable(
-        fn_formula, [make_claim("formula", "SUM(amount)", formula="SUM(amount)")], {}
-    )
-    assert not _obligation_traceable(
-        fn_formula, [make_claim("formula", "MYABS(amount)", formula="MYABS(amount)")], {}
-    )
-    assert _obligation_traceable(
-        fn_formula, [make_claim("formula", "ABS(amount)", formula="ABS(amount)")], {}
-    )
+    assert not bound(fn_formula, [make_claim("definition", "金额绝对值")])
+    assert not bound(fn_formula, [make_claim("formula", "SUM(amount)", formula="SUM(amount)")])
+    assert not bound(fn_formula, [make_claim("formula", "MYABS(amount)", formula="MYABS(amount)")])
+    assert bound(fn_formula, [make_claim("formula", "ABS(amount)", formula="ABS(amount)")])
 
     op_boundary = ObligationItem(
         id="o6b",
@@ -2453,9 +2643,7 @@ def test_obligation_traceable_handles_paraphrased_ops_and_public_rewrites():
         source_span="ABS(amount)",
         value_or_operator="ABS",
     )
-    assert not _obligation_traceable(
-        op_boundary, [make_claim("formula", "MYABS(amount)", formula="MYABS(amount)")], {}
-    )
+    assert not bound(op_boundary, [make_claim("formula", "MYABS(amount)", formula="MYABS(amount)")])
 
     non_date_period = ObligationItem(
         id="o7",
@@ -2464,12 +2652,8 @@ def test_obligation_traceable_handles_paraphrased_ops_and_public_rewrites():
         source_span="该业务已下线，保留用于历史利润回溯",
         value_or_operator=None,
     )
-    assert _obligation_traceable(
-        non_date_period, [make_claim("definition", "该业务已下线，保留用于历史利润回溯")], {}
-    )
-    assert not _obligation_traceable(
-        non_date_period, [make_claim("definition", "当前在线业务正常计费")], {}
-    )
+    assert bound(non_date_period, [make_claim("definition", "该业务已下线，保留用于历史利润回溯")])
+    assert not bound(non_date_period, [make_claim("definition", "当前在线业务正常计费")])
 
     iso_period = ObligationItem(
         id="o7b",
@@ -2478,10 +2662,8 @@ def test_obligation_traceable_handles_paraphrased_ops_and_public_rewrites():
         source_span="2026-01-01 至 2026-02-01",
         value_or_operator=None,
     )
-    assert not _obligation_traceable(
-        iso_period, [make_claim("definition", "2026-01-01 至 2026-02-01 生效")], {}
-    )
-    assert _obligation_traceable(
+    assert not bound(iso_period, [make_claim("definition", "2026-01-01 至 2026-02-01 生效")])
+    assert bound(
         iso_period,
         [
             make_claim(
@@ -2491,7 +2673,6 @@ def test_obligation_traceable_handles_paraphrased_ops_and_public_rewrites():
                 effective_to="2026-02-01",
             )
         ],
-        {},
     )
 
     excl_period = ObligationItem(
@@ -2501,16 +2682,11 @@ def test_obligation_traceable_handles_paraphrased_ops_and_public_rewrites():
         source_span="2024年之前不计入利润",
         value_or_operator=None,
     )
-    assert not _obligation_traceable(
-        excl_period, [make_claim("definition", "2024年之后计入利润")], {}
-    )
-    assert not _obligation_traceable(
-        excl_period, [make_claim("definition", "2024年之前计入利润")], {}
-    )
-    assert _obligation_traceable(
+    assert not bound(excl_period, [make_claim("definition", "2024年之后计入利润")])
+    assert not bound(excl_period, [make_claim("definition", "2024年之前计入利润")])
+    assert bound(
         excl_period,
         [make_claim("exception", "2024年之前不计入利润", exceptions=["2024年之前不计入利润"])],
-        {},
     )
 
     bare_col_period = ObligationItem(
@@ -2520,9 +2696,7 @@ def test_obligation_traceable_handles_paraphrased_ops_and_public_rewrites():
         source_span="`finished_time`",
         value_or_operator=None,
     )
-    assert _obligation_traceable(
-        bare_col_period, [make_claim("definition", "以订单完成时间作为业务时间口径")], {}
-    )
+    assert bound(bare_col_period, [make_claim("definition", "以订单完成时间作为业务时间口径")])
     bare_col_filter = ObligationItem(
         id="o8b",
         kind="FILTER",
@@ -2530,14 +2704,11 @@ def test_obligation_traceable_handles_paraphrased_ops_and_public_rewrites():
         source_span="`buyer_group_code`",
         value_or_operator="`buyer_group_code`",
     )
-    assert _obligation_traceable(
+    assert bound(
         bare_col_filter,
         [make_claim("filter", "按默认采购分组筛选", conditions=["按默认采购分组筛选"])],
-        {},
     )
-    assert not _obligation_traceable(
-        bare_col_filter, [make_claim("definition", "仅描述采购分组名称")], {}
-    )
+    assert not bound(bare_col_filter, [make_claim("definition", "仅描述采购分组名称")])
     enum_filter = ObligationItem(
         id="o8c",
         kind="FILTER",
@@ -2545,59 +2716,26 @@ def test_obligation_traceable_handles_paraphrased_ops_and_public_rewrites():
         source_span="VIP_ONLY",
         value_or_operator="VIP_ONLY",
     )
-    assert not _obligation_traceable(
+    assert not bound(
         enum_filter,
         [make_claim("filter", "按普通渠道筛选", conditions=["按普通渠道筛选"])],
-        {},
     )
 
 
-def test_advisory_non_verbatim_quote_sanitized_while_substantive_rejected():
-    from semantica_agent.modules.distillation.semantic_verify import _validate_response
+def test_generated_quotes_rejected_for_advisory_and_substantive_defects():
+    from semantica_agent.semantic_audit.wire import AuditWireV3
 
-    sources = [dict(id="s1", text="服务费不含退票重开")]
-    candidate = dict(source_coverage=[dict(source_id="s1", rule_ids=["c1"])])
-    advisory = dict(
-        verdicts=[
-            dict(
-                source_id="s1",
-                verdict="PASS",
-                dispositions=[],
-                defects=[
+    for code in ("REDUNDANT_STATEMENT", "EXCEPTION_OMISSION"):
+        with pytest.raises(ValueError, match="extra_forbidden"):
+            AuditWireV3(
+                verdicts=[
                     dict(
-                        code="REDUNDANT_STATEMENT",
-                        severity="ADVISORY",
-                        quote='"exceptions": ["不含退票重开"]',
-                        claim_id="c1",
+                        source_id="s",
+                        verdict="FAIL_REPAIRABLE",
+                        defects=[dict(code=code, quote="伪造引文")],
                     )
-                ],
-                repair_hints=[],
+                ]
             )
-        ]
-    )
-    cleaned = _validate_response(sources, candidate, {}, advisory)
-    assert cleaned["verdicts"][0]["defects"][0]["quote"] is None
-
-    substantive = dict(
-        verdicts=[
-            dict(
-                source_id="s1",
-                verdict="FAIL_REPAIRABLE",
-                dispositions=[],
-                defects=[
-                    dict(
-                        code="EXCEPTION_OMISSION",
-                        severity="SUBSTANTIVE",
-                        quote='"exceptions": ["伪造引文"]',
-                        claim_id="c1",
-                    )
-                ],
-                repair_hints=[],
-            )
-        ]
-    )
-    with pytest.raises(ValueError, match="引文不属于冻结来源"):
-        _validate_response(sources, candidate, {}, substantive)
 
 
 def test_v2_plan_and_verifier_partition_caps_and_cross_batch_isolation(kb):
@@ -2681,8 +2819,8 @@ def test_cross_batch_isolation_demotes_leaked_source_even_on_batch_limit(kb):
     class CrossBatchLeak(Gateway):
         extract_calls = 0
 
-        def complete(self, **kwargs):
-            result = super().complete(**kwargs)
+        def respond(self, **kwargs):
+            result = super().respond(**kwargs)
             if "core_definitions" in result:
                 self.extract_calls += 1
                 c = result["core_definitions"][0]
@@ -2746,9 +2884,9 @@ def test_cross_batch_isolation_demotes_leaked_source_on_budget_exit(kb, monkeypa
     class CrossBatchLeakBudgetExit(Gateway):
         extract_calls = 0
 
-        def complete(self, **kwargs):
+        def respond(self, **kwargs):
             nonlocal expire_now
-            result = super().complete(**kwargs)
+            result = super().respond(**kwargs)
             if "core_definitions" in result:
                 self.extract_calls += 1
                 c = result["core_definitions"][0]
@@ -2818,8 +2956,8 @@ def test_cross_batch_isolation_demotes_previously_conflicted_leak_on_resume(kb):
             self.phase = phase
             self.extract_calls = 0
 
-        def complete(self, **kwargs):
-            result = super().complete(**kwargs)
+        def respond(self, **kwargs):
+            result = super().respond(**kwargs)
             if "core_definitions" in result:
                 self.extract_calls += 1
                 c = result["core_definitions"][0]
@@ -2890,8 +3028,8 @@ def test_formula_conflict_quote_redacts_physical_identifiers(kb):
     class ConflictingFormulas(Gateway):
         extract_calls = 0
 
-        def complete(self, **kwargs):
-            result = super().complete(**kwargs)
+        def respond(self, **kwargs):
+            result = super().respond(**kwargs)
             if "core_definitions" in result:
                 self.extract_calls += 1
                 c = result["core_definitions"][0]
@@ -3105,16 +3243,24 @@ def test_empty_source_tables_physical_evidence_and_reference_neutral_classificat
     assert validated.physical_evidence[0].source_tables == []
 
     class RefNeutral(Gateway):
-        def complete(self, **kwargs):
-            result = super().complete(**kwargs)
+        def respond(self, **kwargs):
+            result = super().respond(**kwargs)
             if "inventories" in result:
                 for inv in result["inventories"]:
                     inv["obligations"] = [
                         dict(
-                            id="o_cls",
                             kind="CLASSIFICATION",
                             polarity="NEUTRAL",
-                            source_span="非测试单",
+                            evidence=pointer(
+                                next(
+                                    s
+                                    for s in json.loads(
+                                        json.loads(kwargs["request"])["messages"][1]["content"]
+                                    )["sources"]
+                                    if s["id"] == inv["source_id"]
+                                ),
+                                "非测试单",
+                            ),
                         )
                     ]
                 return result
@@ -3122,7 +3268,7 @@ def test_empty_source_tables_physical_evidence_and_reference_neutral_classificat
                 for v in result["verdicts"]:
                     v["dispositions"] = [
                         dict(
-                            obligation_id="o_cls",
+                            obligation_id="o1",
                             disposition="COVERED",
                             claim_ids=v["dispositions"][0]["claim_ids"],
                         )
@@ -3146,8 +3292,8 @@ def test_empty_source_tables_physical_evidence_and_reference_neutral_classificat
     engine2, settings2, run2 = setup(kb, 1, False)
 
     class RefHidesRequired(RefNeutral):
-        def complete(self, **kwargs):
-            result = super().complete(**kwargs)
+        def respond(self, **kwargs):
+            result = super().respond(**kwargs)
             if "inventories" in result:
                 result["inventories"][0]["obligations"][0]["polarity"] = "REQUIRED"
             return result
@@ -3159,22 +3305,12 @@ def test_empty_source_tables_physical_evidence_and_reference_neutral_classificat
         assert row.status == "PENDING" and "MISSING_OBLIGATION" in (row.reason or "")
 
 
-def test_stage2_prompt_directives_cover_narrative_target_and_filter_inventory():
+def test_stage2_prompt_keeps_target_and_separates_private_evidence():
     from semantica_agent.modules.distillation.semantic_verify import _EXTRACT, _INVENTORY
 
-    assert (
-        "所有 claim（含 Narrative 与结构化 Rule）的 rule.target 均必须逐字复制输入 target"
-        in _EXTRACT
-    )
-    assert "纯跨文档引用（reference）不要重复填入 unresolved_subterms" in _EXTRACT
-    assert "正文中日期统一保留 YYYY-MM-DD 格式" in _EXTRACT
-    assert "大于等于" in _EXTRACT and "小于等于" in _EXTRACT
-    assert "仅当整行来源不含任何业务筛选、条件、否定、例外或公式约束" in _EXTRACT
-    assert "严禁写入物理表列名或英文连字符标题" in _EXTRACT
-    assert "若同源夹带任何业务条件则必须输出结构化 Rule，绝不归类为 skip" in _EXTRACT
-    assert "WHERE 时间/字段比较筛选" in _INVENTORY
-    assert "仅当整行来源不含任何业务筛选、条件、否定、例外或公式约束" in _INVENTORY
-    assert "若同源夹带任何业务条件则必须完整列出全部义务" in _INVENTORY
+    assert "Keep the supplied target unchanged." in _EXTRACT
+    assert "Keep private evidence separate from public semantic descriptions." in _EXTRACT
+    assert "every supplied source" in _INVENTORY
 
 
 def test_parallel_verifier_waves_use_concept_concurrency_and_respect_frozen_scopes(kb):
@@ -3202,12 +3338,12 @@ def test_parallel_verifier_waves_use_concept_concurrency_and_respect_frozen_scop
     audit_seen = 0
 
     class FourWayGateway(Gateway):
-        def complete(self, **kwargs):
+        def respond(self, **kwargs):
             nonlocal active, peak, inv_seen, audit_seen
             body = json.loads(kwargs["request"])
             system = body["messages"][0]["content"]
-            is_inv = '"InventoryResponse"' in system
-            is_audit = '"SemanticAuditResponse"' in system
+            is_inv = '"InventoryWireV3"' in system
+            is_audit = '"AuditWireV3"' in system
             if is_inv or is_audit:
                 wait_barrier = None
                 with peak_lock:
@@ -3222,11 +3358,11 @@ def test_parallel_verifier_waves_use_concept_concurrency_and_respect_frozen_scop
                 try:
                     if wait_barrier is not None:
                         wait_barrier.wait()
-                    return super().complete(**kwargs)
+                    return super().respond(**kwargs)
                 finally:
                     with peak_lock:
                         active -= 1
-            return super().complete(**kwargs)
+            return super().respond(**kwargs)
 
     done = semantic_pipeline.analyze(engine, settings, run.run_id, client=FourWayGateway())
     assert done.phase == "merged", done.blocker
@@ -3276,10 +3412,10 @@ def test_frozen_concurrency_scopes_bound_gateway_waves(
     inv_barrier = Barrier(expected_parallel, timeout=5) if expected_parallel > 1 else None
 
     class ScopedPeakGateway(Gateway):
-        def complete(self, **kwargs):
+        def respond(self, **kwargs):
             nonlocal scoped_active, scoped_peak, inv_seen
             body = json.loads(kwargs["request"])
-            is_inv = '"InventoryResponse"' in body["messages"][0]["content"]
+            is_inv = '"InventoryWireV3"' in body["messages"][0]["content"]
             wait_here = None
             with scoped_lock:
                 scoped_active += 1
@@ -3290,7 +3426,7 @@ def test_frozen_concurrency_scopes_bound_gateway_waves(
             try:
                 if wait_here is not None:
                     wait_here.wait()
-                return super().complete(**kwargs)
+                return super().respond(**kwargs)
             finally:
                 with scoped_lock:
                     scoped_active -= 1
@@ -3381,14 +3517,14 @@ def test_legacy_run_crash_while_evidence_pending_recovers_without_replay(kb, mon
             if name == stage
             for s in payload["sources"]
         }
-        for stage in ("BatchSemanticExtractV2", "InventoryResponse", "SemanticAuditResponse")
+        for stage in ("Stage2ExtractWireV3", "InventoryWireV3", "AuditWireV3")
     }
-    assert len(first_by_stage["BatchSemanticExtractV2"]) == 6
+    assert len(first_by_stage["Stage2ExtractWireV3"]) == 6
 
     second_gw = Gateway()
     done = semantic_pipeline.analyze(engine, settings, run.run_id, client=second_gw)
     assert done.phase == "merged", done.blocker
-    for stage in ("BatchSemanticExtractV2", "InventoryResponse", "SemanticAuditResponse"):
+    for stage in ("Stage2ExtractWireV3", "InventoryWireV3", "AuditWireV3"):
         second_ids = {
             s["id"]
             for _, name, payload in second_gw.calls
@@ -3429,18 +3565,14 @@ def test_legacy_run_recovery_preserves_632_partition_caps_without_replaying_paid
     first_extract_sizes = [
         len(payload["sources"])
         for _, name, payload in first_gw.calls
-        if name == "BatchSemanticExtractV2"
+        if name == "Stage2ExtractWireV3"
     ]
     assert first_extract_sizes == [6], (paused_or_blocked.blocker, len(first_gw.calls))
     first_inv_sizes = [
-        len(payload["sources"])
-        for _, name, payload in first_gw.calls
-        if name == "InventoryResponse"
+        len(payload["sources"]) for _, name, payload in first_gw.calls if name == "InventoryWireV3"
     ]
     first_audit_sizes = [
-        len(payload["sources"])
-        for _, name, payload in first_gw.calls
-        if name == "SemanticAuditResponse"
+        len(payload["sources"]) for _, name, payload in first_gw.calls if name == "AuditWireV3"
     ]
     assert first_inv_sizes and max(first_inv_sizes) <= 3
     assert first_audit_sizes and max(first_audit_sizes) <= 2
@@ -3451,7 +3583,7 @@ def test_legacy_run_recovery_preserves_632_partition_caps_without_replaying_paid
             if name == stage
             for s in payload["sources"]
         }
-        for stage in ("BatchSemanticExtractV2", "InventoryResponse", "SemanticAuditResponse")
+        for stage in ("Stage2ExtractWireV3", "InventoryWireV3", "AuditWireV3")
     }
     with Session(engine) as db:
         live = db.get(Run, run.run_id)
@@ -3480,22 +3612,18 @@ def test_legacy_run_recovery_preserves_632_partition_caps_without_replaying_paid
     second_extract_sizes = [
         len(payload["sources"])
         for _, name, payload in second_gw.calls
-        if name == "BatchSemanticExtractV2"
+        if name == "Stage2ExtractWireV3"
     ]
     assert second_extract_sizes == [4]
     second_inv_sizes = [
-        len(payload["sources"])
-        for _, name, payload in second_gw.calls
-        if name == "InventoryResponse"
+        len(payload["sources"]) for _, name, payload in second_gw.calls if name == "InventoryWireV3"
     ]
     second_audit_sizes = [
-        len(payload["sources"])
-        for _, name, payload in second_gw.calls
-        if name == "SemanticAuditResponse"
+        len(payload["sources"]) for _, name, payload in second_gw.calls if name == "AuditWireV3"
     ]
     assert second_inv_sizes and max(second_inv_sizes) <= 3
     assert second_audit_sizes and max(second_audit_sizes) <= 2
-    for stage in ("BatchSemanticExtractV2", "InventoryResponse", "SemanticAuditResponse"):
+    for stage in ("Stage2ExtractWireV3", "InventoryWireV3", "AuditWireV3"):
         second_ids = {
             s["id"]
             for _, name, payload in second_gw.calls
@@ -3710,15 +3838,15 @@ def test_large_batch_repair_partitions_to_fit_primary_input_window(kb):
             self.failed_sources = set()
             self.repair_calls = []
 
-        def complete(self, *, request, model, **kwargs):
+        def respond(self, *, request, model, **kwargs):
             body = json.loads(request)
             system, user = body["messages"]
             payload = json.loads(user["content"])
-            if "BatchSemanticExtractV2" in system["content"] and "repair_hints" in payload:
+            if "Stage2ExtractWireV3" in system["content"] and "repair_hints" in payload:
                 self.repair_calls.append(len(payload["sources"]))
-                return super().complete(request=request, model=model, **kwargs)
-            reply_data = super().complete(request=request, model=model, **kwargs)
-            if "SemanticAuditResponse" in system["content"]:
+                return super().respond(request=request, model=model, **kwargs)
+            reply_data = super().respond(request=request, model=model, **kwargs)
+            if "AuditWireV3" in system["content"]:
                 for v in reply_data["verdicts"]:
                     sid = v["source_id"]
                     if sid not in self.failed_sources:
@@ -3727,7 +3855,7 @@ def test_large_batch_repair_partitions_to_fit_primary_input_window(kb):
                         v["defects"] = [
                             dict(
                                 code="CONDITION_OMISSION",
-                                severity="SUBSTANTIVE",
+                                obligation_id="o1",
                                 detail="补齐条件说明" * 20,
                             )
                         ]
@@ -3774,13 +3902,13 @@ def test_repair_partition_backward_identifier_leak_and_unique_claim_ids(kb):
             self.part2_ids = set()
             self.part2_reaudited = set()
 
-        def complete(self, *, request, model, **kwargs):
+        def respond(self, *, request, model, **kwargs):
             body = json.loads(request)
             system, user = body["messages"]
             payload = json.loads(user["content"])
-            if "BatchSemanticExtractV2" in system["content"] and "repair_hints" in payload:
+            if "Stage2ExtractWireV3" in system["content"] and "repair_hints" in payload:
                 self.repair_idx += 1
-                data = super().complete(request=request, model=model, **kwargs)
+                data = super().respond(request=request, model=model, **kwargs)
                 sids = [s["id"] for s in payload["sources"]]
                 for claim in data["core_definitions"]:
                     claim["rule"]["assertion"] = "出票且剔除测试单的有效订单"
@@ -3796,7 +3924,7 @@ def test_repair_partition_backward_identifier_leak_and_unique_claim_ids(kb):
                         dict(
                             id=cid,
                             source_id=first_src["id"],
-                            quote=first_src["text"],
+                            quote=source_text(first_src),
                             mention_ids=[m["mention_id"] for m in first_src["mentions"]],
                             rule=dict(
                                 target=payload["target"],
@@ -3823,7 +3951,7 @@ def test_repair_partition_backward_identifier_leak_and_unique_claim_ids(kb):
                         dict(
                             candidate_id=cid,
                             formula="SUM(SecretMetricCol)",
-                            formula_span=first_src["text"],
+                            formula_span=source_text(first_src),
                             source_tables=[],
                             grain_columns=[],
                             dimensions=[],
@@ -3831,13 +3959,13 @@ def test_repair_partition_backward_identifier_leak_and_unique_claim_ids(kb):
                         )
                     )
                 return data
-            if "BatchSemanticExtractV2" in system["content"]:
-                data = super().complete(request=request, model=model, **kwargs)
+            if "Stage2ExtractWireV3" in system["content"]:
+                data = super().respond(request=request, model=model, **kwargs)
                 for claim in data["core_definitions"]:
                     claim["rule"]["assertion"] = "出票且剔除测试单的有效订单"
                 return data
-            reply_data = super().complete(request=request, model=model, **kwargs)
-            if "SemanticAuditResponse" in system["content"]:
+            reply_data = super().respond(request=request, model=model, **kwargs)
+            if "AuditWireV3" in system["content"]:
                 for v in reply_data["verdicts"]:
                     sid = v["source_id"]
                     if sid not in self.failed_once:
@@ -3846,7 +3974,7 @@ def test_repair_partition_backward_identifier_leak_and_unique_claim_ids(kb):
                         v["defects"] = [
                             dict(
                                 code="CONDITION_OMISSION",
-                                severity="SUBSTANTIVE",
+                                obligation_id="o1",
                                 detail="补齐条件说明" * 20,
                             )
                         ]
@@ -3857,7 +3985,7 @@ def test_repair_partition_backward_identifier_leak_and_unique_claim_ids(kb):
                         v["defects"] = [
                             dict(
                                 code="FORMULA_OR_UNIT_DRIFT",
-                                severity="SUBSTANTIVE",
+                                obligation_id="o1",
                                 detail="公式存在口径偏差",
                             )
                         ]
@@ -3989,12 +4117,12 @@ def test_turn0_accepted_assertion_scrubbed_when_rejected_repair_introduces_ident
             self.repaired_target = None
             self.reaudited = False
 
-        def complete(self, *, request, model, **kwargs):
+        def respond(self, *, request, model, **kwargs):
             body = json.loads(request)
             system, user = body["messages"]
             payload = json.loads(user["content"])
-            if "BatchSemanticExtractV2" in system["content"] and "repair_hints" in payload:
-                data = super().complete(request=request, model=model, **kwargs)
+            if "Stage2ExtractWireV3" in system["content"] and "repair_hints" in payload:
+                data = super().respond(request=request, model=model, **kwargs)
                 for claim in data["core_definitions"]:
                     claim["rule"]["assertion"] = "出票且剔除测试单的有效订单"
                 first_src = payload["sources"][0]
@@ -4004,7 +4132,7 @@ def test_turn0_accepted_assertion_scrubbed_when_rejected_repair_introduces_ident
                     dict(
                         id=cid,
                         source_id=first_src["id"],
-                        quote=first_src["text"],
+                        quote=source_text(first_src),
                         mention_ids=[m["mention_id"] for m in first_src["mentions"]],
                         rule=dict(
                             target=payload["target"],
@@ -4031,7 +4159,7 @@ def test_turn0_accepted_assertion_scrubbed_when_rejected_repair_introduces_ident
                     dict(
                         candidate_id=cid,
                         formula="SUM(SecretMetricCol)",
-                        formula_span=first_src["text"],
+                        formula_span=source_text(first_src),
                         source_tables=[],
                         grain_columns=[],
                         dimensions=[],
@@ -4039,8 +4167,8 @@ def test_turn0_accepted_assertion_scrubbed_when_rejected_repair_introduces_ident
                     )
                 )
                 return data
-            if "BatchSemanticExtractV2" in system["content"]:
-                data = super().complete(request=request, model=model, **kwargs)
+            if "Stage2ExtractWireV3" in system["content"]:
+                data = super().respond(request=request, model=model, **kwargs)
                 self.turn0_accepted = data["core_definitions"][0]["source_id"]
                 for idx, claim in enumerate(data["core_definitions"]):
                     claim["rule"]["assertion"] = (
@@ -4049,8 +4177,8 @@ def test_turn0_accepted_assertion_scrubbed_when_rejected_repair_introduces_ident
                         else "出票且剔除测试单的有效订单"
                     )
                 return data
-            reply_data = super().complete(request=request, model=model, **kwargs)
-            if "SemanticAuditResponse" in system["content"]:
+            reply_data = super().respond(request=request, model=model, **kwargs)
+            if "AuditWireV3" in system["content"]:
                 for v in reply_data["verdicts"]:
                     sid = v["source_id"]
                     if sid == self.repaired_target:
@@ -4059,7 +4187,7 @@ def test_turn0_accepted_assertion_scrubbed_when_rejected_repair_introduces_ident
                         v["defects"] = [
                             dict(
                                 code="FORMULA_OR_UNIT_DRIFT",
-                                severity="SUBSTANTIVE",
+                                obligation_id="o1",
                                 detail="公式存在口径偏差",
                             )
                         ]
@@ -4068,7 +4196,7 @@ def test_turn0_accepted_assertion_scrubbed_when_rejected_repair_introduces_ident
                         v["defects"] = [
                             dict(
                                 code="CONDITION_OMISSION",
-                                severity="SUBSTANTIVE",
+                                obligation_id="o1",
                                 detail="需补充公式定义",
                             )
                         ]
@@ -4116,12 +4244,12 @@ def test_restricted_identifiers_survive_resume_after_rejected_repair(kb):
             self.turn0_accepted = None
             self.repaired_target = None
 
-        def complete(self, *, request, model, **kwargs):
+        def respond(self, *, request, model, **kwargs):
             body = json.loads(request)
             system, user = body["messages"]
             payload = json.loads(user["content"])
-            if "BatchSemanticExtractV2" in system["content"] and "repair_hints" in payload:
-                data = super().complete(request=request, model=model, **kwargs)
+            if "Stage2ExtractWireV3" in system["content"] and "repair_hints" in payload:
+                data = super().respond(request=request, model=model, **kwargs)
                 for claim in data["core_definitions"]:
                     claim["rule"]["assertion"] = "出票且剔除测试单的有效订单"
                 first_src = payload["sources"][0]
@@ -4131,7 +4259,7 @@ def test_restricted_identifiers_survive_resume_after_rejected_repair(kb):
                     dict(
                         id=cid,
                         source_id=first_src["id"],
-                        quote=first_src["text"],
+                        quote=source_text(first_src),
                         mention_ids=[m["mention_id"] for m in first_src["mentions"]],
                         rule=dict(
                             target=payload["target"],
@@ -4158,7 +4286,7 @@ def test_restricted_identifiers_survive_resume_after_rejected_repair(kb):
                     dict(
                         candidate_id=cid,
                         formula="SUM(SecretMetricCol)",
-                        formula_span=first_src["text"],
+                        formula_span=source_text(first_src),
                         source_tables=[],
                         grain_columns=[],
                         dimensions=[],
@@ -4166,8 +4294,8 @@ def test_restricted_identifiers_survive_resume_after_rejected_repair(kb):
                     )
                 )
                 return data
-            if "BatchSemanticExtractV2" in system["content"]:
-                data = super().complete(request=request, model=model, **kwargs)
+            if "Stage2ExtractWireV3" in system["content"]:
+                data = super().respond(request=request, model=model, **kwargs)
                 self.turn0_accepted = data["core_definitions"][0]["source_id"]
                 for idx, claim in enumerate(data["core_definitions"]):
                     claim["rule"]["assertion"] = (
@@ -4176,8 +4304,8 @@ def test_restricted_identifiers_survive_resume_after_rejected_repair(kb):
                         else "出票且剔除测试单的有效订单"
                     )
                 return data
-            reply_data = super().complete(request=request, model=model, **kwargs)
-            if "SemanticAuditResponse" in system["content"]:
+            reply_data = super().respond(request=request, model=model, **kwargs)
+            if "AuditWireV3" in system["content"]:
                 for v in reply_data["verdicts"]:
                     sid = v["source_id"]
                     if sid == self.repaired_target:
@@ -4185,7 +4313,7 @@ def test_restricted_identifiers_survive_resume_after_rejected_repair(kb):
                         v["defects"] = [
                             dict(
                                 code="FORMULA_OR_UNIT_DRIFT",
-                                severity="SUBSTANTIVE",
+                                obligation_id="o1",
                                 detail="公式存在口径偏差",
                             )
                         ]
@@ -4194,7 +4322,7 @@ def test_restricted_identifiers_survive_resume_after_rejected_repair(kb):
                         v["defects"] = [
                             dict(
                                 code="CONDITION_OMISSION",
-                                severity="SUBSTANTIVE",
+                                obligation_id="o1",
                                 detail="需补充公式定义",
                             )
                         ]
@@ -4221,10 +4349,10 @@ def test_restricted_identifiers_survive_resume_after_rejected_repair(kb):
     )
 
     class RepeatingLeakOnResumeGateway(Gateway):
-        def complete(self, *, request, model, **kwargs):
+        def respond(self, *, request, model, **kwargs):
             body = json.loads(request)
-            data = super().complete(request=request, model=model, **kwargs)
-            if "BatchSemanticExtractV2" in body["messages"][0]["content"]:
+            data = super().respond(request=request, model=model, **kwargs)
+            if "Stage2ExtractWireV3" in body["messages"][0]["content"]:
                 for claim in data["core_definitions"]:
                     if claim["source_id"] == gw1.turn0_accepted:
                         claim["rule"]["assertion"] = "剔除测试单后统计 SecretMetricCol 口径"
@@ -4269,13 +4397,13 @@ def test_cross_batch_restricted_identifiers_scrub_earlier_batch_on_reaudit_failu
             self.batch2_repair_ids = set()
             self.repair_done = False
 
-        def complete(self, *, request, model, **kwargs):
+        def respond(self, *, request, model, **kwargs):
             body = json.loads(request)
             system, user = body["messages"]
             payload = json.loads(user["content"])
-            if "BatchSemanticExtractV2" in system["content"] and "repair_hints" in payload:
+            if "Stage2ExtractWireV3" in system["content"] and "repair_hints" in payload:
                 self.repair_done = True
-                data = super().complete(request=request, model=model, **kwargs)
+                data = super().respond(request=request, model=model, **kwargs)
                 for claim in data["core_definitions"]:
                     claim["rule"]["assertion"] = "出票且剔除测试单的有效订单"
                 first_src = payload["sources"][0]
@@ -4284,7 +4412,7 @@ def test_cross_batch_restricted_identifiers_scrub_earlier_batch_on_reaudit_failu
                     dict(
                         id=cid,
                         source_id=first_src["id"],
-                        quote=first_src["text"],
+                        quote=source_text(first_src),
                         mention_ids=[m["mention_id"] for m in first_src["mentions"]],
                         rule=dict(
                             target=payload["target"],
@@ -4311,7 +4439,7 @@ def test_cross_batch_restricted_identifiers_scrub_earlier_batch_on_reaudit_failu
                     dict(
                         candidate_id=cid,
                         formula="SUM(SecretMetricCol)",
-                        formula_span=first_src["text"],
+                        formula_span=source_text(first_src),
                         source_tables=[],
                         grain_columns=[],
                         dimensions=[],
@@ -4319,9 +4447,9 @@ def test_cross_batch_restricted_identifiers_scrub_earlier_batch_on_reaudit_failu
                     )
                 )
                 return data
-            if "BatchSemanticExtractV2" in system["content"]:
+            if "Stage2ExtractWireV3" in system["content"]:
                 self.extract_batches += 1
-                data = super().complete(request=request, model=model, **kwargs)
+                data = super().respond(request=request, model=model, **kwargs)
                 sids = [s["id"] for s in payload["sources"]]
                 if self.extract_batches == 1:
                     self.batch1_ids.update(sids)
@@ -4332,8 +4460,8 @@ def test_cross_batch_restricted_identifiers_scrub_earlier_batch_on_reaudit_failu
                     for claim in data["core_definitions"]:
                         claim["rule"]["assertion"] = "出票且剔除测试单的有效订单"
                 return data
-            reply_data = super().complete(request=request, model=model, **kwargs)
-            if "SemanticAuditResponse" in system["content"]:
+            reply_data = super().respond(request=request, model=model, **kwargs)
+            if "AuditWireV3" in system["content"]:
                 sids = {s["id"] for s in payload["sources"]}
                 if sids & self.batch2_repair_ids:
                     if not self.repair_done:
@@ -4342,7 +4470,7 @@ def test_cross_batch_restricted_identifiers_scrub_earlier_batch_on_reaudit_failu
                             v["defects"] = [
                                 dict(
                                     code="CONDITION_OMISSION",
-                                    severity="SUBSTANTIVE",
+                                    obligation_id="o1",
                                     detail="需补充公式定义",
                                 )
                             ]
@@ -4393,13 +4521,13 @@ def test_primary_validation_rejection_preserves_grounded_identifiers(kb):
             self.turn0_accepted = None
             self.repair_calls = 0
 
-        def complete(self, *, request, model, **kwargs):
+        def respond(self, *, request, model, **kwargs):
             body = json.loads(request)
             system, user = body["messages"]
             payload = json.loads(user["content"])
-            if "BatchSemanticExtractV2" in system["content"] and "repair_hints" in payload:
+            if "Stage2ExtractWireV3" in system["content"] and "repair_hints" in payload:
                 self.repair_calls += 1
-                data = super().complete(request=request, model=model, **kwargs)
+                data = super().respond(request=request, model=model, **kwargs)
                 for claim in data["core_definitions"]:
                     claim["rule"]["assertion"] = "剔除测试单后统计 SecretMetricCol 口径"
                 first_src = payload["sources"][0]
@@ -4408,7 +4536,7 @@ def test_primary_validation_rejection_preserves_grounded_identifiers(kb):
                     dict(
                         id=cid,
                         source_id=first_src["id"],
-                        quote=first_src["text"],
+                        quote=source_text(first_src),
                         mention_ids=[m["mention_id"] for m in first_src["mentions"]],
                         rule=dict(
                             target=payload["target"],
@@ -4435,7 +4563,7 @@ def test_primary_validation_rejection_preserves_grounded_identifiers(kb):
                     dict(
                         candidate_id=cid,
                         formula="SUM(SecretMetricCol)",
-                        formula_span=first_src["text"],
+                        formula_span=source_text(first_src),
                         source_tables=[],
                         grain_columns=[],
                         dimensions=[],
@@ -4443,8 +4571,8 @@ def test_primary_validation_rejection_preserves_grounded_identifiers(kb):
                     )
                 )
                 return data
-            if "BatchSemanticExtractV2" in system["content"]:
-                data = super().complete(request=request, model=model, **kwargs)
+            if "Stage2ExtractWireV3" in system["content"]:
+                data = super().respond(request=request, model=model, **kwargs)
                 self.turn0_accepted = data["core_definitions"][0]["source_id"]
                 for idx, claim in enumerate(data["core_definitions"]):
                     claim["rule"]["assertion"] = (
@@ -4453,15 +4581,15 @@ def test_primary_validation_rejection_preserves_grounded_identifiers(kb):
                         else "出票且剔除测试单的有效订单"
                     )
                 return data
-            reply_data = super().complete(request=request, model=model, **kwargs)
-            if "SemanticAuditResponse" in system["content"]:
+            reply_data = super().respond(request=request, model=model, **kwargs)
+            if "AuditWireV3" in system["content"]:
                 for v in reply_data["verdicts"]:
                     if v["source_id"] != self.turn0_accepted:
                         v["verdict"] = "FAIL_REPAIRABLE"
                         v["defects"] = [
                             dict(
                                 code="CONDITION_OMISSION",
-                                severity="SUBSTANTIVE",
+                                obligation_id="o1",
                                 detail="需补充公式定义",
                             )
                         ]
@@ -4511,13 +4639,13 @@ def test_mixed_validity_physical_evidence_preserves_grounded_identifiers_across_
             self.turn0_accepted = None
             self.repair_calls = 0
 
-        def complete(self, *, request, model, **kwargs):
+        def respond(self, *, request, model, **kwargs):
             body = json.loads(request)
             system, user = body["messages"]
             payload = json.loads(user["content"])
-            if "BatchSemanticExtractV2" in system["content"] and "repair_hints" in payload:
+            if "Stage2ExtractWireV3" in system["content"] and "repair_hints" in payload:
                 self.repair_calls += 1
-                data = super().complete(request=request, model=model, **kwargs)
+                data = super().respond(request=request, model=model, **kwargs)
                 for claim in data["core_definitions"]:
                     claim["rule"]["assertion"] = "出票且剔除测试单的有效订单"
                 first_src = payload["sources"][0]
@@ -4526,7 +4654,7 @@ def test_mixed_validity_physical_evidence_preserves_grounded_identifiers_across_
                     dict(
                         id=cid,
                         source_id=first_src["id"],
-                        quote=first_src["text"],
+                        quote=source_text(first_src),
                         mention_ids=[m["mention_id"] for m in first_src["mentions"]],
                         rule=dict(
                             target=payload["target"],
@@ -4552,7 +4680,7 @@ def test_mixed_validity_physical_evidence_preserves_grounded_identifiers_across_
                 valid_item = dict(
                     candidate_id=cid,
                     formula=f"SUM({secret_ident})",
-                    formula_span=first_src["text"],
+                    formula_span=source_text(first_src),
                     source_tables=[],
                     grain_columns=[],
                     dimensions=[],
@@ -4572,7 +4700,7 @@ def test_mixed_validity_physical_evidence_preserves_grounded_identifiers_across_
                     else dict(
                         candidate_id="unknown_candidate_id",
                         formula="SUM(OtherCol)",
-                        formula_span=first_src["text"],
+                        formula_span=source_text(first_src),
                         source_tables=[],
                         grain_columns=[],
                         dimensions=[],
@@ -4586,8 +4714,8 @@ def test_mixed_validity_physical_evidence_preserves_grounded_identifiers_across_
                 )
                 data.setdefault("physical_evidence", []).extend(items)
                 return data
-            if "BatchSemanticExtractV2" in system["content"]:
-                data = super().complete(request=request, model=model, **kwargs)
+            if "Stage2ExtractWireV3" in system["content"]:
+                data = super().respond(request=request, model=model, **kwargs)
                 self.turn0_accepted = data["core_definitions"][0]["source_id"]
                 for idx, claim in enumerate(data["core_definitions"]):
                     claim["rule"]["assertion"] = (
@@ -4596,15 +4724,15 @@ def test_mixed_validity_physical_evidence_preserves_grounded_identifiers_across_
                         else "出票且剔除测试单的有效订单"
                     )
                 return data
-            reply_data = super().complete(request=request, model=model, **kwargs)
-            if "SemanticAuditResponse" in system["content"]:
+            reply_data = super().respond(request=request, model=model, **kwargs)
+            if "AuditWireV3" in system["content"]:
                 for v in reply_data["verdicts"]:
                     if v["source_id"] != self.turn0_accepted:
                         v["verdict"] = "FAIL_REPAIRABLE"
                         v["defects"] = [
                             dict(
                                 code="CONDITION_OMISSION",
-                                severity="SUBSTANTIVE",
+                                obligation_id="o1",
                                 detail="需补充公式定义",
                             )
                         ]
@@ -4632,10 +4760,10 @@ def test_mixed_validity_physical_evidence_preserves_grounded_identifiers_across_
     )
 
     class RepeatLeakGateway(Gateway):
-        def complete(self, *, request, model, **kwargs):
+        def respond(self, *, request, model, **kwargs):
             body = json.loads(request)
-            data = super().complete(request=request, model=model, **kwargs)
-            if "BatchSemanticExtractV2" in body["messages"][0]["content"]:
+            data = super().respond(request=request, model=model, **kwargs)
+            if "Stage2ExtractWireV3" in body["messages"][0]["content"]:
                 for claim in data["core_definitions"]:
                     if claim["source_id"] == gw1.turn0_accepted:
                         claim["rule"]["assertion"] = f"剔除测试单后统计 {secret_ident} 口径"
@@ -4781,7 +4909,7 @@ def test_post_dispatch_app_error_preserves_uncertain_receipt_and_ungrounded_form
     job = dispatch(kb[0], run, "start")
 
     class PostDispatchErrorGateway(Gateway):
-        def complete(self, **kwargs):
+        def respond(self, **kwargs):
             raise AppError(
                 status_code=412,
                 code="CREDENTIAL_NOT_BOUND",
@@ -5151,13 +5279,13 @@ def test_reanalysis_inherits_parent_rejected_restrictions_and_rejects_malformed_
             self.extract_calls = 0
             self.first_sid = None
 
-        def complete(self, *, request, model, **kwargs):
+        def respond(self, *, request, model, **kwargs):
             body = json.loads(request)
             system, user = body["messages"]
             payload = json.loads(user["content"])
-            if "BatchSemanticExtractV2" in system["content"] and "repair_hints" not in payload:
+            if "Stage2ExtractWireV3" in system["content"] and "repair_hints" not in payload:
                 self.extract_calls += 1
-                data = super().complete(request=request, model=model, **kwargs)
+                data = super().respond(request=request, model=model, **kwargs)
                 self.first_sid = data["core_definitions"][0]["source_id"]
                 if self.extract_calls == 1:
                     first_src = payload["sources"][0]
@@ -5168,7 +5296,7 @@ def test_reanalysis_inherits_parent_rejected_restrictions_and_rejects_malformed_
                         dict(
                             id=cid,
                             source_id=first_src["id"],
-                            quote=first_src["text"],
+                            quote=source_text(first_src),
                             mention_ids=[m["mention_id"] for m in first_src["mentions"]],
                             rule=dict(
                                 target=payload["target"],
@@ -5195,7 +5323,7 @@ def test_reanalysis_inherits_parent_rejected_restrictions_and_rejects_malformed_
                         dict(
                             candidate_id=cid,
                             formula="SUM(SecretMetricCol)",
-                            formula_span=first_src["text"],
+                            formula_span=source_text(first_src),
                             source_tables=[],
                             grain_columns=[],
                             dimensions=[],
@@ -5210,7 +5338,7 @@ def test_reanalysis_inherits_parent_rejected_restrictions_and_rejects_malformed_
                         else "出票且剔除测试单的有效订单"
                     )
                 return data
-            return super().complete(request=request, model=model, **kwargs)
+            return super().respond(request=request, model=model, **kwargs)
 
     job1 = dispatch(kb[0], run, "start")
     gw1 = ParentRejectedThenRetryCleanGateway()
@@ -5232,10 +5360,10 @@ def test_reanalysis_inherits_parent_rejected_restrictions_and_rejects_malformed_
     child_id = res.synthesis_run_id
 
     class ChildRepeatLeakGateway(Gateway):
-        def complete(self, *, request, model, **kwargs):
+        def respond(self, *, request, model, **kwargs):
             body = json.loads(request)
-            data = super().complete(request=request, model=model, **kwargs)
-            if "BatchSemanticExtractV2" in body["messages"][0]["content"]:
+            data = super().respond(request=request, model=model, **kwargs)
+            if "Stage2ExtractWireV3" in body["messages"][0]["content"]:
                 for claim in data["core_definitions"]:
                     if claim["source_id"] == gw1.first_sid:
                         claim["rule"]["assertion"] = "剔除测试单后统计 SecretMetricCol 口径"
@@ -5332,10 +5460,10 @@ def test_inherited_restriction_child_resumes_cleanly_and_rejects_fabricated_quot
         )
 
     class CleanParentGateway(Gateway):
-        def complete(self, *, request, model, **kwargs):
+        def respond(self, *, request, model, **kwargs):
             body = json.loads(request)
-            data = super().complete(request=request, model=model, **kwargs)
-            if "BatchSemanticExtractV2" in body["messages"][0]["content"]:
+            data = super().respond(request=request, model=model, **kwargs)
+            if "Stage2ExtractWireV3" in body["messages"][0]["content"]:
                 for claim in data["core_definitions"]:
                     claim["rule"]["assertion"] = "出票且剔除测试单的有效订单"
             return data
@@ -5453,10 +5581,10 @@ def test_four_way_worker_pause_and_resume_cleanly_settles_reservations(kb):
     peak = 0
 
     class PauseInFourWayWaveGateway(Gateway):
-        def complete(self, **kwargs):
+        def respond(self, **kwargs):
             nonlocal paused_sent, inv_seen, active, peak
             body = json.loads(kwargs["request"])
-            is_inv = '"InventoryResponse"' in body["messages"][0]["content"]
+            is_inv = '"InventoryWireV3"' in body["messages"][0]["content"]
             wait_here = None
             with lock:
                 if is_inv:
@@ -5468,7 +5596,7 @@ def test_four_way_worker_pause_and_resume_cleanly_settles_reservations(kb):
             try:
                 if wait_here is not None:
                     wait_here.wait()
-                result = super().complete(**kwargs)
+                result = super().respond(**kwargs)
             finally:
                 if is_inv:
                     with lock:
@@ -5525,12 +5653,12 @@ def test_business_arithmetic_formula_does_not_trigger_false_physical_leak(kb):
     )
 
     class BusinessArithmeticGateway(Gateway):
-        def complete(self, *, request, model, **kwargs):
+        def respond(self, *, request, model, **kwargs):
             body = json.loads(request)
             system, user = body["messages"]
             payload = json.loads(user["content"])
-            data = super().complete(request=request, model=model, **kwargs)
-            if "BatchSemanticExtractV2" in system["content"]:
+            data = super().respond(request=request, model=model, **kwargs)
+            if "Stage2ExtractWireV3" in system["content"]:
                 src = payload["sources"][0]
                 cid = "f_biz_0"
                 data["core_definitions"] = []
@@ -5538,7 +5666,7 @@ def test_business_arithmetic_formula_does_not_trigger_false_physical_leak(kb):
                     dict(
                         id=cid,
                         source_id=src["id"],
-                        quote=src["text"],
+                        quote=source_text(src),
                         mention_ids=[m["mention_id"] for m in src["mentions"]],
                         rule=dict(
                             target=payload["target"],
@@ -5665,10 +5793,10 @@ def test_legacy_non_ascii_formula_only_checkpoint_recovery_blocks_leak(
         leaked_fp = src1.fingerprint
 
     class LeakNonAsciiGateway(Gateway):
-        def complete(self, *, request, model, **kwargs):
+        def respond(self, *, request, model, **kwargs):
             body = json.loads(request)
-            data = super().complete(request=request, model=model, **kwargs)
-            if "BatchSemanticExtractV2" in body["messages"][0]["content"]:
+            data = super().respond(request=request, model=model, **kwargs)
+            if "Stage2ExtractWireV3" in body["messages"][0]["content"]:
                 for claim in data["core_definitions"]:
                     if claim["source_id"] == leaked_fp:
                         claim["rule"]["assertion"] = f"剔除测试单后统计 {leaked_token} 口径"
@@ -5764,12 +5892,12 @@ def test_rejected_repair_non_explanatory_filters_and_null_statement_type_block_l
             super().__init__()
             self.repaired = False
 
-        def complete(self, *, request, model, **kwargs):
+        def respond(self, *, request, model, **kwargs):
             body = json.loads(request)
             system, user = body["messages"]
             payload = json.loads(user["content"])
-            data = super().complete(request=request, model=model, **kwargs)
-            if "BatchSemanticExtractV2" in system["content"] and "repair_hints" in payload:
+            data = super().respond(request=request, model=model, **kwargs)
+            if "Stage2ExtractWireV3" in system["content"] and "repair_hints" in payload:
                 self.repaired = True
                 src = payload["sources"][0]
                 cid = "f_bad_0"
@@ -5794,7 +5922,7 @@ def test_rejected_repair_non_explanatory_filters_and_null_statement_type_block_l
                     dict(
                         id=cid,
                         source_id=None if case == "missing_claim_source_id" else src["id"],
-                        quote=src["text"],
+                        quote=source_text(src),
                         mention_ids=[m["mention_id"] for m in src["mentions"]],
                         rule=None if case == "bare_unicode_col_null_span" else bad_rule,
                     )
@@ -5850,18 +5978,18 @@ def test_rejected_repair_non_explanatory_filters_and_null_statement_type_block_l
                         )
                     ]
                 return data
-            if "BatchSemanticExtractV2" in system["content"]:
+            if "Stage2ExtractWireV3" in system["content"]:
                 for claim in data["core_definitions"]:
                     claim["rule"]["assertion"] = "出票且剔除测试单的有效订单"
                 return data
-            if "SemanticAuditResponse" in system["content"] and not self.repaired:
+            if "AuditWireV3" in system["content"] and not self.repaired:
                 for v in data["verdicts"]:
                     if v["source_id"] == src0_fp:
                         v["verdict"] = "FAIL_REPAIRABLE"
                         v["defects"] = [
                             dict(
                                 code="CONDITION_OMISSION",
-                                severity="SUBSTANTIVE",
+                                obligation_id="o1",
                                 detail="需补充公式定义",
                             )
                         ]
@@ -5877,10 +6005,10 @@ def test_rejected_repair_non_explanatory_filters_and_null_statement_type_block_l
         ver = db.get(Run, run.run_id).version
 
     class RepeatLeakOnResumeGateway(Gateway):
-        def complete(self, *, request, model, **kwargs):
+        def respond(self, *, request, model, **kwargs):
             body = json.loads(request)
-            data = super().complete(request=request, model=model, **kwargs)
-            if "BatchSemanticExtractV2" in body["messages"][0]["content"]:
+            data = super().respond(request=request, model=model, **kwargs)
+            if "Stage2ExtractWireV3" in body["messages"][0]["content"]:
                 for claim in data["core_definitions"]:
                     claim["rule"]["assertion"] = f"剔除测试单后统计 {leaked_token} 口径"
             return data
@@ -5923,12 +6051,12 @@ def test_malformed_business_arithmetic_physical_evidence_retry_succeeds(kb):
             super().__init__()
             self.extract_calls = 0
 
-        def complete(self, *, request, model, **kwargs):
+        def respond(self, *, request, model, **kwargs):
             body = json.loads(request)
             system, user = body["messages"]
             payload = json.loads(user["content"])
-            data = super().complete(request=request, model=model, **kwargs)
-            if "BatchSemanticExtractV2" in system["content"]:
+            data = super().respond(request=request, model=model, **kwargs)
+            if "Stage2ExtractWireV3" in system["content"]:
                 self.extract_calls += 1
                 src = payload["sources"][0]
                 cid = "f_biz_0"
@@ -5937,7 +6065,7 @@ def test_malformed_business_arithmetic_physical_evidence_retry_succeeds(kb):
                     dict(
                         id=cid,
                         source_id=src["id"],
-                        quote=src["text"],
+                        quote=source_text(src),
                         mention_ids=[m["mention_id"] for m in src["mentions"]],
                         rule=dict(
                             target=payload["target"],
@@ -5994,10 +6122,10 @@ def test_same_run_cached_extract_fabricated_quote_fails_closed(kb):
             super().__init__()
             self.paused = False
 
-        def complete(self, *, request, model, **kwargs):
+        def respond(self, *, request, model, **kwargs):
             body = json.loads(request)
-            result = super().complete(request=request, model=model, **kwargs)
-            if "BatchSemanticExtractV2" in body["messages"][0]["content"] and not self.paused:
+            result = super().respond(request=request, model=model, **kwargs)
+            if "Stage2ExtractWireV3" in body["messages"][0]["content"] and not self.paused:
                 self.paused = True
                 resp = post(kb[0], run, "pause", command(job.payload["version"], "pause-extract"))
                 assert resp.json()["data"]["phase"] == "pausing"
@@ -6044,12 +6172,12 @@ def test_business_target_assignment_to_physical_aggregate_succeeds_without_false
     )
 
     class TargetAssignmentGateway(Gateway):
-        def complete(self, *, request, model, **kwargs):
+        def respond(self, *, request, model, **kwargs):
             body = json.loads(request)
             system, user = body["messages"]
             payload = json.loads(user["content"])
-            data = super().complete(request=request, model=model, **kwargs)
-            if "BatchSemanticExtractV2" in system["content"]:
+            data = super().respond(request=request, model=model, **kwargs)
+            if "Stage2ExtractWireV3" in system["content"]:
                 src = payload["sources"][0]
                 cid = "f_assign_0"
                 data["core_definitions"] = []
@@ -6057,7 +6185,7 @@ def test_business_target_assignment_to_physical_aggregate_succeeds_without_false
                     dict(
                         id=cid,
                         source_id=src["id"],
-                        quote=src["text"],
+                        quote=source_text(src),
                         mention_ids=[m["mention_id"] for m in src["mentions"]],
                         rule=dict(
                             target=payload["target"],
@@ -6095,6 +6223,83 @@ def test_business_target_assignment_to_physical_aggregate_succeeds_without_false
     assert done.phase == "merged", done.blocker
 
 
+@pytest.mark.parametrize("shape", ["formula", "qualified_dim", "backtick_dim"])
+def test_partial_formula_blocks_retry_and_redacts_inherited_http_conflict(kb, shape):
+    from test_synthesis_control import command, post
+    from test_synthesis_router import ROOT
+
+    engine, settings, run = setup(kb, 2, False, tails=["SUM(秘密表.秘密金额)"] * 2)
+
+    class Mixed(Gateway):
+        attempts = 0
+
+        def respond(self, **kwargs):
+            answer = super().respond(**kwargs)
+            if "core_definitions" in answer:
+                self.attempts += 1
+                first = answer["core_definitions"][0]
+                if self.attempts == 1:
+                    if shape == "formula":
+                        entry = dict(
+                            candidate_id=first["id"],
+                            formula="SUM(秘密表.秘密金额) + SUM(fake_col)",
+                            formula_span=None,
+                        )
+                    else:
+                        entry = dict(
+                            candidate_id=first["id"],
+                            formula=None,
+                            formula_span=None,
+                            dimensions=[
+                                "伪表.秘密金额" if shape == "qualified_dim" else "`秘密金额`"
+                            ],
+                        )
+                    answer["physical_evidence"] = [entry]
+                else:
+                    first["rule"]["assertion"] = "按秘密金额核算"
+            return answer
+
+    parent = semantic_pipeline.analyze(engine, settings, run.run_id, client=Mixed())
+    assert parent.phase == "blocked"
+    with Session(engine) as db:
+        attempts = db.scalars(select(records.BatchRecord).filter_by(stage="extract")).one().attempts
+        expected_ids = {"秘密表", "秘密金额"} if shape == "formula" else {"秘密金额"}
+        assert expected_ids <= set(attempts[0]["restricted_identifiers"])
+        assert attempts[1]["error_reason"] == "physical_leak"
+    response = post(kb[0], parent, "reanalyze", command(parent.version, "inherited-conflict"))
+    assert response.status_code == 200, response.text
+    child = response.json()["data"]
+
+    class Conflict(Gateway):
+        def respond(self, **kwargs):
+            answer = super().respond(**kwargs)
+            if "core_definitions" in answer:
+                for i, c in enumerate(answer["core_definitions"]):
+                    c["rule"].update(
+                        statement_type="formula",
+                        formula="实付" if i else "实付 - 退款",
+                        assertion="按秘密金额核算",
+                    )
+                answer["formulas_and_grains"] = answer.pop("core_definitions")
+                answer["core_definitions"] = []
+            return answer
+
+    done = semantic_pipeline.analyze(
+        engine,
+        settings,
+        child["synthesis_run_id"],
+        client=Conflict("CONTRADICTORY"),
+        job=claim_job(engine, child["job_id"]),
+    )
+    assert done.phase == "blocked"
+    result = kb[0].get(f"{ROOT}{done.run_id}/evidence")
+    assert result.status_code == 200
+    quotes = [
+        link["conflict_quote"] for item in result.json()["data"]["items"] for link in item["rules"]
+    ]
+    assert len(quotes) == 2 and all(q and "秘密金额" not in q for q in quotes)
+
+
 def test_conflict_quote_http_endpoint_redacts_rejected_attempt_restrictions(kb):
     from test_synthesis_router import ROOT
 
@@ -6106,12 +6311,12 @@ def test_conflict_quote_http_endpoint_redacts_rejected_attempt_restrictions(kb):
             super().__init__(relation="CONTRADICTORY")
             self.extract_calls = 0
 
-        def complete(self, *, request, model, **kwargs):
+        def respond(self, *, request, model, **kwargs):
             body = json.loads(request)
             system, user = body["messages"]
             payload = json.loads(user["content"])
-            data = super().complete(request=request, model=model, **kwargs)
-            if "BatchSemanticExtractV2" in system["content"]:
+            data = super().respond(request=request, model=model, **kwargs)
+            if "Stage2ExtractWireV3" in system["content"]:
                 self.extract_calls += 1
                 if self.extract_calls == 1:
                     src = payload["sources"][0]
@@ -6121,7 +6326,7 @@ def test_conflict_quote_http_endpoint_redacts_rejected_attempt_restrictions(kb):
                         dict(
                             id=cid,
                             source_id=src["id"],
-                            quote=src["text"],
+                            quote=source_text(src),
                             mention_ids=[m["mention_id"] for m in src["mentions"]],
                             rule=None,
                         )
@@ -6153,7 +6358,7 @@ def test_conflict_quote_http_endpoint_redacts_rejected_attempt_restrictions(kb):
                         dict(
                             id=cid,
                             source_id=src["id"],
-                            quote=src["text"],
+                            quote=source_text(src),
                             mention_ids=[m["mention_id"] for m in src["mentions"]],
                             rule=dict(
                                 target=payload["target"],

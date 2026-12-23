@@ -643,29 +643,16 @@ def _normalized_formula_ast(formula):
     return parse_one(formula, read="doris").transform(strip_qualifier)
 
 
-_UNIT_ALIASES = {"usd": "美元", "cny": "元", "kg": "千克", "百分比": "%"}
-_KNOWN_UNITS = frozenset(
-    {"元", "万元", "美元", "件", "人", "次", "单", "天", "小时", "秒", "%", "千克", "米"}
-)
-
-
-def _canonical_unit(unit: str) -> str | None:
-    norm = _UNIT_ALIASES.get(unit.strip().casefold(), unit.strip().casefold())
-    return norm if norm in _KNOWN_UNITS else None
-
-
 def _proven_conflict(left, right):
     if (
-        left.conditions != right.conditions
+        left.unit != right.unit
+        or left.conditions != right.conditions
         or left.exceptions != right.exceptions
         or left.effective_from != right.effective_from
         or left.effective_to != right.effective_to
     ):
         return False
     if _disjoint(_bounds(left) | _bounds(right)):
-        return True
-    left_unit, right_unit = _canonical_unit(left.unit), _canonical_unit(right.unit)
-    if left_unit and right_unit and left_unit != right_unit:
         return True
     formulas = [verified_aggregate_expression(r) for r in (left, right)]
     if all(formulas):
@@ -678,6 +665,7 @@ def _bucket_proven_conflicts(part, rules) -> set[str]:
     for key in part:
         rule = rules[key]
         sig = (
+            rule.unit,
             tuple(rule.conditions),
             tuple(rule.exceptions),
             rule.effective_from,
@@ -688,22 +676,15 @@ def _bucket_proven_conflicts(part, rules) -> set[str]:
     for keys in buckets.values():
         if len(keys) < 2:
             continue
-        by_unit = defaultdict(list)
         by_formula = defaultdict(list)
         by_lhs = defaultdict(list)
         for key in keys:
             rule = rules[key]
-            unit = _canonical_unit(rule.unit)
-            if unit is not None:
-                by_unit[unit].append(key)
             expr = verified_aggregate_expression(rule)
             if expr:
                 by_formula[_normalized_formula_ast(expr).sql(dialect="doris")].append(key)
             for bound in _bounds(rule):
                 by_lhs[bound[0]].append((key, bound))
-        if len(by_unit) > 1:
-            for unit_keys in by_unit.values():
-                conflicted.update(unit_keys)
         if len(by_formula) > 1:
             for formula_keys in by_formula.values():
                 conflicted.update(formula_keys)
@@ -731,7 +712,7 @@ class _ReduceWindowError(BudgetError):
 def _relations(journal, dimension, part, pairs, rules, origins):
     from semantica_agent.semantic_audit.contracts import ReduceRelationResponse
 
-    from .semantic_verify import _RELATION, PROTOCOL_V2, request
+    from .semantic_verify import _RELATION, PROTOCOL_V3, request
     from .synthesis_records import digest, encoded
 
     payload = dict(
@@ -746,7 +727,7 @@ def _relations(journal, dimension, part, pairs, rules, origins):
 
     def validate(answer):
         rows = ReduceRelationResponse.model_validate(answer).relations
-        if sorted((r.left_id, r.right_id) for r in rows) != sorted(pairs):
+        if [(r.left_id, r.right_id) for r in rows] != pairs:
             raise ValueError(_REVIEW)
         return answer
 
@@ -767,7 +748,7 @@ def _relations(journal, dimension, part, pairs, rules, origins):
             role=f"verifier_{i}" if i else "primary",
             group_digest=digest(part),
             candidate_digest=digest(payload),
-            protocol_version=PROTOCOL_V2,
+            protocol_version=PROTOCOL_V3,
             validate=validate,
         )
 

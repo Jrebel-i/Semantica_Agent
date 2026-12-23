@@ -254,6 +254,7 @@ def start(engine, settings, pid, user, body):
         existing = _existing(db, pid, user, body)
         if existing:
             return MigrationReceipt(task_id=existing.task_id)
+    ledger.require_new_verification_policy(settings)
     info, targets, docs, frozen, policy_digest = preview(engine, settings, pid, user, body)
     if info.preview_digest != body.preview_digest or not targets:
         raise conflict()
@@ -274,6 +275,7 @@ def start(engine, settings, pid, user, body):
             raise conflict()
         if read_policy_snapshot(db, settings, lock_read=True).policy_digest != policy_digest:
             raise conflict()
+        ledger.require_new_verification_policy(settings)
         task = Task(
             task_id=uuid4().hex,
             project_id=pid,

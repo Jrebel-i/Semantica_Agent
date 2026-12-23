@@ -29,6 +29,7 @@ from semantica_agent.modules.semantics.mapping_types import build_assets
 from semantica_agent.modules.semantics.models import ZoneCFile
 from semantica_agent.modules.semantics.validator import load_zone_c
 from semantica_agent.request_budget import BudgetError, ModelBudget
+from semantica_agent.semantic_audit.diagnostics import extract_usage_metrics
 
 from . import frozen_sources, paged_tools, synthesis
 from .native_plan import native_concept
@@ -92,7 +93,9 @@ def _deadline(conn, timeout):
 class HttpInvestigator:
     """Only the configured gateway receives Platform SK. Never follow redirects."""
 
-    def __init__(self, attempt=None, *, wire_limit: int = 65_536):
+    def __init__(self, attempt=None, *, wire_limit: int = 65_536, semantic=False, metrics=None):
+        self.semantic = semantic
+        self.metrics = metrics
         self.attempt = attempt
         self.wire_limit = wire_limit
 
@@ -140,6 +143,8 @@ class HttpInvestigator:
                     if usage is not None and not isinstance(usage, dict):
                         raise synthesis.InvalidResponse("网关用量字段无效")
                     usage = usage or {}
+                    if self.metrics is not None:
+                        self.metrics.update(extract_usage_metrics(usage, wire_bytes=len(raw)))
                     max_tokens = json.loads(request)["max_tokens"]
                     if self.attempt:
                         try:
@@ -155,6 +160,10 @@ class HttpInvestigator:
                         finish_reason = choice.get("finish_reason")
                     except (KeyError, IndexError, TypeError, AttributeError) as exc:
                         raise synthesis.InvalidResponse("网关响应缺少候选结果") from exc
+                    if self.metrics is not None:
+                        self.metrics.update(
+                            extract_usage_metrics(usage, finish_reason=finish_reason)
+                        )
                     if finish_reason == "length":
                         raise synthesis.ResponseBudgetError("模型响应触发长度截断")
                     if finish_reason != "stop":
@@ -168,7 +177,7 @@ class HttpInvestigator:
                         raise synthesis.ResponseBudgetError("模型输出超出预留上限")
                     try:
                         content = _extract_json_object(
-                            choice["message"]["content"], stage="generate"
+                            choice["message"]["content"], stage="generate", semantic=self.semantic
                         )
                     except (
                         DualModelCallError,

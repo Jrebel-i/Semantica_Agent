@@ -306,11 +306,53 @@ class EvidenceIndex:
         except ValueError:
             return False
 
+    def matching_evidence(self, key, text):
+        span, rows = self._sources[key]
+        parts = tuple(text.split("\n"))
+        width = len(parts)
+        for idx, row in enumerate(rows):
+            if row == parts[0] and rows[idx : idx + width] == parts:
+                first = span.start_line + idx
+                yield self.resolve(key, EvidencePointer(lines=[first, first + width - 1]))
+        for ev in self._refs[key].values():
+            if ev.text == text:
+                yield ev
+
     def pointer(self, item):
         for ref, value in self._refs[item.source_id].items():
             if item == value:
                 return {"ref": ref}
         return {"lines": [item.start_line, item.end_line]}
+
+
+def _obligation_identity(role, item, evidence, counts):
+    anchor = (
+        evidence.section_id,
+        evidence.start_line,
+        evidence.end_line,
+        evidence.start_offset,
+        evidence.end_offset,
+    )
+    parts = (anchor, item.kind, item.polarity, item.value_or_operator, item.applies_to)
+    return stable_id("o", role, evidence.source_id, *parts, counts[parts]), parts
+
+
+def restore_inventory_evidence(response: InventoryResponse, *, role, sources, expected_source_ids):
+    """Recover the exact owned occurrence from the canonical receipt, including repeated lines."""
+    rows = index_sources(response.inventories, expected_source_ids)
+    sidecar = {}
+    for key, row in rows.items():
+        counts = Counter()
+        for item in row.obligations:
+            for ev in sources.matching_evidence(key, item.source_span):
+                oid, parts = _obligation_identity(role, item, ev, counts)
+                if oid == item.id:
+                    counts[parts] += 1
+                    sidecar[role, key, oid] = ev
+                    break
+            else:
+                raise ValueError("INVALID_EVIDENCE")
+    sources.obligation_evidence.update(sidecar)
 
 
 def materialize_inventory_v3(
@@ -341,15 +383,7 @@ def materialize_inventory_v3(
                 )
             ):
                 raise ValueError("UNGROUNDED_LITERAL")
-            anchor = (
-                evidence.section_id,
-                evidence.start_line,
-                evidence.end_line,
-                evidence.start_offset,
-                evidence.end_offset,
-            )
-            parts = (anchor, item.kind, item.polarity, value, item.applies_to)
-            oid = stable_id("o", role, key, *parts, counts[parts])
+            oid, parts = _obligation_identity(role, item, evidence, counts)
             counts[parts] += 1
             items.append(
                 ObligationItem(

@@ -56,8 +56,15 @@ def _pending(engine, settings, run, user_id, pending):
         for i, s in enumerate(pending)
         for m in s["mentions"]
     }
+    legacy = settings.stage2_verification_protocol == "legacy"
     stream = iter_sources(
-        engine, settings, user_id=user_id, frozen=run.frozen, target=run.target, rank=rank
+        engine,
+        settings,
+        user_id=user_id,
+        frozen=run.frozen,
+        target=run.target,
+        rank=rank,
+        semantic_annotations=legacy,
     )
     for row in pending:
         source = dict(id=row["id"], anchor=row["anchor"], mentions=[])
@@ -81,8 +88,10 @@ def _pending(engine, settings, run, user_id, pending):
                 source["variant_title"] = mention["_variant_title"]
             if mention.get("_source_titles"):
                 source["source_titles"] = mention["_source_titles"]
-            if mention.get("triage_category") == "SKIP_DISTILL" and not mention.get(
-                "statement_type"
+            if (
+                legacy
+                and mention.get("triage_category") == "SKIP_DISTILL"
+                and not mention.get("statement_type")
             ):
                 mention = dict(mention, statement_type="skip")
             source["mentions"].append(
@@ -326,6 +335,8 @@ def analyze(engine, settings, run_id, *, client=None, job=None):
         if not run or run.phase != ("queued" if job else "discovered"):
             raise ledger.invalid()
         user_id = records.authorize(db, run, settings, job)
+        if not run.config:
+            ledger.require_new_verification_policy(settings)
         v2 = settings.stage2_verification_protocol == "semantic_v2"
         metadata = {} if v2 else None
         representatives = {}

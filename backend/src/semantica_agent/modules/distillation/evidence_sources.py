@@ -154,7 +154,17 @@ def _original(mention, meta, data):
     return anchor, text
 
 
-def iter_sources(engine, settings, *, user_id, frozen, target, mention_ids=None, rank=None):
+def iter_sources(
+    engine,
+    settings,
+    *,
+    user_id,
+    frozen,
+    target,
+    mention_ids=None,
+    rank=None,
+    semantic_annotations: bool = False,
+):
     """Keep repeated anchors and all triage categories. Never hold a session over a yield."""
     pid = frozen["project_id"]
     with Session(engine) as db:
@@ -174,10 +184,11 @@ def iter_sources(engine, settings, *, user_id, frozen, target, mention_ids=None,
         and m["normalized_term"].strip().casefold() in terms
     )
     frozen_by_path: dict[str, tuple[str, dict]] = {}
-    for fdoc_id, fmeta in view.manifest["documents"].items():
-        fpath = (fmeta.get("file_path") or "").removeprefix("quick_base/")
-        if fpath:
-            frozen_by_path[fpath] = (fdoc_id, fmeta)
+    if semantic_annotations:
+        for fdoc_id, fmeta in view.manifest["documents"].items():
+            fpath = (fmeta.get("file_path") or "").removeprefix("quick_base/")
+            if fpath:
+                frozen_by_path[fpath] = (fdoc_id, fmeta)
     frozen_texts: dict[str, str] = {}
     originals = {}
     section_titles: dict[str, str] = {}
@@ -211,65 +222,68 @@ def iter_sources(engine, settings, *, user_id, frozen, target, mention_ids=None,
                     db, pid, doc_id, meta["version_id"], meta["snapshot_sha256"]
                 )
                 originals = {m["mention_id"]: m for m in data["mentions"]}
-                section_titles = {
-                    s["section_id"]: s.get("title", "")
-                    for s in (data.get("sections") or [])
-                    if isinstance(s, dict) and s.get("section_id")
-                }
-                prov_lines = provenance_section_lines(data["lines"])
-                titles = corroborated_metric_titles(data["lines"])
-                corroborated_titles = sorted(titles)
-                variants = variant_header_titles(data["lines"], titles)
-                visible = {n for n, _ in unfenced_rows(data["lines"])}
-                headers = two_column_headers(data["lines"])
-                doc_path = (meta.get("file_path") or "").removeprefix("quick_base/")
-                folder = posixpath.dirname(doc_path) if doc_path else ""
-                link_paths: dict[str, int] = {}
-                for row in data["lines"]:
-                    for link in references.LINK.findall(row["text"]):
-                        resolved = posixpath.normpath(posixpath.join(folder, link))
-                        if resolved.startswith(("/", "../")) or "%" in resolved:
-                            continue
-                        link_paths.setdefault(resolved, row["line_no"])
+                if semantic_annotations:
+                    section_titles = {
+                        s["section_id"]: s.get("title", "")
+                        for s in (data.get("sections") or [])
+                        if isinstance(s, dict) and s.get("section_id")
+                    }
+                    prov_lines = provenance_section_lines(data["lines"])
+                    titles = corroborated_metric_titles(data["lines"])
+                    corroborated_titles = sorted(titles)
+                    variants = variant_header_titles(data["lines"], titles)
+                    visible = {n for n, _ in unfenced_rows(data["lines"])}
+                    headers = two_column_headers(data["lines"])
+                    doc_path = (meta.get("file_path") or "").removeprefix("quick_base/")
+                    folder = posixpath.dirname(doc_path) if doc_path else ""
+                    link_paths: dict[str, int] = {}
+                    for row in data["lines"]:
+                        for link in references.LINK.findall(row["text"]):
+                            resolved = posixpath.normpath(posixpath.join(folder, link))
+                            if resolved.startswith(("/", "../")) or "%" in resolved:
+                                continue
+                            link_paths.setdefault(resolved, row["line_no"])
+                            if len(link_paths) >= 16:
+                                break
                         if len(link_paths) >= 16:
                             break
-                    if len(link_paths) >= 16:
-                        break
-                link_facts = []
-                for resolved, number in link_paths.items():
-                    target_entry = frozen_by_path.get(resolved)
-                    if (
-                        not target_entry
-                        or target_entry[0] == doc_id
-                        or not 1 <= number <= len(data["lines"])
-                    ):
-                        continue
-                    target_doc_id, target_meta = target_entry
-                    target_text = frozen_texts.get(target_doc_id)
-                    if target_text is None:
-                        target_payload = verified_payload(
-                            db,
-                            pid,
-                            target_doc_id,
-                            target_meta["version_id"],
-                            target_meta["snapshot_sha256"],
+                    link_facts = []
+                    for resolved, number in link_paths.items():
+                        target_entry = frozen_by_path.get(resolved)
+                        if (
+                            not target_entry
+                            or target_entry[0] == doc_id
+                            or not 1 <= number <= len(data["lines"])
+                        ):
+                            continue
+                        target_doc_id, target_meta = target_entry
+                        target_text = frozen_texts.get(target_doc_id)
+                        if target_text is None:
+                            target_payload = verified_payload(
+                                db,
+                                pid,
+                                target_doc_id,
+                                target_meta["version_id"],
+                                target_meta["snapshot_sha256"],
+                            )
+                            target_text = target_payload["normalized_text"]
+                            frozen_texts[target_doc_id] = target_text
+                        link_facts.append(
+                            dict(
+                                reason="link_exists",
+                                line=number,
+                                path=resolved,
+                                version=target_meta["version_id"],
+                                **references._extension(
+                                    data["lines"][number - 1]["text"], target_text
+                                ),
+                            )
                         )
-                        target_text = target_payload["normalized_text"]
-                        frozen_texts[target_doc_id] = target_text
-                    link_facts.append(
-                        dict(
-                            reason="link_exists",
-                            line=number,
-                            path=resolved,
-                            version=target_meta["version_id"],
-                            **references._extension(data["lines"][number - 1]["text"], target_text),
-                        )
-                    )
-                preview_lines = {
-                    note["start_line"]
-                    for note in notices.collect(data["lines"], link_facts, [])
-                    if note.get("code") == "NAVIGATION_PREVIEW"
-                }
+                    preview_lines = {
+                        note["start_line"]
+                        for note in notices.collect(data["lines"], link_facts, [])
+                        if note.get("code") == "NAVIGATION_PREVIEW"
+                    }
         original = originals.get(mention["mention_id"])
         if (
             not original
@@ -277,6 +291,9 @@ def iter_sources(engine, settings, *, user_id, frozen, target, mention_ids=None,
         ):
             raise frozen_sources._unavailable()
         anchor, text = _original(mention, meta, data)
+        if not semantic_annotations:
+            yield mention, anchor, text
+            continue
         source_kind = None
         header_text = None
         next_line = None

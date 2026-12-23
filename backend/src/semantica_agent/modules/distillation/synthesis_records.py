@@ -415,11 +415,14 @@ def configuration(models, *, policy=None, partition_caps="default"):
         ),
     )
     if policy and policy.protocol_version == "semantic_v2":
+        from semantica_agent.semantic_audit.wire import GROUNDING_VERSION
+
         from . import semantic_verify
 
         config.update(
-            rules=semantic_verify.RULES_V2,
-            protocol=semantic_verify.PROTOCOL_V2,
+            rules=semantic_verify.RULES_V3,
+            protocol=semantic_verify.PROTOCOL_V3,
+            grounding=GROUNDING_VERSION,
             policy_digest=policy.policy_digest,
             prompt=digest(semantic_verify.PROMPTS),
             schema=digest([schema.model_json_schema() for schema in semantic_verify.SCHEMAS]),
@@ -849,6 +852,7 @@ class Journal:
         allow_retry=True,
         grounded=None,
         error_reason=None,
+        metrics=None,
     ):
         from .synthesis_worker import (
             Paused,
@@ -871,6 +875,8 @@ class Journal:
                     self._budget_failed = "response"
                 budget_failed = self._budget_failed
             attempt_patch = {}
+            if metrics:
+                attempt_patch["usage"] = dict(metrics)
             if not valid and error_reason is not None:
                 attempt_patch["error_reason"] = error_reason
             if not valid and not allow_retry:
@@ -988,6 +994,7 @@ class Journal:
             if cached is not None:
                 return cached, True
             received = False
+            metrics = {}
             attempt_grounded = set()
             from .synthesis_worker import Paused
 
@@ -999,6 +1006,7 @@ class Journal:
                     key=req_id,
                     batches=int(count_map_batch),
                     admit=admit,
+                    metrics=metrics,
                 )
                 if validate:
                     if grounded_collector is not None:
@@ -1057,6 +1065,7 @@ class Journal:
                         role=role,
                         model=model_spec.model,
                         error_reason=error_reason,
+                        **metrics,
                     )
                     logger.warning(
                         "Semantic model attempt rejected %s",
@@ -1072,6 +1081,7 @@ class Journal:
                         pause=not _parallel and not is_budget,
                         allow_retry=not is_budget,
                         grounded=attempt_grounded or None,
+                        metrics=metrics,
                     )
                     if can_retry:
                         retry_error = exc
@@ -1089,6 +1099,7 @@ class Journal:
                 valid=True,
                 pause=not _parallel,
                 grounded=attempt_grounded or None,
+                metrics=metrics,
             )
             return result, False
 
