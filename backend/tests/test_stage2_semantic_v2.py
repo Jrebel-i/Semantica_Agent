@@ -3125,3 +3125,21 @@ def test_empty_source_tables_physical_evidence_and_reference_neutral_classificat
     with Session(engine2) as db:
         row = db.scalar(select(Evidence).filter_by(run_id=run2.run_id))
         assert row.status == "PENDING" and "MISSING_OBLIGATION" in (row.reason or "")
+
+
+def test_stage2_prompt_directives_cover_narrative_target_and_filter_inventory():
+    from semantica_agent.modules.distillation.semantic_verify import _EXTRACT, _INVENTORY
+
+    assert (
+        "所有 claim（含 Narrative 与结构化 Rule）的 rule.target 均必须逐字复制输入 target"
+        in _EXTRACT
+    )
+    assert "纯跨文档引用（reference）不要重复填入 unresolved_subterms" in _EXTRACT
+    assert "正文中日期统一保留 YYYY-MM-DD 格式" in _EXTRACT
+    assert "大于等于" in _EXTRACT and "小于等于" in _EXTRACT
+    assert "仅当整行来源不含任何业务筛选、条件、否定、例外或公式约束" in _EXTRACT
+    assert "严禁写入物理表列名或英文连字符标题" in _EXTRACT
+    assert "若同源夹带任何业务条件则必须输出结构化 Rule，绝不归类为 skip" in _EXTRACT
+    assert "WHERE 时间/字段比较筛选" in _INVENTORY
+    assert "仅当整行来源不含任何业务筛选、条件、否定、例外或公式约束" in _INVENTORY
+    assert "若同源夹带任何业务条件则必须完整列出全部义务" in _INVENTORY
