@@ -115,6 +115,38 @@ def test_stage2_validation_retry_bills_two_calls_and_one_map_batch(kb, first):
         assert row.usage["requests"] == 2 and row.usage["batches"] == 1
 
 
+def test_stage2_rejected_attempt_diagnostics(kb, caplog, monkeypatch):
+    import logging
+
+    engine, settings, run = setup(kb)
+    logger = logging.Logger(records.__name__)
+    logger.addHandler(caplog.handler)
+    monkeypatch.setattr(records, "logger", logger)
+    private = "private document fragment"
+    calls = semantic_batches.Calls(engine, settings, run, ScriptedGateway(None, {"text": private}))
+
+    def reject(reply):
+        raise ValueError(f"引文不属于冻结来源 '{reply['text']}'")
+
+    with pytest.raises(ValueError, match="引文"):
+        records.Journal(calls, None).run_call(**stage2_request(calls), validate=reject)
+    with Session(engine) as db:
+        row = db.scalars(select(records.BatchRecord)).one()
+        assert row.state == "rejected" and row.result == {}
+        assert [a.get("error_reason") for a in row.attempts] == [
+            "invalid_structure",
+            "quote_mismatch",
+        ]
+        assert private not in json.dumps(row.attempts)
+    warnings = [r for r in caplog.records if getattr(r, "run_id", None) == run.run_id]
+    assert [r.error_reason for r in warnings] == ["invalid_structure", "quote_mismatch"]
+    assert all(r.stage == "extract" and r.model == calls.models[0].model for r in warnings)
+    rendered = [r.getMessage() for r in warnings]
+    assert f"run_id={run.run_id}" in rendered[0] and "error_reason=invalid_structure" in rendered[0]
+    assert f"run_id={run.run_id}" in rendered[1] and "error_reason=quote_mismatch" in rendered[1]
+    assert private not in " ".join(rendered) and private not in str([vars(r) for r in warnings])
+
+
 def verifier_specs(calls):
     return [
         dict(

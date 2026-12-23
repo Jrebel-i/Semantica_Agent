@@ -332,6 +332,7 @@ class Runner:
             check,
             call,
             validate_fn=validate_reply,
+            diagnostics=True,
         )
         if stage.startswith(("audit", "cross_piece_audit")):
             self.advisory_notes.extend(

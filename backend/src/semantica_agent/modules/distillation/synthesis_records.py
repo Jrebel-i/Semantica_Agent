@@ -1,5 +1,6 @@
 """S16 durable operations and the last trusted result of each immutable model input."""
 
+import logging
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from uuid import uuid4
@@ -12,6 +13,10 @@ from semantica_agent.db.base import Base
 from semantica_agent.db.engine import create_session_factory
 from semantica_agent.modules.iam.usecases import _as_utc, _utc_now
 from semantica_agent.request_budget import BudgetError
+from semantica_agent.semantic_audit.diagnostics import (
+    classify_validation_error,
+    format_diagnostic_fields,
+)
 
 from . import budget_ledger, semantic_extract, semantic_reduce
 from .evidence_identity import Rule, parse_statement
@@ -25,6 +30,8 @@ from .semantic_batches import (
     encoded,
     request_id,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class Operation(Base):
@@ -831,7 +838,18 @@ class Journal:
         self._complete(*self.active, result, valid=valid, pause=True)
         self.active = None
 
-    def _complete(self, key, token, result, *, valid, pause, allow_retry=True, grounded=None):
+    def _complete(
+        self,
+        key,
+        token,
+        result,
+        *,
+        valid,
+        pause,
+        allow_retry=True,
+        grounded=None,
+        error_reason=None,
+    ):
         from .synthesis_worker import (
             Paused,
             check_guard_lease,
@@ -853,6 +871,8 @@ class Journal:
                     self._budget_failed = "response"
                 budget_failed = self._budget_failed
             attempt_patch = {}
+            if not valid and error_reason is not None:
+                attempt_patch["error_reason"] = error_reason
             if not valid and not allow_retry:
                 attempt_patch["budget_error"] = True
             if grounded:
@@ -1030,11 +1050,25 @@ class Journal:
                 if attempt_grounded and grounded_collector is not None:
                     grounded_collector(attempt_grounded)
                 if received or isinstance(exc, InvalidResponse):
+                    error_reason = classify_validation_error(exc)
+                    payload = dict(
+                        run_id=run.run_id,
+                        stage=stage,
+                        role=role,
+                        model=model_spec.model,
+                        error_reason=error_reason,
+                    )
+                    logger.warning(
+                        "Semantic model attempt rejected %s",
+                        format_diagnostic_fields(payload),
+                        extra=payload,
+                    )
                     can_retry = self._complete(
                         key,
                         token,
                         {},
                         valid=False,
+                        error_reason=error_reason,
                         pause=not _parallel and not is_budget,
                         allow_retry=not is_budget,
                         grounded=attempt_grounded or None,

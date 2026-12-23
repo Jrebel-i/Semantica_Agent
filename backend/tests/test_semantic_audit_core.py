@@ -7,12 +7,115 @@ from semantica_agent.semantic_audit.contracts import (
     SemanticAuditResponse,
     SourceObligationInventory,
 )
+from semantica_agent.semantic_audit.diagnostics import (
+    classify_validation_error,
+    extract_usage_metrics,
+)
 from semantica_agent.semantic_audit.grounding import (
     structured_defects,
     validate_public_content,
     validate_quote,
 )
 from semantica_agent.semantic_audit.policy import evaluate_quorum
+
+
+@pytest.mark.parametrize(
+    "message,reason",
+    [
+        ("引文不属于冻结来源", "quote_mismatch"),
+        ("覆盖范围不符", "coverage_range_mismatch"),
+        ("来源缺失、重复或越界", "coverage_incomplete"),
+        ("来源覆盖不完整", "coverage_incomplete"),
+        ("候选或提及编号重复", "duplicate_id"),
+        ("重复义务", "duplicate_obligation"),
+        ("来源锚点无效", "invalid_anchor"),
+        ("缺陷关联越界", "defect_claim_oob"),
+        ("缺陷指向无效规则", "defect_claim_oob"),
+        ("义务指向无效规则", "disposition_claim_oob"),
+        ("义务关联越界", "disposition_claim_oob"),
+        ("PHYSICAL_LEAK", "physical_leak"),
+        ("物理证据归属无效", "physical_evidence_owner"),
+        ("物理公式不符", "physical_formula_mismatch"),
+        ("筛选依据不符", "physical_filter_mismatch"),
+        ("引用越界", "reference_oob"),
+        ("目标无效", "target_mismatch"),
+        ("模型响应结构无效", "invalid_structure"),
+        ("JSON", "invalid_json"),
+        ("", "validation_error:ValueError"),
+    ],
+)
+def test_classify_validation_error(message, reason):
+    assert classify_validation_error(ValueError(message + " 'private document text'")) == reason
+
+
+def test_classify_unknown_exception_uses_closed_fallback():
+    custom = type("UntrustedMarker", (Exception,), {})("private")
+    assert classify_validation_error(custom) == "validation_error:Exception"
+
+
+def test_schema_diagnostics():
+    from semantica_agent.semantic_audit.contracts import InventoryResponse
+
+    for data, expected in [
+        ({}, "schema:missing:inventories"),
+        (
+            {"inventories": [{"source_id": "s", "obligations": [{}] * 129}]},
+            "schema:too_long:inventories.obligations",
+        ),
+        ({"inventories": [], "private_ascii_key": "private text"}, "schema:extra_forbidden"),
+        ({"inventories": [], "mention_role": "private text"}, "schema:extra_forbidden"),
+    ]:
+        with pytest.raises(ValidationError) as error:
+            InventoryResponse.model_validate(data)
+        assert classify_validation_error(error.value) == expected
+
+
+@pytest.mark.parametrize(
+    "message,reason",
+    [
+        ("模型响应超过传输上限", "output_limit:wire_bytes"),
+        ("模型响应触发长度截断", "output_limit:finish_reason_length"),
+        ("模型输出超出预留上限", "output_limit:completion_tokens"),
+        ("模型响应超过配置的字节上限", "output_limit:content_bytes"),
+        ("private detail", "budget_error"),
+    ],
+)
+def test_response_budget_diagnostics(message, reason):
+    from semantica_agent.modules.distillation.synthesis import ResponseBudgetError
+    from semantica_agent.request_budget import BudgetError
+
+    assert classify_validation_error(ResponseBudgetError(message)) == reason
+    assert classify_validation_error(BudgetError(message)) == reason
+
+
+def test_extract_usage_metrics():
+    usage = dict(
+        prompt_tokens=0,
+        completion_tokens=5,
+        reasoning_tokens=1,
+        completion_tokens_details=dict(reasoning_tokens=3, text="private"),
+    )
+    assert extract_usage_metrics(
+        usage, finish_reason="stop", content_bytes=6, wire_bytes=40
+    ) == dict(
+        prompt_tokens=0,
+        completion_tokens=5,
+        reasoning_tokens=3,
+        finish_reason="stop",
+        content_bytes=6,
+        wire_bytes=40,
+    )
+    assert extract_usage_metrics(
+        dict(
+            completion_tokens_details=None,
+            reasoning_tokens=2,
+            prompt_tokens=True,
+            completion_tokens="secret",
+        ),
+        finish_reason="private",
+        content_bytes=-1,
+    ) == {"reasoning_tokens": 2}
+    assert extract_usage_metrics(None) == {}
 
 
 def audit(verdict="PASS", **kwargs):

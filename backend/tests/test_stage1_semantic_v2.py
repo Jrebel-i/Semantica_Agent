@@ -1183,6 +1183,144 @@ def test_short_read_requires_reconciliation(env, monkeypatch, incomplete):
         assert db.get(ZoneAMigrationCall, task["outstanding_call_id"]).state == "unknown"
 
 
+def test_validation_diagnostics_survive_retry(env):
+    from semantica_agent.modules.documents.checkpoints import Checkpoints
+
+    client, _, gateway = env
+    gateway.changes = {"statement_type": "private_response"}
+    extract = gateway.extract
+
+    def bounded_extract(spans, stage):
+        if len(gateway.calls) > 2:
+            pytest.fail("validation retry allowance exceeded")
+        return extract(spans, stage)
+
+    gateway.extract = bounded_extract
+    task, _ = run(env, "private document fragment")
+    assert task["error_code"] == "MODEL_RESPONSE_INVALID"
+    assert task["error_detail"] == "模型响应不完整"
+    with Session(client.app.state.engine) as db:
+        first, last = db.scalars(select(ZoneAMigrationCall).order_by(ZoneAMigrationCall.created_at))
+        diagnostic = {"reason": "schema:literal_error:mentions.statement_type"}
+        marker = {"invalid_response_retry_attempt": task["attempt_count"]}
+        assert json.loads(first.response_json) == {**marker, "diagnostic": diagnostic}
+        assert json.loads(last.response_json) == {"diagnostic": diagnostic}
+        checks = Checkpoints(None, first.task_id, task["attempt_count"], "")
+        for extra in ({}, {"diagnostic": diagnostic}):
+            first.response_json = json.dumps({**marker, **extra})
+            assert checks._validation_retry_used(
+                db, first.batch_number, first.stage, first.role, first.request_sha256
+            )
+        first.error_code = "MIGRATION_MODEL_INVALID_JSON"
+        for extra in ({}, {"diagnostic": {"reason": "invalid_json"}}):
+            first.response_json = json.dumps(
+                {"invalid_json_retry_attempt": checks.attempt, **extra}
+            )
+            assert checks._retry_used(db)
+
+
+@pytest.fixture
+def semantic_logs(monkeypatch, caplog):
+    import logging
+
+    from semantica_agent.modules.documents import migrator
+
+    logger = logging.Logger(migrator.__name__)
+    logger.addHandler(caplog.handler)
+    monkeypatch.setattr(migrator, "logger", logger)
+    return caplog
+
+
+@pytest.mark.parametrize(
+    "limit", ["wire_bytes", "finish_reason_length", "completion_tokens", "content_bytes"]
+)
+def test_persist_output_limit_diagnostics(env, monkeypatch, semantic_logs, limit):
+    client = env[0]
+    client.app.state.zone_a_migration_client = HttpPlatformDualModelClient()
+    private = "private model text"
+    content = private + ("x" * BUDGET.response_byte_limit if limit == "content_bytes" else "")
+    finish = "length" if limit == "finish_reason_length" else "stop"
+    tokens = BUDGET.output + 1 if limit == "completion_tokens" else 5
+    raw = json.dumps(
+        dict(
+            choices=[
+                dict(finish_reason=finish, message=dict(content=content, reasoning_content=private))
+            ],
+            usage=dict(
+                prompt_tokens=3,
+                completion_tokens=tokens,
+                completion_tokens_details=dict(reasoning_tokens=2),
+            ),
+        )
+    ).encode()
+    if limit == "wire_bytes":
+        raw += b" " * (2 * BUDGET.response_byte_limit)
+    monkeypatch.setattr("urllib.request.urlopen", lambda *a, **kw: BytesIO(raw))
+    task, _ = run(env, "private document fragment")
+    assert task["error_code"] == "MIGRATION_MODEL_OUTPUT_LIMIT"
+    with Session(client.app.state.engine) as db:
+        call = db.scalars(select(ZoneAMigrationCall)).one()
+        assert call.state == "failed" and call.error_code == task["error_code"]
+        metrics = (
+            {"wire_bytes": 2 * BUDGET.response_byte_limit + 1}
+            if limit == "wire_bytes"
+            else dict(
+                wire_bytes=len(raw),
+                content_bytes=len(content.encode()),
+                finish_reason=finish,
+                prompt_tokens=3,
+                completion_tokens=tokens,
+                reasoning_tokens=2,
+            )
+        )
+        assert call.response_json and json.loads(call.response_json) == {
+            "diagnostic": {"reason": f"output_limit:{limit}", "usage": metrics}
+        }
+        (event,) = [r for r in semantic_logs.records if getattr(r, "call_id", None) == call.call_id]
+        rendered = event.getMessage()
+        assert f"reason_tag=output_limit:{limit}" in rendered
+        assert f"call_id={call.call_id}" in rendered
+        assert f"model={call.model_name}" in rendered
+        assert event.reason_tag == f"output_limit:{limit}" and event.model == call.model_name
+        assert metrics.items() <= vars(event).items()
+        assert "private" not in rendered and "private" not in str(vars(event))
+
+
+def test_semantic_usage_log(monkeypatch, semantic_logs):
+    import logging
+
+    content = json.dumps({"private": "文档"}, ensure_ascii=False)
+    raw = json.dumps(
+        dict(
+            choices=[
+                dict(
+                    finish_reason="stop", message=dict(content=content, reasoning_content="private")
+                )
+            ],
+            usage=dict(reasoning_tokens=4, private="private"),
+        )
+    ).encode()
+    monkeypatch.setattr("urllib.request.urlopen", lambda *a, **kw: BytesIO(raw))
+    assert HttpPlatformDualModelClient().call_semantic_stage(
+        stage="extract",
+        base_url="https://gateway.example",
+        api_key=token_hex(),
+        call_id="request",
+        model=MODELS[0],
+        budget=BUDGET,
+        system_prompt="private",
+        payload={},
+    ) == json.loads(content)
+    assert len(semantic_logs.records) == 1
+    event = semantic_logs.records[0]
+    rendered = event.getMessage()
+    assert event.levelno == logging.INFO and event.reason_tag == "ok"
+    assert "reason_tag=ok" in rendered and "reasoning_tokens=4" in rendered
+    assert f"content_bytes={len(content.encode())}" in rendered
+    assert event.content_bytes == len(content.encode()) and event.reasoning_tokens == 4
+    assert "private" not in rendered and "private" not in str(vars(event))
+
+
 def test_filtered_completion_has_no_retry(env, monkeypatch):
     client, _, _ = env
     client.app.state.zone_a_migration_client = HttpPlatformDualModelClient()

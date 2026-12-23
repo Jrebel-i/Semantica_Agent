@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import http.client
 import json
+import logging
 import re
 import unicodedata
 import urllib.error
@@ -16,6 +17,10 @@ import sqlglot
 from sqlglot import exp
 
 from semantica_agent.request_budget import ModelBudget
+from semantica_agent.semantic_audit.diagnostics import (
+    extract_usage_metrics,
+    format_diagnostic_fields,
+)
 
 from . import notices
 from .review import (
@@ -59,6 +64,8 @@ from .statements import (
     validate_statement_route,
     variant_header_titles,
 )
+
+logger = logging.getLogger(__name__)
 
 TRIAGE_CATEGORIES = frozenset(
     {"DEFINITIONAL", "SCENARIO_CONTEXT", "DISCUSSION_OR_TEMPORAL", "SKIP_DISTILL"}
@@ -595,8 +602,11 @@ def _preserves_mention_qualifiers(
 class DualModelCallError(RuntimeError):
     """Structured stage-specific failure from Generate or Verify model calls."""
 
-    def __init__(self, *, stage: str, code: str, message: str) -> None:
+    def __init__(
+        self, *, stage: str, code: str, message: str, diagnostic: dict | None = None
+    ) -> None:
         super().__init__(message)
+        self.diagnostic = diagnostic
         self.stage = stage
         self.code = code
         self.message = message
@@ -870,6 +880,7 @@ class HttpPlatformDualModelClient:
             body,
             budget.audit_output_limit if audit else budget.output,
             semantic=True,
+            model=model,
             wire_limit=wire_limit,
             response_byte_limit=response_byte_limit,
         )
@@ -901,9 +912,20 @@ class HttpPlatformDualModelClient:
         max_tokens,
         *,
         semantic,
+        model=None,
         wire_limit=65_536,
         response_byte_limit=65_536,
     ):
+        metrics = {}
+
+        def report(reason):
+            if not semantic:
+                return None
+            payload = dict(stage=stage, call_id=call_id, model=model, reason_tag=reason, **metrics)
+            log = logger.info if reason == "ok" else logger.warning
+            log("Semantic model response %s", format_diagnostic_fields(payload), extra=payload)
+            return {"reason": reason, "usage": metrics}
+
         endpoint = f"{base_url.rstrip('/')}/chat/completions"
         req = urllib.request.Request(
             endpoint,
@@ -924,8 +946,11 @@ class HttpPlatformDualModelClient:
                     else ""
                 )
                 raw_bytes = resp.read(wire_limit + 1) if semantic else resp.read()
+                if semantic:
+                    metrics = extract_usage_metrics(None, wire_bytes=len(raw_bytes))
                 if semantic and len(raw_bytes) > wire_limit:
                     raise DualModelCallError(
+                        diagnostic=report("output_limit:wire_bytes"),
                         stage=stage,
                         code="MIGRATION_MODEL_OUTPUT_LIMIT",
                         message="模型响应体超过允许字节上限",
@@ -967,39 +992,65 @@ class HttpPlatformDualModelClient:
             outer = json.loads(raw_resp)
             usage = outer.get("usage") or {}
             choice = outer["choices"][0]
-            if (
-                choice.get("finish_reason") == "length"
-                or usage.get("completion_tokens", 0) > max_tokens
-            ):
+            finish = choice.get("finish_reason")
+            limited = finish == "length" or usage.get("completion_tokens", 0) > max_tokens
+            if semantic:
+                message = choice.get("message")
+                content = message.get("content") if isinstance(message, dict) else None
+                content_bytes = None
+                if isinstance(content, str):
+                    try:
+                        content_bytes = len(content.encode("utf-8"))
+                    except UnicodeEncodeError:
+                        if not limited:
+                            raise
+                metrics = extract_usage_metrics(
+                    usage,
+                    finish_reason=finish,
+                    wire_bytes=len(raw_bytes),
+                    content_bytes=content_bytes,
+                )
+            if limited:
                 raise DualModelCallError(
+                    diagnostic=report(
+                        "output_limit:finish_reason_length"
+                        if finish == "length"
+                        else "output_limit:completion_tokens"
+                    ),
                     stage=stage,
                     code="MIGRATION_MODEL_OUTPUT_LIMIT",
                     message="模型输出达到长度上限，未采纳不完整结果",
                 )
-            if choice.get("finish_reason") not in (None, "stop"):
+            if finish not in (None, "stop"):
                 raise ValueError("Incomplete model output")
-            content = choice["message"]["content"]
             if semantic:
-                if not isinstance(content, str):
+                if content_bytes is None:
                     raise ValueError("Invalid completion content")
-                if len(content.encode("utf-8")) > response_byte_limit:
+                if content_bytes > response_byte_limit:
                     raise DualModelCallError(
+                        diagnostic=report("output_limit:content_bytes"),
                         stage=stage,
                         code="MIGRATION_MODEL_OUTPUT_LIMIT",
                         message="模型输出超过允许字节上限",
                     )
             else:
-                content = str(content)
+                content = str(choice["message"]["content"])
         except DualModelCallError:
             raise
         except (ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
             raise DualModelCallError(
                 stage=stage,
                 code="MIGRATION_MODEL_INVALID_RESPONSE",
+                diagnostic=report("invalid_structure"),
                 message=f"Malformed completion envelope from Platform gateway during {stage}",
             ) from exc
-        reply = _extract_json_object(content, stage=stage, semantic=semantic)
+        try:
+            reply = _extract_json_object(content, stage=stage, semantic=semantic)
+        except DualModelCallError as exc:
+            exc.diagnostic = report("invalid_json")
+            raise
         if semantic:
+            report("ok")
             return reply
         # Free-text concerns carry no authority. Keep each as a blocking warning,
         # leaving malformed items and all evidence to the strict validators.

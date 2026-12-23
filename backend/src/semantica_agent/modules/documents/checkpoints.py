@@ -10,6 +10,11 @@ from uuid import uuid4
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
+from semantica_agent.semantic_audit.diagnostics import (
+    classify_validation_error,
+    extract_usage_metrics,
+)
+
 from .batches import EMPTY, Model, Piece, Record
 from .migrator import DualModelCallError, valid_mention
 from .models import (
@@ -47,41 +52,37 @@ class Checkpoints:
     def _retry_marker(self):
         return json.dumps({"invalid_json_retry_attempt": self.attempt}, separators=(",", ":"))
 
+    def _marker_used(self, session, key, code, **scope):
+        query = select(ZoneAMigrationCall.response_json).filter_by(
+            task_id=self.task_id, state="failed", error_code=code, **scope
+        )
+        for encoded in session.scalars(query):
+            if encoded is None:
+                continue
+            try:
+                marker = json.loads(encoded)
+            except ValueError:
+                return True
+            if isinstance(marker, dict):
+                marker.pop("diagnostic", None)
+                if type(marker.get(key)) is int and marker == {key: self.attempt}:
+                    return True
+        return False
+
     def _retry_used(self, session):
-        return (
-            session.scalar(
-                select(ZoneAMigrationCall.call_id)
-                .filter_by(
-                    task_id=self.task_id,
-                    state="failed",
-                    error_code="MIGRATION_MODEL_INVALID_JSON",
-                    response_json=self._retry_marker(),
-                )
-                .limit(1)
-            )
-            is not None
+        return self._marker_used(
+            session, "invalid_json_retry_attempt", "MIGRATION_MODEL_INVALID_JSON"
         )
 
-    def _validation_retry_marker(self):
-        return json.dumps({"invalid_response_retry_attempt": self.attempt}, sort_keys=True)
-
     def _validation_retry_used(self, session, number, stage, role, request_sha256):
-        return (
-            session.scalar(
-                select(ZoneAMigrationCall.call_id)
-                .filter_by(
-                    task_id=self.task_id,
-                    batch_number=number,
-                    stage=stage,
-                    role=role,
-                    request_sha256=request_sha256,
-                    state="failed",
-                    error_code="MODEL_RESPONSE_INVALID",
-                    response_json=self._validation_retry_marker(),
-                )
-                .limit(1)
-            )
-            is not None
+        return self._marker_used(
+            session,
+            "invalid_response_retry_attempt",
+            "MODEL_RESPONSE_INVALID",
+            batch_number=number,
+            stage=stage,
+            role=role,
+            request_sha256=request_sha256,
         )
 
     def lock(self, session: Session) -> ZoneAMigrationTask:
@@ -275,14 +276,14 @@ class Checkpoints:
             receipt.state = "unknown"
         elif not keep:
             task.outstanding_call_id = None
-        if error == "MIGRATION_MODEL_INVALID_JSON":
+        if error == "MIGRATION_MODEL_INVALID_JSON" and encoded is None:
             receipt.response_json = self._retry_marker()
         else:
             receipt.response_json = retry_marker if retry_marker is not None else encoded
         receipt.error_code = error
         receipt.updated_at = task.updated_at = datetime.now(UTC)
 
-    def _failure(self, call_id, stage, exc, *, legacy=False, prior_stage=None):
+    def _failure(self, call_id, stage, exc, *, legacy=False, prior_stage=None, diagnostics=False):
         if (
             not isinstance(exc, DualModelCallError)
             or exc.code == "MIGRATION_MODEL_UNREACHABLE"
@@ -296,9 +297,26 @@ class Checkpoints:
         exc.call_id = call_id
         if legacy and exc.code == "MIGRATION_MODEL_OUTPUT_LIMIT":
             self.limited_call = call_id
+        encoded = None
+        if diagnostics and not legacy and exc.code != "MODEL_RESULT_UNKNOWN":
+            cause = exc.__cause__ if exc.code == "MODEL_RESPONSE_INVALID" else None
+            diagnostic = {"reason": classify_validation_error(cause or exc)}
+            if isinstance(exc.diagnostic, dict) and isinstance(
+                usage := exc.diagnostic.get("usage"), dict
+            ):
+                diagnostic["usage"] = extract_usage_metrics(
+                    usage,
+                    finish_reason=usage.get("finish_reason"),
+                    content_bytes=usage.get("content_bytes"),
+                    wire_bytes=usage.get("wire_bytes"),
+                )
+            payload = {"diagnostic": diagnostic}
+            if exc.code == "MIGRATION_MODEL_INVALID_JSON":
+                payload["invalid_json_retry_attempt"] = self.attempt
+            encoded = json.dumps(payload)
         with self.factory.begin() as session:
             task = self.lock(session)
-            self._resolve(session, task, call_id, error=exc.code, keep=legacy)
+            self._resolve(session, task, call_id, error=exc.code, keep=legacy, encoded=encoded)
             if prior_stage is not None:
                 task.stage = prior_stage
         return exc
@@ -314,6 +332,7 @@ class Checkpoints:
         call_fn: Callable[[str], Record],
         *,
         validate_fn=None,
+        diagnostics=False,
     ) -> Record:
         with self.factory.begin() as session:
             task = self.lock(session)
@@ -381,6 +400,9 @@ class Checkpoints:
                             raise DualModelCallError(
                                 stage=stage, code="MODEL_RESPONSE_INVALID", message="模型响应不完整"
                             ) from exc
+                        marker = {"invalid_response_retry_attempt": self.attempt}
+                        if diagnostics:
+                            marker["diagnostic"] = {"reason": classify_validation_error(exc)}
                         call_id = self._retry_call(
                             session,
                             task,
@@ -391,12 +413,14 @@ class Checkpoints:
                             model_name,
                             request_sha256,
                             error="MODEL_RESPONSE_INVALID",
-                            retry_marker=self._validation_retry_marker(),
+                            retry_marker=json.dumps(marker),
                         )
         except Superseded:
             raise
         except Exception as exc:
-            raise self._failure(call_id, stage, exc, prior_stage=prior_stage) from None
+            raise self._failure(
+                call_id, stage, exc, prior_stage=prior_stage, diagnostics=diagnostics
+            ) from None
         with self.factory.begin() as session:
             task = self.lock(session)
             self._resolve(session, task, call_id, encoded=encoded)
